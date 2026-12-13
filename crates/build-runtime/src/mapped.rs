@@ -977,12 +977,86 @@ impl ContentSources {
                 .eq(blobs.iter()),
             "prepared sources differ from the declared content closure"
         );
-        Ok(PreparedContent(Arc::new(self.0)))
+        Ok(PreparedContent::Mixed(Arc::new(self.0)))
     }
 }
 
 #[derive(Clone)]
-struct PreparedContent(Arc<BTreeMap<ContentId, PreparedBlob>>);
+enum PreparedContent {
+    Mixed(Arc<BTreeMap<ContentId, PreparedBlob>>),
+    Retained {
+        blobs: Arc<BTreeMap<ContentId, u64>>,
+        provider: ReferenceBlobProvider,
+    },
+}
+
+/// Metadata for a tree already indexed by the immutable installation owner.
+/// Serialize this once when publishing a generation, not on each action.
+/// The receiver must obtain it from the authenticated local owner, never
+/// from an untrusted network manifest or a caller assertion.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct RetainedTreeMetadata {
+    id: TreeId,
+    manifest: TreeManifest,
+    blobs: BTreeMap<ContentId, u64>,
+}
+
+impl RetainedTreeMetadata {
+    /// Index the tree once at publication.
+    ///
+    /// # Errors
+    /// Invalid topology or inconsistent content closure.
+    pub fn new(manifest: TreeManifest) -> Result<Self> {
+        let (id, blobs) = manifest.identity_and_blobs()?;
+        Ok(Self {
+            id,
+            manifest,
+            blobs,
+        })
+    }
+
+    #[must_use = "the identity names the indexed generation"]
+    pub const fn id(&self) -> TreeId {
+        self.id
+    }
+
+    #[must_use = "the manifest describes the indexed generation"]
+    pub const fn manifest(&self) -> &TreeManifest {
+        &self.manifest
+    }
+
+    /// Reuse the identity and unique blob closure of an existing CAS lease.
+    #[cfg(feature = "store")]
+    #[must_use = "the retained metadata names the leased tree"]
+    pub fn from_lease(lease: &crate::TreeLease) -> Self {
+        Self {
+            id: lease.id(),
+            manifest: lease.manifest().clone(),
+            blobs: lease.blobs().clone(),
+        }
+    }
+
+    /// Test the already indexed content closure.
+    #[must_use = "membership authorizes an exact blob request"]
+    pub fn contains_blob(&self, blob: BlobRef) -> bool {
+        self.blobs.get(&blob.id) == Some(&blob.size)
+    }
+
+    /// Reuse an indexed immutable generation. The owner has already
+    /// validated the tree and its blob closure. Do not hash it again.
+    #[must_use = "the prepared tree retains the content provider"]
+    pub fn prepare(self, provider: &ReferenceBlobProvider) -> PreparedTree {
+        PreparedTree {
+            id: self.id,
+            manifest: Arc::new(self.manifest),
+            content: PreparedContent::Retained {
+                blobs: Arc::new(self.blobs),
+                provider: provider.clone(),
+            },
+            hardlink_sources: Arc::default(),
+        }
+    }
+}
 
 impl PreparedTree {
     /// Capture the exact topology and metadata of a quiescent directory.
@@ -1044,28 +1118,7 @@ impl PreparedTree {
         manifest: TreeManifest,
         provider: &ReferenceBlobProvider,
     ) -> Result<Self> {
-        let (id, blobs) = manifest.identity_and_blobs()?;
-        let sources = ContentSources(
-            blobs
-                .iter()
-                .map(|(&id, &size)| {
-                    (
-                        id,
-                        PreparedBlob {
-                            size,
-                            local: None,
-                            references: vec![provider.clone()],
-                        },
-                    )
-                })
-                .collect(),
-        );
-        Ok(Self {
-            id,
-            manifest: Arc::new(manifest),
-            content: sources.finish(&blobs)?,
-            hardlink_sources: Arc::default(),
-        })
+        Ok(RetainedTreeMetadata::new(manifest)?.prepare(provider))
     }
 
     #[must_use = "the identity names the manifest"]
@@ -1197,10 +1250,30 @@ impl PreparedTree {
     ) -> Result<Self> {
         let (id, blobs) = manifest.identity_and_blobs()?;
         log::trace!(target: "sccache_namespace", "rebuild prepared source index entries={} blobs={}", manifest.entries.len(), blobs.len());
+        let mut additional = additional.into_iter().peekable();
+        if additional.peek().is_none()
+            && let PreparedContent::Retained {
+                blobs: original,
+                provider,
+            } = &self.content
+        {
+            ensure!(
+                blobs
+                    .iter()
+                    .all(|(id, size)| original.get(id) == Some(size)),
+                "selected tree introduces undeclared content"
+            );
+            return Ok(RetainedTreeMetadata {
+                id,
+                manifest,
+                blobs,
+            }
+            .prepare(provider));
+        }
         let mut sources = ContentSources(
             blobs
                 .keys()
-                .filter_map(|id| self.content.0.get(id).map(|source| (*id, source.clone())))
+                .filter_map(|id| self.content.source(*id).map(|source| (*id, source)))
                 .collect(),
         );
         for (blob, provider) in additional {
@@ -1230,10 +1303,7 @@ impl PreparedTree {
     /// Test membership in the verified content closure without walking the manifest.
     #[must_use = "membership authorizes an exact blob request"]
     pub fn contains_blob(&self, blob: BlobRef) -> bool {
-        self.content
-            .0
-            .get(&blob.id)
-            .is_some_and(|source| source.size == blob.size)
+        self.content.size(blob.id) == Some(blob.size)
     }
 
     /// Reopen only an advertised source blob. The receiver must verify the
@@ -1326,45 +1396,80 @@ impl ContentSources {
 }
 
 impl PreparedContent {
+    fn size(&self, id: ContentId) -> Option<u64> {
+        match self {
+            Self::Mixed(sources) => sources.get(&id).map(|source| source.size),
+            Self::Retained { blobs, .. } => blobs.get(&id).copied(),
+        }
+    }
+
+    fn source(&self, id: ContentId) -> Option<PreparedBlob> {
+        match self {
+            Self::Mixed(sources) => sources.get(&id).cloned(),
+            Self::Retained { blobs, provider } => Some(PreparedBlob {
+                size: *blobs.get(&id)?,
+                local: None,
+                references: vec![provider.clone()],
+            }),
+        }
+    }
+
+    fn references(&self, id: ContentId) -> &[ReferenceBlobProvider] {
+        match self {
+            Self::Mixed(sources) => sources
+                .get(&id)
+                .map_or(&[], |source| source.references.as_slice()),
+            Self::Retained { blobs, provider } if blobs.contains_key(&id) => {
+                std::slice::from_ref(provider)
+            }
+            Self::Retained { .. } => &[],
+        }
+    }
+
     fn referenced_blobs(&self) -> impl Iterator<Item = BlobRef> + '_ {
-        self.0
-            .iter()
+        let (mixed, retained) = match self {
+            Self::Mixed(sources) => (Some(sources.as_ref()), None),
+            Self::Retained { blobs, .. } => (None, Some(blobs.as_ref())),
+        };
+        mixed
+            .into_iter()
+            .flat_map(|sources| sources.iter())
             .filter(|(_, source)| !source.references.is_empty())
             .map(|(&id, source)| BlobRef {
                 id,
                 size: source.size,
             })
+            .chain(
+                retained
+                    .into_iter()
+                    .flat_map(|blobs| blobs.iter())
+                    .map(|(&id, &size)| BlobRef { id, size }),
+            )
     }
 
-    /// Candidate retained sessions for this exact content and length.
-    /// No local bytes are opened and no remote authority is inferred from
-    /// ordinary providers. Multiple independent owners may supply a blob.
     fn retained_sessions(&self, blob: BlobRef) -> impl Iterator<Item = crate::wire::Ticket> + '_ {
-        self.0
-            .get(&blob.id)
+        (self.size(blob.id) == Some(blob.size))
+            .then(|| self.references(blob.id))
             .into_iter()
-            .filter(move |source| source.size == blob.size)
-            .flat_map(|source| {
-                source
-                    .references
-                    .iter()
-                    .filter_map(|provider| provider.session)
-            })
+            .flatten()
+            .filter_map(|provider| provider.session)
     }
 
     fn open_blob_source(&self, id: ContentId) -> Result<OpenedBlob> {
+        if matches!(self, Self::Retained { .. }) {
+            return self
+                .open_reference_source(id)?
+                .context("unknown retained content");
+        }
         self.open_local_source(id)
             .or_else(|local| self.open_reference_source(id)?.ok_or(local))
     }
 
     fn open_reference_source(&self, id: ContentId) -> Result<Option<OpenedBlob>> {
-        if let Some(source) = self.0.get(&id) {
+        if let Some(size) = self.size(id) {
             let mut last = None;
-            for provider in &source.references {
-                match provider.open(BlobRef {
-                    id,
-                    size: source.size,
-                }) {
+            for provider in self.references(id) {
+                match provider.open(BlobRef { id, size }) {
                     Ok(reader) => return Ok(Some(OpenedBlob::Reader(reader))),
                     Err(error) => last = Some(error),
                 }
@@ -1381,12 +1486,12 @@ impl PreparedContent {
     /// # Errors
     /// Returns an error for unknown, nonlocal or changed content.
     fn open_local_source(&self, id: ContentId) -> Result<OpenedBlob> {
-        match self
-            .0
-            .get(&id)
-            .and_then(|source| source.local.as_ref())
-            .context("no local source for declared content")?
-        {
+        let source = match self {
+            Self::Mixed(sources) => sources.get(&id).and_then(|source| source.local.as_ref()),
+            Self::Retained { .. } => None,
+        }
+        .context("no local source for declared content")?;
+        match source {
             PreparedSource::File(files) => files.open().map(OpenedBlob::File),
             PreparedSource::Bytes(bytes) => {
                 Ok(OpenedBlob::Reader(Box::new(Cursor::new(Arc::clone(bytes)))))
@@ -1734,6 +1839,61 @@ mod tests {
                 .select_paths([TreePath::new(b"missing".to_vec())?])
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn retained_tree_metadata_preserves_exact_lazy_blob_membership() -> Result<()> {
+        let metadata = TreeMetadata::compiler_file(0o644);
+        let first = BlobRef {
+            id: ContentId::of(b"first"),
+            size: 5,
+        };
+        let second = BlobRef {
+            id: ContentId::of(b"second"),
+            size: 6,
+        };
+        let path = TreePath::new(b"first".to_vec())?;
+        let manifest = TreeManifest {
+            root: TreeMetadata::COMPILER_DIRECTORY,
+            entries: BTreeMap::from([
+                (
+                    path.clone(),
+                    TreeEntry::File {
+                        blob: first,
+                        metadata,
+                    },
+                ),
+                (
+                    TreePath::new(b"second".to_vec())?,
+                    TreeEntry::File {
+                        blob: second,
+                        metadata,
+                    },
+                ),
+            ]),
+        };
+        let indexed = RetainedTreeMetadata::new(manifest)?;
+        let bytes = sccache_binary_codec::encoding().encode(&indexed)?;
+        let decoded: RetainedTreeMetadata = sccache_binary_codec::encoding().decode(&bytes)?;
+        let provider = ReferenceBlobProvider::new(move |blob| {
+            ensure!(blob == first, "unexpected blob request");
+            Ok(Box::new(Cursor::new(b"first")))
+        });
+        let tree = decoded.prepare(&provider);
+        assert_eq!(tree.id(), indexed.id());
+        assert_eq!(tree.manifest(), indexed.manifest());
+        assert!(tree.contains_blob(first));
+        assert!(tree.contains_blob(second));
+        assert!(!tree.contains_blob(BlobRef { size: 4, ..first }));
+        assert!(tree.open_local_source(first.id).is_err());
+        let selected = tree.select_paths([path])?;
+        assert!(selected.contains_blob(first));
+        assert!(!selected.contains_blob(second));
+        assert!(selected.open_blob(second.id).is_err());
+        let mut actual = Vec::new();
+        selected.open_blob(first.id)?.read_to_end(&mut actual)?;
+        assert_eq!(actual, b"first");
         Ok(())
     }
 
