@@ -7173,97 +7173,116 @@ fn native_rust_linker_companion_contract(fixture: &DirectCompilerFixture<'_>) ->
     let archive_bytes =
         fs::read(fixture.cwd.join("libaux_fixture.a")).context("read fixture archive")?;
     for (mode, bootstrap) in [("split", "1"), ("whole", "-1")] {
-        let cwd = fixture.cwd.join(mode);
-        fs::create_dir_all(cwd.join("outputs"))?;
-        fs::create_dir_all(cwd.join("companions"))?;
-        std::os::unix::fs::symlink("companions", cwd.join("companion-alias"))?;
-        fs::write(cwd.join("companions/unrelated"), b"keep this file")?;
-        fs::write(cwd.join("libaux_fixture.a"), &archive_bytes)?;
-        fs::write(
-            cwd.join("main.rs"),
-            br#"unsafe extern "C" { fn aux_value() -> i32; }
-fn main() { println!("linker companion {}", unsafe { aux_value() }); }"#,
-        )?;
-        let args = [
-            "--edition=2024",
-            "--crate-name=aux_test",
-            "--emit=link",
-            "-Copt-level=2",
-            "-Lnative=.",
-            "-lstatic=aux_fixture",
-            "-Clinker=/usr/bin/clang",
-            "-Clink-arg=-fuse-ld=lld",
-            "-Clink-arg=-Wl,-Map=companion-alias/program.map",
-            "-Clink-arg=-Wl,--reproduce=companions/program.tar",
-            "-Clink-arg=-Wl,--why-extract=outputs/extract.txt",
-            "-o",
-            "outputs/program",
-            "main.rs",
-        ];
-        let run = || {
-            fixture.run_configured(&fixture.rustc, &args, None, |command| {
-                command.current_dir(&cwd).env("RUSTC_BOOTSTRAP", bootstrap);
-            })
-        };
-        let result = run().with_context(|| format!("{mode}: compile/link"))?;
-        let reports = action_reports(&result)?;
-        assert_eq!(reports.len() > 1, mode == "split", "{mode}");
-        let (key, origin) = reports.last().context("missing link report")?;
-        assert_eq!(origin, "worker", "{mode}");
-        let names = [
-            "outputs/program",
-            "companions/program.map",
-            "companions/program.tar",
-            "outputs/extract.txt",
-        ];
-        eprintln!("{mode}: initial action reports {reports:?}");
-        let originals = names
-            .iter()
-            .map(|name| {
-                fs::read(cwd.join(name)).with_context(|| {
-                    format!("{mode}: missing {name} after successful link; reports {reports:?}")
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        assert!(originals[0].starts_with(b"\x7fELF"));
-        assert!(
-            originals[1]
-                .windows(b"main".len())
-                .any(|bytes| bytes == b"main")
-        );
-        verify_reproduced_native_archive(&originals[2], &archive_bytes, mode)?;
-        assert!(originals[3].starts_with(b"reference"));
-        let executed = Command::new(cwd.join("outputs/program"))
-            .output()
-            .with_context(|| format!("{mode}: execute published program"))?;
-        assert!(executed.status.success());
-        assert_eq!(executed.stdout, b"linker companion 42\n");
-        for name in names {
-            fs::remove_file(cwd.join(name)).with_context(|| format!("{mode}: remove {name}"))?;
-        }
-        let before = fixture.service.stats()?;
-        let result = run().with_context(|| format!("{mode}: replay"))?;
-        let replay = action_reports(&result)?;
-        let (restored, origin) = replay.last().context("missing replay report")?;
-        assert_eq!((restored, origin.as_str()), (key, "hit"), "{mode}");
-        assert!(replay.iter().all(|(_, origin)| origin == "hit"), "{mode}");
-        for (name, expected) in names.into_iter().zip(originals) {
-            assert_eq!(
-                fs::read(cwd.join(name))
-                    .with_context(|| format!("{mode}: missing {name} on replay"))?,
-                expected,
-                "{mode}: {name}"
-            );
-        }
-        let after = fixture.service.stats()?;
-        assert_eq!(after.dist_errors, 0);
-        assert_eq!(after.dist_compiles, before.dist_compiles);
-        assert_eq!(
-            fs::read(cwd.join("companions/unrelated"))?,
-            b"keep this file"
-        );
-        assert_eq!(fs::read_dir(cwd.join("companions"))?.count(), 3);
+        verify_elf_companion_mode(fixture, &archive_bytes, mode, bootstrap)?;
     }
+    Ok(())
+}
+
+fn prepare_elf_companion_fixture(
+    fixture: &DirectCompilerFixture<'_>,
+    archive_bytes: &[u8],
+    mode: &str,
+) -> Result<PathBuf> {
+    let cwd = fixture.cwd.join(mode);
+    fs::create_dir_all(cwd.join("outputs"))?;
+    fs::create_dir_all(cwd.join("companions"))?;
+    std::os::unix::fs::symlink("companions", cwd.join("companion-alias"))?;
+    fs::write(cwd.join("companions/unrelated"), b"keep this file")?;
+    fs::write(cwd.join("libaux_fixture.a"), archive_bytes)?;
+    fs::write(
+        cwd.join("main.rs"),
+        br#"unsafe extern "C" { fn aux_value() -> i32; }
+fn main() { println!("linker companion {}", unsafe { aux_value() }); }"#,
+    )?;
+    Ok(cwd)
+}
+
+fn verify_elf_companion_mode(
+    fixture: &DirectCompilerFixture<'_>,
+    archive_bytes: &[u8],
+    mode: &str,
+    bootstrap: &str,
+) -> Result<()> {
+    let cwd = prepare_elf_companion_fixture(fixture, archive_bytes, mode)?;
+    let args = [
+        "--edition=2024",
+        "--crate-name=aux_test",
+        "--emit=link",
+        "-Copt-level=2",
+        "-Lnative=.",
+        "-lstatic=aux_fixture",
+        "-Clinker=/usr/bin/clang",
+        "-Clink-arg=-fuse-ld=lld",
+        "-Clink-arg=-Wl,-Map=companion-alias/program.map",
+        "-Clink-arg=-Wl,--reproduce=companions/program.tar",
+        "-Clink-arg=-Wl,--why-extract=outputs/extract.txt",
+        "-o",
+        "outputs/program",
+        "main.rs",
+    ];
+    let run = || {
+        fixture.run_configured(&fixture.rustc, &args, None, |command| {
+            command.current_dir(&cwd).env("RUSTC_BOOTSTRAP", bootstrap);
+        })
+    };
+    let result = run().with_context(|| format!("{mode}: compile/link"))?;
+    let reports = action_reports(&result)?;
+    assert_eq!(reports.len() > 1, mode == "split", "{mode}");
+    let (key, origin) = reports.last().context("missing link report")?;
+    assert_eq!(origin, "worker", "{mode}");
+    let names = [
+        "outputs/program",
+        "companions/program.map",
+        "companions/program.tar",
+        "outputs/extract.txt",
+    ];
+    eprintln!("{mode}: initial action reports {reports:?}");
+    let originals = names
+        .iter()
+        .map(|name| {
+            fs::read(cwd.join(name)).with_context(|| {
+                format!("{mode}: missing {name} after successful link; reports {reports:?}")
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    assert!(originals[0].starts_with(b"\x7fELF"));
+    assert!(
+        originals[1]
+            .windows(b"main".len())
+            .any(|bytes| bytes == b"main")
+    );
+    verify_reproduced_native_archive(&originals[2], archive_bytes, mode)?;
+    assert!(originals[3].starts_with(b"reference"));
+    let executed = Command::new(cwd.join("outputs/program"))
+        .output()
+        .with_context(|| format!("{mode}: execute published program"))?;
+    assert!(executed.status.success());
+    assert_eq!(executed.stdout, b"linker companion 42\n");
+    for name in names {
+        fs::remove_file(cwd.join(name)).with_context(|| format!("{mode}: remove {name}"))?;
+    }
+    let before = fixture.service.stats()?;
+    let result = run().with_context(|| format!("{mode}: replay"))?;
+    let replay = action_reports(&result)?;
+    let (restored, origin) = replay.last().context("missing replay report")?;
+    assert_eq!((restored, origin.as_str()), (key, "hit"), "{mode}");
+    assert!(replay.iter().all(|(_, origin)| origin == "hit"), "{mode}");
+    for (name, expected) in names.into_iter().zip(originals) {
+        assert_eq!(
+            fs::read(cwd.join(name))
+                .with_context(|| format!("{mode}: missing {name} on replay"))?,
+            expected,
+            "{mode}: {name}"
+        );
+    }
+    let after = fixture.service.stats()?;
+    assert_eq!(after.dist_errors, 0);
+    assert_eq!(after.dist_compiles, before.dist_compiles);
+    assert_eq!(
+        fs::read(cwd.join("companions/unrelated"))?,
+        b"keep this file"
+    );
+    assert_eq!(fs::read_dir(cwd.join("companions"))?.count(), 3);
     Ok(())
 }
 
@@ -7352,7 +7371,7 @@ pub extern "efiapi" fn efi_main(_: usize, _: usize) -> usize { 42 }
     let first_pdb = fs::read(&pdb)?;
     let first_map = fs::read(&map)?;
     assert!(first_pdb.starts_with(b"Microsoft C/C++ MSF 7.00"));
-    assert!(!first_map.is_empty());
+    assert_ne!(first_map, [] as [u8; 0]);
     assert!(first.starts_with(b"MZ"));
     fs::remove_file(&firmware)?;
     fs::remove_file(&dependency)?;

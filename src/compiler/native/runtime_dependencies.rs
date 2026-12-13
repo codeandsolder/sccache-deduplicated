@@ -374,6 +374,32 @@ pub(super) fn link_output_layout(
     Ok(result)
 }
 
+/// Writable scratch is not synonymous with a private namespace. Rust
+/// admits the caller's cwd and output directories as scratch so codegen
+/// can create temporaries; explicit linker outputs there still belong
+/// to the caller. Only genuinely worker-owned roots are private.
+fn worker_private_path(
+    spec: &ExecutionSpec,
+    private_roots: &BTreeSet<BuildPath>,
+    path: &BuildPath,
+) -> bool {
+    private_roots
+        .iter()
+        .any(|root| path.within(root.as_bytes()))
+        || spec
+            .late_link
+            .as_ref()
+            .is_some_and(|link| path.within(link.control.as_bytes()))
+        || (private_temp(&spec.command)
+            && path.within(TEMP_DIRECTORY.as_bytes())
+            && spec
+                .scratch
+                .iter()
+                .any(|scratch| scratch.as_bytes() == TEMP_DIRECTORY.as_bytes()))
+        || path.within(b"/proc")
+        || path.within(b"/dev")
+}
+
 /// A worker-private artifact never becomes a caller destination. A named
 /// child of a split-link generated tree is staged next to that tree and
 /// joined only after verified delivery.
@@ -383,18 +409,7 @@ fn companion_destination(
     logical: &BuildPath,
     required: bool,
 ) -> Result<Option<PathBuf>> {
-    if logical.within(b"/dev")
-        || logical.within(b"/proc")
-        || plan
-            .runtime_private_roots
-            .iter()
-            .any(|root| logical.within(root.as_bytes()))
-        || plan
-            .spec
-            .scratch
-            .iter()
-            .any(|root| logical.within(root.as_bytes()))
-    {
+    if worker_private_path(&plan.spec, &plan.runtime_private_roots, logical) {
         return Ok(None);
     }
     if let Some((tree_name, _)) = plan.spec.outputs.iter().find(|(_, tree)| {
@@ -550,35 +565,13 @@ impl<'a> Capture<'a> {
     }
 
     fn private(&self, path: &BuildPath) -> bool {
-        // A writable overlay is not a private namespace: Rust may use
-        // its source directory as an output/scratch directory, and a
-        // previously unadmitted caller input can still be selected there.
-        // Generated inode provenance is established by observed mutations,
-        // not by the fact that its parent directory is writable.
         self.private_outputs.contains(path)
-            || self
-                .private_roots
-                .iter()
-                .any(|root| path.within(root.as_bytes()))
-            || self
-                .spec
-                .late_link
-                .as_ref()
-                .is_some_and(|link| path.within(link.control.as_bytes()))
+            || worker_private_path(self.spec, self.private_roots, path)
             || self
                 .spec
                 .outputs
                 .values()
                 .any(|output| output.path == *path && !output.kind.is_tree())
-            || (private_temp(&self.spec.command)
-                && path.within(TEMP_DIRECTORY.as_bytes())
-                && self
-                    .spec
-                    .scratch
-                    .iter()
-                    .any(|scratch| scratch.as_bytes() == TEMP_DIRECTORY.as_bytes()))
-            || path.within(b"/proc")
-            || path.within(b"/dev")
     }
 
     fn literal_conflict(&self, physical: PathBuf) -> anyhow::Error {
