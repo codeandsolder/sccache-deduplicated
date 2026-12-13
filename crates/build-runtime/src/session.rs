@@ -2771,7 +2771,7 @@ impl NativeSessions {
             .demands
             .as_ref()
             .map_or(Ok(InputSelection::Waiting), |demands| {
-                demands.select(self.deadline())
+                demands.select(self.limits.idle_timeout)
             })
     }
 
@@ -2782,7 +2782,11 @@ impl NativeSessions {
     /// Invalid origin, expired action, or worker ingress failure.
     pub async fn poll_input(&self, ticket: Ticket, sender: crate::PeerId) -> Result<InputPoll> {
         let (demand, flight, offer) = {
+            #[cfg(test)]
+            let start = Instant::now();
             let selected = self.select_input(ticket, sender)?;
+            #[cfg(test)]
+            self.backfills.record_selection(start.elapsed());
             match selected {
                 InputSelection::Complete => return Ok(InputPoll::Complete),
                 InputSelection::Dependency(demand) => return Ok(InputPoll::Dependency(demand)),
@@ -2878,6 +2882,8 @@ impl NativeSessions {
                 return Ok(result);
             }
             let deadline = self.input_deadline(ticket)?;
+            #[cfg(test)]
+            self.backfills.record_wait();
             tokio::select! {
                 _ = observer.changed() => {}
                 () = async {
@@ -2926,10 +2932,9 @@ impl NativeSessions {
         let Phase::Pending(pending) = &state.phase else {
             return Ok(None);
         };
-        pending
-            .demands
-            .as_ref()
-            .map_or(Ok(None), |demands| demands.claim(demand, self.deadline()))
+        pending.demands.as_ref().map_or(Ok(None), |demands| {
+            demands.claim(demand, self.limits.idle_timeout)
+        })
     }
 
     /// Keep a sender-bound worker transfer alive while its origin streams bytes.

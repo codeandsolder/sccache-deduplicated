@@ -6,7 +6,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, MutexGuard},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Result, anyhow, ensure};
@@ -25,6 +25,10 @@ pub(super) struct Backfills {
     locks: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
     subscriptions: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    wait_cycles: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    selection_nanos: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Backfills {
@@ -66,17 +70,44 @@ impl Backfills {
     }
 
     #[cfg(test)]
-    pub(super) fn counts(&self) -> Result<(usize, usize, usize, usize, usize)> {
-        let registry = self.lock()?;
-        Ok((
-            registry.inspections,
-            registry.index_updates,
-            registry.flights.len(),
-            self.locks.load(std::sync::atomic::Ordering::Relaxed),
-            self.subscriptions
-                .load(std::sync::atomic::Ordering::Relaxed),
-        ))
+    pub(super) fn record_wait(&self) {
+        self.wait_cycles
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+
+    #[cfg(test)]
+    pub(super) fn record_selection(&self, elapsed: Duration) {
+        self.selection_nanos.fetch_add(
+            u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    #[cfg(test)]
+    pub(super) fn counts(&self) -> Result<BackfillCounts> {
+        use std::sync::atomic::Ordering;
+        let registry = self.lock()?;
+        Ok(BackfillCounts {
+            inspections: registry.inspections,
+            index_updates: registry.index_updates,
+            active_flights: registry.flights.len(),
+            locks: self.locks.load(Ordering::Relaxed),
+            subscriptions: self.subscriptions.load(Ordering::Relaxed),
+            wait_cycles: self.wait_cycles.load(Ordering::Relaxed),
+            selection: Duration::from_nanos(self.selection_nanos.load(Ordering::Relaxed)),
+        })
+    }
+}
+
+#[cfg(test)]
+pub(super) struct BackfillCounts {
+    pub(super) inspections: usize,
+    pub(super) index_updates: usize,
+    pub(super) active_flights: usize,
+    pub(super) locks: usize,
+    pub(super) subscriptions: usize,
+    pub(super) wait_cycles: usize,
+    pub(super) selection: Duration,
 }
 
 pub(super) struct ActionDemands {
@@ -104,9 +135,11 @@ impl ActionDemands {
         Ok(())
     }
 
-    pub(super) fn select(&self, expires: Instant) -> Result<InputSelection> {
+    pub(super) fn select(&self, lifetime: Duration) -> Result<InputSelection> {
         let mut registry = self.registry.lock()?;
-        registry.expire(Instant::now());
+        let now = Instant::now();
+        registry.expire(now);
+        let expires = now + lifetime;
         let Some(id) = registry.actions[&self.ticket].next() else {
             return Ok(InputSelection::Waiting);
         };
@@ -117,7 +150,10 @@ impl ActionDemands {
         let demand = &registry.actions[&self.ticket].demands[&id];
         let (input, flight) = (demand.input, demand.flight);
         let offer = if let Some(claim) = &registry.flights[&flight].claim {
-            debug_assert_eq!(claim.ticket, self.ticket);
+            ensure!(
+                claim.ticket == self.ticket,
+                "backfill index disagrees with claim owner"
+            );
             let offer = Arc::clone(&claim.offer);
             registry.renew(flight, expires);
             offer
@@ -152,10 +188,12 @@ impl ActionDemands {
     pub(super) fn claim(
         &self,
         input: InputDemand,
-        expires: Instant,
+        lifetime: Duration,
     ) -> Result<Option<ClaimedOffer>> {
         let mut registry = self.registry.lock()?;
-        registry.expire(Instant::now());
+        let now = Instant::now();
+        registry.expire(now);
+        let expires = now + lifetime;
         let Some(demand) = registry.actions[&self.ticket].demands.get(&input.blob.id) else {
             return Ok(None);
         };

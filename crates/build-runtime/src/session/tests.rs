@@ -3689,7 +3689,11 @@ fn cold_backfill_measurement(count: usize) -> Result<()> {
     let mut selection_elapsed = Duration::ZERO;
     for _ in 0..count {
         let start = Instant::now();
-        let InputPoll::Demand { input, offer } = run(service.wait_input(ticket, sender))? else {
+        let InputPoll::Demand { input, offer } = run(async {
+            tokio::time::timeout(Duration::from_secs(10), service.wait_input(ticket, sender))
+                .await?
+        })?
+        else {
             bail!("missing cold input offer");
         };
         selection_elapsed += start.elapsed();
@@ -3717,27 +3721,43 @@ fn cold_backfill_measurement(count: usize) -> Result<()> {
         run(service.wait_input(ticket, sender))?,
         InputPoll::Complete
     );
-    let (inspections, updates, flights, locks, subscriptions) = service.backfills.counts()?;
-    assert_eq!(flights, 0, "staging must reclaim flight metadata");
+    let stats = service.backfills.counts()?;
+    assert_eq!(
+        stats.active_flights, 0,
+        "staging must reclaim flight metadata"
+    );
     // Resource bounds are independent of the number of unserved blobs.
     assert!(
-        inspections <= 2 * count,
-        "{inspections} inspections for {count} blobs"
+        stats.inspections <= 2 * count,
+        "{} inspections for {count} blobs",
+        stats.inspections
     );
     assert!(
-        updates <= 5 * count,
-        "{updates} index updates for {count} blobs"
+        stats.index_updates <= 5 * count,
+        "{} index updates for {count} blobs",
+        stats.index_updates
     );
     assert!(
-        locks <= 10 * count + 10,
-        "{locks} registry acquisitions for {count} blobs"
+        stats.locks <= 10 * count + 10,
+        "{} registry acquisitions for {count} blobs",
+        stats.locks
     );
     assert!(
-        subscriptions <= count + 2,
-        "{subscriptions} subscriptions for {count} blobs"
+        stats.subscriptions <= count + 2,
+        "{} subscriptions for {count} blobs",
+        stats.subscriptions
+    );
+    assert_eq!(
+        stats.wait_cycles, 0,
+        "independently ready inputs must not wait"
     );
     eprintln!(
-        "cold input backfill: {count} blobs, {inspections} inspections, {updates} index updates, {locks} registry acquisitions, {subscriptions} subscriptions, offer observation {selection_elapsed:?}, full transfer {:?}",
+        "cold input backfill: {count} blobs, {} inspections, {} index updates, {} registry acquisitions, {} subscriptions, selection {:?}, offer observation {selection_elapsed:?}, full transfer {:?}",
+        stats.inspections,
+        stats.index_updates,
+        stats.locks,
+        stats.subscriptions,
+        stats.selection,
         start.elapsed()
     );
     service.fail(ticket, worker)?;
@@ -3868,7 +3888,7 @@ fn backfill_alternate_sources_cancellation_and_receivers_are_independent() -> Re
     service.input_received(tc, worker_c, blob)?;
     drop(pin);
     assert!(service.inputs_staged(c, worker_c)?);
-    assert_eq!(service.backfills.counts()?.2, 0);
+    assert_eq!(service.backfills.counts()?.active_flights, 0);
     service.fail(b, worker_b)?;
     service.fail(c, worker_c)?;
     Ok(())
@@ -3933,7 +3953,7 @@ fn backfill_wait_hands_off_expired_claim_without_periodic_reap() -> Result<()> {
     );
     service.fail(a, worker_a)?;
     service.fail(b, worker_b)?;
-    assert_eq!(service.backfills.counts()?.2, 0);
+    assert_eq!(service.backfills.counts()?.active_flights, 0);
     Ok(())
 }
 
@@ -4004,7 +4024,7 @@ fn backfill_delayed_offer_cannot_revive_concurrently_received_content() -> Resul
     service.inputs_staged(b, worker_b)?;
     assert_eq!(run(service.wait_input(a, sender_a))?, InputPoll::Complete);
     assert_eq!(run(service.wait_input(b, sender_b))?, InputPoll::Complete);
-    assert_eq!(service.backfills.counts()?.2, 0);
+    assert_eq!(service.backfills.counts()?.active_flights, 0);
     drop(pin);
     service.fail(a, worker_a)?;
     service.fail(b, worker_b)?;
