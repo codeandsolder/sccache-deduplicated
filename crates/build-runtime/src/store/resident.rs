@@ -33,7 +33,7 @@ impl ResidentInputs {
     }
 
     /// Exact initial distinct-content residency, before any input transfer.
-    #[must_use]
+    #[must_use = "the initial observation measures distinct-content residency"]
     pub const fn demand(&self) -> crate::analytics::InputResidency {
         self.demand
     }

@@ -141,11 +141,11 @@ impl NativeStore {
                 let write = self.inner.db.begin_write()?;
                 let mut retired = Vec::new();
                 for tree in valid {
-                    if claimed.contains(&Root::Tree(tree)) {
-                        if let Some(bytes) = Self::retire_tree(&write, tree)? {
-                            ensure!(bytes == 0, "redundant retention would unreference content");
-                            retired.push(UsageRoot::Tree(tree));
-                        }
+                    if claimed.contains(&Root::Tree(tree))
+                        && let Some(bytes) = Self::retire_tree(&write, tree)?
+                    {
+                        ensure!(bytes == 0, "redundant retention would unreference content");
+                        retired.push(UsageRoot::Tree(tree));
                     }
                 }
                 removed = retired.len();
@@ -159,6 +159,7 @@ impl NativeStore {
             sweep.cursor = next;
             sweep.completed = None;
         }
+        drop(sweep);
         Ok(removed)
     }
 }

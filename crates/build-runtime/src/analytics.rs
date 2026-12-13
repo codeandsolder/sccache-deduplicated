@@ -197,6 +197,7 @@ impl CacheDistribution {
         weight
     }
 
+    #[cfg(feature = "store")]
     pub(crate) fn record_demand(
         &mut self,
         mut weight: CacheWeight,

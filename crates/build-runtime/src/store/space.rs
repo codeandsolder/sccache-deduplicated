@@ -543,7 +543,6 @@ impl NativeStore {
             .target_available_bytes
             .max(policy.min_available_bytes.saturating_add(incoming.forecast));
         let mut collected = self.collect_garbage(policy.gc_batch)?;
-        let mut collection_failures = u64::try_from(collected.failed.len())?;
         let mut progress = collected.blobs != 0;
         let mut observe = || -> Result<(u64, u64, SpaceCharges)> {
             let charges = reservations()?;
@@ -587,21 +586,12 @@ impl NativeStore {
                     break;
                 }
                 start = end;
-                {
-                    evicted_roots += observations.len();
-                    for event in observations {
-                        observe_eviction(event);
-                    }
-                    progress = true;
-                    let gc = self.collect_garbage(policy.gc_batch)?;
-                    collected.blobs = collected.blobs.saturating_add(gc.blobs);
-                    collected.logical_bytes =
-                        collected.logical_bytes.saturating_add(gc.logical_bytes);
-                    collected.allocated_bytes =
-                        collected.allocated_bytes.saturating_add(gc.allocated_bytes);
-                    collection_failures =
-                        collection_failures.saturating_add(u64::try_from(gc.failed.len())?);
+                evicted_roots += observations.len();
+                for event in observations {
+                    observe_eviction(event);
                 }
+                progress = true;
+                collected.merge(self.collect_garbage(policy.gc_batch)?);
                 (free, resident, charges) = observe()?;
             }
         }
@@ -634,7 +624,7 @@ impl NativeStore {
             collected_blobs: collected.blobs,
             collected_logical_bytes: collected.logical_bytes,
             collected_allocated_bytes: collected.allocated_bytes,
-            collection_failures,
+            collection_failures: u64::try_from(collected.failed.len())?,
             minimum_satisfied: net_available >= policy.min_available_bytes
                 && projected_resident <= policy.resident_limit(),
             target_satisfied,

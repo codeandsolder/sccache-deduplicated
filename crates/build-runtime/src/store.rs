@@ -692,6 +692,15 @@ pub struct GarbageCollected {
     pub failed: Vec<ContentId>,
 }
 
+impl GarbageCollected {
+    fn merge(&mut self, other: Self) {
+        self.blobs = self.blobs.saturating_add(other.blobs);
+        self.logical_bytes = self.logical_bytes.saturating_add(other.logical_bytes);
+        self.allocated_bytes = self.allocated_bytes.saturating_add(other.allocated_bytes);
+        self.failed.extend(other.failed);
+    }
+}
+
 #[derive(Default)]
 struct Pins {
     actions: BTreeMap<ActionKey, usize>,
@@ -768,15 +777,12 @@ fn persist_usage(db: &Database, records: &[(space::UsageRoot, space::UsageRecord
         let mut usage = write.open_table(USAGE)?;
         let mut demand = write.open_table(BLOB_DEMAND)?;
         for (root, record) in records {
-            match root {
-                space::UsageRoot::Blob(id) => {
-                    let bytes = encoding().encode(&(record, record.demand_generation))?;
-                    demand.insert(&id.0, bytes.as_slice())?;
-                }
-                _ => {
-                    let bytes = encoding().encode(record)?;
-                    usage.insert(&root.key(), bytes.as_slice())?;
-                }
+            if let space::UsageRoot::Blob(id) = root {
+                let bytes = encoding().encode(&(record, record.demand_generation))?;
+                demand.insert(&id.0, bytes.as_slice())?;
+            } else {
+                let bytes = encoding().encode(record)?;
+                usage.insert(&root.key(), bytes.as_slice())?;
             }
         }
     }
@@ -1631,30 +1637,10 @@ impl Inner {
                 layouts.remove(&id)?;
                 attestations.remove(&id)?;
             }
-            let mut demand = write.open_table(BLOB_DEMAND)?;
-            // Pending GC and any interrupted older recovery have no
-            // surviving leases. Retire demand with the physical content.
-            let mut stale_demand = Vec::new();
-            for entry in demand.iter()? {
-                let (id, _) = entry?;
-                if blobs.get(id.value())?.is_none() {
-                    stale_demand.push(*id.value());
-                }
-            }
-            for id in stale_demand {
-                demand.remove(&id)?;
-            }
-            let mut birth = write.open_table(BLOB_BIRTH)?;
-            let mut stale_birth = Vec::new();
-            for entry in birth.iter()? {
-                let (id, _) = entry?;
-                if blobs.get(id.value())?.is_none() {
-                    stale_birth.push(*id.value());
-                }
-            }
-            for id in stale_birth {
-                birth.remove(&id)?;
-            }
+            // Pending GC and interrupted older recovery have no surviving
+            // leases. Retire demand and admission history with the content.
+            prune_blob_observations(&write, &blobs, BLOB_DEMAND)?;
+            prune_blob_observations(&write, &blobs, BLOB_BIRTH)?;
             let mut pending = write.open_table(PENDING_DELETIONS)?;
             pending.retain(|_, _| false)?;
             let mut accounting = write.open_table(ACCOUNTING)?;
@@ -1663,6 +1649,25 @@ impl Inner {
         write.commit()?;
         Ok(())
     }
+}
+
+fn prune_blob_observations<V: redb::Value + 'static>(
+    write: &redb::WriteTransaction,
+    live: &impl ReadableTable<&'static [u8; 32], u64>,
+    table: TableDefinition<'static, &'static [u8; 32], V>,
+) -> Result<()> {
+    let mut table = write.open_table(table)?;
+    let mut stale = Vec::new();
+    for entry in table.iter()? {
+        let (id, _) = entry?;
+        if live.get(id.value())?.is_none() {
+            stale.push(*id.value());
+        }
+    }
+    for id in stale {
+        table.remove(&id)?;
+    }
+    Ok(())
 }
 
 impl Drop for Inner {
