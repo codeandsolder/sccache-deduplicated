@@ -103,7 +103,7 @@ impl Process {
                 if role == "node" {
                     "info,sccache::server=debug,sccache::compiler=debug,sccache_build::discovery=debug,native_command_arguments=trace,native_placement_replay=trace,native_body_transfer=trace"
                 } else {
-                    "info,native_placement_replay=trace,native_body_transfer=trace"
+                    "info,native_placement_replay=trace,native_body_transfer=trace,native_runtime_observation=debug"
                 },
             )
             .env("RUST_BACKTRACE", "1")
@@ -5375,67 +5375,186 @@ int value;
     })
 }
 
-#[test]
-#[ignore = "requires Linux Bubblewrap, GCC and native distributed test fleet"]
-fn native_runtime_dependency_publication_and_replay() -> Result<()> {
-    direct_compiler_fixture(None, |fixture| {
-        let cwd = fixture.cwd;
-        let compiler = Path::new("/usr/bin/gcc");
-        fs::create_dir(cwd.join("first"))?;
-        fs::create_dir(cwd.join("second"))?;
-        let source = r#"
+fn log_since(path: &Path, offset: u64) -> Result<String> {
+    use std::io::{Read as _, Seek as _};
+    let mut log = File::open(path)?;
+    log.seek(std::io::SeekFrom::Start(offset))?;
+    let mut text = String::new();
+    log.read_to_string(&mut text)?;
+    Ok(text)
+}
+
+fn assert_runtime_attempts(path: &Path, offset: u64, attempts: usize) -> Result<()> {
+    let text = log_since(path, offset)?;
+    assert_eq!(
+        text.matches("observed compiler process completed").count(),
+        attempts,
+        "{text}"
+    );
+    assert_eq!(
+        text.lines()
+            .filter(|line| line.contains("dependency request ") && line.ends_with(": runtime"))
+            .count(),
+        attempts,
+        "{text}"
+    );
+    assert_eq!(
+        text.lines()
+            .filter(|line| line.contains("dependency request ") && line.ends_with(": preflight"))
+            .count(),
+        usize::from(attempts != 0),
+        "{text}"
+    );
+    Ok(())
+}
+
+fn runtime_dependency_replay_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let cwd = fixture.cwd;
+    let compiler = Path::new("/usr/bin/gcc");
+    fs::create_dir(cwd.join("first"))?;
+    fs::create_dir(cwd.join("second"))?;
+    let source = r#"
 void payload(void) {
     asm volatile (".pushsection .rodata\n.incbin \"blob%c0.bin\"\n.popsection" : : "i"(7));
 }
 "#;
-        fs::write(cwd.join("input.c"), source)?;
-        let args = ["-c", "input.c", "-o", "input.o", "-Wa,-I,first,-I,second"];
-        let object = cwd.join("input.o");
-        let later = cwd.join("second/blob7.bin");
-        let earlier = cwd.join("first/blob7.bin");
-        let run = |payload: &[u8]| -> Result<(String, String)> {
-            let report = action_report(&fixture.run(compiler, &args, None)?)?;
-            let bytes = fs::read(&object)?;
-            assert!(bytes.windows(payload.len()).any(|part| part == payload));
-            fs::remove_file(&object)?;
-            Ok(report)
-        };
-        fs::write(&later, b"later-original-payload")?;
-        let (initial, origin) = run(b"later-original-payload")?;
-        assert_eq!(origin, "worker");
-        assert_eq!(
-            run(b"later-original-payload")?,
-            (initial.clone(), "hit".into())
-        );
-        fs::write(&later, b"later-changed-payload")?;
-        let (modified, origin) = run(b"later-changed-payload")?;
-        assert_ne!(initial, modified);
-        assert_eq!(origin, "worker");
-        assert_eq!(
-            run(b"later-changed-payload")?,
-            (modified.clone(), "hit".into())
-        );
+    fs::write(cwd.join("input.c"), source)?;
+    let args = ["-c", "input.c", "-o", "input.o", "-Wa,-I,first,-I,second"];
+    let object = cwd.join("input.o");
+    let later = cwd.join("second/blob7.bin");
+    let earlier = cwd.join("first/blob7.bin");
+    let worker_log = fixture.root.join("server.log");
+    let origin_log = &fixture
+        .service
+        .process
+        .as_ref()
+        .context("missing origin process")?
+        .log;
+    let run = |payload: &[u8],
+               refresh: bool,
+               expected_attempts: Option<usize>|
+     -> Result<(String, String)> {
+        let before = fs::metadata(&worker_log)?.len();
+        let report = action_report(&fixture.run_configured(compiler, &args, None, |command| {
+            if refresh {
+                command.env("SCCACHE_RECACHE", "1");
+            }
+        })?)?;
+        if let Some(expected) = expected_attempts {
+            assert_runtime_attempts(&worker_log, before, expected)?;
+        }
+        let bytes = fs::read(&object)?;
+        assert!(bytes.windows(payload.len()).any(|part| part == payload));
+        fs::remove_file(&object)?;
+        Ok(report)
+    };
+    fs::write(&later, b"later-original-payload")?;
+    let (initial, origin) = run(b"later-original-payload", false, None)?;
+    assert_eq!(origin, "worker");
+    assert_eq!(
+        run(b"later-original-payload", false, Some(0))?,
+        (initial.clone(), "hit".into())
+    );
+    fs::write(&later, b"later-changed-payload")?;
+    let origin_before = fs::metadata(origin_log)?.len();
+    let (modified, origin) = run(b"later-changed-payload", false, Some(1))?;
+    let text = log_since(origin_log, origin_before)?;
+    assert!(
+        text.contains("verified runtime replay seeded cold execution"),
+        "{text}"
+    );
+    assert_ne!(initial, modified);
+    assert_eq!(origin, "worker");
+    assert_eq!(
+        run(b"later-changed-payload", false, Some(0))?,
+        (modified.clone(), "hit".into())
+    );
 
-        // Introducing an earlier search candidate must invalidate the receipt
-        // even though the previously selected file's contents have not changed.
-        fs::write(&earlier, b"earlier-shadowing-payload")?;
-        let (shadowed, origin) = run(b"earlier-shadowing-payload")?;
-        assert_ne!(modified, shadowed);
-        assert_eq!(origin, "worker");
-        assert_eq!(run(b"earlier-shadowing-payload")?, (shadowed, "hit".into()));
+    // Refresh remains an observed cold execution rather than a lookup hit.
+    let origin_before = fs::metadata(origin_log)?.len();
+    assert_eq!(
+        run(b"later-changed-payload", true, None)?,
+        (modified.clone(), "worker".into())
+    );
+    assert!(
+        !log_since(origin_log, origin_before)?
+            .contains("verified runtime replay seeded cold execution")
+    );
 
-        fs::remove_file(earlier)?;
-        fs::remove_file(later)?;
-        let missing = fixture.run_raw(compiler, &args, None, |_| {})?;
-        assert_eq!(
-            missing.status.code(),
-            Some(1),
-            "{}",
-            String::from_utf8_lossy(&missing.stderr)
-        );
-        assert!(!object.exists());
-        Ok(())
-    })
+    verify_concurrent_runtime_replay(fixture, &args, &later, &modified)?;
+
+    // Introducing an earlier search candidate must invalidate the receipt
+    // even though the previously selected file's contents have not changed.
+    fs::write(&earlier, b"earlier-shadowing-payload")?;
+    let (shadowed, origin) = run(b"earlier-shadowing-payload", false, None)?;
+    assert_ne!(modified, shadowed);
+    assert_eq!(origin, "worker");
+    assert_eq!(
+        run(b"earlier-shadowing-payload", false, Some(0))?,
+        (shadowed, "hit".into())
+    );
+
+    fs::remove_file(earlier)?;
+    fs::remove_file(later)?;
+    let missing = fixture.run_raw(compiler, &args, None, |_| {})?;
+    assert_eq!(
+        missing.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+    assert!(!object.exists());
+    Ok(())
+}
+
+fn verify_concurrent_runtime_replay(
+    fixture: &DirectCompilerFixture<'_>,
+    args: &[&str],
+    later: &Path,
+    modified: &str,
+) -> Result<()> {
+    // Concurrent origins must share one producer for a newly changed closure.
+    fs::write(later, b"later-concurrent-payload")?;
+    let worker_log = fixture.root.join("server.log");
+    let before = fs::metadata(&worker_log)?.len();
+    let compiler = Path::new("/usr/bin/gcc");
+    let object = fixture.cwd.join("input.o");
+    let (left, right) = thread::scope(|scope| -> Result<_> {
+        let left = scope.spawn(|| fixture.run(compiler, args, None));
+        let right = scope.spawn(|| {
+            fixture.run_configured(compiler, args, None, |command| {
+                command.env("SCCACHE_CONF", &fixture.service.caller_config);
+            })
+        });
+        Ok((
+            action_report(
+                &left
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("left compiler panicked"))??,
+            )?,
+            action_report(
+                &right
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("right compiler panicked"))??,
+            )?,
+        ))
+    })?;
+    assert_eq!(left.0, right.0);
+    assert_ne!(left.0, modified);
+    assert!(matches!(
+        (left.1.as_str(), right.1.as_str()),
+        ("hit", "worker") | ("worker", "hit")
+    ));
+    let bytes = fs::read(&object)?;
+    assert!(
+        bytes
+            .windows(b"later-concurrent-payload".len())
+            .any(|part| part == b"later-concurrent-payload")
+    );
+    fs::remove_file(&object)?;
+    assert_runtime_attempts(&worker_log, before, 1)?;
+
+    Ok(())
 }
 
 #[test]
@@ -5737,6 +5856,10 @@ fn native_driver_wrapper_contracts() -> Result<()> {
             (
                 "nonterminal script retains exact driver execution",
                 native_nonterminal_script_driver,
+            ),
+            (
+                "verified runtime closure exact misses",
+                runtime_dependency_replay_contract,
             ),
         ],
     )

@@ -66,6 +66,14 @@ impl<'a> DependencyExecution<'a> {
             sequence: u32::try_from(self.requests.len())?,
             request,
         };
+        log::debug!(target: "native_runtime_observation", "dependency request {}: {}", demand.sequence, match &demand.request {
+            DependencyRequest::Preflight(_) => "preflight",
+            DependencyRequest::Link(_) => "link",
+            DependencyRequest::LinkResponse(_) => "link_response",
+            DependencyRequest::Runtime(_) => "runtime",
+            DependencyRequest::EarlyArtifact(_) => "early_artifact",
+            DependencyRequest::Replay(_) => "replay",
+        });
         let resolution =
             crate::http_client::io_runtime()?.block_on(super::super::wait_for_worker_phase(
                 (self.deadline, self.check),
