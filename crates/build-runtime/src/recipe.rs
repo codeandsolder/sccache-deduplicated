@@ -622,6 +622,7 @@ impl PreparedNamespace {
     /// entries rewritten by cross-layer hardlink canonicalization.
     #[must_use]
     pub fn composition(&self) -> PreparedComposition {
+        log::trace!(target: "sccache_namespace", "reopen entries={} unbound={}", self.manifest.entries.len(), self.unbound.len());
         let mut manifest = self.manifest.clone();
         manifest.entries.extend(self.unbound.clone());
         PreparedComposition {
@@ -655,6 +656,7 @@ impl PreparedComposition {
             .map(|tree| (tree.id(), tree.manifest()))
             .collect();
         let (manifest, members) = recipe.compose_layers(&packages)?;
+        log::trace!(target: "sccache_namespace", "compose layers={} entries={}", recipe.layers.len(), manifest.entries.len());
         Ok(Self {
             recipe,
             manifest,
@@ -742,6 +744,7 @@ impl PreparedComposition {
             }
         }
         let (id, blobs) = self.manifest.identity_and_blobs()?;
+        log::trace!(target: "sccache_namespace", "verify namespace entries={} blobs={}", self.manifest.entries.len(), blobs.len());
         Ok(PreparedNamespace {
             root: crate::ExecutionRoot {
                 id,

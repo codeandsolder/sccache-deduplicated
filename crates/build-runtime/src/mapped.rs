@@ -1087,6 +1087,7 @@ impl PreparedTree {
         additional: impl IntoIterator<Item = (BlobRef, ReferenceBlobProvider)>,
     ) -> Result<Self> {
         let (id, blobs) = manifest.identity_and_blobs()?;
+        log::trace!(target: "sccache_namespace", "rebuild prepared source index entries={} blobs={}", manifest.entries.len(), blobs.len());
         let mut sources = ContentSources(
             blobs
                 .keys()

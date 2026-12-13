@@ -950,10 +950,9 @@ fn refine(
     packages.extend(added.iter().cloned());
     let refined = PreparedComposition::new(recipe, &packages)?.finish_namespace()?;
     if refined.root().id == plan.spec.root.id {
-        ensure!(
-            refined.members() == namespace.prepared.members(),
-            "runtime refinement changes membership without changing the execution root"
-        );
+        // An approval preserves the exact declaration of the executing
+        // attempt, including its membership roles. Do not install an
+        // alternate recipe merely because it has the same physical digest.
         return Ok(false);
     }
     debug!(

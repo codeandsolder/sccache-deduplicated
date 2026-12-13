@@ -1881,6 +1881,7 @@ impl CompilerPlan {
 
     fn runtime_namespace(&mut self) -> Result<Arc<RuntimeNamespace>> {
         if let Some(cached) = self.current_namespace() {
+            log::trace!(target: "sccache_namespace", "reuse verified declaration");
             return Ok(Arc::clone(&cached.namespace));
         }
         let prepared = PreparedComposition::new(self.spec.root.recipe.clone(), &self.inputs)?
@@ -5296,6 +5297,7 @@ mod tests {
         replay: &crate::build_runtime::wire::RuntimeReplay,
     ) -> Result<()> {
         use crate::build_runtime::wire::DependencyDecision;
+        let _ = env_logger::builder().is_test(true).try_init();
         runtime_dependencies::restore_seed(&mut plan, None, &replay.seed)?;
         let root = plan.spec.root.clone();
         let mut receipt = replay.receipt.clone();
