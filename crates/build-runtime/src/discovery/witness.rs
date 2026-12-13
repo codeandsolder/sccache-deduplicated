@@ -472,13 +472,26 @@ mod tests {
         let dangling = root.path().join("dangling");
         let missing = root.path().join("missing");
         let not_directory = file.join("child");
+        let listing = root.path().join("listing");
+        let same_size = root.path().join("same-size");
+        fs::create_dir(&listing)?;
+        fs::write(listing.join("one"), b"entry")?;
+        fs::write(&same_size, b"before")?;
         fs::write(&file, b"file")?;
         fs::write(&target, b"target")?;
         symlink(&target, &link)?;
         symlink(&missing, &dangling)?;
         // Mature all installed identities together before capturing them.
         std::thread::sleep(Duration::from_secs(3));
-        let paths = [&file, &link, &dangling, &missing, &not_directory];
+        let paths = [
+            &file,
+            &link,
+            &dangling,
+            &missing,
+            &not_directory,
+            &listing,
+            &same_size,
+        ];
         let observations = paths
             .iter()
             .map(|path| {
@@ -514,6 +527,14 @@ mod tests {
         assert!(!observations[2].is_current(&dangling));
         assert!(!observations[3].is_current(&missing));
         assert!(observations[4].is_current(&not_directory));
+        // Directory enumeration changes even though its entry count does not.
+        fs::rename(listing.join("one"), listing.join("two"))?;
+        assert!(!observations[5].is_current(&listing));
+        // Preserve size and mtime deliberately; ctime still invalidates it.
+        let modified = fs::metadata(&same_size)?.modified()?;
+        fs::write(&same_size, b"after!")?;
+        fs::File::open(&same_size)?.set_times(fs::FileTimes::new().set_modified(modified))?;
+        assert!(!observations[6].is_current(&same_size));
         Ok(())
     }
 

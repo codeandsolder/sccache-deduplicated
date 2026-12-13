@@ -695,22 +695,18 @@ impl ExecutionProjection {
                 && let Some(memo) = super::super::preparation::probe_memo()
                 && witness.validate_in(physical_cwd, control)?
             {
-                use crate::build_runtime::{ContentId, FileVersion};
+                use crate::build_runtime::ContentId;
                 let qualify = (|| -> Result<_> {
                     let versions = mapping.discovery_versions()?;
                     let tree = preparation.prepare_mapping(mapping.clone())?.id();
-                    let launcher = Path::new("/usr/bin/bwrap");
-                    let launcher_version = FileVersion::from(&std::fs::metadata(launcher)?);
-                    ensure!(launcher_version.is_mature(), "unsettled sandbox launcher");
-                    let launcher_content = ContentId::of(&std::fs::read(launcher)?);
+                    let launcher = projected_launcher_identity(preparation, physical_cwd)?;
                     let key = sccache_binary_codec::encoding().digest(
-                        b"c-projected-preprocessing-proof-v1",
+                        b"c-projected-preprocessing-proof-v2",
                         &(
                             before.id(),
                             tree,
                             &versions,
-                            launcher_version,
-                            launcher_content,
+                            launcher,
                             &command.executable,
                             &command.argv0,
                             &command.arguments,
@@ -719,15 +715,15 @@ impl ExecutionProjection {
                             ContentId::of(expected),
                         ),
                     )?;
-                    Ok((key, tree, versions, launcher_version))
+                    Ok((key, tree, versions, launcher))
                 })();
-                if let Ok((key, tree, versions, launcher_version)) = qualify {
+                if let Ok((key, tree, versions, launcher)) = qualify {
                     return memo.qualify_projection(key, |candidate| {
                         let current = || -> Result<bool> {
                             Ok(witness.validate_in(physical_cwd, control)?
                                 && mapping.discovery_versions()? == versions
-                                && FileVersion::from(&std::fs::metadata("/usr/bin/bwrap")?)
-                                    == launcher_version
+                                && projected_launcher_identity(preparation, physical_cwd)?
+                                    == launcher
                                 && preparation.prepare_mapping(mapping.clone())?.id() == tree)
                         };
                         if candidate && current().unwrap_or(false) {
@@ -755,6 +751,48 @@ impl ExecutionProjection {
         self.verified_tree = Some(verified);
         Ok(self)
     }
+}
+
+/// Qualify the exact sandbox launcher and its selected ELF implementation
+/// rather than assuming that a stable bwrap executable means stable code.
+/// The actual sandbox command clears the launcher environment.
+#[cfg(all(
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn projected_launcher_identity(
+    preparation: &super::super::native::NativePreparation,
+    cwd: &Path,
+) -> Result<crate::build_runtime::ContentId> {
+    use crate::build_runtime::{ContentId, FileVersion};
+    let launcher = Path::new("/usr/bin/bwrap");
+    let mut files = vec![launcher.to_owned()];
+    files.extend(super::super::dynamic_dependencies::selected_libraries(
+        launcher,
+        &[],
+        cwd,
+    )?);
+    let versions = || -> Result<Vec<_>> {
+        files
+            .iter()
+            .map(|path| {
+                let metadata = std::fs::metadata(path)?;
+                let version = FileVersion::from(&metadata);
+                ensure!(
+                    metadata.is_file() && version.is_mature(),
+                    "unsettled sandbox launcher input"
+                );
+                Ok(version)
+            })
+            .collect()
+    };
+    let before = versions()?;
+    let digests = preparation.installed_file_digests(&files)?;
+    ensure!(before == versions()?, "sandbox launcher inputs changed");
+    Ok(ContentId(sccache_binary_codec::encoding().digest(
+        b"c-projected-launcher-identity-v1",
+        &(&files, before, digests),
+    )?))
 }
 
 fn preprocessing_invocation(

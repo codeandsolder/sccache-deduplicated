@@ -255,7 +255,7 @@ pub use store::{
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 mod checkpoint;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
-pub use checkpoint::Checkpoint;
+pub use checkpoint::{CheckedReader, Checkpoint};
 #[cfg(all(target_os = "linux", feature = "store"))]
 mod execution;
 #[cfg(all(target_os = "linux", feature = "mapping"))]

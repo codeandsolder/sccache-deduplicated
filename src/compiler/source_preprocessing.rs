@@ -419,7 +419,7 @@ mod retained {
             policy: &Policy,
             control: &QueryControl<'_>,
         ) -> Result<Option<(Output, DiscoveryPaths)>> {
-            let mut proof: Proof = candidate.decode()?;
+            let mut proof: Proof = candidate.decode(&mut || control.check())?;
             if !self.current(&proof, policy, control)? {
                 return Ok(None);
             }

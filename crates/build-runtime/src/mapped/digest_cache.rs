@@ -714,10 +714,11 @@ pub struct InvocationDigests {
 impl InvocationDigests {
     const SCOPE: ContentId = ContentId([0; 32]);
 
-    /// Admit identities from an authenticated, validated tree observation
-    /// into this invocation only. Actual pinned descriptors must still
-    /// match the full mature version when consumed. Never import an
-    /// unverified artifact or a standalone path/mtime cache.
+    /// Admit authenticated tree identities into this invocation only.
+    ///
+    /// Actual pinned descriptors must still match the full mature version
+    /// when consumed. Never import an unverified artifact or a standalone
+    /// path/mtime cache.
     ///
     /// # Errors
     /// Conflicting identities or an inconsistent bounded memo.

@@ -850,7 +850,7 @@ mod tests {
             let Offer::Retained(Some(candidate)) = offer else {
                 anyhow::bail!("missing CAS artifact");
             };
-            let data: serde_bytes::ByteBuf = candidate.decode()?;
+            let data: serde_bytes::ByteBuf = candidate.decode(&mut || Ok(()))?;
             assert_eq!(data, payload);
             Ok(((), ArtifactUpdate::Keep))
         })?;

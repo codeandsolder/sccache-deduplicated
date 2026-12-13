@@ -52,7 +52,10 @@ pub struct Artifact {
 }
 
 impl Artifact {
-    pub fn decode<T: serde::de::DeserializeOwned>(self) -> Result<T> {
+    pub fn decode<T: serde::de::DeserializeOwned>(
+        self,
+        check: &mut crate::build_runtime::Checkpoint<'_>,
+    ) -> Result<T> {
         let reader = BlobReader::open(self.file, BlobEncoding::try_from(self.reference.encoding)?)?;
         ensure!(
             self.reference.blob.size <= LIMIT,
@@ -61,6 +64,7 @@ impl Artifact {
         // Interpret bounded bytes while hashing them, but release no decoded
         // observation until the entire exact logical identity is verified.
         self.reference.blob.verify_size(reader.len())?;
+        let reader = crate::build_runtime::CheckedReader::new(reader, check);
         crate::build_runtime::read_verified(reader, self.reference.blob, |reader| {
             Ok(sccache_binary_codec::encoding().decode_from(reader, self.reference.blob.size)?)
         })
@@ -203,7 +207,10 @@ mod tests {
         let manifest = NativeStore::blob_retention_manifest(artifact.reference.blob)?;
         store.evict_tree(manifest.id()?)?;
         assert!(load(&store, &candidate)?.is_none());
-        assert_eq!(artifact.decode::<serde_bytes::ByteBuf>()?, bytes);
+        assert_eq!(
+            artifact.decode::<serde_bytes::ByteBuf>(&mut || Ok(()))?,
+            bytes
+        );
         Ok(())
     }
 

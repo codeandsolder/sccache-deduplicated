@@ -2281,6 +2281,16 @@ impl Observations<'_> {
         {
             self.invalidate_witness();
         }
+        // A file-backed mapping of a dependency output could read its
+        // physical metadata/content or alter it without a captured write.
+        if number == libc::SYS_mmap
+            && arguments[3] & libc::MAP_ANONYMOUS as u64 == 0
+            && self
+                .output_descriptors
+                .contains_key(&(pid, SyscallArguments(arguments).descriptor(4)))
+        {
+            self.invalidate_witness();
+        }
         // A dup into an output descriptor can replace the stream even if
         // its source is not an output. It cannot be replayed as one truncation.
         #[cfg(target_arch = "x86_64")]
@@ -2804,6 +2814,26 @@ fn start_trace(
             &PathBuf::from(format!("/proc/{root}/exe")),
             &PathBuf::from(format!("/proc/{root}/cwd")),
         );
+    }
+    if observations.mode == DiscoveryMode::NormalizeAndWitness {
+        // Unlike the explicitly captured stdin and diagnostic streams, an
+        // inherited open description may contain bytes or offsets unrelated
+        // to any observed pathname. Do not retain such a query. Preserve
+        // the ordinary compiler execution and do not close caller FDs.
+        let stdio_only = fs::read_dir(format!("/proc/{root}/fd")).is_ok_and(|mut descriptors| {
+            descriptors.all(|entry| {
+                entry.is_ok_and(|entry| {
+                    entry
+                        .file_name()
+                        .to_str()
+                        .and_then(|name| name.parse::<u32>().ok())
+                        .is_some_and(|fd| fd <= 2)
+                })
+            })
+        });
+        if !stdio_only {
+            observations.invalidate_witness();
+        }
     }
     if observations.mode == DiscoveryMode::GuardedSelectExecutable {
         observations
@@ -4722,7 +4752,8 @@ fn verify_normalized_source_witness(compiler: &str) -> Result<()> {
     fs::write(&depfile, b"old dependency output")?;
     let excluded = BTreeSet::from([depfile.clone()]);
     std::thread::sleep(Duration::from_secs(4));
-    let run = |mode| {
+    let run = |mode, inherited: Option<&fs::File>| {
+        use std::os::{fd::AsRawFd as _, unix::process::CommandExt as _};
         let mut command = Command::new(compiler);
         command
             .current_dir(&cwd)
@@ -4744,11 +4775,24 @@ fn verify_normalized_source_witness(compiler: &str) -> Result<()> {
                 "source.o",
                 "source.c",
             ]);
+        if let Some(inherited) = inherited {
+            let fd = inherited.as_raw_fd();
+            // SAFETY: the source remains open through spawn; fcntl is
+            // async-signal-safe and creates a child-only inherited copy.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::fcntl(fd, libc::F_DUPFD, 100) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
         test_query(command, &private, &excluded, None, mode)
     };
-    let (ordinary, paths) = run(DiscoveryMode::NormalizeAndObserve)?;
+    let (ordinary, paths) = run(DiscoveryMode::NormalizeAndObserve, None)?;
     let expected_depfile = fs::read(&depfile)?;
-    let (combined, witnessed) = run(DiscoveryMode::NormalizeAndWitness)?;
+    let (combined, witnessed) = run(DiscoveryMode::NormalizeAndWitness, None)?;
     assert_eq!(
         witnessed.output_writes.get(&depfile),
         Some(&expected_depfile)
@@ -4773,9 +4817,20 @@ fn verify_normalized_source_witness(compiler: &str) -> Result<()> {
         witness.validate_in(&cwd, &control)?,
         "unchanged source witness rejected: {witness:?}"
     );
+    let inherited = fs::File::open(cwd.join("source.c"))?;
+    let (extra_fd, unproven) = run(DiscoveryMode::NormalizeAndWitness, Some(&inherited))?;
+    assert_eq!(extra_fd.status, ordinary.status);
+    assert_eq!(extra_fd.stdout, ordinary.stdout);
+    assert_eq!(extra_fd.stderr, ordinary.stderr);
+    assert!(
+        !unproven
+            .probe_witness
+            .context("missing inherited-FD witness")?
+            .viable()
+    );
     fs::write(first.join("value.h"), b"#define VALUE 456\n")?;
     assert!(!witness.validate_in(&cwd, &control)?);
-    let (shadowed, _) = run(DiscoveryMode::NormalizeAndWitness)?;
+    let (shadowed, _) = run(DiscoveryMode::NormalizeAndWitness, None)?;
     assert!(shadowed.status.success(), "{shadowed:?}");
     assert_ne!(shadowed.stdout, ordinary.stdout);
     Ok(())
