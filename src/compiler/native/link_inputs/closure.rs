@@ -1184,6 +1184,7 @@ pub(super) struct LinkClosure {
     pub directories: BTreeSet<PathBuf>,
     pub outputs: BTreeMap<PathBuf, OutputPresence>,
     pub primary_output: Option<PathBuf>,
+    pub executable: bool,
     /// Metadata parsed to establish output names or other execution
     /// contracts must be packaged from those exact bytes.
     pub snapshots: BTreeMap<PathBuf, Vec<u8>>,
@@ -1395,6 +1396,7 @@ impl LinkClosure {
             && self.plugins == other.plugins
             && self.directories == other.directories
             && self.outputs == other.outputs
+            && self.executable == other.executable
             && self.snapshots == other.snapshots
             && self.information_exit == other.information_exit
             && self.needed == other.needed
@@ -1590,6 +1592,7 @@ impl LinkClosure {
             sysroot: sysroot.map(|path| cwd.join(path)),
             closure: Self {
                 primary_output: Some(cwd.join(primary_output)),
+                executable: output == LinkOutput::Executable,
                 outputs,
                 information_exit,
                 paths,

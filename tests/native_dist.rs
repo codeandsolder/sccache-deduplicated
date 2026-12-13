@@ -5883,6 +5883,18 @@ fn native_staged_compound_lto_coordinates() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
+fn native_staged_cmake_scratch_links() -> Result<()> {
+    direct_compiler_stages(&[
+        ("GCC CMake scratch links", native_gcc_cmake_scratch_links),
+        (
+            "Clang CMake scratch links",
+            native_clang_cmake_scratch_links,
+        ),
+    ])
+}
+
+#[test]
 #[ignore = "requires Linux Bubblewrap, GCC, Clang, managed nightly and native distributed test fleet"]
 fn native_staged_driver_phases() -> Result<()> {
     direct_compiler_stages(&[
@@ -6759,6 +6771,71 @@ fn verify_compound_filename_contract(
             (key.clone(), if refresh { "worker" } else { "hit" }.into())
         );
         assert_eq!(actual, bytes);
+    }
+    Ok(())
+}
+
+fn native_gcc_cmake_scratch_links(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    verify_cmake_scratch_links(fixture, "gcc", &["-flto=1"])
+}
+
+fn native_clang_cmake_scratch_links(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    verify_cmake_scratch_links(fixture, "clang", &["-flto", "-fuse-ld=lld"])
+}
+
+fn verify_cmake_scratch_links(
+    fixture: &DirectCompilerFixture<'_>,
+    compiler: &str,
+    lto: &[&str],
+) -> Result<()> {
+    let compiler = PathBuf::from("/usr/bin").join(compiler);
+    let roots = ["First1", "Second", "Third3"].map(|suffix| {
+        fixture
+            .cwd
+            .join(format!("CMakeFiles/CMakeScratch/TryCompile-{suffix}"))
+    });
+    let names = ["cmTC_a2b45", "cmTC_ef9c2", "cmTC_903ad"];
+    for root in &roots {
+        fs::create_dir_all(root.join("nested"))?;
+        fs::write(
+            root.join("CMakeLists.txt"),
+            "cmake_minimum_required(VERSION 3.20)\nproject(probe C)\n",
+        )?;
+        fs::write(
+            root.join("main.c"),
+            "#include <string.h>\nextern int value(void); int main(void) { return value() + (strcmp(__FILE__, __builtin_FILE()) != 0); }\n",
+        )?;
+        fs::write(root.join("value.c"), "int value(void) { return 42; }\n")?;
+    }
+    for flags in [&[][..], lto] {
+        let mut baseline = None;
+        for (index, (root, name)) in roots.iter().zip(names).enumerate() {
+            let cwd = root.join("nested");
+            let mut args = vec!["-g", "-O2"];
+            args.extend_from_slice(flags);
+            let mapping = format!("-ffile-prefix-map={}=/probe", root.display());
+            let source = root.join("main.c");
+            let source = source.to_str().context("non-UTF8 fixture source")?;
+            args.extend([mapping.as_str(), source, "../value.c", "-o", name]);
+            let (key, origin) =
+                action_report(&fixture.run_configured(&compiler, &args, None, |command| {
+                    command.current_dir(&cwd);
+                    if index == 2 {
+                        command.env("SCCACHE_RECACHE", "1");
+                    }
+                })?)?;
+            let executable = cwd.join(name);
+            assert_eq!(Command::new(&executable).status()?.code(), Some(42));
+            let bytes = fs::read(executable)?;
+            if let Some((expected_key, expected_bytes)) = &baseline {
+                assert_eq!(&key, expected_key);
+                assert_eq!(&bytes, expected_bytes);
+                assert_eq!(origin, if index == 1 { "hit" } else { "worker" });
+            } else {
+                assert_eq!(origin, "worker");
+                baseline = Some((key, bytes));
+            }
+        }
     }
     Ok(())
 }

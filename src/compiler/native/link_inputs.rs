@@ -445,33 +445,50 @@ fn execution_environment(
     environment
 }
 
-/// A pure ordinary ELF link does not encode the output filename.
-/// Compound codegen (including LTO) and auxiliary reports may do so.
+/// A pure ELF link has an independent output name. Compound source
+/// compilation can use that same contract after its frontend and complete
+/// input closure have been qualified. Exclude side artifacts and shared or
+/// relocatable compound outputs, whose naming contracts may differ.
 fn independent_output_arguments(
     driver: &driver::DriverPlan,
     closure: &closure::LinkClosure,
     capture: &super::link_capture::CapturedInvocation,
     ordinary_inputs: &impl Fn() -> bool,
+    compound: Option<(&compile::ProjectedSource, &Path)>,
 ) -> Option<Vec<OsString>> {
-    if driver.native_elf_linker
-        && driver.links
-        && !closure.information_exit
-        && closure.outputs.len() == 1
-        && !closure
+    if !driver.native_elf_linker
+        || !driver.links
+        || closure.information_exit
+        || closure.outputs.len() != 1
+        || closure
             .outputs
             .keys()
             .any(|path| closure.files.contains(path))
-        && driver.compilation.tools.is_empty()
+        || !driver.compilation.outputs.is_empty()
+        || !driver.compilation.auxiliary.files.is_empty()
+        || !driver.compilation.auxiliary.generated_dirs.is_empty()
+        || driver.compilation.auxiliary.fresh
+        || !ordinary_inputs()
+    {
+        return None;
+    }
+    let (output, _) = closure.outputs.first_key_value()?;
+    if let Some((source, root)) = compound {
+        if !closure.executable {
+            return None;
+        }
+        // Verify the typed original output before considering the projected
+        // arguments. The driver's selected output may be forwarded or
+        // overridden independently of its ordinary -o operand.
+        relocation::independent_output_arguments(&capture.arguments, &capture.cwd, output)?;
+        let cwd = Path::new(relocation::LOGICAL_ROOT).join(capture.cwd.strip_prefix(root).ok()?);
+        let output = Path::new(relocation::LOGICAL_ROOT).join(output.strip_prefix(root).ok()?);
+        relocation::independent_output_arguments(&source.arguments, &cwd, &output)
+    } else if driver.compilation.tools.is_empty()
         && driver.compilation.generated.is_empty()
         && driver.compilation.inputs.is_empty()
-        && driver.compilation.outputs.is_empty()
-        && driver.compilation.auxiliary.files.is_empty()
-        && ordinary_inputs()
     {
-        closure
-            .outputs
-            .first_key_value()
-            .and_then(|(output, _)| relocation::independent_output_arguments(capture, output))
+        relocation::independent_output_arguments(&capture.arguments, &capture.cwd, output)
     } else {
         None
     }
@@ -1487,8 +1504,14 @@ impl LinkInputs {
         let generated = |path: &Path| {
             generated_paths.contains(path) || driver.compilation.generated.contains(path)
         };
-        let independent_output_arguments = relative_root.as_ref().and_then(|_| {
-            independent_output_arguments(&driver, &closure, capture, &ordinary_inputs)
+        let independent_output_arguments = relative_root.as_deref().and_then(|root| {
+            independent_output_arguments(
+                &driver,
+                &closure,
+                capture,
+                &ordinary_inputs,
+                compound.as_ref().map(|source| (source, root)),
+            )
         });
         let mut inputs = self.package_builder();
         if compound.is_some() {
@@ -1541,8 +1564,8 @@ impl LinkInputs {
             ),
             linker_companions,
             links: driver.links,
+            independent_output_arguments: relative_root.as_ref().and(independent_output_arguments),
             relative_root,
-            independent_output_arguments,
             metadata_projection,
             archive_projection,
             environment,

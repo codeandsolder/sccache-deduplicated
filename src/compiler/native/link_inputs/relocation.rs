@@ -137,18 +137,19 @@ pub(super) fn project_driver_link_operands(
 /// Keep the typed operand in separated form for output projection; a
 /// forwarded linker operand with the same spelling is not a driver output.
 pub(super) fn independent_output_arguments(
-    capture: &CapturedInvocation,
+    arguments: &[OsString],
+    cwd: &Path,
     output: &Path,
 ) -> Option<Vec<OsString>> {
     use crate::compiler::args::ArgDisposition;
-    let mut parsed = ArgsIter::new(capture.arguments.iter().cloned(), (gcc::ARGS, clang::ARGS))
+    let mut parsed = ArgsIter::new(arguments.iter().cloned(), (gcc::ARGS, clang::ARGS))
         .with_double_dashes()
         .collect::<Result<Vec<_>, _>>()
         .ok()?;
     let mut selected = false;
     for arg in &mut parsed {
         if let Argument::WithValue("-o", ArgData::Output(path), disposition) = arg {
-            if selected || capture.cwd.join(&*path) != output {
+            if selected || cwd.join(&*path) != output {
                 return None;
             }
             *disposition = ArgDisposition::Separated;

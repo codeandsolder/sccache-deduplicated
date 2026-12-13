@@ -292,6 +292,7 @@ impl Compilation for LinkCompilation {
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
         replay.relative_root = None;
+        replay.independent_output = false;
         replay.compound_replay = None;
         Some((Box::new(replay), None))
     }
