@@ -144,6 +144,15 @@ impl NamedTargetSpec {
         let Some(dir) = &self.search_dir else {
             return true;
         };
+        let search = cwd.join(dir);
+        // Literal search paths are materialized with their exact symlinks,
+        // including targets reached through a parent traversal.
+        if paths.literal_input_is_visible(&search)
+            && paths.literal_input_is_visible(&self.path)
+            && (!dir.is_relative() || paths.literal_input_is_visible(cwd))
+        {
+            return true;
+        }
         let Some(physical_dir) = physical_operand(cwd, dir) else {
             return false;
         };
@@ -165,6 +174,26 @@ impl NamedTargetSpec {
         };
         super::canonical_paths::logical_absolute_path(&logical_dir.join(relative)).as_ref()
             == Some(&paths.to_canonical(&physical_file))
+    }
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    pub(super) fn constrain_layout(
+        &self,
+        paths: &mut CanonicalRustPaths,
+        cwd: &Path,
+        observed: &HashSet<OsString>,
+    ) -> bool {
+        if self.canonical_visible(paths, cwd, observed) {
+            return true;
+        }
+        let Some(dir) = &self.search_dir else {
+            return false;
+        };
+        let search = cwd.join(dir);
+        paths.preserve_literal_namespaces(
+            [self.path.as_path(), search.as_path()]
+                .into_iter()
+                .chain(dir.is_relative().then_some(cwd)),
+        ) && self.canonical_visible(paths, cwd, observed)
     }
 }
 

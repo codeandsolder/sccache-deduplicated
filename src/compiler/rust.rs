@@ -1744,6 +1744,39 @@ fn thin_archive_members_visible(
     })
 }
 
+/// Retain the namespace needed by the archive format, independently of
+/// source and output roots. Absolute member names do not constrain the
+/// archive's own location; relative names constrain both endpoints.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+fn constrain_thin_archive_layout(
+    archive: &Path,
+    identity: &ArchiveIdentity,
+    paths: &mut CanonicalRustPaths,
+) -> bool {
+    if thin_archive_members_visible(archive, identity, paths) {
+        return true;
+    }
+    let members = &identity.external_members;
+    if !paths.preserve_literal_namespaces(
+        members
+            .iter()
+            .filter(|member| member.name.is_absolute())
+            .map(|member| member.path.as_path()),
+    ) {
+        return false;
+    }
+    if thin_archive_members_visible(archive, identity, paths) {
+        return true;
+    }
+    paths.preserve_literal_namespaces(
+        std::iter::once(archive).chain(members.iter().map(|member| member.path.as_path())),
+    ) && (thin_archive_members_visible(archive, identity, paths)
+        || paths.literal_input_is_visible(archive)
+            && members
+                .iter()
+                .all(|member| paths.literal_input_is_visible(&member.path)))
+}
+
 fn compilation_target(arguments: &[Argument<ArgData>], host: &str, cwd: &Path) -> Result<String> {
     for arg in arguments.iter().rev() {
         match arg.get_data() {
@@ -3870,11 +3903,12 @@ where
             }
         }
         if dlltool_unresolved
-            || canonical_paths.as_ref().is_some_and(|canonical| {
-                dlltool_plan
-                    .as_ref()
-                    .is_some_and(|plan| !plan.canonical_visible(canonical))
-            })
+            || !native_discovery
+                && canonical_paths.as_ref().is_some_and(|canonical| {
+                    dlltool_plan
+                        .as_ref()
+                        .is_some_and(|plan| !plan.canonical_visible(canonical))
+                })
         {
             canonical_paths = None;
         }
@@ -4499,12 +4533,14 @@ where
                     .map(|member| member.path.clone())
             })
             .collect::<Vec<_>>();
-        if canonical_paths.as_ref().is_some_and(|canonical| {
-            abs_staticlibs
-                .iter()
-                .zip(&staticlib_hashes)
-                .any(|(path, archive)| !thin_archive_members_visible(path, archive, canonical))
-        }) {
+        if !native_discovery
+            && canonical_paths.as_ref().is_some_and(|canonical| {
+                abs_staticlibs
+                    .iter()
+                    .zip(&staticlib_hashes)
+                    .any(|(path, archive)| !thin_archive_members_visible(path, archive, canonical))
+            })
+        {
             debug!("Thin archive member paths require physical input layout");
             canonical_paths = None;
         }
@@ -4557,32 +4593,75 @@ where
             extern_hashes
         };
 
-        // Source-observed workspace or external policy paths must remain
-        // physical without making independent output leases path-sensitive.
+        // All constraints only remove relocation roots or add literal
+        // placements. Re-evaluate the independent consumers until the same
+        // namespace satisfies all of them, before projecting Cargo metadata.
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        if native_discovery
-            && let Some(paths) = canonical_paths.as_mut()
-            && !paths.preserve_observed_environment_roots(&env_vars, &env_dep_names)
-        {
-            canonical_paths = None;
-        }
-        #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        if native_discovery
-            && let Some(paths) = canonical_paths.as_mut()
-            && !paths.preserve_alias_namespaces(
-                source_files
+        let constraint_inputs = source_files
+            .iter()
+            .chain(&observed_dirs)
+            .chain(&abs_externs)
+            .chain(&abs_staticlibs)
+            .chain(&archive_lookup_paths)
+            .chain(&archive_members)
+            .chain(&target_json_files)
+            .chain(std::iter::once(&cwd))
+            .chain(canonical_output_dir.iter())
+            .chain(
+                self.parsed_args
+                    .crate_link_paths
                     .iter()
-                    .chain(&observed_dirs)
-                    .chain(&abs_externs)
-                    .chain(&abs_staticlibs)
-                    .chain(&archive_lookup_paths)
-                    .chain(&archive_members)
-                    .chain(&target_json_files)
-                    .chain(std::iter::once(&cwd))
-                    .chain(canonical_output_dir.iter())
-                    .chain(self.parsed_args.crate_link_paths.iter())
-                    .map(PathBuf::as_path),
+                    .filter(|path| path.is_dir()),
             )
+            .chain(&workspace_inputs.presence_paths)
+            .chain(&workspace_inputs.directories)
+            .chain(clippy_policy.iter().flat_map(|policy| &policy.directories))
+            .map(PathBuf::as_path)
+            .collect::<Vec<_>>();
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let constrain_layout = |paths: &mut CanonicalRustPaths| {
+            loop {
+                let previous = paths.clone();
+                if let Some(invocation) = &clippy_invocation {
+                    paths.constrain_opaque_arguments(
+                        invocation
+                            .arguments()
+                            .iter()
+                            .chain(&clippy_response_arguments)
+                            .map(OsString::as_os_str),
+                    );
+                }
+                if !paths.constrain_observed_environment(&env_vars, &env_dep_names, &cwd)
+                    || !operands::constrain_layout(&effective_arguments, paths, &cwd)
+                    || !paths.preserve_literal_input_paths(constraint_inputs.iter().copied())
+                    || !paths.preserve_alias_namespaces(constraint_inputs.iter().copied())
+                    || !abs_staticlibs
+                        .iter()
+                        .zip(&staticlib_hashes)
+                        .all(|(archive, identity)| {
+                            constrain_thin_archive_layout(archive, identity, paths)
+                        })
+                    || clippy_policy
+                        .as_ref()
+                        .is_some_and(|policy| !policy.constrain_layout(paths))
+                    || dlltool_plan
+                        .as_ref()
+                        .is_some_and(|plan| !plan.constrain_layout(paths))
+                    || named_target
+                        .as_ref()
+                        .is_some_and(|spec| !spec.constrain_layout(paths, &cwd, &env_dep_names))
+                {
+                    return false;
+                }
+                if *paths == previous {
+                    return true;
+                }
+            }
+        };
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        if native_discovery
+            && let Some(paths) = canonical_paths.as_mut()
+            && !constrain_layout(paths)
         {
             canonical_paths = None;
         }
@@ -4615,9 +4694,9 @@ where
             })
             .ok();
             if verified.is_none()
-                && !paths.preserve_workspace_namespace(
+                && !(paths.preserve_workspace_namespace(
                     std::iter::once(cwd.as_path()).chain(workspace_inputs.physical_paths()),
-                )
+                ) && constrain_layout(paths))
             {
                 canonical_paths = None;
             }
@@ -4634,33 +4713,15 @@ where
         } else {
             observed_dirs.extend(workspace_inputs.directories.iter().cloned());
         }
-        if canonical_paths.as_ref().is_some_and(|paths| {
-            clippy_policy
-                .as_ref()
-                .is_some_and(|policy| !policy.canonical_visible(paths))
-                || dlltool_plan
+        if !native_discovery
+            && canonical_paths.as_ref().is_some_and(|paths| {
+                clippy_policy
                     .as_ref()
-                    .is_some_and(|plan| !plan.canonical_visible(paths))
-        }) {
-            canonical_paths = None;
-        }
-
-        #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        if native_discovery
-            && let Some(paths) = canonical_paths.as_mut()
-            && !paths.preserve_literal_input_paths(
-                source_files
-                    .iter()
-                    .chain(&observed_dirs)
-                    .chain(&abs_externs)
-                    .chain(&abs_staticlibs)
-                    .chain(&archive_lookup_paths)
-                    .chain(&archive_members)
-                    .chain(&target_json_files)
-                    .chain(std::iter::once(&cwd))
-                    .chain(canonical_output_dir.iter())
-                    .map(PathBuf::as_path),
-            )
+                    .is_some_and(|policy| !policy.canonical_visible(paths))
+                    || dlltool_plan
+                        .as_ref()
+                        .is_some_and(|plan| !plan.canonical_visible(paths))
+            })
         {
             canonical_paths = None;
         }
@@ -4705,14 +4766,6 @@ where
                 &env_dep_names,
                 named_target.as_ref(),
             );
-            if canonical_paths.as_ref().is_some_and(|paths| {
-                named_target
-                    .as_ref()
-                    .is_some_and(|spec| !spec.canonical_visible(paths, &cwd, &env_dep_names))
-            }) {
-                debug!("Named Rust target search requires physical input layout");
-                canonical_paths = None;
-            }
         }
         let observes_relocated_environment = canonical_paths.as_ref().is_some_and(|canonical| {
             let mapped = canonical.env_to_canonical(&env_vars);
@@ -4735,7 +4788,7 @@ where
                     .chain(&clippy_response_arguments)
                     .any(|argument| paths.normalize_os_value(argument) != *argument)
             });
-        if observes_relocated_environment || clippy_has_physical_operands {
+        if !native_discovery && (observes_relocated_environment || clippy_has_physical_operands) {
             // An observed absolute path is program data, and may also be used
             // by include!/include_str! during compilation. Preserve both the
             // value and the input layout rather than rewriting the value or

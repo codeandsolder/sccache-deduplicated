@@ -108,6 +108,19 @@ impl ClippyPolicy {
             })
     }
 
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    pub(super) fn constrain_layout(&self, paths: &mut CanonicalRustPaths) -> bool {
+        self.canonical_visible(paths)
+            || paths.preserve_literal_namespaces(
+                std::iter::once(self.start.as_path()).chain(
+                    self.files
+                        .iter()
+                        .chain(&self.directories)
+                        .map(PathBuf::as_path),
+                ),
+            ) && self.canonical_visible(paths)
+    }
+
     pub(super) fn hash_identity(
         &self,
         digest: &mut CompilerKeyHasher,
