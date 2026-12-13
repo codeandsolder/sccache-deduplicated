@@ -5342,6 +5342,8 @@ pub fn value() -> u32 { 42 }
             "probe.rs",
         ];
         let compile = |expected: &[u8], refresh: bool| -> Result<(String, String)> {
+            let scheduler_offset = fs::metadata(fixture.root.join("scheduler.log"))?.len();
+            let worker_offset = fs::metadata(fixture.root.join("server.log"))?.len();
             let output = fixture.run_configured(&fixture.rustc, &args, None, |command| {
                 if refresh {
                     command.env("SCCACHE_RECACHE", "1");
@@ -5354,7 +5356,11 @@ pub fn value() -> u32 { 42 }
                     .any(|part| part == expected)
             );
             fs::remove_file(artifact)?;
-            action_report(&output)
+            let report = action_report(&output)?;
+            if report.1 == "worker" {
+                assert_verified_continuation_work(fixture.root, scheduler_offset, worker_offset)?;
+            }
+            Ok(report)
         };
         let (key, origin) = compile(b"rust-global-asm-original", false)?;
         assert_eq!(origin, "worker");
@@ -5452,6 +5458,58 @@ fn log_since(path: &Path, offset: u64) -> Result<String> {
     Ok(text)
 }
 
+// These are real operation traces, not a reconstruction from decision types.
+fn assert_verified_continuation_work(
+    root: &Path,
+    scheduler_offset: u64,
+    worker_offset: u64,
+) -> Result<()> {
+    let scheduler = log_since(&root.join("scheduler.log"), scheduler_offset)?;
+    let worker = log_since(&root.join("server.log"), worker_offset)?;
+    let mut verified = 0;
+    for segment in scheduler.split("scheduler dependency resolution ").skip(1) {
+        if segment
+            .lines()
+            .next()
+            .is_some_and(|line| line.ends_with(": verified"))
+        {
+            verified += 1;
+            assert_eq!(
+                segment
+                    .matches("scheduler continuation root composition")
+                    .count(),
+                0,
+                "{segment}"
+            );
+            assert_eq!(
+                segment
+                    .matches("scheduler continuation root identity and blob closure")
+                    .count(),
+                0,
+                "{segment}"
+            );
+        }
+    }
+    assert!(
+        verified > 0,
+        "missing verified scheduler decision: {scheduler}"
+    );
+    let mut worker_verified = 0;
+    for segment in worker.split("worker verified continuation begin").skip(1) {
+        let (operations, _) = segment
+            .split_once("worker verified continuation end")
+            .context("worker verified continuation did not finish")?;
+        assert_eq!(
+            operations.matches("worker inputs staged RPC").count(),
+            0,
+            "{operations}"
+        );
+        worker_verified += 1;
+    }
+    assert_eq!(worker_verified, verified, "{worker}");
+    Ok(())
+}
+
 fn assert_runtime_attempts(path: &Path, offset: u64, attempts: usize) -> Result<()> {
     let text = log_since(path, offset)?;
     assert_eq!(
@@ -5503,11 +5561,15 @@ void payload(void) {
                expected_attempts: Option<usize>|
      -> Result<(String, String)> {
         let before = fs::metadata(&worker_log)?.len();
+        let scheduler_offset = fs::metadata(fixture.root.join("scheduler.log"))?.len();
         let report = action_report(&fixture.run_configured(compiler, &args, None, |command| {
             if refresh {
                 command.env("SCCACHE_RECACHE", "1");
             }
         })?)?;
+        if report.1 == "worker" {
+            assert_verified_continuation_work(fixture.root, scheduler_offset, before)?;
+        }
         if let Some(expected) = expected_attempts {
             assert_runtime_attempts(&worker_log, before, expected)?;
         }

@@ -756,6 +756,7 @@ impl NativeCacheClient {
         check: &LeaseCheck<'_>,
     ) -> Result<bool> {
         super::retry_staging_control((deadline, check), self.timeout, |timeout| {
+            log::debug!(target: "native_runtime_observation", "worker inputs staged RPC");
             self.lifecycle_control(super::ActionLifecycle::InputsStaged(ticket), timeout)
         })
         .await
