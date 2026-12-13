@@ -81,6 +81,51 @@ impl Invocation {
         self.arguments.as_slice()
     }
 
+    /// Lower driver-only environment to a representative of the effective
+    /// invocation. Explicit source observations retain their original
+    /// value or absence. An opaque frontend must retain the entire input.
+    pub(super) fn normalize_environment(
+        &self,
+        environment: &mut Vec<(OsString, OsString)>,
+        observed: &std::collections::HashSet<OsString>,
+    ) {
+        // If the program observes CLIPPY_ARGS, it also fixes the driver's
+        // interpretation of --no-deps and the primary-package selector.
+        if !observed.contains(OsStr::new("CLIPPY_ARGS")) {
+            environment.retain(|(name, _)| name != "CLIPPY_ARGS");
+            let flags = match self.mode {
+                Mode::Rustc => None,
+                Mode::Disabled => Some("--no-deps".to_owned()),
+                Mode::Enabled => Some(
+                    self.arguments[..self.arguments.len() - 2]
+                        .iter()
+                        .map(|argument| argument.to_string_lossy())
+                        .collect::<Vec<_>>()
+                        .join("__CLIPPY_HACKERY__"),
+                ),
+            };
+            if let Some(flags) = flags {
+                environment.push(("CLIPPY_ARGS".into(), flags.into()));
+            }
+            if !observed.contains(OsStr::new("CARGO_PRIMARY_PACKAGE")) {
+                environment.retain(|(name, _)| name != "CARGO_PRIMARY_PACKAGE");
+            }
+        }
+        if !self.enabled() {
+            environment.retain(|(name, _)| {
+                observed.contains(name)
+                    || !matches!(
+                        name.to_str(),
+                        Some(
+                            "CLIPPY_CONF_DIR"
+                                | "CLIPPY_DISABLE_DOCS_LINKS"
+                                | "CARGO_PKG_RUST_VERSION"
+                        )
+                    )
+            });
+        }
+    }
+
     /// The driver's passthrough mode uses the same rustc frontend without
     /// inserting the driver's artificial Cargo environment dependencies.
     pub(super) fn source_probe(&self, arguments: &mut Vec<OsString>) {
@@ -256,6 +301,48 @@ mod tests {
         let mut driver = original.clone();
         invocation.separate_environment(&mut driver, &[], true);
         assert_eq!(driver, original);
+    }
+
+    #[test]
+    fn driver_environment_normalization_preserves_mode_and_observed_values() {
+        use std::collections::HashSet;
+        for args in [
+            vec![],
+            vec![OsString::from("--cap-lints=allow")],
+            vec![OsString::from("--rustc")],
+        ] {
+            for primary in [false, true] {
+                for flags in ["--no-deps__CLIPPY_HACKERY__-Dwarnings", "-Dwarnings", ""] {
+                    let mut original = vec![
+                        ("CLIPPY_ARGS".into(), flags.into()),
+                        ("CLIPPY_CONF_DIR".into(), "/policy".into()),
+                        ("CARGO_PKG_RUST_VERSION".into(), "1.90".into()),
+                    ];
+                    if primary {
+                        original.push(("CARGO_PRIMARY_PACKAGE".into(), "1".into()));
+                    }
+                    let invocation = Invocation::new(&args, &original);
+                    for observed in [
+                        HashSet::new(),
+                        HashSet::from(["CLIPPY_ARGS".into()]),
+                        HashSet::from(["CARGO_PRIMARY_PACKAGE".into()]),
+                        HashSet::from(["CLIPPY_CONF_DIR".into()]),
+                    ] {
+                        let mut normalized = original.clone();
+                        invocation.normalize_environment(&mut normalized, &observed);
+                        let actual = Invocation::new(&args, &normalized);
+                        assert!(actual.mode == invocation.mode);
+                        assert_eq!(actual.arguments(), invocation.arguments());
+                        for name in observed {
+                            let lookup = |env: &[(OsString, OsString)]| {
+                                env.iter().find(|(key, _)| *key == name).cloned()
+                            };
+                            assert_eq!(lookup(&original), lookup(&normalized));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

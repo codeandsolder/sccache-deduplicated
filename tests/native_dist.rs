@@ -10997,6 +10997,17 @@ fn verify_disabled_clippy_observations(
     let ((repeated, source), _, _) = clippy_env_probe(fixture, second_flags, true, policy)?;
     assert_eq!(source, "hit");
     assert_eq!(primary, repeated);
+    // The enabled driver's effective flag list is identical even without
+    // the primary-package switch or the redundant empty flag component.
+    let ((equivalent, source), same, _) = clippy_env_probe(
+        fixture,
+        "-Dclippy::unwrap_used__CLIPPY_HACKERY__",
+        false,
+        policy,
+    )?;
+    assert_eq!(source, "hit");
+    assert_eq!(primary, equivalent);
+    assert_eq!(enabled, same);
 
     fs::write(
         fixture.cwd.join("probe.rs"),
