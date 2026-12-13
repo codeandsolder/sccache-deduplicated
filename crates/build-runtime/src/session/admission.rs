@@ -896,9 +896,8 @@ fn pending_action(
         inputs,
         prepared_placement,
         inputs_staged: false,
-        demands: BTreeMap::new(),
+        demands: None,
         unavailable: BTreeSet::new(),
-        origin: Arc::new(()),
         result: None,
         early: super::early::EarlyPublications::default(),
     }))
