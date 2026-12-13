@@ -200,39 +200,11 @@ impl RemoteOwnerGroup {
             runtime,
             release_on_drop: AtomicBool::new(true),
         });
-        let sent = Instant::now();
-        match owner
-            .transport
-            .request(
-                worker,
-                OwnerLeaseRequest::Acquire {
-                    group: owner.ticket,
-                    create: true,
-                    object: M::object(Arc::clone(&manifest.manifest), manifest.id),
-                },
-            )
-            .await?
-        {
-            OwnerLeaseReply::Acquired(renewal) => {
-                let window = LeaseWindow::new(sent, renewal.valid_for)?;
-                ensure!(window.live(Instant::now()), OwnerLeaseError::Expired);
-                *owner
-                    .window
-                    .lock()
-                    .map_err(|_| anyhow!("worker owner lease poisoned"))? = Some(window);
-                owner.runtime.spawn(Self::maintain(Arc::downgrade(&owner)));
-                Ok(Some(RemoteLease { owner, manifest }))
-            }
-            OwnerLeaseReply::Unavailable => {
-                owner.release_on_drop.store(false, Ordering::Relaxed);
-                Ok(None)
-            }
-            OwnerLeaseReply::Capacity => {
-                owner.release_on_drop.store(false, Ordering::Relaxed);
-                Err(OwnerLeaseError::Capacity.into())
-            }
-            reply => Err(owner.negative(&reply)),
+        let lease = owner.acquire_object(manifest, true).await?;
+        if lease.is_some() {
+            owner.runtime.spawn(Self::maintain(Arc::downgrade(&owner)));
         }
+        Ok(lease)
     }
 
     /// The authenticated worker that owns these pins.
@@ -294,7 +266,17 @@ impl RemoteOwnerGroup {
         self: &Arc<Self>,
         manifest: Arc<VerifiedOwnerManifest<M>>,
     ) -> Result<Option<RemoteLease<M>>> {
-        self.window()?;
+        self.acquire_object(manifest, false).await
+    }
+
+    async fn acquire_object<M: OwnerManifest>(
+        self: &Arc<Self>,
+        manifest: Arc<VerifiedOwnerManifest<M>>,
+        create: bool,
+    ) -> Result<Option<RemoteLease<M>>> {
+        if !create {
+            self.window()?;
+        }
         let sent = Instant::now();
         match self
             .transport
@@ -302,21 +284,44 @@ impl RemoteOwnerGroup {
                 self.worker,
                 OwnerLeaseRequest::Acquire {
                     group: self.ticket,
-                    create: false,
+                    create,
                     object: M::object(Arc::clone(&manifest.manifest), manifest.id),
                 },
             )
             .await?
         {
             OwnerLeaseReply::Acquired(renewal) => {
-                self.observe(sent, renewal)?;
+                if create {
+                    // Only the first successful request may establish a
+                    // lease. Later replies cannot resurrect a revoked group.
+                    let window = LeaseWindow::new(sent, renewal.valid_for)?;
+                    ensure!(window.live(Instant::now()), OwnerLeaseError::Expired);
+                    *self
+                        .window
+                        .lock()
+                        .map_err(|_| anyhow!("worker owner lease poisoned"))? = Some(window);
+                } else {
+                    self.observe(sent, renewal)?;
+                }
                 Ok(Some(RemoteLease {
                     owner: Arc::clone(self),
                     manifest,
                 }))
             }
-            OwnerLeaseReply::Unavailable => Ok(None),
-            reply => Err(self.negative(&reply)),
+            OwnerLeaseReply::Unavailable => {
+                if create {
+                    self.release_on_drop.store(false, Ordering::Relaxed);
+                }
+                Ok(None)
+            }
+            reply => {
+                // Capacity on creation proves no group was created. For
+                // extension it must not suppress release of existing pins.
+                if create && reply == OwnerLeaseReply::Capacity {
+                    self.release_on_drop.store(false, Ordering::Relaxed);
+                }
+                Err(self.negative(&reply))
+            }
         }
     }
 
@@ -913,13 +918,14 @@ mod tests {
             group: group.ticket,
         })?;
         let error = group
-            .renew()
+            .acquire(VerifiedOwnerManifest::new(manifest.clone())?)
             .await
-            .expect_err("lost group must reject renewal");
-        assert!(matches!(
+            .err()
+            .context("lost group must reject acquisition")?;
+        assert_eq!(
             error.downcast_ref::<OwnerLeaseError>(),
-            Some(OwnerLeaseError::Expired)
-        ));
+            Some(&OwnerLeaseError::Expired)
+        );
         assert!(!group.valid());
         assert!(
             group
@@ -927,6 +933,58 @@ mod tests {
                 .await
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn capacity_rejection_does_not_release_or_leak_existing_owner_pins() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = NativeStore::open(dir.path())?;
+        let (action, manifest) = publish(&store, "retained", b"first")?;
+        let (_, other) = publish(&store, "additional", b"second")?;
+        // One group and one result with one blob fit, but neither an
+        // additional group nor another result fits in the same budget.
+        let worker = Arc::new(LocalWorker {
+            peer: PeerId::from_digest([1; 32]),
+            service: OwnerLeases::new(store.clone(), Duration::from_secs(60), 1536)?,
+            renewals: AtomicUsize::new(0),
+            released: tokio::sync::Notify::new(),
+            delay_open: Duration::ZERO,
+        });
+        let transport: Arc<dyn OwnerLeaseTransport> = worker.clone();
+        let blob = manifest.outputs["obj"].test_file_blob();
+        let first = RemoteOwnerGroup::open(
+            Arc::clone(&transport),
+            worker.peer,
+            VerifiedOwnerManifest::new(manifest)?,
+        )
+        .await?
+        .context("missing initial owner")?;
+        let group = first.group();
+        let additional = VerifiedOwnerManifest::new(other)?;
+        for result in [
+            RemoteOwnerGroup::open(transport, worker.peer, Arc::clone(&additional)).await,
+            group.acquire(Arc::clone(&additional)).await,
+        ] {
+            let error = result
+                .err()
+                .context("unexpected acquisition within full budget")?;
+            assert_eq!(
+                error.downcast_ref::<OwnerLeaseError>(),
+                Some(&OwnerLeaseError::Capacity)
+            );
+        }
+        assert!(first.valid());
+        store.evict(action.key()?)?;
+        store.collect_garbage(32)?;
+        assert!(store.open_available_physical(blob)?.is_some());
+        // Dropping the last handle must still release the original pins
+        // after the rejected extension.
+        drop(group);
+        drop(first);
+        tokio::time::timeout(Duration::from_secs(5), worker.released.notified()).await?;
+        store.collect_garbage(32)?;
+        assert!(store.open_available_physical(blob)?.is_none());
         Ok(())
     }
 
