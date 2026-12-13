@@ -1183,6 +1183,7 @@ pub(super) struct LinkClosure {
     pub plugins: Vec<OsString>,
     pub directories: BTreeSet<PathBuf>,
     pub outputs: BTreeMap<PathBuf, OutputPresence>,
+    pub primary_output: Option<PathBuf>,
     /// Metadata parsed to establish output names or other execution
     /// contracts must be packaged from those exact bytes.
     pub snapshots: BTreeMap<PathBuf, Vec<u8>>,
@@ -1574,7 +1575,7 @@ impl LinkClosure {
         side_outputs.extend(reproduce.filter(|path| !path.as_os_str().is_empty()));
         let outputs = Self::elf_outputs(
             cwd,
-            primary_output,
+            primary_output.clone(),
             side_outputs,
             report_outputs,
             information_exit,
@@ -1588,6 +1589,7 @@ impl LinkClosure {
             standard_libraries: true,
             sysroot: sysroot.map(|path| cwd.join(path)),
             closure: Self {
+                primary_output: Some(cwd.join(primary_output)),
                 outputs,
                 information_exit,
                 paths,

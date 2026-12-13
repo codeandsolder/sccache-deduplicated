@@ -4412,7 +4412,7 @@ where
             &archive_inputs,
             pool,
             archive_target,
-            native_discovery && self.parsed_args.link_mode != RustLinkMode::Split,
+            native_discovery && self.parsed_args.link_mode == RustLinkMode::None,
             &source_files,
         )
         .await?;

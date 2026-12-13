@@ -315,23 +315,147 @@ fn manifest_namespace<'a>(
     ManifestNamespace::new(root, mounts)
 }
 
-pub(super) fn link_output_destinations(
+pub(super) struct LinkOutputLayout {
+    pub(super) private: BTreeSet<BuildPath>,
+    pub(super) companions: BTreeMap<BuildPath, (PathBuf, bool)>,
+}
+
+/// Resolve private and deliverable output roles against the same immutable
+/// namespace. Most links have no companions and need no physical delivery
+/// lookup or additional root composition.
+pub(super) fn link_output_layout(
     plan: &CompilerPlan,
     outputs: &super::link_inputs::auxiliary::AuxiliaryOutputs,
+    companions: &super::link_inputs::auxiliary::AuxiliaryOutputs,
     cwd: &Path,
-) -> Result<BTreeSet<BuildPath>> {
+) -> Result<LinkOutputLayout> {
     let root = plan.spec.root.recipe.compose_prepared(&plan.inputs)?;
     let namespace = manifest_namespace(plan, &root)?;
     let coordinates = Coordinates(&plan.runtime_coordinates);
-    let mut paths = BTreeSet::new();
+    let mut result = LinkOutputLayout {
+        private: BTreeSet::new(),
+        companions: BTreeMap::new(),
+    };
     for (path, output) in &outputs.files {
-        if !output.append
-            && let Some(path) = output_destination(&namespace, &coordinates, &cwd.join(path))?
-        {
-            paths.insert(path);
+        if output.append {
+            continue;
+        }
+        let companion = companions.files.contains_key(path);
+        let Some(logical) = output_destination(&namespace, &coordinates, &cwd.join(path))? else {
+            ensure!(
+                !companion,
+                "invalid linker companion path: {}",
+                path.display()
+            );
+            continue;
+        };
+        result.private.insert(logical.clone());
+        if !companion {
+            continue;
+        }
+        let Some(destination) =
+            companion_destination(plan, &coordinates, &logical, output.required)?
+        else {
+            continue;
+        };
+        match result.companions.entry(logical) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert((destination, output.required));
+            }
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                ensure!(
+                    entry.get().0 == destination,
+                    "conflicting linker companion destinations"
+                );
+                entry.get_mut().1 |= output.required;
+            }
         }
     }
-    Ok(paths)
+    Ok(result)
+}
+
+/// Writable scratch is not synonymous with a private namespace. Rust
+/// admits the caller's cwd and output directories as scratch so codegen
+/// can create temporaries; explicit linker outputs there still belong
+/// to the caller. Only genuinely worker-owned roots are private.
+fn worker_private_path(
+    spec: &ExecutionSpec,
+    private_roots: &BTreeSet<BuildPath>,
+    path: &BuildPath,
+) -> bool {
+    private_roots
+        .iter()
+        .any(|root| path.within(root.as_bytes()))
+        || spec
+            .late_link
+            .as_ref()
+            .is_some_and(|link| path.within(link.control.as_bytes()))
+        || (private_temp(&spec.command)
+            && path.within(TEMP_DIRECTORY.as_bytes())
+            && spec
+                .scratch
+                .iter()
+                .any(|scratch| scratch.as_bytes() == TEMP_DIRECTORY.as_bytes()))
+        || path.within(b"/proc")
+        || path.within(b"/dev")
+}
+
+/// A worker-private artifact never becomes a caller destination. A named
+/// child of a split-link generated tree is staged next to that tree and
+/// joined only after verified delivery.
+fn companion_destination(
+    plan: &CompilerPlan,
+    coordinates: &Coordinates<'_>,
+    logical: &BuildPath,
+    required: bool,
+) -> Result<Option<PathBuf>> {
+    if worker_private_path(&plan.spec, &plan.runtime_private_roots, logical) {
+        return Ok(None);
+    }
+    if let Some((tree_name, _)) = plan.spec.outputs.iter().find(|(_, tree)| {
+        tree.kind == crate::build_runtime::OutputKind::GeneratedTree
+            && logical != &tree.path
+            && logical.within(tree.path.as_bytes())
+    }) {
+        let stage = plan
+            .destinations
+            .get(tree_name)
+            .context("missing generated tree staging destination")?
+            .parent()
+            .context("missing generated tree staging parent")?
+            .join(crate::build_runtime::wire::link_output_name(logical));
+        return Ok(Some(stage));
+    }
+    let parent = host_path(logical)
+        .parent()
+        .context("missing linker companion parent")?;
+    let name = host_path(logical)
+        .file_name()
+        .context("missing linker companion filename")?;
+    let mut destinations = BTreeSet::new();
+    for candidate in coordinates.candidates(parent) {
+        match candidate.canonicalize() {
+            Ok(parent) => {
+                ensure!(
+                    parent.is_dir(),
+                    "linker companion parent is not a directory"
+                );
+                destinations.insert(parent.join(name));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("resolve linker companion destination"),
+        }
+    }
+    ensure!(
+        destinations.len() <= 1,
+        "ambiguous linker companion destination"
+    );
+    let destination = destinations.into_iter().next();
+    ensure!(
+        destination.is_some() || !required,
+        "missing caller linker companion parent: {logical:?}"
+    );
+    Ok(destination)
 }
 
 /// Prior cold observation revalidated by this origin before seed restoration.
@@ -441,35 +565,13 @@ impl<'a> Capture<'a> {
     }
 
     fn private(&self, path: &BuildPath) -> bool {
-        // A writable overlay is not a private namespace: Rust may use
-        // its source directory as an output/scratch directory, and a
-        // previously unadmitted caller input can still be selected there.
-        // Generated inode provenance is established by observed mutations,
-        // not by the fact that its parent directory is writable.
         self.private_outputs.contains(path)
-            || self
-                .private_roots
-                .iter()
-                .any(|root| path.within(root.as_bytes()))
-            || self
-                .spec
-                .late_link
-                .as_ref()
-                .is_some_and(|link| path.within(link.control.as_bytes()))
+            || worker_private_path(self.spec, self.private_roots, path)
             || self
                 .spec
                 .outputs
                 .values()
                 .any(|output| output.path == *path && !output.kind.is_tree())
-            || (private_temp(&self.spec.command)
-                && path.within(TEMP_DIRECTORY.as_bytes())
-                && self
-                    .spec
-                    .scratch
-                    .iter()
-                    .any(|scratch| scratch.as_bytes() == TEMP_DIRECTORY.as_bytes()))
-            || path.within(b"/proc")
-            || path.within(b"/dev")
     }
 
     fn literal_conflict(&self, physical: PathBuf) -> anyhow::Error {

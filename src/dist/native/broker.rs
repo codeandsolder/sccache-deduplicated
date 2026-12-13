@@ -20,7 +20,7 @@ use crate::{
     build_runtime::{
         ActionMode, BlobRef, ContentId, ExecutionSpec, PreparedTree, ResultManifest, TreeId,
         TreeManifest,
-        wire::{EarlyArtifactReceipt, NativeRunResult, Ticket},
+        wire::{EarlyArtifactReceipt, LinkOutputs, NativeRunResult, Ticket},
     },
     client::{SharedConnection, connection_task},
     protocol::{NativeNamespacePolicy, TransferReply, TransferRequest},
@@ -135,6 +135,7 @@ struct RemoteInputs<'a> {
     limit: u64,
     trace: Option<crate::latency_trace::TraceContext>,
     early: EarlyGroups,
+    link_outputs: LinkOutputs,
 }
 
 impl InputProvider for RemoteInputs<'_> {
@@ -147,7 +148,14 @@ impl InputProvider for RemoteInputs<'_> {
             &Event::DependencyDemand(Box::new(demand.clone())),
             self.limit,
         )?;
-        receive(self.stream, self.limit)
+        let resolution: crate::build_runtime::wire::DependencyResolution =
+            receive(self.stream, self.limit)?;
+        self.link_outputs.clone_from(&resolution.outputs);
+        Ok(resolution)
+    }
+
+    fn link_outputs(&self) -> Option<&LinkOutputs> {
+        Some(&self.link_outputs)
     }
 
     fn trace_context(&self) -> Option<crate::latency_trace::TraceContext> {
@@ -244,6 +252,10 @@ fn validate_offer(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one connection owns the result delivery protocol and its state transitions"
+)]
 fn serve_inner(
     client: &NativeCacheClient,
     policy: &NativeNamespacePolicy,
@@ -268,6 +280,7 @@ fn serve_inner(
         limit: policy.max_metadata_bytes,
         trace,
         early,
+        link_outputs: BTreeMap::new(),
     };
     let mut outcome = client.acquire_action(&spec, &mut inputs, &build_policy, &selected)?;
     loop {
@@ -285,8 +298,15 @@ fn serve_inner(
                 mut delivery,
                 manifest,
             } => {
-                let blobs =
-                    validate_manifest(&spec, &manifest, policy.max_result_bytes, Some(&selected))?;
+                let effective_spec = inputs.effective_spec(&spec)?;
+                let mut selected = selected.clone();
+                selected.extend(inputs.link_outputs.keys().cloned());
+                let blobs = validate_manifest(
+                    &effective_spec,
+                    &manifest,
+                    policy.max_result_bytes,
+                    Some(&selected),
+                )?;
                 let renewal = delivery.renewal(build_policy.renewal_interval)?;
                 send(
                     inputs.stream,
@@ -536,6 +556,7 @@ fn run_inner(
     retained: BTreeSet<crate::build_runtime::wire::Ticket>,
 ) -> Result<NativeBuildResult> {
     let limit = policy.max_metadata_bytes;
+    let initial_destinations = destinations;
     let destinations = super::intermediate::Destinations::new(
         spec,
         destinations.clone(),
@@ -568,10 +589,17 @@ fn run_inner(
         match event {
             Event::Ready { source, manifest } => {
                 crate::server::activity::phase(crate::server::activity::Phase::RestoreOutputs);
+                let effective_spec = inputs.effective_spec(spec)?;
+                let late_destinations = inputs.final_destinations(
+                    &effective_spec,
+                    initial_destinations,
+                    &destinations,
+                )?;
+                let final_destinations = late_destinations.as_ref().unwrap_or(&destinations);
                 let (prepared, _) = prepare_result(
-                    spec,
+                    &effective_spec,
                     &manifest,
-                    &destinations.eager,
+                    &final_destinations.eager,
                     inputs,
                     policy.max_result_bytes,
                     delivery_umask,
@@ -605,7 +633,7 @@ fn run_inner(
                     stream,
                     prepared,
                     limit,
-                    &destinations,
+                    final_destinations,
                     &manifest,
                     delivery_umask,
                 )?;
@@ -838,6 +866,7 @@ mod tests {
                     limit,
                     trace: None,
                     early: BTreeMap::new(),
+                    link_outputs: BTreeMap::new(),
                 };
                 let source = inputs.open_blob(tree, blob)?.context("missing input")?;
                 let mut received = Vec::new();
@@ -887,6 +916,7 @@ mod tests {
                     limit,
                     trace: None,
                     early: BTreeMap::new(),
+                    link_outputs: BTreeMap::new(),
                 };
                 let source_reader = inputs.open_blob(tree, source)?.context("missing input")?;
                 let mut received = Vec::new();

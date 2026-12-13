@@ -7,12 +7,14 @@ use crate::{
     wire::{
         DependencyDecision, DependencyDemand, DependencyDiscovery, DependencyRequest,
         DependencyResolution, DependencySequence, DependencySupply, EarlyArtifactReceipt,
-        LinkProbe,
+        LinkOutputs, LinkProbe,
     },
 };
 
 pub(super) struct DependencyState {
     attempt_root: TreeId,
+    outputs: LinkOutputs,
+    attempt_outputs: LinkOutputs,
     initial_inputs: std::collections::BTreeSet<TreeId>,
     requests: Vec<(DependencyDemand, Option<DependencyResolution>)>,
     sequence: DependencySequence,
@@ -28,6 +30,8 @@ impl DependencyState {
     pub(super) fn new(request: &crate::wire::ActionRequest) -> Self {
         Self {
             attempt_root: request.root.id,
+            outputs: LinkOutputs::new(),
+            attempt_outputs: LinkOutputs::new(),
             initial_inputs: request.input_trees.clone(),
             requests: Vec::new(),
             sequence: DependencySequence::default(),
@@ -363,15 +367,20 @@ impl NativeSessions {
             action.inputs_staged && link.discovery.is_none(),
             "dependency inputs not ready"
         );
-        supply
-            .resolution
-            .validate(demand, &action.request.root, link.attempt_root)?;
+        supply.resolution.validate(
+            demand,
+            &action.request.root,
+            link.attempt_root,
+            &link.outputs,
+            &link.attempt_outputs,
+        )?;
         if link.resolve_in_place(&supply)? {
             state.changes.send_replace(());
             return Ok(());
         }
         let mut request = action.request.clone();
         request.root = supply.resolution.root.clone();
+        request.replace_link_outputs(&link.outputs, &supply.resolution.outputs)?;
         ensure!(
             request.runtime_dependencies.observes()
                 || !request
@@ -411,6 +420,7 @@ impl NativeSessions {
             bail!("missing dependency input manifest")
         };
         action.request = request;
+        link.outputs = supply.resolution.outputs.clone();
         action.inputs = inputs;
         action.prepared_placement = None;
         action.inputs_staged = false;
@@ -421,6 +431,7 @@ impl NativeSessions {
                 | DependencyDecision::RetryCold
         ) {
             link.attempt_root = action.request.root.id;
+            link.attempt_outputs = link.outputs.clone();
         }
         link.requests[sequence].1 = Some(supply.resolution);
         state.changes.send_replace(());
