@@ -2402,10 +2402,9 @@ impl CompilerPlan {
         {
             return Ok(DependencyDecision::Preflight { reuse: true });
         }
-        if let Some(replay) = replay {
-            self.preflight_cold_replay(native, replay);
+        if !replay.is_some_and(|replay| self.preflight_cold_replay(native, replay)) {
+            runtime_dependencies::seed_bootstrap(self, native)?;
         }
-        runtime_dependencies::seed_bootstrap(self, native)?;
         Ok(DependencyDecision::Preflight { reuse: false })
     }
 
@@ -2418,7 +2417,7 @@ impl CompilerPlan {
         &mut self,
         native: Option<&NativePreparation>,
         replay: &crate::build_runtime::wire::RuntimeReplay,
-    ) {
+    ) -> bool {
         use crate::build_runtime::wire::DependencyDecision;
         let mut candidate = self.clone();
         match candidate.replay_runtime(native, replay) {
@@ -2427,18 +2426,21 @@ impl CompilerPlan {
                 spec.root = candidate.spec.root;
                 if let Err(error) = spec.validate() {
                     debug!("runtime replay root cannot seed cold execution: {error:#}");
-                    return;
+                    return false;
                 }
                 self.spec = spec;
                 self.inputs = candidate.inputs;
                 self.runtime_coordinates = candidate.runtime_coordinates;
                 debug!("verified runtime replay seeded cold execution");
+                true
             }
             Ok(decision) => {
                 debug!("runtime replay seed no longer verifies: {decision:?}");
+                false
             }
             Err(error) => {
                 debug!("runtime replay seed changed before preflight: {error:#}");
+                false
             }
         }
     }

@@ -1406,7 +1406,7 @@ execution: the origin revalidates the closure at preflight, retaining the
 original provisional admission identity. The seed does not authorize
 incremental work products or predicted linker output roles. The new actual
 attempt must still produce a complete verified receipt. A changed or invalid
-seed falls back to ordinary runtime discovery.
+seed falls back to the ordinary loader bootstrap and runtime discovery.
 
 Executable selection pins the actual inode and interpreter chain before
 the kernel can close an executable descriptor or replace the process image.
