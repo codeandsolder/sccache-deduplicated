@@ -280,16 +280,7 @@ impl NativeSourcePaths {
         if observes_invocation(args) {
             return None;
         }
-        let gcc_pch = kind == CCompilerKind::Gcc
-            && args.language.is_c_like_header()
-            && !args.profile_generate
-            && args.outputs.keys().all(|name| matches!(*name, "obj" | "d"))
-            && !args.common_args.iter().any(|arg| {
-                matches!(
-                    arg.as_encoded_bytes(),
-                    b"-fno-random-seed" | b"-frandom-seed" | b"-frandom-seed=0"
-                )
-            });
+        let gcc_pch = super::c_reproducibility::gcc_pch_layout_eligible(kind, args);
         if let Some(paths) = Self::discover_declared_ast(kind, version, args, cwd) {
             return Some(paths);
         }

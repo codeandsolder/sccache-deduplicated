@@ -6137,12 +6137,24 @@ fn native_staged_gcc_pch_coordinates() -> Result<()> {
 }
 
 fn native_gcc_pch_coordinates(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
-    let compiler = Path::new("/usr/bin/gcc");
+    for explicit_map in [false, true] {
+        let root = fixture
+            .cwd
+            .join(if explicit_map { "mapped" } else { "unmapped" });
+        let roots = [root.join("first"), root.join("other/deep/second")];
+        write_gcc_pch_fixture(&roots)?;
+        verify_relative_gcc_pch(fixture, &roots, explicit_map)?;
+    }
     let roots = [
-        fixture.cwd.join("first"),
-        fixture.cwd.join("other/deep/second"),
+        fixture.cwd.join("absolute/first"),
+        fixture.cwd.join("absolute/other/deep/second"),
     ];
-    for root in &roots {
+    write_gcc_pch_fixture(&roots)?;
+    verify_absolute_gcc_pch(fixture, &roots)
+}
+
+fn write_gcc_pch_fixture(roots: &[PathBuf; 2]) -> Result<()> {
+    for root in roots {
         for directory in ["include", "src", "build"] {
             fs::create_dir_all(root.join(directory))?;
         }
@@ -6156,81 +6168,106 @@ fn native_gcc_pch_coordinates(fixture: &DirectCompilerFixture<'_>) -> Result<()>
             "#include \"../include/pch.h\"\nextern int puts(const char *); int main(void){puts(name());puts(builtin_name());return value();}\n",
         )?;
     }
-    for explicit_map in [false, true] {
-        let produce = |root: &Path, refresh: bool| -> Result<_> {
-            let map = format!("-ffile-prefix-map={}=/project", root.display());
-            let mut args = vec![
-                "-nostdinc",
-                "-O2",
-                "-g",
-                "-x",
-                "c-header",
-                "-c",
-                "../include/pch.h",
-                "-o",
-                "../include/pch.h.gch",
-                "-MD",
-                "-MF",
-                "pch.d",
-            ];
-            if explicit_map {
-                args.push(&map);
-            }
-            fixture.run_configured(compiler, &args, None, |command| {
-                command.current_dir(root.join("build"));
-                if refresh {
-                    command.env("SCCACHE_RECACHE", "1");
-                }
-            })
-        };
-        let (key, origin) = action_report(&produce(&roots[0], false)?)?;
-        assert_eq!(origin, "worker");
-        let bytes = fs::read(roots[0].join("include/pch.h.gch"))?;
-        for refresh in [false, true] {
-            fixture.verify_action(
-                &produce(&roots[1], refresh)?,
-                (&key, if refresh { "worker" } else { "hit" }),
-            )?;
-            assert_eq!(fs::read(roots[1].join("include/pch.h.gch"))?, bytes);
-            let deps = fs::read_to_string(roots[1].join("build/pch.d"))?;
-            assert!(deps.contains("../include/pch.h"), "{deps}");
-            assert!(deps.contains("../src/value.h"), "{deps}");
+    Ok(())
+}
+
+fn verify_relative_gcc_pch(
+    fixture: &DirectCompilerFixture<'_>,
+    roots: &[PathBuf; 2],
+    explicit_map: bool,
+) -> Result<()> {
+    let compiler = Path::new("/usr/bin/gcc");
+    let produce = |root: &Path, refresh: bool| -> Result<_> {
+        let map = format!("-ffile-prefix-map={}=/project", root.display());
+        let mut args = vec![
+            "-nostdinc",
+            "-O2",
+            "-g",
+            "-x",
+            "c-header",
+            "-c",
+            "../include/pch.h",
+            "-o",
+            "../include/pch.h.gch",
+            "-MD",
+            "-MF",
+            "pch.d",
+        ];
+        if explicit_map {
+            args.push(&map);
         }
-        verify_gcc_pch_consumer(fixture, &roots[1], explicit_map, 42)?;
-        fs::write(roots[1].join("src/value.h"), "#define VALUE 43\n")?;
-        assert_ne!(action_report(&produce(&roots[1], false)?)?.0, key);
-        verify_gcc_pch_consumer(fixture, &roots[1], explicit_map, 43)?;
-        fs::write(roots[1].join("src/value.h"), "#define VALUE 42\n")?;
+        fixture.run_configured(compiler, &args, None, |command| {
+            command.current_dir(root.join("build"));
+            if refresh {
+                command.env("SCCACHE_RECACHE", "1");
+            }
+        })
+    };
+    let (key, origin) = action_report(&produce(&roots[0], false)?)?;
+    assert_eq!(origin, "worker");
+    let bytes = fs::read(roots[0].join("include/pch.h.gch"))?;
+    for refresh in [false, true] {
+        fixture.verify_action(
+            &produce(&roots[1], refresh)?,
+            (&key, if refresh { "worker" } else { "hit" }),
+        )?;
+        assert_eq!(fs::read(roots[1].join("include/pch.h.gch"))?, bytes);
+        let deps = fs::read_to_string(roots[1].join("build/pch.d"))?;
+        assert!(deps.contains("../include/pch.h"), "{deps}");
+        assert!(deps.contains("../src/value.h"), "{deps}");
     }
+    fs::remove_dir_all(&roots[0])?;
+    verify_gcc_pch_consumer(fixture, &roots[1], explicit_map, 42)?;
+    fs::write(roots[1].join("src/value.h"), "#define VALUE 43\n")?;
+    assert_ne!(action_report(&produce(&roots[1], false)?)?.0, key);
+    verify_gcc_pch_consumer(fixture, &roots[1], explicit_map, 43)?;
+
+    Ok(())
+}
+
+fn verify_absolute_gcc_pch(
+    fixture: &DirectCompilerFixture<'_>,
+    roots: &[PathBuf; 2],
+) -> Result<()> {
+    let compiler = Path::new("/usr/bin/gcc");
     // GCC's serialized line table retains literal absolute diagnostic names
     // even when a file-prefix map makes source-observed values equal.
     // These are not interchangeable independent-root PCH artifacts.
     let mut keys = Vec::new();
-    for root in &roots {
+    for root in roots {
         let source = root.join("include/pch.h");
         let source = source.to_str().context("non-UTF8 fixture source")?;
         let mapping = format!("-ffile-prefix-map={}=/project", root.display());
-        let output = fixture.run_configured(
-            compiler,
-            &[
-                "-nostdinc",
-                "-O2",
-                "-g",
-                &mapping,
-                "-x",
-                "c-header",
-                "-c",
-                source,
-                "-o",
-                "../include/pch.h.gch",
-            ],
-            None,
-            |command| {
-                command.current_dir(root.join("build"));
-            },
-        )?;
-        let (key, origin) = action_report(&output)?;
+        let produce = |refresh| {
+            fixture.run_configured(
+                compiler,
+                &[
+                    "-nostdinc",
+                    "-O2",
+                    "-g",
+                    &mapping,
+                    "-x",
+                    "c-header",
+                    "-c",
+                    source,
+                    "-o",
+                    "../include/pch.h.gch",
+                ],
+                None,
+                |command| {
+                    command.current_dir(root.join("build"));
+                    if refresh {
+                        command.env("SCCACHE_RECACHE", "1");
+                    }
+                },
+            )
+        };
+        let (key, origin) = action_report(&produce(false)?)?;
         assert_eq!(origin, "worker");
+        let artifact = root.join("include/pch.h.gch");
+        let first = fs::read(&artifact)?;
+        fixture.verify_action(&produce(true)?, (&key, "worker"))?;
+        assert_eq!(fs::read(&artifact)?, first);
         keys.push(key);
     }
     assert_ne!(keys[0], keys[1]);
@@ -6276,186 +6313,6 @@ fn verify_gcc_pch_consumer(
     let result = Command::new(cwd.join("program")).output()?;
     assert_eq!(result.status.code(), Some(expected));
     assert_eq!(result.stdout, b"../include/pch.h\n../include/pch.h\n");
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires Linux Bubblewrap, GCC and nonrandomized worker address layout"]
-fn native_gcc_pch_address_layout() -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let root = temp.path();
-    let fleet = Fleet::start_with_trace(
-        root,
-        BTreeMap::new(),
-        sccache::build_runtime::PackageTransferCost::default(),
-        None,
-        120,
-    )?;
-    let client = NativeCacheClient::new(
-        &fleet.cache_url,
-        sccache::dist::cluster::PeerTransport::new(std::sync::Arc::clone(&fleet.peer)),
-        Duration::from_secs(10),
-        1024 * 1024,
-    )?;
-    let compiler = Path::new("/usr/bin/gcc");
-    let cc1 = Command::new(compiler)
-        .arg("-print-prog-name=cc1")
-        .output()?;
-    ensure!(cc1.status.success(), "discover GCC frontend");
-    let cc1 = PathBuf::from(std::str::from_utf8(&cc1.stdout)?.trim());
-    let mut discovery = ToolchainPackageBuilder::new();
-    for executable in [compiler.to_owned(), cc1] {
-        discovery.add_executable_and_deps(executable, &[], Path::new("/"))?;
-    }
-    let toolchain = discovery.into_native_mapping()?.prepare()?;
-    let policy = exact_reuse_fixture_policy();
-    let refresh = NativeBuildPolicy {
-        mode: ActionMode::Refresh,
-        ..policy.clone()
-    };
-    let roots = [root.join("first"), root.join("other/deep/second")];
-    let mut expected = None;
-    for checkout in &roots {
-        for directory in ["include", "src", "build"] {
-            fs::create_dir_all(checkout.join(directory))?;
-        }
-        fs::write(
-            checkout.join("include/pch.h"),
-            "#include \"../src/value.h\"\nstatic inline int value(void){return VALUE;}\nstatic inline const char *name(void){return __FILE__;}\nstatic inline const char *builtin_name(void){return __builtin_FILE();}\n",
-        )?;
-        fs::write(checkout.join("src/value.h"), "#define VALUE 42\n")?;
-        let source = sccache::build_runtime::PreparedTree::capture_directory(
-            &File::open(checkout)?,
-            &mut || Ok(()),
-            |_, _| Ok(None),
-        )?
-        .with_timestamp(sccache::build_runtime::TreeTimestamp::COMPILER)?;
-        let mut spec = assembler_fixture_spec(&toolchain, &source)?;
-        spec.command = CommandSpec {
-            address_space: sccache::build_runtime::AddressSpaceLayout::NonRandomized,
-            argv0: None,
-            umask: 0o022,
-            stdin: None,
-            executable: BuildPath::new(b"/usr/bin/gcc".to_vec())?,
-            arguments: [
-                "-nostdinc",
-                "-O2",
-                "-g",
-                "-frandom-seed=42",
-                "-ffile-prefix-map=/src=/project",
-                "-x",
-                "c-header",
-                "-c",
-                "../include/pch.h",
-                "-o",
-                "/out/pch.h.gch",
-            ]
-            .map(|arg| arg.as_bytes().to_vec())
-            .to_vec(),
-            cwd: BuildPath::new(b"/src/build".to_vec())?,
-            environment: BTreeMap::from([
-                (b"PATH".to_vec(), b"/usr/bin:/bin".to_vec()),
-                (b"SOURCE_DATE_EPOCH".to_vec(), b"0".to_vec()),
-            ]),
-        };
-        spec.outputs = BTreeMap::from([(
-            "pch".into(),
-            OutputSpec {
-                path: BuildPath::new(b"/out/pch.h.gch".to_vec())?,
-                required: true,
-                kind: sccache_build::OutputKind::File,
-            },
-        )]);
-        let inputs = [toolchain.clone(), source];
-        let delivered = checkout.join("include/pch.h.gch");
-        let destinations = BTreeMap::from([("pch".into(), delivered.clone())]);
-        let first = client.run_action(&spec, &inputs, &destinations, &policy)?;
-        assert!(
-            first.output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&first.output.stderr)
-        );
-        let bytes = fs::read(&delivered)?;
-        if let Some(expected) = &expected {
-            assert_eq!(first.source, NativeBuildSource::Hit);
-            assert_eq!(&bytes, expected);
-        } else {
-            assert_eq!(first.source, NativeBuildSource::Worker(fleet.worker_id));
-            expected = Some(bytes.clone());
-        }
-        let fresh = client.run_action(&spec, &inputs, &destinations, &refresh)?;
-        assert_eq!(fresh.source, NativeBuildSource::Worker(fleet.worker_id));
-        assert!(
-            fresh.output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&fresh.output.stderr)
-        );
-        assert_eq!(fs::read(&delivered)?, bytes);
-        eprintln!(
-            "canonical GCC PCH fresh bytes: {}, {}",
-            bytes.len(),
-            blake3::hash(&bytes)
-        );
-    }
-    // A real managed GCC reader must load the logical-namespace artifact,
-    // not silently recompile the header under the caller's physical cwd.
-    fs::remove_dir_all(&roots[0])?;
-    let service_root = root.join("consumer-service");
-    fs::create_dir_all(&service_root)?;
-    let mut service = LocalService::start(&service_root, &fleet)?;
-    let checkout = &roots[1];
-    let cwd = checkout.join("build");
-    fs::write(
-        cwd.join("main.c"),
-        "#include \"../include/pch.h\"\nextern int puts(const char *); int main(void){puts(name());puts(builtin_name());return value();}\n",
-    )?;
-    let mapping = format!("-ffile-prefix-map={}=/project", checkout.display());
-    let compile = service
-        .command(executable::sccache())
-        .current_dir(&cwd)
-        .arg(compiler)
-        .args([
-            "-nostdinc",
-            "-O2",
-            "-g",
-            "-fpch-preprocess",
-            "-H",
-            &mapping,
-            "-c",
-            "main.c",
-            "-o",
-            "main.o",
-        ])
-        .output()?;
-    ensure!(
-        compile.status.success(),
-        "{}",
-        String::from_utf8_lossy(&compile.stderr)
-    );
-    ensure!(
-        String::from_utf8_lossy(&compile.stderr)
-            .lines()
-            .any(|line| line.starts_with('!') && line.ends_with("pch.h.gch")),
-        "actual GCC reader did not consume PCH: {}",
-        String::from_utf8_lossy(&compile.stderr)
-    );
-    let link = service
-        .command(executable::sccache())
-        .current_dir(&cwd)
-        .arg(compiler)
-        .args(["main.o", "-o", "program"])
-        .output()?;
-    ensure!(
-        link.status.success(),
-        "{}",
-        String::from_utf8_lossy(&link.stderr)
-    );
-    let result = Command::new(cwd.join("program")).output()?;
-    assert_eq!(result.status.code(), Some(42));
-    assert_eq!(result.stdout, b"../include/pch.h\n../include/pch.h\n");
-    service.stop()?;
-    drop(client);
-    fleet.finish()?;
     Ok(())
 }
 

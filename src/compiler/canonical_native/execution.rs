@@ -476,10 +476,6 @@ impl ExecutionProjection {
         }
         result.extend(self.arguments(&driver, elide_generated)?);
         command.arguments = result;
-        if self.ast_base == Some(AstCoordinateBase::GccRelativeSource) {
-            command.address_space = crate::build_runtime::AddressSpaceLayout::NonRandomized;
-        }
-
         for (name, value) in &mut command.env_vars {
             if matches!(
                 name.as_str(),
