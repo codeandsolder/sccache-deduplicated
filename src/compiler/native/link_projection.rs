@@ -251,6 +251,21 @@ impl LiveSource {
             .roles
             .selected_from(&self.archives, &self.source, others);
         selected.retain(|path| !self.exact_required.contains(path) && self.required.contains(path));
+        // A newly discovered alias may live in a different captured package.
+        // Per-tree hardlink entries alone cannot represent that relationship;
+        // compare the actual source inode provenance before changing bytes.
+        let independent_inodes = trees
+            .iter()
+            .flat_map(|tree| tree.hardlink_sources())
+            .filter(|(path, _)| !selected.contains(*path))
+            .map(|(_, version)| version.inode_identity())
+            .collect::<BTreeSet<_>>();
+        selected.retain(|path| {
+            self.source
+                .hardlink_sources()
+                .get(path)
+                .is_none_or(|version| !independent_inodes.contains(&version.inode_identity()))
+        });
         for tree in &*trees {
             exclude_partial_inode_groups(tree.manifest(), &mut selected);
         }
@@ -811,6 +826,47 @@ mod tests {
         assert!(restored.projected.manifest().entries.is_empty());
         assert!(opaque[1].manifest().entries.contains_key(&archive));
         assert!(opaque[1].manifest().entries.contains_key(&metadata));
+        Ok(())
+    }
+
+    #[test]
+    fn independent_alias_in_another_captured_package_retains_exact_inode() -> Result<()> {
+        use crate::build_runtime::MappedMetadata;
+        let temp = tempfile::tempdir()?;
+        let archive = temp.path().canonicalize()?.join("archive.rlib");
+        let alias = archive.with_file_name("opaque.rlib");
+        std::fs::write(&archive, b"original")?;
+        std::fs::hard_link(&archive, &alias)?;
+        let capture = |name: &str, physical: &std::path::Path| -> Result<PreparedTree> {
+            let mut mapping = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
+            mapping.add_file(
+                path(name)?,
+                physical.to_owned(),
+                MappedMetadata::Normalize(TreeMetadata::COMPILER_DIRECTORY.modified),
+            )?;
+            mapping.prepare()
+        };
+        let source = capture("archive.rlib", &archive)?;
+        let archive_path = path("archive.rlib")?;
+        let selected = BTreeSet::from([archive_path.clone()]);
+        let mut live = LiveSource::new(source, BTreeSet::new(), selected.clone());
+        let mut trees = [
+            capture("opaque.rlib", &alias)?,
+            capture("archive.rlib", &archive)?,
+        ];
+        let update =
+            live.observe_with(&mut trees, (true, Some(&selected)), &[], |_, missing| {
+                assert!(
+                    missing.is_empty(),
+                    "projecting would change an independent alias's bytes"
+                );
+                Ok(BTreeMap::new())
+            })?;
+        assert!(update.provenance.is_empty());
+        assert!(update.projected.manifest().entries.is_empty());
+        assert!(
+            matches!(update.exact.manifest().entries[&archive_path], TreeEntry::File { blob: id, .. } if id == blob(b"original"))
+        );
         Ok(())
     }
 
