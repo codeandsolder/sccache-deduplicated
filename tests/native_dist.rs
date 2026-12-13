@@ -6114,6 +6114,18 @@ fn native_staged_relocatable_module_coordinates() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires Linux Bubblewrap, Clang 23 and native distributed test fleet"]
+fn native_staged_relocatable_pch_coordinates() -> Result<()> {
+    direct_compiler_stages(&[
+        (
+            "Clang relocatable PCH sysroot",
+            native_relocatable_pch_coordinates,
+        ),
+        ("legacy Clang PCH writer", native_legacy_pch_coordinates),
+    ])
+}
+
+#[test]
 #[ignore = "requires Linux Bubblewrap, GCC, Clang, managed nightly and native distributed test fleet"]
 fn native_staged_driver_phases() -> Result<()> {
     direct_compiler_stages(&[
@@ -7311,6 +7323,275 @@ fn native_wrapped_clang_module_output(fixture: &DirectCompilerFixture<'_>) -> Re
     fs::write(cwd.join("value.h"), "#define VALUE 43\n")?;
     assert_ne!(action_report(&produce()?)?.0, key);
     consume(43)
+}
+
+#[derive(Clone, Copy)]
+enum PchSourceSpelling {
+    Relative,
+    MappedAbsolute,
+    Absolute,
+}
+
+impl PchSourceSpelling {
+    fn source(self, root: &Path) -> PathBuf {
+        match self {
+            Self::Relative => PathBuf::from("../include/pch.h"),
+            Self::MappedAbsolute | Self::Absolute => root.join("include/pch.h"),
+        }
+    }
+
+    fn filename(self, root: &Path) -> PathBuf {
+        match self {
+            Self::MappedAbsolute => PathBuf::from("/probe/include/pch.h"),
+            _ => self.source(root),
+        }
+    }
+
+    fn arguments(self, root: &Path, producer: bool) -> Vec<String> {
+        let mut args = vec!["-O2".into(), "-g".into()];
+        let root_arg = root.display().to_string();
+        if matches!(self, Self::MappedAbsolute) {
+            args.extend([
+                "-Xclang".into(),
+                "-isysroot".into(),
+                "-Xclang".into(),
+                root_arg.clone(),
+            ]);
+            args.push(format!("-ffile-prefix-map={root_arg}=/probe"));
+        } else {
+            args.extend(["-isysroot".into(), root_arg]);
+        }
+        args.extend(["-isystem".into(), "../include".into()]);
+        if producer {
+            args.extend([
+                "-relocatable-pch".into(),
+                "-x".into(),
+                "c-header".into(),
+                "-c".into(),
+                self.source(root).display().to_string(),
+                "-o".into(),
+                "pch.pch".into(),
+                "-MD".into(),
+                "-MF".into(),
+                "producer.d".into(),
+            ]);
+        } else {
+            args.extend([
+                "-include-pch".into(),
+                "pch.pch".into(),
+                "-c".into(),
+                "main.c".into(),
+                "-o".into(),
+                "main.o".into(),
+                "-MD".into(),
+                "-MF".into(),
+                "consumer.d".into(),
+            ]);
+        }
+        args
+    }
+}
+
+fn write_pch_coordinate_header(root: &Path, value: u32) -> Result<()> {
+    let path = root.join("include/value.h");
+    fs::write(&path, format!("#define VALUE {value}\n"))?;
+    fs::File::options().write(true).open(path)?.set_times(
+        std::fs::FileTimes::new()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(12_345_678)),
+    )?;
+    Ok(())
+}
+
+fn pch_coordinate_roots(directory: &Path) -> Result<[PathBuf; 2]> {
+    let roots = [directory.join("first"), directory.join("other/deep/second")];
+    for root in &roots {
+        fs::create_dir_all(root.join("include"))?;
+        fs::create_dir_all(root.join("build"))?;
+        write_pch_coordinate_header(root, 42)?;
+        fs::write(
+            root.join("include/pch.h"),
+            "#if __INCLUDE_LEVEL__ != 0\n#error PCH root must not be re-included\n#endif\n#include <value.h>\nstatic inline int value(void) { return VALUE; }\nstatic inline const char *name(void) { return __FILE__; }\nstatic inline const char *builtin_name(void) { return __builtin_FILE(); }\n",
+        )?;
+        fs::write(
+            root.join("build/main.c"),
+            "extern int puts(const char *); int main(void) { puts(name()); puts(builtin_name()); return value(); }\n",
+        )?;
+    }
+    Ok(roots)
+}
+
+struct PchCoordinates<'a, 'f> {
+    fixture: &'a DirectCompilerFixture<'f>,
+    compiler: &'a Path,
+    spelling: PchSourceSpelling,
+}
+
+impl PchCoordinates<'_, '_> {
+    fn run(&self, root: &Path, producer: bool, refresh: bool) -> Result<std::process::Output> {
+        let args = self.spelling.arguments(root, producer);
+        let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+        let output = self
+            .fixture
+            .run_configured(self.compiler, &args, None, |command| {
+                command.current_dir(root.join("build"));
+                if refresh {
+                    command.env("SCCACHE_RECACHE", "1");
+                }
+            })?;
+        let depfile = fs::read_to_string(root.join("build").join(if producer {
+            "producer.d"
+        } else {
+            "consumer.d"
+        }))?;
+        for input in ["pch.h", "value.h"] {
+            assert!(
+                depfile.contains(input),
+                "missing PCH dependency {input}: {depfile}"
+            );
+        }
+        assert!(
+            !depfile.contains("/__sccache/native/ast"),
+            "virtual path in caller dependency file: {depfile}"
+        );
+        Ok(output)
+    }
+
+    fn consume(&self, root: &Path, expected: i32) -> Result<Vec<u8>> {
+        self.run(root, false, false)?;
+        let cwd = root.join("build");
+        self.fixture.run_configured(
+            self.compiler,
+            &["main.o", "-o", "program"],
+            None,
+            |command| {
+                command.current_dir(&cwd);
+            },
+        )?;
+        let result = Command::new(cwd.join("program")).output()?;
+        assert_eq!(result.status.code(), Some(expected));
+        let name = self.spelling.filename(root);
+        assert!(
+            result
+                .stdout
+                .starts_with(format!("{}\n", name.display()).as_bytes()),
+            "unexpected PCH filename value: {}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+        Ok(result.stdout)
+    }
+
+    fn reject_stale(&self, root: &Path) -> Result<()> {
+        let args = self.spelling.arguments(root, false);
+        let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+        let output = self
+            .fixture
+            .run_raw(self.compiler, &args, None, |command| {
+                command.current_dir(root.join("build"));
+            })?;
+        assert!(
+            !output.status.success(),
+            "stale PCH accepted after same-size same-mtime header change"
+        );
+        Ok(())
+    }
+}
+
+fn verify_pch_coordinates(
+    fixture: &DirectCompilerFixture<'_>,
+    compiler: &Path,
+    name: &str,
+    spelling: PchSourceSpelling,
+    portable: bool,
+) -> Result<()> {
+    let roots = pch_coordinate_roots(&fixture.cwd.join(name))?;
+    let case = PchCoordinates {
+        fixture,
+        compiler,
+        spelling,
+    };
+    let (key, origin) = action_report(&case.run(&roots[0], true, false)?)?;
+    assert_eq!(origin, "worker");
+    let bytes = fs::read(roots[0].join("build/pch.pch"))?;
+    let (second, origin) = action_report(&case.run(&roots[1], true, false)?)?;
+    let second_path = roots[1].join("build/pch.pch");
+    if portable {
+        assert_eq!(second, key);
+        assert_eq!(origin, "hit");
+        assert_eq!(fs::read(&second_path)?, bytes);
+    } else {
+        assert_ne!(second, key);
+        assert_eq!(origin, "worker");
+        assert_ne!(fs::read(&second_path)?, bytes);
+    }
+    case.consume(&roots[0], 42)?;
+    fs::remove_dir_all(&roots[0])?;
+    let reused_names = case.consume(&roots[1], 42)?;
+    let own_bytes = fs::read(&second_path)?;
+    assert_eq!(
+        action_report(&case.run(&roots[1], true, true)?)?,
+        (second.clone(), "worker".into())
+    );
+    assert_eq!(fs::read(&second_path)?, own_bytes);
+    assert_eq!(case.consume(&roots[1], 42)?, reused_names);
+    write_pch_coordinate_header(&roots[1], 43)?;
+    case.reject_stale(&roots[1])?;
+    assert_ne!(action_report(&case.run(&roots[1], true, false)?)?.0, second);
+    assert_ne!(fs::read(&second_path)?, own_bytes);
+    assert_eq!(case.consume(&roots[1], 43)?, reused_names);
+    Ok(())
+}
+
+fn native_relocatable_pch_coordinates(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let compiler = Path::new("/usr/bin/clang-23");
+    verify_pch_coordinates(
+        fixture,
+        compiler,
+        "relative",
+        PchSourceSpelling::Relative,
+        true,
+    )?;
+    verify_pch_coordinates(
+        fixture,
+        compiler,
+        "mapped",
+        PchSourceSpelling::MappedAbsolute,
+        true,
+    )?;
+    verify_pch_coordinates(
+        fixture,
+        compiler,
+        "absolute",
+        PchSourceSpelling::Absolute,
+        false,
+    )
+}
+
+fn native_legacy_pch_coordinates(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let compiler = Path::new("/usr/bin/clang");
+    let version = Command::new(compiler).arg("--version").output()?;
+    ensure!(
+        version.status.success(),
+        "cannot discover legacy Clang version"
+    );
+    let version = String::from_utf8(version.stdout)?;
+    let major = version
+        .split_once("clang version ")
+        .context("unknown Clang version")?
+        .1
+        .split('.')
+        .next()
+        .context("missing Clang major")?
+        .parse::<u32>()?;
+    if major < 23 {
+        verify_pch_coordinates(
+            fixture,
+            compiler,
+            "legacy",
+            PchSourceSpelling::Relative,
+            false,
+        )?;
+    }
+    Ok(())
 }
 
 /// GCC's linker plugin must discover its late compiler subprocesses even

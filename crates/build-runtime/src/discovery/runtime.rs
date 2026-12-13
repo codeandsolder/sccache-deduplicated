@@ -2134,6 +2134,7 @@ fn observe_on_tracer(
     let root = Pid::from_raw(i32::try_from(child.id())?);
     let mut tracees = Tracees::new(monitor);
     let mut observations = Observations {
+        projected_metadata: None,
         runtime: Some(receipt),
         private: Path::new("/"),
         excluded: BTreeSet::new(),

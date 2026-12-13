@@ -320,6 +320,97 @@ fn discovery_executes_without_procfs_and_denies_nested_namespaces() -> Result<()
 }
 
 #[test]
+#[ignore = "requires installed Bubblewrap, ptrace and enabled Linux user namespaces"]
+#[cfg(all(
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn discovery_bound_input_metadata_matches_snapshot() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (root, output, mut plan) = isolated_fixture()?;
+    let input = output.path().join("caller");
+    fs::write(&input, b"source")?;
+    fs::set_permissions(&input, fs::Permissions::from_mode(0o644))?;
+    let original = crate::TreeTimestamp {
+        seconds: 456,
+        nanoseconds: 0,
+    };
+    crate::tree_fs::set_timestamp(&input, original)?;
+    let admitted = crate::TreeMetadata {
+        mode: 0o444,
+        modified: crate::TreeTimestamp::COMPILER,
+    };
+    plan.bind_probe_file(
+        &input,
+        SandboxPath::new(Path::new("/workspace/input"))?,
+        admitted,
+    )?;
+    symlink("input", root.path().join("workspace/alias"))?;
+    // GNU stat treats "-" as a literal filename, not stdin. Use a real
+    // descriptor metadata query without relying on procfs or magic links.
+    let probe_source = root.path().join("workspace/descriptor.c");
+    let probe = root.path().join("workspace/descriptor");
+    fs::write(
+        &probe_source,
+        r#"
+#include <stdio.h>
+#include <sys/stat.h>
+#include <unistd.h>
+int main(void) {
+    struct stat st;
+    if (fstat(STDIN_FILENO, &st)) return 1;
+    printf("%o %lld %lld\n", (unsigned)(st.st_mode & 0777),
+           (long long)st.st_mtime, (long long)st.st_size);
+    return 0;
+}
+"#,
+    )?;
+    let compiled = Command::new("gcc")
+        .arg(&probe_source)
+        .arg("-o")
+        .arg(&probe)
+        .output()?;
+    ensure!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let discovery = SandboxInvocation::new(
+        "/bin/sh".into(),
+        vec![
+            "-c".into(),
+            concat!(
+                "test ! -e /proc/self && ",
+                "! /usr/bin/unshare --user /usr/bin/true && ",
+                "/usr/bin/stat -Lc '%a %Y %s' /workspace/input /workspace/alias && ",
+                "/workspace/descriptor </workspace/input && ",
+                "printf scratch >/tmp/local && ",
+                "/usr/bin/touch -d @789 /tmp/local && ",
+                "/usr/bin/stat -c '%Y' /tmp/local",
+            )
+            .into(),
+        ],
+        Path::new("/workspace"),
+        Vec::new(),
+        0o022,
+    )?;
+    let result = plan.discovery_output(Path::new("/usr/bin/bwrap"), &discovery, &control())?;
+    let line = format!("444 {} 6", admitted.modified.seconds);
+    assert_eq!(
+        String::from_utf8(result.stdout)?,
+        format!("{line}\n{line}\n{line}\n789\n")
+    );
+    let physical = fs::metadata(input)?;
+    assert_eq!(physical.permissions().mode() & 0o777, 0o644);
+    assert_eq!(
+        physical.modified()?,
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(456)
+    );
+    Ok(())
+}
+
+#[test]
 #[cfg(all(
     target_endian = "little",
     any(target_arch = "x86_64", target_arch = "aarch64")
