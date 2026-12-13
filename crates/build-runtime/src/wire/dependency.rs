@@ -795,17 +795,22 @@ impl DependencyResolution {
                         && stable_attempt,
                     "runtime approval requires one unchanged immutable attempt root"
                 );
-                ensure!(
-                    receipt
-                        .incremental_guard
-                        .is_none_or(|guard| guard == *incremental_guard),
-                    "runtime approval cannot change a restored incremental proof"
-                );
+                validate_approved_guard(receipt, *incremental_guard)?;
             }
             _ => anyhow::bail!("dependency decision does not match the observed request"),
         }
         Ok(())
     }
+}
+
+fn validate_approved_guard(receipt: &RuntimeReceipt, incremental_guard: ContentId) -> Result<()> {
+    ensure!(
+        receipt
+            .incremental_guard
+            .is_none_or(|guard| guard == incremental_guard),
+        "runtime approval cannot change a restored incremental proof"
+    );
+    Ok(())
 }
 
 /// A discovery receipt contains only the observed invocations, never final
