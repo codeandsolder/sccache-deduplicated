@@ -67,10 +67,11 @@ impl Query<'_> {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod retained {
-    use super::{DiscoveryPaths, Policy, Query};
+    use super::{DiscoveryPaths, NativePreparation, Policy, Query};
     use crate::{
         build_runtime::{
-            ContentId, DiscoveryMode, FileVersion, QueryControl, TreeId, discovery::ProbeWitness,
+            ContentId, DiscoveryMode, FileDigestEvidence, FileVersion, PreparedTree, QueryControl,
+            TreeId, discovery::ProbeWitness,
         },
         dist::{PathTransformer, pkg::CompilerInputs},
         server::activity::TraceInterval,
@@ -91,6 +92,7 @@ mod retained {
     struct Proof {
         witness: ProbeWitness,
         tree: TreeId,
+        file_digests: FileDigestEvidence,
         paths: DiscoveryPaths,
         #[serde(with = "serde_bytes")]
         stdout: Vec<u8>,
@@ -105,6 +107,7 @@ mod retained {
     struct Publication<'a> {
         witness: &'a ProbeWitness,
         tree: TreeId,
+        file_digests: &'a FileDigestEvidence,
         paths: &'a DiscoveryPaths,
         #[serde(with = "serde_bytes")]
         stdout: &'a [u8],
@@ -205,7 +208,11 @@ mod retained {
             })
     }
 
-    fn capture(witness: &ProbeWitness, paths: &DiscoveryPaths, policy: &Policy) -> Result<TreeId> {
+    fn capture(
+        witness: &ProbeWitness,
+        paths: &DiscoveryPaths,
+        preparation: &NativePreparation,
+    ) -> Result<PreparedTree> {
         let mut inputs = CompilerInputs::new(PathTransformer::new());
         for path in witness
             .observed_paths()
@@ -231,10 +238,7 @@ mod retained {
                 inputs.directory(directory)?;
             }
         }
-        Ok(policy
-            .preparation
-            .prepare_mapping(inputs.into_native_mapping()?)?
-            .id())
+        preparation.prepare_mapping(inputs.into_native_mapping()?)
     }
 
     fn regular_output(path: &Path) -> Result<()> {
@@ -394,8 +398,19 @@ mod retained {
             {
                 return Ok(false);
             }
-            Ok(capture(&proof.witness, &proof.paths, policy)? == proof.tree
-                && proof.witness.validate_in(self.cwd, control)?)
+            let candidate = policy.preparation.isolated_observations();
+            candidate.restore_tree_evidence(&proof.file_digests)?;
+            let tree = capture(&proof.witness, &proof.paths, &candidate)?;
+            if tree.id() != proof.tree || !proof.witness.validate_in(self.cwd, control)? {
+                return Ok(false);
+            }
+            // Only admit identities confirmed by the freshly prepared tree
+            // into this request. Subsequent packaging still validates every
+            // pinned descriptor and authenticates any retained CAS input.
+            policy
+                .preparation
+                .restore_tree_evidence(&tree.file_digest_evidence()?)?;
+            Ok(true)
         }
 
         fn reuse(
@@ -459,13 +474,15 @@ mod retained {
                     return Ok(None);
                 }
             }
-            let tree = capture(&witness, paths, policy)?;
+            let tree = capture(&witness, paths, &policy.preparation)?;
+            let file_digests = tree.file_digest_evidence()?;
             if !witness.validate_in(self.cwd, control)? {
                 return Ok(None);
             }
             let file = probe_artifact::encode(&Publication {
                 witness: &witness,
-                tree,
+                tree: tree.id(),
+                file_digests: &file_digests,
                 paths,
                 stdout: &observed.output.stdout,
                 stderr: &observed.output.stderr,
@@ -537,7 +554,7 @@ mod retained {
             memo: &super::super::probe_memo::ProbeMemo,
         ) -> Result<(Output, DiscoveryPaths)> {
             let key = sccache_binary_codec::encoding().digest(
-                b"c-source-preprocessing-proof-v2",
+                b"c-source-preprocessing-proof-v3",
                 &(
                     self.executable,
                     super::super::invocation_argv0(self.executable.as_os_str()),
