@@ -1228,7 +1228,7 @@ fn record_native_argument_evidence(plan: &CompilerPlan, key: crate::build_runtim
             plan.gnu_driver_arguments,
         ) {
             Ok(fields) => {
-                super::input_evidence::emit(NATIVE_ARGUMENT_EVIDENCE_KIND, ContentId(key.0), fields)
+                super::input_evidence::emit(NATIVE_ARGUMENT_EVIDENCE_KIND, ContentId(key.0), fields);
             }
             Err(error) => debug!("Could not audit native arguments: {error:#}"),
         }
