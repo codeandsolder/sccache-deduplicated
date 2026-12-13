@@ -11,7 +11,7 @@ use redb::{ReadTransaction, ReadableDatabase, ReadableTable, WriteTransaction};
 
 use super::packages::PackagePublication;
 use super::{
-    Eviction, Inner, LeasedContent, NativeStore, Pins, Publication, StagedBlob, TREES, USAGE,
+    Eviction, Inner, LeasedContent, NativeStore, Pins, Publication, StagedBlob, TREES,
     UploadReservation, encoding, release_pin,
     space::{Root, UsageRoot},
 };
@@ -468,7 +468,7 @@ impl NativeStore {
     fn evict_tree_impl(&self, id: TreeId, mode: TreeEviction) -> Result<Eviction> {
         #[cfg(target_os = "linux")]
         self.drop_idle_views(Some(id))?;
-        let Some(mut claim) = self.inner.claim_eviction(Root::Tree(id))? else {
+        let Some(claim) = self.inner.claim_eviction(Root::Tree(id))? else {
             return Ok(Eviction::Pinned);
         };
         let write = self.inner.db.begin_write()?;
@@ -497,15 +497,7 @@ impl NativeStore {
         };
         #[cfg(target_os = "linux")]
         super::incremental::forget_tree(&write, id)?;
-        write
-            .open_table(USAGE)?
-            .remove(&UsageRoot::Tree(id).key())?;
-        write.commit()?;
-        claim.retired_usage = Some(UsageRoot::Tree(id));
-        drop(claim);
-        Ok(Eviction::Removed {
-            unreferenced_logical_bytes: bytes,
-        })
+        claim.commit(write, Some(UsageRoot::Tree(id)), bytes)
     }
 }
 

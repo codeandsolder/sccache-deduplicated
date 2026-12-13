@@ -13,6 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(test)]
+use crate::compiler::Language;
 use crate::compiler::args::{ArgDisposition, ArgInfo, FromArg, IntoArg};
 #[cfg(test)]
 use crate::compiler::c::ArtifactDescriptor;
@@ -26,16 +28,18 @@ use crate::compiler::gcc::ArgData::{
     PassThrough, PreprocessorArgument, PreprocessorArgumentFlag, PreprocessorArgumentPath, TooHard,
     Unhashed, UnhashedFlag,
 };
-use crate::compiler::{CompilerArguments, Language, gcc};
+use crate::compiler::{CompilerArguments, gcc};
 #[cfg(test)]
 use crate::dist;
-use crate::mock_command::{CommandCreatorSync, RunCommand};
+use crate::mock_command::CommandCreatorSync;
+#[cfg(test)]
+use crate::mock_command::RunCommand;
+#[cfg(test)]
 use crate::util::{resolve_compiler_avoiding_wrapper, run_input_output};
 use async_trait::async_trait;
 #[cfg(test)]
 use fs_err as fs;
 use itertools::Itertools;
-use log::Level::Trace;
 #[cfg(test)]
 use regex::Regex;
 #[cfg(test)]
@@ -50,7 +54,9 @@ use std::process;
 #[cfg(test)]
 use which::which_in;
 
-use crate::errors::{Context, Result, anyhow};
+#[cfg(test)]
+use crate::errors::Context;
+use crate::errors::{Result, anyhow};
 
 #[cfg(test)]
 const NVCC_GENERATED_FILENAME_SUFFIXES: &[&str] = &[
@@ -139,16 +145,8 @@ impl CCompilerImpl for Nvcc {
             );
         }
 
-        let arguments = try_or_cannot_cache!(
-            super::response_files::expand_driver_arguments(
-                &arguments,
-                cwd,
-                super::response_files::Dialect::Vendor
-            ),
-            "@"
-        );
         let parsed_args =
-            gcc::parse_arguments(&arguments, cwd, (gcc::ARGS, ARGS), false, self.kind());
+            super::nvidia_driver::parse_arguments(&arguments, cwd, ARGS, false, self.kind());
 
         match parsed_args {
             CompilerArguments::Ok(mut parsed_args) => {
@@ -169,109 +167,9 @@ impl CCompilerImpl for Nvcc {
     where
         T: CommandCreatorSync,
     {
-        let CPreprocessContext {
-            creator,
-            executable,
-            parsed_args,
-            cwd,
-            env_vars,
-            ..
-        } = context;
-        let env_vars = env_vars
-            .iter()
-            .filter(|(k, _)| k != "NVCC_PREPEND_FLAGS" && k != "NVCC_APPEND_FLAGS")
-            .cloned()
-            .collect::<Vec<_>>();
-
-        let language = match parsed_args.language {
-            Language::C => Ok("c"),
-            Language::Cxx => Ok("c++"),
-            Language::ObjectiveC => Ok("objective-c"),
-            Language::ObjectiveCxx => Ok("objective-c++"),
-            Language::Cuda => Ok("cu"),
-            _ => Err(anyhow!("PCH not supported by nvcc")),
-        }?;
-
-        // Resolve compiler avoiding ccache wrappers to prevent double-caching.
-        let resolved_executable = resolve_compiler_avoiding_wrapper(executable, &env_vars);
-
-        let output_file_name = parsed_args
-            .outputs
-            .get("obj")
-            .context("Missing object file output")?
-            .path
-            .file_name()
-            .context("Object output path has no file name")?
-            .to_owned();
-
-        let initialize_cmd_and_args = || {
-            let mut command = creator.clone().new_command_sync(&resolved_executable);
-            command
-                .current_dir(cwd)
-                .env_clear()
-                .envs(env_vars.clone())
-                .args(&parsed_args.preprocessor_args)
-                .args(&parsed_args.common_args)
-                .arg("-x")
-                .arg(language)
-                .arg(&parsed_args.input);
-            command
-        };
-
-        let dependencies_command = || {
-            // NVCC doesn't support generating both the dependency information
-            // and the preprocessor output at the same time. So if we have
-            // need for both, we need separate compiler invocations
-            let mut dependency_cmd = initialize_cmd_and_args();
-            dependency_cmd.args(
-                &parsed_args
-                    .dependency_args
-                    .iter()
-                    .map(|arg| match arg.to_str().unwrap_or_default() {
-                        "-MD" | "--generate-dependencies-with-compile" => "-M",
-                        "-MMD" | "--generate-nonsystem-dependencies-with-compile" => "-MM",
-                        arg => arg,
-                    })
-                    // protect against duplicate -M and -MM flags after transform
-                    .unique()
-                    .collect::<Vec<_>>(),
-            );
-            if log_enabled!(Trace) {
-                trace!(
-                    "[{}]: dependencies command: {dependency_cmd:?}",
-                    output_file_name.to_string_lossy()
-                );
-            }
-            dependency_cmd
-        };
-
-        let preprocessor_command = || {
-            let mut preprocess_cmd = initialize_cmd_and_args();
-            // NVCC only supports `-E` when it comes after preprocessor and common flags.
-            preprocess_cmd.arg("-E");
-            preprocess_cmd.arg(match self.host_compiler {
-                // nvc/nvc++ don't support eliding line numbers
-                NvccHostCompiler::Nvhpc => "",
-                // msvc requires the `-EP` flag to elide line numbers
-                NvccHostCompiler::Msvc => "-Xcompiler=-EP",
-                // other host compilers are presumed to match `gcc` behavior
-                NvccHostCompiler::Gcc => "-Xcompiler=-P",
-            });
-            if log_enabled!(Trace) {
-                trace!(
-                    "[{}]: preprocessor command: {preprocess_cmd:?}",
-                    output_file_name.to_string_lossy()
-                );
-            }
-            preprocess_cmd
-        };
-
-        // Chain dependency generation and the preprocessor command to emulate a `proper` front end
-        if !parsed_args.dependency_args.is_empty() {
-            run_input_output(dependencies_command(), None).await?;
-        }
-
-        run_input_output(preprocessor_command(), None).await
+        super::nvidia_driver::Driver::Nvcc(&self.host_compiler)
+            .preprocess(context)
+            .await
     }
 
     fn generate_native_command(

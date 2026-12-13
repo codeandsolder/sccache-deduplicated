@@ -212,6 +212,23 @@ fn trim(
     }
 }
 
+// A single-alias eviction need not decode a result manifest when
+// receipt retention is disabled. Whole-result eviction reuses its already
+// decoded manifest across every alias.
+pub(super) fn remember_evicted<M: std::borrow::Borrow<ResultManifest>>(
+    write: &WriteTransaction,
+    action: ActionKey,
+    limit: u64,
+    manifest: impl FnOnce() -> Result<M>,
+) -> Result<()> {
+    if limit == 0 {
+        duplicate_results::forget(write, action)?;
+    } else {
+        remember(write, action, manifest()?.borrow(), None, limit, None)?;
+    }
+    Ok(())
+}
+
 pub(super) fn remember(
     write: &WriteTransaction,
     action: ActionKey,
