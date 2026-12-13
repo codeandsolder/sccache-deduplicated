@@ -2597,6 +2597,177 @@ fn request_traces_follow_real_worker_and_cache_hit() -> Result<()> {
     Ok(())
 }
 
+/// The complete client trace is emitted with its key evidence after the
+/// preparation intervals. Assert the actual compiler launch count rather than
+/// trusting a memo hit counter or an unchanged result key.
+fn c_preparation_trace(collector: &TraceCollector) -> Result<(String, usize, u64)> {
+    let spans = collector.collect(|spans| {
+        spans.iter().any(|root| {
+            root.name == "compile"
+                && root.parent_span_id.is_empty()
+                && spans.iter().any(|span| {
+                    span.trace_id == root.trace_id
+                        && trace_attribute(span, "sccache.key.kind").as_deref()
+                            == Some("c-input-details-v4")
+                })
+        })
+    })?;
+    let root = spans
+        .iter()
+        .find(|span| span.name == "compile" && span.parent_span_id.is_empty())
+        .context("missing client compilation trace")?;
+    assert!(
+        trace_attribute(root, "sccache.omitted_intervals").is_none(),
+        "truncated compilation trace"
+    );
+    let launches = spans
+        .iter()
+        .filter(|span| {
+            span.trace_id == root.trace_id
+                && matches!(
+                    span.name.as_str(),
+                    "c_preprocessor"
+                        | "c_preprocessor_alternate_clock"
+                        | "c_preprocessor_tokenless"
+                        | "c_preprocessor_projected"
+                )
+        })
+        .count();
+    let preparation = spans
+        .iter()
+        .filter(|span| span.trace_id == root.trace_id && span.name == "hash_inputs")
+        .map(|span| {
+            span.end_time_unix_nano
+                .saturating_sub(span.start_time_unix_nano)
+        })
+        .sum();
+    Ok((
+        trace_attribute(root, "sccache.outcome").context("missing compile outcome")?,
+        launches,
+        preparation,
+    ))
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
+fn native_c_preprocessing_proofs_eliminate_warm_launches() -> Result<()> {
+    let temp = tempfile::Builder::new()
+        .prefix("native-c-source-proof-")
+        .tempdir_in("/tmp")?;
+    let root = temp.path();
+    let collector = TraceCollector::start()?;
+    let fleet = Fleet::start_with_trace(
+        root,
+        BTreeMap::new(),
+        sccache::build_runtime::PackageTransferCost::default(),
+        Some(&collector.endpoint),
+        1200,
+    )?;
+    let mut service = LocalService::start_configured(
+        root,
+        &fleet,
+        Some(trace_config(root, &collector.endpoint, "client")),
+        CompilerAliases::default(),
+        None,
+        ConnectionLimits::default(),
+    )?;
+    // The projected namespace must not use the sandbox's private /tmp as
+    // the source root. Keep output directory mutations separate from header
+    // search directories, which are legitimate witness dependencies.
+    let sources = tempfile::Builder::new()
+        .prefix(".native-c-proof-sources-")
+        .tempdir_in(std::env::current_dir()?)?;
+    let mut fixtures = Vec::new();
+    for (name, extension) in [
+        ("gcc", "c"),
+        ("g++", "cc"),
+        ("clang", "c"),
+        ("clang++", "cc"),
+    ] {
+        let cwd = sources.path().join(name);
+        for directory in ["first", "second", "out"] {
+            fs::create_dir_all(cwd.join(directory))?;
+        }
+        let source = format!("probe.{extension}");
+        fs::write(cwd.join(&source), b"#include <value.h>\n#warning source-proof-diagnostic\nint value(void) { return VALUE; }\n")?;
+        fs::write(cwd.join("second/value.h"), b"#define VALUE 17\n")?;
+        fs::write(cwd.join("out/probe.d"), b"stale depfile")?;
+        fixtures.push((name, cwd, source));
+    }
+    std::thread::sleep(Duration::from_secs(4));
+    for (name, cwd, source) in fixtures {
+        let compiler = Path::new("/usr/bin").join(name);
+        let run = || -> Result<_> {
+            let output = service
+                .command(executable::sccache())
+                .arg(&compiler)
+                .args([
+                    "-O2",
+                    "-g",
+                    "-MD",
+                    "-MF",
+                    "out/probe.d",
+                    "-Ifirst",
+                    "-Isecond",
+                    "-c",
+                    &source,
+                    "-o",
+                    "out/probe.o",
+                ])
+                .env("SOURCE_DATE_EPOCH", "1700000000")
+                .env("SCCACHE_LOG", "sccache::native_action=info")
+                .current_dir(&cwd)
+                .output()?;
+            let report = action_report(&output)?;
+            let trace = c_preparation_trace(&collector)?;
+            assert_eq!(trace.0, report.1);
+            let diagnostics = String::from_utf8_lossy(&output.stderr)
+                .lines()
+                .filter(|line| !line.contains("native_action "))
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            Ok((
+                report,
+                trace,
+                fs::read(cwd.join("out/probe.o"))?,
+                fs::read(cwd.join("out/probe.d"))?,
+                diagnostics,
+            ))
+        };
+        let (cold, cold_trace, object, dependencies, diagnostics) = run()?;
+        assert_eq!(cold.1, "worker");
+        assert!(cold_trace.1 > 0, "{name}: cold action did not preprocess");
+        // Force actual dependency replay rather than accept an old depfile.
+        fs::write(cwd.join("out/probe.d"), b"not the compiler's dependencies")?;
+        let (warm, warm_trace, replayed_object, replayed_dependencies, replayed_diagnostics) =
+            run()?;
+        assert_eq!(warm, (cold.0.clone(), "hit".into()));
+        assert_eq!(
+            warm_trace.1, 0,
+            "{name}: warm compiler executed preprocessing"
+        );
+        assert_eq!(replayed_object, object);
+        assert_eq!(replayed_dependencies, dependencies);
+        assert_eq!(replayed_diagnostics, diagnostics);
+        eprintln!(
+            "{name}: cold preprocessing launches {}, preparation {} ns; warm launches {}, preparation {} ns",
+            cold_trace.1, cold_trace.2, warm_trace.1, warm_trace.2
+        );
+        // An earlier missing header was part of the proof even though it
+        // was not a content input. Inserting it must invalidate the result.
+        fs::write(cwd.join("first/value.h"), b"#define VALUE 91\n")?;
+        let (shadowed, trace, shadowed_object, shadowed_dependencies, _) = run()?;
+        assert_eq!(shadowed.1, "worker");
+        assert_ne!(shadowed.0, cold.0);
+        assert!(trace.1 > 0, "{name}: missing header lookup not invalidated");
+        assert_ne!(shadowed_object, object);
+        assert_ne!(shadowed_dependencies, dependencies);
+    }
+    service.stop()?;
+    fleet.finish()?;
+    Ok(())
+}
+
 fn trace_attribute(
     span: &opentelemetry_proto::tonic::trace::v1::Span,
     key: &str,

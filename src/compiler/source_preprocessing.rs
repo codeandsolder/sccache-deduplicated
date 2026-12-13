@@ -69,7 +69,7 @@ impl Query<'_> {
 mod retained {
     use super::*;
     use crate::{
-        build_runtime::{QueryControl, TreeId, discovery::ProbeWitness},
+        build_runtime::{FileVersion, QueryControl, TreeId, discovery::ProbeWitness},
         dist::{PathTransformer, pkg::CompilerInputs},
         server::shared::probe_artifact::{self, ArtifactUpdate},
     };
@@ -78,10 +78,7 @@ mod retained {
     use std::{
         fs,
         io::Write as _,
-        os::unix::{
-            fs::{MetadataExt as _, OpenOptionsExt as _},
-            process::ExitStatusExt as _,
-        },
+        os::unix::{fs::MetadataExt as _, process::ExitStatusExt as _},
     };
 
     #[derive(Serialize, Deserialize)]
@@ -94,6 +91,83 @@ mod retained {
         #[serde(with = "serde_bytes")]
         stderr: Vec<u8>,
         writes: BTreeMap<PathBuf, Vec<u8>>,
+        destination: Option<OutputDestination>,
+    }
+
+    /// The output may be missing on the next invocation. Bind the parent
+    /// directory and leaf spelling, rather than the old output inode.
+    /// Never replay into a reselected directory or an alias of an input.
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct OutputDestination {
+        parent: PathBuf,
+        device: u64,
+        inode: u64,
+    }
+
+    impl OutputDestination {
+        fn capture(path: &Path) -> Result<Self> {
+            regular_output(path)?;
+            let parent = path
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("depfile has no parent"))?
+                .canonicalize()?;
+            let metadata = fs::metadata(&parent)?;
+            ensure!(metadata.is_dir(), "depfile parent is not a directory");
+            Ok(Self {
+                parent,
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            })
+        }
+
+        fn matches(&self, path: &Path) -> bool {
+            Self::capture(path).is_ok_and(|current| current == *self)
+        }
+
+        fn replay(&self, path: &Path, bytes: &[u8], witness: &ProbeWitness) -> Result<()> {
+            use rustix::fs::{Mode, OFlags, open, openat};
+            ensure!(self.matches(path), "depfile destination changed");
+            let parent = open(
+                &self.parent,
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?;
+            let parent = fs::File::from(parent);
+            let meta = parent.metadata()?;
+            ensure!(
+                meta.dev() == self.device && meta.ino() == self.inode,
+                "depfile parent changed during open"
+            );
+            let leaf = path
+                .file_name()
+                .ok_or_else(|| anyhow::anyhow!("missing depfile filename"))?;
+            // Opening without truncation lets us verify the descriptor's
+            // identity, link count and independence before changing bytes.
+            let mut file = fs::File::from(openat(
+                &parent,
+                leaf,
+                OFlags::WRONLY
+                    | OFlags::CREATE
+                    | OFlags::NOFOLLOW
+                    | OFlags::NONBLOCK
+                    | OFlags::CLOEXEC,
+                Mode::from_bits_truncate(0o666),
+            )?);
+            let meta = file.metadata()?;
+            let current = fs::symlink_metadata(path)?;
+            ensure!(
+                meta.is_file()
+                    && meta.nlink() == 1
+                    && current.dev() == meta.dev()
+                    && current.ino() == meta.ino()
+                    && self.matches(path)
+                    && !witness.contains_inode(FileVersion::from(&meta)),
+                "depfile aliases an input or changed during open"
+            );
+            file.set_len(0)?;
+            file.write_all(bytes)?;
+            Ok(())
+        }
     }
 
     fn known(paths: &DiscoveryPaths, policy: &Policy) -> bool {
@@ -145,29 +219,6 @@ mod retained {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        Ok(())
-    }
-
-    fn replay(path: &Path, bytes: &[u8]) -> Result<()> {
-        regular_output(path)?;
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o666)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)?;
-        let meta = file.metadata()?;
-        let current = fs::symlink_metadata(path)?;
-        ensure!(
-            meta.is_file()
-                && meta.nlink() == 1
-                && meta.ino() == current.ino()
-                && meta.dev() == current.dev(),
-            "depfile changed while opening"
-        );
-        file.set_len(0)?;
-        file.write_all(bytes)?;
         Ok(())
     }
 
@@ -233,6 +284,11 @@ mod retained {
             control: &QueryControl<'_>,
         ) -> Result<bool> {
             if !self.effects_match(&proof.writes)
+                || !match (&proof.destination, &self.depfile) {
+                    (Some(destination), Some(path)) => destination.matches(path),
+                    (None, None) => true,
+                    _ => false,
+                }
                 || !known(&proof.paths, policy)
                 || (proof.stdout.len() as u64).saturating_add(proof.stderr.len() as u64)
                     > control.output_limit
@@ -250,7 +306,7 @@ mod retained {
             memo: &super::super::probe_memo::ProbeMemo,
         ) -> Result<(Output, DiscoveryPaths)> {
             let key = sccache_binary_codec::encoding().digest(
-                b"c-source-preprocessing-proof-v1",
+                b"c-source-preprocessing-proof-v2",
                 &(
                     self.executable,
                     super::super::invocation_argv0(self.executable.as_os_str()),
@@ -272,7 +328,14 @@ mod retained {
                             }
                             control.check()?;
                             for (path, bytes) in &proof.writes {
-                                replay(path, bytes)?;
+                                proof
+                                    .destination
+                                    .as_ref()
+                                    .ok_or_else(|| anyhow::anyhow!("missing depfile destination"))?
+                                    .replay(path, bytes, &proof.witness)?;
+                            }
+                            if !proof.witness.validate_in(self.cwd, control)? {
+                                return Ok(None);
                             }
                             proof.paths.proof = Some(std::sync::Arc::new(proof.witness));
                             Ok(Some((
@@ -293,6 +356,11 @@ mod retained {
                         }
                     }
                     control.check()?;
+                    let destination = self
+                        .depfile
+                        .as_ref()
+                        .map(|path| OutputDestination::capture(path))
+                        .transpose();
                     let mut command = super::super::process_command(self.executable);
                     command
                         .current_dir(self.cwd)
@@ -326,9 +394,15 @@ mod retained {
                         {
                             return Ok(None);
                         }
+                        let destination = destination?;
                         for (path, bytes) in &writes {
                             regular_output(path)?;
-                            if fs::read(path)? != *bytes {
+                            if !destination
+                                .as_ref()
+                                .is_some_and(|destination| destination.matches(path))
+                                || witness.contains_inode(FileVersion::from(&fs::metadata(path)?))
+                                || fs::read(path)? != *bytes
+                            {
                                 return Ok(None);
                             }
                         }
@@ -347,6 +421,7 @@ mod retained {
                             #[serde(with = "serde_bytes")]
                             stderr: &'a [u8],
                             writes: BTreeMap<PathBuf, Vec<u8>>,
+                            destination: Option<OutputDestination>,
                         }
                         let file = probe_artifact::encode(&Publication {
                             witness: &witness,
@@ -355,6 +430,7 @@ mod retained {
                             stdout: &output.stdout,
                             stderr: &output.stderr,
                             writes,
+                            destination,
                         })?;
                         paths.proof = Some(std::sync::Arc::new(witness));
                         Ok(Some(file))

@@ -239,6 +239,17 @@ impl ProbeWitness {
         self.paths.keys().map(Path::new)
     }
 
+    /// True if the inode is already part of the observed input closure.
+    /// A replayed output must never truncate an alias of any such input.
+    #[must_use = "output aliases cannot be replayed as independent files"]
+    pub fn contains_inode(&self, version: FileVersion) -> bool {
+        self.paths.values().any(|lookup| {
+            [&lookup.followed, &lookup.lexical].into_iter().any(|stamp| {
+                matches!(stamp, Stamp::Present(observed) if observed.inode_identity() == version.inode_identity())
+            })
+        })
+    }
+
     pub(super) const fn viable(&self) -> bool {
         !self.volatile
     }
