@@ -183,17 +183,20 @@ pub fn read_verified<T>(
         }
     }
 
-    let mut reader = DigestReader {
-        reader: io::BufReader::with_capacity(128 * 1024, reader),
-        digest: BlobDigest::new(Some(expected.size)),
-    };
+    let mut reader = io::BufReader::with_capacity(
+        128 * 1024,
+        DigestReader {
+            reader,
+            digest: BlobDigest::new(Some(expected.size)),
+        },
+    );
     let value = consume(&mut reader)?;
     let mut trailing = [0];
     ensure!(
         reader.read(&mut trailing)? == 0,
         "unconsumed logical blob data"
     );
-    expected.verify(reader.digest.finish())?;
+    expected.verify(reader.into_inner().digest.finish())?;
     Ok(value)
 }
 
