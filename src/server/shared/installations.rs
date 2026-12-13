@@ -15,6 +15,8 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(feature = "dist-server")]
+mod images;
 mod libraries;
 use libraries::Groups;
 pub use libraries::LibraryGroup;
@@ -133,12 +135,31 @@ fn subtree(entries: &Entries, path: &[u8], direct: bool) -> Entries {
 }
 
 pub(super) struct Mounted {
-    mount: InstallationMount,
+    source: InstallationSource,
     index: Index,
     encoded: File,
     root_manifest: File,
     blobs: BTreeMap<crate::build_runtime::ContentId, u64>,
     groups: Groups,
+}
+
+enum InstallationSource {
+    Mount(InstallationMount),
+    #[cfg(feature = "dist-server")]
+    Image {
+        _root: File,
+        lease: crate::build_runtime::TreeLease,
+    },
+}
+
+impl InstallationSource {
+    fn lease(&self) -> &crate::build_runtime::TreeLease {
+        match self {
+            Self::Mount(mount) => mount.lease(),
+            #[cfg(feature = "dist-server")]
+            Self::Image { lease, .. } => lease,
+        }
+    }
 }
 
 impl Mounted {
@@ -151,7 +172,7 @@ impl Mounted {
             self.blobs.get(&blob.id) == Some(&blob.size),
             "blob is outside installation generation"
         );
-        self.mount.lease().open_physical(blob.id)
+        self.source.lease().open_physical(blob.id)
     }
 
     pub(super) fn library_files(&self, trees: &[TreeId]) -> Result<Vec<&File>> {
@@ -168,7 +189,7 @@ impl Mounted {
     }
 
     pub(super) fn entries(&self, paths: &[TreePath]) -> Vec<Option<TreeEntry>> {
-        let entries = &self.mount.lease().manifest().entries;
+        let entries = &self.source.lease().manifest().entries;
         paths
             .iter()
             .map(|path| entries.get(path).cloned())
@@ -177,7 +198,7 @@ impl Mounted {
 
     pub(super) fn subtree(&self, root: &TreePath, direct: bool) -> Entries {
         subtree(
-            &self.mount.lease().manifest().entries,
+            &self.source.lease().manifest().entries,
             root.as_bytes(),
             direct,
         )
@@ -197,7 +218,7 @@ impl Mounted {
                     .iter()
                     .map(|id| {
                         if *id == libraries.index.tree {
-                            Ok(libraries.mount.lease().manifest().clone())
+                            Ok(libraries.source.lease().manifest().clone())
                         } else {
                             Ok(libraries.groups.get(id)?.manifest.clone())
                         }
@@ -215,7 +236,11 @@ impl Mounted {
 }
 
 #[derive(Default)]
-pub struct Installations(BTreeMap<Generation, Arc<Mounted>>);
+pub struct Installations {
+    fixed: BTreeMap<Generation, Arc<Mounted>>,
+    #[cfg(feature = "dist-server")]
+    images: images::Images,
+}
 
 impl Installations {
     #[cfg(feature = "dist-server")]
@@ -265,7 +290,10 @@ impl Installations {
             let mount = InstallationMount::new(lease, &config.root, true)?;
             Self::insert(&mut generations, mount, targets, recipe.compilers)?;
         }
-        Ok(Self(generations))
+        Ok(Self {
+            fixed: generations,
+            ..Self::default()
+        })
     }
 
     #[cfg(any(feature = "dist-server", test))]
@@ -275,11 +303,26 @@ impl Installations {
         targets: BTreeSet<String>,
         compilers: BTreeMap<TreePath, crate::build_runtime::CompilerDriver>,
     ) -> Result<()> {
-        let tree = mount.lease().manifest();
+        let generation = identity(mount.root())?;
+        let mounted = Self::describe(InstallationSource::Mount(mount), targets, compilers)?;
+        ensure!(
+            generations.insert(generation, mounted).is_none(),
+            "duplicate installation generation"
+        );
+        Ok(())
+    }
+
+    #[cfg(any(feature = "dist-server", test))]
+    fn describe(
+        source: InstallationSource,
+        targets: BTreeSet<String>,
+        compilers: crate::build_runtime::CompilerDescriptors,
+    ) -> Result<Arc<Mounted>> {
+        let tree = source.lease().manifest();
         let blobs = tree.blobs()?;
         let mut groups = Groups::new(tree)?;
         let index = Index::new(
-            mount.lease().id(),
+            source.lease().id(),
             tree,
             targets,
             compilers,
@@ -287,24 +330,14 @@ impl Installations {
         );
         let encoded = super::probe_artifact::encode(&index)?;
         let root_manifest = super::probe_artifact::encode(tree)?;
-        let generation = identity(mount.root())?;
-        ensure!(
-            generations
-                .insert(
-                    generation,
-                    Arc::new(Mounted {
-                        mount,
-                        index,
-                        encoded,
-                        root_manifest,
-                        blobs,
-                        groups,
-                    })
-                )
-                .is_none(),
-            "duplicate installation generation"
-        );
-        Ok(())
+        Ok(Arc::new(Mounted {
+            source,
+            index,
+            encoded,
+            root_manifest,
+            blobs,
+            groups,
+        }))
     }
 
     #[cfg(test)]
@@ -320,15 +353,45 @@ impl Installations {
     ) -> Result<Self> {
         let mut generations = BTreeMap::new();
         Self::insert(&mut generations, mount, targets, compilers)?;
-        Ok(Self(generations))
+        Ok(Self {
+            fixed: generations,
+            ..Self::default()
+        })
     }
 
-    pub(super) fn get(&self, generation: Generation) -> Option<&Arc<Mounted>> {
-        self.0.get(&generation)
+    pub(super) fn get(&self, generation: Generation) -> Result<Option<Arc<Mounted>>> {
+        if let Some(mounted) = self.fixed.get(&generation) {
+            return Ok(Some(Arc::clone(mounted)));
+        }
+        #[cfg(feature = "dist-server")]
+        return self.images.get(generation);
+        #[cfg(not(feature = "dist-server"))]
+        Ok(None)
     }
 
-    pub(super) fn local(&self, root: &File) -> Result<Option<Proof>> {
-        Ok(self.get(identity(root)?).map(Mounted::proof))
+    pub(super) fn admit(
+        &self,
+        root: &File,
+        store: Option<&crate::build_runtime::NativeStore>,
+    ) -> Result<Option<Arc<Mounted>>> {
+        let generation = identity(root)?;
+        if let Some(mounted) = self.get(generation)? {
+            return Ok(Some(mounted));
+        }
+        #[cfg(feature = "dist-server")]
+        if let Some(store) = store {
+            return self.images.admit(root, generation, store);
+        }
+        let _ = store;
+        Ok(None)
+    }
+
+    pub(super) fn local(
+        &self,
+        root: &File,
+        store: Option<&crate::build_runtime::NativeStore>,
+    ) -> Result<Option<Proof>> {
+        Ok(self.admit(root, store)?.as_ref().map(Mounted::proof))
     }
 }
 

@@ -495,6 +495,29 @@ fn information_exit_keeps_possible_side_outputs_and_required_compile_outputs() {
 }
 
 /// The same normalized assignments drive relocation and actual execution.
+fn managed_driver_environment(
+    driver: &driver::DriverPlan,
+    native: Option<&super::NativePreparation>,
+) -> Result<bool> {
+    let environment = native
+        .map(super::NativePreparation::managed_environment)
+        .transpose()?
+        .flatten();
+    Ok(if let Some(environment) = &environment {
+        // Compound source projection still needs its discovery sandbox.
+        let mut covered = driver.compilation.tools.is_empty()
+            && driver.compilation.generated.is_empty()
+            && driver.compilation.inputs.is_empty()
+            && environment.file(&driver.executable)?.is_some();
+        for tool in &driver.tools {
+            covered &= environment.file(tool)?.is_some();
+        }
+        covered
+    } else {
+        false
+    })
+}
+
 fn execution_environment(
     capture: &super::link_capture::CapturedInvocation,
     tools: &pkg::NativeToolchain,
@@ -1516,23 +1539,7 @@ impl LinkInputs {
         (native, relocate): (Option<&super::NativePreparation>, bool),
         projection: ProjectionRequest,
     ) -> Result<DirectDriverPlan> {
-        let environment = native
-            .map(super::NativePreparation::managed_environment)
-            .transpose()?
-            .flatten();
-        let managed = if let Some(environment) = &environment {
-            // Compound source projection still needs its discovery sandbox.
-            let mut covered = driver.compilation.tools.is_empty()
-                && driver.compilation.generated.is_empty()
-                && driver.compilation.inputs.is_empty()
-                && environment.file(&driver.executable)?.is_some();
-            for tool in &driver.tools {
-                covered &= environment.file(tool)?.is_some();
-            }
-            covered
-        } else {
-            false
-        };
+        let managed = managed_driver_environment(&driver, native)?;
         let relocate_relative = native.filter(|_| relocate);
         // Captured generated paths are created by rustc itself in the final
         // action. All other paths have to be resolved in the caller's view.

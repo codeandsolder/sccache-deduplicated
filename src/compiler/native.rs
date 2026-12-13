@@ -1644,18 +1644,14 @@ fn normalize_toolchain_environment(
     }
 }
 
-fn prepare_toolchain(
-    packager: super::packaging::DeferredToolchain,
-    digests: &SourceDigestCache,
-    native: Option<&NativePreparation>,
+fn prepare_managed_toolchain(
+    packager: &super::packaging::DeferredToolchain,
+    native: &NativePreparation,
     command: &mut CommandSpec,
-    inputs: &TreeManifest,
-) -> Result<PreparedToolchain> {
-    let _capture = TraceInterval::new(IntervalKind::ToolchainCapture);
-    let opaque = packager.uses_opaque_scope() && opaque_compiler_extension(command, inputs);
-    let preserves_environment = packager.preserves_environment();
-    if let Some(native) = native
-        && let Some(environment) = native.managed_environment()?
+    opaque: bool,
+    preserves_environment: bool,
+) -> Result<Option<PreparedToolchain>> {
+    if let Some(environment) = native.managed_environment()?
         && let Some(executable) = packager.managed_executable()
         && environment.compiler(executable)?.is_some()
         && packager.managed_covers_inputs(&environment)?
@@ -1673,14 +1669,33 @@ fn prepare_toolchain(
         );
         let source_driver = packager.managed_source_driver(command, &environment)?;
         let source_driver = bind_source_driver(&[tree.manifest()], command, source_driver)?;
-        return Ok(PreparedToolchain {
+        return Ok(Some(PreparedToolchain {
             tree,
             installed: Vec::new(),
             runtime_bootstrap: BTreeSet::new(),
             additional_identity: Some(ContentId(environment.id().0)),
             coordinates: dist::PathLayout::default(),
             source_driver,
-        });
+        }));
+    }
+    Ok(None)
+}
+
+fn prepare_toolchain(
+    packager: super::packaging::DeferredToolchain,
+    digests: &SourceDigestCache,
+    native: Option<&NativePreparation>,
+    command: &mut CommandSpec,
+    inputs: &TreeManifest,
+) -> Result<PreparedToolchain> {
+    let _capture = TraceInterval::new(IntervalKind::ToolchainCapture);
+    let opaque = packager.uses_opaque_scope() && opaque_compiler_extension(command, inputs);
+    let preserves_environment = packager.preserves_environment();
+    if let Some(native) = native
+        && let Some(toolchain) =
+            prepare_managed_toolchain(&packager, native, command, opaque, preserves_environment)?
+    {
+        return Ok(toolchain);
     }
     let start = Instant::now();
     let super::packaging::SelectedToolchain {

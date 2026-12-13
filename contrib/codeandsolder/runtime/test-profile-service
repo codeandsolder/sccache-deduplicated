@@ -103,7 +103,14 @@ for i in {1..8}; do [[ $(cat "$root/reply-$i") == "sha256:$key|$key" ]]; done
 [[ $(wc -l < "$root/authority/builds") == 1 ]]
 [[ $(wc -l < "$root/authority/exports") == 1 ]]
 [[ $(wc -l < "$root/client/imports") == 1 ]]
+# Registration follows the selected image and requires neither a manual
+# administrator step nor a separate package resolution.
+environment() { "$profile" environment "$1" "$root/client/runtime-environments" "$socket"; }
+[[ $(environment "$base") == "$root/client/runtime-environments/${base#sha256:}" ]]
+[[ $(environment "sha256:$key") == "$root/client/runtime-environments/$key" ]]
+[[ $(<"$root/client/runtime-environments/$key/image") == "sha256:$key" ]]
 touch "$root/offline"
+[[ $(environment "sha256:$key") == "$root/client/runtime-environments/$key" ]]
 [[ $(ensure "$root/request") == "sha256:$key|$key" ]]
 if ensure "$root/other" > "$root/failure" 2>&1; then exit 1; fi
 rg -q 'provisioning failed' "$root/failure"

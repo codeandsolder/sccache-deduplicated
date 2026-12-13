@@ -42,8 +42,46 @@ read -r authority < "$site/runtime-profile-authority"
 [[ $authority == local || $authority == ssh ]] || fail 'Invalid runtime profile authority configuration'
 read -r configured_base < "$site/runtime-image"
 [[ $configured_base =~ ^sha256:[0-9a-f]{64}$ ]] || fail 'Invalid configured runtime base'
+register_environment() (
+    local image=$1 directory record lockfd selected metadata key
+    [[ $image =~ ^sha256:[0-9a-f]{64}$ ]] || fail 'Invalid environment image'
+    # Verify a base or an already approved derived image, never an arbitrary
+    # caller-selected container. Both local and imported profiles use this
+    # same registration transaction.
+    : > "$scratch/empty"
+    metadata=$("$profile" verify "$image" "$scratch/empty")
+    [[ ${metadata%%|*} == "$image" ]] || fail 'Invalid runtime selection'
+    key=${metadata#*|}
+    if [[ $image != "$configured_base" ]]; then
+        [[ $key =~ ^[0-9a-f]{64}$ ]] || fail 'Image is not an approved runtime profile'
+        record=$catalog/${configured_base#sha256:}/$key
+        [[ -f $record && ! -L $record && $(<"$record") == "$image" ]] ||
+            fail 'Image is not registered with the configured fleet base'
+    fi
+    directory=$site/runtime-environments
+    mkdir -p -- "$directory/.locks"
+    exec {lockfd}>"$directory/.locks/${image#sha256:}"
+    flock -x "$lockfd"
+    selected=$directory/${image#sha256:}
+    if [[ ! -d $selected ]]; then
+        mkdir -m 0755 -- "$selected"
+    fi
+    if [[ ! -f $selected/image ]]; then
+        printf '%s\n' "$image" > "$selected/.image.pending"
+        chmod 0644 "$selected/.image.pending"
+        mv -T -- "$selected/.image.pending" "$selected/image"
+    fi
+    [[ $(<"$selected/image") == "$image" ]] || fail 'Conflicting runtime environment registration'
+    printf '%s\n' "$image"
+)
+
 if [[ $mode == socket ]]; then
-    IFS= read -r -n 72 base || fail 'Missing runtime base'
+    IFS= read -r -n 84 base || fail 'Missing runtime base'
+    if [[ $base == environment\ * ]]; then
+        register_environment "${base#environment }" > "$scratch/response"
+        send_socket_response
+        exit 0
+    fi
     operation=resolve
 else
     [[ $authority == local ]] || fail 'Only the authoritative host serves SSH profile requests'

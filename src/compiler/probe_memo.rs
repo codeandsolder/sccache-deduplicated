@@ -360,6 +360,7 @@ impl ProbeMemo {
         })?
         .map(Arc::new);
         *selected = Some(environment.clone());
+        drop(selected);
         Ok(environment)
     }
 

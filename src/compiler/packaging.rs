@@ -189,7 +189,7 @@ impl DeferredToolchain {
         Ok(true)
     }
 
-    pub(super) fn preprocessed_c(&self, opaque: bool) -> bool {
+    pub(super) const fn preprocessed_c(&self, opaque: bool) -> bool {
         matches!(
             self,
             Self::C(

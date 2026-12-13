@@ -302,7 +302,7 @@ impl ProbeStore {
         &self,
         root: &std::fs::File,
     ) -> Result<Option<super::installations::Proof>> {
-        self.installations.local(root)
+        self.installations.local(root, self.store.as_ref())
     }
 
     pub(crate) const fn artifact_store(&self) -> Option<&crate::build_runtime::NativeStore> {
