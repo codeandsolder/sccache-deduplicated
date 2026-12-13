@@ -156,6 +156,52 @@ impl<W: Write> Write for DigestWriter<W> {
     }
 }
 
+/// Consume and verify an exact logical blob in one pass.
+///
+/// The consumer may decode bounded data but must not publish effects before
+/// this returns.
+/// Buffer the underlying stream so small codec reads do not repeatedly
+/// decompress frames or incur individual positional reads.
+///
+/// # Errors
+/// A decode, read, length or digest mismatch.
+pub fn read_verified<T>(
+    reader: impl Read,
+    expected: BlobRef,
+    consume: impl FnOnce(&mut dyn Read) -> Result<T>,
+) -> Result<T> {
+    struct DigestReader<R> {
+        reader: R,
+        digest: BlobDigest,
+    }
+
+    impl<R: Read> Read for DigestReader<R> {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            let count = self.reader.read(bytes)?;
+            self.digest
+                .update(&bytes[..count])
+                .map_err(io::Error::other)?;
+            Ok(count)
+        }
+    }
+
+    let mut reader = io::BufReader::with_capacity(
+        128 * 1024,
+        DigestReader {
+            reader,
+            digest: BlobDigest::new(Some(expected.size)),
+        },
+    );
+    let value = consume(&mut reader)?;
+    let mut trailing = [0];
+    ensure!(
+        reader.read(&mut trailing)? == 0,
+        "unconsumed logical blob data"
+    );
+    expected.verify(reader.into_inner().digest.finish())?;
+    Ok(value)
+}
+
 /// Copy exact logical bytes to a private destination and verify their identity.
 ///
 /// # Errors
@@ -172,6 +218,33 @@ pub fn copy_verified(reader: impl Read, blob: BlobRef, destination: impl Write) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verified_reader_does_not_accept_partial_or_corrupt_decoding() -> Result<()> {
+        let bytes = b"abcdef";
+        let expected = BlobRef {
+            id: ContentId::of(bytes),
+            size: bytes.len() as u64,
+        };
+        let consume = |reader: &mut dyn Read| -> Result<[u8; 6]> {
+            let mut decoded = [0; 6];
+            reader.read_exact(&mut decoded)?;
+            Ok(decoded)
+        };
+        assert_eq!(read_verified(bytes.as_slice(), expected, consume)?, *bytes);
+        for bad in [b"abc".as_slice(), b"abcdefg", b"abcdeg"] {
+            assert!(read_verified(bad, expected, consume).is_err());
+        }
+        assert!(
+            read_verified(bytes.as_slice(), expected, |reader| {
+                let mut first = [0];
+                reader.read_exact(&mut first)?;
+                Ok(first)
+            })
+            .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn verified_copy_handles_short_writes_and_rejects_bad_content() -> Result<()> {

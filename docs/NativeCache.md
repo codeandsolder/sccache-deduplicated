@@ -896,6 +896,25 @@ still validates the selected and absent filesystem candidates, executable
 images and consumer directory accessibility. Relative lookups, directory
 queries and unmodeled kernel interfaces retain directory-specific scope;
 these probes use separate memo slots rather than evicting each other.
+Ordinary native C/C++ source queries can retain a complete physical
+preprocessing observation, including the compiler's stream, diagnostics
+and declared dependency writes. Large observations occupy the existing
+managed CAS under ordinary evictable retention roots; the bounded probe
+index stores scoped references, not a second preprocessor cache.
+An unchanged query revalidates the executable, loader, positive and
+negative filesystem observations, directory and symlink identities,
+invocation environment and captured content tree before replay. Mature
+captured content identities may seed only that validated invocation's
+file-digest memo, never a general project-source path cache.
+The exact qualified projected tree and command are separately checked
+before omitting a projected preprocessing launch. Incomplete or stale
+observations require a new compiler query; opaque extensions and composite
+AST reader/producer queries do not reuse an ordinary source certificate.
+Caller-owned Linux preparation can retain the same observations through
+the ordinary daemon's authenticated Unix descriptor channel; a shared
+daemon's private executors use the same scoped broker. TCP connections
+do not establish this filesystem credential scope.
+
 A relative C source retains its actual build-relative geometry, independent
 of an incidental enclosing Git repository. Native Rust preparation may
 capture external literal dependencies without abandoning independent

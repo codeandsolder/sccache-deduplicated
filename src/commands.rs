@@ -827,7 +827,7 @@ where
                 &config.dist.native_installation_catalogs,
                 config.dist.native_provenance_directory.clone(),
                 config.compiler_aliases.clone(),
-                None,
+                session.compiler_memos().await,
                 None,
                 None,
             );

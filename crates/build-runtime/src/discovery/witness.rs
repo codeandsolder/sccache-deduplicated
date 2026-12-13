@@ -19,6 +19,24 @@ use std::{
 const MAX_PATHS: usize = 2048;
 const MAX_PATH_BYTES: usize = 128 * 1024;
 
+// Capability probes retain small inline records; source translation units
+// use the independently bounded CAS artifact budget.
+#[derive(Debug, Default, Serialize, Deserialize)]
+enum Budget {
+    #[default]
+    Capability,
+    Source,
+}
+
+impl Budget {
+    const fn limits(&self) -> (usize, usize) {
+        match self {
+            Self::Capability => (MAX_PATHS, MAX_PATH_BYTES),
+            Self::Source => (65_536, 16 * 1024 * 1024),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Stamp {
     Present(FileVersion),
@@ -157,15 +175,24 @@ impl WorkingDirectory {
 /// mature inode or absence. Unreconstructible or mutable inputs disqualify it.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ProbeWitness {
+    budget: Budget,
     program: Option<OsString>,
     cwd: Option<WorkingDirectory>,
     cwd_sensitive: bool,
     paths: BTreeMap<OsString, Lookup>,
+    proc_descriptor_accesses: BTreeMap<(u32, u32), i32>,
     path_bytes: usize,
     volatile: bool,
 }
 
 impl ProbeWitness {
+    pub(super) fn source() -> Self {
+        Self {
+            budget: Budget::Source,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn bind_launch(&mut self, program: &Path, cwd: &Path) {
         if !program.is_absolute() {
             self.invalidate();
@@ -234,6 +261,22 @@ impl ProbeWitness {
         self.validate(control)
     }
 
+    /// Absolute spellings retained by the physical lookup witness.
+    pub fn observed_paths(&self) -> impl Iterator<Item = &Path> {
+        self.paths.keys().map(Path::new)
+    }
+
+    /// True if the inode is already part of the observed input closure.
+    /// A replayed output must never truncate an alias of any such input.
+    #[must_use = "output aliases cannot be replayed as independent files"]
+    pub fn contains_inode(&self, version: FileVersion) -> bool {
+        self.paths.values().any(|lookup| {
+            [&lookup.followed, &lookup.lexical].into_iter().any(|stamp| {
+                matches!(stamp, Stamp::Present(observed) if observed.inode_identity() == version.inode_identity())
+            })
+        })
+    }
+
     pub(super) const fn viable(&self) -> bool {
         !self.volatile
     }
@@ -260,7 +303,8 @@ impl ProbeWitness {
         let bytes = self
             .path_bytes
             .saturating_add(path.as_os_str().as_encoded_bytes().len());
-        if self.paths.len() >= MAX_PATHS || bytes > MAX_PATH_BYTES {
+        let (max_paths, max_path_bytes) = self.budget.limits();
+        if self.paths.len() >= max_paths || bytes > max_path_bytes {
             self.invalidate();
             return;
         }
@@ -345,6 +389,37 @@ impl ProbeWitness {
         lookup.accesses.insert(key, result);
     }
 
+    /// Procfs self-descriptor directory metadata is intentionally volatile.
+    /// The compiler's availability check is nevertheless a real input.
+    pub(super) fn verify_proc_descriptor_access(&mut self, mode: u64, flags: u64, result: i64) {
+        if self.volatile {
+            return;
+        }
+        let key = u32::try_from(mode).ok().zip(u32::try_from(flags).ok());
+        let Some((mode, flags)) = key else {
+            self.invalidate();
+            return;
+        };
+        let Some(result) = i32::try_from(result).ok().filter(|result| {
+            access_result(Path::new("/proc/self/fd"), mode, flags) == Some(*result)
+        }) else {
+            self.invalidate();
+            return;
+        };
+        let key = (mode, flags);
+        if self
+            .proc_descriptor_accesses
+            .get(&key)
+            .is_some_and(|previous| *previous != result)
+            || (self.proc_descriptor_accesses.len() >= 16
+                && !self.proc_descriptor_accesses.contains_key(&key))
+        {
+            self.invalidate();
+        } else {
+            self.proc_descriptor_accesses.insert(key, result);
+        }
+    }
+
     pub(super) fn verify_failure(&mut self, path: &Path, result: i64) {
         if self.volatile {
             return;
@@ -365,11 +440,19 @@ impl ProbeWitness {
     /// The caller's query deadline or cancellation was reached.
     pub fn validate(&self, control: &crate::QueryControl<'_>) -> anyhow::Result<bool> {
         control.check()?;
+        let (max_paths, max_path_bytes) = self.budget.limits();
         if self.volatile
             || (self.cwd_sensitive && !self.cwd.as_ref().is_some_and(WorkingDirectory::is_current))
             || self.paths.is_empty()
-            || self.paths.len() > MAX_PATHS
-            || self.path_bytes > MAX_PATH_BYTES
+            || self.proc_descriptor_accesses.len() > 16
+            || self
+                .proc_descriptor_accesses
+                .iter()
+                .any(|(&(mode, flags), &result)| {
+                    access_result(Path::new("/proc/self/fd"), mode, flags) != Some(result)
+                })
+            || self.paths.len() > max_paths
+            || self.path_bytes > max_path_bytes
             || self
                 .paths
                 .keys()
@@ -382,6 +465,11 @@ impl ProbeWitness {
         for (path, original) in &self.paths {
             control.check()?;
             if !original.is_current(Path::new(path)) {
+                #[cfg(feature = "mapping")]
+                log::debug!(
+                    "compiler filesystem witness changed at {}",
+                    Path::new(path).display()
+                );
                 return Ok(false);
             }
         }
@@ -428,13 +516,26 @@ mod tests {
         let dangling = root.path().join("dangling");
         let missing = root.path().join("missing");
         let not_directory = file.join("child");
+        let listing = root.path().join("listing");
+        let same_size = root.path().join("same-size");
+        fs::create_dir(&listing)?;
+        fs::write(listing.join("one"), b"entry")?;
+        fs::write(&same_size, b"before")?;
         fs::write(&file, b"file")?;
         fs::write(&target, b"target")?;
         symlink(&target, &link)?;
         symlink(&missing, &dangling)?;
         // Mature all installed identities together before capturing them.
         std::thread::sleep(Duration::from_secs(3));
-        let paths = [&file, &link, &dangling, &missing, &not_directory];
+        let paths = [
+            &file,
+            &link,
+            &dangling,
+            &missing,
+            &not_directory,
+            &listing,
+            &same_size,
+        ];
         let observations = paths
             .iter()
             .map(|path| {
@@ -470,6 +571,14 @@ mod tests {
         assert!(!observations[2].is_current(&dangling));
         assert!(!observations[3].is_current(&missing));
         assert!(observations[4].is_current(&not_directory));
+        // Directory enumeration changes even though its entry count does not.
+        fs::rename(listing.join("one"), listing.join("two"))?;
+        assert!(!observations[5].is_current(&listing));
+        // Preserve size and mtime deliberately; ctime still invalidates it.
+        let modified = fs::metadata(&same_size)?.modified()?;
+        fs::write(&same_size, b"after!")?;
+        fs::File::open(&same_size)?.set_times(fs::FileTimes::new().set_modified(modified))?;
+        assert!(!observations[6].is_current(&same_size));
         Ok(())
     }
 
@@ -515,6 +624,24 @@ mod tests {
         }
         assert!(!witness.validate(&control)?);
         assert!(witness.paths.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn source_witness_retains_large_lookup_closure_and_revalidates_absence() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut witness = ProbeWitness::source();
+        for index in 0..=MAX_PATHS {
+            witness.observe(&directory.path().join(index.to_string()));
+        }
+        let control = crate::QueryControl {
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(10),
+            output_limit: 0,
+            cancelled: &|| false,
+        };
+        assert!(witness.validate(&control)?);
+        std::fs::write(directory.path().join(MAX_PATHS.to_string()), b"new header")?;
+        assert!(!witness.validate(&control)?);
         Ok(())
     }
 }

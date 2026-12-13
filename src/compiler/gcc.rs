@@ -1241,13 +1241,15 @@ pub(super) fn trace_source_preprocessing(
     cwd: &Path,
     environment: &[(OsString, OsString)],
     stdin: Option<&[u8]>,
+    proof: (
+        crate::server::activity::IntervalKind,
+        Option<&super::source_preprocessing::Policy>,
+    ),
 ) -> Result<(
     process::Output,
     super::discovery::DiscoveryPaths,
     SourceQuery,
 )> {
-    use crate::server::activity::{IntervalKind, TraceInterval};
-    let _interval = TraceInterval::new(IntervalKind::CPreprocessor);
     let environment = environment.iter().cloned().collect();
     let private = tempfile::Builder::new()
         .prefix("sccache-source-replay-")
@@ -1293,17 +1295,33 @@ pub(super) fn trace_source_preprocessing(
                 },
             },
         );
-        let (mut output, paths) = super::discovery::DiscoveryPaths::query_native(
+        let depfile = args
+            .dependency_args
+            .windows(2)
+            .rfind(|pair| pair[0] == "-MF")
+            .filter(|pair| pair[1] != "-")
+            .map(|pair| cwd.join(&pair[1]));
+        let (mut output, paths) = super::source_preprocessing::Query {
             executable,
-            &arguments,
+            arguments: &arguments,
             cwd,
-            &environment,
-            private.path(),
-            &excluded,
+            environment: &environment,
+            private: private.path(),
+            excluded: &excluded,
             stdin,
-            crate::build_runtime::DiscoveryMode::NormalizeAndObserve,
-        )?;
-        observed.extend(paths);
+            phase: proof.0,
+            depfile,
+        }
+        .run(if query == SourceQuery::Preprocessor {
+            proof.1
+        } else {
+            None
+        })?;
+        if query == SourceQuery::Preprocessor {
+            observed = paths;
+        } else {
+            observed.extend(paths);
+        }
         let success = output.status.success();
         if query == SourceQuery::ModuleProducer && success {
             if action == "-E" {

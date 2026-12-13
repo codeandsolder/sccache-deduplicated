@@ -180,6 +180,30 @@ impl NativePreparation {
         Ok(digests)
     }
 
+    /// Candidate tree identities stay isolated until the complete proof
+    /// has been checked. Failed proof validation cannot seed live preparation.
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(super) fn isolated_observations(&self) -> Self {
+        Self {
+            observed: Arc::default(),
+            ..self.clone()
+        }
+    }
+
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(super) fn restore_tree_evidence(
+        &self,
+        evidence: &crate::build_runtime::FileDigestEvidence,
+    ) -> Result<()> {
+        self.observed.restore_tree_evidence(evidence)
+    }
+
     fn prepare_toolchain_mapping(&self, mapping: MappedTree) -> Result<PreparedTree> {
         mapping.prepare_with_cache(&self.client.toolchain_digests, Some(&self.observed))
     }

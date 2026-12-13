@@ -690,7 +690,7 @@ fn shared_daemon_credential_isolation() -> Result<()> {
         b"credential restricted origin content",
     )?;
     drop(listener);
-    let distributed = Command::new("sudo")
+    let mut distributed = Command::new("sudo")
         .args(["-n", "bash"])
         .arg(script)
         .arg(binary)
@@ -701,32 +701,77 @@ fn shared_daemon_credential_isolation() -> Result<()> {
         .arg(&manifest_path)
         .arg(&trace_path)
         .arg(&worker_path)
-        .status()?;
+        .spawn()?;
+    // The node's shutdown barrier guarantees local spool publication,
+    // not remote delivery. Receive the final traces before letting the
+    // fixture stop its node. Release the fixture even on a collector error.
+    let received = collect_shared_source_evidence(&mut distributed, &declared, &collector);
+    let release = fs::write(declared.join("source-proof-collected"), b"");
+    let status = distributed.wait()?;
     drop(filesystem);
-    if !distributed.success() {
+    if !status.success() {
         report_fleet_logs(&fleet)?;
     }
     ensure!(
-        distributed.success(),
-        "shared native daemon regression failed: {distributed}"
+        status.success(),
+        "shared native daemon regression failed: {status}"
     );
-    let receipt: serde_json::Value =
-        serde_json::from_slice(&fs::read(declared.join("first.json"))?)?;
-    verify_declared_command_traces(
-        &collector,
-        receipt["action"]
-            .as_str()
-            .context("missing shared action receipt")?,
+    release?;
+    let (declared_action, proof_keys, spans) = received?;
+    let keys = proof_keys.lines().collect::<Vec<_>>();
+    assert_declared_command_traces(
+        &spans,
+        &declared_action,
         &fixture_worker_name(temporary.path())?,
         fleet.worker_id,
     )?;
-    verify_failed_command_trace(&collector)?;
+    shared_source_proof_traces(&spans, &keys);
     let (scheduler, worker) = fleet.finish()?;
     ensure!(
         scheduler.entries > 0 && worker.actions > 0,
         "no remote native action persisted"
     );
     Ok(())
+}
+
+fn collect_shared_source_evidence(
+    distributed: &mut std::process::Child,
+    declared: &Path,
+    collector: &TraceCollector,
+) -> Result<(
+    String,
+    String,
+    Vec<opentelemetry_proto::tonic::trace::v1::Span>,
+)> {
+    let proof_keys_path = declared.join("source-proof-keys");
+    let start = Instant::now();
+    while !proof_keys_path.is_file() {
+        if let Some(status) = distributed.try_wait()? {
+            anyhow::bail!(
+                "shared native daemon regression exited before trace collection: {status}"
+            );
+        }
+        ensure!(
+            start.elapsed() < Duration::from_secs(240),
+            "shared proof fixture did not finish"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&fs::read(declared.join("first.json"))?)?;
+    let declared_action = receipt["action"]
+        .as_str()
+        .context("missing shared action receipt")?;
+    let proof_keys = fs::read_to_string(&proof_keys_path)?;
+    let keys = proof_keys.lines().collect::<Vec<_>>();
+    let spans = collector
+        .collect(|spans| {
+            declared_command_trace_ready(spans, declared_action)
+                && failed_command_trace_ready(spans)
+                && shared_source_proof_roots(spans, &keys).len() >= 4
+        })
+        .with_context(|| format!("shared compilation traces for {keys:?}"))?;
+    Ok((declared_action.to_owned(), proof_keys, spans))
 }
 
 fn report_fleet_logs(fleet: &Fleet) -> Result<()> {
@@ -2164,7 +2209,13 @@ impl TraceCollector {
                     .with_context(|| {
                         format!(
                             "trace collection timed out: {:?}",
-                            spans.iter().map(|span| &span.name).collect::<Vec<_>>()
+                            spans.iter().filter(|span| span.name == "compile" || span.name == "native_stage")
+                                .map(|span| (
+                                    &span.name,
+                                    trace_attribute(span, "sccache.action_key"),
+                                    trace_attribute(span, "sccache.outcome"),
+                                    trace_attribute(span, "sccache.output"),
+                                )).collect::<Vec<_>>()
                         )
                     })?,
             );
@@ -2579,6 +2630,547 @@ fn request_traces_follow_real_worker_and_cache_hit() -> Result<()> {
     service.stop()?;
     fleet.finish()?;
     Ok(())
+}
+
+/// The complete client trace is emitted with its key evidence after the
+/// preparation intervals. Assert the actual compiler launch count rather than
+/// trusting a memo hit counter or an unchanged result key.
+fn is_c_preprocessing_launch(span: &opentelemetry_proto::tonic::trace::v1::Span) -> bool {
+    matches!(
+        span.name.as_str(),
+        "c_preprocessor"
+            | "c_preprocessor_alternate_clock"
+            | "c_preprocessor_tokenless"
+            | "c_preprocessor_projected"
+    )
+}
+
+fn shared_source_proof_roots<'a>(
+    spans: &'a [opentelemetry_proto::tonic::trace::v1::Span],
+    keys: &[&str],
+) -> Vec<(&'a opentelemetry_proto::tonic::trace::v1::Span, String)> {
+    spans
+        .iter()
+        .filter(|root| root.name == "compile" && root.parent_span_id.is_empty())
+        .filter_map(|root| {
+            let key = spans
+                .iter()
+                .filter(|span| {
+                    span.trace_id == root.trace_id
+                        && span.name == "native_stage"
+                        && trace_attribute(span, "sccache.stage").as_deref() == Some("compile")
+                })
+                .find_map(|span| {
+                    trace_attribute(span, "sccache.action_key")
+                        .filter(|key| keys.contains(&key.as_str()))
+                })?;
+            // Complete client evidence is appended after the preparation
+            // intervals and stage reports; do not assert on a partial batch.
+            spans
+                .iter()
+                .any(|span| {
+                    span.trace_id == root.trace_id
+                        && trace_attribute(span, "sccache.key.kind").as_deref()
+                            == Some("c-input-details-v4")
+                })
+                .then_some((root, key))
+        })
+        .collect()
+}
+
+fn shared_source_proof_traces(
+    spans: &[opentelemetry_proto::tonic::trace::v1::Span],
+    keys: &[&str],
+) {
+    assert_eq!(keys.len(), 2);
+    let mut roots = shared_source_proof_roots(spans, keys);
+    roots.sort_by_key(|(root, _)| root.start_time_unix_nano);
+    assert_eq!(roots.len(), 4);
+    for (index, (root, key)) in roots.into_iter().enumerate() {
+        assert_eq!(key, keys[index / 2]);
+        assert!(trace_attribute(root, "sccache.omitted_intervals").is_none());
+        let launch_names = spans
+            .iter()
+            .filter(|span| span.trace_id == root.trace_id && is_c_preprocessing_launch(span))
+            .map(|span| span.name.as_str())
+            .collect::<Vec<_>>();
+        let launches = launch_names.len();
+        let outcome = trace_attribute(root, "sccache.outcome");
+        eprintln!(
+            "Shared credential proof trace {index}: {key} {outcome:?}, launches {launch_names:?}"
+        );
+        if index % 2 == 0 {
+            assert!(matches!(outcome.as_deref(), Some("worker" | "hit")));
+            assert!(
+                launches > 0,
+                "first compile in credential scope skipped qualification"
+            );
+        } else {
+            assert_eq!(outcome.as_deref(), Some("hit"));
+            assert_eq!(
+                launches, 0,
+                "scope-local proof did not survive executor {index}: {launch_names:?}"
+            );
+        }
+    }
+}
+
+fn c_preparation_trace(collector: &TraceCollector) -> Result<(String, usize, u64)> {
+    let spans = collector.collect(|spans| {
+        spans.iter().any(|root| {
+            root.name == "compile"
+                && root.parent_span_id.is_empty()
+                && spans.iter().any(|span| {
+                    span.trace_id == root.trace_id
+                        && trace_attribute(span, "sccache.key.kind").as_deref()
+                            == Some("c-input-details-v4")
+                })
+        })
+    })?;
+    let root = spans
+        .iter()
+        .find(|root| {
+            root.name == "compile"
+                && root.parent_span_id.is_empty()
+                && spans.iter().any(|span| {
+                    span.trace_id == root.trace_id
+                        && trace_attribute(span, "sccache.key.kind").as_deref()
+                            == Some("c-input-details-v4")
+                })
+        })
+        .context("missing client compilation trace")?;
+    assert!(
+        trace_attribute(root, "sccache.omitted_intervals").is_none(),
+        "truncated compilation trace"
+    );
+    let launches = spans
+        .iter()
+        .filter(|span| span.trace_id == root.trace_id && is_c_preprocessing_launch(span))
+        .count();
+    let preparation = spans
+        .iter()
+        .filter(|span| span.trace_id == root.trace_id && span.name == "hash_inputs")
+        .map(|span| {
+            span.end_time_unix_nano
+                .saturating_sub(span.start_time_unix_nano)
+        })
+        .sum();
+    let mut intervals = BTreeMap::<&str, u64>::new();
+    for span in spans.iter().filter(|span| {
+        span.trace_id == root.trace_id
+            && trace_attribute(span, "sccache.span_kind").as_deref() == Some("interval")
+    }) {
+        *intervals.entry(span.name.as_str()).or_default() += span
+            .end_time_unix_nano
+            .saturating_sub(span.start_time_unix_nano);
+    }
+    eprintln!("C preparation intervals (ns): {intervals:?}");
+    Ok((
+        trace_attribute(root, "sccache.outcome").context("missing compile outcome")?,
+        launches,
+        preparation,
+    ))
+}
+
+// /proc stat reports process and waited-child user/system CPU in clock ticks.
+// Split after comm, which may contain spaces and parentheses.
+fn process_cpu_ticks(pid: u32, children_only: bool) -> Result<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    let (_, fields) = stat.rsplit_once(')').context("invalid process stat")?;
+    let values = fields
+        .split_whitespace()
+        .skip(if children_only { 13 } else { 11 })
+        .take(if children_only { 2 } else { 4 })
+        .map(str::parse::<u64>)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    assert_eq!(
+        values.len(),
+        if children_only { 2 } else { 4 },
+        "incomplete process stat"
+    );
+    Ok(values.into_iter().sum())
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
+fn native_c_preprocessing_proofs_eliminate_warm_launches() -> Result<()> {
+    let temp = tempfile::Builder::new()
+        .prefix("native-c-source-proof-")
+        .tempdir_in("/tmp")?;
+    let root = temp.path();
+    let collector = TraceCollector::start()?;
+    let fleet = Fleet::start_with_trace(
+        root,
+        BTreeMap::new(),
+        sccache::build_runtime::PackageTransferCost::default(),
+        Some(&collector.endpoint),
+        1200,
+    )?;
+    let mut service = LocalService::start_configured(
+        root,
+        &fleet,
+        Some(trace_config(root, &collector.endpoint, "client")),
+        CompilerAliases::default(),
+        None,
+        ConnectionLimits::default(),
+    )?;
+    let direct = root.join("direct.toml");
+    fs::write(&direct, "client_side_mode = false\n")?;
+    // The projected namespace must not use the sandbox's private /tmp as
+    // the source root. Keep output directory mutations separate from header
+    // search directories, which are legitimate witness dependencies.
+    let sources = tempfile::Builder::new()
+        .prefix(".native-c-proof-sources-")
+        .tempdir_in(std::env::current_dir()?)?;
+    let fixtures = c_source_proof_fixtures(sources.path())?;
+    std::thread::sleep(Duration::from_secs(4));
+    for fixture in fixtures {
+        fixture.verify(&service, &direct, &collector)?;
+    }
+    service.stop()?;
+    fleet.finish()?;
+    Ok(())
+}
+
+struct CSourceProofFixture {
+    name: &'static str,
+    cwd: PathBuf,
+    source: String,
+    caller_owned: bool,
+}
+
+type CSourceProofRun = (
+    Vec<(String, String)>,
+    (String, usize, u64),
+    Vec<u8>,
+    Vec<u8>,
+    Vec<String>,
+    (Duration, u64, u64),
+);
+
+fn c_source_proof_fixtures(sources: &Path) -> Result<Vec<CSourceProofFixture>> {
+    let mut fixtures = Vec::new();
+    for (name, extension, caller_owned) in [
+        ("gcc", "c", false),
+        ("g++", "cc", false),
+        ("clang", "c", false),
+        ("clang++", "cc", false),
+        ("gcc", "c", true),
+    ] {
+        let cwd = sources.join(if caller_owned { "gcc-caller" } else { name });
+        for directory in ["first", "second", "out"] {
+            fs::create_dir_all(cwd.join(directory))?;
+        }
+        let source = format!("probe.{extension}");
+        let ordinary = b"#include <value.h>\n#warning source-proof-diagnostic\nint value(void) { return VALUE; }\n";
+        let mut contents = ordinary.to_vec();
+        if caller_owned {
+            contents.extend_from_slice(b"#ifdef PROOF_OPTION\nint proof_option(void) { return PROOF_OPTION; }\n#endif\n#ifdef PROOF_CLOCK\nconst char proof_clock[] = __DATE__ \" \" __TIME__;\n#endif\n");
+            fs::create_dir(cwd.join("environment"))?;
+            fs::write(
+                cwd.join("environment/proof-env.h"),
+                b"int proof_env(void) { return 73; }\n",
+            )?;
+        }
+        fs::write(cwd.join(&source), contents)?;
+        fs::write(
+            cwd.join("second/value.h"),
+            if caller_owned {
+                b"#define VALUE 37\n"
+            } else {
+                b"#define VALUE 17\n"
+            },
+        )?;
+        fs::write(cwd.join("out/probe.d"), b"stale depfile")?;
+        fixtures.push(CSourceProofFixture {
+            name,
+            cwd,
+            source,
+            caller_owned,
+        });
+    }
+    Ok(fixtures)
+}
+
+impl CSourceProofFixture {
+    fn command(
+        &self,
+        service: &LocalService,
+        direct: &Path,
+        extra: &[&str],
+        epoch: &str,
+        cpath: Option<&Path>,
+    ) -> Command {
+        let mut command = service.command(executable::sccache());
+        command
+            .arg(Path::new("/usr/bin").join(self.name))
+            .args([
+                "-O2",
+                "-g",
+                "-MD",
+                "-MF",
+                "out/probe.d",
+                "-Ifirst",
+                "-Isecond",
+                "-c",
+                &self.source,
+                "-o",
+                "out/probe.o",
+            ])
+            .env(
+                "SCCACHE_CONF",
+                if self.caller_owned {
+                    &service.caller_config
+                } else {
+                    direct
+                },
+            )
+            .args(extra)
+            .env("SOURCE_DATE_EPOCH", epoch)
+            .env("SCCACHE_LOG", "sccache::native_action=info")
+            .current_dir(&self.cwd);
+        if let Some(path) = cpath {
+            command.env("CPATH", path);
+        }
+        command
+    }
+
+    fn run(
+        &self,
+        service: &LocalService,
+        direct: &Path,
+        collector: &TraceCollector,
+        extra: &[&str],
+        epoch: &str,
+        cpath: Option<&Path>,
+    ) -> Result<CSourceProofRun> {
+        let pid = service
+            .process
+            .as_ref()
+            .context("missing local daemon")?
+            .child
+            .id();
+        let cpu_before = process_cpu_ticks(pid, false)?;
+        let caller_before = process_cpu_ticks(std::process::id(), true)?;
+        let started = Instant::now();
+        let output = self
+            .command(service, direct, extra, epoch, cpath)
+            .output()?;
+        let elapsed = started.elapsed();
+        let cpu_ticks = process_cpu_ticks(pid, false)?.saturating_sub(cpu_before);
+        let caller_ticks =
+            process_cpu_ticks(std::process::id(), true)?.saturating_sub(caller_before);
+        let reports = action_reports(&output)?;
+        let trace = c_preparation_trace(collector)?;
+        let outcome = if reports.iter().any(|(_, origin)| origin == "worker") {
+            "worker"
+        } else {
+            "hit"
+        };
+        assert_eq!(trace.0, outcome);
+        eprintln!(
+            "{} (caller_owned={}): action reports {reports:?}",
+            self.name, self.caller_owned
+        );
+        let diagnostics = String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .filter(|line| !line.contains("native_action "))
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        Ok((
+            reports,
+            trace,
+            fs::read(self.cwd.join("out/probe.o"))?,
+            fs::read(self.cwd.join("out/probe.d"))?,
+            diagnostics,
+            (elapsed, cpu_ticks, caller_ticks),
+        ))
+    }
+
+    fn verify(
+        &self,
+        service: &LocalService,
+        direct: &Path,
+        collector: &TraceCollector,
+    ) -> Result<()> {
+        let Self {
+            name,
+            cwd,
+            source,
+            caller_owned,
+        } = self;
+        let caller_owned = *caller_owned;
+        let run_with = |extra: &[&str], epoch: &str, cpath: Option<&Path>| {
+            self.run(service, direct, collector, extra, epoch, cpath)
+        };
+        let run = || run_with(&[], "1700000000", None);
+        let (cold, cold_trace, object, dependencies, diagnostics, _) = run()?;
+        assert_eq!(cold.last().context("missing cold action")?.1, "worker");
+        assert!(cold_trace.1 > 0, "{name}: cold action did not preprocess");
+        // Force actual dependency replay rather than accept an old depfile.
+        fs::write(cwd.join("out/probe.d"), b"not the compiler's dependencies")?;
+        let (
+            warm,
+            warm_trace,
+            replayed_object,
+            replayed_dependencies,
+            replayed_diagnostics,
+            warm_cost,
+        ) = run()?;
+        assert_c_source_proof_hits(&cold, &warm);
+        assert_eq!(
+            warm_trace.1, 0,
+            "{name}: warm compiler executed preprocessing"
+        );
+        assert_eq!(replayed_object, object);
+        assert_eq!(replayed_dependencies, dependencies);
+        assert_eq!(replayed_diagnostics, diagnostics);
+        eprintln!(
+            "{name} (caller_owned={caller_owned}): cold preprocessing launches {}, preparation {} ns; warm launches {}, preparation {} ns",
+            cold_trace.1, cold_trace.2, warm_trace.1, warm_trace.2
+        );
+        if caller_owned {
+            verify_caller_owned_proof_variants(
+                self, service, direct, collector, &cold, &object, &run_with,
+            )?;
+        }
+        // Invalidate only the physical proof, without changing compilation
+        // semantics. Compare two actual result hits, rather than a worker
+        // execution against a hit.
+        let source_path = cwd.join(source);
+        fs::write(&source_path, fs::read(&source_path)?)?;
+        let (
+            rechecked,
+            rechecked_trace,
+            rechecked_object,
+            rechecked_dependencies,
+            rechecked_diagnostics,
+            rechecked_cost,
+        ) = run()?;
+        assert_c_source_proof_hits(&cold, &rechecked);
+        assert!(
+            rechecked_trace.1 > 0,
+            "{name}: rewritten input did not invalidate proof"
+        );
+        assert_eq!(rechecked_object, object);
+        assert_eq!(rechecked_dependencies, dependencies);
+        assert_eq!(rechecked_diagnostics, diagnostics);
+        eprintln!(
+            "{name} (caller_owned={caller_owned}): hit with proof: {} ns preparation, {:?} wall, {} daemon+child CPU ticks, {} caller+child CPU ticks; hit after proof invalidation: {} ns preparation, {:?} wall, {} daemon+child CPU ticks, {} caller+child CPU ticks",
+            warm_trace.2,
+            warm_cost.0,
+            warm_cost.1,
+            warm_cost.2,
+            rechecked_trace.2,
+            rechecked_cost.0,
+            rechecked_cost.1,
+            rechecked_cost.2,
+        );
+        // An earlier missing header was part of the proof even though it
+        // was not a content input. Inserting it must invalidate the result.
+        fs::write(
+            cwd.join("first/value.h"),
+            if caller_owned {
+                b"#define VALUE 191\n".as_slice()
+            } else {
+                b"#define VALUE 91\n".as_slice()
+            },
+        )?;
+        let (shadowed, trace, shadowed_object, shadowed_dependencies, _, _) = run()?;
+        let shadowed_final = shadowed.last().context("missing shadowed action")?;
+        assert_eq!(shadowed_final.1, "worker");
+        assert_ne!(
+            shadowed_final.0,
+            cold.last().context("missing cold action")?.0
+        );
+        assert!(trace.1 > 0, "{name}: missing header lookup not invalidated");
+        assert_ne!(shadowed_object, object);
+        assert_ne!(shadowed_dependencies, dependencies);
+        Ok(())
+    }
+}
+
+fn verify_caller_owned_proof_variants(
+    fixture: &CSourceProofFixture,
+    service: &LocalService,
+    direct: &Path,
+    collector: &TraceCollector,
+    cold: &[(String, String)],
+    object: &[u8],
+    run_with: &impl Fn(&[&str], &str, Option<&Path>) -> Result<CSourceProofRun>,
+) -> Result<()> {
+    let cwd = &fixture.cwd;
+    let command = |extra: &[&str], epoch: &str, cpath: Option<&Path>| {
+        fixture.command(service, direct, extra, epoch, cpath)
+    };
+    // Different options, observed search environment and clocks
+    // establish independent proofs, each reusable on the next hit.
+    let mut previous_clock = None;
+    for (extra, epoch, cpath) in [
+        (&["-DPROOF_OPTION=53"][..], "1700000000", None),
+        (
+            &["-include", "proof-env.h"][..],
+            "1700000000",
+            Some(cwd.join("environment")),
+        ),
+        (&["-DPROOF_CLOCK"][..], "1700000000", None),
+        (&["-DPROOF_CLOCK"][..], "1800000000", None),
+    ] {
+        let (changed, trace, changed_object, changed_dep, changed_diagnostics, _) =
+            run_with(extra, epoch, cpath.as_deref())?;
+        assert_ne!(
+            changed.last().context("missing changed action")?.0,
+            cold.last().context("missing cold action")?.0,
+        );
+        assert!(trace.1 > 0, "changed compiler query skipped preprocessing");
+        assert_ne!(changed_object, object);
+        if extra == ["-DPROOF_CLOCK"]
+            && let Some(previous) = previous_clock.replace(changed_object.clone())
+        {
+            assert_ne!(previous, changed_object, "changed clock was not observed");
+        }
+        fs::write(cwd.join("out/probe.d"), b"not the compiler's dependencies")?;
+        let (repeat, trace, repeat_object, repeat_dep, repeat_diagnostics, _) =
+            run_with(extra, epoch, cpath.as_deref())?;
+        assert_c_source_proof_hits(&changed, &repeat);
+        assert_eq!(trace.1, 0, "unchanged variant was not reused");
+        assert_eq!(repeat_object, changed_object);
+        assert_eq!(repeat_dep, changed_dep);
+        assert_eq!(repeat_diagnostics, changed_diagnostics);
+    }
+    // A failed compiler query is never retained as a successful proof.
+    let mut failure = None;
+    for _ in 0..2 {
+        let output = command(&["-include", "missing-proof.h"], "1700000000", None).output()?;
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("missing-proof.h"));
+        let traces = collector.collect(|spans| {
+            spans.iter().any(|root| {
+                root.name == "compile"
+                    && root.parent_span_id.is_empty()
+                    && trace_attribute(root, "sccache.outcome").as_deref() == Some("failed")
+                    && spans.iter().any(|span| {
+                        span.trace_id == root.trace_id && is_c_preprocessing_launch(span)
+                    })
+            })
+        })?;
+        assert!(traces.iter().any(is_c_preprocessing_launch));
+        if let Some(previous) = failure.replace((output.status, output.stderr.clone())) {
+            assert_eq!(previous, (output.status, output.stderr));
+        }
+    }
+    Ok(())
+}
+
+// A successful projected action can require an exact-coordinate replay
+// for diagnostics. Both stages are now reported, including the first
+// completed action. Require every repeated stage to hit the same key.
+fn assert_c_source_proof_hits(previous: &[(String, String)], replay: &[(String, String)]) {
+    assert_eq!(replay.len(), previous.len(), "{previous:?} vs {replay:?}");
+    for ((key, _), (replayed_key, origin)) in previous.iter().zip(replay) {
+        assert_eq!(replayed_key, key);
+        assert_eq!(origin, "hit", "{replay:?}");
+    }
 }
 
 fn complete_trace_pair(spans: &[opentelemetry_proto::tonic::trace::v1::Span]) -> bool {
@@ -15904,19 +16496,47 @@ fn verify_failed_command_preparation(
     Ok(())
 }
 
+fn failed_command_trace_ready(spans: &[opentelemetry_proto::tonic::trace::v1::Span]) -> bool {
+    spans.iter().any(|span| {
+        span.name == "compile"
+            && span.parent_span_id.is_empty()
+            && trace_attribute(span, "sccache.compiler").as_deref() == Some("sh")
+            && trace_attribute(span, "sccache.outcome").as_deref() == Some("failed")
+            && trace_attribute(span, "sccache.exit_code").as_deref() == Some("7")
+            && trace_attribute(span, "sccache.diagnostic").as_deref() == Some("failed\n")
+            && trace_attribute(span, "sccache.abort_reason").is_none()
+    })
+}
+
 fn verify_failed_command_trace(collector: &TraceCollector) -> Result<()> {
-    collector.collect(|spans| {
-        spans.iter().any(|span| {
-            span.name == "compile"
-                && span.parent_span_id.is_empty()
-                && trace_attribute(span, "sccache.compiler").as_deref() == Some("sh")
-                && trace_attribute(span, "sccache.outcome").as_deref() == Some("failed")
-                && trace_attribute(span, "sccache.exit_code").as_deref() == Some("7")
-                && trace_attribute(span, "sccache.diagnostic").as_deref() == Some("failed\n")
-                && trace_attribute(span, "sccache.abort_reason").is_none()
-        })
-    })?;
+    collector.collect(failed_command_trace_ready)?;
     Ok(())
+}
+
+fn declared_command_trace_ready(
+    spans: &[opentelemetry_proto::tonic::trace::v1::Span],
+    action: &str,
+) -> bool {
+    ["worker", "hit"].iter().all(|outcome| {
+        spans.iter().any(|span| {
+            span.name == "native_stage"
+                && trace_attribute(span, "sccache.action_key").as_deref() == Some(action)
+                && trace_attribute(span, "sccache.stage").as_deref() == Some("command")
+                && trace_attribute(span, "sccache.outcome").as_deref() == Some(*outcome)
+                && spans.iter().any(|root| {
+                    root.name == "compile"
+                        && root.parent_span_id.is_empty()
+                        && root.trace_id == span.trace_id
+                })
+                && spans.iter().any(|capture| {
+                    capture.name == "mapped_input_capture" && capture.trace_id == span.trace_id
+                })
+                && (*outcome == "hit"
+                    || spans
+                        .iter()
+                        .any(|job| job.name == "worker_job" && job.trace_id == span.trace_id))
+        })
+    })
 }
 
 fn verify_declared_command_traces(
@@ -15925,28 +16545,16 @@ fn verify_declared_command_traces(
     worker_name: &str,
     worker_id: sccache_peer_identity::PeerId,
 ) -> Result<()> {
-    let spans = collector.collect(|spans| {
-        ["worker", "hit"].iter().all(|outcome| {
-            spans.iter().any(|span| {
-                span.name == "native_stage"
-                    && trace_attribute(span, "sccache.action_key").as_deref() == Some(action)
-                    && trace_attribute(span, "sccache.stage").as_deref() == Some("command")
-                    && trace_attribute(span, "sccache.outcome").as_deref() == Some(*outcome)
-                    && spans.iter().any(|root| {
-                        root.name == "compile"
-                            && root.parent_span_id.is_empty()
-                            && root.trace_id == span.trace_id
-                    })
-                    && spans.iter().any(|capture| {
-                        capture.name == "mapped_input_capture" && capture.trace_id == span.trace_id
-                    })
-                    && (*outcome == "hit"
-                        || spans
-                            .iter()
-                            .any(|job| job.name == "worker_job" && job.trace_id == span.trace_id))
-            })
-        })
-    })?;
+    let spans = collector.collect(|spans| declared_command_trace_ready(spans, action))?;
+    assert_declared_command_traces(&spans, action, worker_name, worker_id)
+}
+
+fn assert_declared_command_traces(
+    spans: &[opentelemetry_proto::tonic::trace::v1::Span],
+    action: &str,
+    worker_name: &str,
+    worker_id: sccache_peer_identity::PeerId,
+) -> Result<()> {
     let stage_for = |outcome| {
         spans.iter().find(|span| {
             span.name == "native_stage"

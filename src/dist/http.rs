@@ -2086,7 +2086,11 @@ mod server {
     /// An initialized worker whose listener and heartbeat run on the node runtime.
     /// Keep this owner outside the runtime until all its blocking handlers have drained.
     pub struct WorkerService<S> {
-        _handler: Arc<S>,
+        #[cfg_attr(
+            not(all(target_os = "linux", feature = "dist-server", feature = "dist-client")),
+            expect(dead_code, reason = "owns worker until blocking handlers drain")
+        )]
+        handler: Arc<S>,
         #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
         peer: Arc<PeerCredentials>,
         runner: Option<futures::future::BoxFuture<'static, Result<()>>>,
@@ -2108,6 +2112,13 @@ mod server {
         #[must_use = "the returned capability authorizes local content delivery"]
         pub fn local_content(&self) -> crate::dist::native::LocalContent {
             self.local_content.clone()
+        }
+
+        /// Share the worker's existing managed content store with submission.
+        #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
+        #[must_use = "the submission service must share the worker store"]
+        pub fn observation_store(&self) -> crate::build_runtime::NativeStore {
+            self.handler.tree_ingress().store()
         }
 
         /// Close in-process content admission and wait for any active open
@@ -2284,7 +2295,7 @@ mod server {
                 }
             });
             Ok(WorkerService {
-                _handler: handler,
+                handler,
                 #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
                 peer,
                 runner: Some(runner),

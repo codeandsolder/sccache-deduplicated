@@ -703,6 +703,7 @@ mod tests {
             executed_files: BTreeSet::new(),
             interpreter_files: BTreeSet::new(),
             first_followup_exec: None,
+            ..DiscoveryPaths::default()
         };
         let inputs = collect_inputs(
             &cargo,

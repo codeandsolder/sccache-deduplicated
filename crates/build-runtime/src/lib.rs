@@ -63,6 +63,8 @@ pub enum DiscoveryMode {
     Witness,
     /// Collect observations and normalize metadata to the worker contract.
     NormalizeAndObserve,
+    /// Collect normalized source observations and physical lookup evidence together.
+    NormalizeAndWitness,
     /// Normalize metadata when the compiler itself reports the input closure.
     NormalizeOnly,
 }
@@ -98,7 +100,7 @@ pub use lexical_path::lexical_path;
 mod result_identity {
     include!(concat!(env!("OUT_DIR"), "/result-identity.rs"));
 }
-pub use blob_digest::copy_verified;
+pub use blob_digest::{copy_verified, read_verified};
 /// Durable action/result namespace generation, independent of CAS representation.
 pub use result_identity::RESULT_EPOCH;
 /// Schemas used for the native action and compiler result fingerprints.
@@ -255,7 +257,7 @@ pub use store::{
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 mod checkpoint;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
-pub use checkpoint::Checkpoint;
+pub use checkpoint::{CheckedReader, Checkpoint};
 #[cfg(all(target_os = "linux", feature = "store"))]
 mod execution;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
@@ -294,10 +296,10 @@ mod mapped;
 mod source;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 pub use mapped::{
-    DescriptorDigestProvider, DescriptorMemo, DescriptorMiss, InstallationCatalog,
-    InstallationReport, InvocationDigests, MappedMetadata, MappedTree, OpenedBlob, PinnedInput,
-    PreparedScriptResult, PreparedTree, ReferenceBlobProvider, ReferenceReplacement,
-    ReferenceResolver, SourceDigestCache, hash_descriptor,
+    DescriptorDigestProvider, DescriptorMemo, DescriptorMiss, FileDigestEvidence,
+    InstallationCatalog, InstallationReport, InvocationDigests, MappedMetadata, MappedTree,
+    OpenedBlob, PinnedInput, PreparedScriptResult, PreparedTree, ReferenceBlobProvider,
+    ReferenceReplacement, ReferenceResolver, SourceDigestCache, hash_descriptor,
 };
 
 #[cfg(all(target_os = "linux", feature = "mapping"))]

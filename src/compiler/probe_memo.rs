@@ -46,6 +46,7 @@ pub(super) struct Invocation {
     arguments: Vec<OsString>,
     input: Option<ProbeInput>,
     host_sensitive: bool,
+    interval: Option<crate::server::activity::IntervalKind>,
 }
 
 impl Invocation {
@@ -80,12 +81,21 @@ impl Invocation {
             arguments,
             input,
             host_sensitive: false,
+            interval: None,
         }
     }
 
     /// Hardware queries observe CPU state outside the filesystem witness.
     pub(super) const fn host_sensitive(mut self, host_sensitive: bool) -> Self {
         self.host_sensitive = host_sensitive;
+        self
+    }
+
+    pub(super) const fn interval(
+        mut self,
+        interval: Option<crate::server::activity::IntervalKind>,
+    ) -> Self {
+        self.interval = interval;
         self
     }
 
@@ -184,6 +194,9 @@ impl Invocation {
             Some(ProbeInput::Stdin(source)) => Some(source.as_slice()),
             None => None,
         };
+        let _interval = self
+            .interval
+            .map(crate::server::activity::TraceInterval::new);
         let (output, observed) = crate::build_runtime::discovery::query(
             command,
             private.path(),
@@ -274,7 +287,7 @@ impl Record {
 }
 
 enum Backend {
-    Local(ProbeStore),
+    Local(Arc<ProbeStore>),
     Shared(MemoTransport),
 }
 
@@ -288,12 +301,34 @@ pub struct ProbeMemo {
 impl Default for ProbeMemo {
     fn default() -> Self {
         Self {
-            backend: Backend::Local(ProbeStore::default()),
+            backend: Backend::Local(Arc::default()),
         }
     }
 }
 
 impl ProbeMemo {
+    #[cfg(feature = "dist-server")]
+    pub(crate) const fn local_with_store(store: Arc<ProbeStore>) -> Self {
+        Self {
+            backend: Backend::Local(store),
+        }
+    }
+
+    pub(super) fn artifact<T>(
+        &self,
+        key: [u8; 32],
+        work: impl FnOnce(
+            crate::server::shared::probe_artifact::Offer,
+        ) -> Result<(T, crate::server::shared::probe_artifact::ArtifactUpdate)>,
+    ) -> Result<T> {
+        match &self.backend {
+            Backend::Local(memo) => {
+                crate::server::shared::probe_artifact::transact(memo, key, work)
+            }
+            Backend::Shared(transport) => transport.artifact(key, work),
+        }
+    }
+
     pub(crate) const fn shared(transport: MemoTransport) -> Self {
         Self {
             backend: Backend::Shared(transport),
@@ -355,6 +390,26 @@ impl ProbeMemo {
         })?;
         control.check()?;
         Ok(output)
+    }
+
+    /// Reuse a positive qualification only within the same scoped memo.
+    /// The caller validates the exact immutable input and physical witness
+    /// on both sides of the actual qualification.
+    pub(super) fn qualify_projection<T>(
+        &self,
+        key: [u8; 32],
+        work: impl FnOnce(bool) -> Result<(T, bool)>,
+    ) -> Result<T> {
+        self.transact(ProbeKey(key), |candidate| {
+            let present = candidate == Some(&[1]);
+            let (result, retain) = work(present)?;
+            let update = match (present, retain) {
+                (true, true) => Update::Keep,
+                (false, true) => Update::Publish(vec![1]),
+                (_, false) => Update::Discard,
+            };
+            Ok((result, update))
+        })
     }
 
     fn transact<T>(

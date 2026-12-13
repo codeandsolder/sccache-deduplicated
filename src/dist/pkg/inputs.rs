@@ -137,7 +137,7 @@ impl CompilerInputs {
     /// query. Bind existing regular files read-only, rather than copying the
     /// toolchain or populating a second content store. The caller owns the
     /// private root until the query exits.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn discovery_sandbox(
         self,
         root: &Path,
@@ -152,15 +152,8 @@ impl CompilerInputs {
         invocation: &crate::build_runtime::sandbox::SandboxInvocation,
         control: &crate::build_runtime::QueryControl<'_>,
     ) -> Result<std::process::Output> {
-        control.check()?;
-        let scratch = tempfile::tempdir()?;
-        let root = scratch.path().join("root");
-        fs::create_dir(&root)?;
-        self.discovery_sandbox(&root)?.discovery_output(
-            Path::new("/usr/bin/bwrap"),
-            invocation,
-            control,
-        )
+        self.into_native_mapping()?
+            .projected_discovery(invocation, control)
     }
 
     #[cfg(target_os = "linux")]

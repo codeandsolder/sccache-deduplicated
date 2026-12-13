@@ -6,6 +6,8 @@ pub mod digests;
 mod executor;
 mod peer;
 #[cfg(feature = "dist-client")]
+pub mod probe_artifact;
+#[cfg(feature = "dist-client")]
 pub mod probe_store;
 pub use peer::Peer;
 
@@ -88,13 +90,9 @@ pub(super) struct SharedExecutor {
     #[cfg(feature = "dist-client")]
     preparations: Arc<tokio::sync::Semaphore>,
     aliases: CompilerAliases,
-    #[cfg(feature = "dist-client")]
-    attestations: Arc<digests::Catalogs>,
     result_byte_limit: u64,
     #[cfg(feature = "dist-client")]
-    digest_memo: Arc<crate::build_runtime::DescriptorMemo>,
-    #[cfg(feature = "dist-client")]
-    probe_store: Arc<probe_store::ProbeStore>,
+    memo_broker: Arc<digests::Broker>,
 }
 
 fn root_owned(metadata: &fs::Metadata) -> bool {
@@ -105,6 +103,7 @@ pub(super) fn for_listener(
     config: &Config,
     client: &Client,
     addr: &crate::net::SocketAddr,
+    #[cfg(feature = "dist-client")] memo_broker: Option<Arc<digests::Broker>>,
 ) -> io::Result<Option<Arc<SharedExecutor>>> {
     if let Some(policy) = config.shared_daemon.clone() {
         if !addr.is_unix_path() {
@@ -114,7 +113,14 @@ pub(super) fn for_listener(
             ));
         }
         Ok(Some(Arc::new(
-            SharedExecutor::new(config, policy, client.clone()).map_err(io::Error::other)?,
+            SharedExecutor::new(
+                config,
+                policy,
+                client.clone(),
+                #[cfg(feature = "dist-client")]
+                memo_broker,
+            )
+            .map_err(io::Error::other)?,
         )))
     } else {
         Ok(None)
@@ -223,6 +229,7 @@ impl SharedExecutor {
         config: &Config,
         policy: SharedDaemonConfig,
         jobserver: Client,
+        #[cfg(feature = "dist-client")] memo_broker: Option<Arc<digests::Broker>>,
     ) -> Result<Self> {
         ensure!(
             !config.client_side_mode,
@@ -276,10 +283,6 @@ impl SharedExecutor {
             #[cfg(feature = "direct-metrics")]
             admission_lanes,
             aliases: config.compiler_aliases.clone(),
-            #[cfg(feature = "dist-client")]
-            attestations: Arc::new(digests::Catalogs::new(
-                config.dist.native_installation_catalogs.clone(),
-            )),
             result_byte_limit: config
                 .dist
                 .native
@@ -287,9 +290,12 @@ impl SharedExecutor {
                 .context("shared daemon requires native result policy")?
                 .max_result_bytes,
             #[cfg(feature = "dist-client")]
-            digest_memo: Arc::default(),
-            #[cfg(feature = "dist-client")]
-            probe_store: Arc::default(),
+            memo_broker: memo_broker.unwrap_or_else(|| {
+                Arc::new(digests::Broker::new(
+                    config.dist.native_installation_catalogs.clone(),
+                    None,
+                ))
+            }),
         })
     }
 
@@ -330,22 +336,10 @@ impl SharedExecutor {
         peer: &Peer,
         digest_broker: UnixStream,
     ) -> Result<tokio::task::JoinHandle<Result<()>>> {
-        let scope = digests::scope(peer)?;
-        let memo = Arc::clone(&self.digest_memo);
-        let probes = Arc::clone(&self.probe_store);
-        let attestations = Arc::clone(&self.attestations);
-        let probe_scope = crate::build_runtime::ContentId::of(
-            &sccache_binary_codec::encoding().encode(&(scope, peer.credentials.umask))?,
-        );
+        let scope = digests::Scope::capture(&peer.context)?;
+        let broker = Arc::clone(&self.memo_broker);
         Ok(tokio::task::spawn_blocking(move || {
-            digests::serve(
-                digest_broker,
-                scope,
-                &memo,
-                || attestations.snapshot(),
-                probe_scope,
-                &probes,
-            )
+            broker.serve(digest_broker, scope)
         }))
     }
 
@@ -363,7 +357,10 @@ impl SharedExecutor {
         let waiting = activity::ChildActivity::waiting();
         let _slot = self.executors.acquire().await?;
         drop(waiting);
-        ensure!(peer::alive(peer.pidfd.as_fd())?, "compile requester exited");
+        ensure!(
+            peer::alive(peer.context.pidfd.as_fd())?,
+            "compile requester exited"
+        );
         let (broker, helper) = UnixStream::pair()?;
         let (permit_broker, permit_helper) = UnixStream::pair()?;
         #[cfg(feature = "dist-client")]
@@ -378,11 +375,11 @@ impl SharedExecutor {
         let mut group = GroupGuard(Some(pid));
         bootstrap::Bootstrap {
             broker: helper.as_fd(),
-            mount: peer.mount.as_fd(),
-            root: peer.root.as_fd(),
+            mount: peer.context.mount.as_fd(),
+            root: peer.context.root.as_fd(),
             stdin: peer.stdin.as_fd(),
             permit: permit_helper.as_fd(),
-            pid_namespace: peer.pid_namespace.as_fd(),
+            pid_namespace: peer.context.pid_namespace.as_fd(),
             #[cfg(feature = "dist-client")]
             digest: digest_helper.as_fd(),
             #[cfg(feature = "dist-client")]
@@ -433,7 +430,7 @@ impl SharedExecutor {
             operation,
             aliases: self.aliases.clone(),
         };
-        input.write_all(&frame(&peer.credentials)?).await?;
+        input.write_all(&frame(&peer.context.credentials)?).await?;
         input.write_all(&frame(&job)?).await?;
         input.shutdown().await?;
         drop(input);
