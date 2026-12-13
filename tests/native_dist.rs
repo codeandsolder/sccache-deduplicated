@@ -2648,6 +2648,21 @@ fn c_preparation_trace(collector: &TraceCollector) -> Result<(String, usize, u64
     ))
 }
 
+// /proc stat reports process and waited-child user/system CPU in clock ticks.
+// Split after comm, which may contain spaces and parentheses.
+fn process_cpu_ticks(pid: u32) -> Result<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    let (_, fields) = stat.rsplit_once(')').context("invalid process stat")?;
+    let values = fields
+        .split_whitespace()
+        .skip(11)
+        .take(4)
+        .map(str::parse::<u64>)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    assert_eq!(values.len(), 4, "incomplete process stat");
+    Ok(values.into_iter().sum())
+}
+
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
 fn native_c_preprocessing_proofs_eliminate_warm_launches() -> Result<()> {
@@ -2699,7 +2714,15 @@ fn native_c_preprocessing_proofs_eliminate_warm_launches() -> Result<()> {
     std::thread::sleep(Duration::from_secs(4));
     for (name, cwd, source) in fixtures {
         let compiler = Path::new("/usr/bin").join(name);
+        let pid = service
+            .process
+            .as_ref()
+            .context("missing local daemon")?
+            .child
+            .id();
         let run = || -> Result<_> {
+            let cpu_before = process_cpu_ticks(pid)?;
+            let started = Instant::now();
             let output = service
                 .command(executable::sccache())
                 .arg(&compiler)
@@ -2721,6 +2744,8 @@ fn native_c_preprocessing_proofs_eliminate_warm_launches() -> Result<()> {
                 .env("SCCACHE_LOG", "sccache::native_action=info")
                 .current_dir(&cwd)
                 .output()?;
+            let elapsed = started.elapsed();
+            let cpu_ticks = process_cpu_ticks(pid)?.saturating_sub(cpu_before);
             let report = action_report(&output)?;
             let trace = c_preparation_trace(&collector)?;
             assert_eq!(trace.0, report.1);
@@ -2735,15 +2760,22 @@ fn native_c_preprocessing_proofs_eliminate_warm_launches() -> Result<()> {
                 fs::read(cwd.join("out/probe.o"))?,
                 fs::read(cwd.join("out/probe.d"))?,
                 diagnostics,
+                (elapsed, cpu_ticks),
             ))
         };
-        let (cold, cold_trace, object, dependencies, diagnostics) = run()?;
+        let (cold, cold_trace, object, dependencies, diagnostics, _) = run()?;
         assert_eq!(cold.1, "worker");
         assert!(cold_trace.1 > 0, "{name}: cold action did not preprocess");
         // Force actual dependency replay rather than accept an old depfile.
         fs::write(cwd.join("out/probe.d"), b"not the compiler's dependencies")?;
-        let (warm, warm_trace, replayed_object, replayed_dependencies, replayed_diagnostics) =
-            run()?;
+        let (
+            warm,
+            warm_trace,
+            replayed_object,
+            replayed_dependencies,
+            replayed_diagnostics,
+            warm_cost,
+        ) = run()?;
         assert_eq!(warm, (cold.0.clone(), "hit".into()));
         assert_eq!(
             warm_trace.1, 0,
@@ -2756,10 +2788,40 @@ fn native_c_preprocessing_proofs_eliminate_warm_launches() -> Result<()> {
             "{name}: cold preprocessing launches {}, preparation {} ns; warm launches {}, preparation {} ns",
             cold_trace.1, cold_trace.2, warm_trace.1, warm_trace.2
         );
+        // Invalidate only the physical proof, without changing compilation
+        // semantics. Compare two actual result hits, rather than a worker
+        // execution against a hit.
+        let source_path = cwd.join(&source);
+        fs::write(&source_path, fs::read(&source_path)?)?;
+        let (
+            rechecked,
+            rechecked_trace,
+            rechecked_object,
+            rechecked_dependencies,
+            rechecked_diagnostics,
+            rechecked_cost,
+        ) = run()?;
+        assert_eq!(rechecked, (cold.0.clone(), "hit".into()));
+        assert!(
+            rechecked_trace.1 > 0,
+            "{name}: rewritten input did not invalidate proof"
+        );
+        assert_eq!(rechecked_object, object);
+        assert_eq!(rechecked_dependencies, dependencies);
+        assert_eq!(rechecked_diagnostics, diagnostics);
+        eprintln!(
+            "{name}: hit with proof: {} ns preparation, {:?} wall, {} daemon+child CPU ticks; hit after proof invalidation: {} ns preparation, {:?} wall, {} daemon+child CPU ticks",
+            warm_trace.2,
+            warm_cost.0,
+            warm_cost.1,
+            rechecked_trace.2,
+            rechecked_cost.0,
+            rechecked_cost.1,
+        );
         // An earlier missing header was part of the proof even though it
         // was not a content input. Inserting it must invalidate the result.
         fs::write(cwd.join("first/value.h"), b"#define VALUE 91\n")?;
-        let (shadowed, trace, shadowed_object, shadowed_dependencies, _) = run()?;
+        let (shadowed, trace, shadowed_object, shadowed_dependencies, _, _) = run()?;
         assert_eq!(shadowed.1, "worker");
         assert_ne!(shadowed.0, cold.0);
         assert!(trace.1 > 0, "{name}: missing header lookup not invalidated");
