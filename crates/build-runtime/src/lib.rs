@@ -107,6 +107,19 @@ pub use incremental::{
     RUST_INCREMENTAL_ARGUMENT, RUST_INCREMENTAL_DIRECTORY,
 };
 mod installation;
+#[cfg(all(
+    target_os = "linux",
+    any(
+        feature = "store",
+        all(
+            feature = "mapping",
+            feature = "normalized-discovery",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
+mod logical_metadata;
 mod network;
 mod observed_reader;
 pub use observed_reader::{ObservedReader, ReadObserver};

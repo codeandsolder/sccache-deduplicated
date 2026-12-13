@@ -26,7 +26,10 @@ use tempfile::TempDir;
 
 use super::{TreeLease, materialize::OverlayFiles};
 use crate::{BlobReader, BlobRef, TreeEntry, TreeManifest, TreeMetadata, TreePath, TreeTimestamp};
-use crate::{MaterializationStats, MaterializedTree};
+use crate::{
+    MaterializationStats, MaterializedTree,
+    logical_metadata::{Allocation, BLOCK_SIZE},
+};
 
 const TTL: Duration = Duration::from_secs(3600);
 
@@ -212,16 +215,16 @@ impl VirtualFs {
 
     fn attr(&self, ino: INodeNo) -> Result<FileAttr> {
         let node = self.node(ino).context("missing virtual inode")?;
-        let (kind, size) = match &node.kind {
-            Kind::Directory(_) => (FileType::Directory, 0),
-            Kind::File(blob) => (FileType::RegularFile, blob.size),
-            Kind::Symlink(target) => (FileType::Symlink, target.len() as u64),
+        let (kind, allocation) = match &node.kind {
+            Kind::Directory(_) => (FileType::Directory, Allocation::directory()),
+            Kind::File(blob) => (FileType::RegularFile, Allocation::file(blob.size)),
+            Kind::Symlink(target) => (FileType::Symlink, Allocation::file(target.len() as u64)),
         };
         let time = timestamp(node.metadata.modified)?;
         Ok(FileAttr {
             ino,
-            size,
-            blocks: size.div_ceil(512),
+            size: allocation.size,
+            blocks: allocation.blocks,
             atime: time,
             mtime: time,
             ctime: time,
@@ -233,7 +236,7 @@ impl VirtualFs {
             gid: self.gid,
             rdev: 0,
             flags: 0,
-            blksize: 4096,
+            blksize: BLOCK_SIZE,
         })
     }
 }
