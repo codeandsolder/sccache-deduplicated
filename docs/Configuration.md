@@ -75,7 +75,11 @@ beside their configured socket. Managed build supervisors read this same
 file. The daemon atomically publishes its local incarnation, the authenticated
 scheduler incarnation and readiness after a compute worker registers. A
 transport outage alone does not invalidate work; a confirmed replacement
-does. The state is regenerated at every submission-daemon start.
+does. An authenticated loss of a job or indispensable build-retention lease
+also advances the local attempt generation, without changing scheduler
+identity. The managed supervisor restarts affected in-progress work on that
+origin; late failures belonging to the previous generation are coalesced.
+The state is regenerated at every submission-daemon start.
 
 ### Operational timeouts
 

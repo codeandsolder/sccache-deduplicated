@@ -424,6 +424,9 @@ mod server {
             match verify_result {
                 Ok(()) => (),
                 Err(err) => {
+                    if crate::dist::native::lease_revoked(&err) {
+                        return StatusCode::GONE.into_response();
+                    }
                     let err: Box<dyn std::error::Error> = err.into();
                     let json = ErrJson::from_err(&*err);
                     return make_401_with_body("invalid_jwt", ClientVisibleMsg(json.into_data()));
@@ -459,15 +462,17 @@ mod server {
     struct JWTJobAuthorizer {
         encoding_key: jwt::EncodingKey,
         decoding_key: jwt::DecodingKey,
+        incarnation: String,
     }
     impl JWTJobAuthorizer {
-        fn boxed(server_key: &[u8]) -> Result<Box<Self>> {
+        fn boxed(server_key: &[u8], nonce: &dist::ServerNonce) -> Result<Box<Self>> {
             jsonwebtoken_btls::install()?;
             anyhow::ensure!(
                 server_key.len() == JWT_KEY_LENGTH,
                 "Invalid job JWT key length"
             );
             Ok(Box::new(Self {
+                incarnation: format!("{:016x}", nonce.0),
                 encoding_key: jwt::EncodingKey::from_secret(server_key)
                     .context("Invalid job JWT signing key")?,
                 decoding_key: jwt::DecodingKey::from_secret(server_key)
@@ -478,10 +483,25 @@ mod server {
     impl dist::JobAuthorizer for JWTJobAuthorizer {
         fn generate_token(&self, job_id: JobId) -> Result<String> {
             let claims = JobJwt { exp: 0, job_id };
-            jwt::encode(&JWT_HEADER, &claims, &self.encoding_key)
+            let mut header = JWT_HEADER.clone();
+            header.kid = Some(self.incarnation.clone());
+            jwt::encode(&header, &claims, &self.encoding_key)
                 .map_err(|e| anyhow!("Failed to create JWT for job: {e}"))
         }
         fn verify_token(&self, job_id: JobId, token: &str) -> Result<()> {
+            // The authenticated worker can report that an allocation targets a
+            // different process before attempting verification with the new key.
+            // A matching incarnation still requires full signature verification.
+            let header = jwt::decode_header(token).context("invalid job JWT header")?;
+            let incarnation = header.kid.context("missing job JWT incarnation")?;
+            anyhow::ensure!(
+                incarnation.len() == 16 && incarnation.bytes().all(|b| b.is_ascii_hexdigit()),
+                "invalid job JWT incarnation"
+            );
+            anyhow::ensure!(
+                incarnation == self.incarnation,
+                crate::build_runtime::NativeLeaseRejected::Expired
+            );
             let valid_claims = JobJwt { exp: 0, job_id };
             jwt::decode(token, &self.decoding_key, &JWT_VALIDATION)
                 .map_err(|e| anyhow!("JWT decode failed: {e}"))
@@ -537,7 +557,7 @@ mod server {
     #[test]
     fn peer_blob_token_is_exact_and_distinct_from_job_token() -> Result<()> {
         use crate::build_runtime::{ContentId, wire::BlobRecipient};
-        let authorizer = JWTJobAuthorizer::boxed(&[3; JWT_KEY_LENGTH])?;
+        let authorizer = JWTJobAuthorizer::boxed(&[3; JWT_KEY_LENGTH], &dist::ServerNonce(1))?;
         let blob = BlobRef {
             id: ContentId::of(b"data"),
             size: 4,
@@ -602,7 +622,7 @@ mod server {
 
     #[test]
     fn test_job_token_verification() -> Result<()> {
-        let ja = JWTJobAuthorizer::boxed(&[2; JWT_KEY_LENGTH])?;
+        let ja = JWTJobAuthorizer::boxed(&[2; JWT_KEY_LENGTH], &dist::ServerNonce(1))?;
 
         let job_id = JobId(55);
         let token = ja.generate_token(job_id)?;
@@ -610,10 +630,10 @@ mod server {
         let job_id2 = JobId(56);
         let token2 = ja.generate_token(job_id2)?;
 
-        let ja2 = JWTJobAuthorizer::boxed(&[3; JWT_KEY_LENGTH])?;
+        let ja2 = JWTJobAuthorizer::boxed(&[3; JWT_KEY_LENGTH], &dist::ServerNonce(1))?;
 
-        assert!(JWTJobAuthorizer::boxed(&[]).is_err());
-        assert!(JWTJobAuthorizer::boxed(&[1; JWT_KEY_LENGTH - 1]).is_err());
+        assert!(JWTJobAuthorizer::boxed(&[], &dist::ServerNonce(1)).is_err());
+        assert!(JWTJobAuthorizer::boxed(&[1; JWT_KEY_LENGTH - 1], &dist::ServerNonce(1)).is_err());
         // Check tokens are deterministic
         assert_eq!(token, ja.generate_token(job_id)?);
         // Check token verification works
@@ -624,6 +644,17 @@ mod server {
         // Check token verification with a different key fails
         assert!(ja2.verify_token(job_id, &token).is_err());
         assert!(ja2.verify_token(job_id2, &token2).is_err());
+        let bad_signature = ja2.verify_token(job_id, &token).unwrap_err();
+        assert!(!crate::dist::native::lease_revoked(&bad_signature));
+
+        let replacement = JWTJobAuthorizer::boxed(&[3; JWT_KEY_LENGTH], &dist::ServerNonce(2))?;
+        let obsolete = replacement.verify_token(job_id, &token).unwrap_err();
+        assert!(crate::dist::native::lease_revoked(&obsolete));
+        let current = replacement.generate_token(job_id)?;
+        assert!(replacement.verify_token(job_id, &current).is_ok());
+        assert!(!crate::dist::native::lease_revoked(
+            &replacement.verify_token(job_id2, &current).unwrap_err()
+        ));
         Ok(())
     }
 
@@ -1112,7 +1143,14 @@ mod server {
                         .with_limit(8192)
                         .decode(&body)?;
                     let id = JobId(request.job);
-                    authorizer.verify_token(id, &request.auth)?;
+                    if let Err(error) = authorizer.verify_token(id, &request.auth) {
+                        if crate::dist::native::lease_revoked(&error) {
+                            return sccache_cluster_identity::mesh::encode(
+                                &Option::<crate::build_runtime::wire::NativeJobPhase>::None,
+                            );
+                        }
+                        return Err(error);
+                    }
                     let handler = handler.upgrade().context("worker is shutting down")?;
                     let phase = handler.watch_native_job(id, request.after).await;
                     sccache_cluster_identity::mesh::encode(&phase)
@@ -2019,7 +2057,17 @@ mod server {
                     "Native assignment {job_id} to worker {server_id} unconfirmed; releasing reservation for a fresh allocation"
                 );
             }
-            result.context("POST to worker assignment failed")
+            result
+                .map_err(|error| {
+                    // A stale worker generation cannot accept this reservation.
+                    // Retry placement, not the old capability.
+                    if crate::dist::native::lease_revoked(&error) {
+                        error.context(crate::build_runtime::NativeServiceBusy)
+                    } else {
+                        error
+                    }
+                })
+                .context("POST to worker assignment failed")
         }
     }
 
@@ -2152,7 +2200,8 @@ mod server {
             };
             let bind_address = socket.local_addr()?;
             let handler = Arc::new(handler);
-            let job_authorizer: Arc<JWTJobAuthorizer> = JWTJobAuthorizer::boxed(&jwt_key)?.into();
+            let job_authorizer: Arc<JWTJobAuthorizer> =
+                JWTJobAuthorizer::boxed(&jwt_key, &server_nonce)?.into();
             let credentials = peer.current()?;
             let tls = Arc::new(ClusterListener::new(&credentials)?);
             let job_watch = register_job_watch(&credentials, &handler, &job_authorizer)?;
@@ -2301,14 +2350,24 @@ mod server {
                 let worker =
                     run(sender)?.ok_or(crate::build_runtime::NativeLeaseRejected::Unauthorized)?;
                 let job = JobId(allocation.job);
-                run_authorizer.verify_token(job, &allocation.auth)?;
+                if let Err(error) = run_authorizer.verify_token(job, &allocation.auth) {
+                    if crate::dist::native::lease_revoked(&error) {
+                        return Ok(crate::build_runtime::wire::NativeRunResult::JobNotFound);
+                    }
+                    return Err(error);
+                }
                 worker.handle_run_native_job(job, operation)
             })),
             Some(Box::new(move |sender, allocation, after| {
                 let worker = watch(sender)?
                     .ok_or(crate::build_runtime::NativeLeaseRejected::Unauthorized)?;
                 let job = JobId(allocation.job);
-                watch_authorizer.verify_token(job, &allocation.auth)?;
+                if let Err(error) = watch_authorizer.verify_token(job, &allocation.auth) {
+                    if crate::dist::native::lease_revoked(&error) {
+                        return Ok(Box::pin(async { None }));
+                    }
+                    return Err(error);
+                }
                 Ok(Box::pin(async move {
                     worker.watch_native_job(job, after).await
                 }))

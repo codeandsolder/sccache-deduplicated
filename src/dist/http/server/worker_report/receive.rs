@@ -192,7 +192,7 @@ impl<S: SchedulerIncoming> Receiver<S> {
             .iter()
             .filter_map(|(&id, progress)| progress.phase.active().then_some(id))
             .collect::<Vec<_>>();
-        let authorizer = JWTJobAuthorizer::boxed(&jwt_key)?;
+        let authorizer = JWTJobAuthorizer::boxed(&jwt_key, nonce)?;
         self.requester.register(id, &routes)?;
         let result = handler.handle_heartbeat_server(
             id,
@@ -205,6 +205,11 @@ impl<S: SchedulerIncoming> Receiver<S> {
                 native_placement,
             },
         )?;
+        if let Some(sessions) = self.sessions.upgrade() {
+            for claim in &result.lost_jobs {
+                sessions.revoke_worker_job(id, *claim)?;
+            }
+        }
         if let Some(name) = worker_name
             && let Err(error) = handler.handle_update_worker_name(id, nonce.clone(), name)
         {

@@ -562,9 +562,11 @@ fn fixture_worker_state(
         2,
     )?;
     let sessions = Arc::new(NativeSessions::new(results, transport, limits())?);
-    let authorizer: Arc<super::super::JWTJobAuthorizer> = Arc::from(
-        super::super::JWTJobAuthorizer::boxed(&[7; super::super::JWT_KEY_LENGTH])?,
-    );
+    let authorizer: Arc<super::super::JWTJobAuthorizer> =
+        Arc::from(super::super::JWTJobAuthorizer::boxed(
+            &[7; super::super::JWT_KEY_LENGTH],
+            &crate::dist::ServerNonce(1),
+        )?);
     Ok((
         FixtureWorkerState {
             id: worker,
@@ -1454,7 +1456,10 @@ fn with_peer_sources_for(
     for owner in owners {
         let worker = owner.current()?;
         let peer = worker.id()?;
-        let authorizer = super::super::JWTJobAuthorizer::boxed(&[7; super::super::JWT_KEY_LENGTH])?;
+        let authorizer = super::super::JWTJobAuthorizer::boxed(
+            &[7; super::super::JWT_KEY_LENGTH],
+            &crate::dist::ServerNonce(1),
+        )?;
         let grants = blobs
             .iter()
             .map(|&blob| Ok((blob.id, authorizer.generate_blob_token(blob, recipient)?)))
@@ -1977,7 +1982,10 @@ fn authenticated_peer_content_reports_service_timing_without_changing_bytes() ->
             stderr: None,
         };
         publish_fixture_result(&endpoint.worker_store, &manifest, &[(blob, bytes)])?;
-        let authorizer = super::super::JWTJobAuthorizer::boxed(&[7; super::super::JWT_KEY_LENGTH])?;
+        let authorizer = super::super::JWTJobAuthorizer::boxed(
+            &[7; super::super::JWT_KEY_LENGTH],
+            &crate::dist::ServerNonce(1),
+        )?;
         let token = authorizer
             .generate_blob_token(blob, BlobRecipient::Node(endpoint.client.current()?.id()?))?;
         let transport = endpoint.worker_transport(&endpoint.client)?;
@@ -3640,7 +3648,10 @@ fn full_width_blob_reference_reaches_authenticated_content_lookup() -> Result<()
         size: u64::MAX,
     };
     let address = "127.0.0.1:0".parse()?;
-    let authorizer = super::super::JWTJobAuthorizer::boxed(&[7; super::super::JWT_KEY_LENGTH])?;
+    let authorizer = super::super::JWTJobAuthorizer::boxed(
+        &[7; super::super::JWT_KEY_LENGTH],
+        &crate::dist::ServerNonce(1),
+    )?;
     let body = codec().encode(&blob)?;
     for (path, original) in [
         (crate::dist::http::paths::WORKER_BLOB, false),
@@ -4397,7 +4408,10 @@ fn replica_pull_uses_recipient_grants_and_reuses_resident_content() -> Result<()
             PackageTransportTracker::new(crate::build_runtime::wire::WorkerTiming::default())?,
             NonZeroU64::new(4 * 1024 * 1024).context("replica limit")?,
         );
-        let authorizer = super::super::JWTJobAuthorizer::boxed(&[7; super::super::JWT_KEY_LENGTH])?;
+        let authorizer = super::super::JWTJobAuthorizer::boxed(
+            &[7; super::super::JWT_KEY_LENGTH],
+            &crate::dist::ServerNonce(1),
+        )?;
         let offer = |target| -> Result<ReplicaPull> {
             Ok(ReplicaPull {
                 plans: vec![

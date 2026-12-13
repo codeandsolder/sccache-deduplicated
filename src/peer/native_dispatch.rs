@@ -53,13 +53,14 @@ impl Terminal {
         match self {
             Self::Stored => Ok(NativeRunResult::Stored),
             Self::Failed(captured) => captured.failure_result(),
-            Self::InfrastructureFailure(message) | Self::LeaseRevoked { message, .. } => {
-                // A still-observing client must receive a terminal failure;
-                // it may recover from an already committed scheduler receipt.
-                Ok(NativeRunResult::InfrastructureFailure {
-                    message: message.clone(),
-                })
-            }
+            Self::InfrastructureFailure(message) => Ok(NativeRunResult::InfrastructureFailure {
+                message: message.clone(),
+            }),
+            // Preserve the lease failure as a typed terminal result. The
+            // origin may still recover a committed scheduler receipt.
+            Self::LeaseRevoked { message, .. } => Ok(NativeRunResult::LeaseLost {
+                message: message.clone(),
+            }),
         }
     }
 

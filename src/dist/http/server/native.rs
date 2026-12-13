@@ -680,6 +680,21 @@ fn register_receipt_watch(
     })
 }
 
+// Keep authoritative expiry/authorization distinct from mesh transport errors.
+fn lease_watch_result<T>(
+    result: Result<T>,
+) -> Result<std::result::Result<T, crate::build_runtime::wire::LeaseRenewalFailure>> {
+    use crate::build_runtime::wire::LeaseRenewalFailure;
+    match result {
+        Ok(value) => Ok(Ok(value)),
+        Err(error) => match error.downcast_ref::<NativeLeaseRejected>() {
+            Some(NativeLeaseRejected::Expired) => Ok(Err(LeaseRenewalFailure::Expired)),
+            Some(NativeLeaseRejected::Unauthorized) => Ok(Err(LeaseRenewalFailure::Unauthorized)),
+            None => Err(error),
+        },
+    }
+}
+
 fn register_publication_watch(
     tls: &ClusterListener,
     sessions: &Arc<NativeSessions>,
@@ -698,12 +713,15 @@ fn register_publication_watch(
                 let sessions = sessions
                     .upgrade()
                     .context("native cache is shutting down")?;
-                sessions.check_action_origin(request.ticket, peer.id)?;
-                let result = sessions
-                    .watch_publication(request.ticket, request.preview)
-                    .await?;
+                let result = async {
+                    sessions.check_action_origin(request.ticket, peer.id)?;
+                    sessions
+                        .watch_publication(request.ticket, request.preview)
+                        .await
+                }
+                .await;
                 drop(sessions);
-                sccache_cluster_identity::mesh::encode(&result)
+                sccache_cluster_identity::mesh::encode(&lease_watch_result(result)?)
             }
         })
 }
@@ -735,9 +753,9 @@ fn register_dependency_watch(
                         },
                         request.sequence,
                     )
-                    .await?;
+                    .await;
                 drop(sessions);
-                sccache_cluster_identity::mesh::encode(&result)
+                sccache_cluster_identity::mesh::encode(&lease_watch_result(result)?)
             }
         })
 }
@@ -760,18 +778,15 @@ fn register_input_watch(
                 let sessions = sessions
                     .upgrade()
                     .context("native cache is shutting down")?;
-                let result = sessions
-                    .wait_input(ticket, peer.id)
-                    .await
-                    .map_err(|error| {
-                        if crate::dist::native::retryable_transport_error(&error) {
-                            std::io::Error::new(std::io::ErrorKind::WouldBlock, error).into()
-                        } else {
-                            error
-                        }
-                    })?;
+                let result = sessions.wait_input(ticket, peer.id).await.map_err(|error| {
+                    if crate::dist::native::retryable_transport_error(&error) {
+                        std::io::Error::new(std::io::ErrorKind::WouldBlock, error).into()
+                    } else {
+                        error
+                    }
+                });
                 drop(sessions);
-                sccache_cluster_identity::mesh::encode(&result)
+                sccache_cluster_identity::mesh::encode(&lease_watch_result(result)?)
             }
         },
     )

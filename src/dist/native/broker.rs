@@ -203,6 +203,7 @@ pub fn serve_action(
 ) -> Result<()> {
     let client = client.clone().for_action(stream.action());
     serve_inner(&client, policy, &mut stream, registry, uid)
+        .map_err(|error| client.recover_error(error))
 }
 
 #[derive(Serialize, Deserialize)]

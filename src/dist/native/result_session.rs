@@ -45,6 +45,7 @@ pub struct NativeResultSession {
 
 impl NativeResultSession {
     pub fn open(client: NativeCacheClient, interval: Duration) -> Result<Self> {
+        let client = client.for_recovery_generation();
         let group = client.open_retention()?;
         let mut session = Self {
             client,
@@ -63,6 +64,7 @@ impl NativeResultSession {
             .as_ref()
             .context("closed intermediate session")?
             .check()
+            .map_err(|error| self.client.recover_error(error))
     }
 
     pub(super) fn retain(
@@ -73,7 +75,9 @@ impl NativeResultSession {
     ) -> Result<()> {
         self.check()?;
         let blobs = manifest.blobs()?;
-        client.retain_result(self.group, action, manifest.id()?)?;
+        client
+            .retain_result(self.group, action, manifest.id()?)
+            .map_err(|error| self.client.recover_error(error))?;
         self.record_blobs(blobs)
     }
 
@@ -87,7 +91,8 @@ impl NativeResultSession {
         self.check()?;
         let receipt = client
             .retain_early_artifact(self.group, action, name, timeout)
-            .await?;
+            .await
+            .map_err(|error| self.client.recover_error(error))?;
         if let Some(receipt) = &receipt {
             ensure!(
                 receipt.name == name && receipt.mode <= 0o777,
@@ -140,7 +145,11 @@ impl NativeResultSession {
             let Some(package) = package else {
                 return Ok(None);
             };
-            if self.client.retain_package(self.group, &package)? {
+            if self
+                .client
+                .retain_package(self.group, &package)
+                .map_err(|error| self.client.recover_error(error))?
+            {
                 self.record_blobs(package.manifest.blobs()?)?;
                 return Ok(Some(package));
             }
@@ -158,7 +167,8 @@ impl NativeResultSession {
         self.authorize(originals)?;
         let outcomes = self
             .client
-            .project_retained_archives(self.group, originals)?;
+            .project_retained_archives(self.group, originals)
+            .map_err(|error| self.client.recover_error(error))?;
         self.record_blobs(
             outcomes
                 .iter()
@@ -194,7 +204,10 @@ impl NativeResultSession {
     /// The lease or content is unavailable.
     pub(crate) async fn read_async(&self, blob: BlobRef) -> Result<RetainedFile> {
         self.authorize(&[blob])?;
-        self.client.download_retained_async(self.group, blob).await
+        self.client
+            .download_retained_async(self.group, blob)
+            .await
+            .map_err(|error| self.client.recover_error(error))
     }
 }
 

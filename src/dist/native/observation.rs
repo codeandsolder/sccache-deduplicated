@@ -275,8 +275,11 @@ impl NativeCacheClient {
                 }
                 result => {
                     let result = async {
-                        let response = result?.error_for_status()?;
-                        decode_response_async(response, limit).await
+                        let response = result?;
+                        if response.status() == http::StatusCode::GONE {
+                            return Ok(NativeRunResult::JobNotFound);
+                        }
+                        decode_response_async(response.error_for_status()?, limit).await
                     }
                     .await;
                     if let Err(error) = &result
