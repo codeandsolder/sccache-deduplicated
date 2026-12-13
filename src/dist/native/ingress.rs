@@ -397,18 +397,22 @@ mod wire_frame_tests {
         codec: Option<Arc<CasCodec>>,
     ) -> Result<Vec<u8>> {
         let (mut encoder, header) = WireFrames::with_codec(source, size, None, codec)?;
-        let mut encoded = tempfile::tempfile()?;
-        encoded.write_all(&header)?;
+        let mut physical = tempfile::tempfile()?;
+        physical.write_all(&header)?;
         let mut emitted = 0;
-        while let Some((frame, width, next)) = encoder.next_frame(()).await? {
-            encoded.write_all(&frame)?;
+        loop {
+            let step = encoder.next_frame(()).await?;
+            let Some((frame, width, next)) = step else {
+                break;
+            };
+            physical.write_all(&frame)?;
             emitted += u64::try_from(width)?;
             encoder = next;
         }
         assert_eq!(emitted, size);
-        encoded.rewind()?;
+        physical.rewind()?;
         let mut decoded = Vec::new();
-        BlobReader::open(encoded, BlobEncoding::ZstdChunks)?.read_to_end(&mut decoded)?;
+        BlobReader::open(physical, BlobEncoding::ZstdChunks)?.read_to_end(&mut decoded)?;
         Ok(decoded)
     }
 

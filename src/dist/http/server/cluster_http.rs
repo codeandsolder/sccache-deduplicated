@@ -1146,8 +1146,8 @@ mod streaming_tests {
                     route(
                         MethodFilter::GET,
                         AdmissionClass::Control,
-                        |_: &()| None,
-                        |_, _| StatusCode::OK.into_response(),
+                        |(): &()| None,
+                        |(), _| StatusCode::OK.into_response(),
                     ),
                 )
                 .route(
@@ -1161,8 +1161,8 @@ mod streaming_tests {
                     path_route(
                         MethodFilter::GET,
                         |_: &String| AdmissionClass::Control,
-                        |_: &(), _| None,
-                        |_, _, _| StatusCode::OK.into_response(),
+                        |(): &(), _| None,
+                        |(), _, _| StatusCode::OK.into_response(),
                     ),
                 ),
             (),
