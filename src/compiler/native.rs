@@ -19,7 +19,7 @@ use crate::{
     build_runtime::{
         ActionMode, Artifact, BlobRef, BuildPath, CommandSpec, CompilerResultIdentity, ContentId,
         DescriptorDigestProvider, ExecutionRoot, ExecutionSpec, InvocationDigests,
-        MAX_DESCRIPTOR_DIGEST_BATCH, MappedTree, OutputKind, OutputSpec, PreparedTree,
+        MAX_DESCRIPTOR_BATCH, MappedTree, OutputKind, OutputSpec, PreparedTree,
         ReferenceBlobProvider, ResultManifest, SourceDigestCache, TreeEntry, TreeLayer,
         TreeLayerKind, TreeManifest, TreePath, TreeRecipe,
         intermediate_fs::{IntermediateReference, intermediate_reference},
@@ -158,7 +158,7 @@ fn input_hash_ranges(files: &[PathBuf], sysroot: Option<&Path>) -> Vec<std::ops:
         let mut end = start + 1;
         if let Some(root) = sysroot.filter(|root| files[start].starts_with(root)) {
             while end < files.len()
-                && end - start < MAX_DESCRIPTOR_DIGEST_BATCH
+                && end - start < MAX_DESCRIPTOR_BATCH
                 && files[end].starts_with(root)
             {
                 end += 1;
@@ -190,7 +190,7 @@ fn input_hash_ranges_bound_only_installed_toolchain_batches() {
                 .all(|path| path.starts_with(root) == installed)
         );
         if installed {
-            assert!(range.len() <= MAX_DESCRIPTOR_DIGEST_BATCH);
+            assert!(range.len() <= MAX_DESCRIPTOR_BATCH);
             installed_batches += 1;
         }
         next = range.end;
@@ -198,7 +198,7 @@ fn input_hash_ranges_bound_only_installed_toolchain_batches() {
     assert_eq!(next, files.len());
     // Avoid degenerating to one IPC batch per installed file, without
     // freezing the precise boundaries of the bounded requests.
-    assert!(installed_batches <= 70_usize.div_ceil(MAX_DESCRIPTOR_DIGEST_BATCH) + 2);
+    assert!(installed_batches <= 70_usize.div_ceil(MAX_DESCRIPTOR_BATCH) + 2);
     assert_eq!(
         input_hash_ranges(&[], Some(root)),
         Vec::<std::ops::Range<usize>>::new()

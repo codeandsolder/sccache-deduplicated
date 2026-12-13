@@ -22,14 +22,12 @@ use super::{
     regular_source_stat,
 };
 use crate::{
-    BlobRef, ContentId,
+    BlobRef, ContentId, MAX_DESCRIPTOR_BATCH,
     source::{FileVersion, unchanged, version_is_mature},
 };
 
 type Slot = Arc<Mutex<Option<BlobRef>>>;
 type VersionGroup = (FileVersion, Vec<usize>, Slot);
-/// Maximum number of pinned source descriptors in one digest lookup.
-pub const MAX_DESCRIPTOR_DIGEST_BATCH: usize = 64;
 
 /// Resolve a missing descriptor by its index within the current batch.
 pub type DescriptorMiss<'a> = dyn FnMut(usize) -> Result<BlobRef> + 'a;
@@ -236,7 +234,7 @@ impl SourceDigestCache {
         invocation: Option<&InvocationDigests>,
     ) -> Result<Vec<BlobRef>> {
         let mut result = Vec::with_capacity(paths.len());
-        for chunk in paths.chunks(MAX_DESCRIPTOR_DIGEST_BATCH) {
+        for chunk in paths.chunks(MAX_DESCRIPTOR_BATCH) {
             let opened = chunk
                 .iter()
                 .map(|path| open_installed(path))
@@ -313,7 +311,7 @@ impl SourceDigestCache {
         invocation: Option<&InvocationDigests>,
     ) -> Result<Vec<BlobRef>> {
         let mut result = Vec::with_capacity(inputs.len());
-        for batch in inputs.chunks(MAX_DESCRIPTOR_DIGEST_BATCH) {
+        for batch in inputs.chunks(MAX_DESCRIPTOR_BATCH) {
             result.extend(self.digest_batch(batch, invocation)?);
         }
         Ok(result)
@@ -609,7 +607,7 @@ impl DescriptorMemo {
     /// Returns an error for an oversized batch or poisoned memo.
     pub fn probe_batch(&self, scope: ContentId, files: &[File]) -> Result<Vec<ProbeResult>> {
         anyhow::ensure!(
-            files.len() <= MAX_DESCRIPTOR_DIGEST_BATCH,
+            files.len() <= MAX_DESCRIPTOR_BATCH,
             "descriptor probe batch too large"
         );
         let mut probes = files
@@ -973,7 +971,7 @@ mod tests {
             let batches = Arc::new(Mutex::new(Vec::new()));
             let observed = Arc::clone(&batches);
             let provider: DescriptorDigestProvider = Arc::new(move |files, resolve| {
-                assert!(!files.is_empty() && files.len() <= MAX_DESCRIPTOR_DIGEST_BATCH);
+                assert!(!files.is_empty() && files.len() <= MAX_DESCRIPTOR_BATCH);
                 observed
                     .lock()
                     .map_err(|_| anyhow::anyhow!("batch counter poisoned"))?
@@ -1000,7 +998,7 @@ mod tests {
             let verify_cold_batches = |sizes: &[usize]| {
                 assert_eq!(sizes.iter().sum::<usize>(), paths.len());
                 assert!(
-                    sizes.len() <= paths.len().div_ceil(MAX_DESCRIPTOR_DIGEST_BATCH) + 1,
+                    sizes.len() <= paths.len().div_ceil(MAX_DESCRIPTOR_BATCH) + 1,
                     "descriptor requests are not amortized: {sizes:?}"
                 );
             };

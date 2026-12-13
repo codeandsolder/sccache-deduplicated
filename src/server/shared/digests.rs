@@ -6,12 +6,12 @@ use super::{
     probe_store::{MAX_ENTRY_BYTES, MAX_PENDING_PROBES, ProbeLease, ProbeStore, Update},
     read_sync_frame,
 };
+use crate::build_runtime::descriptor_wire::{self, Mode};
 use crate::build_runtime::{
     BlobRef, ContentId, DescriptorDigestProvider, DescriptorMemo, DescriptorMiss, FileVersion,
-    MAX_DESCRIPTOR_DIGEST_BATCH, SourceDigestCache,
+    MAX_DESCRIPTOR_BATCH, SourceDigestCache,
 };
 use anyhow::{Result, ensure};
-use rustix::net::{RecvFlags, SendFlags};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
@@ -153,7 +153,7 @@ pub(super) fn scope(peer: &peer::Peer) -> Result<ContentId> {
 
 fn send_descriptors(stream: &UnixStream, files: &[&File]) -> Result<()> {
     let count = u8::try_from(files.len())?;
-    super::descriptor_wire::send(stream, &[count], files, SendFlags::empty())
+    descriptor_wire::send(stream, &[count], files, Mode::Blocking)
 }
 
 /// The private executor and its broker are launched by the same binary.
@@ -177,8 +177,7 @@ enum MemoRequest {
 
 fn receive_request(stream: &mut UnixStream) -> Result<Option<MemoRequest>> {
     let mut marker = [0];
-    let (bytes, files) =
-        super::descriptor_wire::receive(&*stream, &mut marker, RecvFlags::empty())?;
+    let (bytes, files) = descriptor_wire::receive(&*stream, &mut marker, Mode::Blocking)?;
     if bytes == 0 {
         ensure!(files.is_empty(), "unexpected descriptor on EOF");
         return Ok(None);
@@ -189,7 +188,7 @@ fn receive_request(stream: &mut UnixStream) -> Result<Option<MemoRequest>> {
     }
     ensure!(
         !files.is_empty()
-            && files.len() <= MAX_DESCRIPTOR_DIGEST_BATCH
+            && files.len() <= MAX_DESCRIPTOR_BATCH
             && usize::from(marker[0]) == files.len(),
         "invalid descriptor message"
     );
@@ -518,7 +517,7 @@ impl MemoTransport {
         let stream = Arc::clone(&self.stream);
         Arc::new(move |files, resolve| {
             ensure!(
-                !files.is_empty() && files.len() <= MAX_DESCRIPTOR_DIGEST_BATCH,
+                !files.is_empty() && files.len() <= MAX_DESCRIPTOR_BATCH,
                 "invalid descriptor digest batch"
             );
             let mut guard = stream
@@ -1204,10 +1203,10 @@ mod tests {
         let (sender, receiver) = UnixStream::pair()?;
         let file = tempfile::tempfile()?;
         assert!(send_descriptors(&sender, &[]).is_err());
-        assert!(send_descriptors(&sender, &[&file; MAX_DESCRIPTOR_DIGEST_BATCH + 1]).is_err());
-        send_descriptors(&sender, &[&file; MAX_DESCRIPTOR_DIGEST_BATCH])?;
+        assert!(send_descriptors(&sender, &[&file; MAX_DESCRIPTOR_BATCH + 1]).is_err());
+        send_descriptors(&sender, &[&file; MAX_DESCRIPTOR_BATCH])?;
         let files = receive_descriptors(&receiver)?.context("missing descriptor batch")?;
-        assert_eq!(files.len(), MAX_DESCRIPTOR_DIGEST_BATCH);
+        assert_eq!(files.len(), MAX_DESCRIPTOR_BATCH);
         for descriptor in files {
             assert_eq!(descriptor.metadata()?.ino(), file.metadata()?.ino());
             assert!(rustix::io::fcntl_getfd(&descriptor)?.contains(rustix::io::FdFlags::CLOEXEC));
@@ -1222,7 +1221,7 @@ mod tests {
                 &sender,
                 &[IoSlice::new(&[2])],
                 &mut control,
-                SendFlags::NOSIGNAL
+                rustix::net::SendFlags::NOSIGNAL
             )?,
             1
         );

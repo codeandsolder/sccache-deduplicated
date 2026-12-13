@@ -22,7 +22,13 @@ The daemon holds cluster credentials and provides a bounded IPC broker for
 namespace clients. Local IPC frames have a fixed 8 MiB payload limit in both
 directions, including startup and private executor messages. A shared multi-UID daemon authenticates Unix peers and
 runs input discovery under their credentials and filesystem view, retaining
-scheduler authority in the daemon. A failed IPC session terminates the job.
+scheduler authority in the daemon. The trusted executor receives its namespace,
+root, stdin and private broker descriptors after exec over a bounded ancillary
+message on a private socket. It drops privileges before decoding compiler
+requests; the socket is then replaced with the requester's original stdin.
+No fixed descriptor remapping is needed during process creation, so the daemon
+can use the ordinary lightweight spawn path when no publication-writer close
+hook is required. A failed IPC session terminates the job.
 Compiler stdout, stderr and abort diagnostics are transmitted in bounded binary
 chunks with a separate terminal result at both IPC boundaries. The root-owned
 executor broker applies the configured native result byte budget to the

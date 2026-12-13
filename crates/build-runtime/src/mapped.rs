@@ -20,13 +20,13 @@ mod installation;
 mod projection;
 mod script_result;
 use crate::{
-    BlobRef, ContentId, FileVersion, TreeEntry, TreeId, TreeManifest, TreeMetadata, TreePath,
-    TreeTimestamp,
+    BlobRef, ContentId, FileVersion, MAX_DESCRIPTOR_BATCH, TreeEntry, TreeId, TreeManifest,
+    TreeMetadata, TreePath, TreeTimestamp,
 };
 use digest_cache::DigestInput;
 pub use digest_cache::{
-    DescriptorDigestProvider, DescriptorMemo, DescriptorMiss, InvocationDigests,
-    MAX_DESCRIPTOR_DIGEST_BATCH, SourceDigestCache, hash_descriptor,
+    DescriptorDigestProvider, DescriptorMemo, DescriptorMiss, InvocationDigests, SourceDigestCache,
+    hash_descriptor,
 };
 pub use installation::{InstallationCatalog, InstallationReport};
 pub use projection::ReferenceReplacement;
@@ -389,7 +389,7 @@ impl MappedTree {
                 } => {
                     if let Some(cache) = cache {
                         cached_files.push((path, source, policy));
-                        if cached_files.len() == MAX_DESCRIPTOR_DIGEST_BATCH {
+                        if cached_files.len() == MAX_DESCRIPTOR_BATCH {
                             prepare_cached_files(
                                 cache,
                                 observed,
