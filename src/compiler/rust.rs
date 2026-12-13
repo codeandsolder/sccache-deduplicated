@@ -7275,7 +7275,7 @@ fn test_native_rust_toolchain_ignores_only_installation_ledger() -> Result<()> {
     let present = virtual_tree(RustToolchainScope::Compiler, Vec::new())?;
     assert_eq!(absent.id(), present.id());
     assert_ne!(absent.id(), tree(RustToolchainScope::Compiler)?.id());
-    let declared = virtual_tree(RustToolchainScope::Compiler, vec![compiler_source.clone()])?;
+    let declared = virtual_tree(RustToolchainScope::Compiler, vec![compiler_source])?;
     assert_ne!(present.id(), declared.id());
     assert_ne!(
         opaque.id(),

@@ -1131,22 +1131,7 @@ mod tests {
                     ));
                 }
                 if kind == CCompilerKind::Clang {
-                    for forwarded in ["-fmacro-prefix-map=/physical=/elsewhere", "-load"] {
-                        command.arguments = original_command.clone();
-                        command
-                            .arguments
-                            .extend(["-Xclang".into(), forwarded.into()]);
-                        if forwarded == "-load" {
-                            command
-                                .arguments
-                                .extend(["-Xclang".into(), "/plugin.so".into()]);
-                        }
-                        projection.command(&mut command)?;
-                        assert!(command.arguments.iter().any(|arg| {
-                            arg.starts_with("-ffile-prefix-map=/canonical=")
-                                || arg.starts_with("-fdebug-prefix-map=/canonical=")
-                        }));
-                    }
+                    assert_forwarded_maps_retained(&projection, &mut command, &original_command)?;
                 }
                 // An identity map can suppress a competing user substitution.
                 // Recording and forwarded options must also retain the maps.
@@ -1172,6 +1157,30 @@ mod tests {
                     );
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn assert_forwarded_maps_retained(
+        projection: &ExecutionProjection,
+        command: &mut NativeCommand,
+        original_command: &[String],
+    ) -> Result<()> {
+        for forwarded in ["-fmacro-prefix-map=/physical=/elsewhere", "-load"] {
+            command.arguments = original_command.to_vec();
+            command
+                .arguments
+                .extend(["-Xclang".into(), forwarded.into()]);
+            if forwarded == "-load" {
+                command
+                    .arguments
+                    .extend(["-Xclang".into(), "/plugin.so".into()]);
+            }
+            projection.command(command)?;
+            assert!(command.arguments.iter().any(|arg| {
+                arg.starts_with("-ffile-prefix-map=/canonical=")
+                    || arg.starts_with("-fdebug-prefix-map=/canonical=")
+            }));
         }
         Ok(())
     }

@@ -347,6 +347,35 @@ fn discovery_bound_input_metadata_matches_snapshot() -> Result<()> {
         admitted,
     )?;
     symlink("input", root.path().join("workspace/alias"))?;
+    // GNU stat treats "-" as a literal filename, not stdin. Use a real
+    // descriptor metadata query without relying on procfs or magic links.
+    let probe_source = root.path().join("workspace/descriptor.c");
+    let probe = root.path().join("workspace/descriptor");
+    fs::write(
+        &probe_source,
+        r#"
+#include <stdio.h>
+#include <sys/stat.h>
+#include <unistd.h>
+int main(void) {
+    struct stat st;
+    if (fstat(STDIN_FILENO, &st)) return 1;
+    printf("%o %lld %lld\n", (unsigned)(st.st_mode & 0777),
+           (long long)st.st_mtime, (long long)st.st_size);
+    return 0;
+}
+"#,
+    )?;
+    let compiled = Command::new("gcc")
+        .arg(&probe_source)
+        .arg("-o")
+        .arg(&probe)
+        .output()?;
+    ensure!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
     let discovery = SandboxInvocation::new(
         "/bin/sh".into(),
         vec![
@@ -355,7 +384,7 @@ fn discovery_bound_input_metadata_matches_snapshot() -> Result<()> {
                 "test ! -e /proc/self && ",
                 "! /usr/bin/unshare --user /usr/bin/true && ",
                 "/usr/bin/stat -Lc '%a %Y %s' /workspace/input /workspace/alias && ",
-                "/usr/bin/stat -Lc '%a %Y %s' - </workspace/input && ",
+                "/workspace/descriptor </workspace/input && ",
                 "printf scratch >/tmp/local && ",
                 "/usr/bin/touch -d @789 /tmp/local && ",
                 "/usr/bin/stat -c '%Y' /tmp/local",
