@@ -194,7 +194,7 @@ jobs:
           key="$(mktemp "$RUNNER_TEMP/llvm-signing-key.XXXXXXXX")"
           trap 'rm -f -- "$key"' EXIT
           curl --fail --silent --show-error --location https://apt.llvm.org/llvm-snapshot.gpg.key --output "$key"
-          fingerprint="$(gpg --batch --show-keys --with-colons "$key" | awk -F: '$1=="fpr" && !seen++ {print $10}')"
+          fingerprint="$(gpg --batch --show-keys --with-colons "$key" | awk -F: '$1=="pub"{primary=1} primary && $1=="fpr"{print $10; primary=0}')"
           [[ "$fingerprint" == 6084F3CF814B57C1CF12EFD515CF4D18AF4F7421 ]]
           sudo install -m 0644 "$key" /usr/share/keyrings/sccache-llvm-fixture.asc
           echo 'deb [signed-by=/usr/share/keyrings/sccache-llvm-fixture.asc] https://apt.llvm.org/resolute/ llvm-toolchain-resolute-23 main' | sudo tee /etc/apt/sources.list.d/sccache-llvm-fixture.list

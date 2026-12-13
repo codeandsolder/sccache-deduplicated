@@ -125,7 +125,7 @@ impl AstCoordinateBase {
         // ASTWriter leaves BaseDirectory empty for PCH. Clang 23 fixes
         // the writer's sysroot-relative path serialization.
         if !args.language.is_c_like_header()
-            || !compiler_major(version).is_some_and(|major| major >= 23)
+            || compiler_major(version).is_none_or(|major| major < 23)
             || !options
                 .iter()
                 .any(|arg| arg.flag_str() == Some("-relocatable-pch"))
