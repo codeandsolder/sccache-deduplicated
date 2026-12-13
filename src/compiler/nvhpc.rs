@@ -23,16 +23,14 @@ use crate::compiler::gcc::ArgData::{
     Language as LanguageArg, PassThrough, PassThroughFlag, PreprocessorArgument,
     PreprocessorArgumentFlag, PreprocessorArgumentPath, Standard,
 };
-use crate::compiler::{CompilerArguments, Language, gcc};
-use crate::mock_command::{CommandCreatorSync, RunCommand};
-use crate::util::run_input_output;
+use crate::compiler::{CompilerArguments, gcc};
+use crate::mock_command::CommandCreatorSync;
 use async_trait::async_trait;
-use log::Level::Trace;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process;
 
-use crate::errors::{Result, anyhow};
+use crate::errors::Result;
 
 /// A unit struct on which to implement `CCompilerImpl`.
 #[derive(Clone, Debug)]
@@ -59,105 +57,16 @@ impl CCompilerImpl for Nvhpc {
         cwd: &Path,
         _env_vars: &[(OsString, OsString)],
     ) -> CompilerArguments<ParsedArguments> {
-        let arguments = try_or_cannot_cache!(
-            super::response_files::expand_driver_arguments(
-                arguments,
-                cwd,
-                super::response_files::Dialect::Vendor
-            ),
-            "@"
-        );
-        gcc::parse_arguments(
-            &arguments,
-            cwd,
-            (gcc::ARGS, ARGS),
-            self.nvcplusplus,
-            self.kind(),
-        )
+        super::nvidia_driver::parse_arguments(arguments, cwd, ARGS, self.nvcplusplus, self.kind())
     }
 
     async fn preprocess<T>(&self, context: CPreprocessContext<'_, T>) -> Result<process::Output>
     where
         T: CommandCreatorSync,
     {
-        let CPreprocessContext {
-            creator,
-            executable,
-            parsed_args,
-            cwd,
-            env_vars,
-            ..
-        } = context;
-        let language = match parsed_args.language {
-            Language::C => Ok("c"),
-            Language::Cxx => Ok("c++"),
-            Language::ObjectiveC => Ok("objective-c"),
-            Language::ObjectiveCxx => Ok("objective-c++"),
-            Language::Cuda => Err(anyhow!("CUDA compilation not supported by nvhpc")),
-            _ => Err(anyhow!("PCH not supported by nvhpc")),
-        }?;
-
-        let initialize_cmd_and_args = || {
-            let mut command = creator.clone().new_command_sync(executable);
-            command.args(&parsed_args.preprocessor_args);
-            command.args(&parsed_args.common_args);
-            command.arg("-x").arg(language).arg(&parsed_args.input);
-
-            command
-        };
-
-        let dep_before_preprocessor = || {
-            //nvhpc doesn't support generating both the dependency information
-            //and the preprocessor output at the same time. So if we have
-            //need for both we need separate compiler invocations
-            let mut dep_cmd = initialize_cmd_and_args();
-            let mut transformed_deps = vec![];
-            for item in &parsed_args.dependency_args {
-                if item == "-MD" {
-                    transformed_deps.push(OsString::from("-M"));
-                } else if item == "-MMD" {
-                    transformed_deps.push(OsString::from("-MM"));
-                } else {
-                    transformed_deps.push(item.clone());
-                }
-            }
-            dep_cmd
-                .args(&transformed_deps)
-                .env_clear()
-                .envs(env_vars.to_vec())
-                .current_dir(cwd);
-
-            if log_enabled!(Trace) {
-                trace!("dep-gen command: {dep_cmd:?}");
-            }
-            dep_cmd
-        };
-
-        trace!("preprocess");
-        let mut cmd = initialize_cmd_and_args();
-
-        //NVHPC doesn't support disabling line info when outputting to console
-        cmd.arg("-E")
-            .env_clear()
-            .envs(env_vars.to_vec())
-            .current_dir(cwd);
-        if log_enabled!(Trace) {
-            trace!("preprocess: {cmd:?}");
-        }
-
-        //Need to chain the dependency generation and the preprocessor
-        //to emulate a `proper` front end
-        if parsed_args.dependency_args.is_empty() {
-            run_input_output(cmd, None).await
-        } else {
-            let first = run_input_output(dep_before_preprocessor(), None);
-            let second = run_input_output(cmd, None);
-            // TODO: If we need to chain these to emulate a frontend, shouldn't
-            // we explicitly wait on the first one before starting the second one?
-            // (rather than via which drives these concurrently)
-            let (_f, s) = futures::future::try_join(first, second).await?;
-            Ok(s)
-        }
+        super::nvidia_driver::Driver::Nvhpc
+            .preprocess(context)
+            .await
     }
 
     fn generate_native_command(

@@ -2445,6 +2445,63 @@ fn result_eviction_claim_blocks_all_aliases_but_not_unrelated_results() -> Resul
 }
 
 #[test]
+fn alias_and_result_evictions_share_receipt_policy_without_retiring_shared_content() -> Result<()> {
+    for history_limit in [0, 64 * 1024] {
+        let dir = tempfile::tempdir()?;
+        let store = NativeStore::open(dir.path())?;
+        store.enable_result_history(history_limit)?;
+        let staged = store.stage(&b"shared with a tree"[..])?;
+        let blob = staged.reference();
+        let tree =
+            store.publish_tree(&NativeStore::blob_retention_manifest(blob)?, vec![staged])?;
+        let manifest = result(blob);
+        let id = manifest.id()?;
+        let actions = ["a", "b", "c"].map(action);
+        for fingerprint in &actions {
+            store.publish(fingerprint, &manifest, vec![], ActionMode::Reuse)?;
+        }
+        let first = actions[0].key()?;
+        assert_eq!(
+            store.evict(first)?,
+            Eviction::Removed {
+                unreferenced_logical_bytes: 0
+            }
+        );
+        assert!(store.lookup(first)?.is_none());
+        assert_eq!(store.result_receipt(first)?.is_some(), history_limit != 0);
+        let second = actions[1].key()?;
+        let pin = store
+            .lookup(second)?
+            .context("other alias must remain available")?;
+        assert_eq!(store.evict_result(id)?, (Eviction::Pinned, 0));
+        drop(pin);
+        assert_eq!(
+            store.evict_result(id)?,
+            (
+                Eviction::Removed {
+                    unreferenced_logical_bytes: 0
+                },
+                2
+            )
+        );
+        for fingerprint in &actions {
+            let key = fingerprint.key()?;
+            assert!(store.lookup(key)?.is_none());
+            assert_eq!(store.result_receipt(key)?.is_some(), history_limit != 0);
+        }
+        assert_eq!(store.collect_garbage(8)?.blobs, 0);
+        assert_eq!(
+            store.evict_tree(tree)?,
+            Eviction::Removed {
+                unreferenced_logical_bytes: blob.size
+            }
+        );
+        assert_eq!(store.collect_garbage(8)?.blobs, 1);
+    }
+    Ok(())
+}
+
+#[test]
 fn stale_action_snapshot_cannot_pin_content_retired_by_refresh_or_eviction() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = NativeStore::open(dir.path())?;

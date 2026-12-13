@@ -86,6 +86,7 @@ mod native_command;
 pub use native_command::NativeCommand;
 mod nvcc;
 mod nvhpc;
+mod nvidia_driver;
 mod ptxas;
 mod response_files;
 mod rust;
