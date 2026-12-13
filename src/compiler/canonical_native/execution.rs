@@ -662,6 +662,10 @@ impl ExecutionProjection {
                 .chain(&paths.executed_files)
                 .chain(&paths.interpreter_files),
         )?;
+        let scratch = tempfile::tempdir()?;
+        let root = scratch.path().join("root");
+        std::fs::create_dir(&root)?;
+        let plan = inputs.discovery_sandbox(&root)?;
         for &action in query.actions() {
             let mut arguments = Vec::new();
             for argument in ArgsIter::new(
@@ -692,7 +696,7 @@ impl ExecutionProjection {
             )?
             .with_argv0(command.argv0.clone())?;
             let output = super::super::preparation::with_discovery_control(|control| {
-                inputs.projected_discovery(&invocation, control)
+                plan.discovery_output(Path::new("/usr/bin/bwrap"), &invocation, control)
             })
             .context("projected source frontend query failed")?;
             if action == "-E" {

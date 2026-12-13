@@ -1317,7 +1317,7 @@ pub(super) fn trace_source_preprocessing(
             break;
         }
     }
-    let output = result.context("missing source query result")?;
+    let output = result.ok_or_else(|| anyhow!("missing source query result"))?;
     let mut paths = observed;
     for output in parsed_args.outputs.values() {
         paths.files.remove(&cwd.join(&output.path));
