@@ -231,6 +231,16 @@ async fn effective_codeview(
     })
 }
 
+/// These cc1 controls govern input validation, not filename substitution or
+/// command recording. Recognize them in both lowering and projection.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) fn clang_ast_validation_frontend_flag(flag: &[u8]) -> bool {
+    matches!(
+        flag,
+        b"-fvalidate-ast-input-files-content" | b"-fmodules-validate-system-headers"
+    )
+}
+
 /// Clang's AST reader only checks stored content hashes unconditionally
 /// when the serialized timestamp is zero. Write those hashes, omit the
 /// timestamp on PCH production, and request validation on every managed
@@ -266,11 +276,8 @@ fn normalize_clang_ast_metadata(args: &mut ParsedArguments) {
                 b"-fpch-validate-input-files-content" | b"-fmodules-validate-system-headers"
             );
         let forwarded = tokens.len() == 2 && tokens[0] == "-Xclang";
-        let frontend = forwarded
-            && matches!(
-                tokens[1].as_encoded_bytes(),
-                b"-fvalidate-ast-input-files-content" | b"-fmodules-validate-system-headers"
-            );
+        let frontend =
+            forwarded && clang_ast_validation_frontend_flag(tokens[1].as_encoded_bytes());
         let timestamp = forwarded && producer && tokens[1] == "-fno-pch-timestamp";
         if !(direct || frontend || timestamp) {
             lowered.extend(tokens);

@@ -541,12 +541,19 @@ user_client "${proof_args[@]}" 2>"$root/root-private/proof-warm.log"
 cmp out/source-proof-isolation.o "$root/root-private/proof-reference.o"
 cmp out/source.d "$root/root-private/proof-reference.d"
 [[ $(stat -c '%u:%g' out/source.d) == "$uid:$gid" ]]
-# The result is shareable across credentials, but physical proof evidence
-# is not. The root invocation must qualify the original source itself.
+# Physical proof evidence cannot cross credentials. Root can observe a
+# different physical/debug namespace, so its result key need not equal
+# the unprivileged key. Require an actual root hit on its own repeat.
 client "${proof_args[@]}" 2>"$root/root-private/proof-root.log"
-[[ $(awk -v mode=reuse -v exact_source=1 -f "$report_parser" "$root/root-private/proof-root.log") == "$proof_key hit" ]]
-cmp out/source-proof-isolation.o "$root/root-private/proof-reference.o"
-cmp out/source.d "$root/root-private/proof-reference.d"
+read -r root_proof_key root_proof_source < <(awk -v mode=reuse -v exact_source=1 -f "$report_parser" "$root/root-private/proof-root.log")
+[[ $root_proof_source == worker || $root_proof_source == hit ]]
+cp out/source-proof-isolation.o "$root/root-private/proof-root-reference.o"
+cp out/source.d "$root/root-private/proof-root-reference.d"
+printf 'stale root dependency output\n' > out/source.d
+client "${proof_args[@]}" 2>"$root/root-private/proof-root-warm.log"
+[[ $(awk -v mode=reuse -v exact_source=1 -f "$report_parser" "$root/root-private/proof-root-warm.log") == "$root_proof_key hit" ]]
+cmp out/source-proof-isolation.o "$root/root-private/proof-root-reference.o"
+cmp out/source.d "$root/root-private/proof-root-reference.d"
 
 stats | jq -e '[.stats.dist_compiles[]] | add > 0' >/dev/null
 rg -q 'shared toolchain memo: reused [1-9][0-9]* files' "$root/server.log"

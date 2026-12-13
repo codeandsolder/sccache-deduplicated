@@ -156,8 +156,10 @@ impl<W: Write> Write for DigestWriter<W> {
     }
 }
 
-/// Consume and verify an exact logical blob in one pass. The consumer may
-/// decode bounded data but must not publish effects before this returns.
+/// Consume and verify an exact logical blob in one pass.
+///
+/// The consumer may decode bounded data but must not publish effects before
+/// this returns.
 /// Buffer the underlying stream so small codec reads do not repeatedly
 /// decompress frames or incur individual positional reads.
 ///

@@ -103,6 +103,8 @@ mod result_identity {
 pub use blob_digest::{copy_verified, read_verified};
 /// Durable action/result namespace generation, independent of CAS representation.
 pub use result_identity::RESULT_EPOCH;
+/// Schemas used for the native action and compiler result fingerprints.
+pub use result_identity::{COMPILER_SCHEMA, EXECUTION_SCHEMA};
 mod incremental;
 pub use incremental::{
     IncrementalHead, IncrementalIdentity, IncrementalPredecessor, IncrementalSupersession,

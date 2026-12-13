@@ -577,12 +577,21 @@ fn get<const N: usize>(buffer: &[u8], offset: usize) -> [u8; N] {
 }
 
 fn normalize_stat(buffer: &mut [u8; size_of::<libc::stat>()]) {
-    let mode_offset = offset_of!(libc::stat, st_mode);
-    let Some(mode) = canonical_mode(u32::from_ne_bytes(get(buffer, mode_offset))) else {
+    let Some(mode) = canonical_mode(u32::from_ne_bytes(get(
+        buffer,
+        offset_of!(libc::stat, st_mode),
+    ))) else {
         return;
     };
-    put(buffer, mode_offset, mode.to_ne_bytes());
-    let stamp = TreeTimestamp::COMPILER;
+    rewrite_stat_metadata(buffer, mode, TreeTimestamp::COMPILER);
+}
+
+fn rewrite_stat_metadata(
+    buffer: &mut [u8; size_of::<libc::stat>()],
+    mode: u32,
+    stamp: TreeTimestamp,
+) {
+    put(buffer, offset_of!(libc::stat, st_mode), mode.to_ne_bytes());
     for field in [
         offset_of!(libc::stat, st_atime),
         offset_of!(libc::stat, st_mtime),
@@ -602,14 +611,28 @@ fn normalize_statx(buffer: &mut [u8; size_of::<libc::statx>()]) -> Result<()> {
     if mask & libc::STATX_TYPE == 0 {
         return Ok(());
     }
-    let mode_offset = offset_of!(libc::statx, stx_mode);
-    let Some(mode) = canonical_mode(u32::from(u16::from_ne_bytes(get(buffer, mode_offset)))) else {
+    let Some(mode) = canonical_mode(u32::from(u16::from_ne_bytes(get(
+        buffer,
+        offset_of!(libc::statx, stx_mode),
+    )))) else {
         return Ok(());
     };
+    rewrite_statx_metadata(buffer, mask, mode, TreeTimestamp::COMPILER)
+}
+
+fn rewrite_statx_metadata(
+    buffer: &mut [u8; size_of::<libc::statx>()],
+    mask: u32,
+    mode: u32,
+    stamp: TreeTimestamp,
+) -> Result<()> {
     if mask & libc::STATX_MODE != 0 {
-        put(buffer, mode_offset, u16::try_from(mode)?.to_ne_bytes());
+        put(
+            buffer,
+            offset_of!(libc::statx, stx_mode),
+            u16::try_from(mode)?.to_ne_bytes(),
+        );
     }
-    let stamp = TreeTimestamp::COMPILER;
     for (bit, field) in [
         (libc::STATX_ATIME, offset_of!(libc::statx, stx_atime)),
         (libc::STATX_MTIME, offset_of!(libc::statx, stx_mtime)),
@@ -628,6 +651,63 @@ fn normalize_statx(buffer: &mut [u8; size_of::<libc::statx>()]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+// The read-only bind pins the inode throughout the query. Use kernel-returned
+// identity, not a path re-resolved in the host namespace or a guessed suffix.
+pub(crate) type ProjectedMetadata = BTreeMap<(u64, u64), TreeMetadata>;
+
+impl StatBuffer {
+    fn project_metadata(self, pid: Pid, projected: &ProjectedMetadata) -> Result<()> {
+        match self {
+            Self::Stat(base, mut bytes) => {
+                let key = (
+                    u64::from_ne_bytes(get(&bytes, offset_of!(libc::stat, st_dev))),
+                    u64::from_ne_bytes(get(&bytes, offset_of!(libc::stat, st_ino))),
+                );
+                if let Some(metadata) = projected.get(&key) {
+                    let mode = u32::from_ne_bytes(get(&bytes, offset_of!(libc::stat, st_mode)));
+                    rewrite_stat_metadata(
+                        &mut bytes,
+                        (mode & libc::S_IFMT) | metadata.mode,
+                        metadata.modified,
+                    );
+                    write_bytes(pid, base, &bytes)?;
+                }
+            }
+            Self::Statx(base, mut bytes) => {
+                let mask = u32::from_ne_bytes(get(&bytes, offset_of!(libc::statx, stx_mask)));
+                if mask & (libc::STATX_MODE | libc::STATX_ATIME | libc::STATX_MTIME) == 0 {
+                    return Ok(());
+                }
+                ensure!(
+                    mask & libc::STATX_INO != 0,
+                    "projected metadata lacks kernel inode identity"
+                );
+                let key = (
+                    libc::makedev(
+                        u32::from_ne_bytes(get(&bytes, offset_of!(libc::statx, stx_dev_major))),
+                        u32::from_ne_bytes(get(&bytes, offset_of!(libc::statx, stx_dev_minor))),
+                    ),
+                    u64::from_ne_bytes(get(&bytes, offset_of!(libc::statx, stx_ino))),
+                );
+                if let Some(metadata) = projected.get(&key) {
+                    let mode = u32::from(u16::from_ne_bytes(get(
+                        &bytes,
+                        offset_of!(libc::statx, stx_mode),
+                    )));
+                    rewrite_statx_metadata(
+                        &mut bytes,
+                        mask,
+                        (mode & libc::S_IFMT) | metadata.mode,
+                        metadata.modified,
+                    )?;
+                    write_bytes(pid, base, &bytes)?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1444,6 +1524,22 @@ impl<'a> Tracees<'a> {
         }
         let operation = Operation::decode(event.nr, event.args)
             .context("unhandled discovery syscall filter event")?;
+        if observations.projected_metadata.is_some() {
+            if matches!(operation, Operation::Metadata { .. }) {
+                self.pending.insert(
+                    pid,
+                    Pending {
+                        #[cfg(feature = "mapping")]
+                        runtime: None,
+                        operation,
+                        path: Ok(None),
+                        flags: Ok(None),
+                    },
+                );
+                return self.resume(pid, None, true);
+            }
+            return self.resume(pid, None, false);
+        }
         let flags = operation.open_flags(pid);
         if !observations.mode.observes()
             && matches!(flags, Ok(Some(flags)) if !writable_open(flags))
@@ -2075,6 +2171,7 @@ impl DescriptorOrigins {
 }
 
 struct Observations<'a> {
+    projected_metadata: Option<&'a ProjectedMetadata>,
     #[cfg(feature = "mapping")]
     runtime: Option<runtime::Receipt>,
     private: &'a Path,
@@ -2607,7 +2704,13 @@ impl Observations<'_> {
         }
         let _ = result;
         if !failed {
-            self.successful(pid, pending.operation, pending.path?, pending.flags?)?;
+            if let Some(projected) = self.projected_metadata {
+                if let Operation::Metadata { result, .. } = pending.operation {
+                    result.read(pid)?.project_metadata(pid, projected)?;
+                }
+            } else {
+                self.successful(pid, pending.operation, pending.path?, pending.flags?)?;
+            }
         }
         Ok(())
     }
@@ -2914,11 +3017,53 @@ pub fn query(
         std::thread::Builder::new()
             .name("compiler-discovery".into())
             .spawn_scoped(scope, move || {
-                query_on_tracer(command, private, excluded, stdin, mode, control)
+                query_on_tracer(command, private, excluded, stdin, mode, control, None)
             })?
             .join()
             .map_err(|_| anyhow::anyhow!("compiler discovery tracer panicked"))?
     })
+}
+
+/// Trace a projected sandbox after its launcher installs the metadata filter.
+#[cfg(feature = "mapping")]
+pub(crate) fn projected_query(
+    command: Command,
+    private: &Path,
+    metadata: &ProjectedMetadata,
+    control: &QueryControl<'_>,
+) -> Result<Output> {
+    control.check()?;
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("projected-discovery".into())
+            .spawn_scoped(scope, move || {
+                query_on_tracer(
+                    command,
+                    private,
+                    &BTreeSet::new(),
+                    None,
+                    DiscoveryMode::NormalizeOnly,
+                    control,
+                    Some(metadata),
+                )
+                .map(|(output, _)| output)
+            })?
+            .join()
+            .map_err(|_| anyhow::anyhow!("projected discovery tracer panicked"))?
+    })
+}
+
+#[cfg(feature = "mapping")]
+pub(crate) fn projected_filter() -> Result<fs::File> {
+    use std::io::{Seek as _, Write as _};
+    let mut file = tempfile::tempfile()?;
+    for rule in filter(DiscoveryMode::NormalizeOnly, false)? {
+        file.write_all(&rule.code.to_ne_bytes())?;
+        file.write_all(&[rule.jt, rule.jf])?;
+        file.write_all(&rule.k.to_ne_bytes())?;
+    }
+    file.rewind()?;
+    Ok(file)
 }
 
 fn configure_tracer(
@@ -3042,6 +3187,7 @@ fn query_observations<'a>(
         .map(|path| path.canonicalize().unwrap_or_else(|_| path.clone()))
         .collect();
     Ok(Observations {
+        projected_metadata: None,
         #[cfg(feature = "mapping")]
         runtime: None,
         private,
@@ -3069,12 +3215,14 @@ fn query_on_tracer(
     stdin: Option<&[u8]>,
     mode: DiscoveryMode,
     control: &QueryControl<'_>,
+    projected_metadata: Option<&ProjectedMetadata>,
 ) -> Result<(Output, DiscoveryPaths)> {
     control.check()?;
     let monitor = QueryMonitor::new()?;
     crate::process_capture::prepare_stdin(&mut command, stdin, Some(private))?;
     let private = private.canonicalize()?;
     let mut observations = query_observations(&command, &private, excluded, mode)?;
+    observations.projected_metadata = projected_metadata;
     #[cfg(feature = "mapping")]
     if mode.selects() {
         log::debug!(
@@ -3086,7 +3234,16 @@ fn query_on_tracer(
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let (mut child, listener_transport) = crate::process_spawn::launch(|guard| -> Result<_> {
         guard.prepare(&mut command);
-        let listener = configure_tracer(&mut command, mode)?;
+        let listener = if projected_metadata.is_some() {
+            // SAFETY: only ptrace setup occurs before exec. Bubblewrap
+            // installs both sandbox and observation filters inside the namespace.
+            unsafe {
+                command.pre_exec(|| ptrace::traceme().map_err(io::Error::from));
+            }
+            None
+        } else {
+            configure_tracer(&mut command, mode)?
+        };
         Ok((command.spawn()?, listener))
     })?;
     let root = Pid::from_raw(i32::try_from(child.id())?);
@@ -4405,6 +4562,7 @@ fn interrupted_exit_retains_inputs_without_inventing_writes() -> Result<()> {
         flags: Ok(Some(flags)),
     };
     let mut observations = Observations {
+        projected_metadata: None,
         #[cfg(feature = "mapping")]
         runtime: None,
         private: &private,

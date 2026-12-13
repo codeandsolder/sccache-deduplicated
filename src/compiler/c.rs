@@ -4702,6 +4702,13 @@ pub(super) struct CToolchainPackager {
     known_executables: Option<HashSet<PathBuf>>,
 }
 
+#[cfg(all(target_os = "linux", feature = "dist-client"))]
+impl CToolchainPackager {
+    pub(super) const fn gnu_driver_arguments(&self) -> bool {
+        matches!(self.kind, CCompilerKind::Gcc | CCompilerKind::Clang)
+    }
+}
+
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 struct CExecutionInventory {
     executables: Vec<PathBuf>,

@@ -25,7 +25,12 @@ struct RestrictedProbeInputs {
 }
 
 impl RestrictedProbeInputs {
-    fn place(&mut self, source: &Path, local: &Path, policy: MappedMetadata) -> Result<bool> {
+    fn place(
+        &mut self,
+        source: &Path,
+        local: &Path,
+        policy: MappedMetadata,
+    ) -> Result<Option<crate::TreeMetadata>> {
         let metadata = fs::symlink_metadata(source)?;
         ensure!(metadata.is_file(), "probe input is not a regular file");
         let stat = rustix::fs::statat(
@@ -35,12 +40,17 @@ impl RestrictedProbeInputs {
         )?;
         let normalized = mapped_file_metadata(&stat, policy)?;
         let public = normalized.mode & 0o005;
-        if metadata.mode() & public == public {
+        if cfg!(all(
+            feature = "normalized-discovery",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )) && metadata.mode() & public == public
+        {
             OpenOptions::new()
                 .create_new(true)
                 .write(true)
                 .open(local)?;
-            return Ok(false);
+            return Ok(Some(normalized));
         }
 
         let input = OpenOptions::new()
@@ -79,7 +89,7 @@ impl RestrictedProbeInputs {
                 && FileVersion::from(&fs::symlink_metadata(source)?) == version,
             "restricted probe input changed during capture"
         );
-        Ok(true)
+        Ok(None)
     }
 }
 
@@ -176,9 +186,9 @@ impl MappedTree {
                     path: source,
                     metadata,
                 } => {
-                    if !restricted.place(source, &local, *metadata)? {
+                    if let Some(metadata) = restricted.place(source, &local, *metadata)? {
                         let logical = Path::new("/").join(OsStr::from_bytes(path.as_bytes()));
-                        plan.bind(source, SandboxPath::new(&logical)?, MountAccess::ReadOnly)?;
+                        plan.bind_probe_file(source, SandboxPath::new(&logical)?, metadata)?;
                     }
                 }
                 Source::Bytes { data, metadata } => {
@@ -194,11 +204,21 @@ impl MappedTree {
         }
         // Never follow caller-supplied links while creating the probe tree.
         for (path, entry) in &self.entries {
-            if let Source::Symlink { target, .. } = entry {
-                symlink(OsStr::from_bytes(target), destination(path))
-                    .context("install probe symlink")?;
+            if let Source::Symlink {
+                target, modified, ..
+            } = entry
+            {
+                let local = destination(path);
+                symlink(OsStr::from_bytes(target), &local).context("install probe symlink")?;
+                crate::tree_fs::set_timestamp(&local, *modified)?;
             }
         }
+        for (path, entry) in self.entries.iter().rev() {
+            if let Source::Directory(metadata) = entry {
+                crate::tree_fs::set_timestamp(&destination(path), metadata.modified)?;
+            }
+        }
+        crate::tree_fs::set_timestamp(root, self.directories.modified)?;
         Ok(plan)
     }
 }
