@@ -893,30 +893,38 @@ fn show_stats(_config: &Config, fmt: StatsFormat, advanced: bool) -> Result<()> 
 
 unsafe fn start_internal_server(config: &Config) -> Result<()> {
     trace!("Command::InternalStartServer");
-    // Check again in the re-executed server process. This prevents callers from
-    // bypassing the public command path by invoking the managed ELF directly
-    // with SCCACHE_START_SERVER=1.
-    require_server_start_authority()?;
-    if env::var("SCCACHE_ERROR_LOG").is_ok() {
-        let file = create_error_log()?;
-        #[cfg(not(windows))]
-        let preserve = [file.as_raw_fd()];
-        #[cfg(windows)]
-        let preserve = [file.as_raw_handle()];
-        // SAFETY: startup has no runtime yet, and the error log is preserved.
-        unsafe { daemonize(&preserve) }?;
-        redirect_error_log(file)?;
-    } else {
-        // SAFETY: startup has no runtime or owned nonstandard descriptors.
-        unsafe { daemonize(&[]) }?;
-    }
-    #[cfg(any(feature = "dist-server", feature = "dist-client"))]
-    let runtime = crate::http_client::initialize_node_runtime(1024)?;
-    #[cfg(not(any(feature = "dist-server", feature = "dist-client")))]
-    let runtime = Builder::new_multi_thread()
-        .worker_threads(std::cmp::max(20, 2 * crate::util::num_cpus()))
-        .enable_all()
-        .build()?;
+    // Report failures even before the runtime or listener exists. The
+    // spawning client otherwise waits for its entire startup deadline.
+    let runtime = server::report_startup_error(
+        (|| -> Result<Runtime> {
+            // Check again in the re-executed server process. This prevents callers from
+            // bypassing the public command path by invoking the managed ELF directly
+            // with SCCACHE_START_SERVER=1.
+            require_server_start_authority()?;
+            if env::var("SCCACHE_ERROR_LOG").is_ok() {
+                let file = create_error_log()?;
+                #[cfg(not(windows))]
+                let preserve = [file.as_raw_fd()];
+                #[cfg(windows)]
+                let preserve = [file.as_raw_handle()];
+                // SAFETY: startup has no runtime yet, and the error log is preserved.
+                unsafe { daemonize(&preserve) }?;
+                redirect_error_log(file)?;
+            } else {
+                // SAFETY: startup has no runtime or owned nonstandard descriptors.
+                unsafe { daemonize(&[]) }?;
+            }
+            #[cfg(any(feature = "dist-server", feature = "dist-client"))]
+            let runtime = crate::http_client::initialize_node_runtime(1024)?;
+            #[cfg(not(any(feature = "dist-server", feature = "dist-client")))]
+            let runtime = Builder::new_multi_thread()
+                .worker_threads(std::cmp::max(20, 2 * crate::util::num_cpus()))
+                .enable_all()
+                .build()?;
+            Ok(runtime)
+        })(),
+        env::var_os("SCCACHE_STARTUP_NOTIFY").as_ref(),
+    )?;
     server::start_server(config, &get_addr(), &runtime)
 }
 
@@ -1136,8 +1144,16 @@ pub unsafe fn run_command(cmd: Command) -> Result<i32> {
         return Ok(0);
     }
 
-    let config = &Config::load()?;
-    crate::config::configure_timeouts(config.timeouts.as_ref())?;
+    let load = || -> Result<Config> {
+        let config = Config::load()?;
+        crate::config::configure_timeouts(config.timeouts.as_ref())?;
+        Ok(config)
+    };
+    let config = &if matches!(&cmd, Command::InternalStartServer) {
+        server::report_startup_error(load(), env::var_os("SCCACHE_STARTUP_NOTIFY").as_ref())?
+    } else {
+        load()?
+    };
     let startup_timeout = config.server_startup_timeout;
 
     match cmd {
