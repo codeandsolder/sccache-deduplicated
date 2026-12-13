@@ -412,17 +412,18 @@ pub(super) fn implicit_gcc_seed(input: SeedInput<'_>) -> Option<OsString> {
         preprocessed,
     } = input;
     if kind != CCompilerKind::Gcc
-        || !matches!(
-            args.language,
-            Language::C
-                | Language::Cxx
-                | Language::ObjectiveC
-                | Language::ObjectiveCxx
-                | Language::CPreprocessed
-                | Language::CxxPreprocessed
-                | Language::ObjectiveCPreprocessed
-                | Language::ObjectiveCxxPreprocessed
-        )
+        || !(args.language.is_c_like_header()
+            || matches!(
+                args.language,
+                Language::C
+                    | Language::Cxx
+                    | Language::ObjectiveC
+                    | Language::ObjectiveCxx
+                    | Language::CPreprocessed
+                    | Language::CxxPreprocessed
+                    | Language::ObjectiveCPreprocessed
+                    | Language::ObjectiveCxxPreprocessed
+            ))
         || super::canonical_native::observes_invocation(args)
         || args
             .common_args

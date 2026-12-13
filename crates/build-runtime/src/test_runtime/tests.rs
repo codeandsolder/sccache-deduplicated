@@ -33,6 +33,7 @@ fn spec(name: &str, input: &[u8]) -> Result<ExecutionSpec> {
         },
         mounts: BTreeMap::new(),
         command: CommandSpec {
+            address_space: crate::AddressSpaceLayout::Inherited,
             argv0: None,
             umask: 0o022,
             stdin: None,

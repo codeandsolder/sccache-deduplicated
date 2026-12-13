@@ -137,6 +137,18 @@ impl NativePreparation {
         Ok(self)
     }
 
+    /// Discover a supporting execution platform before selecting a
+    /// compiler serializer's nonrandomized coordinate contract. Lack of
+    /// this optional capability must not make an otherwise valid compile
+    /// impossible on a fleet restricted by its host kernel.
+    pub(super) async fn supports_nonrandomized_address_space(&self) -> bool {
+        matches!(
+            self.client.status().await,
+            DistInfo::SchedulerStatus(_, status)
+                if status.nonrandomized_address_space_platforms.contains(&self.client.policy.platform)
+        )
+    }
+
     pub(super) const fn literal_paths(&self) -> &BTreeSet<PathBuf> {
         &self.literal_paths
     }

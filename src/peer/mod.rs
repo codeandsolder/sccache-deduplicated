@@ -1532,10 +1532,14 @@ struct NoCapacity {
 fn native_capacity_failure(
     servers: &HashMap<ServerId, ServerDetails>,
     platform: sccache::build_runtime::ContentId,
+    address_space: sccache::build_runtime::AddressSpaceLayout,
 ) -> Option<NoCapacity> {
     let mut compatible = false;
     for details in servers.values() {
-        if details.capabilities.native_platform == Some(platform) {
+        if details
+            .capabilities
+            .supports_command(platform, address_space)
+        {
             compatible = true;
             if details.native_headroom() != 0 {
                 return None;
@@ -1638,7 +1642,10 @@ fn collect_candidates(
     let mut predictions = BTreeMap::new();
     let mut saturated_native = false;
     for (&server_id, details) in servers {
-        if details.capabilities.native_platform != Some(platform) {
+        if !details
+            .capabilities
+            .supports_command(platform, native.spec.command.address_space)
+        {
             continue;
         }
         if details.native_headroom() == 0 {
@@ -1690,7 +1697,9 @@ impl Scheduler {
         let learned: BTreeMap<_, _> = servers
             .iter()
             .filter(|(_, details)| {
-                details.capabilities.native_platform == Some(platform)
+                details
+                    .capabilities
+                    .supports_command(platform, assignment.spec.command.address_space)
                     && details.native_headroom() != 0
             })
             .map(|(&peer, details)| {
@@ -1778,7 +1787,9 @@ impl Scheduler {
                 .servers
                 .lock()
                 .map_err(|_| anyhow::anyhow!("servers mutex poisoned"))?;
-            if let Some(mut failure) = native_capacity_failure(&servers, platform) {
+            if let Some(mut failure) =
+                native_capacity_failure(&servers, platform, assignment.spec.command.address_space)
+            {
                 if assignment.recompute.is_some() {
                     failure.saturated_native = false;
                 }
@@ -1898,13 +1909,17 @@ impl Scheduler {
         let Some(server_details) = servers.get_mut(&server_id).filter(|details| {
             details.server_nonce == nonce
                 && details.last_error == last_error
-                && details.capabilities.native_platform == Some(platform)
+                && details
+                    .capabilities
+                    .supports_command(platform, assignment.spec.command.address_space)
                 && details.native_headroom() > 0
         }) else {
-            let mut failure = native_capacity_failure(&servers, platform).unwrap_or(NoCapacity {
-                servers: servers.len(),
-                saturated_native: true,
-            });
+            let mut failure =
+                native_capacity_failure(&servers, platform, assignment.spec.command.address_space)
+                    .unwrap_or(NoCapacity {
+                        servers: servers.len(),
+                        saturated_native: true,
+                    });
             if assignment.recompute.is_some() {
                 failure.saturated_native = false;
             }
@@ -2288,7 +2303,8 @@ fn validate_heartbeat(
     let placement = &capabilities.native_placement;
     anyhow::ensure!(
         capabilities.native_platform.is_some() == (placement.queue.capacity != 0)
-            && (capabilities.native_platform.is_some() || cpu_capacity == 0.0),
+            && (capabilities.native_platform.is_some()
+                || (cpu_capacity == 0.0 && !capabilities.nonrandomized_address_space)),
         "native queue and CPU capacity must match advertised execution capability"
     );
     anyhow::ensure!(
@@ -2498,7 +2514,10 @@ impl SchedulerIncoming for Scheduler {
             || !current.get(worker).is_some_and(|details| {
                 details.server_nonce == snapshot[worker].server_nonce
                     && details.last_error.is_none()
-                    && details.capabilities.native_platform == Some(assignment.spec.platform)
+                    && details.capabilities.supports_command(
+                        assignment.spec.platform,
+                        assignment.spec.command.address_space,
+                    )
                     && details.native_headroom() > 0
             })
         {
@@ -3131,6 +3150,11 @@ impl SchedulerIncoming for Scheduler {
         Self::prune_servers(&mut servers, &mut jobs);
 
         Ok(SchedulerStatusResult {
+            nonrandomized_address_space_platforms: servers
+                .values()
+                .filter(|details| details.capabilities.nonrandomized_address_space)
+                .filter_map(|details| details.capabilities.native_platform)
+                .collect(),
             num_servers: servers.len(),
             num_cpus: servers
                 .values()
@@ -3180,6 +3204,7 @@ mod scheduler_tests {
     fn test_capabilities() -> dist::WorkerCapabilities {
         dist::WorkerCapabilities {
             native_platform: Some(test_platform()),
+            nonrandomized_address_space: false,
             native_placement: fixture_compute_placement(),
         }
     }
@@ -3439,6 +3464,7 @@ mod scheduler_tests {
             Box::new(TestJobAuthorizer),
             dist::WorkerCapabilities {
                 native_platform: None,
+                nonrandomized_address_space: false,
                 native_placement: dist::NativePlacement::default(),
             },
         )?;
@@ -3586,6 +3612,7 @@ mod scheduler_tests {
         residency.insert(blob.id);
         let capabilities = dist::WorkerCapabilities {
             native_platform: None,
+            nonrandomized_address_space: false,
             native_placement: dist::NativePlacement {
                 residency: Some(residency),
                 queue: dist::NativeQueueSnapshot::storage_only(),
@@ -3626,8 +3653,12 @@ mod scheduler_tests {
         );
         {
             let servers = scheduler.servers.lock().unwrap();
-            let failure = native_capacity_failure(&servers, test_platform())
-                .context("storage peer cannot supply execution capacity")?;
+            let failure = native_capacity_failure(
+                &servers,
+                test_platform(),
+                sccache::build_runtime::AddressSpaceLayout::Inherited,
+            )
+            .context("storage peer cannot supply execution capacity")?;
             assert!(!failure.saturated_native);
             let details = servers.get(&peer).context("storage peer missing")?;
             assert!(placement::WorkerForecast::new(details, None).is_none());
@@ -3700,6 +3731,7 @@ mod scheduler_tests {
                 Box::new(TestJobAuthorizer),
                 dist::WorkerCapabilities {
                     native_platform: (worker == producer).then(test_platform),
+                    nonrandomized_address_space: false,
                     native_placement: placement,
                 },
             )?;
@@ -3755,6 +3787,7 @@ mod scheduler_tests {
                 Box::new(TestJobAuthorizer),
                 dist::WorkerCapabilities {
                     native_platform: Some(ContentId::of(server.to_string().as_bytes())),
+                    nonrandomized_address_space: false,
                     native_placement: placement,
                 },
             )?;
@@ -3888,6 +3921,7 @@ mod scheduler_tests {
                 },
                 mounts: BTreeMap::new(),
                 command: CommandSpec {
+                    address_space: sccache::build_runtime::AddressSpaceLayout::Inherited,
                     argv0: None,
                     umask: 0o022,
                     stdin: None,
@@ -3944,6 +3978,7 @@ mod scheduler_tests {
         let nonce = ServerNonce::new();
         let capabilities = dist::WorkerCapabilities {
             native_platform: Some(platform),
+            nonrandomized_address_space: false,
             native_placement: fixture_compute_placement(),
         };
         let heartbeat = |active: &[JobId]| {
@@ -4051,6 +4086,7 @@ mod scheduler_tests {
         let nonce = ServerNonce::new();
         let capabilities = dist::WorkerCapabilities {
             native_platform: Some(platform),
+            nonrandomized_address_space: false,
             native_placement: fixture_compute_placement(),
         };
         let heartbeat = |nonce, caps, active: &[JobId]| {
@@ -4141,6 +4177,7 @@ mod scheduler_tests {
                 Box::new(TestJobAuthorizer),
                 dist::WorkerCapabilities {
                     native_platform: Some(platform),
+                    nonrandomized_address_space: false,
                     native_placement: dist::NativePlacement {
                         timing: sccache::build_runtime::wire::WorkerTiming {
                             execution_nanoseconds,
@@ -4225,6 +4262,42 @@ mod scheduler_tests {
     }
 
     #[tokio::test]
+    async fn nonrandomized_action_selects_a_capable_worker() -> Result<()> {
+        use sccache::build_runtime::AddressSpaceLayout;
+        let scheduler = Arc::new(Scheduler::new());
+        let ordinary = ServerId::from_digest([1; 32]);
+        let fixed = ServerId::from_digest([2; 32]);
+        let platform = test_platform();
+        for (worker, support, capacity) in [(ordinary, false, 16.0), (fixed, true, 1.0)] {
+            let mut capabilities = test_capabilities();
+            capabilities.nonrandomized_address_space = support;
+            scheduler.handle_heartbeat_server(
+                worker,
+                ServerNonce::new(),
+                capacity,
+                &[],
+                Box::new(TestJobAuthorizer),
+                capabilities,
+            )?;
+        }
+        let mut assignment = native_test_assignment(platform, BTreeMap::new())?;
+        assignment.spec.command.address_space = AddressSpaceLayout::NonRandomized;
+        let AllocJobResult::Success { job_alloc, .. } = scheduler
+            .handle_alloc_native_job(
+                &AcceptAssign,
+                assignment,
+                &NetworkSnapshot::default(),
+                Arc::default(),
+            )
+            .await?
+        else {
+            bail!("nonrandomized action was not allocated");
+        };
+        assert_eq!(job_alloc.server_id, fixed);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn native_jobs_queue_at_zero_cpu_and_wait_for_real_reservation_capacity() -> Result<()> {
         use sccache::build_runtime::ContentId;
         let scheduler = Arc::new(Scheduler::new());
@@ -4250,6 +4323,7 @@ mod scheduler_tests {
             Box::new(TestJobAuthorizer),
             dist::WorkerCapabilities {
                 native_platform: Some(ContentId::of(b"other")),
+                nonrandomized_address_space: false,
                 native_placement: fixture_compute_placement(),
             },
         )?;
@@ -4395,6 +4469,7 @@ mod scheduler_tests {
     ) -> dist::WorkerCapabilities {
         dist::WorkerCapabilities {
             native_platform: Some(platform),
+            nonrandomized_address_space: false,
             native_placement: dist::NativePlacement {
                 queue: dist::NativeQueueSnapshot {
                     capacity: 2,
@@ -4485,6 +4560,7 @@ mod scheduler_tests {
         let nonce = ServerNonce::new();
         let capabilities = |capacity| dist::WorkerCapabilities {
             native_platform: Some(test_platform()),
+            nonrandomized_address_space: false,
             native_placement: dist::NativePlacement {
                 queue: dist::NativeQueueSnapshot {
                     capacity,

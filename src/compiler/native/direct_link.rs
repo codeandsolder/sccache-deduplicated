@@ -332,6 +332,7 @@ impl Compilation for LinkCompilation {
             }
         }
         Ok(crate::compiler::NativeCommand {
+            address_space: crate::build_runtime::AddressSpaceLayout::Inherited,
             argv0: crate::compiler::invocation_argv0(self.executable.as_os_str()),
             executable: paths
                 .as_dist_abs(&self.executable)

@@ -41,6 +41,7 @@ fn register(
         Box::new(TestJobAuthorizer),
         dist::WorkerCapabilities {
             native_platform: Some(ContentId::of(b"test")),
+            nonrandomized_address_space: false,
             native_placement: placement,
         },
     )?;

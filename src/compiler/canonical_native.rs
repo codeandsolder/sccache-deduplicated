@@ -105,6 +105,9 @@ struct PrefixMap {
 enum AstCoordinateBase {
     WorkingDirectory,
     Sysroot,
+    /// GCC retains actual source filename spellings in its memory image.
+    /// Relative names can survive execution-root lowering unchanged.
+    GccRelativeSource,
 }
 
 impl AstCoordinateBase {
@@ -277,6 +280,16 @@ impl NativeSourcePaths {
         if observes_invocation(args) {
             return None;
         }
+        let gcc_pch = kind == CCompilerKind::Gcc
+            && args.language.is_c_like_header()
+            && !args.profile_generate
+            && args.outputs.keys().all(|name| matches!(*name, "obj" | "d"))
+            && !args.common_args.iter().any(|arg| {
+                matches!(
+                    arg.as_encoded_bytes(),
+                    b"-fno-random-seed" | b"-frandom-seed" | b"-frandom-seed=0"
+                )
+            });
         if let Some(paths) = Self::discover_declared_ast(kind, version, args, cwd) {
             return Some(paths);
         }
@@ -289,7 +302,7 @@ impl NativeSourcePaths {
         }
         if !cfg!(target_os = "linux")
             || !supports_file_prefix_map(kind, version)
-            || !ordinary_source_coordinates(args)
+            || !(ordinary_source_coordinates(args) || gcc_pch)
             || (args.profile_generate && !relocatable_gcov(kind, version, args))
         {
             return None;
@@ -300,7 +313,7 @@ impl NativeSourcePaths {
             maps: Vec::new(),
             debug_only: true,
             explicit_prefix_maps: false,
-            ast_base: None,
+            ast_base: gcc_pch.then_some(AstCoordinateBase::GccRelativeSource),
         };
         let mut roots = Vec::new();
         for arg in args.common_args.iter().chain(&args.preprocessor_args) {
@@ -313,7 +326,7 @@ impl NativeSourcePaths {
                 .strip_prefix("-ffile-prefix-map=")
                 .or_else(|| text.strip_prefix("-fdebug-prefix-map="))
             {
-                if serialized_state(args) != SerializedState::Ir {
+                if serialized_state(args) != SerializedState::Ir && !gcc_pch {
                     return None;
                 }
                 paths.explicit_prefix_maps = true;
@@ -419,8 +432,13 @@ impl NativeSourcePaths {
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    pub(super) const fn declared_ast_projection(&self) -> bool {
+    pub(super) const fn serialized_ast_projection(&self) -> bool {
         self.ast_base.is_some()
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    pub(super) const fn gcc_pch_projection(&self) -> bool {
+        matches!(self.ast_base, Some(AstCoordinateBase::GccRelativeSource))
     }
 
     fn covers(&self, path: &Path) -> bool {

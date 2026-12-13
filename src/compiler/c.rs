@@ -2186,6 +2186,21 @@ where
                 &parsed_args,
             )
         };
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let canonical_native = if canonical_native
+            .as_ref()
+            .is_some_and(NativeSourcePaths::gcc_pch_projection)
+        {
+            if let Some(preparation) = &native
+                && preparation.supports_nonrandomized_address_space().await
+            {
+                canonical_native
+            } else {
+                None
+            }
+        } else {
+            canonical_native
+        };
         let source_projection_required = canonical_native
             .as_ref()
             .is_some_and(NativeSourcePaths::requires_projection);
@@ -2950,7 +2965,7 @@ where
         let projection = if (gcov_candidate
             || canonical_native
                 .as_ref()
-                .is_some_and(NativeSourcePaths::declared_ast_projection)
+                .is_some_and(NativeSourcePaths::serialized_ast_projection)
             || (relocate_native_object && super::canonical_native::serialized_ir(&parsed_args))
             || ((relocate_native_object || project_split_dwarf)
                 && !super::canonical_native::serialized_compiler_paths(&parsed_args)))
@@ -2985,10 +3000,10 @@ where
                     native_source: true,
                 })
                 .and_then(|mut command| {
-                    if gcov_candidate {
+                    if gcov_candidate || paths.gcc_pch_projection() {
                         anyhow::ensure!(
-                            projection.gcov_source_names_match(&preprocessor_output, &cwd),
-                            "projection changes a GCC profile source identity"
+                            projection.serialized_source_names_match(&preprocessor_output, &cwd),
+                            "projection changes a serialized GCC source filename"
                         );
                     }
                     projection.command(&mut command)?;
@@ -5282,6 +5297,7 @@ mod reachable_stage_tests {
         extra: &[&str],
     ) -> Result<CommandSpec> {
         crate::compiler::NativeCommand {
+            address_space: crate::build_runtime::AddressSpaceLayout::Inherited,
             argv0: None,
             executable: packager
                 .executable
@@ -5456,6 +5472,7 @@ mod reachable_stage_tests {
             b"#include <limits.h>\nint answer = CHAR_BIT;\n",
         )?;
         let command = crate::compiler::NativeCommand {
+            address_space: crate::build_runtime::AddressSpaceLayout::Inherited,
             argv0: None,
             executable: packager
                 .executable

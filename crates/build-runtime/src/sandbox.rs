@@ -18,7 +18,7 @@ use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 
 use crate::{
-    BuildPath, CommandSpec, ContentId, QueryControl,
+    AddressSpaceLayout, BuildPath, CommandSpec, ContentId, QueryControl,
     identity::typed_digest,
     spec::{validate_arguments, validate_environment_entry, validate_umask},
 };
@@ -355,6 +355,7 @@ impl SandboxPlan {
         );
         let mut command = Command::new(bubblewrap);
         let mask = rustix::fs::Mode::from_bits_truncate(invocation.umask);
+        let address_space = invocation.address_space;
         let status_fd = status.as_raw_fd();
         command.arg("--json-status-fd").arg(status_fd.to_string());
         #[cfg(all(
@@ -391,11 +392,12 @@ impl SandboxPlan {
                 .arg(filter_option)
                 .arg(filter.as_raw_fd().to_string());
         }
-        // SAFETY: umask is an async-signal-safe syscall; the child alone
-        // changes its creation mask before exec, never the worker process.
+        // SAFETY: the child changes its own creation mask and personality
+        // using syscalls before exec, never changing the worker process.
         unsafe {
             std::os::unix::process::CommandExt::pre_exec(&mut command, move || {
                 rustix::process::umask(mask);
+                configure_address_space(address_space)?;
                 // Only the child inherits this private status descriptor.
                 rustix::io::fcntl_setfd(&status, rustix::io::FdFlags::empty())?;
                 for filter in namespace_filter.iter().chain(&observation_filter) {
@@ -423,6 +425,98 @@ impl SandboxPlan {
         );
         Ok(command)
     }
+}
+
+/// The Linux personality flag is inherited across ordinary exec and fork.
+/// Apply it only to the launched action, preserving all other flags.
+fn configure_address_space(layout: AddressSpaceLayout) -> std::io::Result<()> {
+    if layout == AddressSpaceLayout::Inherited {
+        return Ok(());
+    }
+    // SAFETY: personality takes a scalar and returns the previous personality;
+    // 0xffffffff is Linux's query operation. No pointers or shared state.
+    let current = unsafe { libc::personality(0xffff_ffff) };
+    if current == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let desired = current | libc::ADDR_NO_RANDOMIZE;
+    // SAFETY: the bitmask is derived from the calling process's personality
+    // and the kernel-defined flag. This runs only in the action's child.
+    if unsafe { libc::personality(libc::c_ulong::from(desired.cast_unsigned())) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Minimal host runtime for isolated capability and execution probes.
+fn host_runtime_probe_plan(root: &Path) -> Result<SandboxPlan> {
+    for directory in ["usr", "proc", "dev"] {
+        fs::create_dir(root.join(directory))?;
+    }
+    let mut runtime = vec![PathBuf::from("/usr")];
+    for name in ["bin", "lib", "lib64", "lib32", "libx32"] {
+        let host = Path::new("/").join(name);
+        let destination = root.join(name);
+        match fs::symlink_metadata(&host) {
+            Ok(metadata) if metadata.is_symlink() => {
+                std::os::unix::fs::symlink(fs::read_link(&host)?, destination)?;
+            }
+            Ok(metadata) if metadata.is_dir() => {
+                fs::create_dir(destination)?;
+                runtime.push(host);
+            }
+            Ok(_) => anyhow::bail!("unexpected runtime directory: {}", host.display()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let mut plan = SandboxPlan::new(root, MountAccess::ReadOnly)?;
+    for dir in runtime {
+        plan.bind(&dir, SandboxPath::new(&dir)?, MountAccess::ReadOnly)?;
+    }
+    Ok(plan)
+}
+
+/// Qualify the actual isolated execution path before advertising support.
+/// A successful personality syscall alone is insufficient: a privileged
+/// launcher could clear the flag during exec, or an outer filter deny it.
+///
+/// # Errors
+/// Returns an error if a nonrandomized child cannot execute or observe the
+/// requested personality in the worker's ordinary sandbox.
+pub fn probe_nonrandomized_address_space(bubblewrap: &Path, scratch: &Path) -> Result<()> {
+    let root = tempfile::tempdir_in(scratch)?;
+    let plan = host_runtime_probe_plan(root.path())?;
+    let invocation = SandboxInvocation::new(
+        "/bin/sh".into(),
+        vec![
+            "-c".into(),
+            "read flags < /proc/self/personality && test $((0x$flags & 0x40000)) -ne 0".into(),
+        ],
+        Path::new("/"),
+        [],
+        0o022,
+    )?
+    .with_address_space(AddressSpaceLayout::NonRandomized);
+    let mut status = tempfile::tempfile_in(scratch)?;
+    let control = QueryControl {
+        deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
+        output_limit: 64 * 1024,
+        cancelled: &|| false,
+    };
+    let output = crate::process_capture::capture_command(
+        plan.command(bubblewrap, &invocation, status.try_clone()?)?,
+        None,
+        &control,
+    )?;
+    status.rewind()?;
+    verify_status(status, output.status)?;
+    ensure!(
+        output.status.success(),
+        "sandbox does not preserve nonrandomized address layout: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
 }
 
 // Bubblewrap enforces this limit after expanding --args files as well.
@@ -555,6 +649,7 @@ fn canonical_source(source: &Path) -> Result<PathBuf> {
 /// the distinction between absence and an empty value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxInvocation {
+    address_space: AddressSpaceLayout,
     umask: u32,
     executable: OsString,
     argv0: Option<OsString>,
@@ -591,6 +686,7 @@ impl SandboxInvocation {
             );
         }
         Ok(Self {
+            address_space: AddressSpaceLayout::Inherited,
             umask,
             executable,
             argv0: None,
@@ -610,6 +706,13 @@ impl SandboxInvocation {
         Ok(self)
     }
 
+    /// Select the explicitly declared process address layout.
+    #[must_use = "the returned invocation contains the requested layout"]
+    pub const fn with_address_space(mut self, address_space: AddressSpaceLayout) -> Self {
+        self.address_space = address_space;
+        self
+    }
+
     /// Construct the actual invocation from the portable action declaration.
     ///
     /// # Errors
@@ -617,6 +720,7 @@ impl SandboxInvocation {
     pub fn from_spec(spec: &CommandSpec) -> Result<Self> {
         spec.validate()?;
         Ok(Self {
+            address_space: spec.address_space,
             umask: spec.umask,
             executable: OsStr::from_bytes(spec.executable.as_bytes()).to_os_string(),
             argv0: spec
@@ -648,6 +752,7 @@ impl SandboxInvocation {
     /// Returns an error for invalid or unencodable process inputs.
     pub fn input_components(&self) -> Result<BTreeMap<String, ContentId>> {
         CommandSpec {
+            address_space: self.address_space,
             argv0: self.argv0.as_ref().map(|name| name.as_bytes().to_vec()),
             umask: self.umask,
             stdin: None,

@@ -103,7 +103,10 @@ impl ExecutionProjection {
         // it to a parent would make those siblings absolute AST references.
         // The restricted source query proves any actual relative traversals
         // without changing the declared reader contract.
-        if self.ast_base.is_some() {
+        if matches!(
+            self.ast_base,
+            Some(AstCoordinateBase::WorkingDirectory | AstCoordinateBase::Sysroot)
+        ) {
             return Some(self);
         }
         let marker_parents = PreprocessedAnalysis::new(preprocessed, None, true).relative_parents;
@@ -473,6 +476,10 @@ impl ExecutionProjection {
         }
         result.extend(self.arguments(&driver, elide_generated)?);
         command.arguments = result;
+        if self.ast_base == Some(AstCoordinateBase::GccRelativeSource) {
+            command.address_space = crate::build_runtime::AddressSpaceLayout::NonRandomized;
+        }
+
         for (name, value) in &mut command.env_vars {
             if matches!(
                 name.as_str(),
@@ -592,11 +599,15 @@ impl ExecutionProjection {
         }
     }
 
-    /// Keep every filename from which GCC derives profile function IDs and
-    /// line checksums unchanged. A genuine marker may be relative, or an
-    /// absolute path outside the projected build namespace. Never treat a
-    /// source coordinate as debug-only merely because prefix maps exist.
-    pub(in crate::compiler) fn gcov_source_names_match(&self, bytes: &[u8], cwd: &Path) -> bool {
+    /// Preserve source spellings serialized in GCC profile and PCH state.
+    /// Prefix maps do not rewrite every line-table filename, notably
+    /// diagnostic locations retained by PCH consumers. The preamble cwd
+    /// marker is not a source filename.
+    pub(in crate::compiler) fn serialized_source_names_match(
+        &self,
+        bytes: &[u8],
+        cwd: &Path,
+    ) -> bool {
         let cwd_marker = gcc_working_directory_marker(bytes, cwd);
         let mut unchanged = true;
         rewrite_linemarkers(bytes, |name| {
@@ -1101,6 +1112,7 @@ mod tests {
                 let original = paths.compiler_options().collect::<Vec<_>>();
                 let projection = ExecutionProjection::new(&paths);
                 let mut command = NativeCommand {
+                    address_space: crate::build_runtime::AddressSpaceLayout::Inherited,
                     executable: "/usr/bin/c++".into(),
                     argv0: None,
                     arguments: ["-g", "-c", "/canonical/probe.cc", "-o", "/out/object.o"]

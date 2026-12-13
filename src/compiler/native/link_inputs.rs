@@ -315,6 +315,7 @@ impl CapturedInputs {
     ) -> Result<crate::build_runtime::CommandSpec> {
         use std::os::unix::ffi::OsStrExt;
         Ok(crate::build_runtime::CommandSpec {
+            address_space: crate::build_runtime::AddressSpaceLayout::Inherited,
             argv0: None,
             executable: self.executable.clone(),
             arguments: capture

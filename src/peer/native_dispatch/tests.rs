@@ -92,6 +92,7 @@ fn assignment(marker: u8) -> Result<NativeAssignment> {
             },
             mounts: BTreeMap::new(),
             command: CommandSpec {
+                address_space: sccache::build_runtime::AddressSpaceLayout::Inherited,
                 argv0: None,
                 umask: 0o022,
                 stdin: None,

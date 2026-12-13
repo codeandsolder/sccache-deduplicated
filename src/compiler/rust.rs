@@ -5756,6 +5756,7 @@ impl Compilation for RustCompilation {
                 .context("missing Rust compiler executable name")?,
         );
         Ok(crate::compiler::NativeCommand {
+            address_space: crate::build_runtime::AddressSpaceLayout::Inherited,
             argv0: None,
             executable: path_transformer
                 .as_dist(&sysroot_executable)
