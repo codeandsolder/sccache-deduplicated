@@ -131,6 +131,16 @@ impl Probe {
         })
     }
 
+    fn finish(&self, stdout: &[u8]) -> Result<Vec<String>> {
+        if let Some(path) = &self.artificial {
+            ensure!(
+                path.is_file(),
+                "rustc did not write the private output discovery file"
+            );
+        }
+        self.collect(stdout)
+    }
+
     fn collect(&self, stdout: &[u8]) -> Result<Vec<String>> {
         let mut files = Vec::new();
         for entry in WalkDir::new(self.scratch.path()).min_depth(1) {
@@ -254,6 +264,51 @@ fn relocate_file(
     Ok(directory(parent)?.join(name))
 }
 
+// The private output probe is created only on a miss. Its scratch paths
+// never enter the retained output contract.
+#[cfg(all(
+    feature = "dist-client",
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+async fn discover_retained(
+    parsed: &ParsedArguments,
+    stdin: Option<&[u8]>,
+    executable: &Path,
+    cwd: &Path,
+    env: &[(OsString, OsString)],
+    key: [u8; 32],
+    memo: Arc<super::super::probe_memo::ProbeMemo>,
+) -> Result<Vec<String>> {
+    let parsed = parsed.clone();
+    let stdin = stdin.map(<[u8]>::to_vec);
+    let executable = executable.to_owned();
+    let cwd = cwd.to_owned();
+    let env = env.to_vec();
+    super::super::preparation::blocking(&tokio::runtime::Handle::current(), move || {
+        memo.memo_value(key, || {
+            let probe = Probe::new(&parsed, &cwd)?;
+            let arguments = probe
+                .arguments
+                .iter()
+                .flat_map(Argument::iter_os_strings)
+                .collect::<Vec<_>>();
+            let prepared = super::super::rust_response::prepare(&executable, &arguments)?;
+            let output = crate::util::successful_output(super::super::compiler_query::run_sync(
+                &executable,
+                &cwd,
+                env,
+                prepared.args.to_vec(),
+                stdin,
+                Reuse::CaptureOnly,
+            )?)?;
+            probe.finish(&output.stdout)
+        })
+    })
+    .await?
+}
+
 pub(super) async fn discover<T: CommandCreatorSync>(
     parsed: &ParsedArguments,
     stdin: Option<&[u8]>,
@@ -261,7 +316,20 @@ pub(super) async fn discover<T: CommandCreatorSync>(
     executable: &Path,
     cwd: &Path,
     env: &[(OsString, OsString)],
+    identity: Option<[u8; 32]>,
 ) -> Result<Vec<String>> {
+    #[cfg(all(
+        feature = "dist-client",
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    if let Some(key) = identity
+        && let Some(memo) = super::super::preparation::probe_memo()
+    {
+        return discover_retained(parsed, stdin, executable, cwd, env, key, memo).await;
+    }
+    let _ = identity;
     let probe = Probe::new(parsed, cwd)?;
     let arguments = probe
         .arguments
@@ -285,19 +353,86 @@ pub(super) async fn discover<T: CommandCreatorSync>(
         Reuse::CaptureOnly,
     )
     .await?;
-    if let Some(path) = &probe.artificial {
-        ensure!(
-            path.is_file(),
-            "rustc did not write the private output discovery file"
-        );
-    }
-    probe.collect(&output.stdout)
+    probe.finish(&output.stdout)
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::{CompilerArguments, NativeLinkPolicy, parse_arguments};
     use super::*;
+
+    #[cfg(all(
+        feature = "dist-client",
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[tokio::test]
+    #[ignore = "requires installed rustc and Linux ptrace"]
+    async fn exact_output_contract_retains_names_and_tracks_source_changes() -> Result<()> {
+        use crate::build_runtime::ContentId;
+        use crate::compiler::{preparation::Admission, probe_memo::ProbeMemo};
+        let rustc = std::process::Command::new("rustup")
+            .args(["which", "rustc"])
+            .output()?;
+        ensure!(rustc.status.success(), "rustc not installed");
+        let rustc = PathBuf::from(std::str::from_utf8(&rustc.stdout)?.trim());
+        let root = tempfile::tempdir()?;
+        let cwd = root.path().canonicalize()?;
+        fs::create_dir(cwd.join("out"))?;
+        let arguments = [
+            "--crate-type=rlib",
+            "--emit=link",
+            "--out-dir=out",
+            "lib.rs",
+        ]
+        .map(OsString::from);
+        let CompilerArguments::Ok(parsed) =
+            parse_arguments(&arguments, &cwd, NativeLinkPolicy::Split)
+        else {
+            anyhow::bail!("implicit output contract not parsed");
+        };
+        let memo = Arc::new(ProbeMemo::default());
+        let admission = Admission::default().with_probes(Arc::clone(&memo));
+        let creator = crate::test::utils::new_creator();
+        let environment = [("RUSTC_BOOTSTRAP".into(), "1".into())];
+        admission
+            .scope(async {
+                for (name, hits) in [("first", 1), ("second", 2)] {
+                    let bytes = format!("#![crate_name = \"{name}\"]\npub fn f() {{}}");
+                    fs::write(cwd.join("lib.rs"), &bytes)?;
+                    let key = sccache_binary_codec::encoding().digest(
+                        b"test output contract",
+                        &(&arguments, ContentId::of(bytes.as_bytes())),
+                    )?;
+                    for _ in 0..2 {
+                        let actual = discover(
+                            &parsed,
+                            None,
+                            &creator,
+                            &rustc,
+                            &cwd,
+                            &environment,
+                            Some(key),
+                        )
+                        .await?;
+                        assert_eq!(
+                            actual,
+                            [cwd.join(format!("out/lib{name}.rlib"))
+                                .to_string_lossy()
+                                .into_owned()]
+                        );
+                    }
+                    assert_eq!(
+                        memo.hits(),
+                        hits,
+                        "unchanged output contract ran rustc again"
+                    );
+                }
+                Ok(())
+            })
+            .await
+    }
 
     #[test]
     fn named_link_outputs_override_dep_info_defaults() -> Result<()> {
