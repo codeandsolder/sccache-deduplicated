@@ -7275,7 +7275,7 @@ fn native_wrapped_clang_pch_reader(fixture: &DirectCompilerFixture<'_>) -> Resul
     let produce = || {
         fixture.run(
             compiler,
-            &["-O2", "-x", "c-header", "-c", "pch.h", "-o", "pch.pch"],
+            &["-O2", "-x", "c-header", "-c", "pch.h", "-o", "pch.h.pch"],
             None,
         )
     };
@@ -7283,7 +7283,7 @@ fn native_wrapped_clang_pch_reader(fixture: &DirectCompilerFixture<'_>) -> Resul
         "-O2",
         "-Werror",
         "-include-pch",
-        "pch.pch",
+        "pch.h.pch",
         "-fpch-validate-input-files-content",
         "-Xclang",
         "-fmodules-validate-system-headers",
@@ -7300,7 +7300,49 @@ fn native_wrapped_clang_pch_reader(fixture: &DirectCompilerFixture<'_>) -> Resul
         Ok(())
     };
     produce()?;
-    let (key, origin) = action_report(&fixture.run(&driver, &compile, None)?)?;
+    let mut implicit = compile.clone();
+    let include = implicit
+        .iter()
+        .position(|arg| *arg == "-include-pch")
+        .context("missing fixture include")?;
+    implicit[include] = "-include";
+    implicit[include + 1] = "pch.h";
+    let key = verify_pch_reader_object(fixture, &driver, &compile)?;
+    let implicit_key = verify_pch_reader_object(fixture, compiler, &implicit)?;
+    let (link_key, _) = action_report(&fixture.run(&driver, &link, None)?)?;
+    execute(42)?;
+    fs::write(cwd.join("value.h"), "#define VALUE 43\n")?;
+    File::open(cwd.join("value.h"))?.set_times(fs::FileTimes::new().set_modified(header_time))?;
+    for (consumer, args) in [(driver.as_path(), &compile), (compiler, &implicit)] {
+        let stale = fixture.run_raw(consumer, args, None, |_| {})?;
+        assert!(
+            !stale.status.success(),
+            "stale PCH accepted by actual reader"
+        );
+    }
+    produce()?;
+    assert_ne!(
+        action_report(&fixture.run(&driver, &compile, None)?)?.0,
+        key
+    );
+    assert_ne!(
+        action_report(&fixture.run(compiler, &implicit, None)?)?.0,
+        implicit_key
+    );
+    assert_ne!(
+        action_report(&fixture.run(&driver, &link, None)?)?.0,
+        link_key
+    );
+    execute(43)
+}
+
+fn verify_pch_reader_object(
+    fixture: &DirectCompilerFixture<'_>,
+    compiler: &Path,
+    arguments: &[&str],
+) -> Result<String> {
+    let cwd = fixture.cwd;
+    let (key, origin) = action_report(&fixture.run(compiler, arguments, None)?)?;
     assert_eq!(origin, "worker");
     let object = fs::read(cwd.join("other.o"))?;
     let deps = fs::read_to_string(cwd.join("other.d"))?;
@@ -7310,30 +7352,12 @@ fn native_wrapped_clang_pch_reader(fixture: &DirectCompilerFixture<'_>) -> Resul
     fs::remove_file(cwd.join("other.o"))?;
     fs::remove_file(cwd.join("other.d"))?;
     assert_eq!(
-        action_report(&fixture.run(&driver, &compile, None)?)?,
+        action_report(&fixture.run(compiler, arguments, None)?)?,
         (key.clone(), "hit".into())
     );
     assert_eq!(fs::read(cwd.join("other.o"))?, object);
     assert_eq!(fs::read_to_string(cwd.join("other.d"))?, deps);
-    let (link_key, _) = action_report(&fixture.run(&driver, &link, None)?)?;
-    execute(42)?;
-    fs::write(cwd.join("value.h"), "#define VALUE 43\n")?;
-    File::open(cwd.join("value.h"))?.set_times(fs::FileTimes::new().set_modified(header_time))?;
-    let stale = fixture.run_raw(&driver, &compile, None, |_| {})?;
-    assert!(
-        !stale.status.success(),
-        "stale PCH accepted by wrapped reader"
-    );
-    produce()?;
-    assert_ne!(
-        action_report(&fixture.run(&driver, &compile, None)?)?.0,
-        key
-    );
-    assert_ne!(
-        action_report(&fixture.run(&driver, &link, None)?)?.0,
-        link_key
-    );
-    execute(43)
+    Ok(key)
 }
 
 fn native_wrapped_clang_module_output(fixture: &DirectCompilerFixture<'_>) -> Result<()> {

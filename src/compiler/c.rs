@@ -2139,7 +2139,8 @@ where
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let observes_named_modules = native_identity
             && self.compiler.kind() == CCompilerKind::Clang
-            && super::clang::explicit_ast_reader_query(&parsed_args);
+            && super::clang::ast_reader_selection(&parsed_args)
+                == super::clang::AstReaderSelection::Explicit;
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let observes_named_modules = false;
         if !observes_named_modules {
@@ -2315,7 +2316,7 @@ where
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let native_source = false;
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let (source_result, source_observation, env_vars) = if native_source {
+        let (source_result, source_observation, env_vars, ast_reader) = if native_source {
             let arguments = parsed_args
                 .preprocessor_args
                 .iter()
@@ -2332,7 +2333,7 @@ where
             let directory = cwd.clone();
             let query_environment = environment.clone();
             let stdin = self.stdin.clone();
-            let (output, paths) = super::preparation::blocking(pool, move || {
+            let (output, paths, query) = super::preparation::blocking(pool, move || {
                 super::gcc::trace_source_preprocessing(
                     kind,
                     &executable,
@@ -2357,10 +2358,8 @@ where
             // Only ordinary compiler source discovery can use relative
             // semantic coordinates. User extensions and unexpected helpers
             // can observe the entire physical namespace.
-            let absolute_identity = opaque
-                || opaque_executable
-                || (kind == CCompilerKind::Clang
-                    && super::clang::explicit_ast_reader_query(&parsed_args));
+            let ast_reader = query == super::gcc::SourceQuery::AstReader;
+            let absolute_identity = opaque || opaque_executable || ast_reader;
             // The ordinary source compiler consumes the reproducible
             // clock during preprocessing. Qualify equivalent epochs by
             // asking that compiler, then execute with the same canonical
@@ -2398,7 +2397,7 @@ where
                     let environment = super::c_driver_environment::qualify_source_epoch(
                         environment,
                         |candidate| {
-                            let (candidate_output, candidate_paths) =
+                            let (candidate_output, candidate_paths, candidate_query) =
                                 super::gcc::trace_source_preprocessing(
                                     kind,
                                     &executable,
@@ -2407,7 +2406,8 @@ where
                                     candidate,
                                     stdin.as_deref(),
                                 )?;
-                            Ok(candidate_output.status == output.status
+                            Ok(candidate_query == query
+                                && candidate_output.status == output.status
                                 && candidate_output.stdout == output.stdout
                                 && candidate_output.stderr == output.stderr
                                 && candidate_paths == paths)
@@ -2521,6 +2521,7 @@ where
                 Some(output),
                 Some((opaque_executable, paths, absolute_identity)),
                 environment,
+                ast_reader,
             )
         } else if let Some(prefix) = self
             .compiler
@@ -2561,6 +2562,7 @@ where
                 Some(output),
                 Some((opaque_executable, paths, true)),
                 env_vars,
+                false,
             )
         } else if native_identity
             && self.compiler.kind() == CCompilerKind::Gcc
@@ -2571,7 +2573,7 @@ where
             let directory = cwd.clone();
             let query_environment = env_vars.clone();
             let stdin = self.stdin.clone();
-            let (output, _) = super::preparation::blocking(pool, move || {
+            let (output, _, _) = super::preparation::blocking(pool, move || {
                 super::gcc::trace_source_preprocessing(
                     CCompilerKind::Gcc,
                     &executable,
@@ -2582,14 +2584,16 @@ where
                 )
             })
             .await??;
-            (Some(output), None, env_vars)
+            (Some(output), None, env_vars, false)
         } else {
-            (None, None, env_vars)
+            (None, None, env_vars, false)
         };
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let native_source = native_source || source_observation.is_some();
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let source_result: Option<process::Output> = None;
+        #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+        let ast_reader = false;
 
         let preprocessor_output = if parsed_args.language.needs_c_preprocessing() {
             let result = if let Some(output) = source_result {
@@ -3064,7 +3068,8 @@ where
         // We still realize the requested/default debug maps, and still use
         // deterministic backend options, but cannot alias these receipts.
         let exact_source_coordinates = native_identity
-            && (((super::canonical_native::serialized_compiler_paths(&parsed_args)
+            && (((ast_reader
+                || super::canonical_native::serialized_compiler_paths(&parsed_args)
                 || gcov_candidate
                 || source_projection_required)
                 && !projected)
@@ -3319,8 +3324,9 @@ where
                     )
                 })
                 .await?;
-                observed.ok().and_then(|(output, paths)| {
-                    (output.status.success()
+                observed.ok().and_then(|(output, paths, query)| {
+                    (query == super::gcc::SourceQuery::Preprocessor
+                        && output.status.success()
                         && super::canonical_native::tokenless_translation_unit(&output.stdout)
                         && paths.files == replay.paths.files
                         && paths.opened_files == replay.paths.opened_files

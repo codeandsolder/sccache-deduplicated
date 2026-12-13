@@ -19,17 +19,6 @@ const DEP_TARGET: &str = "__sccache_compound_input__";
 const DEP_PREFIX: [&str; 5] = ["-M", "-MF", "-", "-MT", DEP_TARGET];
 const AST_DEP_PREFIX: [&str; 6] = ["-fsyntax-only", "-MD", "-MF", "-", "-MT", DEP_TARGET];
 
-/// The selected cc1 stage, rather than only the original driver arguments,
-/// knows about AST options introduced by a compiler launcher.
-fn clang_ast_reader(stages: &[(PathBuf, Vec<OsString>)]) -> bool {
-    stages.iter().any(|(_, args)| {
-        args.first().is_some_and(|arg| arg == "-cc1")
-            && ArgsIter::new(args.iter().cloned(), (gcc::ARGS, clang::ARGS))
-                .with_double_dashes()
-                .any(|arg| arg.is_ok_and(|arg| clang::explicit_ast_input(&arg)))
-    })
-}
-
 mod projection;
 pub(super) use projection::{ProjectedSource, SourceObservation, SourceProbe};
 
@@ -614,7 +603,7 @@ impl CompileGraph {
         let (mut query, inputs) =
             dependency_arguments(arguments, cwd, gcc, clang_sources.as_ref())?;
         graph.inputs.extend(inputs);
-        let ast_reader = !gcc && clang_ast_reader(stages);
+        let ast_reader = !gcc && clang::selected_ast_reader(stages);
         if ast_reader {
             query.splice(..DEP_PREFIX.len(), AST_DEP_PREFIX.map(OsString::from));
         } else {

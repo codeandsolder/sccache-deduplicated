@@ -1163,9 +1163,63 @@ fn preprocess_cmd<F, T>(
         .current_dir(cwd);
 }
 
-// Trace the very same preprocessing invocation used for the semantic key
-// and caller depfile. Original source replay needs more than its flattened
-// token stream: macro spelling locations, inactive lines and forced headers.
+/// A syntax-only AST reader has no flattened preprocessor stream. Keep
+/// its provenance separate so empty-source and coordinate rewrites cannot
+/// accidentally treat a successful AST validation as a tokenless source.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SourceQuery {
+    Preprocessor,
+    AstReader,
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+fn selected_source_query(
+    kind: CCompilerKind,
+    executable: &Path,
+    args: &ParsedArguments,
+    cwd: &Path,
+    environment: &std::collections::BTreeMap<OsString, OsString>,
+    private: &Path,
+) -> Result<SourceQuery> {
+    use clang::AstReaderSelection;
+    if kind != CCompilerKind::Clang {
+        return Ok(SourceQuery::Preprocessor);
+    }
+    match clang::ast_reader_selection(args) {
+        AstReaderSelection::Preprocessor => Ok(SourceQuery::Preprocessor),
+        AstReaderSelection::Explicit => Ok(SourceQuery::AstReader),
+        AstReaderSelection::Driver => {
+            let mut arguments = vec!["-o".into(), args.outputs["obj"].path.as_os_str().to_owned()];
+            arguments.extend(frontend_query_arguments(
+                args,
+                PreprocessMode::PreserveSourceLocations,
+                "-c",
+                GccPreprocessConfig {
+                    ignorable_whitespace_flags: Vec::new(),
+                    language_to_arg: clang::language_to_clang_arg,
+                },
+            ));
+            let (output, _) = super::driver_plan::query_driver(
+                executable,
+                &arguments,
+                cwd,
+                environment,
+                private,
+            )?;
+            let (_, stages) = super::driver_plan::dry_commands(&output.stderr)?;
+            Ok(if clang::selected_ast_reader(&stages) {
+                SourceQuery::AstReader
+            } else {
+                SourceQuery::Preprocessor
+            })
+        }
+    }
+}
+
+// Trace the actual source frontend used for the key and caller depfile.
+// The preprocessor-only action cannot reproduce PCH reinclusion or
+// named-module AST loading. Select the reader without generating code.
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 pub(super) fn trace_source_preprocessing(
     kind: CCompilerKind,
@@ -1174,16 +1228,28 @@ pub(super) fn trace_source_preprocessing(
     cwd: &Path,
     environment: &[(OsString, OsString)],
     stdin: Option<&[u8]>,
-) -> Result<(process::Output, super::discovery::DiscoveryPaths)> {
+) -> Result<(
+    process::Output,
+    super::discovery::DiscoveryPaths,
+    SourceQuery,
+)> {
     use crate::server::activity::{IntervalKind, TraceInterval};
     let _interval = TraceInterval::new(IntervalKind::CPreprocessor);
-    let action = if kind == CCompilerKind::Clang && clang::explicit_ast_reader_query(parsed_args) {
-        // Observe the actual AST reader and its validated inputs without
-        // generating code or a serialized artifact on the caller. The
-        // exact native action key includes this complete source snapshot.
-        "-fsyntax-only"
-    } else {
-        "-E"
+    let environment = environment.iter().cloned().collect();
+    let private = tempfile::Builder::new()
+        .prefix("sccache-source-replay-")
+        .tempdir()?;
+    let query = selected_source_query(
+        kind,
+        executable,
+        parsed_args,
+        cwd,
+        &environment,
+        private.path(),
+    )?;
+    let action = match query {
+        SourceQuery::Preprocessor => "-E",
+        SourceQuery::AstReader => "-fsyntax-only",
     };
     let arguments = frontend_query_arguments(
         parsed_args,
@@ -1200,10 +1266,7 @@ pub(super) fn trace_source_preprocessing(
             },
         },
     );
-    let environment = environment.iter().cloned().collect();
-    let private = tempfile::Builder::new()
-        .prefix("sccache-source-replay-")
-        .tempdir()?;
+
     let excluded = parsed_args
         .outputs
         .values()
@@ -1228,7 +1291,7 @@ pub(super) fn trace_source_preprocessing(
             paths.files.insert(input);
         }
     }
-    Ok((output, paths))
+    Ok((output, paths, query))
 }
 
 pub async fn preprocess<F, T>(

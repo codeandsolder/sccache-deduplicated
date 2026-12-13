@@ -179,13 +179,20 @@ pub(super) fn explicit_ast_input(arg: &super::args::Argument<gcc::ArgData>) -> b
         || matches!(arg.get_data(), Some(ExtraHashFileClangModuleFile(_)))
 }
 
-/// The preprocessor-only frontend does not load an AST. Its implicit
-/// include of `ORIGINAL_FILE` is not equivalent to the PCH reader's source
-/// resolution. Named-module imports likewise need the actual AST reader
-/// to discover their selected inputs. Keep AST producers on their distinct
-/// preprocessing and serialization qualification path.
+/// The actual reader selected by a Clang driver action. A forced textual
+/// include can select an adjacent PCH; only the real driver can determine
+/// that selection, and a launcher can introduce either kind of AST input.
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
-pub(super) fn explicit_ast_reader_query(args: &ParsedArguments) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AstReaderSelection {
+    Preprocessor,
+    Explicit,
+    Driver,
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) fn ast_reader_selection(args: &ParsedArguments) -> AstReaderSelection {
+    use AstReaderSelection::{Driver, Explicit, Preprocessor};
     if args.compilation_flag != "-c"
         || !matches!(
             args.language,
@@ -193,21 +200,40 @@ pub(super) fn explicit_ast_reader_query(args: &ParsedArguments) -> bool {
         )
         // Avoid allocating an option inventory for ordinary compilations.
         || !args.preprocessor_args.iter().chain(&args.common_args).any(|arg| {
-            arg == "-include-pch" || arg.as_encoded_bytes().starts_with(b"-fmodule-file=")
+            arg == "-include-pch" || arg == "-include"
+                || arg.as_encoded_bytes().starts_with(b"-fmodule-file=")
         })
     {
-        return false;
+        return Preprocessor;
     }
     let Some(options) = frontend_options(args) else {
-        return false;
+        return Preprocessor;
     };
-    options.iter().any(explicit_ast_input)
-        && !options.iter().any(|arg| {
-            matches!(
-                arg.flag_str(),
-                Some("-emit-pch" | "-verify-pch" | "-fmodule-output")
-            )
-        })
+    if options.iter().any(|arg| {
+        matches!(
+            arg.flag_str(),
+            Some("-emit-pch" | "-verify-pch" | "-fmodule-output")
+        )
+    }) {
+        Preprocessor
+    } else if options.iter().any(explicit_ast_input) {
+        Explicit
+    } else if options.iter().any(|arg| arg.flag_str() == Some("-include")) {
+        Driver
+    } else {
+        Preprocessor
+    }
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) fn selected_ast_reader(stages: &[super::driver_plan::DriverCommand]) -> bool {
+    use super::args::ArgsIter;
+    stages.iter().any(|(_, args)| {
+        args.first().is_some_and(|arg| arg == "-cc1")
+            && ArgsIter::new(args.iter().cloned(), (gcc::ARGS, ARGS))
+                .with_double_dashes()
+                .any(|arg| arg.is_ok_and(|arg| explicit_ast_input(&arg)))
+    })
 }
 
 /// Clang normally copies the raw driver argv into its command-line and DWARF
