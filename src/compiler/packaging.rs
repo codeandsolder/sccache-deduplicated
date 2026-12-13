@@ -165,6 +165,10 @@ impl NativePackaging {
 }
 
 impl DeferredToolchain {
+    pub(super) fn gnu_driver_arguments(&self) -> bool {
+        matches!(self, Self::C(toolchain, _) if toolchain.gnu_driver_arguments())
+    }
+
     pub(super) const fn uses_opaque_scope(&self) -> bool {
         matches!(self, Self::Rust(..) | Self::C(..))
     }

@@ -260,6 +260,22 @@ impl KeyEvidence {
 }
 
 const MAX_NATIVE_STAGES: usize = 8;
+const MAX_KEY_EVIDENCE: usize = 8;
+// Initial and verified execution identities may differ for each native stage.
+const MAX_NATIVE_ARGUMENT_EVIDENCE: usize = MAX_NATIVE_STAGES * 2;
+pub(crate) const NATIVE_ARGUMENT_EVIDENCE_KIND: &str = "native-command-arguments-v1";
+
+fn evidence_limit(kind: &str) -> usize {
+    if kind == NATIVE_ARGUMENT_EVIDENCE_KIND {
+        MAX_NATIVE_ARGUMENT_EVIDENCE
+    } else {
+        MAX_KEY_EVIDENCE
+    }
+}
+
+fn native_argument_evidence(kind: &str) -> bool {
+    kind == NATIVE_ARGUMENT_EVIDENCE_KIND
+}
 const MAX_WORKER_NAMES: usize = 128;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -458,7 +474,18 @@ impl TraceHistory {
                 .native_stages
                 .windows(2)
                 .all(|pair| pair[0].end <= pair[1].end)
-            && self.key_evidence.len() <= 8
+            && self
+                .key_evidence
+                .iter()
+                .filter(|e| native_argument_evidence(&e.kind))
+                .count()
+                <= MAX_NATIVE_ARGUMENT_EVIDENCE
+            && self
+                .key_evidence
+                .iter()
+                .filter(|e| !native_argument_evidence(&e.kind))
+                .count()
+                <= MAX_KEY_EVIDENCE
             && self
                 .key_evidence
                 .iter()
@@ -1421,7 +1448,14 @@ pub(crate) fn key_evidence(kind: &str, digest: &str, fields: Vec<(impl Into<Stri
         if let Some(activity) = current {
             let mut state = lock(&activity.state);
             let offset = nanos(activity.started.elapsed());
-            if state.history.key_evidence.len() < 8 {
+            if state
+                .history
+                .key_evidence
+                .iter()
+                .filter(|e| native_argument_evidence(&e.kind) == native_argument_evidence(kind))
+                .count()
+                < evidence_limit(kind)
+            {
                 let evidence = KeyEvidence {
                     kind: kind.into(),
                     digest: digest.into(),
@@ -1431,7 +1465,14 @@ pub(crate) fn key_evidence(kind: &str, digest: &str, fields: Vec<(impl Into<Stri
                         .collect(),
                     offset,
                 };
-                if evidence.valid(offset) {
+                if evidence.valid(offset)
+                    && (!native_argument_evidence(kind)
+                        || !state.history.key_evidence.iter().any(|e| {
+                            e.kind == evidence.kind
+                                && e.digest == evidence.digest
+                                && e.fields == evidence.fields
+                        }))
+                {
                     state.history.key_evidence.push(evidence);
                 }
             }
@@ -1448,6 +1489,15 @@ pub(crate) fn record_action_fingerprint(
 )> {
     let fingerprint = spec.action_request()?.action_fingerprint()?;
     let key = fingerprint.key()?;
+    observe_action_fingerprint(&fingerprint, key);
+    Ok((fingerprint, key))
+}
+
+#[cfg(all(target_os = "linux", feature = "dist-client"))]
+pub(crate) fn observe_action_fingerprint(
+    fingerprint: &crate::build_runtime::ActionFingerprint,
+    key: crate::build_runtime::ActionKey,
+) {
     key_evidence(
         &fingerprint.schema,
         blake3::Hash::from_bytes(key.0).to_hex().as_ref(),
@@ -1457,7 +1507,6 @@ pub(crate) fn record_action_fingerprint(
             .map(|(name, digest)| (name.as_str(), digest.to_hex()))
             .collect(),
     );
-    Ok((fingerprint, key))
 }
 
 /// Retain the completed stage in the executor's bounded observation history,
@@ -1794,6 +1843,84 @@ mod tests {
         let mut invalid = child.snapshot();
         invalid.trace.native_stages.remove(0);
         assert!(parent.observe_executor(invalid).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn native_argument_evidence_has_independent_budget_and_survives_observation() -> Result<()>
+    {
+        let identity = CompileIdentity {
+            client_pid: 42,
+            exe: "/usr/bin/cc".into(),
+            cwd: "/build".into(),
+        };
+        let parent = Activity::new(
+            "native-argument-audit".into(),
+            &identity,
+            CompileOwner::Daemon,
+        );
+        let child = Arc::new(Activity::new(
+            parent.snapshot().id,
+            &identity,
+            CompileOwner::Daemon,
+        ));
+        let digest = |i: usize| blake3::hash(&i.to_le_bytes()).to_hex().to_string();
+        scope(&child, async {
+            for i in 0..MAX_KEY_EVIDENCE {
+                key_evidence("frontend", &digest(i), vec![("field", digest(i))]);
+            }
+            for i in 0..MAX_NATIVE_ARGUMENT_EVIDENCE {
+                // Repeated verification of the same command must not exhaust the budget.
+                for _ in 0..2 {
+                    key_evidence(
+                        NATIVE_ARGUMENT_EVIDENCE_KIND,
+                        &digest(i),
+                        vec![("command/arguments", digest(i))],
+                    );
+                }
+            }
+            key_evidence("frontend", &digest(100), vec![("field", digest(100))]);
+            key_evidence(
+                NATIVE_ARGUMENT_EVIDENCE_KIND,
+                &digest(100),
+                vec![("command/arguments", digest(100))],
+            );
+        })
+        .await;
+        parent.observe_executor(child.snapshot())?;
+        let history = parent.snapshot().trace;
+        assert_eq!(
+            history.key_evidence.len(),
+            MAX_KEY_EVIDENCE + MAX_NATIVE_ARGUMENT_EVIDENCE
+        );
+        let mut spans = Vec::new();
+        history.append_spans(
+            TraceContext::request("native-argument-audit"),
+            history.start,
+            history.start + history.elapsed,
+            &mut spans,
+        );
+        let native = spans
+            .iter()
+            .filter(|span| {
+                span.attributes
+                    .contains(&("sccache.key.kind", NATIVE_ARGUMENT_EVIDENCE_KIND.into()))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(native.len(), MAX_NATIVE_ARGUMENT_EVIDENCE);
+        for (i, span) in native.iter().enumerate() {
+            assert!(span.attributes.contains(&("sccache.key.digest", digest(i))));
+            let fields = &span
+                .attributes
+                .iter()
+                .find(|(name, _)| *name == "sccache.key.components")
+                .unwrap()
+                .1;
+            assert_eq!(
+                serde_json::from_str::<Vec<(String, String)>>(fields)?,
+                vec![("command/arguments".into(), digest(i))]
+            );
+        }
         Ok(())
     }
 

@@ -1181,7 +1181,12 @@ impl NativeCompilerClient {
         let key = resolved.as_ref().map_or(Ok(key), |plan| {
             let request = plan.spec.action_request()?;
             let fingerprint = request.action_fingerprint()?;
-            let key = fingerprint.key()?;
+            let verified_key = fingerprint.key()?;
+            if verified_key != key {
+                crate::server::activity::observe_action_fingerprint(&fingerprint, verified_key);
+            }
+            record_native_argument_evidence(plan, verified_key);
+            let key = verified_key;
             debug!(
                 "Verified native action {key:?}: result={:?}; command={:?}; scratch={:?}; outputs={:?}; root={:?}",
                 fingerprint.components, plan.spec.command.input_components()?,
@@ -1209,9 +1214,25 @@ fn record_native_command(plan: &CompilerPlan) -> Result<crate::build_runtime::Ac
         fingerprint.components,
         plan.inputs.iter().map(PreparedTree::id).collect::<Vec<_>>()
     );
+    record_native_argument_evidence(plan, key);
     let command = &plan.spec.command;
     trace!(target: "native_command_arguments", "Native action {key:?}: cwd={:?} argv={:?}", command.cwd, command.arguments.iter().map(|arg| String::from_utf8_lossy(arg)).collect::<Vec<_>>());
     Ok(key)
+}
+
+fn record_native_argument_evidence(plan: &CompilerPlan, key: crate::build_runtime::ActionKey) {
+    use crate::server::activity::{self, NATIVE_ARGUMENT_EVIDENCE_KIND};
+    if activity::trace_context().is_some() {
+        match super::input_evidence::native_argument_fields(
+            &plan.spec.command,
+            plan.gnu_driver_arguments,
+        ) {
+            Ok(fields) => {
+                super::input_evidence::emit(NATIVE_ARGUMENT_EVIDENCE_KIND, ContentId(key.0), fields)
+            }
+            Err(error) => debug!("Could not audit native arguments: {error:#}"),
+        }
+    }
 }
 
 async fn record_completed_provenance(
@@ -1628,6 +1649,7 @@ struct CompilerPlan {
         BTreeMap<TreePath, crate::build_runtime::provenance::ArchiveInputProjection>,
     coordinates: crate::build_runtime::provenance::CoordinateMappings,
     codegen_provenance: bool,
+    gnu_driver_arguments: bool,
     relocate_split_dwarf: bool,
     gcov_delivery: Option<Arc<super::artifact_relocation::gcov::CoverageDelivery>>,
 }
@@ -2628,6 +2650,7 @@ impl CompilerPlan {
         } = prepare_output_layout(outputs, &scratch_directories, &mut layout)?;
         let observes_runtime = packagers.observes_runtime();
         let (inputs, toolchain) = packagers.discover_inputs()?;
+        let gnu_driver_arguments = toolchain.gnu_driver_arguments();
         let compiler_result = toolchain.compiler_result(identity.1);
         let rust_argument_offset = toolchain.is_rust().then_some(0);
         let normalized_environment = !toolchain.preserves_environment();
@@ -2708,6 +2731,7 @@ impl CompilerPlan {
             archive_projections: BTreeMap::new(),
             coordinates,
             codegen_provenance: false,
+            gnu_driver_arguments,
             relocate_split_dwarf: false,
             gcov_delivery: None,
         })

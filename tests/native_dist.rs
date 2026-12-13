@@ -2689,6 +2689,36 @@ fn verify_trace_pair(
         Ok(fields)
     };
     assert_eq!(evidence(miss)?, evidence(hit)?);
+    let realized = |root: &opentelemetry_proto::tonic::trace::v1::Span| -> Result<_> {
+        let stage = spans
+            .iter()
+            .find(|span| span.name == "native_stage" && span.trace_id == root.trace_id)
+            .context("missing native stage")?;
+        let key = trace_attribute(stage, "sccache.action_key").context("missing stage key")?;
+        let span = spans
+            .iter()
+            .filter(|span| {
+                span.trace_id == root.trace_id
+                    && trace_attribute(span, "sccache.key.kind").as_deref()
+                        == Some("native-command-arguments-v1")
+                    && trace_attribute(span, "sccache.key.digest").as_deref() == Some(key.as_str())
+            })
+            .max_by_key(|span| span.end_time_unix_nano)
+            .context("missing realized argv for completed stage")?;
+        let fields = serde_json::from_str::<Vec<(String, String)>>(
+            &trace_attribute(span, "sccache.key.components")
+                .context("missing native argv components")?,
+        )?
+        .into_iter()
+        .collect::<BTreeMap<_, _>>();
+        assert!(fields.contains_key("command/arguments"));
+        assert!(fields.contains_key("option/-O"));
+        assert!(fields.contains_key("argument/00000000"));
+        assert!(fields.keys().any(|key| key.starts_with("token/")));
+        Ok(fields)
+    };
+    assert_eq!(realized(miss)?, realized(hit)?);
+
     for name in [
         "allocate_worker",
         "worker_job",

@@ -151,6 +151,24 @@ inter-family ordering changes. Values and positional operands remain digests;
 large roles use the same bounded digest partitions as other input evidence.
 The diagnostic consumes the canonical key bytes and does not change the key.
 
+### Realized native command evidence
+
+`native-command-arguments-v1` is a `cache_key_components` span whose
+`sccache.key.digest` is the native **action key**, not the frontend digest.
+Join it with the native-stage action key and duplicate-publication pair.
+`command/arguments` is the exact ordered argument digest used by the execution
+contract; `argument/` fields identify positions, `token/` fields identify
+argument-byte digests and their multiplicities, and GNU C/C++ driver plans
+also report `option/` families using the frontend's existing argument parser
+on the realized command bytes. Compare token multiplicities to separate
+reordering from added/removed operands, then compare option-family digests to
+locate changes despite shifted positions. All roles are independently bounded
+and use deterministic digest partitions above 128 entries. No raw operands
+are exported. Initial and resolved execution identities are recorded when
+available, with identical audit records deduplicated and a separate bounded
+budget so frontend evidence is not displaced. The audit never changes cache
+identity, invocation semantics, or the execution decision.
+
 ### Rust dependency evidence
 
 The `rust-input-details-v4` key-evidence span shares the Rust frontend key
