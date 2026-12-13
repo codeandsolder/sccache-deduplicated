@@ -471,7 +471,7 @@ struct DeliveryTickets {
 }
 
 impl DeliveryTickets {
-    fn slot(&mut self, target: TreeDeliveryTarget) -> &mut Option<Ticket> {
+    const fn slot(&mut self, target: TreeDeliveryTarget) -> &mut Option<Ticket> {
         match target {
             TreeDeliveryTarget::Required(_) => &mut self.required,
             TreeDeliveryTarget::Incremental => &mut self.advisory,
@@ -1639,7 +1639,7 @@ impl NativeSessions {
                 NativeLeaseRejected::Unauthorized
             ),
             TreeDeliveryTarget::Incremental => {
-                ensure!(pending.inputs_staged, NativeLeaseRejected::Unauthorized)
+                ensure!(pending.inputs_staged, NativeLeaseRejected::Unauthorized);
             }
         }
         Ok(pending)
@@ -1754,10 +1754,10 @@ impl NativeSessions {
         self.check_tree_parent(&mut parent_state, ticket, reader, reservation)?;
         let mut state = Self::lock(&child)?;
         let delivery = self.tree_reader(&mut state, reader)?;
-        Ok(TreeRead {
-            ticket,
-            manifest: delivery.input.shared_manifest(),
-        })
+        let manifest = delivery.input.shared_manifest();
+        drop(state);
+        drop(parent_state);
+        Ok(TreeRead { ticket, manifest })
     }
 
     /// Cancel an abandoned reliable reservation reply, but never a ticket the
@@ -1906,7 +1906,7 @@ impl NativeSessions {
                 .incremental;
             let mut state = Self::lock(&child)?;
             self.authorize_reader(&mut state, reader)?;
-            match &mut state.phase {
+            let result = match &mut state.phase {
                 Phase::Ready(Ready::Tree(delivery)) => {
                     ensure!(
                         delivery.incremental.as_ref().is_some_and(RemoteTree::valid),
@@ -1925,7 +1925,10 @@ impl NativeSessions {
                     (identity, cancelled, TreeOpenClaim(Arc::clone(&child)))
                 }
                 _ => return Err(NativeLeaseRejected::Expired.into()),
-            }
+            };
+            drop(state);
+            drop(parent_state);
+            result
         };
         let seed = if let Some(identity) = identity {
             tokio::select! {
@@ -1963,10 +1966,9 @@ impl NativeSessions {
             ticket,
             manifest: delivery.input.shared_manifest(),
         });
-        state.phase = Phase::Ready(match delivery {
-            Some(delivery) => Ready::Tree(Box::new(delivery)),
-            None => Ready::TreeAbsent,
-        });
+        state.phase = Phase::Ready(delivery.map_or(Ready::TreeAbsent, |delivery| {
+            Ready::Tree(Box::new(delivery))
+        }));
         drop(state);
         drop(parent_state);
         drop(claim);
