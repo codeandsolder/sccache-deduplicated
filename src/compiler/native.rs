@@ -1632,6 +1632,13 @@ struct CompilerPlan {
     gcov_delivery: Option<Arc<super::artifact_relocation::gcov::CoverageDelivery>>,
 }
 
+/// A historical observation revalidated against current caller inputs.
+struct RevalidatedRuntime {
+    plan: CompilerPlan,
+    evidence: ContentId,
+    incremental_guard: ContentId,
+}
+
 type SourcePrefixMaps = [(Vec<u8>, Vec<u8>)];
 
 fn prepare_compiler_identity(
@@ -2394,101 +2401,92 @@ impl CompilerPlan {
         replay: Option<&crate::build_runtime::wire::RuntimeReplay>,
     ) -> Result<crate::build_runtime::wire::DependencyDecision> {
         use crate::build_runtime::wire::DependencyDecision;
-        if let Some(proof) = proof
-            && matches!(
-                self.preflight_incremental(native, proof),
-                DependencyDecision::Preflight { reuse: true }
-            )
+        let retained = proof.and_then(|proof| {
+            self.revalidate_runtime_seed(native, &proof.replay)
+                .map(|verified| (proof, verified))
+        });
+        let retained_cold = if let Some((proof, mut verified)) = retained {
+            let reuse = verified.incremental_guard == proof.guard;
+            debug!(
+                "incremental preflight: prior guard {:?}, replay guard {:?}, reuse {reuse}",
+                proof.guard, verified.incremental_guard
+            );
+            if reuse {
+                let link_contexts = std::mem::take(&mut verified.plan.runtime_link_contexts);
+                let link_required = std::mem::take(&mut verified.plan.runtime_link_required);
+                verified.plan.retained_runtime =
+                    Some(Box::new(runtime_dependencies::RetainedRuntimeProof {
+                        proof: proof.clone(),
+                        evidence: verified.evidence,
+                        link_contexts,
+                        link_required,
+                    }));
+                *self = verified.plan;
+                return Ok(DependencyDecision::Preflight { reuse: true });
+            }
+            Some(verified.plan)
+        } else {
+            None
+        };
+        // A distinct result-discovery receipt is scoped to this provisional
+        // action, rather than the broader incremental family. Prefer its
+        // revalidated closure if available, but never replay the same proof
+        // twice or discard a valid retained closure on a failed alternative.
+        let discovery = replay
+            .filter(|replay| proof.is_none_or(|proof| &proof.replay != *replay))
+            .and_then(|replay| self.revalidate_runtime_seed(native, replay));
+        if !discovery.is_some_and(|verified| self.seed_cold_runtime(verified.plan))
+            && !retained_cold.is_some_and(|candidate| self.seed_cold_runtime(candidate))
         {
-            return Ok(DependencyDecision::Preflight { reuse: true });
-        }
-        if !replay.is_some_and(|replay| self.preflight_cold_replay(native, replay)) {
             runtime_dependencies::seed_bootstrap(self, native)?;
         }
         Ok(DependencyDecision::Preflight { reuse: false })
     }
 
-    /// Admission may wait for another producer after the exact lookup. Recheck
-    /// the verified closure against the caller at execution preflight, using
-    /// fresh source handles and the invocation's version-checked digest memo.
-    /// A historical linker invocation may seed bytes, but not output roles,
-    /// link evidence, or incremental work-product authority.
-    fn preflight_cold_replay(
-        &mut self,
+    /// Revalidate both kinds of historical observations in isolation before
+    /// admitting the next attempt. Closure verification and work-product
+    /// authorization are separate decisions.
+    fn revalidate_runtime_seed(
+        &self,
         native: Option<&NativePreparation>,
         replay: &crate::build_runtime::wire::RuntimeReplay,
-    ) -> bool {
+    ) -> Option<RevalidatedRuntime> {
         use crate::build_runtime::wire::DependencyDecision;
         let mut candidate = self.clone();
         match candidate.replay_runtime(native, replay) {
-            Ok(DependencyDecision::Verified { .. }) => {
-                let mut spec = self.spec.clone();
-                spec.root = candidate.spec.root;
-                if let Err(error) = spec.validate() {
-                    debug!("runtime replay root cannot seed cold execution: {error:#}");
-                    return false;
-                }
-                self.spec = spec;
-                self.inputs = candidate.inputs;
-                self.runtime_coordinates = candidate.runtime_coordinates;
-                debug!("verified runtime replay seeded cold execution");
-                true
-            }
+            Ok(DependencyDecision::Verified {
+                evidence,
+                incremental_guard,
+            }) => Some(RevalidatedRuntime {
+                plan: candidate,
+                evidence,
+                incremental_guard,
+            }),
             Ok(decision) => {
                 debug!("runtime replay seed no longer verifies: {decision:?}");
-                false
+                None
             }
             Err(error) => {
                 debug!("runtime replay seed changed before preflight: {error:#}");
-                false
+                None
             }
         }
     }
 
-    /// An earlier session may prepopulate the next attempt's namespace,
-    /// but only a proof revalidated against this caller authorizes restore.
-    /// Keep a failed speculative replay entirely outside the current plan.
-    fn preflight_incremental(
-        &mut self,
-        native: Option<&NativePreparation>,
-        proof: &crate::build_runtime::wire::IncrementalProof,
-    ) -> crate::build_runtime::wire::DependencyDecision {
-        use crate::build_runtime::wire::DependencyDecision;
-        let mut candidate = self.clone();
-        let decision = match candidate.replay_runtime(native, &proof.replay) {
-            Ok(DependencyDecision::Verified {
-                evidence,
-                incremental_guard,
-            }) => {
-                let reuse = incremental_guard == proof.guard;
-                debug!(
-                    "incremental preflight: prior guard {:?}, replay guard {incremental_guard:?}, reuse {reuse}",
-                    proof.guard
-                );
-                if reuse {
-                    let link_contexts = std::mem::take(&mut candidate.runtime_link_contexts);
-                    let link_required = std::mem::take(&mut candidate.runtime_link_required);
-                    candidate.retained_runtime =
-                        Some(Box::new(runtime_dependencies::RetainedRuntimeProof {
-                            proof: proof.clone(),
-                            evidence,
-                            link_contexts,
-                            link_required,
-                        }));
-                    *self = candidate;
-                }
-                reuse
-            }
-            Ok(decision) => {
-                debug!("incremental preflight did not verify: {decision:?}");
-                false
-            }
-            Err(error) => {
-                debug!("retained incremental proof does not match caller: {error:#}");
-                false
-            }
-        };
-        DependencyDecision::Preflight { reuse: decision }
+    /// A historical linker invocation may seed bytes, but not output roles,
+    /// link evidence, or incremental work-product authority.
+    fn seed_cold_runtime(&mut self, candidate: CompilerPlan) -> bool {
+        let mut spec = self.spec.clone();
+        spec.root = candidate.spec.root;
+        if let Err(error) = spec.validate() {
+            debug!("runtime replay root cannot seed cold execution: {error:#}");
+            return false;
+        }
+        self.spec = spec;
+        self.inputs = candidate.inputs;
+        self.runtime_coordinates = candidate.runtime_coordinates;
+        debug!("verified runtime replay seeded cold execution");
+        true
     }
 
     fn replay_runtime(
@@ -5769,33 +5767,170 @@ pub mod stable;
         Ok(())
     }
 
-    fn assert_rejected_incremental_preflight_isolation(
+    fn assert_unverified_preflight_isolation(
         plan: &CompilerPlan,
-        store: &NativeStore,
+        proof: &crate::build_runtime::wire::IncrementalProof,
     ) -> Result<()> {
-        let seed =
-            crate::build_runtime::ObservedIncrementalSeed::select(&plan.spec, store, 64 << 20)?
-                .context("missing prior incremental proof for isolation test")?;
+        use crate::build_runtime::wire::DependencyDecision;
+        let mut expected = plan.clone();
+        expected.preflight_runtime(None, None, None)?;
         let mut candidate = plan.clone();
-        assert!(matches!(
-            candidate.preflight_incremental(None, seed.proof()),
-            crate::build_runtime::wire::DependencyDecision::Preflight { reuse: false }
-        ));
         assert_eq!(
-            candidate.spec, plan.spec,
-            "rejected proof modified cold action"
+            candidate.preflight_runtime(None, Some(proof), Some(&proof.replay))?,
+            DependencyDecision::Preflight { reuse: false }
         );
+        assert_eq!(candidate.spec, expected.spec);
         assert!(
             candidate
                 .inputs
                 .iter()
                 .map(PreparedTree::id)
-                .eq(plan.inputs.iter().map(PreparedTree::id))
+                .eq(expected.inputs.iter().map(PreparedTree::id))
         );
-        assert_eq!(candidate.runtime_link_contexts, plan.runtime_link_contexts);
-        assert_eq!(candidate.runtime_link_required, plan.runtime_link_required);
+        assert_eq!(
+            candidate.runtime_link_contexts,
+            expected.runtime_link_contexts
+        );
+        assert_eq!(
+            candidate.runtime_link_required,
+            expected.runtime_link_required
+        );
+        assert_eq!(candidate.live_companions, expected.live_companions);
+        assert_eq!(candidate.destinations, expected.destinations);
         assert!(candidate.retained_runtime.is_none());
         Ok(())
+    }
+
+    fn assert_cold_replay_preference(
+        plan: &CompilerPlan,
+        proof: &crate::build_runtime::wire::IncrementalProof,
+        replay: Option<&crate::build_runtime::wire::RuntimeReplay>,
+        expected: &crate::build_runtime::ExecutionRoot,
+    ) -> Result<()> {
+        use crate::build_runtime::wire::DependencyDecision;
+        let mut candidate = plan.clone();
+        assert_eq!(
+            candidate.preflight_runtime(None, Some(proof), replay)?,
+            DependencyDecision::Preflight { reuse: false }
+        );
+        let mut expected_spec = plan.spec.clone();
+        expected_spec.root = expected.clone();
+        assert_eq!(candidate.spec, expected_spec);
+        assert_eq!(candidate.runtime_link_contexts, plan.runtime_link_contexts);
+        assert_eq!(candidate.runtime_link_required, plan.runtime_link_required);
+        assert_eq!(candidate.live_companions, plan.live_companions);
+        assert_eq!(candidate.destinations, plan.destinations);
+        assert!(candidate.retained_runtime.is_none());
+        Ok(())
+    }
+
+    /// Drive the actual origin continuation and one real worker compiler
+    /// attempt. No exact-result discovery receipt is delivered at any point.
+    fn execute_guard_mismatch_cold(
+        fixture: &CompilerPlanFixture,
+        plan: &CompilerPlan,
+        proof: &crate::build_runtime::wire::IncrementalProof,
+        policy: &ExecutionPolicy,
+    ) -> Result<(crate::build_runtime::CapturedExecution, CompilerPlan)> {
+        use crate::build_runtime::{
+            ObservationAttempt, execute_observed,
+            wire::{DependencyDecision, DependencyDemand, DependencyRequest},
+        };
+        let client = test_preparation(&fixture.config)?.client;
+        let resolved = Arc::new(std::sync::Mutex::new(None));
+        let mut resolve = client
+            .dependency_resolver(plan, &resolved)
+            .context("missing runtime resolver")?;
+        let demand = DependencyDemand {
+            sequence: 0,
+            request: DependencyRequest::Preflight(Some(Box::new(proof.clone()))),
+        };
+        let started = std::time::Instant::now();
+        let (resolution, trees, outputs) = resolve(&demand)?;
+        let preflight_elapsed = started.elapsed();
+        assert_eq!(
+            resolution.decision,
+            DependencyDecision::Preflight { reuse: false }
+        );
+        assert_ne!(resolution.root.id, plan.spec.root.id);
+        assert!(!trees.is_empty());
+        assert!(outputs.is_empty());
+        assert!(resolved.lock().unwrap().is_none());
+        resolution.validate(
+            &demand,
+            &plan.spec.root,
+            plan.spec.root.id,
+            &plan.live_companions,
+            &plan.live_companions,
+        )?;
+        let mut spec = plan.spec.clone();
+        spec.root = resolution.root;
+        let active = spec.input_trees();
+        let leases = plan
+            .inputs
+            .iter()
+            .chain(&trees)
+            .filter(|tree| active.contains(&tree.id()))
+            .map(|tree| tree.import(&fixture.store).map(Arc::new))
+            .collect::<Result<Vec<_>>>()?;
+        let mut runtime_requests = 0;
+        let started = std::time::Instant::now();
+        let result = execute_observed(
+            &spec,
+            &fixture.store,
+            policy,
+            &leases,
+            || Ok(()),
+            |_| {},
+            ObservationAttempt {
+                early: None,
+                approve_early: None,
+                incremental_seed: None,
+                metadata_limit: 64 << 20,
+                linker: None,
+                approve: &mut |_, receipt, _| {
+                    assert!(receipt.incremental_guard.is_none());
+                    runtime_requests += 1;
+                    let demand = DependencyDemand {
+                        sequence: runtime_requests,
+                        request: DependencyRequest::Runtime(Box::new(receipt)),
+                    };
+                    let (resolution, _, _) = resolve(&demand)?;
+                    resolution.validate(
+                        &demand,
+                        &spec.root,
+                        spec.root.id,
+                        &plan.live_companions,
+                        &plan.live_companions,
+                    )?;
+                    let DependencyDecision::Verified {
+                        incremental_guard, ..
+                    } = resolution.decision
+                    else {
+                        anyhow::bail!(
+                            "verified cold closure must execute once: {:?}",
+                            resolution.decision
+                        );
+                    };
+                    Ok(Some(incremental_guard))
+                },
+            },
+        )?
+        .context("missing approved cold result")?;
+        assert_eq!(runtime_requests, 1);
+        assert!(!result.incremental_seed_used());
+        let complete = resolved
+            .lock()
+            .unwrap()
+            .take()
+            .context("missing resolved cold plan")?;
+        assert!(complete.retained_runtime.is_none());
+        eprintln!(
+            "guard mismatch: one retained preflight replay ({preflight_elapsed:?}), zero discovery replays, {runtime_requests} runtime request ({:?}); compiler {:?}",
+            started.elapsed(),
+            result.timings()
+        );
+        Ok((result, complete))
     }
 
     fn verify_runtime_incremental_input_mutation(dual_role: bool) -> Result<()> {
@@ -5821,12 +5956,12 @@ pub fn value() -> u32 { 42 }
         } else {
             source.to_owned()
         };
-        let plan = || {
-            incremental_fixture_plan(&fixture, &cwd, &rustc, &args, &environment, &source, false)
+        let plan = |source: &str| {
+            incremental_fixture_plan(&fixture, &cwd, &rustc, &args, &environment, source, false)
                 .map(|(plan, _)| plan)
         };
         std::fs::write(&payload, b"initial-incremental-assembly")?;
-        let first = plan()?;
+        let first = plan(&source)?;
         let policy = ExecutionPolicy {
             platform: first.spec.platform,
             bubblewrap: "/usr/bin/bwrap".into(),
@@ -5849,24 +5984,126 @@ pub fn value() -> u32 { 42 }
 
         verify_warm_incremental_successors(&fixture, &first, &policy, &baseline, &cold_plan)?;
         std::fs::write(&payload, b"changed-incremental-assembly")?;
-        let second = plan()?;
-        assert_eq!(
-            first.spec.rust_incremental_family()?,
-            second.spec.rust_incremental_family()?
-        );
-        assert_rejected_incremental_preflight_isolation(&second, &fixture.store)?;
-        let (result, _, receipts) = execute_observed_fixture(&second, &fixture.store, &policy)?;
-        assert!(
-            receipts
-                .iter()
-                .all(|receipt| receipt.incremental_guard.is_none()),
-            "the changed external input must be detected before restoring the session"
-        );
-        assert!(
-            !result.incremental_seed_used(),
-            "changed external input must invalidate the seed"
-        );
-        check_incremental_assembly_payload(&result, b"changed-incremental-assembly")?;
+        let proof = crate::build_runtime::ObservedIncrementalSeed::select(
+            &first.spec,
+            &fixture.store,
+            64 << 20,
+        )?
+        .context("missing retained proof")?
+        .proof()
+        .clone();
+        let fingerprint = |plan: &CompilerPlan| plan.spec.action_request()?.action_fingerprint();
+        let initial_key = fingerprint(&first)?;
+        let original_exact = fingerprint(&cold_plan)?;
+        // Runtime-only byte changes need not change the provisional key.
+        // A simultaneous Rust source edit does, without changing the family.
+        let edited = source.replace("{ 42 }", "{ 43 }");
+        let cases = if dual_role {
+            vec![source.as_str()]
+        } else {
+            vec![source.as_str(), edited.as_str()]
+        };
+        let reference_dir = tempfile::tempdir_in(fixture.root.path())?;
+        let reference_store = NativeStore::open(&reference_dir.path().join("store"))?;
+        for (index, source) in cases.into_iter().enumerate() {
+            let second = plan(source)?;
+            assert_eq!(
+                first.spec.rust_incremental_family()?,
+                second.spec.rust_incremental_family()?
+            );
+            assert_eq!(
+                fingerprint(&second)? == initial_key,
+                !dual_role && index == 0
+            );
+            // Make the proof fail after reconstructing the seed, not just
+            // during input discovery. Its additional mount is not authorized.
+            let mut invalid = proof.clone();
+            let mount = invalid
+                .replay
+                .receipt
+                .private_mounts
+                .values()
+                .next()
+                .context("missing retained private mount")?
+                .clone();
+            invalid.replay.receipt.private_mounts.insert(
+                BuildPath::new(b"/sccache-1432-unauthorized-mount".to_vec())?,
+                mount,
+            );
+            assert_unverified_preflight_isolation(&second, &invalid)?;
+            let (result, complete) =
+                execute_guard_mismatch_cold(&fixture, &second, &proof, &policy)?;
+            check_incremental_assembly_payload(&result, b"changed-incremental-assembly")?;
+            if index == 0 {
+                // Both copies of an identical verified receipt must give the
+                // same cold seed. A failed distinct alternative cannot erase it.
+                assert_cold_replay_preference(
+                    &second,
+                    &proof,
+                    Some(&proof.replay),
+                    &complete.spec.root,
+                )?;
+                assert_cold_replay_preference(
+                    &second,
+                    &proof,
+                    Some(&invalid.replay),
+                    &complete.spec.root,
+                )?;
+            }
+            let started = std::time::Instant::now();
+            let (reference, reference_plan, reference_receipts) =
+                execute_observed_fixture(&second, &reference_store, &policy)?;
+            assert_eq!(result.successful_result(), reference.successful_result());
+            let exact = fingerprint(&complete)?;
+            assert_ne!(exact, original_exact);
+            assert_eq!(exact, fingerprint(&reference_plan)?);
+            eprintln!(
+                "independent cold reference (dual role {dual_role}, edit {index}): {} attempt(s), {:?}",
+                reference_receipts.len(),
+                started.elapsed()
+            );
+        }
+        if !dual_role {
+            // Different current selection: the old path can still exist and
+            // verify, but a discovery receipt scoped to this source is better.
+            std::fs::write(cwd.join("replacement.bin"), b"replacement-assembly")?;
+            let changed_selection = plan(&source.replace("payload.bin", "replacement.bin"))?;
+            let (reference, reference_plan, reference_receipts) =
+                execute_observed_fixture(&changed_selection, &reference_store, &policy)?;
+            let discovery = cold_fixture_runtime_replay(&reference_plan, reference_receipts)?;
+            let (result, complete, receipts) =
+                execute_observed_fixture(&changed_selection, &fixture.store, &policy)?;
+            assert!(!result.incremental_seed_used());
+            assert!(
+                receipts
+                    .iter()
+                    .all(|receipt| receipt.incremental_guard.is_none())
+            );
+            check_incremental_assembly_payload(&result, b"replacement-assembly")?;
+            assert_eq!(fingerprint(&complete)?, fingerprint(&reference_plan)?);
+            assert_eq!(result.successful_result(), reference.successful_result());
+            assert_cold_replay_preference(
+                &changed_selection,
+                &proof,
+                Some(&discovery),
+                &reference_plan.spec.root,
+            )?;
+
+            // The actual retained file disappears. Its proof must remain
+            // isolated, and actual observation still finds the replacement.
+            std::fs::remove_file(&payload)?;
+            let changed_selection = plan(&source.replace("payload.bin", "replacement.bin"))?;
+            assert_unverified_preflight_isolation(&changed_selection, &proof)?;
+            let (result, _, receipts) =
+                execute_observed_fixture(&changed_selection, &fixture.store, &policy)?;
+            assert!(!result.incremental_seed_used());
+            assert!(
+                receipts
+                    .iter()
+                    .all(|receipt| receipt.incremental_guard.is_none())
+            );
+            check_incremental_assembly_payload(&result, b"replacement-assembly")?;
+        }
         Ok(())
     }
 
