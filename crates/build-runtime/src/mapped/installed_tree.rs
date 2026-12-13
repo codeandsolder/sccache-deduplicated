@@ -24,6 +24,7 @@ pub struct InstalledTreeRecord {
 
 impl InstalledTreeRecord {
     /// Capture only a fully local, mature, already verified tree.
+    #[must_use = "only a complete mature record can authorize reuse"]
     pub fn from_prepared(tree: &PreparedTree) -> Option<Self> {
         let files = tree
             .content
@@ -58,6 +59,9 @@ impl InstalledTreeRecord {
     /// Check every local locator under the current caller credentials.
     /// This does no data opens, hashing, or descriptor IPC. Fresh or changed
     /// observations cannot authorize reuse, even if a filename is unchanged.
+    ///
+    /// # Errors
+    /// Invalid manifest or inconsistent content closure in the retained record.
     pub fn restore(self) -> Result<Option<PreparedTree>> {
         let (id, blobs) = self.manifest.identity_and_blobs()?;
         ensure!(
@@ -104,6 +108,7 @@ fn current_file(path: &Path, version: FileVersion, size: u64) -> Option<Stat> {
 impl PreparedTree {
     /// Whether a freshly selected duplicate file still has the exact mature
     /// local provenance admitted for this placement.
+    #[must_use = "only a verified current placement can be reused"]
     pub fn has_current_local_file(&self, destination: &TreePath, path: &Path) -> bool {
         let Some(TreeEntry::File { blob, .. }) = self.manifest.entries.get(destination) else {
             return false;

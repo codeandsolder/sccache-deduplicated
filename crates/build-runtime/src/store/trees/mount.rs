@@ -806,11 +806,13 @@ impl InstallationMount {
     }
 
     /// The live filesystem root, never a pathname supplied by an executor.
+    #[must_use = "the root descriptor identifies the live installation"]
     pub const fn root(&self) -> &File {
         &self.root
     }
 
     /// Exact immutable content retained by the mounted generation.
+    #[must_use = "the lease supplies the verified installation content"]
     pub fn lease(&self) -> &TreeLease {
         &self.lease
     }

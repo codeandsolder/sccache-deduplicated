@@ -1059,7 +1059,6 @@ pub fn test_transport(
 mod tests {
     use super::*;
     use crate::build_runtime::hash_descriptor;
-    use anyhow::Context as _;
     use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, sendmsg};
     use std::{io::IoSlice, mem::MaybeUninit, os::fd::AsFd};
 
