@@ -1487,6 +1487,7 @@ impl NativeCacheClient {
                 source,
                 manifest,
             }),
+            (Err(error), _) if super::lease_revoked(&error) => Err(error),
             (_, Some(error)) | (Err(error), None) => Err(error),
             (Ok(_), None) => bail!("native worker did not publish its result"),
         }
