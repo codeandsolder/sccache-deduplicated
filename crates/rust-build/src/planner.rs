@@ -284,6 +284,7 @@ impl<'a> Planner<'a> {
         env: BTreeMap<OsString, OsString>,
     ) -> Result<CommandSpec> {
         Ok(CommandSpec {
+            address_space: sccache_build::AddressSpaceLayout::Inherited,
             argv0: None,
             umask: self.options.umask,
             stdin: None,

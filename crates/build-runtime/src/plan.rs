@@ -198,6 +198,10 @@ impl CommandSpec {
     pub fn validate_plan(&self) -> Result<()> {
         self.validate()?;
         ensure!(
+            self.address_space == crate::AddressSpaceLayout::Inherited,
+            "in-process plan requires inherited process address layout"
+        );
+        ensure!(
             self.stdin.is_none(),
             "in-process plan cannot declare CAS-backed stdin"
         );
@@ -420,6 +424,7 @@ mod tests {
             stderr: path(b"/lease/script/stderr")?,
         };
         let command = CommandSpec {
+            address_space: crate::AddressSpaceLayout::Inherited,
             argv0: None,
             umask: 0o027,
             stdin: None,
@@ -497,6 +502,7 @@ mod tests {
             required_outputs: vec![path(b"/output")?],
             action: PlanAction::Compile {
                 command: CommandSpec {
+                    address_space: crate::AddressSpaceLayout::Inherited,
                     argv0: None,
                     umask: 0o022,
                     stdin: None,

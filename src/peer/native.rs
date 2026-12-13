@@ -26,6 +26,7 @@ use sccache::{
 
 struct ExecutionCapability {
     _scratch_lock: std::fs::File,
+    nonrandomized_address_space: bool,
     policy: ExecutionPolicy,
     renewal_interval: Duration,
     max_inflight_jobs: Option<usize>,
@@ -52,9 +53,22 @@ fn execution_capability(
         Duration::from_secs(execution.artifact_grace_secs),
         grace_bytes,
     )?;
+    let scratch_lock = store.claim_execution_scratch(&execution.scratch)?;
+    let nonrandomized_address_space =
+        match sccache::build_runtime::sandbox::probe_nonrandomized_address_space(
+            &execution.bubblewrap,
+            &execution.scratch,
+        ) {
+            Ok(()) => true,
+            Err(error) => {
+                log::debug!("nonrandomized address layout unavailable: {error:#}");
+                false
+            }
+        };
     Ok(ExecutionCapability {
         artifact_grace,
-        _scratch_lock: store.claim_execution_scratch(&execution.scratch)?,
+        _scratch_lock: scratch_lock,
+        nonrandomized_address_space,
         policy: ExecutionPolicy {
             platform: ContentId::of(execution.platform_contract.as_bytes()),
             bubblewrap: execution.bubblewrap,
@@ -257,6 +271,12 @@ impl NativeWorker {
             .map(|execution| execution.policy.platform)
     }
 
+    pub(super) fn nonrandomized_address_space(&self) -> bool {
+        self.execution
+            .as_ref()
+            .is_some_and(|execution| execution.nonrandomized_address_space)
+    }
+
     pub(super) fn max_inflight_jobs(&self) -> Option<usize> {
         self.execution
             .as_ref()
@@ -369,6 +389,11 @@ impl NativeWorker {
         F: std::future::Future<Output = Result<()>> + Send,
     {
         let execution = self.execution()?;
+        ensure!(
+            spec.command.address_space == sccache::build_runtime::AddressSpaceLayout::Inherited
+                || execution.nonrandomized_address_space,
+            "worker cannot realize declared process address space"
+        );
         self.client
             .clone()
             .for_worker(job)

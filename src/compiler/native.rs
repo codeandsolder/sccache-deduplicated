@@ -137,6 +137,18 @@ impl NativePreparation {
         Ok(self)
     }
 
+    /// Discover a supporting execution platform before selecting a
+    /// compiler serializer's nonrandomized coordinate contract. Lack of
+    /// this optional capability must not make an otherwise valid compile
+    /// impossible on a fleet restricted by its host kernel.
+    pub(super) async fn supports_nonrandomized_address_space(&self) -> bool {
+        matches!(
+            self.client.status().await,
+            DistInfo::SchedulerStatus(_, status)
+                if status.nonrandomized_address_space_platforms.contains(&self.client.policy.platform)
+        )
+    }
+
     pub(super) const fn literal_paths(&self) -> &BTreeSet<PathBuf> {
         &self.literal_paths
     }
@@ -3721,23 +3733,18 @@ fn record_compiler_stage(
     })
 }
 
+/// An exact replay is supplied only when the original invocation has a
+/// different compiler or filesystem coordinate contract. Arbitrary
+/// diagnostic streams are not a path grammar; do not rewrite or classify
+/// their contents using substrings of our synthetic namespace.
 fn requires_physical_replay(
     result: &Result<(NativeBuildResult, crate::build_runtime::ActionKey)>,
-    direct_link: bool,
 ) -> bool {
     match result {
         Ok((result, _)) => {
             !result.output.status.success()
-                || (direct_link
-                    && [&result.output.stdout, &result.output.stderr]
-                        .into_iter()
-                        .any(|bytes| {
-                            memchr::memmem::find(
-                                bytes,
-                                link_inputs::relocation::LOGICAL_ROOT.as_bytes(),
-                            )
-                            .is_some()
-                        }))
+                || !result.output.stdout.is_empty()
+                || !result.output.stderr.is_empty()
         }
         Err(error) => error.is::<super::artifact_relocation::RelocationFailure>(),
     }
@@ -3849,7 +3856,7 @@ pub(super) async fn compile(
             ));
         }
         if let Some((replay, original_key)) = physical_replay
-            && requires_physical_replay(&result, direct_link)
+            && requires_physical_replay(&result)
         {
             let key = original_key.unwrap_or_else(|| {
                 if relocate_split_dwarf {

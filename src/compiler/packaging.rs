@@ -360,6 +360,7 @@ mod tests {
         assert!(inputs.link_metadata.is_empty());
         assert!(inputs.source_prefix_maps.is_none());
         let command = crate::compiler::NativeCommand {
+            address_space: crate::build_runtime::AddressSpaceLayout::Inherited,
             argv0: None,
             executable: "/tools/driver".into(),
             arguments: Vec::new(),

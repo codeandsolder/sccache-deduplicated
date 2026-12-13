@@ -259,6 +259,7 @@ fn projected_command(
             .to_owned())
     };
     let mut command = NativeCommand {
+        address_space: crate::build_runtime::AddressSpaceLayout::Inherited,
         executable: text(executable.as_os_str())?,
         argv0: crate::compiler::invocation_argv0(executable.as_os_str()),
         cwd: text(cwd.as_os_str())?,

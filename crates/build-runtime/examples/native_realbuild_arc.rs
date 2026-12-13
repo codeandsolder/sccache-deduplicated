@@ -196,6 +196,7 @@ mod linux {
             root: ExecutionRoot { id: root, recipe },
             mounts: BTreeMap::new(),
             command: CommandSpec {
+                address_space: sccache_build::AddressSpaceLayout::Inherited,
                 argv0: None,
                 umask: 0o022,
                 stdin: None,

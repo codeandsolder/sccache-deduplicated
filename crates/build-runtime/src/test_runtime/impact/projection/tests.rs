@@ -70,6 +70,7 @@ fn add(
         },
         mounts: BTreeMap::new(),
         command: CommandSpec {
+            address_space: crate::AddressSpaceLayout::Inherited,
             argv0: None,
             executable: absolute("/rustc")?,
             cwd: absolute("/build")?,
@@ -397,6 +398,7 @@ fn runtime_spec(root: &TreeManifest) -> Result<ExecutionSpec> {
         },
         mounts: BTreeMap::new(),
         command: CommandSpec {
+            address_space: crate::AddressSpaceLayout::Inherited,
             argv0: None,
             executable: absolute("/bin/test")?,
             cwd: absolute("/")?,

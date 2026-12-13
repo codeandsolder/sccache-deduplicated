@@ -50,6 +50,7 @@ fn environment_hashing_preserves_bytes_and_empty_values() -> Result<()> {
 fn observed_and_executed_commands_agree_on_native_byte_inputs() -> Result<()> {
     use crate::LinkRequest;
     let valid = CommandSpec {
+        address_space: crate::AddressSpaceLayout::Inherited,
         argv0: None,
         umask: 0o022,
         executable: BuildPath::new(b"/bin/tool".to_vec())?,
@@ -187,29 +188,11 @@ fn discovery_command_seals_namespaces_without_procfs() -> Result<()> {
 fn isolated_fixture() -> Result<(tempfile::TempDir, tempfile::TempDir, SandboxPlan)> {
     let root = tempfile::tempdir()?;
     let output = tempfile::tempdir()?;
-    for path in ["usr", "proc", "dev", "workspace", "out", "tmp"] {
+    for path in ["workspace", "out", "tmp"] {
         fs::create_dir(root.path().join(path))?;
     }
-    let mut runtime_dirs = vec![PathBuf::from("/usr")];
-    for name in ["bin", "lib", "lib64"] {
-        let host = Path::new("/").join(name);
-        let dest = root.path().join(name);
-        match fs::symlink_metadata(&host) {
-            Ok(metadata) if metadata.is_symlink() => symlink(fs::read_link(&host)?, dest)?,
-            Ok(metadata) if metadata.is_dir() => {
-                fs::create_dir(dest)?;
-                runtime_dirs.push(host);
-            }
-            Ok(_) => anyhow::bail!("unexpected runtime path: {}", host.display()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
     fs::write(root.path().join("workspace/input"), b"original")?;
-    let mut plan = SandboxPlan::new(root.path(), MountAccess::ReadOnly)?;
-    for dir in runtime_dirs {
-        plan.bind(&dir, SandboxPath::new(&dir)?, MountAccess::ReadOnly)?;
-    }
+    let mut plan = host_runtime_probe_plan(root.path())?;
     plan.bind(
         output.path(),
         SandboxPath::new(Path::new("/out"))?,
@@ -220,11 +203,60 @@ fn isolated_fixture() -> Result<(tempfile::TempDir, tempfile::TempDir, SandboxPl
 }
 
 #[test]
+#[ignore = "requires Linux Bubblewrap and a kernel permitting nonrandomized process address layouts"]
+fn nonrandomized_address_space_is_action_scoped() -> Result<()> {
+    let (root, _output, plan) = isolated_fixture()?;
+    let bubblewrap = Path::new("/usr/bin/bwrap");
+    let parent = fs::read_to_string("/proc/self/personality")?;
+    let parent = u32::from_str_radix(parent.trim(), 16)?;
+    let inherited = SandboxInvocation::new(
+        "/bin/sh".into(),
+        vec![
+            "-c".into(),
+            "read flags < /proc/self/personality && printf '%s' \"$flags\"".into(),
+        ],
+        Path::new("/workspace"),
+        [],
+        0o022,
+    )?;
+    let observe = |invocation: &SandboxInvocation| -> Result<u32> {
+        let mut status = tempfile::tempfile()?;
+        let output = plan
+            .command(bubblewrap, invocation, status.try_clone()?)?
+            .output()?;
+        status.rewind()?;
+        verify_status(status, output.status)?;
+        assert!(output.status.success());
+        Ok(u32::from_str_radix(
+            std::str::from_utf8(&output.stdout)?.trim(),
+            16,
+        )?)
+    };
+    probe_nonrandomized_address_space(bubblewrap, root.path())?;
+    let ordinary = observe(&inherited)?;
+    let fixed = inherited
+        .clone()
+        .with_address_space(AddressSpaceLayout::NonRandomized);
+    assert_ne!(fixed.input_components()?, inherited.input_components()?);
+    assert_ne!(
+        observe(&fixed)? & libc::ADDR_NO_RANDOMIZE.cast_unsigned(),
+        0
+    );
+    assert_eq!(observe(&inherited)?, ordinary);
+    assert_eq!(
+        u32::from_str_radix(fs::read_to_string("/proc/self/personality")?.trim(), 16)?,
+        parent
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires installed Bubblewrap and enabled Linux user namespaces"]
 fn executes_explicit_process_name_without_changing_executable() -> Result<()> {
     use std::io::Seek as _;
     let (_root, _output, plan) = isolated_fixture()?;
     let mut command = CommandSpec {
+        address_space: crate::AddressSpaceLayout::Inherited,
         argv0: None,
         umask: 0o022,
         executable: BuildPath::new(b"/bin/sh".to_vec())?,

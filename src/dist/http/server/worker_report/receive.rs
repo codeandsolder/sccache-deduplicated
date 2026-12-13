@@ -181,6 +181,7 @@ impl<S: SchedulerIncoming> Receiver<S> {
             jwt_key,
             cpu_capacity,
             native_platform,
+            nonrandomized_address_space,
             native_placement,
             routes,
             worker_name,
@@ -202,6 +203,7 @@ impl<S: SchedulerIncoming> Receiver<S> {
             authorizer,
             WorkerCapabilities {
                 native_platform,
+                nonrandomized_address_space,
                 native_placement,
             },
         )?;

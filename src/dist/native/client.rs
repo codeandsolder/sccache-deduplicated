@@ -2286,6 +2286,7 @@ mod result_tests {
             )?,
             mounts: BTreeMap::new(),
             command: CommandSpec {
+                address_space: crate::build_runtime::AddressSpaceLayout::Inherited,
                 argv0: None,
                 umask: 0o022,
                 stdin: None,

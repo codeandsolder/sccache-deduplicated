@@ -4,7 +4,7 @@
 pub(in crate::compiler) use super::link_inputs::auxiliary::requires_driver as requires_auxiliary_driver;
 use super::{
     link_capture::CapturedInvocation,
-    link_inputs::{CompoundReplay, DirectDriverPlan, LinkInputs},
+    link_inputs::{DirectDriverPlan, DirectDriverReplay, LinkInputs},
 };
 use crate::{
     build_runtime::MappedTree,
@@ -85,7 +85,7 @@ struct LinkCompilation {
     links: bool,
     relative_root: Option<PathBuf>,
     independent_output: bool,
-    compound_replay: Option<CompoundReplay>,
+    coordinate_replay: Option<DirectDriverReplay>,
     stdin: Option<Arc<[u8]>>,
 }
 
@@ -164,7 +164,7 @@ impl LinkCompilation {
                 links,
                 relative_root,
                 independent_output_arguments,
-                compound_replay,
+                coordinate_replay,
                 environment,
                 ..
             },
@@ -202,7 +202,7 @@ impl LinkCompilation {
             links,
             relative_root,
             independent_output,
-            compound_replay,
+            coordinate_replay,
             stdin,
         })
     }
@@ -282,7 +282,7 @@ impl Compilation for LinkCompilation {
         Box<dyn Compilation>,
         Option<crate::build_runtime::ContentId>,
     )> {
-        let original = self.compound_replay.as_ref()?;
+        let original = self.coordinate_replay.as_ref()?;
         let mut replay = self.clone();
         replay.inputs = original.inputs.clone();
         replay.arguments.clone_from(&original.arguments);
@@ -293,7 +293,7 @@ impl Compilation for LinkCompilation {
             .collect();
         replay.relative_root = None;
         replay.independent_output = false;
-        replay.compound_replay = None;
+        replay.coordinate_replay = None;
         Some((Box::new(replay), None))
     }
 
@@ -322,7 +322,7 @@ impl Compilation for LinkCompilation {
         paths: &mut dist::PathTransformer,
     ) -> Result<crate::compiler::NativeCommand> {
         if let Some(root) = &self.relative_root {
-            if self.compound_replay.is_some() {
+            if self.coordinate_replay.is_some() {
                 paths.add_replannable_root_mapping(
                     root.clone(),
                     super::link_inputs::relocation::LOGICAL_ROOT,
@@ -332,6 +332,7 @@ impl Compilation for LinkCompilation {
             }
         }
         Ok(crate::compiler::NativeCommand {
+            address_space: crate::build_runtime::AddressSpaceLayout::Inherited,
             argv0: crate::compiler::invocation_argv0(self.executable.as_os_str()),
             executable: paths
                 .as_dist_abs(&self.executable)
@@ -376,7 +377,7 @@ impl Compilation for LinkCompilation {
             tools,
             inputs,
             links,
-            compound_replay,
+            coordinate_replay,
             ..
         } = *self;
         let stage = if links {
@@ -388,7 +389,7 @@ impl Compilation for LinkCompilation {
             inputs,
             tools,
             stage,
-            compound_replay.map(|replay| replay.verified),
+            coordinate_replay.and_then(|replay| replay.verified),
         ))
     }
     fn outputs(&self) -> Box<dyn Iterator<Item = FileObjectSource> + '_> {

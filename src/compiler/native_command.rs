@@ -7,6 +7,7 @@ use std::fmt;
 /// environment. Output delivery permissions belong to the invocation, not to
 /// this command or its execution identity.
 pub struct NativeCommand {
+    pub address_space: crate::build_runtime::AddressSpaceLayout,
     pub executable: String,
     pub argv0: Option<std::ffi::OsString>,
     pub arguments: Vec<String>,
@@ -18,6 +19,7 @@ impl fmt::Debug for NativeCommand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let env_var_names: Vec<_> = self.env_vars.iter().map(|(name, _)| name).collect();
         f.debug_struct("NativeCommand")
+            .field("address_space", &self.address_space)
             .field("executable", &self.executable)
             .field("argv0", &self.argv0)
             .field("argument_count", &self.arguments.len())
@@ -61,6 +63,7 @@ impl NativeCommand {
         use anyhow::Context as _;
         use std::os::unix::ffi::OsStringExt as _;
         Ok(CommandSpec {
+            address_space: self.address_space,
             argv0: self.argv0.map(std::ffi::OsString::into_vec),
             umask: 0o022,
             stdin: None,
@@ -84,6 +87,7 @@ mod tests {
     #[test]
     fn compile_command_debug_redacts_arguments_and_environment_values() {
         let command = NativeCommand {
+            address_space: crate::build_runtime::AddressSpaceLayout::Inherited,
             argv0: None,
             executable: "rustc".to_owned(),
             arguments: vec!["--cfg=api_key=argument-secret".to_owned()],
@@ -104,6 +108,7 @@ mod tests {
     #[test]
     fn observed_environment_must_survive_native_planning() -> Result<()> {
         let mut command = NativeCommand {
+            address_space: crate::build_runtime::AddressSpaceLayout::Inherited,
             argv0: None,
             executable: "/automatic/rustc".into(),
             arguments: vec![],
@@ -145,6 +150,7 @@ mod tests {
     #[test]
     fn native_command_has_a_single_worker_permission_and_environment_contract() -> Result<()> {
         let spec = NativeCommand {
+            address_space: crate::build_runtime::AddressSpaceLayout::Inherited,
             argv0: None,
             executable: "/tool/rustc".into(),
             arguments: vec!["input.rs".into()],

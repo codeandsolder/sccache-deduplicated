@@ -650,6 +650,7 @@ impl ServerIncoming for NativeDispatcher {
     fn capabilities(&self) -> WorkerCapabilities {
         WorkerCapabilities {
             native_platform: self.worker().platform(),
+            nonrandomized_address_space: self.worker().nonrandomized_address_space(),
             native_placement: self.placement(),
         }
     }

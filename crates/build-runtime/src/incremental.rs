@@ -397,6 +397,14 @@ impl ExecutionSpec {
                 environment,
             ),
         )?);
+        let family = if command.address_space == crate::AddressSpaceLayout::NonRandomized {
+            ContentId(typed_digest(
+                b"sccache-rust-incremental-nonrandomized-layout-v1\0",
+                &family,
+            )?)
+        } else {
+            family
+        };
         let disambiguator = ContentId(typed_digest(
             b"sccache-rust-incremental-disambiguator-v4\0",
             &(
