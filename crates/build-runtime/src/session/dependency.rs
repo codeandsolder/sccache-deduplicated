@@ -186,14 +186,15 @@ impl DependencyState {
 
     fn discovery(
         &self,
-        root: &crate::ExecutionRoot,
+        request: &crate::wire::ActionRequest,
         inputs: &super::ResolvedInputs,
     ) -> Result<DependencyDiscovery> {
         DependencyDiscovery::from_execution(
             self.requests
                 .iter()
                 .map(|(demand, _)| demand.request.clone()),
-            root,
+            &request.root,
+            request.working_producer.as_ref(),
             |id| {
                 Ok(inputs
                     .get(&id)
@@ -532,7 +533,7 @@ impl NativeSessions {
             "runtime observation has not been approved by the origin"
         );
         ensure!(
-            link.discovery(&action.request.root, &action.inputs)?
+            link.discovery(&action.request, &action.inputs)?
                 .manifest()?
                 == manifest,
             "discovery differs from observed dependency requests"

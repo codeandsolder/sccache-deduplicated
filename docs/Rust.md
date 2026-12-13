@@ -373,18 +373,14 @@ save-temps modes retain their original bytes.
 Real sandbox tests verify cross-version query-graph loading, byte-identical
 warm/cold metadata and rlibs, and a fat-LTO consumer of a normalized archive.
 Stock Clippy also loads the previous query graph and produces identical
-warm/cold current-source diagnostics. For qualified rustc private split-link schemas, incremental codegen normalizes
-the invocation nonce in serialized module paths and generated filenames
-together, canonicalizes unordered metadata collections and removes only
-source-map positions unused by link-time native-library configuration.
-Embedded crate metadata, library ordering, diagnostic provenance, dependency
-paths and object bytes remain intact. The downstream link action hashes and
-materializes the actual normalized intermediate tree. Unknown compiler
-schemas, explicit split-debug/save-temps modes and conflicting output
-namespaces retain exact original bytes. Normalization has a scoped action
-and result identity version; unrelated cache entries remain reusable. The
-release requires a coordinated worker/scheduler/client upgrade so older
-workers cannot publish unnormalized trees under the new contract.
+warm/cold current-source diagnostics. Split-link codegen publishes the original compiler-generated tree, including
+the opaque .rlink and all referenced files. Link discovery is indexed by the
+verified producer action and the remaining link declaration; a historical
+coherent tree is retained as a metadata witness for lookup. The previous
+runtime receipt is revalidated against current external dependencies using
+that witness. An exact-result miss executes the current unmodified generated
+tree. No private serialization, filename or compiler revision qualification
+is involved. Byte-level intermediate reproducibility is not a cache contract.
 Patched native Clippy integration, dependency-change workloads and workload
 speedup require further qualification.
 On a local compatible-head miss, the assigned worker can request a remote
