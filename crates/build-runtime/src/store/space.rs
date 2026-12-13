@@ -31,13 +31,34 @@ pub(super) enum Root {
     Tree(TreeId),
 }
 
-/// Root accesses and verified foreground input demand share the same batched
-/// persistence machinery, but are separate populations.
+/// Distinct sources of content-level reuse evidence. Delivery means an
+/// authorized source open, including replication, not a completed transfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum DemandKind {
+    Input,
+    Delivery,
+}
+
+impl DemandKind {
+    pub(super) const ALL: [Self; 2] = [Self::Input, Self::Delivery];
+
+    pub(super) const fn table(
+        self,
+    ) -> redb::TableDefinition<'static, &'static [u8; 32], &'static [u8]> {
+        match self {
+            Self::Input => super::BLOB_DEMAND,
+            Self::Delivery => super::BLOB_DELIVERY,
+        }
+    }
+}
+
+/// Root accesses and distinct content demand share batched persistence,
+/// but their populations and observation semantics remain separate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum UsageRoot {
     Result(ResultId),
     Tree(TreeId),
-    Blob(ContentId),
+    Blob(ContentId, DemandKind),
 }
 
 impl UsageRoot {
@@ -49,8 +70,11 @@ impl UsageRoot {
                 out[0] = 1;
                 out[1..].copy_from_slice(&id.0);
             }
-            Self::Blob(id) => {
-                out[0] = 2;
+            Self::Blob(id, kind) => {
+                out[0] = match kind {
+                    DemandKind::Input => 2,
+                    DemandKind::Delivery => 3,
+                };
                 out[1..].copy_from_slice(&id.0);
             }
         }
@@ -378,23 +402,39 @@ impl NativeStore {
         self.record_indexed_usage(root)
     }
 
+    // A caller has already opened a verified physical source. Usage is
+    // advisory: never fail a delivery because its observation failed.
+    pub(crate) fn record_delivery_open(&self, id: ContentId) {
+        if let Err(error) = self.record_indexed_usage(UsageRoot::Blob(id, DemandKind::Delivery)) {
+            log::warn!("could not observe native CAS source delivery: {error:#}");
+        }
+    }
+
     pub(super) fn record_indexed_usage(&self, root: UsageRoot) -> Result<()> {
         let mut pins = self.inner.lock_pins()?;
         // A known score belongs to a committed root; retirement removes
         // the score under this same lock after the index transaction.
         // This fast path avoids a database read on ordinary reuse.
         if pins.usage.contains_key(&root) {
-            pins.touch(root);
+            pins.touch_indexed(root, self.inner.demand_generation);
             return Ok(());
         }
         let read = self.inner.db.begin_read()?;
         let exists = match root {
             UsageRoot::Result(id) => read.open_table(RESULTS)?.get(&id.0)?.is_some(),
             UsageRoot::Tree(id) => read.open_table(TREES)?.get(&id.0)?.is_some(),
-            UsageRoot::Blob(id) => read.open_table(super::BLOBS)?.get(&id.0)?.is_some(),
+            UsageRoot::Blob(id, _) => {
+                // Pending content can still serve an authorized reader. Its
+                // record survives resurrection but is retired with GC.
+                read.open_table(super::BLOBS)?.get(&id.0)?.is_some()
+                    || read
+                        .open_table(super::PENDING_DELETIONS)?
+                        .get(&id.0)?
+                        .is_some()
+            }
         };
         if exists {
-            pins.touch(root);
+            pins.touch_indexed(root, self.inner.demand_generation);
         }
         drop(pins);
         Ok(())
@@ -703,8 +743,22 @@ impl super::Pins {
         self.dirty_usage.insert(root);
     }
 
-    pub(super) fn touch_blob(&mut self, id: ContentId, observed: u64, generation: u64) {
-        let root = UsageRoot::Blob(id);
+    fn touch_indexed(&mut self, root: UsageRoot, generation: u64) {
+        if let UsageRoot::Blob(id, kind) = root {
+            self.touch_blob(id, kind, now_ms(), generation);
+        } else {
+            self.touch(root);
+        }
+    }
+
+    pub(super) fn touch_blob(
+        &mut self,
+        id: ContentId,
+        kind: DemandKind,
+        observed: u64,
+        generation: u64,
+    ) {
+        let root = UsageRoot::Blob(id, kind);
         self.touch_at(root, observed);
         self.usage.entry(root).or_default().demand_generation = generation;
     }

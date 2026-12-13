@@ -73,7 +73,8 @@ phases of a specific compiler request: a single verified delivery can serve
 multiple concurrently authorized builds. The lower trace threshold captures
 serial per-blob latency that accumulates into long discovery stalls; daemon
 warnings remain limited to failures and retrievals of at least two seconds.
-Both ordinary and retained delivery spans report the number of peer responses
+Both ordinary and retained delivery spans identify the requested content via
+`sccache.content.id` and report the number of peer responses
 with server timing and cumulative request-body, blocking-queue, and handler
 durations (including authorization and opening content), measured on the
 serving host. Compare these with client header latency only when every

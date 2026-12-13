@@ -1802,8 +1802,7 @@ fn advisory_incremental_state_is_reclaimed_before_exact_results() -> Result<()> 
     Ok(())
 }
 
-#[test]
-fn foreground_input_demand_protects_collateral_content_during_shared_reclamation() -> Result<()> {
+fn protect_collateral_demand(kind: DemandKind) -> Result<()> {
     let directory = crate::store::immediate_allocation_tempdir()?;
     let store = NativeStore::open(directory.path())?;
     let cold_shared = store.stage(&b"cold shared payload"[..])?;
@@ -1827,13 +1826,23 @@ fn foreground_input_demand_protects_collateral_content_during_shared_reclamation
         },
     );
     let ordinary_id = store.publish_tree(&ordinary, vec![hot])?;
-    let lease = store
-        .lookup_tree(ordinary_id)?
-        .context("missing hot tree")?;
-    for _ in 0..64 {
-        store.record_input_demand([&lease])?;
+    match kind {
+        DemandKind::Input => {
+            let lease = store
+                .lookup_tree(ordinary_id)?
+                .context("missing hot tree")?;
+            for _ in 0..64 {
+                store.record_input_demand([&lease])?;
+            }
+        }
+        DemandKind::Delivery => {
+            // The requested source content is owned by an unrelated tree.
+            // No tree lookup or exact result alias is needed to serve it.
+            for _ in 0..64 {
+                assert!(store.open_delivery_physical(hot_blob)?.is_some());
+            }
+        }
     }
-    drop(lease);
     let alternative = publish(&store, "cold independent payload")?;
     let plan = store.plan_evictions(2)?;
     // Releasing the shared cold blob requires retiring its ordinary owner,
@@ -1856,6 +1865,16 @@ fn foreground_input_demand_protects_collateral_content_during_shared_reclamation
     assert!(store.lookup_tree(singleton_id)?.is_some());
     assert!(store.lookup_tree(ordinary_id)?.is_some());
     Ok(())
+}
+
+#[test]
+fn foreground_input_demand_protects_collateral_content_during_shared_reclamation() -> Result<()> {
+    protect_collateral_demand(DemandKind::Input)
+}
+
+#[test]
+fn source_delivery_demand_protects_content_without_indexed_request_root() -> Result<()> {
+    protect_collateral_demand(DemandKind::Delivery)
 }
 
 #[test]

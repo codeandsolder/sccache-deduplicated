@@ -62,6 +62,8 @@ const USAGE: TableDefinition<'static, &[u8; 33], &[u8]> = TableDefinition::new("
 // the result namespace. Its rows disappear only when content is collected.
 const BLOB_DEMAND: TableDefinition<'static, &[u8; 32], &[u8]> =
     TableDefinition::new("blob_demand_v1");
+const BLOB_DELIVERY: TableDefinition<'static, &[u8; 32], &[u8]> =
+    TableDefinition::new("blob_delivery_v1");
 // Missing entries belong to content already present when tracking was installed.
 const BLOB_BIRTH: TableDefinition<'static, &[u8; 32], u64> = TableDefinition::new("blob_birth_v1");
 const BLOB_LAYOUTS: TableDefinition<'static, &[u8; 32], u8> =
@@ -775,11 +777,16 @@ fn persist_usage(db: &Database, records: &[(space::UsageRoot, space::UsageRecord
     let write = db.begin_write()?;
     {
         let mut usage = write.open_table(USAGE)?;
-        let mut demand = write.open_table(BLOB_DEMAND)?;
+        let mut input = write.open_table(BLOB_DEMAND)?;
+        let mut delivery = write.open_table(BLOB_DELIVERY)?;
         for (root, record) in records {
-            if let space::UsageRoot::Blob(id) = root {
+            if let space::UsageRoot::Blob(id, kind) = root {
                 let bytes = encoding().encode(&(record, record.demand_generation))?;
-                demand.insert(&id.0, bytes.as_slice())?;
+                let table = match kind {
+                    space::DemandKind::Input => &mut input,
+                    space::DemandKind::Delivery => &mut delivery,
+                };
+                table.insert(&id.0, bytes.as_slice())?;
             } else {
                 let bytes = encoding().encode(record)?;
                 usage.insert(&root.key(), bytes.as_slice())?;
@@ -1639,7 +1646,9 @@ impl Inner {
             }
             // Pending GC and interrupted older recovery have no surviving
             // leases. Retire demand and admission history with the content.
-            prune_blob_observations(&write, &blobs, BLOB_DEMAND)?;
+            for kind in space::DemandKind::ALL {
+                prune_blob_observations(&write, &blobs, kind.table())?;
+            }
             prune_blob_observations(&write, &blobs, BLOB_BIRTH)?;
             let mut pending = write.open_table(PENDING_DELETIONS)?;
             pending.retain(|_, _| false)?;
@@ -1827,14 +1836,16 @@ impl NativeStore {
         // Exclusive startup recovery collects all pending-only content.
         // Do not load its demand records into the live in-memory index.
         let live = read.open_table(BLOBS)?;
-        for entry in read.open_table(BLOB_DEMAND)?.iter()? {
-            let (id, value) = entry?;
-            if live.get(id.value())?.is_some() {
-                let (mut record, generation): (space::UsageRecord, u64) =
-                    encoding().decode(value.value())?;
-                record.demand_generation = generation;
-                pins.usage
-                    .insert(space::UsageRoot::Blob(ContentId(*id.value())), record);
+        for kind in space::DemandKind::ALL {
+            for entry in read.open_table(kind.table())?.iter()? {
+                let (id, value) = entry?;
+                if live.get(id.value())?.is_some() {
+                    let (mut record, generation): (space::UsageRecord, u64) =
+                        encoding().decode(value.value())?;
+                    record.demand_generation = generation;
+                    pins.usage
+                        .insert(space::UsageRoot::Blob(ContentId(*id.value()), kind), record);
+                }
             }
         }
         Ok(pins)
@@ -1936,7 +1947,9 @@ impl NativeStore {
         // result reuse. Discard only those advisory counters, never payloads.
         write.delete_table(TableDefinition::<&[u8; 33], &[u8]>::new("usage_v1"))?;
         write.open_table(USAGE)?;
-        write.open_table(BLOB_DEMAND)?;
+        for kind in space::DemandKind::ALL {
+            write.open_table(kind.table())?;
+        }
         write.open_table(BLOB_BIRTH)?;
         write.open_table(BLOB_LAYOUTS)?;
         write.open_table(integrity::ATTESTATIONS)?;
@@ -3339,6 +3352,7 @@ impl NativeStore {
                 let mut layouts = write.open_table(BLOB_LAYOUTS)?;
                 let mut attestations = write.open_table(integrity::ATTESTATIONS)?;
                 let mut demand = write.open_table(BLOB_DEMAND)?;
+                let mut delivery = write.open_table(BLOB_DELIVERY)?;
                 let mut birth = write.open_table(BLOB_BIRTH)?;
                 let mut accounting = write.open_table(ACCOUNTING)?;
                 let mut allocations = allocation::Ledger::open(&write)?;
@@ -3355,6 +3369,7 @@ impl NativeStore {
                     );
                     attestations.remove(&id.0)?;
                     demand.remove(&id.0)?;
+                    delivery.remove(&id.0)?;
                     birth.remove(&id.0)?;
                 }
                 let queued = accounting
@@ -3372,7 +3387,9 @@ impl NativeStore {
             {
                 let mut pins = self.inner.lock_pins()?;
                 for id in &completed {
-                    pins.forget_usage(space::UsageRoot::Blob(*id));
+                    for kind in space::DemandKind::ALL {
+                        pins.forget_usage(space::UsageRoot::Blob(*id, kind));
+                    }
                 }
             }
             self.inner.remove_allocations(&completed);
