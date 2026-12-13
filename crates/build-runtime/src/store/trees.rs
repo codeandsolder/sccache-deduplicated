@@ -144,6 +144,13 @@ fn tree_exists(
 }
 
 impl NativeStore {
+    #[cfg_attr(
+        not(test),
+        allow(
+            clippy::unused_self,
+            reason = "Store-local verification work accounting is test-only"
+        )
+    )]
     pub(crate) fn verify_tree_declaration(
         &self,
         manifest: TreeManifest,
@@ -156,6 +163,13 @@ impl NativeStore {
         Ok(tree)
     }
 
+    #[cfg_attr(
+        not(test),
+        allow(
+            clippy::unused_self,
+            reason = "Store-local verification work accounting is test-only"
+        )
+    )]
     fn decode_tree_declaration(&self, encoded: &[u8]) -> Result<TreeManifest> {
         let manifest: TreeManifest = encoding().decode(encoded)?;
         #[cfg(test)]
@@ -481,18 +495,22 @@ impl NativeStore {
         &self,
         tree: &VerifiedOwnerManifest<TreeManifest>,
     ) -> Result<Option<TreeLease>> {
-        let id = tree.id();
         let pins = self.inner.lock_pins()?;
-        if pins.evicting.contains(&Root::Tree(id)) {
-            return Ok(None);
-        }
         let read = self.inner.db.begin_read()?;
-        let trees = read.open_table(TREES)?;
-        let Some(record) = trees.get(&id.0)? else {
-            return Ok(None);
-        };
+        self.lookup_tree_record_in(tree.id(), &read, pins, |encoded, pins| {
+            self.lease_verified_tree_record(tree, encoded, pins)
+        })
+    }
+
+    fn lease_verified_tree_record(
+        &self,
+        tree: &VerifiedOwnerManifest<TreeManifest>,
+        encoded: &[u8],
+        pins: MutexGuard<'_, Pins>,
+    ) -> Result<Option<TreeLease>> {
+        let id = tree.id();
         let pin = self.pin_indexed_tree(id, pins)?;
-        let stored = self.decode_tree_declaration(record.value())?;
+        let stored = self.decode_tree_declaration(encoded)?;
         ensure!(stored == *tree.manifest(), "conflicting native tree");
         if !tree.blobs().is_empty() && !self.blobs_present(tree.blobs())? {
             return Ok(None);
@@ -518,6 +536,18 @@ impl NativeStore {
         read: &ReadTransaction,
         pins: MutexGuard<'_, Pins>,
     ) -> Result<Option<TreeLease>> {
+        self.lookup_tree_record_in(id, read, pins, |encoded, pins| {
+            self.lease_indexed_tree_record(id, encoded, pins)
+        })
+    }
+
+    fn lookup_tree_record_in(
+        &self,
+        id: TreeId,
+        read: &ReadTransaction,
+        pins: MutexGuard<'_, Pins>,
+        lease: impl FnOnce(&[u8], MutexGuard<'_, Pins>) -> Result<Option<TreeLease>>,
+    ) -> Result<Option<TreeLease>> {
         if pins.evicting.contains(&Root::Tree(id)) {
             return Ok(None);
         }
@@ -525,7 +555,7 @@ impl NativeStore {
         let Some(record) = trees.get(&id.0)? else {
             return Ok(None);
         };
-        self.lease_indexed_tree_record(id, record.value(), pins)
+        lease(record.value(), pins)
     }
 
     // The caller has resolved the indexed root and checked eviction under
