@@ -713,7 +713,10 @@ impl ExecutionProjection {
         };
         let verified = super::super::preparation::with_discovery_control(|control| {
             let qualify = || -> Result<TreeId> {
-                verify(mapping.clone(), control)?;
+                if let Err(error) = verify(mapping.clone(), control) {
+                    log::debug!("projected proof query rejected: {error:#}");
+                    return Err(error);
+                }
                 let after = capture()?.id();
                 ensure!(
                     before.id() == after,
@@ -849,10 +852,11 @@ impl ProjectedProof<'_> {
             }
         };
         let key = sccache_binary_codec::encoding().digest(
-            b"c-projected-preprocessing-proof-v5",
+            b"c-projected-preprocessing-proof-v6",
             &(
                 before,
                 &identity,
+                command.address_space,
                 &command.executable,
                 &command.argv0,
                 &command.arguments,

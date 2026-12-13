@@ -705,37 +705,7 @@ fn shared_daemon_credential_isolation() -> Result<()> {
     // The node's shutdown barrier guarantees local spool publication,
     // not remote delivery. Receive the final traces before letting the
     // fixture stop its node. Release the fixture even on a collector error.
-    let proof_keys_path = declared.join("source-proof-keys");
-    let received = (|| -> Result<_> {
-        let start = Instant::now();
-        while !proof_keys_path.is_file() {
-            if let Some(status) = distributed.try_wait()? {
-                anyhow::bail!(
-                    "shared native daemon regression exited before trace collection: {status}"
-                );
-            }
-            ensure!(
-                start.elapsed() < Duration::from_secs(240),
-                "shared proof fixture did not finish"
-            );
-            thread::sleep(Duration::from_millis(50));
-        }
-        let receipt: serde_json::Value =
-            serde_json::from_slice(&fs::read(declared.join("first.json"))?)?;
-        let declared_action = receipt["action"]
-            .as_str()
-            .context("missing shared action receipt")?;
-        let proof_keys = fs::read_to_string(&proof_keys_path)?;
-        let keys = proof_keys.lines().collect::<Vec<_>>();
-        let spans = collector
-            .collect(|spans| {
-                declared_command_trace_ready(spans, declared_action)
-                    && failed_command_trace_ready(spans)
-                    && shared_source_proof_roots(spans, &keys).len() >= 4
-            })
-            .with_context(|| format!("shared compilation traces for {keys:?}"))?;
-        Ok((declared_action.to_owned(), proof_keys, spans))
-    })();
+    let received = collect_shared_source_evidence(&mut distributed, &declared, &collector);
     let release = fs::write(declared.join("source-proof-collected"), b"");
     let status = distributed.wait()?;
     drop(filesystem);
@@ -755,13 +725,53 @@ fn shared_daemon_credential_isolation() -> Result<()> {
         &fixture_worker_name(temporary.path())?,
         fleet.worker_id,
     )?;
-    shared_source_proof_traces(&spans, &keys)?;
+    shared_source_proof_traces(&spans, &keys);
     let (scheduler, worker) = fleet.finish()?;
     ensure!(
         scheduler.entries > 0 && worker.actions > 0,
         "no remote native action persisted"
     );
     Ok(())
+}
+
+fn collect_shared_source_evidence(
+    distributed: &mut std::process::Child,
+    declared: &Path,
+    collector: &TraceCollector,
+) -> Result<(
+    String,
+    String,
+    Vec<opentelemetry_proto::tonic::trace::v1::Span>,
+)> {
+    let proof_keys_path = declared.join("source-proof-keys");
+    let start = Instant::now();
+    while !proof_keys_path.is_file() {
+        if let Some(status) = distributed.try_wait()? {
+            anyhow::bail!(
+                "shared native daemon regression exited before trace collection: {status}"
+            );
+        }
+        ensure!(
+            start.elapsed() < Duration::from_secs(240),
+            "shared proof fixture did not finish"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&fs::read(declared.join("first.json"))?)?;
+    let declared_action = receipt["action"]
+        .as_str()
+        .context("missing shared action receipt")?;
+    let proof_keys = fs::read_to_string(&proof_keys_path)?;
+    let keys = proof_keys.lines().collect::<Vec<_>>();
+    let spans = collector
+        .collect(|spans| {
+            declared_command_trace_ready(spans, declared_action)
+                && failed_command_trace_ready(spans)
+                && shared_source_proof_roots(spans, &keys).len() >= 4
+        })
+        .with_context(|| format!("shared compilation traces for {keys:?}"))?;
+    Ok((declared_action.to_owned(), proof_keys, spans))
 }
 
 fn report_fleet_logs(fleet: &Fleet) -> Result<()> {
@@ -2671,7 +2681,7 @@ fn shared_source_proof_roots<'a>(
 fn shared_source_proof_traces(
     spans: &[opentelemetry_proto::tonic::trace::v1::Span],
     keys: &[&str],
-) -> Result<()> {
+) {
     assert_eq!(keys.len(), 2);
     let mut roots = shared_source_proof_roots(spans, keys);
     roots.sort_by_key(|(root, _)| root.start_time_unix_nano);
@@ -2703,7 +2713,6 @@ fn shared_source_proof_traces(
             );
         }
     }
-    Ok(())
 }
 
 fn c_preparation_trace(collector: &TraceCollector) -> Result<(String, usize, u64)> {
@@ -2809,6 +2818,33 @@ fn native_c_preprocessing_proofs_eliminate_warm_launches() -> Result<()> {
     let sources = tempfile::Builder::new()
         .prefix(".native-c-proof-sources-")
         .tempdir_in(std::env::current_dir()?)?;
+    let fixtures = c_source_proof_fixtures(sources.path())?;
+    std::thread::sleep(Duration::from_secs(4));
+    for fixture in fixtures {
+        fixture.verify(&service, &direct, &collector)?;
+    }
+    service.stop()?;
+    fleet.finish()?;
+    Ok(())
+}
+
+struct CSourceProofFixture {
+    name: &'static str,
+    cwd: PathBuf,
+    source: String,
+    caller_owned: bool,
+}
+
+type CSourceProofRun = (
+    (String, String),
+    (String, usize, u64),
+    Vec<u8>,
+    Vec<u8>,
+    Vec<String>,
+    (Duration, u64),
+);
+
+fn c_source_proof_fixtures(sources: &Path) -> Result<Vec<CSourceProofFixture>> {
     let mut fixtures = Vec::new();
     for (name, extension, caller_owned) in [
         ("gcc", "c", false),
@@ -2817,9 +2853,7 @@ fn native_c_preprocessing_proofs_eliminate_warm_launches() -> Result<()> {
         ("clang++", "cc", false),
         ("gcc", "c", true),
     ] {
-        let cwd = sources
-            .path()
-            .join(if caller_owned { "gcc-caller" } else { name });
+        let cwd = sources.join(if caller_owned { "gcc-caller" } else { name });
         for directory in ["first", "second", "out"] {
             fs::create_dir_all(cwd.join(directory))?;
         }
@@ -2844,73 +2878,114 @@ fn native_c_preprocessing_proofs_eliminate_warm_launches() -> Result<()> {
             },
         )?;
         fs::write(cwd.join("out/probe.d"), b"stale depfile")?;
-        fixtures.push((name, cwd, source, caller_owned));
+        fixtures.push(CSourceProofFixture {
+            name,
+            cwd,
+            source,
+            caller_owned,
+        });
     }
-    std::thread::sleep(Duration::from_secs(4));
-    for (name, cwd, source, caller_owned) in fixtures {
-        let compiler = Path::new("/usr/bin").join(name);
+    Ok(fixtures)
+}
+
+impl CSourceProofFixture {
+    fn command(
+        &self,
+        service: &LocalService,
+        direct: &Path,
+        extra: &[&str],
+        epoch: &str,
+        cpath: Option<&Path>,
+    ) -> Command {
+        let mut command = service.command(executable::sccache());
+        command
+            .arg(Path::new("/usr/bin").join(self.name))
+            .args([
+                "-O2",
+                "-g",
+                "-MD",
+                "-MF",
+                "out/probe.d",
+                "-Ifirst",
+                "-Isecond",
+                "-c",
+                &self.source,
+                "-o",
+                "out/probe.o",
+            ])
+            .env(
+                "SCCACHE_CONF",
+                if self.caller_owned {
+                    &service.caller_config
+                } else {
+                    direct
+                },
+            )
+            .args(extra)
+            .env("SOURCE_DATE_EPOCH", epoch)
+            .env("SCCACHE_LOG", "sccache::native_action=info")
+            .current_dir(&self.cwd);
+        if let Some(path) = cpath {
+            command.env("CPATH", path);
+        }
+        command
+    }
+
+    fn run(
+        &self,
+        service: &LocalService,
+        direct: &Path,
+        collector: &TraceCollector,
+        extra: &[&str],
+        epoch: &str,
+        cpath: Option<&Path>,
+    ) -> Result<CSourceProofRun> {
         let pid = service
             .process
             .as_ref()
             .context("missing local daemon")?
             .child
             .id();
-        let command = |extra: &[&str], epoch: &str, cpath: Option<&Path>| {
-            let mut command = service.command(executable::sccache());
-            command
-                .arg(&compiler)
-                .args([
-                    "-O2",
-                    "-g",
-                    "-MD",
-                    "-MF",
-                    "out/probe.d",
-                    "-Ifirst",
-                    "-Isecond",
-                    "-c",
-                    &source,
-                    "-o",
-                    "out/probe.o",
-                ])
-                .env(
-                    "SCCACHE_CONF",
-                    if caller_owned {
-                        &service.caller_config
-                    } else {
-                        &direct
-                    },
-                )
-                .args(extra)
-                .env("SOURCE_DATE_EPOCH", epoch)
-                .env("SCCACHE_LOG", "sccache::native_action=info")
-                .current_dir(&cwd);
-            if let Some(path) = cpath {
-                command.env("CPATH", path);
-            }
-            command
-        };
-        let run_with = |extra: &[&str], epoch: &str, cpath: Option<&Path>| -> Result<_> {
-            let cpu_before = process_cpu_ticks(pid)?;
-            let started = Instant::now();
-            let output = command(extra, epoch, cpath).output()?;
-            let elapsed = started.elapsed();
-            let cpu_ticks = process_cpu_ticks(pid)?.saturating_sub(cpu_before);
-            let report = action_report(&output)?;
-            let trace = c_preparation_trace(&collector)?;
-            assert_eq!(trace.0, report.1);
-            let diagnostics = String::from_utf8_lossy(&output.stderr)
-                .lines()
-                .filter(|line| !line.contains("native_action "))
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
-            Ok((
-                report,
-                trace,
-                fs::read(cwd.join("out/probe.o"))?,
-                fs::read(cwd.join("out/probe.d"))?,
-                diagnostics,
-                (elapsed, cpu_ticks),
-            ))
+        let cpu_before = process_cpu_ticks(pid)?;
+        let started = Instant::now();
+        let output = self
+            .command(service, direct, extra, epoch, cpath)
+            .output()?;
+        let elapsed = started.elapsed();
+        let cpu_ticks = process_cpu_ticks(pid)?.saturating_sub(cpu_before);
+        let report = action_report(&output)?;
+        let trace = c_preparation_trace(collector)?;
+        assert_eq!(trace.0, report.1);
+        let diagnostics = String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .filter(|line| !line.contains("native_action "))
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        Ok((
+            report,
+            trace,
+            fs::read(self.cwd.join("out/probe.o"))?,
+            fs::read(self.cwd.join("out/probe.d"))?,
+            diagnostics,
+            (elapsed, cpu_ticks),
+        ))
+    }
+
+    fn verify(
+        &self,
+        service: &LocalService,
+        direct: &Path,
+        collector: &TraceCollector,
+    ) -> Result<()> {
+        let Self {
+            name,
+            cwd,
+            source,
+            caller_owned,
+        } = self;
+        let caller_owned = *caller_owned;
+        let run_with = |extra: &[&str], epoch: &str, cpath: Option<&Path>| {
+            self.run(service, direct, collector, extra, epoch, cpath)
         };
         let run = || run_with(&[], "1700000000", None);
         let (cold, cold_trace, object, dependencies, diagnostics, _) = run()?;
@@ -2939,65 +3014,14 @@ fn native_c_preprocessing_proofs_eliminate_warm_launches() -> Result<()> {
             cold_trace.1, cold_trace.2, warm_trace.1, warm_trace.2
         );
         if caller_owned {
-            // Different options, observed search environment and clocks
-            // establish independent proofs, each reusable on the next hit.
-            let mut previous_clock = None;
-            for (extra, epoch, cpath) in [
-                (&["-DPROOF_OPTION=53"][..], "1700000000", None),
-                (
-                    &["-include", "proof-env.h"][..],
-                    "1700000000",
-                    Some(cwd.join("environment")),
-                ),
-                (&["-DPROOF_CLOCK"][..], "1700000000", None),
-                (&["-DPROOF_CLOCK"][..], "1800000000", None),
-            ] {
-                let (changed, trace, changed_object, changed_dep, changed_diagnostics, _) =
-                    run_with(extra, epoch, cpath.as_deref())?;
-                assert_ne!(changed.0, cold.0);
-                assert!(trace.1 > 0, "changed compiler query skipped preprocessing");
-                assert_ne!(changed_object, object);
-                if extra == ["-DPROOF_CLOCK"] {
-                    if let Some(previous) = previous_clock.replace(changed_object.clone()) {
-                        assert_ne!(previous, changed_object, "changed clock was not observed");
-                    }
-                }
-                fs::write(cwd.join("out/probe.d"), b"not the compiler's dependencies")?;
-                let (repeat, trace, repeat_object, repeat_dep, repeat_diagnostics, _) =
-                    run_with(extra, epoch, cpath.as_deref())?;
-                assert_eq!(repeat, (changed.0, "hit".into()));
-                assert_eq!(trace.1, 0, "unchanged variant was not reused");
-                assert_eq!(repeat_object, changed_object);
-                assert_eq!(repeat_dep, changed_dep);
-                assert_eq!(repeat_diagnostics, changed_diagnostics);
-            }
-            // A failed compiler query is never retained as a successful proof.
-            let mut failure = None;
-            for _ in 0..2 {
-                let output =
-                    command(&["-include", "missing-proof.h"], "1700000000", None).output()?;
-                assert!(!output.status.success());
-                assert!(String::from_utf8_lossy(&output.stderr).contains("missing-proof.h"));
-                let traces = collector.collect(|spans| {
-                    spans.iter().any(|root| {
-                        root.name == "compile"
-                            && root.parent_span_id.is_empty()
-                            && trace_attribute(root, "sccache.outcome").as_deref() == Some("failed")
-                            && spans.iter().any(|span| {
-                                span.trace_id == root.trace_id && is_c_preprocessing_launch(span)
-                            })
-                    })
-                })?;
-                assert!(traces.iter().any(is_c_preprocessing_launch));
-                if let Some(previous) = failure.replace((output.status, output.stderr.clone())) {
-                    assert_eq!(previous, (output.status, output.stderr));
-                }
-            }
+            verify_caller_owned_proof_variants(
+                self, service, direct, collector, &cold, &object, &run_with,
+            )?;
         }
         // Invalidate only the physical proof, without changing compilation
         // semantics. Compare two actual result hits, rather than a worker
         // execution against a hit.
-        let source_path = cwd.join(&source);
+        let source_path = cwd.join(source);
         fs::write(&source_path, fs::read(&source_path)?)?;
         let (
             rechecked,
@@ -3040,9 +3064,76 @@ fn native_c_preprocessing_proofs_eliminate_warm_launches() -> Result<()> {
         assert!(trace.1 > 0, "{name}: missing header lookup not invalidated");
         assert_ne!(shadowed_object, object);
         assert_ne!(shadowed_dependencies, dependencies);
+        Ok(())
     }
-    service.stop()?;
-    fleet.finish()?;
+}
+
+fn verify_caller_owned_proof_variants(
+    fixture: &CSourceProofFixture,
+    service: &LocalService,
+    direct: &Path,
+    collector: &TraceCollector,
+    cold: &(String, String),
+    object: &[u8],
+    run_with: &impl Fn(&[&str], &str, Option<&Path>) -> Result<CSourceProofRun>,
+) -> Result<()> {
+    let cwd = &fixture.cwd;
+    let command = |extra: &[&str], epoch: &str, cpath: Option<&Path>| {
+        fixture.command(service, direct, extra, epoch, cpath)
+    };
+    // Different options, observed search environment and clocks
+    // establish independent proofs, each reusable on the next hit.
+    let mut previous_clock = None;
+    for (extra, epoch, cpath) in [
+        (&["-DPROOF_OPTION=53"][..], "1700000000", None),
+        (
+            &["-include", "proof-env.h"][..],
+            "1700000000",
+            Some(cwd.join("environment")),
+        ),
+        (&["-DPROOF_CLOCK"][..], "1700000000", None),
+        (&["-DPROOF_CLOCK"][..], "1800000000", None),
+    ] {
+        let (changed, trace, changed_object, changed_dep, changed_diagnostics, _) =
+            run_with(extra, epoch, cpath.as_deref())?;
+        assert_ne!(changed.0, cold.0);
+        assert!(trace.1 > 0, "changed compiler query skipped preprocessing");
+        assert_ne!(changed_object, object);
+        if extra == ["-DPROOF_CLOCK"]
+            && let Some(previous) = previous_clock.replace(changed_object.clone())
+        {
+            assert_ne!(previous, changed_object, "changed clock was not observed");
+        }
+        fs::write(cwd.join("out/probe.d"), b"not the compiler's dependencies")?;
+        let (repeat, trace, repeat_object, repeat_dep, repeat_diagnostics, _) =
+            run_with(extra, epoch, cpath.as_deref())?;
+        assert_eq!(repeat, (changed.0, "hit".into()));
+        assert_eq!(trace.1, 0, "unchanged variant was not reused");
+        assert_eq!(repeat_object, changed_object);
+        assert_eq!(repeat_dep, changed_dep);
+        assert_eq!(repeat_diagnostics, changed_diagnostics);
+    }
+    // A failed compiler query is never retained as a successful proof.
+    let mut failure = None;
+    for _ in 0..2 {
+        let output = command(&["-include", "missing-proof.h"], "1700000000", None).output()?;
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("missing-proof.h"));
+        let traces = collector.collect(|spans| {
+            spans.iter().any(|root| {
+                root.name == "compile"
+                    && root.parent_span_id.is_empty()
+                    && trace_attribute(root, "sccache.outcome").as_deref() == Some("failed")
+                    && spans.iter().any(|span| {
+                        span.trace_id == root.trace_id && is_c_preprocessing_launch(span)
+                    })
+            })
+        })?;
+        assert!(traces.iter().any(is_c_preprocessing_launch));
+        if let Some(previous) = failure.replace((output.status, output.stderr.clone())) {
+            assert_eq!(previous, (output.status, output.stderr));
+        }
+    }
     Ok(())
 }
 
