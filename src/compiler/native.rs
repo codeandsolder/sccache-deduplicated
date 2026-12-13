@@ -967,6 +967,7 @@ impl NativeCompilerClient {
             let initial = plan.clone();
             let mut current = initial.clone();
             let mut attempt_root = initial.spec.root.id;
+            let mut attempt_outputs = initial.live_companions.clone();
             let mut pending_link = None;
             let mut native = NativePreparation::new(Arc::clone(self));
             native.live_link = true;
@@ -979,6 +980,7 @@ impl NativeCompilerClient {
                     if demand.sequence == 0 {
                         current = initial.clone();
                         attempt_root = current.spec.root.id;
+                        attempt_outputs.clone_from(&current.live_companions);
                         native.observed = Arc::default();
                         pending_link = None;
                         *resolved
@@ -991,6 +993,8 @@ impl NativeCompilerClient {
                         DependencyRequest::Incremental(proof) => {
                             let decision = current.preflight_incremental(Some(&native), proof);
                             attempt_root = current.spec.root.id;
+                            attempt_outputs.clone_from(&current.live_companions);
+                            current.seen_live_companions.clear();
                             decision
                         }
 
@@ -1006,11 +1010,20 @@ impl NativeCompilerClient {
                             current.resolve_live_link_round(&native, request, scope, &mut pending_link)?
                         }
                         DependencyRequest::EarlyArtifact(prefix) => {
-                            runtime_dependencies::resolve_early(&mut current, attempt_root, &prefix.receipt)
+                            if current.live_companions == attempt_outputs {
+                                runtime_dependencies::resolve_early(&mut current, attempt_root, &prefix.receipt)
+                            } else {
+                                DependencyDecision::EarlyArtifact { approved: false }
+                            }
                         }
                         DependencyRequest::Runtime(receipt) => {
-                            let decision = if current.spec.root.id == attempt_root {
-                                runtime_dependencies::resolve(&mut current, Some(&native), receipt)?
+                            let decision = if current.spec.root.id == attempt_root
+                                && current.live_companions == attempt_outputs {
+                                if receipt.incremental_guard.is_none() && current.finish_live_companions()? {
+                                    DependencyDecision::Retry
+                                } else {
+                                    runtime_dependencies::resolve(&mut current, Some(&native), receipt)?
+                                }
                             } else {
                                 // A live linker expanded the root during this
                                 // attempt. Only the next whole execution sees
@@ -1024,6 +1037,8 @@ impl NativeCompilerClient {
                             current.runtime_link_required.clear();
                             current.runtime_link_contexts.clear();
                             attempt_root = current.spec.root.id;
+                            attempt_outputs.clone_from(&current.live_companions);
+                            current.seen_live_companions.clear();
                             decision
                         }
                         DependencyRequest::Replay(replay) => {
@@ -1056,9 +1071,13 @@ impl NativeCompilerClient {
                     Ok((
                         DependencyResolution {
                             root: current.spec.root.clone(),
+                            outputs: current.live_companions.clone(),
                             decision,
                         },
                         current.inputs[count..].to_vec(),
+                        current.live_companions.keys().map(|name| {
+                            (name.clone(), current.destinations[name].clone())
+                        }).collect(),
                     ))
                 },
             ) as crate::dist::native::OriginDependencyResolver
@@ -1569,6 +1588,8 @@ struct CompilerPlan {
     runtime_coordinates: Vec<dist::PathLayout>,
     runtime_link_required: BTreeSet<TreePath>,
     runtime_link_contexts: Vec<ContentId>,
+    live_companions: crate::build_runtime::wire::LinkOutputs,
+    seen_live_companions: crate::build_runtime::wire::LinkOutputs,
     retained_runtime: Option<Box<runtime_dependencies::RetainedRuntimeProof>>,
     runtime_private_outputs: BTreeSet<BuildPath>,
     runtime_projected_dirs: BTreeSet<BuildPath>,
@@ -1967,6 +1988,82 @@ impl CompilerPlan {
         Ok(())
     }
 
+    fn declare_link_companions(
+        &mut self,
+        outputs: &link_inputs::auxiliary::AuxiliaryOutputs,
+        cwd: &Path,
+        live: bool,
+    ) -> Result<()> {
+        for (path, (destination, required)) in
+            runtime_dependencies::link_companion_destinations(self, outputs, cwd)?
+        {
+            let name = crate::build_runtime::wire::link_output_name(&path);
+            let declared = OutputSpec {
+                path,
+                required,
+                kind: OutputKind::File,
+            };
+            if let Some((existing_name, output)) = self
+                .spec
+                .outputs
+                .iter_mut()
+                .find(|(_, output)| output.path == declared.path)
+            {
+                ensure!(
+                    output.kind == OutputKind::File,
+                    "linker companion conflicts with an existing output"
+                );
+                if existing_name != &name {
+                    ensure!(
+                        !live || !required || output.required,
+                        "linker companion conflicts with existing output presence"
+                    );
+                    output.required |= required;
+                    continue;
+                }
+                output.required |= required;
+            } else {
+                self.spec.outputs.insert(name.clone(), declared.clone());
+            }
+            if let Some(previous) = self.destinations.insert(name.clone(), destination.clone()) {
+                ensure!(
+                    previous == destination,
+                    "linker companion destination changed"
+                );
+            }
+            if live {
+                self.live_companions
+                    .insert(name.clone(), self.spec.outputs[&name].clone());
+                self.seen_live_companions
+                    .entry(name)
+                    .and_modify(|previous| previous.required |= required)
+                    .or_insert(declared);
+            }
+        }
+        self.spec.validate()
+    }
+
+    /// Remove provisional outputs from completed earlier attempts that the
+    /// current execution did not select. A fresh attempt must establish the
+    /// resulting smaller writable namespace before its receipt is approved.
+    fn finish_live_companions(&mut self) -> Result<bool> {
+        if self.live_companions == self.seen_live_companions {
+            return Ok(false);
+        }
+        for (name, previous) in &self.live_companions {
+            if let Some(current) = self.seen_live_companions.get(name) {
+                self.spec.outputs.insert(name.clone(), current.clone());
+            } else {
+                self.spec.outputs.remove(name);
+                self.destinations.remove(name);
+                self.runtime_private_outputs.remove(&previous.path);
+            }
+        }
+        self.live_companions.clone_from(&self.seen_live_companions);
+        self.spec.validate()?;
+        Ok(true)
+    }
+
     fn complete_link_inputs(
         &mut self,
         inputs: &link_inputs::LinkInputs,
@@ -1998,6 +2095,7 @@ impl CompilerPlan {
             }
             self.runtime_coordinates.push(prepared.coordinates);
             self.extend_inputs(prepared.trees)?;
+            self.declare_link_companions(&prepared.linker_companions, &invocation.cwd, false)?;
         }
         if !self.spec.command.arguments.iter().any(|arg| {
             arg.windows(b"codegen-backend".len())
@@ -2237,6 +2335,7 @@ impl CompilerPlan {
             TreeLayerKind::Immutable
         };
         self.extend_inputs_inner(prepared.trees, kind, false)?;
+        self.declare_link_companions(&prepared.linker_companions, &capture.cwd, true)?;
         Ok(command)
     }
 
@@ -2492,6 +2591,8 @@ impl CompilerPlan {
             runtime_coordinates: vec![source_coordinates, toolchain_coordinates],
             runtime_link_required: BTreeSet::new(),
             runtime_link_contexts: Vec::new(),
+            live_companions: BTreeMap::new(),
+            seen_live_companions: BTreeMap::new(),
             retained_runtime: None,
             runtime_private_outputs: BTreeSet::new(),
             runtime_projected_dirs: compiler_projected_dirs,
@@ -2852,6 +2953,59 @@ impl NativeLink {
         Ok((plan, artifact))
     }
 
+    // Named companions within a generated tree are independently verified
+    // and delivered to sibling files, then rejoined only in private staging.
+    fn stage_companions(plan: &CompilerPlan) -> Vec<(PathBuf, PathBuf, PathBuf)> {
+        let mut staged = Vec::new();
+        for (tree_name, tree) in &plan.spec.outputs {
+            if tree.kind != OutputKind::GeneratedTree {
+                continue;
+            }
+            let root = &plan.destinations[tree_name];
+            for (name, output) in &plan.spec.outputs {
+                if let Some(relative) = tree.generated_file_child(output)
+                    && let Some(source) = plan.destinations.get(name)
+                {
+                    staged.push((
+                        source.clone(),
+                        root.clone(),
+                        PathBuf::from(std::ffi::OsStr::from_bytes(relative)),
+                    ));
+                }
+            }
+        }
+        staged
+    }
+
+    fn join_companions(staged: Vec<(PathBuf, PathBuf, PathBuf)>) -> Result<()> {
+        for (source, root, relative) in staged {
+            match std::fs::symlink_metadata(&source) {
+                Ok(metadata) => ensure!(metadata.is_file(), "invalid staged linker companion"),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            }
+            let mut destination = root;
+            let mut components = relative.components().peekable();
+            while let Some(component) = components.next() {
+                destination.push(component);
+                if components.peek().is_some() {
+                    match std::fs::symlink_metadata(&destination) {
+                        Ok(metadata) => {
+                            ensure!(metadata.is_dir(), "invalid staged companion parent")
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            std::fs::create_dir(&destination)?;
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            }
+            ensure!(!destination.exists(), "duplicate staged linker companion");
+            std::fs::rename(source, destination)?;
+        }
+        Ok(())
+    }
+
     fn publish(&self, artifact: &Path) -> Result<()> {
         self.workspace.publish(
             artifact,
@@ -3172,6 +3326,7 @@ async fn execute_split_link(
             reports,
         )
         .await?;
+        let staged_companions = NativeLink::stage_companions(&link_plan);
         let stage_start = Instant::now();
         let (mut linked, key) = if let Some(mut failure) = failure {
             generated.output.stdout.append(&mut failure.output.stdout);
@@ -3186,8 +3341,11 @@ async fn execute_split_link(
                 .await?
         };
         if linked.output.status.success() {
-            pool.spawn_blocking(move || link.publish(&artifact))
-                .await??;
+            pool.spawn_blocking(move || {
+                NativeLink::join_companions(staged_companions)?;
+                link.publish(&artifact)
+            })
+            .await??;
         }
         generated.output.stdout.append(&mut linked.output.stdout);
         generated.output.stderr.append(&mut linked.output.stderr);
@@ -3697,8 +3855,23 @@ mod tests {
             .successful_result()
             .context("missing fixture result")?;
         for (name, destination) in &plan.destinations {
-            let Artifact::GeneratedTree(tree) = &manifest.outputs[name] else {
-                anyhow::bail!("expected generated fixture tree");
+            let Some(artifact) = manifest.outputs.get(name) else {
+                ensure!(
+                    !plan.spec.outputs[name].required,
+                    "missing required fixture output"
+                );
+                continue;
+            };
+            let tree = match artifact {
+                Artifact::GeneratedTree(tree) => tree,
+                Artifact::File { blob, .. } => {
+                    std::io::copy(
+                        &mut result.open_blob(blob.id)?,
+                        &mut std::fs::File::create(destination)?,
+                    )?;
+                    continue;
+                }
+                _ => anyhow::bail!("unexpected fixture output"),
             };
             let staged = crate::build_runtime::materialize_tree(
                 tree,
@@ -4019,6 +4192,7 @@ mod tests {
         }
         let linked = execute_fixture_plan(&link_plan, store, cwd)?;
         publish_fixture_trees(&link_plan, &linked)?;
+        NativeLink::join_companions(NativeLink::stage_companions(&link_plan))?;
         link.publish(&artifact)?;
         for output in &link.expected {
             let physical = cwd.join(&output.path);

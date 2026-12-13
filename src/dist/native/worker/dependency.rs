@@ -7,8 +7,8 @@ use crate::build_runtime::{
     LinkExecution, LinkExit, LinkReply, LiveLinker, TreeId, TreeLease, execute_with_linker,
     wire::{
         ActionRequest, DependencyDecision, DependencyDemand, DependencyDiscovery,
-        DependencyRequest, DependencyResolution, LinkContinuation, LinkRequest, LinkResponse,
-        RuntimeDependencies,
+        DependencyRequest, DependencyResolution, LinkContinuation, LinkOutputs, LinkRequest,
+        LinkResponse, RuntimeDependencies,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -25,6 +25,8 @@ pub(super) struct DependencyExecution<'a> {
     deadline: Instant,
     root: ExecutionRoot,
     attempt_root: TreeId,
+    outputs: LinkOutputs,
+    attempt_outputs: LinkOutputs,
     leases: Vec<Arc<TreeLease>>,
     requests: Vec<DependencyRequest>,
     reuse_incremental: bool,
@@ -50,6 +52,8 @@ impl<'a> DependencyExecution<'a> {
                 .context("dependency execution deadline overflow")?,
             root: context.spec.root.clone(),
             attempt_root: context.spec.root.id,
+            outputs: LinkOutputs::new(),
+            attempt_outputs: LinkOutputs::new(),
             leases: inputs.to_vec(),
             requests: Vec::new(),
             reuse_incremental: true,
@@ -70,6 +74,7 @@ impl<'a> DependencyExecution<'a> {
                 Box::pin(self.request(&demand)),
             ))?;
         self.root = resolution.root;
+        self.outputs = resolution.outputs;
         if matches!(
             resolution.decision,
             DependencyDecision::Incremental { .. }
@@ -77,6 +82,7 @@ impl<'a> DependencyExecution<'a> {
                 | DependencyDecision::RetryCold
         ) {
             self.attempt_root = self.root.id;
+            self.attempt_outputs = self.outputs.clone();
         }
         self.requests.push(demand.request);
         Ok(resolution.decision)
@@ -84,7 +90,14 @@ impl<'a> DependencyExecution<'a> {
 
     async fn request(&mut self, demand: &DependencyDemand) -> Result<DependencyResolution> {
         let resolution = self.wait_resolution(demand).await?;
-        resolution.validate(demand, &self.root, self.attempt_root)?;
+        resolution.validate(
+            demand,
+            &self.root,
+            self.attempt_root,
+            &self.outputs,
+            &self.attempt_outputs,
+        )?;
+        self.context.spec.with_link_outputs(&resolution.outputs)?;
         if !matches!(
             resolution.decision,
             DependencyDecision::LinkSnapshot(_) | DependencyDecision::EarlyArtifact { .. }
@@ -218,7 +231,7 @@ impl<'a> DependencyExecution<'a> {
             }
         };
         if self.context.spec.runtime_dependencies.observes() {
-            if self.root.id != self.attempt_root {
+            if self.root.id != self.attempt_root || self.outputs != self.attempt_outputs {
                 // A result from two different immutable namespaces can
                 // never be approved. In particular a promoted directory
                 // member must not replace an inode visible to live codegen.
@@ -245,7 +258,7 @@ impl<'a> DependencyExecution<'a> {
                 .context("missing discovery input lease")?
                 .manifest())
         })?;
-        let mut final_spec = self.context.spec.clone();
+        let mut final_spec = self.context.spec.with_link_outputs(&self.outputs)?;
         final_spec.root = self.root;
         final_spec.resolve_dependencies(evidence)?;
         Ok((final_spec.action_request()?, discovery))
@@ -334,6 +347,7 @@ impl<'a> DependencyExecution<'a> {
             self.reuse_incremental = reuse;
         }
         for _ in 0..max_attempts {
+            spec = self.context.spec.with_link_outputs(&self.outputs)?;
             spec.root = self.root.clone();
             let authorized = seed.as_ref().filter(|_| self.reuse_incremental);
             let early =

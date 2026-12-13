@@ -260,6 +260,7 @@ pub(super) struct DirectDriverPlan {
     pub tools: pkg::NativeToolchain,
     pub inputs: MappedTree,
     pub outputs: auxiliary::AuxiliaryOutputs,
+    pub linker_companions: auxiliary::AuxiliaryOutputs,
     pub links: bool,
     pub relative_root: Option<PathBuf>,
     pub independent_output_arguments: Option<Vec<OsString>>,
@@ -279,6 +280,7 @@ pub(super) struct CapturedInputs {
     pub environment: BTreeMap<OsString, OsString>,
     pub trees: Vec<PreparedTree>,
     pub outputs: auxiliary::AuxiliaryOutputs,
+    pub linker_companions: auxiliary::AuxiliaryOutputs,
     pub coordinates: crate::dist::PathLayout,
     pub metadata_projection: bool,
     /// None means some part of this invocation is not a proven ordinary
@@ -684,6 +686,7 @@ impl LinkInputs {
             tools,
             inputs,
             outputs,
+            linker_companions,
             metadata_projection,
             archive_projection,
             environment,
@@ -705,6 +708,7 @@ impl LinkInputs {
             environment,
             trees: vec![tools, inputs],
             outputs,
+            linker_companions,
             coordinates,
             metadata_projection,
             archive_projection,
@@ -1328,7 +1332,13 @@ impl LinkInputs {
             std::mem::take(&mut closure.directories)
                 .into_iter()
                 .chain(std::mem::take(&mut driver.discovery.directories))
-                .chain(std::mem::take(&mut driver.compilation.directories)),
+                .chain(std::mem::take(&mut driver.compilation.directories))
+                .chain(
+                    closure
+                        .outputs
+                        .keys()
+                        .filter_map(|path| path.parent().map(Path::to_owned)),
+                ),
         )?;
         let mut files = std::mem::take(&mut closure.files);
         let snapshots = merge_link_snapshots(
@@ -1436,6 +1446,12 @@ impl LinkInputs {
             generated_paths,
             normalized,
         )?;
+        let mut linker_companions = auxiliary::AuxiliaryOutputs::default();
+        for (path, presence) in &closure.outputs {
+            if closure.primary_output.as_ref() != Some(path) {
+                linker_companions.file(path.clone(), presence.required());
+            }
+        }
         let archive_projection = archive_sources
             .as_ref()
             .map(|sources| inputs.selected_native_files(sources))
@@ -1448,6 +1464,7 @@ impl LinkInputs {
                 closure.outputs,
                 driver.compilation.outputs,
             ),
+            linker_companions,
             links: driver.links,
             relative_root,
             independent_output_arguments,

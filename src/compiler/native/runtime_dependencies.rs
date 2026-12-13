@@ -334,6 +334,117 @@ pub(super) fn link_output_destinations(
     Ok(paths)
 }
 
+/// Map an actual linker companion to its exact logical file and caller
+/// destination. Never interpret a worker-generated directory as a host path.
+pub(super) fn link_companion_destinations(
+    plan: &CompilerPlan,
+    outputs: &super::link_inputs::auxiliary::AuxiliaryOutputs,
+    cwd: &Path,
+) -> Result<BTreeMap<BuildPath, (PathBuf, bool)>> {
+    let root = plan.spec.root.recipe.compose_prepared(&plan.inputs)?;
+    let namespace = manifest_namespace(plan, &root)?;
+    let coordinates = Coordinates(&plan.runtime_coordinates);
+    let mut result = BTreeMap::<BuildPath, (PathBuf, bool)>::new();
+    for (path, output) in &outputs.files {
+        let path = cwd.join(path);
+        let Some(logical) = output_destination(&namespace, &coordinates, &path)? else {
+            anyhow::bail!("invalid linker companion path: {}", path.display());
+        };
+        if logical.within(b"/dev")
+            || logical.within(b"/proc")
+            || plan
+                .runtime_private_roots
+                .iter()
+                .any(|root| logical.within(root.as_bytes()))
+            || plan
+                .spec
+                .scratch
+                .iter()
+                .any(|root| logical.within(root.as_bytes()))
+        {
+            continue;
+        }
+        // Split-link generated trees are delivered to private staging roots.
+        // Capture their named children separately, even if the caller's
+        // corresponding subdirectory does not yet exist.
+        if let Some((tree_name, _)) = plan.spec.outputs.iter().find(|(_, tree)| {
+            tree.kind == crate::build_runtime::OutputKind::GeneratedTree
+                && tree
+                    .generated_file_child(&crate::build_runtime::OutputSpec {
+                        path: logical.clone(),
+                        kind: crate::build_runtime::OutputKind::File,
+                        required: output.required,
+                    })
+                    .is_some()
+        }) {
+            let stage = plan.destinations[tree_name]
+                .parent()
+                .context("missing generated tree staging parent")?
+                .join(crate::build_runtime::wire::link_output_name(&logical));
+            result
+                .entry(logical)
+                .and_modify(|previous| previous.1 |= output.required)
+                .or_insert((stage, output.required));
+            continue;
+        }
+        let parent = host_path(&logical)
+            .parent()
+            .context("missing linker companion parent")?;
+        let name = host_path(&logical)
+            .file_name()
+            .context("missing linker companion filename")?;
+        let mut destinations = BTreeSet::new();
+        for candidate in coordinates.candidates(parent) {
+            match candidate.canonicalize() {
+                Ok(parent) => {
+                    ensure!(
+                        parent.is_dir(),
+                        "linker companion parent is not a directory"
+                    );
+                    destinations.insert(parent.join(name));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).context("resolve linker companion destination"),
+            }
+        }
+        ensure!(
+            destinations.len() <= 1,
+            "ambiguous linker companion destination"
+        );
+        let Some(destination) = destinations.into_iter().next() else {
+            // A companion in a worker-created subdirectory of a generated
+            // tree is delivered by that tree, not by a guessed host path.
+            if plan
+                .spec
+                .outputs
+                .values()
+                .any(|output| output.kind.is_tree() && logical.within(output.path.as_bytes()))
+            {
+                continue;
+            }
+            ensure!(
+                !output.required,
+                "missing caller linker companion parent: {}",
+                path.display()
+            );
+            continue;
+        };
+        match result.entry(logical) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert((destination, output.required));
+            }
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                ensure!(
+                    entry.get().0 == destination,
+                    "conflicting linker companion destinations"
+                );
+                entry.get_mut().1 |= output.required;
+            }
+        }
+    }
+    Ok(result)
+}
+
 /// Prior cold observation revalidated by this origin before seed restoration.
 #[derive(Clone)]
 pub(super) struct RetainedRuntimeProof {

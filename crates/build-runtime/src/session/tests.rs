@@ -4435,6 +4435,7 @@ async fn observed_early_artifacts_require_their_exact_runtime_prefix() -> Result
                 sequence: 0,
                 resolution: DependencyResolution {
                     root: request.root.clone(),
+                    outputs: BTreeMap::new(),
                     decision: DependencyDecision::EarlyArtifact { approved },
                 },
                 manifests: BTreeMap::new(),
@@ -4567,13 +4568,21 @@ fn runtime_cold_retry_requires_a_retained_incremental_session() -> Result<()> {
     };
     let resolution = DependencyResolution {
         root: root.clone(),
+        outputs: BTreeMap::new(),
         decision: DependencyDecision::RetryCold,
     };
-    resolution.validate(&demand(receipt.clone()), &root, root.id)?;
+    resolution.validate(
+        &demand(receipt.clone()),
+        &root,
+        root.id,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    )?;
     let guard = receipt.incremental_guard.context("missing proof")?;
     for (proof, valid) in [(guard, true), (ContentId::of(b"different proof"), false)] {
         let approval = DependencyResolution {
             root: root.clone(),
+            outputs: BTreeMap::new(),
             decision: DependencyDecision::Verified {
                 evidence: ContentId::of(b"verified result"),
                 incremental_guard: proof,
@@ -4581,7 +4590,13 @@ fn runtime_cold_retry_requires_a_retained_incremental_session() -> Result<()> {
         };
         assert_eq!(
             approval
-                .validate(&demand(receipt.clone()), &root, root.id)
+                .validate(
+                    &demand(receipt.clone()),
+                    &root,
+                    root.id,
+                    &BTreeMap::new(),
+                    &BTreeMap::new()
+                )
                 .is_ok(),
             valid
         );
@@ -4589,7 +4604,13 @@ fn runtime_cold_retry_requires_a_retained_incremental_session() -> Result<()> {
     receipt.incremental_guard = None;
     assert!(
         resolution
-            .validate(&demand(receipt), &root, root.id)
+            .validate(
+                &demand(receipt),
+                &root,
+                root.id,
+                &BTreeMap::new(),
+                &BTreeMap::new()
+            )
             .is_err()
     );
     Ok(())
@@ -4680,6 +4701,7 @@ fn runtime_incremental_preflight_authorizes_only_matching_seed() -> Result<()> {
                     sequence,
                     resolution: DependencyResolution {
                         root: initial.root.clone(),
+                        outputs: BTreeMap::new(),
                         decision,
                     },
                     manifests: BTreeMap::new(),
@@ -4838,6 +4860,7 @@ fn runtime_refinement_releases_removed_tree_authority() -> Result<()> {
                 sequence,
                 resolution: DependencyResolution {
                     root: root.clone(),
+                    outputs: BTreeMap::new(),
                     decision,
                 },
                 manifests,
@@ -5033,6 +5056,7 @@ fn dependency_publication(observed: bool) -> Result<()> {
     let probes = std::collections::BTreeSet::from([response_probe.clone(), object_probe.clone()]);
     let snapshot_decision = DependencyResolution {
         root: initial.root.clone(),
+        outputs: BTreeMap::new(),
         decision: DependencyDecision::LinkSnapshot(probes),
     };
     service.dependency_supply(
@@ -5158,6 +5182,7 @@ fn dependency_publication(observed: bool) -> Result<()> {
     };
     let resolution = DependencyResolution {
         root: root.clone(),
+        outputs: BTreeMap::new(),
         decision: DependencyDecision::Link(Box::new(CommandSpec {
             argv0: None,
             executable: BuildPath::new(b"/cc".to_vec())?,
@@ -5332,6 +5357,7 @@ fn approve_runtime_attempt(
             sequence,
             resolution: DependencyResolution {
                 root: root.clone(),
+                outputs: BTreeMap::new(),
                 decision,
             },
             manifests: BTreeMap::new(),

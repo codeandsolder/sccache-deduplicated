@@ -7149,6 +7149,97 @@ fn verify_kbuild_sibling_link_roots(fixture: &DirectCompilerFixture<'_>) -> Resu
     )
 }
 
+/// The actual linker selects these outputs, not rustc's file-names query.
+/// Exercise both the staged and live linker, and restore every file from
+/// the same verified action after deletion.
+fn native_rust_linker_companion_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    for (mode, bootstrap) in [("split", "1"), ("whole", "-1")] {
+        let cwd = fixture.cwd.join(mode);
+        fs::create_dir_all(cwd.join("outputs"))?;
+        fs::create_dir_all(cwd.join("companions"))?;
+        fs::write(cwd.join("companions/unrelated"), b"keep this file")?;
+        fs::write(
+            cwd.join("main.rs"),
+            b"fn main() { println!(\"linker companion\"); }",
+        )?;
+        let args = [
+            "--edition=2024",
+            "--crate-name=aux_test",
+            "--emit=link",
+            "-Copt-level=2",
+            "-Clinker=/usr/bin/clang",
+            "-Clink-arg=-fuse-ld=lld",
+            "-Clink-arg=-Wl,-Map=companions/program.map",
+            "-Clink-arg=-Wl,--reproduce=companions/program.tar",
+            "-Clink-arg=-Wl,--why-extract=outputs/extract.txt",
+            "-o",
+            "outputs/program",
+            "main.rs",
+        ];
+        let run = || {
+            fixture.run_configured(&fixture.rustc, &args, None, |command| {
+                command.current_dir(&cwd).env("RUSTC_BOOTSTRAP", bootstrap);
+            })
+        };
+        let result = run()?;
+        let (key, origin) = action_report(&result)?;
+        assert_eq!(origin, "worker", "{mode}");
+        let names = [
+            "outputs/program",
+            "companions/program.map",
+            "companions/program.tar",
+            "outputs/extract.txt",
+        ];
+        let originals = names
+            .iter()
+            .map(|name| fs::read(cwd.join(name)))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        assert!(originals[0].starts_with(b"\x7fELF"));
+        assert!(
+            originals[1]
+                .windows(b"main".len())
+                .any(|bytes| bytes == b"main")
+        );
+        assert!(
+            originals[2]
+                .windows(b"ustar".len())
+                .any(|bytes| bytes == b"ustar")
+        );
+        assert!(originals[3].starts_with(b"reference"));
+        let executed = Command::new(cwd.join("outputs/program")).output()?;
+        assert!(executed.status.success());
+        assert_eq!(executed.stdout, b"linker companion\n");
+        for name in names {
+            fs::remove_file(cwd.join(name))?;
+        }
+        let before = fixture.service.stats()?;
+        let result = run()?;
+        let (restored, origin) = action_report(&result)?;
+        assert_eq!((restored, origin.as_str()), (key, "hit"), "{mode}");
+        for (name, expected) in names.into_iter().zip(originals) {
+            assert_eq!(fs::read(cwd.join(name))?, expected, "{mode}: {name}");
+        }
+        let after = fixture.service.stats()?;
+        assert_eq!(after.dist_errors, 0);
+        assert_eq!(after.dist_compiles, before.dist_compiles);
+        assert_eq!(
+            fs::read(cwd.join("companions/unrelated"))?,
+            b"keep this file"
+        );
+        assert_eq!(fs::read_dir(cwd.join("companions"))?.count(), 3);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang, LLD, managed nightly and native distributed test fleet"]
+fn native_rust_linker_companions() -> Result<()> {
+    direct_compiler_stages(&[(
+        "Rust linker-selected companion delivery and replay",
+        native_rust_linker_companion_contract,
+    )])
+}
+
 /// Rust's UEFI target uses the COFF flavor of rust-lld even on a Linux host.
 fn native_rust_uefi_coff_link_and_replay(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
     let cwd = fixture.cwd;

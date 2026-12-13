@@ -4,7 +4,7 @@ use super::{
     Result, ResultManifest, Serialize, TreeId, TreeManifest, ensure,
 };
 use crate::{
-    Artifact, BuildPath, CommandSpec, TreeEntry, TreePath,
+    Artifact, BuildPath, CommandSpec, OutputKind, OutputSpec, TreeEntry, TreePath,
     runtime_receipt::{ObservedPath, RuntimeReceipt},
     spec::{validate_arguments, validate_environment_entry},
 };
@@ -549,10 +549,36 @@ pub enum DependencyDecision {
     },
 }
 
+/// The complete additional file contract approved by the origin for the
+/// live linker. Physical delivery paths never cross the worker boundary.
+pub type LinkOutputs = BTreeMap<String, OutputSpec>;
+
+/// Stable name for an independently captured linker companion.
+#[must_use]
+pub fn link_output_name(path: &BuildPath) -> String {
+    format!("link-companion-{}", ContentId::of(path.as_bytes()).to_hex())
+}
+
+pub(crate) fn validate_link_outputs(outputs: &LinkOutputs) -> Result<()> {
+    for (name, output) in outputs {
+        output.path.validate()?;
+        ensure!(
+            name == &link_output_name(&output.path)
+                && output.kind == OutputKind::File
+                && output.path.as_bytes() != b"/"
+                && !output.path.within(b"/dev")
+                && !output.path.within(b"/proc"),
+            "invalid live linker output contract"
+        );
+    }
+    Ok(())
+}
+
 /// Root recipe with the origin's authenticated decision.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DependencyResolution {
     pub root: ExecutionRoot,
+    pub outputs: LinkOutputs,
     pub decision: DependencyDecision,
 }
 
@@ -580,18 +606,24 @@ impl DependencyResolution {
         demand: &DependencyDemand,
         previous: &ExecutionRoot,
         attempt_root: TreeId,
+        previous_outputs: &LinkOutputs,
+        attempt_outputs: &LinkOutputs,
     ) -> Result<()> {
         self.root.recipe.validate()?;
+        validate_link_outputs(&self.outputs)?;
+        let same_outputs = &self.outputs == previous_outputs;
+        let stable_attempt = &self.outputs == attempt_outputs;
         ensure!(
             self.root.recipe.directories == previous.recipe.directories,
             "dependency root changes directory metadata"
         );
         match (&demand.request, &self.decision) {
-            (DependencyRequest::Incremental(_), DependencyDecision::Incremental { .. }) => {
+            (DependencyRequest::Incremental(_), DependencyDecision::Incremental { reuse }) => {
                 ensure!(
                     demand.sequence == 0
                         && previous.id == attempt_root
-                        && self.preserves_immutable_inputs(previous),
+                        && self.preserves_immutable_inputs(previous)
+                        && (*reuse || same_outputs),
                     "incremental preflight replaces a non-runtime input"
                 );
             }
@@ -604,8 +636,8 @@ impl DependencyResolution {
                     probe.validate()?;
                 }
                 ensure!(
-                    &self.root == previous,
-                    "response snapshot changes immutable root"
+                    &self.root == previous && same_outputs,
+                    "response snapshot changes execution contract"
                 );
             }
             (
@@ -625,6 +657,14 @@ impl DependencyResolution {
                         "late linker input is not a root extension"
                     );
                 }
+                ensure!(
+                    previous_outputs.iter().all(|(name, old)| {
+                        self.outputs.get(name).is_some_and(|new| {
+                            new.path == old.path && (!old.required || new.required)
+                        })
+                    }),
+                    "live linker cannot remove or weaken an active output"
+                );
                 command.validate()?;
                 ensure!(
                     command.stdin.is_none()
@@ -638,7 +678,9 @@ impl DependencyResolution {
                 DependencyDecision::EarlyArtifact { approved },
             ) => {
                 ensure!(
-                    &self.root == previous && (!approved || previous.id == attempt_root),
+                    &self.root == previous
+                        && same_outputs
+                        && (!approved || (previous.id == attempt_root && stable_attempt)),
                     "early approval requires an unchanged attempt namespace"
                 );
             }
@@ -648,15 +690,17 @@ impl DependencyResolution {
                     "runtime retry replaces a non-runtime input"
                 );
                 ensure!(
-                    self.root.id != attempt_root,
-                    "runtime retry must change the attempt's immutable input closure"
+                    self.root.id != attempt_root || !stable_attempt,
+                    "runtime retry must change the attempt contract"
                 );
             }
             (DependencyRequest::Runtime(receipt), DependencyDecision::RetryCold) => {
                 ensure!(
                     receipt.incremental_guard.is_some()
                         && &self.root == previous
-                        && self.root.id == attempt_root,
+                        && self.root.id == attempt_root
+                        && same_outputs
+                        && stable_attempt,
                     "cold retry requires a restored session and an unchanged attempt root"
                 );
             }
@@ -667,7 +711,10 @@ impl DependencyResolution {
                 },
             ) => {
                 ensure!(
-                    &self.root == previous && self.root.id == attempt_root,
+                    &self.root == previous
+                        && self.root.id == attempt_root
+                        && same_outputs
+                        && stable_attempt,
                     "runtime approval requires one unchanged immutable attempt root"
                 );
                 ensure!(

@@ -2669,6 +2669,12 @@ impl Capture {
         };
         // Validate immutable inputs before normalizing generated metadata.
         generated.normalize_generated_metadata();
+        if kind == OutputKind::GeneratedTree {
+            generated
+                .entries
+                .retain(|path, _| !named.contains_key(path.as_bytes()));
+            generated.validate()?;
+        }
         if kind == OutputKind::GeneratedFiles {
             generated.entries.retain(|path, entry| {
                 let bytes = path.as_bytes();

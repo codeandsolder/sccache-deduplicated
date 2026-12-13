@@ -16,12 +16,13 @@ use crate::{
 mod dependency;
 #[cfg(all(unix, feature = "store"))]
 pub(crate) use dependency::DependencySequence;
+pub(crate) use dependency::validate_link_outputs;
 pub use dependency::{
     DEPENDENCY_DISCOVERY_OUTPUT, DependencyDecision, DependencyDemand, DependencyDiscovery,
     DependencyLimits, DependencyRequest, DependencyResolution, DependencySupply,
-    EarlyArtifactProof, IncrementalProof, LinkContinuation, LinkProbe, LinkProbeKind,
+    EarlyArtifactProof, IncrementalProof, LinkContinuation, LinkOutputs, LinkProbe, LinkProbeKind,
     LinkProbeOutcome, LinkRequest, LinkResponse, LinkResponseSnapshot, RuntimeDependencies,
-    RuntimeReplay, RuntimeSeed,
+    RuntimeReplay, RuntimeSeed, link_output_name,
 };
 
 /// Correlation only; never included in an action fingerprint or execution spec.
@@ -334,6 +335,65 @@ pub struct ActionRequest {
 }
 
 impl ActionRequest {
+    /// Apply the authenticated additional linker output contract to the
+    /// scheduler's compact declaration, using the same output components
+    /// as the worker's full execution specification.
+    pub(crate) fn replace_link_outputs(
+        &mut self,
+        previous: &LinkOutputs,
+        next: &LinkOutputs,
+    ) -> Result<()> {
+        if previous == next {
+            return Ok(());
+        }
+        ensure!(
+            self.late_link.is_some()
+                && self.runtime_dependencies.observes()
+                && self.result_fingerprint.is_none(),
+            "dynamic linker outputs require observed exact execution"
+        );
+        dependency::validate_link_outputs(next)?;
+        for (name, output) in previous {
+            let declarations = if output.required {
+                &mut self.required_outputs
+            } else {
+                &mut self.optional_outputs
+            };
+            ensure!(
+                declarations.remove(name) == Some(output.kind),
+                "missing previous linker output"
+            );
+            ensure!(
+                self.fingerprint
+                    .components
+                    .remove(&format!("output/path/{name}"))
+                    == Some(ContentId::of(output.path.as_bytes())),
+                "missing previous linker output identity"
+            );
+        }
+        for (name, output) in next {
+            let component = ContentId::of(output.path.as_bytes());
+            ensure!(
+                !self.required_outputs.contains_key(name)
+                    && !self.optional_outputs.contains_key(name)
+                    && !self.fingerprint.components.iter().any(|(key, value)| {
+                        key.starts_with("output/path/") && *value == component
+                    }),
+                "linker output overlaps an existing declaration"
+            );
+            let declarations = if output.required {
+                &mut self.required_outputs
+            } else {
+                &mut self.optional_outputs
+            };
+            declarations.insert(name.clone(), output.kind);
+            self.fingerprint
+                .components
+                .insert(format!("output/path/{name}"), component);
+        }
+        Ok(())
+    }
+
     /// Exact declaration identity, distinct from its potentially normalized result key.
     /// # Errors
     /// The request could not be serialized.
@@ -394,7 +454,7 @@ impl ActionRequest {
                     .components
                     .insert(
                         "native/link-discovery".into(),
-                        ContentId(typed_digest(b"native-link-discovery-v3\0", continuation)?),
+                        ContentId(typed_digest(b"native-link-discovery-v4\0", continuation)?),
                     )
                     .is_none(),
                 "reserved linker discovery component"
