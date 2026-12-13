@@ -1291,7 +1291,8 @@ pub(super) fn trace_source_preprocessing(
     cwd: &Path,
     environment: &[(OsString, OsString)],
     stdin: Option<&[u8]>,
-    proof: (
+    (key_clock, phase, proof): (
+        bool,
         crate::server::activity::IntervalKind,
         Option<&super::source_preprocessing::Policy>,
     ),
@@ -1300,7 +1301,10 @@ pub(super) fn trace_source_preprocessing(
     super::discovery::DiscoveryPaths,
     SourceQuery,
 )> {
-    let environment = environment.iter().cloned().collect();
+    let mut environment: std::collections::BTreeMap<_, _> = environment.iter().cloned().collect();
+    if key_clock {
+        environment.insert("SOURCE_DATE_EPOCH".into(), "0".into());
+    }
     let private = tempfile::Builder::new()
         .prefix("sccache-source-replay-")
         .tempdir()?;
@@ -1359,11 +1363,11 @@ pub(super) fn trace_source_preprocessing(
             private: private.path(),
             excluded: &excluded,
             stdin,
-            phase: proof.0,
+            phase,
             depfile,
         }
         .run(if query == SourceQuery::Preprocessor {
-            proof.1
+            proof
         } else {
             None
         })?;
@@ -1386,7 +1390,18 @@ pub(super) fn trace_source_preprocessing(
         }
     }
     let output = result.ok_or_else(|| anyhow!("missing source query result"))?;
-    let mut paths = observed;
+    finalize_source_paths(&mut observed, parsed_args, cwd)?;
+    Ok((output, observed, query))
+}
+
+/// Exclude caller outputs and retain the original input even for empty
+/// preprocessing streams. The same closure feeds source replay packaging.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+fn finalize_source_paths(
+    paths: &mut super::discovery::DiscoveryPaths,
+    parsed_args: &ParsedArguments,
+    cwd: &Path,
+) -> Result<()> {
     for output in parsed_args.outputs.values() {
         paths.files.remove(&cwd.join(&output.path));
     }
@@ -1396,7 +1411,7 @@ pub(super) fn trace_source_preprocessing(
             paths.files.insert(input);
         }
     }
-    Ok((output, paths, query))
+    Ok(())
 }
 
 pub async fn preprocess<F, T>(
@@ -1572,6 +1587,7 @@ mod test {
     use fs::File;
     use fs_err as fs;
     use itertools::assert_equal;
+
     use std::io::Write;
 
     use super::*;

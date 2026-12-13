@@ -3274,7 +3274,7 @@ fn query_on_tracer(
 ) -> Result<(Output, DiscoveryPaths)> {
     control.check()?;
     let monitor = QueryMonitor::new()?;
-    crate::process_capture::prepare_stdin(&mut command, stdin, Some(private))?;
+    crate::process_capture::prepare_stdin(&mut command, stdin, Some(private), mode.normalizes())?;
     let private = private.canonicalize()?;
     let mut observations = query_observations(&command, &private, excluded, mode)?;
     observations.projected_metadata = projected_metadata;
@@ -3944,6 +3944,51 @@ fn normalized_metadata_is_observed_by_gcc_and_child_processes() -> Result<()> {
     )?;
     assert_eq!(output.stdout, b"456\n");
     assert!(!observed.files.contains(&source));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires GCC, Clang and Linux ptrace"]
+fn normalized_stdin_clock_uses_immutable_source_timestamp() -> Result<()> {
+    let private = tempfile::tempdir()?;
+    let stdin = b"__DATE__ __TIME__ __TIMESTAMP__\n";
+    for (compiler, stamp) in [
+        ("/usr/bin/gcc", "Mon Jul 24 01:21:28 2006"),
+        ("/usr/bin/clang", "Thu Jan  1 00:00:00 1970"),
+    ] {
+        if !Path::new(compiler).is_file() {
+            continue;
+        }
+        let mut command = Command::new(compiler);
+        command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("LC_ALL", "C")
+            .env("TZ", "UTC")
+            .env("SOURCE_DATE_EPOCH", "0")
+            .args(["-E", "-P", "-Werror", "-x", "c", "-"]);
+        let (output, _) = test_query(
+            command,
+            private.path(),
+            &BTreeSet::new(),
+            Some(stdin),
+            DiscoveryMode::NormalizeAndObserve,
+        )?;
+        assert!(output.status.success(), "{output:?}");
+        let result = String::from_utf8(output.stdout)?;
+        assert!(result.contains("Jan  1 1970"), "{result}");
+        assert!(result.contains("00:00:00"), "{result}");
+        // Clang's ctime formatting uses a single blank before Jan's day
+        // on some versions. Compare the actual fields instead of spacing.
+        assert!(
+            result
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .contains(&stamp.split_whitespace().collect::<Vec<_>>().join(" ")),
+            "{result}"
+        );
+    }
     Ok(())
 }
 

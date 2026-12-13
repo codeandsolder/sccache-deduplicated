@@ -43,9 +43,10 @@ operation, not a distinct result identity.
 
 Do not hash native debug compilation directories, directory spellings in line
 markers, debug/file/macro prefix-map operands, or independent output destinations.
-Actual expanded string literals remain inputs, including date/time macro
-expansions from `SOURCE_DATE_EPOCH`. That setting is not a separate result
-fingerprint for ordinary preprocessed C and is not passed to its worker. Ordinary single-object outputs
+Actual expanded string literals remain inputs except compiler-provided clock
+macros in native GCC/Clang source-key preprocessing. `SOURCE_DATE_EPOCH` is
+execution-only for those source-replay actions; real compilation retains the
+caller setting and a hit retains the original artifact timestamps. Ordinary single-object outputs
 use the same execution destination. Multi-artifact output relationships and
 runtime profiling destinations remain meaningful inputs. Source-replay builds
 also retain the original source bytes required for macro-spelling and comment
