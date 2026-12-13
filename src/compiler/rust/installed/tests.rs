@@ -460,7 +460,10 @@ fn installed_rust_tree_real_toolchain_benchmark() -> Result<()> {
         anyhow::ensure!(output.status.success(), "rustc query failed");
         Ok(String::from_utf8(output.stdout)?.trim().to_owned())
     };
-    let sysroot = PathBuf::from(rustc(&["--print", "sysroot"])?);
+    use crate::build_runtime::{InstallationMount, NativeStore};
+    use crate::server::shared::installations::{Installations, VerifiedRoot};
+
+    let sysroot = PathBuf::from(rustc(&["--print", "sysroot"])?).canonicalize()?;
     let version = rustc(&["-vV"])?;
     let host = version
         .lines()
@@ -479,17 +482,28 @@ fn installed_rust_tree_real_toolchain_benchmark() -> Result<()> {
         })
         .collect::<Vec<_>>();
     cross.sort();
-    targets.extend(cross.into_iter().take(1));
+    targets.extend(cross.iter().take(1).cloned());
     anyhow::ensure!(
         targets.len() > 1,
         "install at least one cross target for the qualification benchmark"
     );
     let temp = tempfile::tempdir()?;
-    let store = crate::build_runtime::NativeStore::open(&temp.path().join("store"))?;
-    let (transport, thread) = test_transport(
-        ContentId::of(b"real-installed-tree"),
-        Arc::new(ProbeStore::with_store(Some(store))),
-    )?;
+    let store = NativeStore::open(&temp.path().join("store"))?;
+    let mounted_root = temp.path().canonicalize()?.join("managed-installation");
+    fs::create_dir(&mounted_root)?;
+    let provisioning = Instant::now();
+    let lease = store.capture_tree(&sysroot)?;
+    let mount = InstallationMount::new(lease, &mounted_root, false)?;
+    let installed_targets = std::iter::once(host.to_owned()).chain(cross).collect();
+    let probes = Arc::new(
+        ProbeStore::with_store(Some(store))
+            .with_installations(Installations::fixture(mount, installed_targets)?),
+    );
+    eprintln!(
+        "installed-toolchain benchmark: mounted generation provisioned in {:?}",
+        provisioning.elapsed()
+    );
+    let (transport, thread) = test_transport(ContentId::of(b"real-installed-tree"), probes)?;
     let descriptor_count = Arc::new(AtomicUsize::new(0));
     let provider = transport.digest_provider();
     let cache = || {
@@ -502,7 +516,7 @@ fn installed_rust_tree_real_toolchain_benchmark() -> Result<()> {
             }),
         ))
     };
-    let memo = ProbeMemo::shared(transport);
+    let memo = ProbeMemo::shared(transport.clone());
     for target in targets {
         let packager = || {
             let mut packager =
@@ -574,9 +588,70 @@ fn installed_rust_tree_real_toolchain_benchmark() -> Result<()> {
             cold_manifest.entries.len(),
             warm_library / 20
         );
+
+        // A private executor obtains a fresh generation proof on each
+        // request. Count the complete toolchain closure, not just the
+        // metadata selection after an already-decoded proof.
+        let mut managed_times = Vec::new();
+        let mut managed_library = Duration::ZERO;
+        let mut managed_library_descriptors = 0;
+        for _ in 0..20 {
+            let start = Instant::now();
+            let descriptor = std::fs::File::open(&mounted_root)?;
+            let proof = transport
+                .installation(&descriptor)?
+                .context("missing real installation proof")?;
+            let root = VerifiedRoot::new(mounted_root.clone(), descriptor, proof)?;
+            let mut packager = fixture_rust_toolchain(
+                &mounted_root,
+                host,
+                &target,
+                mounted_root.join("bin/rustc"),
+            );
+            packager.virtual_source_locations = true;
+            let digests = cache();
+            let before = descriptor_count.load(Ordering::Relaxed);
+            let mut installed = packager.managed_libraries(scope, None, &root, |mapping| {
+                mapping.prepare_with_cache(&digests, None)
+            })?;
+            managed_library_descriptors += descriptor_count.load(Ordering::Relaxed) - before;
+            managed_library += start.elapsed();
+            let runtime = packager
+                .runtime_builder(scope, None, None, None)?
+                .into_native_toolchain_with(|file, mapping, destination| {
+                    root.add_reference(file, mapping, destination)
+                })?
+                .mapping
+                .prepare_with_cache(&digests, None)?;
+            root.validate()?;
+            for tree in &installed {
+                tree.validate_installation_overlap(&runtime)?;
+            }
+            installed.push(runtime);
+            let composed = compose(&installed, true)?;
+            managed_times.push(start.elapsed());
+            assert_eq!(
+                composed, cold_manifest,
+                "managed toolchain changed the selected closure"
+            );
+        }
+        let managed_descriptors = descriptor_count.swap(0, Ordering::Relaxed) / managed_times.len();
+        managed_times.sort_unstable();
+        let managed_mean = managed_times.iter().sum::<Duration>() / 20;
+        let p95 = managed_times[18];
+        eprintln!(
+            "managed-installation benchmark: target={target} mean={managed_mean:?} p95={p95:?} warm_libraries={:?} warm_descriptors={managed_descriptors} warm_library_descriptors={}",
+            managed_library / 20,
+            managed_library_descriptors / 20,
+        );
+        assert_eq!(
+            managed_library_descriptors, 0,
+            "ordinary managed installation libraries performed digest descriptor IPC"
+        );
     }
     drop(memo);
     drop(provider);
+    drop(transport);
     thread.join().expect("benchmark broker panicked")?;
     Ok(())
 }
