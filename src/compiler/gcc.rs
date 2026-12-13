@@ -1100,6 +1100,12 @@ fn module_artifact_descriptor(
     }
 }
 
+/// A GCC header unit enables modules without a separate -fmodules option.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) fn module_header_option(bytes: &[u8]) -> bool {
+    bytes == b"-fmodule-header" || bytes.starts_with(b"-fmodule-header=")
+}
+
 /// Named modules can produce an implicit CMI even with ordinary C++ source
 /// syntax. The single-object parser cannot describe that output.
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -1108,11 +1114,11 @@ pub(super) fn requires_module_driver(arguments: &[OsString]) -> bool {
         .with_double_dashes()
         .any(|arg| {
             arg.is_ok_and(|arg| {
-                !matches!(arg, Argument::Raw(_))
-                    && matches!(
-                        arg.flag_or_raw().as_encoded_bytes(),
-                        b"-fmodules" | b"-fmodules-ts" | b"-fmodule-only"
-                    )
+                !matches!(arg, Argument::Raw(_)) && {
+                    let bytes = arg.flag_or_raw().as_encoded_bytes();
+                    matches!(bytes, b"-fmodules" | b"-fmodules-ts" | b"-fmodule-only")
+                        || module_header_option(bytes)
+                }
             })
         })
 }
@@ -1126,6 +1132,9 @@ fn gcc_module_driver_respects_typed_operands() {
     assert!(requires(&["-c", "unit.cpp", "-fmodules-ts"]));
     assert!(requires(&["-c", "unit.cpp", "-fmodules"]));
     assert!(requires(&["-c", "unit.cpp", "-fmodule-only"]));
+    assert!(requires(&["-c", "header.h", "-fmodule-header"]));
+    assert!(requires(&["-c", "header.h", "-fmodule-header=user"]));
+    assert!(!requires(&["-c", "unit.cpp", "-o", "-fmodule-header"]));
     assert!(!requires(&["-c", "unit.cpp", "-o", "-fmodules"]));
     assert!(!requires(&["-c", "--", "-fmodules-ts"]));
 }

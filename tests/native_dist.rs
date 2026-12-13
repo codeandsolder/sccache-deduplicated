@@ -6930,6 +6930,135 @@ fn native_gcc_module_coordinates(fixture: &DirectCompilerFixture<'_>) -> Result<
     native_gcc_module_literal_coordinates(fixture)
 }
 
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC C++20 modules and native distributed test fleet"]
+fn native_staged_gcc_header_unit_coordinates() -> Result<()> {
+    direct_compiler_stages_with_inputs(
+        FixtureInputs::DiscoveredOnDemand,
+        &[("GCC header unit imports", native_gcc_module_header_units)],
+    )
+}
+
+fn native_gcc_module_header_units(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let compiler = Path::new("/usr/bin/g++");
+    let roots = [
+        fixture.cwd.join("header-units/first"),
+        fixture.cwd.join("header-units/other/deep/second"),
+    ];
+    let header = "gcm.cache/,/value.h.gcm";
+    let header_args = [
+        "-std=c++20",
+        "-fmodule-header",
+        "-x",
+        "c++-header",
+        "-c",
+        "value.h",
+        "-o",
+        "unwritten.o",
+        "-MD",
+        "-MF",
+        "value.d",
+    ];
+    let module_args = [
+        "-std=c++20",
+        "-fmodules-ts",
+        "-c",
+        "module.cpp",
+        "-o",
+        "module.o",
+    ];
+    let run = |root: &Path, args: &[&str], refresh| {
+        fixture.run_configured(compiler, args, None, |command| {
+            command.current_dir(root);
+            if refresh {
+                command.env("SCCACHE_RECACHE", "1");
+            }
+        })
+    };
+    for root in &roots {
+        fs::create_dir_all(root)?;
+        fs::write(
+            root.join("value.h"),
+            "inline constexpr int header_value(){return 42;}\n",
+        )?;
+        fs::write(
+            root.join("module.cpp"),
+            "export module header_user;\nimport \"value.h\";\nexport int result(){return header_value();}\n",
+        )?;
+        fs::write(
+            root.join("main.cpp"),
+            "import header_user;\nint main(){return result();}\n",
+        )?;
+    }
+    let mut keys = Vec::new();
+    for (args, outputs) in [
+        (header_args.as_slice(), &[header, "value.d"][..]),
+        (
+            module_args.as_slice(),
+            &["gcm.cache/header_user.gcm", "module.o"][..],
+        ),
+    ] {
+        let (key, origin) = action_report(&run(&roots[0], args, false)?)?;
+        assert_eq!(origin, "worker");
+        for refresh in [false, true] {
+            fixture.verify_action(
+                &run(&roots[1], args, refresh)?,
+                (&key, if refresh { "worker" } else { "hit" }),
+            )?;
+            for output in outputs {
+                assert_eq!(
+                    fs::read(roots[0].join(output))?,
+                    fs::read(roots[1].join(output))?,
+                    "{output}",
+                );
+            }
+        }
+        keys.push(key);
+    }
+    assert!(roots.iter().all(|root| !root.join("unwritten.o").exists()));
+    assert!(fs::read_to_string(roots[1].join("value.d"))?.contains(header));
+    verify_gcc_header_unit_program(fixture, &roots[1], 42)?;
+    fs::write(
+        roots[1].join("value.h"),
+        "inline constexpr int header_value(){return 43;}\n",
+    )?;
+    for (args, key) in [
+        (header_args.as_slice(), &keys[0]),
+        (module_args.as_slice(), &keys[1]),
+    ] {
+        assert_ne!(&action_report(&run(&roots[1], args, false)?)?.0, key);
+    }
+    verify_gcc_header_unit_program(fixture, &roots[1], 43)
+}
+
+fn verify_gcc_header_unit_program(
+    fixture: &DirectCompilerFixture<'_>,
+    root: &Path,
+    expected: i32,
+) -> Result<()> {
+    let compiler = Path::new("/usr/bin/g++");
+    for args in [
+        &[
+            "-std=c++20",
+            "-fmodules-ts",
+            "-c",
+            "main.cpp",
+            "-o",
+            "main.o",
+        ][..],
+        &["module.o", "main.o", "-o", "program"][..],
+    ] {
+        fixture.run_configured(compiler, args, None, |command| {
+            command.current_dir(root);
+        })?;
+    }
+    assert_eq!(
+        Command::new(root.join("program")).status()?.code(),
+        Some(expected)
+    );
+    Ok(())
+}
+
 struct GccModuleChain {
     custom_mapper: bool,
     structured: bool,

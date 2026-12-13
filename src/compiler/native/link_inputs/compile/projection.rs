@@ -103,6 +103,7 @@ pub(super) fn module_coordinate_contract(arg: &OsStr) -> bool {
     let bytes = arg.as_encoded_bytes();
     ast_or_invocation_contract(arg)
         && !matches!(bytes, b"-fmodules" | b"-fmodules-ts")
+        && !crate::compiler::gcc::module_header_option(bytes)
         && !bytes.starts_with(b"-fmodule-mapper=")
 }
 

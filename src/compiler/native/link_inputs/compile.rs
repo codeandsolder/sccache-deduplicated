@@ -107,8 +107,9 @@ fn output_paths(program: &Path, args: &[OsString]) -> Result<Vec<PathBuf>> {
     let gcc = gcc_frontend(program);
     let clang = args.first().is_some_and(|arg| arg == "-cc1");
     let module_only = gcc
-        && gcc_modules::frontend_options(args)
-            .any(|arg| arg == "-fmodule-only" || arg == "-fsyntax-only");
+        && (gcc_modules::header_unit(args)
+            || gcc_modules::frontend_options(args)
+                .any(|arg| arg == "-fmodule-only" || arg == "-fsyntax-only"));
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.to_str() {

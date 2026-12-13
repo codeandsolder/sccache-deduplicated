@@ -57,10 +57,18 @@ pub(super) fn modules_enabled(args: &[OsString]) -> bool {
         .filter_map(|arg| match arg.as_bytes() {
             b"-fmodules" | b"-fmodules-ts" => Some(true),
             b"-fno-modules" | b"-fno-modules-ts" => Some(false),
+            bytes if crate::compiler::gcc::module_header_option(bytes) => Some(true),
             _ => None,
         })
         .last()
         .unwrap_or(false)
+}
+
+/// Header-unit producers have no object output, even when cc1 receives -o.
+pub(super) fn header_unit(args: &[OsString]) -> bool {
+    modules_enabled(args)
+        && frontend_options(args)
+            .any(|arg| crate::compiler::gcc::module_header_option(arg.as_bytes()))
 }
 
 /// Only module frontends and their private assembler edges qualify for
@@ -203,12 +211,18 @@ fn cmi_outputs(bytes: &[u8]) -> Result<BTreeSet<PathBuf>> {
     let edge = [b":| ".as_slice(), DEP_TARGET.as_bytes()].concat();
     let mut result = BTreeSet::new();
     for line in bytes.split(|byte| *byte == b'\n') {
-        let Some(path) = line.strip_suffix(edge.as_slice()) else {
-            continue;
-        };
-        let paths = make_words(path)?;
-        ensure!(paths.len() == 1, "invalid GCC CMI destination");
-        result.extend(paths);
+        if let Some(path) = line.strip_suffix(edge.as_slice()) {
+            let paths = make_words(path)?;
+            ensure!(paths.len() == 1, "invalid GCC CMI destination");
+            result.extend(paths);
+        } else if let Some(targets) = line.strip_prefix(DEP_TARGET.as_bytes())
+            && targets.first().is_some_and(u8::is_ascii_whitespace)
+            && let Some(delimiter) = memchr::memmem::find(targets, b": ")
+        {
+            // Header units omit the named-module order-only edge. GCC
+            // declares their selected CMI as an additional primary target.
+            result.extend(make_words(&targets[..delimiter])?);
+        }
     }
     Ok(result)
 }
@@ -281,8 +295,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn header_unit_cmi_is_a_primary_target() -> Result<()> {
+        let dep = b"__sccache_compound_input__ gcm.cache/,/my\\ header.h.gcm: my\\ header.h\n./my\\ header.h.c++-module /my\\ header.h.c++-header-unit: gcm.cache/,/my\\ header.h.gcm\n.PHONY: ./my\\ header.h.c++-module /my\\ header.h.c++-header-unit\n";
+        assert_eq!(
+            cmi_outputs(dep)?,
+            BTreeSet::from([PathBuf::from("gcm.cache/,/my header.h.gcm")])
+        );
+        Ok(())
+    }
+
+    #[test]
     fn compiler_selected_cmi_not_logical_import() -> Result<()> {
-        let dep = b"__sccache_compound_input__ custom/part.gcm: unit.cpp mapper imported.gcm\n__sccache_compound_input__ custom/part.gcm: example.c++-module\nexample:part.c++-module: custom/part.gcm\n.PHONY: example:part.c++-module\ncustom/part\\ file.gcm:| __sccache_compound_input__\nCXX_IMPORTS += example.c++-module\n";
+        let dep = b"__sccache_compound_input__ custom/part\\ file.gcm: unit.cpp mapper imported.gcm\n__sccache_compound_input__ custom/part\\ file.gcm: example.c++-module\nexample:part.c++-module: custom/part\\ file.gcm\n.PHONY: example:part.c++-module\ncustom/part\\ file.gcm:| __sccache_compound_input__\nCXX_IMPORTS += example.c++-module\n";
         assert_eq!(
             cmi_outputs(dep)?,
             BTreeSet::from([PathBuf::from("custom/part file.gcm")])
