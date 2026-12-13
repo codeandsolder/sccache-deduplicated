@@ -5768,6 +5768,10 @@ fn native_staged_metadata_and_leases() -> Result<()> {
             "literal generated Rust input roots",
             native_rust_literal_generated_root_contract,
         ),
+        (
+            "Rust outputs within generated and source roots",
+            native_rust_output_namespace_contract,
+        ),
     ])
 }
 
@@ -7614,6 +7618,76 @@ fn native_rust_external_literal_dependency_contract(
     assert_ne!(changed, key);
     assert_eq!(origin, "worker");
     assert_ne!(bytes, changed_bytes);
+    Ok(())
+}
+
+/// A compiler invoked by a build script may write below `OUT_DIR`, below
+/// its source root, or at a separate caller directory. Output delivery is
+/// independent of the namespace of the read-only compiler inputs.
+fn native_rust_output_namespace_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    for case in ["generated", "source", "literal"] {
+        let compile = |name: &str, value: u32| -> Result<_> {
+            let workspace = fixture.cwd.join(format!("{case}-workspace-{name}"));
+            let lease = fixture.cwd.join(format!("{case}-lease-{name}"));
+            let generated = lease.join("debug/build/probe-owner/out");
+            let output = match case {
+                "generated" => generated.join("nested/probe"),
+                "source" => workspace.join("nested/probe"),
+                _ => fixture.cwd.join("literal-output"),
+            };
+            for directory in [&workspace, &generated, &output] {
+                fs::create_dir_all(directory)?;
+            }
+            fs::write(lease.join("CACHEDIR.TAG"), b"")?;
+            fs::write(
+                workspace.join("probe.rs"),
+                format!("pub const VALUE: u32 = {value}; pub const CASE: &str = {case:?};"),
+            )?;
+            let artifact = output.join("liboutput_namespace_probe.rmeta");
+            let dep_info = output.join("output_namespace_probe.d");
+            for path in [&artifact, &dep_info] {
+                if path.exists() {
+                    fs::remove_file(path)?;
+                }
+            }
+            let result = fixture.run_configured(
+                &fixture.rustc,
+                &[
+                    "--edition=2024",
+                    "--crate-name=output_namespace_probe",
+                    "--crate-type=lib",
+                    "--emit=metadata,dep-info",
+                    "--out-dir",
+                    output.to_str().context("output path")?,
+                    "probe.rs",
+                ],
+                None,
+                |command| {
+                    command
+                        .current_dir(&workspace)
+                        .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
+                        .env("SCCACHE_CANONICAL_BUILD_ROOT", &workspace)
+                        .env("CARGO_TARGET_DIR", &lease)
+                        .env("OUT_DIR", &generated)
+                        .env_remove("CARGO_BUILD_BUILD_DIR");
+                },
+            )?;
+            let deps = fs::read_to_string(dep_info)?;
+            assert!(deps.contains(output.to_str().context("dep-info output path")?));
+            assert!(deps.contains("probe.rs"));
+            Ok((action_report(&result)?, fs::read(artifact)?))
+        };
+        let ((first, origin), bytes) = compile("first", 1)?;
+        assert_eq!(origin, "worker", "{case}");
+        let ((second, origin), restored) = compile("second", 1)?;
+        assert_eq!(origin, "hit", "{case}");
+        assert_eq!(first, second, "{case}");
+        assert_eq!(bytes, restored, "{case}");
+        let ((changed, origin), changed_bytes) = compile("third", 2)?;
+        assert_eq!(origin, "worker", "{case}");
+        assert_ne!(first, changed, "{case}");
+        assert_ne!(bytes, changed_bytes, "{case}");
+    }
     Ok(())
 }
 

@@ -3878,32 +3878,6 @@ where
         {
             canonical_paths = None;
         }
-        if let Some(canonical) = canonical_paths.as_ref() {
-            // The sandbox mounts /build read-only and both output roots writable.
-            // Validate the paths we already know before the dep-info pre-pass so
-            // a bad mapping cannot make that discovery step mutate/fail under a
-            // location that canonical execution could not safely use anyway.
-            let mapped_output =
-                canonical.to_canonical(canonical_output_dir.as_deref().unwrap_or(&output_dir));
-            let writable_output = mapped_output.starts_with(Path::new("/target"))
-                || (canonical.intermediate_root.is_some()
-                    && mapped_output.starts_with(Path::new("/intermediate")));
-            let invalid_known_path = if !canonical.root_is_known(&cwd) {
-                Some(&cwd)
-            } else if !writable_output {
-                Some(&output_dir)
-            } else {
-                None
-            };
-            if let Some(path) = invalid_known_path {
-                warn!(
-                    "canonical Rust path mapping does not safely cover {}; using the physical native path layout",
-                    path.display()
-                );
-                canonical_paths = None;
-            }
-        }
-
         // Validate the original argument set during discovery before removing
         // caller-specific dependency emission and artifact notifications from
         // the actual native compiler action.
@@ -4663,6 +4637,8 @@ where
                     .chain(&archive_lookup_paths)
                     .chain(&archive_members)
                     .chain(&target_json_files)
+                    .chain(std::iter::once(&cwd))
+                    .chain(canonical_output_dir.iter())
                     .map(PathBuf::as_path),
             )
         {
@@ -4688,6 +4664,12 @@ where
                 .chain(archive_lookup_paths.iter())
                 .chain(archive_members.iter())
                 .chain(target_json_files.iter())
+                // Cwd and typed output directories participate in the same
+                // namespace as inputs. The native executor derives writable
+                // mounts from the actual output declarations, not from root
+                // names such as /target or /intermediate.
+                .chain(std::iter::once(&cwd))
+                .chain(canonical_output_dir.iter())
                 // An rmeta can implicitly load a host proc macro through -L
                 // dependency, even when no direct --extern names that macro.
                 // A split layout must cover these search directories too.
@@ -4753,17 +4735,6 @@ where
             debug!(
                 "Rust source observes a relocated environment value; using the physical input layout"
             );
-            canonical_paths = None;
-        }
-
-        // Literal input placements may overlap the output lease, but
-        // the compiler's actual writable output directory must remain in
-        // the independently relocated namespace.
-        if canonical_paths.as_ref().is_some_and(|paths| {
-            let mapped = paths.to_canonical(canonical_output_dir.as_deref().unwrap_or(&output_dir));
-            !(mapped.starts_with("/target")
-                || paths.intermediate_root.is_some() && mapped.starts_with("/intermediate"))
-        }) {
             canonical_paths = None;
         }
 
@@ -11181,9 +11152,8 @@ const _: () = {{
         })
     }
 
-    #[test_case::test_case(true; "unknown_source")]
-    #[test_case::test_case(false; "output_under_read_only_build")]
-    fn test_canonical_layout_falls_back_without_failing(external_dependency: bool) -> Result<()> {
+    #[test]
+    fn test_key_only_layout_preserves_unknown_source() -> Result<()> {
         let f = TestFixture::new();
         f.touch("foo.rs")?;
         let external = tempfile::tempdir()?;
@@ -11195,11 +11165,7 @@ const _: () = {{
             "link,dep-info",
             "foo.rs",
             "--out-dir",
-            if external_dependency {
-                "target/out"
-            } else {
-                "out"
-            },
+            "target/out",
             "--crate-name",
             "foo",
             "--crate-type",
@@ -11213,11 +11179,13 @@ const _: () = {{
             };
 
         let creator = new_creator();
-        let mut dependencies = vec!["foo.rs"];
-        if external_dependency {
-            dependencies.push(external_source.to_str().context("non-UTF-8 temp path")?);
-        }
-        mock_dep_info(&creator, &dependencies);
+        mock_dep_info(
+            &creator,
+            &[
+                "foo.rs",
+                external_source.to_str().context("non-UTF-8 temp path")?,
+            ],
+        );
         mock_file_names(&creator, &["foo.rlib"]);
         let runtime = single_threaded_runtime();
         let pool = runtime.handle().clone();
