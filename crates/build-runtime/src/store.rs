@@ -1001,6 +1001,26 @@ struct EvictionClaim<'a> {
     _mutation: MutexGuard<'a, ()>,
 }
 
+impl EvictionClaim<'_> {
+    fn commit(
+        mut self,
+        write: WriteTransaction,
+        retired: Option<space::UsageRoot>,
+        unreferenced_logical_bytes: u64,
+    ) -> Result<Eviction> {
+        if let Some(root) = retired {
+            write.open_table(USAGE)?.remove(&root.key())?;
+        }
+        // Durable deletion intent precedes physical deletion and removal of
+        // the in-memory usage record. Failed transactions retain both.
+        write.commit()?;
+        self.retired_usage = retired;
+        Ok(Eviction::Removed {
+            unreferenced_logical_bytes,
+        })
+    }
+}
+
 impl Drop for EvictionClaim<'_> {
     fn drop(&mut self) {
         match self.inner.lock_pins() {
@@ -2940,7 +2960,7 @@ impl NativeStore {
     /// # Errors
     /// Returns an error for inconsistent metadata or storage failures.
     pub fn evict(&self, action: ActionKey) -> Result<Eviction> {
-        let Some(mut claim) = self.inner.claim_eviction(space::Root::Action(action))? else {
+        let Some(claim) = self.inner.claim_eviction(space::Root::Action(action))? else {
             return Ok(Eviction::Pinned);
         };
         let write = self.inner.db.begin_write()?;
@@ -2960,15 +2980,13 @@ impl NativeStore {
                 "missing eviction action"
             );
             let limit = self.inner.result_history_limit.load(Ordering::Acquire);
-            if limit != 0 {
+            history::remember_evicted(&write, action, limit, || {
                 let manifest = results
                     .get(&record.result.0)?
                     .context("missing indexed result")?;
                 let manifest: ResultManifest = encoding().decode(manifest.value())?;
-                history::remember(&write, action, &manifest, None, limit, None)?;
-            } else {
-                duplicate_results::forget(&write, action)?;
-            }
+                Ok(manifest)
+            })?;
             (unreferenced_logical_bytes, retired_result) = Self::release_result_reference(
                 &write,
                 &mut results,
@@ -2977,26 +2995,18 @@ impl NativeStore {
                 record.result,
             )?;
         }
-        if let Some(result) = retired_result {
-            write
-                .open_table(USAGE)?
-                .remove(&space::UsageRoot::Result(result).key())?;
-        }
-        // Durable deletion intent precedes physical deletion. The collector
-        // can batch work and retry failures without scanning the live store.
-        write.commit()?;
-        claim.retired_usage = retired_result.map(space::UsageRoot::Result);
-        drop(claim);
-        Ok(Eviction::Removed {
+        claim.commit(
+            write,
+            retired_result.map(space::UsageRoot::Result),
             unreferenced_logical_bytes,
-        })
+        )
     }
 
     // Space reclamation selects immutable results, not individual aliases.
     // The mutation claim excludes concurrent publication and prevents new
     // action leases for the entire selected generation.
     fn evict_result(&self, result: ResultId) -> Result<(Eviction, u64)> {
-        let Some(mut claim) = self.inner.claim_eviction(space::Root::Result(result))? else {
+        let Some(claim) = self.inner.claim_eviction(space::Root::Result(result))? else {
             return Ok((Eviction::Pinned, 0));
         };
         let write = self.inner.db.begin_write()?;
@@ -3020,25 +3030,17 @@ impl NativeStore {
                     .context("missing eviction action")?;
                 let record: ActionRecord = encoding().decode(record.value())?;
                 ensure!(record.result == result, "inconsistent result reverse index");
-                if limit == 0 {
-                    duplicate_results::forget(&write, action)?;
-                } else {
-                    history::remember(&write, action, &manifest, None, limit, None)?;
-                }
+                history::remember_evicted(&write, action, limit, || Ok(&manifest))?;
             }
             (manifest, count)
         };
         let unreferenced_logical_bytes = Self::detach_blobs(&write, &result.0, manifest.blobs()?)?;
-        write
-            .open_table(USAGE)?
-            .remove(&space::UsageRoot::Result(result).key())?;
-        write.commit()?;
-        claim.retired_usage = Some(space::UsageRoot::Result(result));
-        drop(claim);
         Ok((
-            Eviction::Removed {
+            claim.commit(
+                write,
+                Some(space::UsageRoot::Result(result)),
                 unreferenced_logical_bytes,
-            },
+            )?,
             count,
         ))
     }
