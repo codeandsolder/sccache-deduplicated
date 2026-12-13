@@ -203,10 +203,8 @@ mod tests {
     #[test]
     fn both_nvidia_drivers_produce_independent_dependency_and_preprocess_passes() -> Result<()> {
         use crate::compiler::{c::PreprocessMode, nvcc, nvhpc};
-        use crate::mock_command::MockChild;
-        use crate::test::utils::{
-            exit_status, new_creator, next_command_calls, single_threaded_runtime,
-        };
+        use crate::mock_command::{MockChild, exit_status};
+        use crate::test::utils::{new_creator, next_command_calls, single_threaded_runtime};
         for (driver, vendor, kind, suppression) in [
             (
                 Driver::Nvcc(&NvccHostCompiler::Gcc),
