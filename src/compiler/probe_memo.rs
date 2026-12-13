@@ -252,7 +252,7 @@ struct Entry {
 /// a compiler result. Every use performs the original bounded query anew.
 #[derive(Serialize, Deserialize)]
 enum Record {
-    Observed(Entry),
+    Observed(Box<Entry>),
     CaptureSince(SystemTime),
     Immutable(CapturedOutput),
     External([u8; 32]),
@@ -281,10 +281,10 @@ impl Record {
             return Ok(RecordUpdate::Discard);
         }
         let record = match witness {
-            Some(witness) if witness.validate(control)? => Self::Observed(Entry {
+            Some(witness) if witness.validate(control)? => Self::Observed(Box::new(Entry {
                 output: CapturedOutput::new(output),
                 witness,
-            }),
+            })),
             // A transient mutable input may become a retained producer
             // attachment before the next request. Do not suppress observation.
             Some(witness) if witness.unsettled() => return Ok(RecordUpdate::Discard),
