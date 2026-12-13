@@ -35,6 +35,9 @@ impl EarlyPublications {
     }
 
     pub(super) fn validate_result(&self, result: &ResultManifest) -> Result<()> {
+        if !result.success() {
+            return Ok(());
+        }
         for (name, (receipt, _)) in &self.receipts {
             ensure!(
                 result.outputs.get(name) == Some(&receipt.artifact()),

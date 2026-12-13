@@ -45,7 +45,7 @@ use receipts::Reservations;
 use sccache::config::server::ExecutionPriority;
 
 enum Terminal {
-    Stored,
+    Stored { failed: bool },
     Failed(Box<CapturedExecution>),
     InfrastructureFailure(String),
     LeaseRevoked { message: String, cancelled: bool },
@@ -54,7 +54,7 @@ enum Terminal {
 impl Terminal {
     fn response(&self) -> Result<NativeRunResult> {
         match self {
-            Self::Stored => Ok(NativeRunResult::Stored),
+            Self::Stored { .. } => Ok(NativeRunResult::Stored),
             Self::Failed(captured) => captured.failure_result(),
             Self::InfrastructureFailure(message) => Ok(NativeRunResult::InfrastructureFailure {
                 message: message.clone(),
@@ -69,7 +69,7 @@ impl Terminal {
 
     fn charge(&self) -> u64 {
         match self {
-            Self::Stored => 0,
+            Self::Stored { .. } => 0,
             Self::Failed(captured) => {
                 let (stdout, stderr) = captured.diagnostics();
                 stdout
@@ -86,7 +86,9 @@ impl Terminal {
 
     fn from_result(job: JobId, result: Result<CapturedExecution>, cancelled: bool) -> Self {
         match result {
-            Ok(captured) if captured.successful_result().is_some() => Self::Stored,
+            Ok(captured) if captured.cacheable_result().is_some() => Self::Stored {
+                failed: !captured.status().success(),
+            },
             Ok(captured) => Self::Failed(Box::new(captured)),
             Err(error) => {
                 let revoked = cancelled || sccache::dist::native::lease_revoked(&error);
@@ -274,8 +276,8 @@ impl Shared {
     fn finish(&self, job: &Job, result: Result<CapturedExecution>) {
         let result = Terminal::from_result(job.id, result, job.cancelled.is_cancelled());
         let (failed, outcome) = match &result {
-            Terminal::Stored => (false, "stored"),
-            Terminal::Failed(_) => (true, "compiler_failed"),
+            Terminal::Stored { failed: false } => (false, "stored"),
+            Terminal::Stored { failed: true } | Terminal::Failed(_) => (true, "compiler_failed"),
             Terminal::InfrastructureFailure(_) => (true, "infrastructure_failed"),
             Terminal::LeaseRevoked {
                 cancelled: true, ..

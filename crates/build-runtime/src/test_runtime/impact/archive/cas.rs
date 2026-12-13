@@ -60,6 +60,7 @@ impl StoredBaseline {
         };
         let fingerprint = fingerprint(&archive, blob);
         let manifest = ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::from([
                 (METADATA.into(), Artifact::File { blob, mode: None }),
                 (SOURCE.into(), Artifact::Tree(source.manifest().clone())),

@@ -588,6 +588,7 @@ mod tests {
                 components: BTreeMap::new(),
             },
             &ResultManifest {
+                exit_code: 0,
                 outputs: BTreeMap::from([(
                     "object".into(),
                     Artifact::File {

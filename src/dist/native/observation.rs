@@ -394,6 +394,7 @@ mod tests {
     #[tokio::test]
     async fn negotiated_publication_does_not_acknowledge_active_job() -> Result<()> {
         let manifest = ResultManifest {
+            exit_code: 0,
             outputs: std::collections::BTreeMap::new(),
             stdout: None,
             stderr: None,

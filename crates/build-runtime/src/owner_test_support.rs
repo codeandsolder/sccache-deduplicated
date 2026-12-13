@@ -17,6 +17,7 @@ pub fn publish(
     };
     let stage = store.stage(data)?;
     let manifest = ResultManifest {
+        exit_code: 0,
         outputs: BTreeMap::from([(
             "obj".into(),
             Artifact::File {

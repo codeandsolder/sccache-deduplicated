@@ -130,6 +130,7 @@ impl ArtifactDelivery<'_> {
 
 /// A result owns only private staging until every requested byte is verified.
 struct ResultPlan<'a> {
+    exit_code: u8,
     diagnostics: [Option<ProtectedFile>; 2],
     directories: StageDirectories,
     outputs: Vec<(PendingOutput<'a>, PathBuf)>,
@@ -157,6 +158,7 @@ impl<'a> ResultPlan<'a> {
         umask: Option<u32>,
     ) -> Result<Self> {
         let mut plan = Self {
+            exit_code: manifest.exit_code,
             diagnostics: [None, None],
             directories: StageDirectories::default(),
             outputs: Vec::new(),
@@ -331,6 +333,7 @@ impl<'a> ResultPlan<'a> {
         };
         let [stdout, stderr] = self.diagnostics;
         Ok(StagedResult {
+            exit_code: self.exit_code,
             stdout: diagnostic(stdout)?,
             stderr: diagnostic(stderr)?,
             files: self
@@ -568,9 +571,9 @@ pub(in crate::dist::native) fn prepare_result<'a>(
     let selected = destinations.keys().cloned().collect();
     let declared = validate_manifest(spec, manifest, max_result_bytes, Some(&selected))?;
     let mut plan = ResultPlan::new(spec, manifest, destinations, delivery_umask)?;
-    match delivery {
-        ArtifactDelivery::Exact => {}
-        ArtifactDelivery::SplitDwarf => {
+    match (manifest.success(), delivery) {
+        (false, _) | (_, ArtifactDelivery::Exact) => {}
+        (true, ArtifactDelivery::SplitDwarf) => {
             let object = destinations
                 .get("obj")
                 .context("missing object destination")?;
@@ -580,7 +583,7 @@ pub(in crate::dist::native) fn prepare_result<'a>(
                 companion.clone(),
             ));
         }
-        ArtifactDelivery::Gcov(delivery) => {
+        (true, ArtifactDelivery::Gcov(delivery)) => {
             use std::os::unix::ffi::OsStrExt;
             let object = destinations
                 .get("obj")
@@ -686,6 +689,7 @@ mod tests {
             .write(true)
             .open(&source)?;
         let plan = ResultPlan {
+            exit_code: 0,
             diagnostics: [None, None],
             directories: StageDirectories::default(),
             outputs: Vec::new(),

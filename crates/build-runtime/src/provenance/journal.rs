@@ -17,7 +17,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use super::{ActionProvenance, FrontendEvidence, Origin, ProvenanceGraph};
 use crate::{ContentId, ExecutionSpec, PreparedTree, ResultManifest};
 
-const FORMAT: &[u8] = b"sccache-provenance-postcard-v2\n";
+const FORMAT: &[u8] = b"sccache-provenance-postcard-v3\n";
 
 /// A caller-owned directory dedicated to one build observation session.
 ///
