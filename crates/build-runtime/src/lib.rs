@@ -101,6 +101,8 @@ mod result_identity {
 pub use blob_digest::copy_verified;
 /// Durable action/result namespace generation, independent of CAS representation.
 pub use result_identity::RESULT_EPOCH;
+/// Schemas used for the native action and compiler result fingerprints.
+pub use result_identity::{COMPILER_SCHEMA, EXECUTION_SCHEMA};
 mod incremental;
 pub use incremental::{
     IncrementalHead, IncrementalIdentity, IncrementalPredecessor, IncrementalSupersession,
@@ -150,7 +152,7 @@ pub use space_policy::SpacePolicy;
 pub mod rust_response;
 mod spec;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
-pub use recipe::{PreparedComposition, PreparedPathLookup};
+pub use recipe::{PreparedComposition, PreparedNamespace, PreparedPathLookup};
 pub use recipe::{TreeLayer, TreeLayerKind, TreeRecipe};
 pub use spec::{
     BuildPath, CommandInput, CommandSpec, CompilerResultIdentity, ExecutionRoot, ExecutionSpec,

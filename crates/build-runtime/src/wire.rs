@@ -19,10 +19,10 @@ pub(crate) use dependency::DependencySequence;
 pub(crate) use dependency::validate_link_outputs;
 pub use dependency::{
     DEPENDENCY_DISCOVERY_OUTPUT, DependencyDecision, DependencyDemand, DependencyDiscovery,
-    DependencyLimits, DependencyRequest, DependencyResolution, DependencySupply,
-    EarlyArtifactProof, IncrementalProof, LinkContinuation, LinkOutputs, LinkProbe, LinkProbeKind,
-    LinkProbeOutcome, LinkRequest, LinkResponse, LinkResponseSnapshot, RuntimeDependencies,
-    RuntimeReplay, RuntimeSeed, link_output_name,
+    DependencyInputTransition, DependencyLimits, DependencyRequest, DependencyResolution,
+    DependencySupply, EarlyArtifactProof, IncrementalProof, LinkContinuation, LinkOutputs,
+    LinkProbe, LinkProbeKind, LinkProbeOutcome, LinkRequest, LinkResponse, LinkResponseSnapshot,
+    RuntimeDependencies, RuntimeReplay, RuntimeSeed, link_output_name,
 };
 
 /// Correlation only; never included in an action fingerprint or execution spec.

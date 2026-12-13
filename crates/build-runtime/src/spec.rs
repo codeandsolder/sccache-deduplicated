@@ -112,6 +112,16 @@ impl CommandSpec {
         Ok(())
     }
 
+    /// Digest of the exact ordered argument bytes, independent of other command fields.
+    /// # Errors
+    /// Returns an error if the argument vector cannot be encoded.
+    pub fn argument_digest(&self) -> Result<ContentId> {
+        Ok(ContentId(typed_digest(
+            b"sccache-sandbox-argv-v1\0",
+            &self.arguments,
+        )?))
+    }
+
     /// Auditable semantic command components.
     ///
     /// # Errors
@@ -123,10 +133,7 @@ impl CommandSpec {
                 "command/executable".into(),
                 ContentId::of(self.executable.as_bytes()),
             ),
-            (
-                "command/arguments".into(),
-                ContentId(typed_digest(b"sccache-sandbox-argv-v1\0", &self.arguments)?),
-            ),
+            ("command/arguments".into(), self.argument_digest()?),
             ("command/cwd".into(), ContentId::of(self.cwd.as_bytes())),
             (
                 "command/umask".into(),

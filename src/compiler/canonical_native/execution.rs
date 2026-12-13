@@ -2,8 +2,8 @@
 //! than pretending serialized compiler state has already remapped filenames.
 use super::CCompilerKind;
 use super::{
-    MarkerName, NativeSourcePaths, PrefixMap, PreprocessedAnalysis, gcc_working_directory_marker,
-    prefix_map_operands, prefix_map_text, rewrite_linemarkers,
+    AstCoordinateBase, MarkerName, NativeSourcePaths, PrefixMap, PreprocessedAnalysis,
+    gcc_working_directory_marker, prefix_map_operands, prefix_map_text, rewrite_linemarkers,
 };
 use crate::build_runtime::TreeId;
 use crate::compiler::{NativeCommand, args::ArgsIter, clang, gcc};
@@ -23,7 +23,7 @@ pub(in crate::compiler) struct ExecutionProjection {
     generated_file_maps: bool,
     generated_maps: BTreeSet<String>,
     raw_inputs: BTreeSet<PathBuf>,
-    fixed_ast_base: bool,
+    ast_base: Option<AstCoordinateBase>,
 }
 
 impl ExecutionProjection {
@@ -40,7 +40,7 @@ impl ExecutionProjection {
                 .filter_map(|arg| arg.into_string().ok())
                 .collect(),
             raw_inputs: BTreeSet::new(),
-            fixed_ast_base: paths.fixed_ast_base,
+            ast_base: paths.ast_base,
         }
     }
 
@@ -70,7 +70,7 @@ impl ExecutionProjection {
             generated_file_maps: false,
             generated_maps: BTreeSet::new(),
             raw_inputs,
-            fixed_ast_base: false,
+            ast_base: None,
         })
     }
 
@@ -103,7 +103,7 @@ impl ExecutionProjection {
         // it to a parent would make those siblings absolute AST references.
         // The restricted source query proves any actual relative traversals
         // without changing the declared reader contract.
-        if self.fixed_ast_base {
+        if self.ast_base.is_some() {
             return Some(self);
         }
         let marker_parents = PreprocessedAnalysis::new(preprocessed, None, true).relative_parents;
@@ -187,7 +187,7 @@ impl ExecutionProjection {
             maps: self.maps.clone(),
             debug_only: true,
             explicit_prefix_maps: self.explicit_prefix_maps,
-            fixed_ast_base: self.fixed_ast_base,
+            ast_base: self.ast_base,
         };
         PreprocessedAnalysis::new(bytes, Some(&paths), true)
             .key_bytes
@@ -274,10 +274,29 @@ impl ExecutionProjection {
         .with_double_dashes()
         {
             let argument = argument?;
-            if matches!(argument, crate::compiler::args::Argument::Raw(_)) {
+            let tokens = argument.iter_os_strings().collect::<Vec<_>>();
+            // Managed Clang inputs always request serialized AST validation.
+            // That cc1 flag neither remaps filenames nor records driver argv.
+            // Unqualified forwarded grammar still prevents elision.
+            if self.kind == CCompilerKind::Clang
+                && tokens.len() == 2
+                && tokens[0] == "-Xclang"
+                && super::super::c_reproducibility::clang_ast_validation_frontend_flag(
+                    tokens[1].as_encoded_bytes(),
+                )
+            {
                 continue;
             }
-            for token in argument.iter_os_strings() {
+            if matches!(argument, crate::compiler::args::Argument::Raw(_)) {
+                if tokens
+                    .iter()
+                    .any(|token| token.as_encoded_bytes().starts_with(b"@"))
+                {
+                    return Ok(false);
+                }
+                continue;
+            }
+            for token in &tokens {
                 let Some(token) = token.to_str() else {
                     return Ok(false);
                 };
@@ -384,7 +403,11 @@ impl ExecutionProjection {
                         | "-gcc-toolchain"
                         | "--gcc-toolchain"
                 )
-            ) {
+            ) && !(self.ast_base == Some(AstCoordinateBase::Sysroot)
+                && argument.flag_str() == Some("-isysroot")
+                && matches!(argument.get_data(), Some(gcc::ArgData::PreprocessorArgumentPath(path))
+                    if self.maps.iter().any(|map| path == Path::new(&map.physical))))
+            {
                 let original = argument.iter_os_strings().collect::<Vec<_>>();
                 ensure!(
                     tokens
@@ -794,7 +817,7 @@ mod tests {
                 }],
                 debug_only: true,
                 explicit_prefix_maps: false,
-                fixed_ast_base: false,
+                ast_base: None,
             };
             let markers = format!(
                 "# 1 \"{physical}//\"\n# 1 \"../src/probe.c\"\n# 1 \"../../include/dep.h\" 1\n"
@@ -864,7 +887,7 @@ mod tests {
                 language: crate::compiler::Language::C,
                 debug_only: true,
                 explicit_prefix_maps: true,
-                fixed_ast_base: false,
+                ast_base: None,
                 maps: vec![PrefixMap {
                     physical: source.into(),
                     canonical: "/canonical".into(),
@@ -904,7 +927,7 @@ mod tests {
                 language: crate::compiler::Language::C,
                 debug_only: false,
                 explicit_prefix_maps: false,
-                fixed_ast_base: false,
+                ast_base: None,
                 maps: vec![
                     PrefixMap {
                         physical: "/physical/target".into(),
@@ -957,7 +980,7 @@ mod tests {
             language: crate::compiler::Language::C,
             debug_only: true,
             explicit_prefix_maps: false,
-            fixed_ast_base: false,
+            ast_base: None,
             maps: vec![
                 PrefixMap {
                     physical: "/physical/build".into(),
@@ -996,7 +1019,7 @@ mod tests {
                 language: crate::compiler::Language::C,
                 debug_only: false,
                 explicit_prefix_maps: false,
-                fixed_ast_base: false,
+                ast_base: None,
                 maps: vec![
                     PrefixMap {
                         physical: "/short".into(),
@@ -1062,7 +1085,7 @@ mod tests {
                     ],
                     debug_only,
                     explicit_prefix_maps: false,
-                    fixed_ast_base: false,
+                    ast_base: None,
                 };
                 let original = paths.compiler_options().collect::<Vec<_>>();
                 let projection = ExecutionProjection::new(&paths);
@@ -1081,12 +1104,24 @@ mod tests {
                     env_vars: Vec::new(),
                     cwd: "/canonical".into(),
                 };
+                let mut expected = ["-g", "-c", "/canonical/probe.cc", "-o", "/out/object.o"]
+                    .map(str::to_owned)
+                    .to_vec();
+                if kind == CCompilerKind::Clang {
+                    // Exercise the real validation policy injected into
+                    // ordinary Clang driver invocations.
+                    let validation = [
+                        "-fpch-validate-input-files-content",
+                        "-Xclang",
+                        "-fmodules-validate-system-headers",
+                    ]
+                    .map(str::to_owned);
+                    command.arguments.extend(validation.clone());
+                    expected.extend(validation);
+                }
                 let original_command = command.arguments.clone();
                 projection.command(&mut command)?;
-                assert_eq!(
-                    command.arguments,
-                    ["-g", "-c", "/canonical/probe.cc", "-o", "/out/object.o"]
-                );
+                assert_eq!(command.arguments, expected);
                 if !debug_only {
                     assert!(projection.filename_contracts_match(
                         b"# 1 \"/physical/probe.cc\"\nconst char *name = __builtin_FILE();\n",
@@ -1094,6 +1129,9 @@ mod tests {
                         &command.arguments,
                         Path::new("/physical"),
                     ));
+                }
+                if kind == CCompilerKind::Clang {
+                    assert_forwarded_maps_retained(&projection, &mut command, &original_command)?;
                 }
                 // An identity map can suppress a competing user substitution.
                 // Recording and forwarded options must also retain the maps.
@@ -1123,6 +1161,30 @@ mod tests {
         Ok(())
     }
 
+    fn assert_forwarded_maps_retained(
+        projection: &ExecutionProjection,
+        command: &mut NativeCommand,
+        original_command: &[String],
+    ) -> Result<()> {
+        for forwarded in ["-fmacro-prefix-map=/physical=/elsewhere", "-load"] {
+            command.arguments = original_command.to_vec();
+            command
+                .arguments
+                .extend(["-Xclang".into(), forwarded.into()]);
+            if forwarded == "-load" {
+                command
+                    .arguments
+                    .extend(["-Xclang".into(), "/plugin.so".into()]);
+            }
+            projection.command(command)?;
+            assert!(command.arguments.iter().any(|arg| {
+                arg.starts_with("-ffile-prefix-map=/canonical=")
+                    || arg.starts_with("-fdebug-prefix-map=/canonical=")
+            }));
+        }
+        Ok(())
+    }
+
     #[test]
     fn projected_prefix_map_preserves_exact_source_spelling() -> Result<()> {
         let paths = NativeSourcePaths {
@@ -1130,7 +1192,7 @@ mod tests {
             language: crate::compiler::Language::C,
             debug_only: true,
             explicit_prefix_maps: true,
-            fixed_ast_base: false,
+            ast_base: None,
             maps: vec![PrefixMap {
                 physical: "/physical/project".into(),
                 canonical: "/canonical/worker".into(),

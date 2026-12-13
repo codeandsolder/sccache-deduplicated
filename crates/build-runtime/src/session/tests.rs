@@ -5359,7 +5359,7 @@ async fn early_wait_finishes_without_notification_on_terminal_transition() -> Re
 
 #[test]
 fn live_link_discovers_once_and_separates_final_result_identity() -> Result<()> {
-    dependency_publication(false)
+    dependency_publication(false, true)
 }
 
 #[test]
@@ -5459,7 +5459,12 @@ fn runtime_incremental_preflight_authorizes_only_matching_seed() -> Result<()> {
             RuntimeReplay, RuntimeSeed,
         },
     };
-    for (offer, reuse) in [(false, false), (true, false), (true, true)] {
+    for (offer, reuse, retry_cold) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (true, true, true),
+    ] {
         let dir = tempfile::tempdir()?;
         let service = service(dir.path())?;
         let sender = test_peer(3);
@@ -5523,20 +5528,33 @@ fn runtime_incremental_preflight_authorizes_only_matching_seed() -> Result<()> {
                 .is_err()
         );
         let supply = |sequence, decision| -> Result<()> {
-            service.dependency_supply(
-                ticket,
-                sender,
-                DependencySupply {
-                    sequence,
-                    resolution: DependencyResolution {
-                        root: initial.root.clone(),
-                        outputs: BTreeMap::new(),
-                        decision,
-                    },
-                    manifests: BTreeMap::new(),
+            let supply = DependencySupply {
+                sequence,
+                resolution: DependencyResolution {
+                    root: initial.root.clone(),
+                    outputs: BTreeMap::new(),
+                    decision,
                 },
-            )?;
-            service.inputs_staged(ticket, worker).map(|_| ())
+                manifests: BTreeMap::new(),
+            };
+            let mut unexpected = supply.clone();
+            unexpected.manifests.insert(initial.root.id, empty_root());
+            assert!(
+                service
+                    .dependency_supply(ticket, sender, unexpected)
+                    .is_err()
+            );
+            service.dependency_supply(ticket, sender, supply.clone())?;
+            service.dependency_supply(ticket, sender, supply.clone())?;
+            let mut unexpected = supply;
+            unexpected.manifests.insert(initial.root.id, empty_root());
+            assert!(
+                service
+                    .dependency_supply(ticket, sender, unexpected)
+                    .is_err()
+            );
+            assert!(!service.inputs_staged(ticket, worker)?);
+            Ok(())
         };
         service.dependency_request(
             ticket,
@@ -5560,7 +5578,19 @@ fn runtime_incremental_preflight_authorizes_only_matching_seed() -> Result<()> {
                 .dependency_request(ticket, worker, runtime(1, Some(ContentId::of(b"wrong")))?)
                 .is_err()
         );
-        let final_demand = if reuse {
+        let mut requests = vec![prior];
+        let final_demand = if retry_cold {
+            let warm = runtime(1, Some(guard))?;
+            service.dependency_request(ticket, worker, warm.clone())?;
+            supply(1, DependencyDecision::RetryCold)?;
+            requests.push(warm.request);
+            assert!(
+                service
+                    .dependency_request(ticket, worker, runtime(2, Some(guard))?)
+                    .is_err()
+            );
+            runtime(2, None)?
+        } else if reuse {
             runtime(1, Some(guard))?
         } else {
             assert!(
@@ -5572,26 +5602,29 @@ fn runtime_incremental_preflight_authorizes_only_matching_seed() -> Result<()> {
         };
         service.dependency_request(ticket, worker, final_demand.clone())?;
         supply(
-            1,
+            final_demand.sequence,
             DependencyDecision::Verified {
                 evidence: ContentId::of(b"verified result"),
                 incremental_guard: guard,
             },
         )?;
+        service.fail(ticket, worker)?;
+        assert!(
+            service
+                .dependency_request(ticket, worker, final_demand.clone())
+                .is_err()
+        );
+        requests.push(final_demand.request);
         drop(service);
-        let discovery = DependencyDiscovery::from_execution(
-            [prior, final_demand.request],
-            &initial.root,
-            |id| {
-                ensure!(id == initial.root.id, "unexpected manifest");
-                // No runtime extension layers in this fixture.
-                bail!("unexpected manifest request")
-            },
-        )?;
+        let discovery = DependencyDiscovery::from_execution(requests, &initial.root, |id| {
+            ensure!(id == initial.root.id, "unexpected manifest");
+            // No runtime extension layers in this fixture.
+            bail!("unexpected manifest request")
+        })?;
         let DependencyDiscovery::Runtime(published) = discovery else {
             bail!("expected runtime discovery");
         };
-        if reuse {
+        if reuse && !retry_cold {
             assert_eq!(
                 *published, replay,
                 "warm publication lost the complete cold proof"
@@ -5605,7 +5638,12 @@ fn runtime_incremental_preflight_authorizes_only_matching_seed() -> Result<()> {
 
 #[test]
 fn runtime_publication_requires_a_complete_attempt_at_one_root() -> Result<()> {
-    dependency_publication(true)
+    dependency_publication(true, true)
+}
+
+#[test]
+fn runtime_output_only_link_preserves_staging_and_final_identity() -> Result<()> {
+    dependency_publication(true, false)
 }
 
 #[test]
@@ -5685,29 +5723,45 @@ fn runtime_refinement_releases_removed_tree_authority() -> Result<()> {
                 request: request.clone(),
             },
         )?;
-        service.dependency_supply(
-            ticket,
-            sender,
-            DependencySupply {
-                sequence,
-                resolution: DependencyResolution {
-                    root: root.clone(),
-                    outputs: BTreeMap::new(),
-                    decision,
-                },
-                manifests,
+        let new_inputs = !manifests.is_empty();
+        let supply = DependencySupply {
+            sequence,
+            resolution: DependencyResolution {
+                root: root.clone(),
+                outputs: BTreeMap::new(),
+                decision,
             },
-        )?;
+            manifests,
+        };
+        if new_inputs {
+            let mut invalid = supply.clone();
+            for manifest in invalid.manifests.values_mut() {
+                *manifest = empty_root();
+            }
+            assert!(service.dependency_supply(ticket, sender, invalid).is_err());
+        }
+        service.dependency_supply(ticket, sender, supply.clone())?;
+        service.dependency_supply(ticket, sender, supply)?;
         if root.id == refined.id {
-            let delivery = service.open_tree(retained.id()?, worker, ticket)?;
-            service.close(delivery.ticket, worker)?;
+            // The retained tree is already staged; neither it nor the
+            // removed speculative tree may request another delivery.
+            assert!(service.open_tree(retained.id()?, worker, ticket).is_err());
+            let session = service.get(ticket)?;
+            let state = NativeSessions::lock(&session)?;
+            let Phase::Pending(action) = &state.phase else {
+                bail!("expected pending refinement");
+            };
+            assert!(action.inputs.contains_key(&retained.id()?));
+            assert!(!action.inputs.contains_key(&speculative.id()?));
+            assert!(!action.request.input_trees.contains(&speculative.id()?));
+            drop(state);
             assert!(
                 service
                     .open_tree(speculative.id()?, worker, ticket)
                     .is_err()
             );
         }
-        service.inputs_staged(ticket, worker)?;
+        assert_eq!(service.inputs_staged(ticket, worker)?, new_inputs);
         requests.push(request);
         Ok(())
     };
@@ -5802,11 +5856,267 @@ fn runtime_refinement_releases_removed_tree_authority() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn same_digest_recipe_refinement_is_validated_without_reopening_staging() -> Result<()> {
+    use crate::{
+        TreeLayer, TreeLayerKind,
+        wire::{
+            DependencyDecision, DependencyDemand, DependencyRequest, DependencyResolution,
+            DependencySupply, RuntimeDependencies,
+        },
+    };
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let sender = test_peer(3);
+    let mut initial = request()?;
+    initial.runtime_dependencies = RuntimeDependencies::Observe { max_attempts: 2 };
+    let NativeAdmission::Compile { ticket } = service.admit(
+        None,
+        initial.clone(),
+        Publisher::Client,
+        ActionMode::Reuse,
+        BTreeMap::new(),
+    )?
+    else {
+        bail!("expected observed compilation");
+    };
+    let worker = delegate_input(&service, ticket, &initial, sender, 43)?;
+    assert!(service.inputs_staged(ticket, worker)?);
+    let demand = DependencyDemand {
+        sequence: 0,
+        request: DependencyRequest::Preflight(None),
+    };
+    service.dependency_request(ticket, worker, demand.clone())?;
+    let extra = input_tree(&[("new", b"new content")])?;
+    let extra_id = extra.id()?;
+    let supply = |tree, manifests| {
+        let mut root = initial.root.clone();
+        root.recipe.layers.push(TreeLayer {
+            tree,
+            kind: TreeLayerKind::RuntimeContent,
+            source: None,
+            destination: None,
+        });
+        DependencySupply {
+            sequence: 0,
+            resolution: DependencyResolution {
+                root,
+                outputs: BTreeMap::new(),
+                decision: DependencyDecision::Preflight { reuse: false },
+            },
+            manifests,
+        }
+    };
+    // Same declared digest, but composition would produce new content.
+    assert!(
+        service
+            .dependency_supply(
+                ticket,
+                sender,
+                supply(extra_id, BTreeMap::from([(extra_id, extra.clone())]))
+            )
+            .is_err()
+    );
+    // Evict the idle catalog entry while the action still owns the verified
+    // manifest; a recipe-only refinement must keep using that live input.
+    {
+        let mut catalog = service
+            .sessions
+            .manifests
+            .lock()
+            .map_err(|_| anyhow::anyhow!("manifest catalog poisoned"))?;
+        catalog.remember(extra_id, InputManifest::new(extra)?, 1, 1);
+        assert!(!catalog.entries.contains_key(&initial.root.id));
+        drop(catalog);
+    }
+    let valid = supply(initial.root.id, BTreeMap::new());
+    service.dependency_supply(ticket, sender, valid.clone())?;
+    service.dependency_supply(ticket, sender, valid.clone())?;
+    assert!(!service.inputs_staged(ticket, worker)?);
+    assert_eq!(
+        service.dependency_request(ticket, worker, demand)?,
+        Some(valid.resolution.clone())
+    );
+    let session = service.get(ticket)?;
+    let state = NativeSessions::lock(&session)?;
+    let Phase::Pending(action) = &state.phase else {
+        bail!("expected pending refinement");
+    };
+    assert_eq!(action.request.root, valid.resolution.root);
+    assert_eq!(action.request.input_trees, initial.input_trees);
+    drop(state);
+    service.fail(ticket, worker)?;
+    assert!(service.dependency_supply(ticket, sender, valid).is_err());
+    drop(service);
+    Ok(())
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercise inode refinement through the live scheduler trust boundary"
+)]
+fn dependency_refinement_preserves_immutable_inode_partition() -> Result<()> {
+    use crate::{
+        TreeLayer, TreeLayerKind, TreePath,
+        runtime_receipt::{ObservedPath, RuntimeObservation, RuntimeReceipt},
+        wire::{
+            DependencyDecision, DependencyDemand, DependencyRequest, DependencyResolution,
+            DependencySupply, RuntimeDependencies,
+        },
+    };
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let sender = test_peer(3);
+    let base = input_tree(&[("x", b"same"), ("y", b"same"), ("z", b"same")])?;
+    let alias = input_tree(&[("a", b"same")])?;
+    let (base_id, alias_id) = (base.id()?, alias.id()?);
+    let packages = BTreeMap::from([(base_id, &base), (alias_id, &alias)]);
+    let path = |name: &[u8]| TreePath::new(name.to_vec());
+    let root = |recipe: TreeRecipe| -> Result<ExecutionRoot> {
+        Ok(ExecutionRoot {
+            id: recipe.compose(&packages)?.id()?,
+            recipe,
+        })
+    };
+    let mut recipe = TreeRecipe::union(base.root, [base_id]);
+    recipe.hardlinks.insert((path(b"x")?, path(b"z")?));
+    let mut initial = request()?;
+    initial.runtime_dependencies = RuntimeDependencies::Observe { max_attempts: 2 };
+    initial.root = root(recipe.clone())?;
+    initial.input_trees = BTreeSet::from([base_id]);
+    let NativeAdmission::Compile { ticket } = service.admit(
+        None,
+        initial.clone(),
+        Publisher::Client,
+        ActionMode::Reuse,
+        BTreeMap::from([(base_id, base.clone())]),
+    )?
+    else {
+        bail!("expected observed compilation");
+    };
+    let worker = delegate_input(&service, ticket, &initial, sender, 43)?;
+    assert!(service.inputs_staged(ticket, worker)?);
+    service.dependency_request(
+        ticket,
+        worker,
+        DependencyDemand {
+            sequence: 0,
+            request: DependencyRequest::Preflight(None),
+        },
+    )?;
+    recipe.layers.push(TreeLayer {
+        tree: alias_id,
+        kind: TreeLayerKind::RuntimeContent,
+        source: None,
+        destination: None,
+    });
+    let ax = (path(b"a")?, path(b"x")?);
+    let az = (path(b"a")?, path(b"z")?);
+    let ay = (path(b"a")?, path(b"y")?);
+    let supply = |recipe| -> Result<DependencySupply> {
+        Ok(DependencySupply {
+            sequence: 0,
+            resolution: DependencyResolution {
+                root: root(recipe)?,
+                outputs: BTreeMap::new(),
+                decision: DependencyDecision::Preflight { reuse: false },
+            },
+            manifests: BTreeMap::from([(alias_id, alias.clone())]),
+        })
+    };
+    // These recipes have correct composed digests but invalid immutable
+    // equivalences: splitting the admitted x/z inode or merging in y.
+    recipe.hardlinks = BTreeSet::from([ax.clone()]);
+    assert!(
+        service
+            .dependency_supply(ticket, sender, supply(recipe.clone())?)
+            .is_err()
+    );
+    recipe.hardlinks = BTreeSet::from([ax.clone(), az.clone(), ay]);
+    assert!(
+        service
+            .dependency_supply(ticket, sender, supply(recipe.clone())?)
+            .is_err()
+    );
+    recipe.hardlinks = BTreeSet::from([ax, az]);
+    let valid = supply(recipe)?;
+    service.dependency_supply(ticket, sender, valid)?;
+    assert!(service.inputs_staged(ticket, worker)?);
+    let observed = ObservedPath::new(b"/compiler".to_vec())?;
+    service.dependency_request(
+        ticket,
+        worker,
+        DependencyDemand {
+            sequence: 1,
+            request: DependencyRequest::Runtime(Box::new(RuntimeReceipt {
+                incremental_guard: None,
+                private_mounts: BTreeMap::new(),
+                observations: vec![RuntimeObservation::Executed {
+                    path: observed.clone(),
+                    image: observed.clone(),
+                    chain: vec![observed],
+                    interpreter: None,
+                    opened: 0,
+                    kernel_entries: BTreeMap::new(),
+                }],
+            })),
+        },
+    )?;
+    let removal = DependencySupply {
+        sequence: 1,
+        resolution: DependencyResolution {
+            root: initial.root.clone(),
+            outputs: BTreeMap::new(),
+            decision: DependencyDecision::Retry,
+        },
+        manifests: BTreeMap::new(),
+    };
+    // A competing catalog owner evicts the idle input cache. The pending
+    // action must still be able to validate and retain its original inode
+    // partition, and discard the discovered alias without restaging.
+    let eviction = InputManifest::new(empty_root())?;
+    let eviction_id = eviction.id();
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| -> Result<()> {
+        let evictor = scope.spawn(|| -> Result<()> {
+            barrier.wait();
+            for _ in 0..16 {
+                let mut catalog = service
+                    .sessions
+                    .manifests
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("manifest catalog poisoned"))?;
+                catalog.remember(eviction_id, Arc::clone(&eviction), 1, 1);
+            }
+            Ok(())
+        });
+        barrier.wait();
+        service.dependency_supply(ticket, sender, removal)?;
+        evictor
+            .join()
+            .map_err(|_| anyhow::anyhow!("manifest eviction thread panicked"))??;
+        Ok(())
+    })?;
+    assert!(!service.inputs_staged(ticket, worker)?);
+    let session = service.get(ticket)?;
+    drop(service);
+    let state = NativeSessions::lock(&session)?;
+    let Phase::Pending(action) = &state.phase else {
+        bail!("expected pending refinement");
+    };
+    assert_eq!(action.request.root, initial.root);
+    assert_eq!(action.request.input_trees, BTreeSet::from([base_id]));
+    assert!(!action.inputs.contains_key(&alias_id));
+    drop(state);
+    Ok(())
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "exercise one complete scheduler discovery and publication transaction"
 )]
-fn dependency_publication(observed: bool) -> Result<()> {
+fn dependency_publication(observed: bool, add_tree: bool) -> Result<()> {
     use crate::wire::{DependencyDecision, DependencyRequest};
     use crate::{
         BuildPath, CommandSpec,
@@ -5999,9 +6309,14 @@ fn dependency_publication(observed: bool) -> Result<()> {
     let extension = input_tree(&[("lib.a", b"link dependency")])?;
     let extension_id = extension.id()?;
     let base = empty_root();
-    let mut recipe = TreeRecipe::union(base.root, [base.id()?, extension_id]);
-    if observed {
-        recipe.layers[1].kind = crate::TreeLayerKind::RuntimeContent;
+    let mut recipe = initial.root.recipe.clone();
+    if add_tree {
+        recipe
+            .layers
+            .extend(TreeRecipe::union(base.root, [extension_id]).layers);
+        if observed {
+            recipe.layers[1].kind = crate::TreeLayerKind::RuntimeContent;
+        }
     }
     let root = ExecutionRoot {
         id: recipe
@@ -6042,7 +6357,11 @@ fn dependency_publication(observed: bool) -> Result<()> {
     let supply = DependencySupply {
         sequence: 1,
         resolution: resolution.clone(),
-        manifests: BTreeMap::from([(extension_id, extension.clone())]),
+        manifests: if add_tree {
+            BTreeMap::from([(extension_id, extension.clone())])
+        } else {
+            BTreeMap::new()
+        },
     };
     assert!(
         service
@@ -6081,11 +6400,15 @@ fn dependency_publication(observed: bool) -> Result<()> {
         service.dependency_request(ticket, worker, answer_demand.clone())?,
         Some(resolution)
     );
-    let tree_read = service.open_tree(extension_id, worker, ticket)?;
-    service.close(tree_read.ticket, worker)?;
+    if add_tree {
+        let tree_read = service.open_tree(extension_id, worker, ticket)?;
+        service.close(tree_read.ticket, worker)?;
+    } else {
+        assert!(service.open_tree(extension_id, worker, ticket).is_err());
+    }
     let output = manifest(b"object");
     assert!(service.begin(ticket, worker, output.clone()).is_err());
-    service.inputs_staged(ticket, worker)?;
+    assert_eq!(service.inputs_staged(ticket, worker)?, add_tree);
     let mut requests = vec![demand.request, answer_demand.request];
     let evidence = if observed {
         Some(approve_runtime_attempt(
@@ -6119,7 +6442,9 @@ fn dependency_publication(observed: bool) -> Result<()> {
         output.outputs.insert(companion_name, companion);
     }
     resolved.root = root;
-    resolved.input_trees.insert(extension_id);
+    if add_tree {
+        resolved.input_trees.insert(extension_id);
+    }
     let final_key = resolved.action_fingerprint()?;
     assert_ne!(initial_key.key()?, final_key.key()?);
     let discovery_blob = service.worker.stage(discovery.encode()?.as_slice())?;
@@ -6249,7 +6574,7 @@ fn approve_runtime_attempt(
             service.dependency_request(ticket, worker, demand)?,
             Some(approved.resolution)
         );
-        service.inputs_staged(ticket, worker)?;
+        assert!(!service.inputs_staged(ticket, worker)?);
         requests.push(request.clone());
     }
     Ok(evidence)

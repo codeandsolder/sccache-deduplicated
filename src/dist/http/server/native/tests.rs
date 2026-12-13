@@ -2463,6 +2463,7 @@ fn expired_allocation_releases_dispatch_for_retry() -> Result<()> {
             assert!(observed.len() >= 2);
             assert!(observed.windows(2).all(|pair| pair[0].ptr_eq(&pair[1])));
             assert!(observed.iter().all(|inputs| inputs.upgrade().is_none()));
+            drop(observed);
         }
         let attempts = endpoint.allocation_inputs.lock().unwrap().len();
         assert!(client.schedule(ticket, spec).is_ok());

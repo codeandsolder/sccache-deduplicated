@@ -5,18 +5,27 @@ use super::{
 use crate::{
     ContentId, TreeId,
     wire::{
-        DependencyDecision, DependencyDemand, DependencyDiscovery, DependencyRequest,
-        DependencyResolution, DependencySequence, DependencySupply, EarlyArtifactReceipt,
-        LinkOutputs, LinkProbe,
+        DependencyDecision, DependencyDemand, DependencyDiscovery, DependencyInputTransition,
+        DependencyRequest, DependencyResolution, DependencySequence, DependencySupply,
+        EarlyArtifactReceipt, LinkOutputs, LinkProbe,
     },
 };
+
+use std::collections::BTreeSet;
+
+struct AcceptedDependency {
+    resolution: DependencyResolution,
+    // Preserve the accepted declaration across transport replay without
+    // retaining or revalidating the potentially large manifest bodies.
+    manifest_ids: BTreeSet<TreeId>,
+}
 
 pub(super) struct DependencyState {
     attempt_root: TreeId,
     outputs: LinkOutputs,
     attempt_outputs: LinkOutputs,
     initial_inputs: std::collections::BTreeSet<TreeId>,
-    requests: Vec<(DependencyDemand, Option<DependencyResolution>)>,
+    requests: Vec<(DependencyDemand, Option<AcceptedDependency>)>,
     sequence: DependencySequence,
     answered_probes: std::collections::BTreeSet<LinkProbe>,
     early_attempt_names: std::collections::BTreeMap<String, usize>,
@@ -54,14 +63,17 @@ impl DependencyState {
         match (self.requests.last(), request) {
             (Some((_, Some(resolution))), DependencyRequest::LinkResponse(response)) => {
                 ensure!(
-                    matches!(&resolution.decision, DependencyDecision::LinkSnapshot(probes) if response.answers(probes))
+                    matches!(&resolution.resolution.decision, DependencyDecision::LinkSnapshot(probes) if response.answers(probes))
                         && self.sequence.active_link == Some(response.invocation),
                     "unrequested linker response snapshot"
                 );
             }
             (_, DependencyRequest::LinkResponse(_)) => bail!("orphan linker response snapshot"),
             (Some((_, Some(resolution))), _) => ensure!(
-                !matches!(resolution.decision, DependencyDecision::LinkSnapshot(_)),
+                !matches!(
+                    resolution.resolution.decision,
+                    DependencyDecision::LinkSnapshot(_)
+                ),
                 "linker response snapshot still required"
             ),
             _ => {}
@@ -75,12 +87,12 @@ impl DependencyState {
             return None;
         };
         if !matches!(
-            resolution.as_ref()?.decision,
+            resolution.as_ref()?.resolution.decision,
             DependencyDecision::Preflight { reuse: true }
         ) || self.requests.iter().any(|(_, resolution)| {
             resolution.as_ref().is_some_and(|resolution| {
                 matches!(
-                    resolution.decision,
+                    resolution.resolution.decision,
                     DependencyDecision::RetryCold | DependencyDecision::Retry
                 )
             })
@@ -119,20 +131,16 @@ impl DependencyState {
         self.early_approvals.get(&receipt.name) == Some(receipt)
     }
 
-    /// Handle decisions that leave the active attempt and staged inputs intact.
-    fn resolve_in_place(&mut self, supply: &DependencySupply) -> Result<bool> {
-        let (demand, previous) = &mut self.requests[usize::try_from(supply.sequence)?];
-        if !matches!(
-            supply.resolution.decision,
-            DependencyDecision::LinkSnapshot(_) | DependencyDecision::EarlyArtifact { .. }
-        ) {
-            return Ok(false);
-        }
-        ensure!(
-            supply.manifests.is_empty(),
-            "in-place resolution supplied unexpected manifests"
-        );
-        match &supply.resolution.decision {
+    /// Advance the continuation metadata after the input/output contract is
+    /// validated. Snapshot and early proof decisions cannot change either.
+    fn record_resolution(
+        &mut self,
+        sequence: usize,
+        resolution: DependencyResolution,
+        manifest_ids: BTreeSet<TreeId>,
+    ) -> Result<()> {
+        let (demand, previous) = &mut self.requests[sequence];
+        match &resolution.decision {
             DependencyDecision::LinkSnapshot(probes) => ensure!(
                 probes.is_disjoint(&self.answered_probes),
                 "linker probe batch repeats an answered operand"
@@ -146,19 +154,34 @@ impl DependencyState {
                         .insert(prefix.artifact.name.clone(), prefix.artifact.clone());
                 }
             }
-            _ => return Ok(false),
+            _ => {}
         }
-        *previous = Some(supply.resolution.clone());
-        Ok(true)
+        if self.outputs != resolution.outputs {
+            self.outputs.clone_from(&resolution.outputs);
+        }
+        if matches!(
+            resolution.decision,
+            DependencyDecision::Preflight { .. }
+                | DependencyDecision::Retry
+                | DependencyDecision::RetryCold
+        ) {
+            self.attempt_root = resolution.root.id;
+            self.attempt_outputs.clone_from(&self.outputs);
+        }
+        *previous = Some(AcceptedDependency {
+            resolution,
+            manifest_ids,
+        });
+        Ok(())
     }
 
     pub(super) fn evidence(&self) -> Option<ContentId> {
-        self.requests
-            .last()
-            .and_then(|(_, resolution)| match &resolution.as_ref()?.decision {
+        self.requests.last().and_then(|(_, resolution)| {
+            match &resolution.as_ref()?.resolution.decision {
                 DependencyDecision::Verified { evidence, .. } => Some(*evidence),
                 _ => None,
-            })
+            }
+        })
     }
 
     fn discovery(
@@ -207,7 +230,9 @@ impl NativeSessions {
         let sequence = usize::try_from(demand.sequence)?;
         if let Some((previous, resolution)) = link.requests.get(sequence) {
             ensure!(previous == &demand, "dependency request changed on replay");
-            return Ok(resolution.clone());
+            return Ok(resolution
+                .as_ref()
+                .map(|accepted| accepted.resolution.clone()));
         }
         ensure!(
             sequence == link.requests.len()
@@ -319,7 +344,7 @@ impl NativeSessions {
                     .get(usize::try_from(sequence)?)
                     .context("unknown dependency request")?;
                 if let Some(resolution) = resolution {
-                    return Ok(resolution.clone());
+                    return Ok(resolution.resolution.clone());
                 }
                 let changes = state.changes.subscribe();
                 drop(state);
@@ -335,6 +360,10 @@ impl NativeSessions {
     /// Admit a verified dependency resolution from the assigned origin.
     /// # Errors
     /// Invalid origin, sequence, recipe, manifests or resource bounds.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "validate and commit one authenticated dependency transaction"
+    )]
     pub fn dependency_supply(
         &self,
         ticket: Ticket,
@@ -358,7 +387,8 @@ impl NativeSessions {
             .context("unknown dependency request")?;
         if let Some(previous) = previous {
             ensure!(
-                previous == &supply.resolution,
+                previous.resolution == supply.resolution
+                    && previous.manifest_ids.iter().eq(supply.manifests.keys()),
                 "dependency response changed on replay"
             );
             return Ok(());
@@ -374,68 +404,83 @@ impl NativeSessions {
             &link.outputs,
             &link.attempt_outputs,
         )?;
-        if link.resolve_in_place(&supply)? {
-            state.changes.send_replace(());
-            return Ok(());
-        }
-        let mut request = action.request.clone();
-        request.root = supply.resolution.root.clone();
-        request.replace_link_outputs(&link.outputs, &supply.resolution.outputs)?;
-        ensure!(
-            request.runtime_dependencies.observes()
-                || !request
-                    .root
-                    .recipe
-                    .layers
-                    .iter()
-                    .any(|layer| layer.kind.is_runtime()),
-            "static continuation contains runtime-discovered layers"
+        let transition = supply.resolution.input_transition(
+            &action.request.root,
+            &link.initial_inputs,
+            &action.request.input_trees,
         );
-        request.input_trees = link
-            .initial_inputs
-            .iter()
-            .copied()
-            .chain(request.root.recipe.layers.iter().map(|layer| layer.tree))
-            .collect();
-        let previous_recipe = &action.request.root.recipe;
-        let validate_root = |next: &crate::TreeManifest| {
-            if matches!(
-                supply.resolution.decision,
-                DependencyDecision::Preflight { .. } | DependencyDecision::Retry
-            ) && (!previous_recipe.hardlinks.is_empty()
-                || !request.root.recipe.hardlinks.is_empty())
-            {
-                let packages = action
-                    .inputs
-                    .iter()
-                    .map(|(&id, input)| (id, input.manifest()))
-                    .collect();
-                previous_recipe.validate_immutable_inode_refinement(&packages, next)?;
+        log::debug!(target: "native_runtime_observation", "scheduler dependency resolution {sequence}: {}", match &supply.resolution.decision {
+            DependencyDecision::Preflight { .. } => "preflight",
+            DependencyDecision::Link(_) => "link",
+            DependencyDecision::LinkSnapshot(_) => "link_snapshot",
+            DependencyDecision::EarlyArtifact { .. } => "early_artifact",
+            DependencyDecision::Retry => "retry",
+            DependencyDecision::RetryCold => "retry_cold",
+            DependencyDecision::Verified { .. } => "verified",
+        });
+        let manifest_ids = supply.manifests.keys().copied().collect();
+        match transition {
+            DependencyInputTransition::Unchanged => {
+                ensure!(
+                    supply.manifests.is_empty(),
+                    "unchanged input contract supplied unexpected manifests"
+                );
+                if link.outputs != supply.resolution.outputs {
+                    let mut request = action.request.clone();
+                    request.replace_link_outputs(&link.outputs, &supply.resolution.outputs)?;
+                    action.request = request;
+                }
             }
-            Ok(())
-        };
-        let Ok(inputs) =
-            self.resolve_action_inputs_with(&request, supply.manifests, validate_root)?
-        else {
-            bail!("missing dependency input manifest")
-        };
-        if request.input_trees != action.request.input_trees {
-            action.prepared_placement = None;
+            DependencyInputTransition::Changed { active, added } => {
+                let mut request = action.request.clone();
+                request.root = supply.resolution.root.clone();
+                request.input_trees = active;
+                request.replace_link_outputs(&link.outputs, &supply.resolution.outputs)?;
+                ensure!(
+                    request.runtime_dependencies.observes()
+                        || !request
+                            .root
+                            .recipe
+                            .layers
+                            .iter()
+                            .any(|layer| layer.kind.is_runtime()),
+                    "static continuation contains runtime-discovered layers"
+                );
+                let previous_recipe = &action.request.root.recipe;
+                let validate_root = |next: &crate::TreeManifest| {
+                    if matches!(
+                        supply.resolution.decision,
+                        DependencyDecision::Preflight { .. } | DependencyDecision::Retry
+                    ) && (!previous_recipe.hardlinks.is_empty()
+                        || !request.root.recipe.hardlinks.is_empty())
+                    {
+                        let packages = action
+                            .inputs
+                            .iter()
+                            .map(|(&id, input)| (id, input.manifest()))
+                            .collect();
+                        previous_recipe.validate_immutable_inode_refinement(&packages, next)?;
+                    }
+                    Ok(())
+                };
+                let Ok(inputs) = self.resolve_action_inputs_with(
+                    &request,
+                    supply.manifests,
+                    Some(&action.inputs),
+                    validate_root,
+                )?
+                else {
+                    bail!("missing dependency input manifest")
+                };
+                if request.input_trees != action.request.input_trees {
+                    action.prepared_placement = None;
+                }
+                action.inputs = inputs;
+                action.inputs_staged = added.is_empty();
+                action.request = request;
+            }
         }
-        action.request = request;
-        link.outputs = supply.resolution.outputs.clone();
-        action.inputs = inputs;
-        action.inputs_staged = false;
-        if matches!(
-            supply.resolution.decision,
-            DependencyDecision::Preflight { .. }
-                | DependencyDecision::Retry
-                | DependencyDecision::RetryCold
-        ) {
-            link.attempt_root = action.request.root.id;
-            link.attempt_outputs = link.outputs.clone();
-        }
-        link.requests[sequence].1 = Some(supply.resolution);
+        link.record_resolution(sequence, supply.resolution, manifest_ids)?;
         state.changes.send_replace(());
         drop(state);
         Ok(())
@@ -471,7 +516,10 @@ impl NativeSessions {
                 .requests
                 .last()
                 .is_some_and(|(_, resolution)| resolution.as_ref().is_some_and(
-                    |resolution| matches!(resolution.decision, DependencyDecision::LinkSnapshot(_))
+                    |resolution| matches!(
+                        resolution.resolution.decision,
+                        DependencyDecision::LinkSnapshot(_)
+                    )
                 )),
             "cannot publish before completing linker response snapshots"
         );
