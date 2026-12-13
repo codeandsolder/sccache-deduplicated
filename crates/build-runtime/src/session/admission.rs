@@ -494,13 +494,10 @@ impl NativeSessions {
             matches!(state.phase, Phase::Ready(Ready::Result(_))),
             NativeLeaseRejected::Expired
         );
-        let Some(deadline) = started
-            .checked_add(max_cost)
-            .filter(|deadline| {
-                let now = Instant::now();
-                *deadline > now && quote_expires > now
-            })
-        else {
+        let Some(deadline) = started.checked_add(max_cost).filter(|deadline| {
+            let now = Instant::now();
+            *deadline > now && quote_expires > now
+        }) else {
             return Ok(RecomputeReserveReply::Unavailable);
         };
         let constraint = RecomputeConstraint {

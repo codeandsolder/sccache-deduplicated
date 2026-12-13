@@ -714,6 +714,9 @@ async fn large_recompute_quote_transfers_verified_preparation_to_assignment() ->
     };
     assert_eq!(dispatch.finish(refusal.clone())?, refusal);
     service.close(child, Publisher::Client)?;
+    drop(trees);
+    // Only the active quote or child may retain this over-budget manifest.
+    assert!(service.input_manifest(id, None)?.is_none());
     assert_eq!(service.status(hit)?, NativeStatus::Ready(result));
     service.close(hit, Publisher::Client)?;
     Ok(())
@@ -777,19 +780,24 @@ async fn recompute_quotes_are_single_use_owned_and_generation_conditional() -> R
             .await?,
         RecomputeReserveReply::Unavailable
     );
-    assert_eq!(
-        service
-            .reserve_recompute(child, reservation.clone(), test_peer(3))
-            .await?,
-        RecomputeReserveReply::Reserved(child)
-    );
     let competitor = service.open_admission(test_peer(3))?;
-    assert_eq!(
-        service
-            .reserve_recompute(competitor, reservation.clone(), test_peer(3))
-            .await?,
-        RecomputeReserveReply::Unavailable
+    let (left, right) = tokio::join!(
+        service.reserve_recompute(child, reservation.clone(), test_peer(3)),
+        service.reserve_recompute(competitor, reservation.clone(), test_peer(3)),
     );
+    let (child, competitor) = match (left?, right?) {
+        (RecomputeReserveReply::Reserved(winner), RecomputeReserveReply::Unavailable)
+            if winner == child =>
+        {
+            (child, competitor)
+        }
+        (RecomputeReserveReply::Unavailable, RecomputeReserveReply::Reserved(winner))
+            if winner == competitor =>
+        {
+            (competitor, child)
+        }
+        replies => bail!("expected exactly one reservation, got {replies:?}"),
+    };
     let competing_quote =
         accepted_quote(&service, other_hit, &request, &result, BTreeMap::new()).await?;
     assert_eq!(
@@ -842,11 +850,21 @@ async fn recompute_quotes_are_single_use_owned_and_generation_conditional() -> R
         accepted_quote(&service, fresh_hit, &request, &replacement, BTreeMap::new()).await?;
     assert_eq!(
         service
+            .reserve_recompute(competitor, fresh.clone(), test_peer(3))
+            .await?,
+        RecomputeReserveReply::Reserved(competitor)
+    );
+    service.close(fresh_hit, Publisher::Client)?;
+    // A published child owns its own preparation. Losing the original
+    // delivery ticket must not invalidate an exact reservation replay.
+    assert_eq!(
+        service
             .reserve_recompute(competitor, fresh, test_peer(3))
             .await?,
         RecomputeReserveReply::Reserved(competitor)
     );
     service.cancel_admission(competitor, test_peer(3))?;
+    let fresh_hit = recompute_hit(&service, &request)?;
     let closing =
         accepted_quote(&service, fresh_hit, &request, &replacement, BTreeMap::new()).await?;
     service.close(fresh_hit, Publisher::Client)?;

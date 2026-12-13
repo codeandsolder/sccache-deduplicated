@@ -885,7 +885,7 @@ where
                     reserve_recompute_response(
                         request,
                         Arc::clone(&recompute_sessions),
-                        SMALL_CONTROL_BODY_LIMIT,
+                        metadata_limit.min(SMALL_CONTROL_BODY_LIMIT),
                     )
                 },
             ),
