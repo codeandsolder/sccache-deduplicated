@@ -471,10 +471,11 @@ fn contains_extent(extents: &[RangeInclusive<u64>], change: &RangeInclusive<u64>
 // executed in this test (trait resolution, macros, and newly added calls).
 // Even for shadow reporting only strictly interior edits are body candidates.
 fn contains_body_extent(extents: &[RangeInclusive<u64>], change: &RangeInclusive<u64>) -> bool {
-    let index = extents.partition_point(|range| range.start() < change.start());
-    index
-        .checked_sub(1)
-        .is_some_and(|index| extents[index].end() > change.end())
+    let (Some(before), Some(after)) = (change.start().checked_sub(1), change.end().checked_add(1))
+    else {
+        return false;
+    };
+    contains_extent(extents, &(before..=after))
 }
 
 fn changed_dependency(

@@ -17,6 +17,7 @@ use axum::{
     body::{Body, HttpBody as _},
     extract::rejection::PathRejection,
     extract::{Extension, Path, State},
+    handler::Handler,
     response::{IntoResponse, Response},
     routing::{MethodFilter, MethodRouter, on},
 };
@@ -393,6 +394,22 @@ impl AdmissionPools {
     }
 }
 
+// Axum's GET routes implicitly admit HEAD. Native operations are admitted
+// only for the method declared by the protocol, including stateful GETs.
+fn explicit_method<S, F, T>(method: MethodFilter, handler: F) -> MethodRouter<Arc<S>>
+where
+    S: Send + Sync + 'static,
+    F: Handler<T, Arc<S>>,
+    T: 'static,
+{
+    let router = on(method, handler);
+    if method == MethodFilter::GET {
+        router.head(|| std::future::ready(StatusCode::NOT_FOUND))
+    } else {
+        router
+    }
+}
+
 pub(super) fn route<S, F>(
     method: MethodFilter,
     class: AdmissionClass,
@@ -404,7 +421,7 @@ where
     F: Fn(&S, &Request) -> Response + Send + Sync + 'static,
 {
     let handler = Arc::new(handler);
-    let router = on(
+    explicit_method(
         method,
         move |State(state): State<Arc<S>>,
               Extension(peer): Extension<AuthenticatedPeer>,
@@ -419,12 +436,7 @@ where
                 .await
             }
         },
-    );
-    if method == MethodFilter::GET {
-        router.head(|| std::future::ready(StatusCode::NOT_FOUND))
-    } else {
-        router
-    }
+    )
 }
 
 /// An admitted operation that can await transport directly. Its task retains
@@ -440,7 +452,7 @@ where
     Fut: Future<Output = Response> + Send + 'static,
 {
     let handler = Arc::new(handler);
-    let router = on(
+    explicit_method(
         method,
         move |State(state): State<Arc<S>>,
               Extension(peer): Extension<AuthenticatedPeer>,
@@ -472,12 +484,7 @@ where
                 track_response(peer, permit, response)
             }
         },
-    );
-    if method == MethodFilter::GET {
-        router.head(|| std::future::ready(StatusCode::NOT_FOUND))
-    } else {
-        router
-    }
+    )
 }
 
 pub(super) fn path_route<S, P, F>(
@@ -492,7 +499,7 @@ where
     F: Fn(&S, &Request, P) -> Response + Send + Sync + 'static,
 {
     let handler = Arc::new(handler);
-    let router = on(
+    explicit_method(
         method,
         move |State(state): State<Arc<S>>,
               Extension(peer): Extension<AuthenticatedPeer>,
@@ -514,12 +521,7 @@ where
                 }
             }
         },
-    );
-    if method == MethodFilter::GET {
-        router.head(|| std::future::ready(StatusCode::NOT_FOUND))
-    } else {
-        router
-    }
+    )
 }
 
 pub(super) fn routes<S: Send + Sync + 'static>(router: Router<Arc<S>>, state: S) -> Router {
@@ -1133,6 +1135,54 @@ mod revocation_tests {
 mod streaming_tests {
     use super::*;
     use std::io::Write;
+
+    #[tokio::test]
+    async fn all_native_get_route_kinds_reject_implicit_head() -> Result<()> {
+        use tower::ServiceExt as _;
+        let router = routes(
+            Router::new()
+                .route(
+                    "/sync",
+                    route(
+                        MethodFilter::GET,
+                        AdmissionClass::Control,
+                        |_: &()| None,
+                        |_, _| StatusCode::OK.into_response(),
+                    ),
+                )
+                .route(
+                    "/async",
+                    async_route(MethodFilter::GET, AdmissionClass::Watch, |_: Arc<()>, _| {
+                        std::future::ready(StatusCode::OK.into_response())
+                    }),
+                )
+                .route(
+                    "/path/{key}",
+                    path_route(
+                        MethodFilter::GET,
+                        |_: &String| AdmissionClass::Control,
+                        |_: &(), _| None,
+                        |_, _, _| StatusCode::OK.into_response(),
+                    ),
+                ),
+            (),
+        );
+        // HEAD must be rejected before authenticated extensions, admission,
+        // path handling or application code is required.
+        for uri in ["/sync", "/async", "/path/key"] {
+            let response = router
+                .clone()
+                .oneshot(
+                    http::Request::builder()
+                        .method(http::Method::HEAD)
+                        .uri(uri)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
+        }
+        Ok(())
+    }
 
     #[tokio::test(start_paused = true)]
     async fn unfinished_request_body_releases_reader_at_idle_deadline() -> Result<()> {

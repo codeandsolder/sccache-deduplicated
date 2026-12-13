@@ -140,26 +140,7 @@ impl NativeStore {
     /// # Errors
     /// Returns an error for invalid tree metadata.
     pub fn blob_retention_manifest(blob: BlobRef) -> Result<TreeManifest> {
-        let modified = crate::TreeTimestamp {
-            seconds: 0,
-            nanoseconds: 0,
-        };
-        Ok(TreeManifest {
-            root: crate::TreeMetadata {
-                mode: 0o755,
-                modified,
-            },
-            entries: BTreeMap::from([(
-                crate::TreePath::new(b"blob".to_vec())?,
-                crate::TreeEntry::File {
-                    blob,
-                    metadata: crate::TreeMetadata {
-                        mode: 0o444,
-                        modified,
-                    },
-                },
-            )]),
-        })
+        Self::retention_manifest(std::iter::once(blob))
     }
 
     /// Canonical retention root for a complete arbitrary content closure.
@@ -170,10 +151,13 @@ impl NativeStore {
     /// # Errors
     /// Returns an error for an empty closure or invalid tree metadata.
     pub fn replica_retention_manifest(blobs: &BTreeMap<ContentId, u64>) -> Result<TreeManifest> {
-        ensure!(!blobs.is_empty(), "empty replica closure");
-        if let Some((&id, &size)) = blobs.first_key_value().filter(|_| blobs.len() == 1) {
-            return Self::blob_retention_manifest(BlobRef { id, size });
-        }
+        Self::retention_manifest(blobs.iter().map(|(&id, &size)| BlobRef { id, size }))
+    }
+
+    fn retention_manifest(blobs: impl ExactSizeIterator<Item = BlobRef>) -> Result<TreeManifest> {
+        let count = blobs.len();
+        ensure!(count > 0, "empty replica closure");
+        let singleton = count == 1;
         let modified = crate::TreeTimestamp {
             seconds: 0,
             nanoseconds: 0,
@@ -183,16 +167,15 @@ impl NativeStore {
             modified,
         };
         let entries = blobs
-            .iter()
-            .map(|(&id, &size)| {
+            .map(|blob| {
+                let name = if singleton {
+                    b"blob".to_vec()
+                } else {
+                    format!("blob-{}", blake3::Hash::from_bytes(blob.id.0).to_hex()).into_bytes()
+                };
                 Ok((
-                    crate::TreePath::new(
-                        format!("blob-{}", blake3::Hash::from_bytes(id.0).to_hex()).into_bytes(),
-                    )?,
-                    crate::TreeEntry::File {
-                        blob: BlobRef { id, size },
-                        metadata,
-                    },
+                    crate::TreePath::new(name)?,
+                    crate::TreeEntry::File { blob, metadata },
                 ))
             })
             .collect::<Result<_>>()?;

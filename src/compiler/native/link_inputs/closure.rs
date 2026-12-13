@@ -170,14 +170,6 @@ pub(super) struct LinkerSearch {
     pub ld_run_path: Vec<PathBuf>,
 }
 
-fn split_paths(value: &OsStr) -> Vec<PathBuf> {
-    value
-        .as_bytes()
-        .split(|byte| *byte == b':')
-        .map(|path| PathBuf::from(OsStr::from_bytes(path)))
-        .collect()
-}
-
 #[derive(Clone, Copy, Default)]
 pub(super) enum ResponseSyntax {
     #[default]
@@ -767,11 +759,11 @@ impl CommandInputs {
             pending,
             true,
         )?) {
-            self.rpath_link.extend(split_paths(&path));
+            self.rpath_link.extend(std::env::split_paths(&path));
         } else if let Some(path) =
             value(arg, b"--rpath", None, pending)?.or(value(arg, b"-rpath", None, pending)?)
         {
-            self.rpath.extend(split_paths(&path));
+            self.rpath.extend(std::env::split_paths(&path));
         } else if value(arg, b"--format", Some(b"-b"), pending)?.is_some() {
             // A user-selected format can interpret archive bytes as a
             // raw input rather than as an archive (e.g. -b binary).

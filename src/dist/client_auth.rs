@@ -30,6 +30,15 @@ pub const VALID_PORTS: &[u16] = &[12731, 32492, 56909];
 const MIN_TOKEN_VALIDITY: Duration = Duration::from_hours(48);
 const MIN_TOKEN_VALIDITY_WARNING: &str = "two days";
 
+fn bearer_expiry(token_type: &str, expires_in: u64) -> Result<Instant> {
+    if !token_type.eq_ignore_ascii_case("bearer") {
+        bail!("Token type in response is not bearer");
+    }
+    Instant::now()
+        .checked_add(Duration::from_secs(expires_in))
+        .context("Token expiry is too far in the future")
+}
+
 fn query_pairs(url: &str) -> Result<HashMap<String, String>> {
     // Url::parse operates on absolute URLs, so ensure there's a prefix
     let url = Url::parse("http://unused_base")
@@ -88,14 +97,14 @@ const REDIRECT_WITH_AUTH_JSON: &str = r#"<!doctype html>
 "#;
 
 mod code_grant_pkce {
-    use super::warn_if_short_lived;
+    use super::{bearer_expiry, warn_if_short_lived};
     use crate::http_client::{self, new_http_client_builder};
     use crate::util::BASE64_URL_SAFE_ENGINE;
     use base64::Engine;
     use serde::{Deserialize, Serialize};
     use sha2::{Digest, Sha256};
     use std::collections::HashMap;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
     use url::Url;
 
     use crate::errors::{Context, Result, bail};
@@ -130,7 +139,6 @@ mod code_grant_pkce {
         token_type: String,
         expires_in: u64, // Technically not required by the spec
     }
-    const TOKEN_TYPE_RESULT_PARAM_VALUE: &str = "bearer"; // case-insensitive
 
     const NUM_CODE_VERIFIER_BYTES: usize = 256 / 8;
 
@@ -174,15 +182,8 @@ mod code_grant_pkce {
     }
 
     fn handle_token_response(res: TokenResponse) -> Result<(String, Instant)> {
-        let token = res.access_token;
-        if res.token_type.to_lowercase() != TOKEN_TYPE_RESULT_PARAM_VALUE {
-            bail!("Token type in response is not {TOKEN_TYPE_RESULT_PARAM_VALUE}")
-        }
-        // Calculate ASAP the actual time at which the token will expire.
-        let expires_at = Instant::now()
-            .checked_add(Duration::from_secs(res.expires_in))
-            .context("Token expiry is too far in the future")?;
-        Ok((token, expires_at))
+        let expires_at = bearer_expiry(&res.token_type, res.expires_in)?;
+        Ok((res.access_token, expires_at))
     }
 
     pub(super) const SUCCESS_AFTER_REDIRECT: &str = r#"<!doctype html>
@@ -235,12 +236,12 @@ mod code_grant_pkce {
 }
 
 mod implicit {
-
+    use super::bearer_expiry;
     use std::collections::HashMap;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
     use url::Url;
 
-    use crate::errors::{Context, Result, anyhow, bail};
+    use crate::errors::{Context, Result, anyhow};
 
     // Request - https://tools.ietf.org/html/rfc6749#section-4.2.1
     const CLIENT_ID_PARAM: &str = "client_id";
@@ -251,7 +252,6 @@ mod implicit {
     // Response - https://tools.ietf.org/html/rfc6749#section-4.2.2
     const TOKEN_RESULT_PARAM: &str = "access_token";
     const TOKEN_TYPE_RESULT_PARAM: &str = "token_type";
-    const TOKEN_TYPE_RESULT_PARAM_VALUE: &str = "bearer"; // case-insensitive
     const EXPIRES_IN_RESULT_PARAM: &str = "expires_in"; // Technically not required by the spec
     const STATE_RESULT_PARAM: &str = "state";
 
@@ -272,9 +272,6 @@ mod implicit {
         let bearer = params
             .get(TOKEN_TYPE_RESULT_PARAM)
             .context("No token type found in response")?;
-        if bearer.to_lowercase() != TOKEN_TYPE_RESULT_PARAM_VALUE {
-            bail!("Token type in response is not {TOKEN_TYPE_RESULT_PARAM_VALUE}")
-        }
         let expires_in = params
             .get(EXPIRES_IN_RESULT_PARAM)
             .context("No expiry found in response")?;
@@ -282,9 +279,7 @@ mod implicit {
         let expires_in = expires_in
             .parse()
             .map_err(|_| anyhow!("Failed to parse expiry as integer"))?;
-        let expires_at = Instant::now()
-            .checked_add(Duration::from_secs(expires_in))
-            .context("Token expiry is too far in the future")?;
+        let expires_at = bearer_expiry(bearer, expires_in)?;
         let state = params
             .get(STATE_RESULT_PARAM)
             .context("No state found in response")?;
@@ -610,6 +605,19 @@ mod tests {
                     .body(Body::empty())?,
             )
             .await?)
+    }
+
+    #[test]
+    fn bearer_expiry_is_case_insensitive_and_bounded() -> Result<()> {
+        let before = Instant::now();
+        for token_type in ["bearer", "Bearer", "BEARER"] {
+            let expiry = bearer_expiry(token_type, 60)?;
+            assert!(expiry >= before + Duration::from_secs(60));
+            assert!(expiry <= Instant::now() + Duration::from_secs(60));
+        }
+        assert!(bearer_expiry("other", 60).is_err());
+        assert!(bearer_expiry("bearer", u64::MAX).is_err());
+        Ok(())
     }
 
     #[tokio::test]

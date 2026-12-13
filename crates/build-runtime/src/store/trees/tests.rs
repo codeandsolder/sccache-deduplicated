@@ -55,6 +55,45 @@ fn sample_tree(blob: BlobRef) -> Result<TreeManifest> {
     })
 }
 
+#[test]
+fn retention_manifest_represents_exact_blob_closure_without_action_identity() -> Result<()> {
+    let a = BlobRef {
+        id: ContentId::of(b"first"),
+        size: 5,
+    };
+    let b = BlobRef {
+        id: ContentId::of(b"second"),
+        size: 6,
+    };
+    let one = NativeStore::replica_retention_manifest(&BTreeMap::from([(a.id, a.size)]))?;
+    assert_eq!(one, NativeStore::blob_retention_manifest(a)?);
+    assert_eq!(
+        one.entries
+            .keys()
+            .next()
+            .context("missing retention member")?
+            .as_bytes(),
+        b"blob"
+    );
+    let blobs = BTreeMap::from([(a.id, a.size), (b.id, b.size)]);
+    let all = NativeStore::replica_retention_manifest(&blobs)?;
+    assert_eq!(all.blobs()?, blobs);
+    for (path, entry) in all.entries {
+        let TreeEntry::File { blob, metadata } = entry else {
+            anyhow::bail!("retention member must be a regular file");
+        };
+        assert_eq!(
+            path.as_bytes(),
+            format!("blob-{}", blake3::Hash::from_bytes(blob.id.0).to_hex()).as_bytes()
+        );
+        assert_eq!(metadata.mode, 0o444);
+        assert_eq!(metadata.modified.seconds, 0);
+        assert_eq!(metadata.modified.nanoseconds, 0);
+    }
+    assert!(NativeStore::replica_retention_manifest(&BTreeMap::new()).is_err());
+    Ok(())
+}
+
 #[tokio::test]
 async fn concurrent_tree_publications_commit_together_and_isolate_invalid_requests() -> Result<()> {
     use std::sync::atomic::Ordering;
