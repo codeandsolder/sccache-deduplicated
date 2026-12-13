@@ -492,7 +492,40 @@ impl ActionRequest {
             &self.root,
         )?;
         self.bind_runtime_identity(&mut fingerprint)?;
-        let opaque = if let Some(producer) = &self.working_producer {
+        let opaque = self.bind_working_producer_identity(&mut fingerprint)?;
+        self.dependency_limits()?;
+        self.root.recipe.validate()?;
+        ensure!(
+            self.root
+                .recipe
+                .layers
+                .iter()
+                .all(|layer| self.input_trees.contains(&layer.tree)),
+            "native root recipe references an undeclared input"
+        );
+        // An observed execution uses the exact root for admission and
+        // attempt approval. A completed receipt instead binds the
+        // selected namespace, including metadata and negative witnesses.
+        if !opaque
+            && self.result_fingerprint.is_none()
+            && !matches!(
+                self.runtime_dependencies,
+                RuntimeDependencies::Verified { .. }
+            )
+        {
+            ensure!(
+                fingerprint
+                    .components
+                    .insert("root/tree".into(), ContentId(self.root.id.0))
+                    .is_none(),
+                "reserved root component"
+            );
+        }
+        Ok(fingerprint)
+    }
+
+    fn bind_working_producer_identity(&self, fingerprint: &mut ActionFingerprint) -> Result<bool> {
+        Ok(if let Some(producer) = &self.working_producer {
             ensure!(
                 self.result_fingerprint.is_none()
                     && self.runtime_dependencies != RuntimeDependencies::Static,
@@ -532,36 +565,7 @@ impl ActionRequest {
             }
         } else {
             false
-        };
-        self.dependency_limits()?;
-        self.root.recipe.validate()?;
-        ensure!(
-            self.root
-                .recipe
-                .layers
-                .iter()
-                .all(|layer| self.input_trees.contains(&layer.tree)),
-            "native root recipe references an undeclared input"
-        );
-        // An observed execution uses the exact root for admission and
-        // attempt approval. A completed receipt instead binds the
-        // selected namespace, including metadata and negative witnesses.
-        if !opaque
-            && self.result_fingerprint.is_none()
-            && !matches!(
-                self.runtime_dependencies,
-                RuntimeDependencies::Verified { .. }
-            )
-        {
-            ensure!(
-                fingerprint
-                    .components
-                    .insert("root/tree".into(), ContentId(self.root.id.0))
-                    .is_none(),
-                "reserved root component"
-            );
-        }
-        Ok(fingerprint)
+        })
     }
 
     fn bind_runtime_identity(&self, fingerprint: &mut ActionFingerprint) -> Result<()> {

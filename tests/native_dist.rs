@@ -15707,6 +15707,7 @@ fn assembler_fixture_spec(
         early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
         working_inputs: std::collections::BTreeSet::default(),
+        working_producer: None,
         scratch: std::collections::BTreeSet::default(),
         platform: ContentId::of(PLATFORM.as_bytes()),
         root: ExecutionRoot::resolve(
