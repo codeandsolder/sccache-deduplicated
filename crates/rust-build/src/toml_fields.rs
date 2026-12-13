@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use toml::{Table, Value};
 
-pub(super) fn optional_string<'a>(table: &'a Table, key: &str) -> Result<Option<&'a str>> {
+pub fn optional_string<'a>(table: &'a Table, key: &str) -> Result<Option<&'a str>> {
     table
         .get(key)
         .map(|v| {
@@ -11,10 +11,7 @@ pub(super) fn optional_string<'a>(table: &'a Table, key: &str) -> Result<Option<
         .transpose()
 }
 
-pub(super) fn optional_table<'a>(
-    value: Option<&'a Value>,
-    name: &str,
-) -> Result<Option<&'a Table>> {
+pub fn optional_table<'a>(value: Option<&'a Value>, name: &str) -> Result<Option<&'a Table>> {
     value
         .map(|v| {
             v.as_table()
