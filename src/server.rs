@@ -936,6 +936,7 @@ struct CompilerJob<C: CommandCreatorSync> {
     command: Vec<OsString>,
     cwd: PathBuf,
     environment: Vec<(OsString, OsString)>,
+    launcher_output: (Vec<u8>, Vec<u8>),
     #[cfg(all(
         feature = "dist-client",
         target_os = "linux",
@@ -969,6 +970,7 @@ impl<C: CommandCreatorSync + Clone + Send + Sync + 'static> PreparedCompile<C> {
                     command,
                     cwd,
                     environment,
+                    launcher_output,
                     #[cfg(all(
                         feature = "dist-client",
                         target_os = "linux",
@@ -997,7 +999,18 @@ impl<C: CommandCreatorSync + Clone + Send + Sync + 'static> PreparedCompile<C> {
                         ))]
                         selected_driver,
                     )
-                    .and_then(|res| async { Ok(Response::CompileFinished(res)) })
+                    .and_then(move |mut res| async move {
+                        let (mut stdout, mut stderr) = launcher_output;
+                        if !stdout.is_empty() {
+                            stdout.append(&mut res.stdout);
+                            res.stdout = stdout;
+                        }
+                        if !stderr.is_empty() {
+                            stderr.append(&mut res.stderr);
+                            res.stderr = stderr;
+                        }
+                        Ok(Response::CompileFinished(res))
+                    })
                     .boxed();
                 Ok(Message::WithBody(
                     Response::Compile(CompileResponse::CompileStarted),
@@ -1925,6 +1938,7 @@ where
             arguments,
             cwd,
             environment,
+            output,
         } = selected;
         debug!(
             "guarded launcher selected compiler {}",
@@ -1953,6 +1967,7 @@ where
             command: arguments,
             cwd,
             environment,
+            launcher_output: output,
             selected_driver: Some(driver),
         }))
     }
@@ -2102,6 +2117,7 @@ where
                             command: cmd,
                             cwd,
                             environment: env_vars,
+                            launcher_output: (Vec::new(), Vec::new()),
                             #[cfg(all(
                                 feature = "dist-client",
                                 target_os = "linux",

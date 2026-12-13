@@ -7599,9 +7599,9 @@ fn verify_absolute_gcc_pch(
     roots: &[PathBuf; 2],
 ) -> Result<()> {
     let compiler = Path::new("/usr/bin/gcc");
-    // GCC's serialized line table retains literal absolute diagnostic names
-    // even when a file-prefix map makes source-observed values equal.
-    // These are not interchangeable independent-root PCH artifacts.
+    // A later consumer evaluates builtin_name() using the stored line
+    // table and its own file-prefix map. The producer's physical source
+    // name is therefore program-visible, not just diagnostic text.
     let mut keys = Vec::new();
     for root in roots {
         let source = root.join("include/pch.h");
@@ -11987,6 +11987,7 @@ for arg in "$@"; do
       -l*|-L*|-shared|-static) exec /usr/bin/gcc "$@" ;;
     esac
 done
+printf 'wrapper diagnostic: %s\n' "$*" >&2
 exec /usr/bin/gcc "-DWRAPPER_SELECTED=$WRAPPER_VALUE" "-DASSEMBLER_SELECTED=$AS" "-DOUTPUT_SELECTED=$branch" -I"$STAGING_DIR/include" -L"$STAGING_DIR/lib" "$@"
 "#,
     )?;
@@ -12018,9 +12019,12 @@ exec /usr/bin/gcc "-DWRAPPER_SELECTED=$WRAPPER_VALUE" "-DASSEMBLER_SELECTED=$AS"
     let bytes = fs::read(cwd.join("script.o"))?;
     fs::remove_file(cwd.join("script.o"))?;
     for output in ["script.o", "renamed.o", "another.o"] {
-        assert_eq!(
-            action_report(&compile("17", "3", output)?)?,
-            (first.clone(), "hit".into())
+        let result = compile("17", "3", output)?;
+        assert_eq!(action_report(&result)?, (first.clone(), "hit".into()));
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains(&format!("wrapper diagnostic: -c script.c -o {output}")),
+            "{stderr}"
         );
         assert_eq!(fs::read(cwd.join(output))?, bytes);
     }

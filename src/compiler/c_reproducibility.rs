@@ -566,7 +566,7 @@ mod target {
         use std::os::unix::process::ExitStatusExt;
         let plan = |diagnostic: &str, assembler: &str| {
             target_plan(
-                std::process::Output {
+                &std::process::Output {
                     status: std::process::ExitStatus::from_raw(0),
                     stdout: Vec::new(),
                     stderr: format!(
@@ -595,7 +595,7 @@ mod target {
     }
 
     fn target_plan(
-        output: std::process::Output,
+        output: &std::process::Output,
         arguments: &[OsString],
         kind: super::CCompilerKind,
         assembler: bool,
@@ -716,7 +716,7 @@ mod target {
             )
             .await
             .ok()?;
-            target_plan(output, &arguments, self.kind, !self.source)
+            target_plan(&output, &arguments, self.kind, !self.source)
         }
     }
 
@@ -1108,10 +1108,10 @@ mod target {
             Some(vec![stage])
         }
 
-        async fn gcc_syntax(&self, args: &ParsedArguments) -> Option<std::process::Output> {
+        async fn validate_gcc(&self) -> Option<Vec<u8>> {
             // Validate through the driver as it can reject options that
             // never reach cc1, including target-specific driver settings.
-            let mut syntax = self.command(args)?;
+            let mut syntax = self.command(self.original)?;
             let action = syntax.iter_mut().find(|arg| *arg == "-c")?;
             *action = "-fsyntax-only".into();
             let output = run_query(
@@ -1125,23 +1125,7 @@ mod target {
             )
             .await
             .ok()?;
-            (output.status.success() && output.stdout.is_empty()).then_some(output)
-        }
-
-        async fn validate_gcc(&self) -> Option<Vec<u8>> {
-            let (original, candidate) = tokio::join!(
-                self.gcc_syntax(self.original),
-                self.gcc_syntax(self.candidate),
-            );
-            let (original, candidate) = (original?, candidate?);
-            // Preserve request diagnostics without making their bytes an
-            // admission criterion. Identical messages already come from the
-            // shared worker action.
-            Some(if original.stderr == candidate.stderr {
-                Vec::new()
-            } else {
-                original.stderr
-            })
+            output.status.success().then_some(Vec::new())
         }
 
         /// The actual frontend validates the request's options and warning
@@ -1190,7 +1174,7 @@ mod target {
             )
             .await
             .ok()?;
-            (output.status.success() && output.stdout.is_empty()).then_some(output.stderr)
+            output.status.success().then_some(output.stderr)
         }
     }
 
@@ -1238,7 +1222,7 @@ mod target {
         (!removed.is_empty()).then(|| without(&removed))
     }
 
-    fn gcc_cpu_plan(output: std::process::Output) -> Option<TargetPlan> {
+    fn gcc_cpu_plan(output: &std::process::Output) -> Option<TargetPlan> {
         if !output.status.success() {
             return None;
         }

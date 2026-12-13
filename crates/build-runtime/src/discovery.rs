@@ -4370,16 +4370,25 @@ exec /bin/sh -c 'printf executed > "$MARKER"' selected "$SELECTED" "$FLAG" "$@"
     assert!(!marker.exists(), "selected image executed");
 
     for body in [
+        "printf diagnostic >&2; exec /usr/bin/true",
+        "exec 9>&2; printf diagnostic >&9; exec 9>&-; exec /usr/bin/true",
+        "/bin/sh -c 'printf diagnostic >&2'; exec /usr/bin/true",
+    ] {
+        let (output, observed) = run(body, &[])?;
+        assert_eq!(output.status.signal(), Some(libc::SIGKILL));
+        assert_eq!(output.stderr, b"diagnostic");
+        assert!(observed.exec_boundary.is_some());
+    }
+
+    for body in [
         r#"printf modified > "$MARKER"; exec /usr/bin/true"#,
         r#"/usr/bin/true; printf continued > "$MARKER""#,
-        "printf diagnostic >&2; exec /usr/bin/true",
         "exec 3<input; exec /usr/bin/true",
         "trap '' INT; exec /usr/bin/true",
         "umask 077; exec /usr/bin/true",
         "read value; exec /usr/bin/true",
         "exec 9>&2; printf leak >&9; exec /usr/bin/true",
         "exec 9<&0; read value <&9; exec /usr/bin/true",
-        "/bin/sh -c 'printf leak >&2'; exec /usr/bin/true",
         r#"/bin/sh -c 'printf modified > "$MARKER"'; exec /usr/bin/true"#,
     ] {
         assert!(run(body, &[]).is_err(), "guard admitted {body}");

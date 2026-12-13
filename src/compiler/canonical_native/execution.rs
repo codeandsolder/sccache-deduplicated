@@ -609,10 +609,9 @@ impl ExecutionProjection {
         }
     }
 
-    /// Preserve source spellings serialized in GCC profile and PCH state.
-    /// Prefix maps do not rewrite every line-table filename, notably
-    /// diagnostic locations retained by PCH consumers. The preamble cwd
-    /// marker is not a source filename.
+    /// GCC profile data and serialized ASTs can expose stored source names
+    /// through coverage consumers and deferred frontend filename builtins.
+    /// The preamble cwd marker is not a source filename.
     pub(in crate::compiler) fn serialized_source_names_match(
         &self,
         bytes: &[u8],
