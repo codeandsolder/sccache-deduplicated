@@ -6407,13 +6407,16 @@ fn native_runtime_bfd_sysroot_configuration() -> Result<()> {
             "-o",
             "program",
         ];
-        let compile = || -> Result<((String, String), Vec<u8>)> {
-            let report = action_report(&fixture.run(gcc, &args, None)?)?;
+        let compile_with = |config: &Path| -> Result<((String, String), Vec<u8>)> {
+            let report = action_report(&fixture.run_configured(gcc, &args, None, |command| {
+                command.env("SCCACHE_CONF", config);
+            })?)?;
             let program = cwd.join("program");
             let bytes = fs::read(&program)?;
             fs::remove_file(program)?;
             Ok((report, bytes))
         };
+        let compile = || compile_with(&fixture.direct);
         let ((initial, origin), initial_bytes) = compile()?;
         assert_eq!(origin, "worker");
         assert_eq!(
@@ -6434,15 +6437,15 @@ fn native_runtime_bfd_sysroot_configuration() -> Result<()> {
 
         // Reverting either search configuration must immediately reuse
         // its previously verified result, without another worker attempt.
-        for _ in 0..2 {
+        for config in [&fixture.direct, &fixture.service.caller_config] {
             switch(&alternate_config, &selected_config)?;
             assert_eq!(
-                compile()?,
+                compile_with(config)?,
                 ((initial.clone(), "hit".into()), initial_bytes.clone())
             );
             switch(&selected_config, &alternate_config)?;
             assert_eq!(
-                compile()?,
+                compile_with(config)?,
                 ((alternate.clone(), "hit".into()), alternate_bytes.clone())
             );
         }
