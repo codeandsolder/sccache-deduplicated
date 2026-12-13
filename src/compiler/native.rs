@@ -1380,6 +1380,7 @@ fn prepare_toolchain(
         preprocessed_c,
         additional_code,
         source_driver,
+        verified_tree,
     } = packager.discover(opaque, command)?;
     if let Some(search) = package.search {
         if let Some(path) = search.path {
@@ -1434,6 +1435,12 @@ fn prepare_toolchain(
             package.mapping.prepare_with_cache(digests, None)?
         }
     };
+    if let Some(verified) = verified_tree {
+        ensure!(
+            prepared.id() == verified,
+            "compiler toolchain changed after projection qualification"
+        );
+    }
     #[cfg(all(
         target_env = "gnu",
         any(target_arch = "x86_64", target_arch = "aarch64")

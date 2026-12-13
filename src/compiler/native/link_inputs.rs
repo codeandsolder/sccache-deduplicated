@@ -15,7 +15,7 @@ mod elf;
 pub(super) mod relocation;
 
 use crate::{
-    build_runtime::{MappedTree, PreparedTree, SourceDigestCache, TreePath},
+    build_runtime::{MappedTree, PreparedTree, SourceDigestCache, TreeId, TreePath},
     dist::{PathTransformer, pkg},
 };
 
@@ -256,6 +256,14 @@ printf '%s' '{"linker-flavor":"gnu-lld","os":"linux","arch":"x86_64"}'
     Ok(())
 }
 
+#[derive(Clone)]
+pub(super) struct CompoundReplay {
+    pub inputs: MappedTree,
+    pub arguments: Vec<OsString>,
+    pub environment: BTreeMap<OsString, OsString>,
+    pub verified: (TreeId, TreeId),
+}
+
 pub(super) struct DirectDriverPlan {
     pub tools: pkg::NativeToolchain,
     pub inputs: MappedTree,
@@ -263,6 +271,8 @@ pub(super) struct DirectDriverPlan {
     pub links: bool,
     pub relative_root: Option<PathBuf>,
     pub independent_output_arguments: Option<Vec<OsString>>,
+    pub compound_replay: Option<CompoundReplay>,
+    projected_arguments: Option<Vec<OsString>>,
     metadata_projection: bool,
     archive_projection: Option<BTreeSet<TreePath>>,
     pub environment: BTreeMap<OsString, OsString>,
@@ -688,7 +698,7 @@ impl LinkInputs {
             archive_projection,
             environment,
             ..
-        } = self.prepare_mappings(driver, capture, generated_paths, true, false, projection)?;
+        } = self.prepare_mappings(driver, capture, generated_paths, true, None, projection)?;
         let inputs = if let Some(native) = native {
             native.prepare_mapping(inputs)?
         } else {
@@ -715,6 +725,7 @@ impl LinkInputs {
         &self,
         capture: &super::link_capture::CapturedInvocation,
         stdin: Option<&[u8]>,
+        native: &super::NativePreparation,
     ) -> Result<(DirectDriverPlan, Vec<OsString>)> {
         let driver = driver::DriverPlan::discover_direct(self, capture, stdin)?;
         let preserve_search = self.preserve_direct_search(&driver, capture)?;
@@ -742,21 +753,25 @@ impl LinkInputs {
                 arguments,
                 ..capture.clone()
             };
-            match self.try_relative_direct(&driver, capture, &candidate) {
+            match self.try_relative_direct(&driver, capture, &candidate, native) {
                 Ok(Some(plan)) => return Ok((plan, candidate.arguments)),
                 Ok(None) => {}
                 Err(error) => debug!("relative link candidate rejected: {error:#}"),
             }
         }
-        let plan = self.prepare_mappings(
+        let mut plan = self.prepare_mappings(
             driver,
             capture,
             &BTreeSet::new(),
             preserve_search,
-            relocate,
+            relocate.then_some(native),
             ProjectionRequest::default(),
         )?;
-        Ok((plan, capture.arguments.clone()))
+        let arguments = plan
+            .projected_arguments
+            .take()
+            .unwrap_or_else(|| capture.arguments.clone());
+        Ok((plan, arguments))
     }
 
     /// Reconstruct the executable search path from the actual selected
@@ -837,6 +852,7 @@ impl LinkInputs {
         original: &driver::DriverPlan,
         capture: &super::link_capture::CapturedInvocation,
         candidate: &super::link_capture::CapturedInvocation,
+        native: &super::NativePreparation,
     ) -> Result<Option<DirectDriverPlan>> {
         // Re-run the actual driver only for an invocation whose typed paths
         // change. Require the exact same linker command and selected graph.
@@ -871,7 +887,7 @@ impl LinkInputs {
             candidate,
             &BTreeSet::new(),
             false,
-            true,
+            Some(native),
             ProjectionRequest::default(),
         )?;
         Ok(plan.relative_root.is_some().then_some(plan))
@@ -1089,6 +1105,7 @@ impl LinkInputs {
         capture: &super::link_capture::CapturedInvocation,
         environment: &BTreeMap<OsString, OsString>,
         ordinary_inputs: &dyn Fn() -> bool,
+        source: Option<&compile::SourceObservation>,
     ) -> Option<PathBuf> {
         // Auxiliary reports can embed paths, unlike ordinary ELF output.
         if !driver.compilation.auxiliary.files.is_empty()
@@ -1102,7 +1119,7 @@ impl LinkInputs {
             // The COFF resolver already examined every native object and
             // archive member; opaque formats and noninvariant PDB policies
             // are rejected by the shared path-role proof.
-            return relocation::discover(driver, closure, capture, environment, &|| true);
+            return relocation::discover(driver, closure, capture, environment, &|| true, None);
         }
         let backend = match driver.plugin_loader {
             driver::PluginLoader::Bfd | driver::PluginLoader::Gold
@@ -1118,7 +1135,7 @@ impl LinkInputs {
                 || (backend != relocation::LinkCodegen::Native
                     && self.link_inputs_match(closure, backend))
         };
-        relocation::discover(driver, closure, capture, environment, &relocatable)
+        relocation::discover(driver, closure, capture, environment, &relocatable, source)
     }
 
     fn prepare_link_toolchain(
@@ -1374,7 +1391,7 @@ impl LinkInputs {
         capture: &super::link_capture::CapturedInvocation,
         generated_paths: &BTreeSet<PathBuf>,
         preserve_search: bool,
-        relocate_relative: bool,
+        relocate_relative: Option<&super::NativePreparation>,
         projection: ProjectionRequest,
     ) -> Result<DirectDriverPlan> {
         // Captured generated paths are created by rustc itself in the final
@@ -1406,20 +1423,73 @@ impl LinkInputs {
         // Decide relocation using exactly the worker's effective environment.
         // The verified loader closure replaces the caller's search path, and
         // ordinary driver execution does not retain orchestration variables.
-        let environment = execution_environment(capture, &tools, preserve_search);
-        let relative_root = relocate_relative
-            .then(|| {
-                self.relative_link_root(&driver, &closure, capture, &environment, &ordinary_inputs)
-            })
-            .flatten();
+        let mut environment = execution_environment(capture, &tools, preserve_search);
+        let source = if relocate_relative.is_some()
+            && driver.native_elf_linker
+            && !driver.opaque_driver
+            && !closure.information_exit
+            && let Some(probe) = &driver.compilation.source_probe
+        {
+            match probe.observe(
+                &driver.executable,
+                &capture.cwd,
+                &environment,
+                &driver.compilation.generated,
+            ) {
+                Ok((source, paths)) => {
+                    driver.compilation.inputs.extend(
+                        paths
+                            .files
+                            .into_iter()
+                            .chain(paths.executed_files)
+                            .chain(paths.interpreter_files)
+                            .filter(|path| {
+                                path.is_file() && !driver.compilation.generated.contains(path)
+                            }),
+                    );
+                    driver.compilation.directories.extend(paths.directories);
+                    Some(source)
+                }
+                Err(error) => {
+                    debug!("compound source observation rejected: {error:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let mut relative_root = relocate_relative.and_then(|_| {
+            self.relative_link_root(
+                &driver,
+                &closure,
+                capture,
+                &environment,
+                &ordinary_inputs,
+                source.as_ref(),
+            )
+        });
+        let compound = relative_root
+            .as_ref()
+            .zip(source.as_ref())
+            .and_then(|(root, source)| {
+                match source.project(&driver.executable, capture, &environment, root) {
+                    Ok(projected) => Some(projected),
+                    Err(error) => {
+                        debug!("compound source coordinates rejected: {error:#}");
+                        None
+                    }
+                }
+            });
+        if source.is_some() && compound.is_none() {
+            relative_root = None;
+        }
         let independent_output_arguments = relative_root.as_ref().and_then(|_| {
             independent_output_arguments(&driver, &closure, capture, &ordinary_inputs)
         });
-        // Use the physical-path-aware package builder for both tools and
-        // data; system library aliases such as /lib -> /usr/lib must retain
-        // the same symlink topology as the compiler toolchain.
         let mut inputs = self.package_builder();
-        if let Some(root) = &relative_root {
+        if compound.is_some() {
+            inputs.add_dir(&capture.cwd)?;
+        } else if let Some(root) = &relative_root {
             inputs.add_root_mapping(root.clone(), PathBuf::from(relocation::LOGICAL_ROOT));
         }
         let archive_sources = self.projected_archive_sources(
@@ -1440,9 +1510,43 @@ impl LinkInputs {
             .as_ref()
             .map(|sources| inputs.selected_native_files(sources))
             .transpose()?;
+        let (inputs, compound_replay, projected_arguments) =
+            if let (Some(projected), Some(root), Some(native)) =
+                (compound, &relative_root, relocate_relative)
+            {
+                let physical = inputs.clone().into_native_mapping()?;
+                let candidate = inputs
+                    .with_root_mapping(root.clone(), PathBuf::from(relocation::LOGICAL_ROOT))
+                    .and_then(pkg::ToolchainPackageBuilder::into_native_mapping)
+                    .and_then(|candidate| {
+                        projected
+                            .verify(&candidate, &tools, native)
+                            .map(|verified| (candidate, verified))
+                    });
+                match candidate {
+                    Ok((candidate, verified)) => {
+                        let replay = CompoundReplay {
+                            inputs: physical,
+                            arguments: capture.arguments.clone(),
+                            environment: std::mem::replace(&mut environment, projected.environment),
+                            verified,
+                        };
+                        (candidate, Some(replay), Some(projected.arguments))
+                    }
+                    Err(error) => {
+                        debug!("compound source proof rejected: {error:#}");
+                        relative_root = None;
+                        (physical, None, None)
+                    }
+                }
+            } else {
+                (inputs.into_native_mapping()?, None, None)
+            };
         Ok(DirectDriverPlan {
             tools,
-            inputs: inputs.into_native_mapping()?,
+            inputs,
+            compound_replay,
+            projected_arguments,
             outputs: combined_driver_outputs(
                 driver.compilation.auxiliary,
                 closure.outputs,

@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::{closure::LinkClosure, driver::DriverPlan};
+use super::{closure::LinkClosure, compile::SourceObservation, driver::DriverPlan};
 use crate::build_runtime::lexical_path;
 use crate::compiler::{
     args::{ArgsIter, Argument},
@@ -379,6 +379,7 @@ fn observed_path_roles(
     closure: &LinkClosure,
     capture: &CapturedInvocation,
     environment: &BTreeMap<OsString, OsString>,
+    source: Option<&SourceObservation>,
 ) -> Option<(
     std::collections::BTreeSet<PathBuf>,
     std::collections::BTreeSet<PathBuf>,
@@ -391,11 +392,24 @@ fn observed_path_roles(
         "LIBRARY_PATH",
         "LD_LIBRARY_PATH",
         "LD_RUN_PATH",
+        "CPATH",
+        "C_INCLUDE_PATH",
+        "CPLUS_INCLUDE_PATH",
+        "OBJC_INCLUDE_PATH",
     ] {
+        let source_search = matches!(
+            name,
+            "CPATH" | "C_INCLUDE_PATH" | "CPLUS_INCLUDE_PATH" | "OBJC_INCLUDE_PATH"
+        );
+        if source_search && source.is_none() {
+            continue;
+        }
         if let Some(value) = environment.get(OsStr::new(name)) {
             for path in std::env::split_paths(value) {
                 if path.is_absolute() {
-                    absolute.insert(path);
+                    if !source_search {
+                        absolute.insert(path);
+                    }
                 } else {
                     relatives.insert(capture.cwd.join(path));
                 }
@@ -408,6 +422,14 @@ fn observed_path_roles(
         .with_double_dashes()
     {
         let arg = arg.ok()?;
+        if source.is_some()
+            && let Argument::Raw(path) = &arg
+        {
+            let path = Path::new(path);
+            if path.is_relative() && path != Path::new("-") && path != Path::new("--") {
+                relatives.insert(capture.cwd.join(path));
+            }
+        }
         if let Some(
             ArgData::PassThroughPath(path)
             | ArgData::PreprocessorArgumentPath(path)
@@ -419,11 +441,22 @@ fn observed_path_roles(
         ) = arg.get_data()
         {
             if path.is_absolute() {
-                absolute.insert(path.clone());
+                if source.is_none()
+                    || !matches!(arg.get_data(), Some(ArgData::PreprocessorArgumentPath(_)))
+                {
+                    absolute.insert(path.clone());
+                }
             } else {
                 relatives.insert(capture.cwd.join(path));
             }
         }
+    }
+    if let Some(source) = source {
+        relatives.insert(capture.cwd.join("../".repeat(source.parents)));
+        // Absolute sources are witnessed by the actual frontend and its
+        // line markers. Include sibling source directories in the geometry
+        // without treating installed headers as project roots.
+        relatives.extend(source.absolute_sources.iter().cloned());
     }
     Some((relatives, absolute))
 }
@@ -452,12 +485,14 @@ fn collision_free(
             .chain(closure.outputs.keys())
             .chain(&driver.discovery.files)
             .chain(&driver.discovery.directories)
+            .chain(&driver.compilation.inputs)
+            .chain(&driver.compilation.directories)
             .any(|path| collision(path))
-        || driver
-            .discovery
-            .opened_files
-            .iter()
-            .any(|path| contains_path(path, root) && !closure.files.contains(path))
+        || driver.discovery.opened_files.iter().any(|path| {
+            contains_path(path, root)
+                && !closure.files.contains(path)
+                && !driver.compilation.inputs.contains(path)
+        })
         || closure.outputs.keys().any(|path| !safe_output_parent(path))
     {
         debug!(
@@ -479,12 +514,14 @@ pub(super) fn discover(
     capture: &CapturedInvocation,
     environment: &BTreeMap<OsString, OsString>,
     relocatable_inputs: &dyn Fn() -> bool,
+    source: Option<&SourceObservation>,
 ) -> Option<PathBuf> {
     if !(driver.native_elf_linker || driver.relocatable_coff_linker())
         || driver.opaque_driver
-        || !driver.compilation.tools.is_empty()
-        || !driver.compilation.generated.is_empty()
-        || !driver.compilation.inputs.is_empty()
+        || (source.is_none()
+            && (!driver.compilation.tools.is_empty()
+                || !driver.compilation.generated.is_empty()
+                || !driver.compilation.inputs.is_empty()))
         || closure.paths.opaque
         || capture.cwd.canonicalize().ok().as_ref() != Some(&capture.cwd)
         || capture
@@ -528,22 +565,33 @@ pub(super) fn discover(
         );
         return None;
     }
-    let (relatives, absolute) = observed_path_roles(closure, capture, environment)?;
+    let (relatives, absolute) = observed_path_roles(closure, capture, environment, source)?;
     let root = anchor(&capture.cwd, relatives.clone()).or_else(|| {
         debug!("link relocation rejected: relative path geometry {relatives:?}");
         None
     })?;
+    if source.is_some()
+        && (!crate::compiler::canonical_native::project_coordinate(&root)
+            || root.components().count() <= 2)
+    {
+        return None;
+    }
     if !collision_free(driver, closure, &absolute, &root) {
         return None;
     }
     // A literal path can also occur in a non-path option or environment
     // string, such as a runpath. Do not silently rewrite those bytes.
     let root_bytes = root.as_os_str().as_encoded_bytes();
-    if capture
+    if driver
         .arguments
         .iter()
-        .chain(&driver.arguments)
-        .chain(environment.values())
+        .chain(
+            capture
+                .arguments
+                .iter()
+                .chain(environment.values())
+                .filter(|_| source.is_none()),
+        )
         .any(|arg| memchr::memmem::find(arg.as_encoded_bytes(), root_bytes).is_some())
     {
         debug!(

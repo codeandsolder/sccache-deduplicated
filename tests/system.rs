@@ -1743,6 +1743,12 @@ fn test_system_native_lto_link_projection() -> anyhow::Result<()> {
                 "rcs",
             )
         }),
+        ("GCC compound source and LTO link projection", |fixture| {
+            verify_compound_lto_projection(fixture, "gcc", &["-flto=1"])
+        }),
+        ("LLVM compound source and LTO link projection", |fixture| {
+            verify_compound_lto_projection(fixture, "clang", &["-flto", "-fuse-ld=lld"])
+        }),
         ("GCC implicit thin archive LTO", |fixture| {
             verify_lto_link_projection(fixture, "gcc", "gcc-ar", ("-flto", &[]), "rcsT")
         }),
@@ -1856,6 +1862,75 @@ fn verify_lto_link_projection(
         .current_dir(&second)
         .assert()
         .code(43);
+    Ok(())
+}
+
+fn verify_compound_lto_projection(
+    fixture: &mut WarmDistFixture,
+    compiler: &str,
+    flags: &[&str],
+) -> anyhow::Result<()> {
+    let case = fixture.case()?;
+    let compiler = which(compiler)?;
+    let first = case.root.path().join("first");
+    let second = case.root.path().join("second");
+    for root in [&first, &second] {
+        for directory in ["src", "include", "build"] {
+            fs::create_dir_all(root.join(directory))?;
+        }
+        fs::write(
+            root.join("src/main.c"),
+            concat!(
+                "#include <value.h>\n",
+                "extern int dep(void);\n",
+                "int main(void) { return dep() + VALUE; }\n",
+            ),
+        )?;
+        fs::write(root.join("include/value.h"), "#define VALUE 13\n")?;
+    }
+    fs::write(first.join("src/dep.c"), "int dep(void) { return 29; }\n")?;
+    sccache_command()
+        .arg(&compiler)
+        .current_dir(first.join("build"))
+        .args(["-g", "-O2", "-flto", "-c", "../src/dep.c", "-o", "dep.o"])
+        .assert()
+        .success();
+    fs::copy(first.join("build/dep.o"), second.join("build/dep.o"))?;
+    let link = |root: &Path, refresh: bool| -> anyhow::Result<Vec<u8>> {
+        let cwd = root.join("build");
+        let mut command = sccache_command();
+        command
+            .arg(&compiler)
+            .current_dir(&cwd)
+            .args(["-g", "-O2"])
+            .args(flags)
+            .args(["-I../include", "../src/main.c", "dep.o", "-o", "program"]);
+        if refresh {
+            command.env("SCCACHE_RECACHE", "1");
+        }
+        command.assert().success();
+        Ok(fs::read(cwd.join("program"))?)
+    };
+    zero_stats();
+    let baseline = link(&first, false)?;
+    assert_eq!(baseline, link(&second, false)?);
+    get_stats(|info| {
+        assert_eq!(1, info.stats.cache_misses.all());
+        assert_eq!(1, info.stats.cache_hits.all());
+        assert_eq!(0, info.stats.dist_errors);
+    });
+    assert_eq!(baseline, link(&second, true)?);
+    for root in [&first, &second] {
+        Command::new(root.join("build/program")).assert().code(42);
+    }
+    fs::write(second.join("include/value.h"), "#define VALUE 14\n")?;
+    zero_stats();
+    assert_ne!(baseline, link(&second, false)?);
+    get_stats(|info| {
+        assert_eq!(1, info.stats.cache_misses.all());
+        assert_eq!(0, info.stats.cache_hits.all());
+    });
+    Command::new(second.join("build/program")).assert().code(43);
     Ok(())
 }
 
