@@ -552,7 +552,7 @@ fn namespace_operands_match(
     root: &Path,
     mut absolute: std::collections::BTreeSet<PathBuf>,
     compound: bool,
-) -> Option<bool> {
+) -> bool {
     // A caller-selected absolute command operand can move only in a
     // compound namespace, where the driver's typed arguments are projected.
     // A symlink spelling outside that namespace must still remain literal.
@@ -565,22 +565,24 @@ fn namespace_operands_match(
             .cloned(),
     );
     if compound
-        && (!crate::compiler::canonical_native::project_coordinate(&root)
+        && (!crate::compiler::canonical_native::project_coordinate(root)
             || root.components().count() <= 2)
     {
-        return Some(false);
+        return false;
     }
     if !collision_free(driver, closure, &absolute, root) {
-        return Some(false);
+        return false;
     }
     // A literal path can also occur in a non-path option or environment
     // string, such as a runpath. Do not silently rewrite those bytes.
     let root_bytes = root.as_os_str().as_encoded_bytes();
     let linker_arguments = if compound {
-        super::closure::rewrite_arguments(driver.arguments.clone(), &|path| {
+        let Ok(arguments) = super::closure::rewrite_arguments(driver.arguments.clone(), &|path| {
             projected_operand(root, path)
-        })
-        .ok()?
+        }) else {
+            return false;
+        };
+        arguments
     } else {
         driver.arguments.clone()
     };
@@ -599,9 +601,9 @@ fn namespace_operands_match(
             "link relocation rejected: literal reference to {}",
             root.display()
         );
-        return Some(false);
+        return false;
     }
-    Some(true)
+    true
 }
 
 /// The selected anchor includes every relative traversal, even currently
@@ -676,7 +678,7 @@ pub(super) fn discover(
         &root,
         absolute,
         source.is_some(),
-    )? {
+    ) {
         return None;
     }
     // The selected backend and its complete input closure must support
