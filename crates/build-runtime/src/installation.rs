@@ -213,6 +213,43 @@ pub struct InstallationRecipe {
 
 #[cfg(all(target_os = "linux", feature = "store"))]
 impl crate::NativeStore {
+    /// Publish the complete immutable installation generation, including its
+    /// compiler roles, as one indexed CAS tree. The component leases retain
+    /// the existing bytes while the new root is published.
+    ///
+    /// # Errors
+    /// Missing package content, conflicting installation metadata or CAS
+    /// publication failure.
+    pub fn publish_installation(
+        &self,
+        installation: &InstallationRecipe,
+    ) -> Result<crate::TreeLease> {
+        use crate::{TreeLayer, TreeLayerKind, TreeMetadata};
+        let mut recipe = installation.tree_recipe()?;
+        let mut metadata = Vec::new();
+        write_compiler_descriptors(&mut metadata, &installation.compilers)?;
+        let staged = self.stage(metadata.as_slice())?;
+        let metadata_tree = TreeManifest {
+            root: TreeMetadata::COMPILER_DIRECTORY,
+            entries: BTreeMap::from([(
+                TreePath::new(COMPILER_METADATA_PATH.as_bytes().to_vec())?,
+                TreeEntry::File {
+                    blob: staged.reference(),
+                    metadata: TreeMetadata::compiler_file(0o644),
+                },
+            )]),
+        };
+        let metadata_lease = self.publish_tree_pinned(&metadata_tree, vec![staged])?;
+        recipe.layers.push(TreeLayer {
+            kind: TreeLayerKind::Immutable,
+            tree: metadata_lease.id(),
+            source: None,
+            destination: None,
+        });
+        let composed = self.lease_recipe(&recipe)?;
+        self.publish_tree_pinned(composed.manifest(), Vec::new())
+    }
+
     /// Project the declared installation payload of an original toolchain
     /// archive without executing installer scripts or reading file contents.
     ///

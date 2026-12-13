@@ -85,8 +85,13 @@ pub(super) fn compose(store: &Path, specification: &Path, output: &Path) -> Resu
     let bytes = sccache_bounded_io::read_file(File::open(specification)?, 64 * 1024 * 1024)?;
     let specification: Specification = serde_json::from_slice(&bytes)?;
     let recipe = specification.recipe(&store)?;
+    let environment = store.publish_installation(&recipe)?;
     sccache_atomic_file::replace(output, sccache_atomic_file::Durability::File, |file| {
         recipe.write(file.as_file_mut())
     })?;
+    println!(
+        "{}",
+        sccache::build_runtime::ContentId(environment.id().0).to_hex()
+    );
     Ok(())
 }

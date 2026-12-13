@@ -212,6 +212,7 @@ async fn execute_job(
                     Some(Arc::new(
                         crate::dist::native::broker::NativeDescriptors::new(native_descriptors),
                     )),
+                    Some(memos),
                     &tokio::runtime::Handle::current(),
                 )
                 .await

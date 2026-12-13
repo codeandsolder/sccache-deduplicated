@@ -32,6 +32,7 @@ pub(super) fn identity(file: &File) -> Result<Generation> {
 // Deeper paths are looked up exactly in the same live generation.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Index {
+    pub tree: TreeId,
     entries: BTreeMap<TreePath, TreeEntry>,
     linked: BTreeSet<TreePath>,
     pub targets: BTreeSet<String>,
@@ -50,12 +51,14 @@ fn shallow(path: &[u8]) -> bool {
 impl Index {
     #[cfg(any(feature = "dist-server", test))]
     fn new(
+        id: TreeId,
         tree: &TreeManifest,
         targets: BTreeSet<String>,
         compilers: BTreeMap<TreePath, crate::build_runtime::CompilerDriver>,
         libraries: BTreeMap<TreePath, LibraryGroup>,
     ) -> Self {
         Self {
+            tree: id,
             entries: tree
                 .entries
                 .iter()
@@ -133,6 +136,7 @@ pub(super) struct Mounted {
     mount: InstallationMount,
     index: Index,
     encoded: File,
+    root_manifest: File,
     blobs: BTreeMap<crate::build_runtime::ContentId, u64>,
     groups: Groups,
 }
@@ -153,7 +157,13 @@ impl Mounted {
     pub(super) fn library_files(&self, trees: &[TreeId]) -> Result<Vec<&File>> {
         trees
             .iter()
-            .map(|id| Ok(&self.groups.get(id)?.encoded))
+            .map(|id| {
+                if *id == self.index.tree {
+                    Ok(&self.root_manifest)
+                } else {
+                    Ok(&self.groups.get(id)?.encoded)
+                }
+            })
             .collect()
     }
 
@@ -185,7 +195,13 @@ impl Mounted {
             libraries: Arc::new(move |trees| {
                 trees
                     .iter()
-                    .map(|id| Ok(libraries.groups.get(id)?.manifest.clone()))
+                    .map(|id| {
+                        if *id == libraries.index.tree {
+                            Ok(libraries.mount.lease().manifest().clone())
+                        } else {
+                            Ok(libraries.groups.get(id)?.manifest.clone())
+                        }
+                    })
                     .collect()
             }),
             provider: ReferenceBlobProvider::new(move |blob| {
@@ -224,38 +240,10 @@ impl Installations {
             }
             let (_, file) = super::digests::open_trusted_catalog(&config.recipe)?;
             let recipe = crate::build_runtime::InstallationRecipe::read(file)?;
-            let mut trees = recipe.tree_recipe()?;
-            // Expose the very same immutable role table to callers such as
-            // the native Rust planner, which run outside the private broker.
-            // Keep the small overlay leased until the mount owns its pins.
-            let mut metadata = Vec::new();
-            crate::build_runtime::write_compiler_descriptors(&mut metadata, &recipe.compilers)?;
-            let staged = store.stage(metadata.as_slice())?;
-            let metadata_tree = TreeManifest {
-                root: TreeMetadata::COMPILER_DIRECTORY,
-                entries: BTreeMap::from([(
-                    TreePath::new(
-                        crate::build_runtime::COMPILER_METADATA_PATH
-                            .as_bytes()
-                            .to_vec(),
-                    )?,
-                    TreeEntry::File {
-                        blob: staged.reference(),
-                        metadata: TreeMetadata::compiler_file(0o644),
-                    },
-                )]),
-            };
-            let metadata_lease = store.publish_tree_pinned(&metadata_tree, vec![staged])?;
-            trees.layers.push(crate::build_runtime::TreeLayer {
-                kind: crate::build_runtime::TreeLayerKind::Immutable,
-                tree: metadata_lease.id(),
-                source: None,
-                destination: None,
-            });
             let lease = store
-                .lease_recipe(&trees)
+                .publish_installation(&recipe)
                 .context("installation component trees must be resident in the local CAS")?;
-            let tree = lease.manifest().clone();
+            let tree = lease.manifest();
             // The configured mount is explicitly public. Its blob broker
             // must not bypass private permissions on any component entry.
             ensure!(
@@ -291,12 +279,14 @@ impl Installations {
         let blobs = tree.blobs()?;
         let mut groups = Groups::new(tree)?;
         let index = Index::new(
+            mount.lease().id(),
             tree,
             targets,
             compilers,
             std::mem::take(&mut groups.selections),
         );
         let encoded = super::probe_artifact::encode(&index)?;
+        let root_manifest = super::probe_artifact::encode(tree)?;
         let generation = identity(mount.root())?;
         ensure!(
             generations
@@ -306,6 +296,7 @@ impl Installations {
                         mount,
                         index,
                         encoded,
+                        root_manifest,
                         blobs,
                         groups,
                     })
@@ -433,6 +424,27 @@ pub fn compiler_descriptor(
         }));
     }
     Ok(None)
+}
+
+/// Obtain a complete installation tree through its existing generation
+/// lease, without enumerating or reading installed files in the caller.
+#[cfg(all(
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub fn prepared_installation(
+    root: &Path,
+    admit: impl FnOnce(&File) -> Result<Option<Proof>>,
+) -> Result<crate::build_runtime::PreparedTree> {
+    let descriptor = File::open(root)?;
+    let proof = admit(&descriptor)?.context("managed installation is not mounted")?;
+    let id = proof.index.tree;
+    let mut manifests = (proof.libraries)(&[id])?;
+    ensure!(manifests.len() == 1, "invalid installation tree response");
+    let manifest = manifests.pop().context("missing installation manifest")?;
+    let tree = crate::build_runtime::PreparedTree::from_references(manifest, &proof.provider)?;
+    ensure!(tree.id() == id, "installation tree identity mismatch");
+    Ok(tree)
 }
 
 /// Executor-local admission. This is a live root, not an assertion about

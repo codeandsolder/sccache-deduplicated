@@ -2419,6 +2419,23 @@ driver paths. For example (substitute the real trusted package checksums):
 Add the actual required runtime and cross-toolchain packages to the
 specification; package selection is not a dependency resolver. Archives
 whose payload lives beneath a release directory may specify `source`.
+The compose command prints the complete installation generation's BLAKE3
+tree ID after publishing it in the local CAS. The compiler role table is
+part of this tree, so changing a role changes the generation even when its
+executable bytes are identical. Daemon mounts retain that same indexed tree;
+the existing immutable generation broker serves its complete manifest as
+well as the smaller selected library trees.
+
+A declared native action can specify `"environment_root": "/path/to/managed-mount"`
+to use this tree as its read-only sandbox root layer. Its usual project
+mounts, explicit output and scratch directories, and stdin remain separate
+action inputs. The base selection path is not a cache input: the actual
+immutable tree is. The caller does not capture or hash its installed files.
+The mount must have been provisioned and admitted by the managed daemon.
+This is also the foundation for using the same fixed environment in
+automatic compiler actions; ordinary compiler preparation still performs
+its existing toolchain selection until that path is migrated.
+
 Payload projection uses the already verified file blobs and preserves
 hardlinks; it does not execute package installation scripts. Driver
 declarations support Rust/Clippy, GCC/G++, Clang/Clang++, Clang-CL/MSVC, CUDA

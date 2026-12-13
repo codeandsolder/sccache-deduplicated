@@ -308,6 +308,38 @@ mod tests {
             crate::read_compiler_descriptors(bytes.as_slice())?,
             recipe.compilers
         );
+        let environment = store.publish_installation(&recipe)?;
+        assert!(environment.is_indexed());
+        assert_eq!(
+            store
+                .lookup_tree(environment.id())?
+                .context("published environment missing")?
+                .id(),
+            environment.id()
+        );
+        assert_eq!(store.publish_installation(&recipe)?.id(), environment.id());
+        let metadata = environment
+            .manifest()
+            .entries
+            .get(crate::COMPILER_METADATA_PATH.as_bytes())
+            .context("missing environment role table")?;
+        let TreeEntry::File { blob, .. } = metadata else {
+            anyhow::bail!("environment role table is not a file");
+        };
+        let (file, encoding) = environment.open_physical(blob.id)?;
+        assert_eq!(
+            crate::read_compiler_descriptors(crate::BlobReader::open(file, encoding)?)?,
+            recipe.compilers
+        );
+        let role = recipe
+            .compilers
+            .get_mut(b"bin/rustc".as_slice())
+            .context("compiler role missing")?;
+        *role = CompilerDriver::Gcc {
+            version: "16.2.2".into(),
+            cxx: false,
+        };
+        assert_ne!(store.publish_installation(&recipe)?.id(), environment.id());
         recipe.compilers.insert(
             TreePath::new(b"bin/missing".to_vec())?,
             CompilerDriver::TaskingVx,
