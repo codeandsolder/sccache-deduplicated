@@ -991,9 +991,10 @@ impl Activity {
         if let Some(report) = native.last() {
             state.history.action = Some(report.key);
             state.history.outcome = Some(
-                if native
-                    .iter()
-                    .any(|report| matches!(report.source, NativeBuildSource::Worker(_)))
+                if state.distributed_job.is_some()
+                    || native
+                        .iter()
+                        .any(|report| matches!(report.source, NativeBuildSource::Worker(_)))
                 {
                     TraceOutcome::Worker
                 } else {
@@ -1743,6 +1744,41 @@ mod tests {
         assert!(attributes.contains(&("sccache.exit_code", "7".into())));
         assert!(attributes.contains(&("sccache.diagnostic", "failed\n".into())));
         Ok(())
+    }
+
+    #[cfg(feature = "dist-client")]
+    #[tokio::test]
+    async fn cached_result_after_worker_assignment_is_not_a_pure_hit() {
+        use crate::build_runtime::{ActionKey, ActionMode, PeerId};
+        let identity = CompileIdentity {
+            client_pid: 7,
+            exe: "rustc".into(),
+            cwd: "/build".into(),
+        };
+        let activity = Arc::new(Activity::new(
+            "retry".into(),
+            &identity,
+            CompileOwner::Daemon,
+        ));
+        let cached = NativeCompileReport {
+            key: ActionKey([1; 32]),
+            mode: ActionMode::Reuse,
+            source: NativeBuildSource::Hit,
+            stage: NativeStage::Link,
+            successful: true,
+            duration: Duration::ZERO,
+        };
+        activity.finished_status(&[cached], Some(0), None, &[]);
+        assert_eq!(activity.snapshot().trace.outcome, Some(TraceOutcome::Hit));
+        scope(&activity, async {
+            job(1, PeerId::from_digest([3; 32]), Some("acer".into()));
+        })
+        .await;
+        activity.finished_status(&[cached], Some(0), None, &[]);
+        assert_eq!(
+            activity.snapshot().trace.outcome,
+            Some(TraceOutcome::Worker)
+        );
     }
 
     #[tokio::test(start_paused = true)]
