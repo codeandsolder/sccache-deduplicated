@@ -2671,6 +2671,8 @@ fn native_c_preprocessing_proofs_eliminate_warm_launches() -> Result<()> {
         None,
         ConnectionLimits::default(),
     )?;
+    let direct = root.join("direct.toml");
+    fs::write(&direct, "client_side_mode = false\n")?;
     // The projected namespace must not use the sandbox's private /tmp as
     // the source root. Keep output directory mutations separate from header
     // search directories, which are legitimate witness dependencies.
@@ -2714,6 +2716,7 @@ fn native_c_preprocessing_proofs_eliminate_warm_launches() -> Result<()> {
                     "-o",
                     "out/probe.o",
                 ])
+                .env("SCCACHE_CONF", &direct)
                 .env("SOURCE_DATE_EPOCH", "1700000000")
                 .env("SCCACHE_LOG", "sccache::native_action=info")
                 .current_dir(&cwd)
