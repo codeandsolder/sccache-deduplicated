@@ -42,7 +42,7 @@ pub struct ReclamationPlan {
 /// Input and delivery can overlap; either counts the distinct union once.
 /// All fields count allocated bytes. No observation is not evidence that
 /// a blob is useless.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReclamationDemand {
     pub input: u64,
     pub delivery: u64,
@@ -51,7 +51,7 @@ pub struct ReclamationDemand {
 }
 
 impl ReclamationDemand {
-    fn record(
+    pub(in crate::store) fn record(
         &mut self,
         allocated: u64,
         observations: &[Option<UsageRecord>; 2],
@@ -76,7 +76,7 @@ impl ReclamationDemand {
         }
     }
 
-    const fn merge(&mut self, other: Self) {
+    pub(in crate::store) const fn merge(&mut self, other: Self) {
         self.input = self.input.saturating_add(other.input);
         self.delivery = self.delivery.saturating_add(other.delivery);
         self.either = self.either.saturating_add(other.either);

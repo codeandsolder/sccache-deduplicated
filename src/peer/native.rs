@@ -663,6 +663,7 @@ fn trace_reclamation(report: &SpaceReport, started: u64) {
             && report.compacted_retention_roots == 0
             && report.collected_blobs == 0
             && report.collection_failures == 0
+            && report.eviction_regret.is_none()
             && report.timing.total < std::time::Duration::from_millis(100))
     {
         return;
@@ -717,6 +718,28 @@ fn trace_reclamation(report: &SpaceReport, started: u64) {
             report.target_satisfied.to_string(),
         ),
     ];
+    let demand = report.collected_demand_allocated_bytes;
+    span.attributes.extend([
+        (
+            "sccache.collected_input_demand_allocated_bytes",
+            demand.input.to_string(),
+        ),
+        (
+            "sccache.collected_delivery_demand_allocated_bytes",
+            demand.delivery.to_string(),
+        ),
+        (
+            "sccache.collected_observed_demand_allocated_bytes",
+            demand.either.to_string(),
+        ),
+        (
+            "sccache.collected_current_generation_demand_allocated_bytes",
+            demand.current_generation.to_string(),
+        ),
+    ]);
+    if let Some(regret) = report.eviction_regret {
+        trace_eviction_regret(&mut span, regret);
+    }
     let timing = report.timing;
     span.attributes.extend(
         [
@@ -733,6 +756,110 @@ fn trace_reclamation(report: &SpaceReport, started: u64) {
         trace_reclamation_plan(&mut span, plan);
     }
     latency_trace::submit(vec![span]);
+}
+
+fn trace_eviction_regret(
+    span: &mut sccache::latency_trace::LatencySpan,
+    regret: sccache::build_runtime::EvictionRegret,
+) {
+    span.attributes.extend(
+        [
+            ("sccache.regret_tracking_since_ms", regret.tracking_since_ms),
+            ("sccache.regret_collected_blobs", regret.collected_blobs),
+            (
+                "sccache.regret_collected_allocated_bytes",
+                regret.collected_allocated_bytes,
+            ),
+            (
+                "sccache.regret_collected_unknown_allocation",
+                regret.collected_unknown_allocation,
+            ),
+            (
+                "sccache.regret_recovered_collections",
+                regret.recovered_collections,
+            ),
+            ("sccache.regret_admissions", regret.admissions),
+            (
+                "sccache.regret_admissions_without_witness",
+                regret.admissions_without_witness,
+            ),
+            ("sccache.regret_readmitted_blobs", regret.readmitted_blobs),
+            (
+                "sccache.regret_readmitted_logical_bytes",
+                regret.readmitted_logical_bytes,
+            ),
+            (
+                "sccache.regret_readmitted_prior_allocated_bytes",
+                regret.readmitted_prior_allocated_bytes,
+            ),
+            (
+                "sccache.regret_readmitted_unknown_prior_allocation",
+                regret.readmitted_unknown_prior_allocation,
+            ),
+            (
+                "sccache.regret_readmitted_input_blobs",
+                regret.readmitted_input_blobs,
+            ),
+            (
+                "sccache.regret_readmitted_input_logical_bytes",
+                regret.readmitted_input_logical_bytes,
+            ),
+            (
+                "sccache.regret_readmitted_delivery_blobs",
+                regret.readmitted_delivery_blobs,
+            ),
+            (
+                "sccache.regret_readmitted_delivery_logical_bytes",
+                regret.readmitted_delivery_logical_bytes,
+            ),
+            (
+                "sccache.regret_readmitted_observed_blobs",
+                regret.readmitted_observed_blobs,
+            ),
+            (
+                "sccache.regret_readmitted_observed_logical_bytes",
+                regret.readmitted_observed_logical_bytes,
+            ),
+            (
+                "sccache.regret_readmitted_successful_execution_blobs",
+                regret.readmitted_successful_execution_blobs,
+            ),
+            (
+                "sccache.regret_readmitted_successful_execution_logical_bytes",
+                regret.readmitted_successful_execution_logical_bytes,
+            ),
+            ("sccache.regret_expired_witnesses", regret.expired_witnesses),
+            (
+                "sccache.regret_capacity_discarded_witnesses",
+                regret.capacity_discarded_witnesses,
+            ),
+            (
+                "sccache.regret_retained_witnesses",
+                regret.retained_witnesses,
+            ),
+            (
+                "sccache.regret_witness_payload_bytes",
+                regret.witness_payload_bytes,
+            ),
+            (
+                "sccache.regret_collected_input_demand_allocated_bytes",
+                regret.collected_demand_allocated_bytes.input,
+            ),
+            (
+                "sccache.regret_collected_delivery_demand_allocated_bytes",
+                regret.collected_demand_allocated_bytes.delivery,
+            ),
+            (
+                "sccache.regret_collected_observed_demand_allocated_bytes",
+                regret.collected_demand_allocated_bytes.either,
+            ),
+            (
+                "sccache.regret_collected_current_generation_demand_allocated_bytes",
+                regret.collected_demand_allocated_bytes.current_generation,
+            ),
+        ]
+        .map(|(key, value)| (key, value.to_string())),
+    );
 }
 
 fn trace_reclamation_plan(
