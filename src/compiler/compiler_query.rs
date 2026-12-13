@@ -239,7 +239,11 @@ mod ordinary_tests {
         assert!(!expected.exists());
         next_command(
             &creator,
-            Ok(MockChild::new(exit_status(7), "stdout", "stderr")),
+            Ok(MockChild::new(
+                crate::util::exit_status_from_code(7),
+                "stdout",
+                "stderr",
+            )),
         );
         let raw = runtime.block_on(query.run(&creator, Vec::new(), None, Reuse::Verified))?;
         assert_eq!(raw.status.code(), Some(7));
@@ -247,7 +251,11 @@ mod ordinary_tests {
         assert_eq!(raw.stderr, b"stderr");
         next_command(
             &creator,
-            Ok(MockChild::new(exit_status(7), "stdout", "stderr")),
+            Ok(MockChild::new(
+                crate::util::exit_status_from_code(7),
+                "stdout",
+                "stderr",
+            )),
         );
         let error = runtime
             .block_on(query.run_checked(&creator, Vec::new(), None, Reuse::Verified))
