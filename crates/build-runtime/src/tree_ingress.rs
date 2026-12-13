@@ -135,7 +135,7 @@ pub struct TreeIngress {
 
 impl TreeIngress {
     /// The co-resident submission service shares this exact managed store.
-    #[must_use]
+    #[must_use = "use the existing store rather than opening another instance"]
     pub fn store(&self) -> NativeStore {
         self.store.clone()
     }

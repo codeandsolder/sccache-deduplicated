@@ -2104,7 +2104,7 @@ mod server {
 
         /// Share the worker's existing managed content store with submission.
         #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
-        #[must_use]
+        #[must_use = "the submission service must share the worker store"]
         pub fn observation_store(&self) -> crate::build_runtime::NativeStore {
             self._handler.tree_ingress().store()
         }

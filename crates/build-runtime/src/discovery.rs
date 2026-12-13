@@ -990,7 +990,7 @@ const fn writable_open(flags: u64) -> bool {
         || flags & libc::O_TMPFILE as u64 == libc::O_TMPFILE as u64
 }
 
-fn ordinary_output_flags(flags: u64) -> bool {
+const fn ordinary_output_flags(flags: u64) -> bool {
     let required = (libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC) as u64;
     let optional = (libc::O_CLOEXEC | libc::O_NOCTTY | libc::O_LARGEFILE) as u64;
     flags & !optional == required
@@ -1569,98 +1569,7 @@ impl<'a> Tracees<'a> {
             libc::PTRACE_SYSCALL_INFO_ENTRY => {
                 // SAFETY: kernel discriminant identifies the entry member.
                 let event = unsafe { info.u.entry };
-                observations
-                    .descriptor_origins
-                    .syscall(event.nr, event.args);
-                if observations.mode == DiscoveryMode::NormalizeAndWitness {
-                    observations.output_syscall_entry(pid, event.nr, event.args);
-                }
-                if let Some(operation) = Operation::decode(event.nr, event.args) {
-                    let path = operation
-                        .path()
-                        .resolve_with_origin(pid)
-                        .map(|(path, origin)| {
-                            if origin.is_some_and(|fd| {
-                                fd == libc::AT_FDCWD
-                                    || (path.is_some()
-                                        && !observations
-                                            .descriptor_origins
-                                            .opened
-                                            .contains_key(&fd))
-                            }) {
-                                observations.observe_cwd();
-                            }
-                            path
-                        });
-                    let flags = operation.open_flags(pid);
-                    // openat2 can interpret an absolute name relative to a
-                    // directory descriptor; the ordinary path witness cannot.
-                    if let Operation::OpenAt2 { how, .. } = operation
-                        && how
-                            .checked_add(16)
-                            .and_then(|address| read_bytes::<8>(pid, address).ok())
-                            .is_none_or(|bytes| {
-                                u64::from_ne_bytes(bytes) & libc::RESOLVE_IN_ROOT != 0
-                            })
-                    {
-                        observations.invalidate_witness();
-                    }
-                    if observations.mode == DiscoveryMode::NormalizeAndWitness
-                        && let Ok(Some(path)) = &path
-                        && observations.excluded.contains(path)
-                        && let Ok(Some(flags)) = &flags
-                        && writable_open(*flags)
-                        && !ordinary_output_open(event.nr, event.args, *flags)
-                    {
-                        observations.invalidate_witness();
-                    }
-                    observations.witness_pending(pid, operation, &path, &flags);
-                    self.pending.insert(
-                        pid,
-                        Pending {
-                            #[cfg(feature = "mapping")]
-                            runtime: None,
-                            operation,
-                            path,
-                            flags,
-                        },
-                    );
-                } else if matches!(
-                    libc::c_long::try_from(event.nr).ok(),
-                    Some(
-                        libc::SYS_connect
-                            | libc::SYS_recvfrom
-                            | libc::SYS_recvmsg
-                            | libc::SYS_io_uring_enter
-                    )
-                ) {
-                    // External communication is not a filesystem witness.
-                    observations.invalidate_witness();
-                } else if !independent_probe_syscall(event.nr) {
-                    observations.observe_cwd();
-                    if observations.mode == DiscoveryMode::NormalizeAndWitness
-                        && !matches!(
-                            libc::c_long::try_from(event.nr).ok(),
-                            Some(
-                                libc::SYS_clone
-                                    | libc::SYS_clone3
-                                    | libc::SYS_getcwd
-                                    | libc::SYS_sysinfo
-                            )
-                        )
-                    {
-                        #[cfg(target_arch = "x86_64")]
-                        let allowed = matches!(
-                            libc::c_long::try_from(event.nr).ok(),
-                            Some(libc::SYS_fork | libc::SYS_vfork)
-                        );
-                        #[cfg(not(target_arch = "x86_64"))]
-                        let allowed = false;
-                        if !allowed {
-                            observations.invalidate_witness();
-                        }
-                    }
-                }
+                self.witness_entry(pid, observations, event.nr, event.args);
             }
             libc::PTRACE_SYSCALL_INFO_EXIT => {
                 // SAFETY: kernel discriminant identifies the exit member.
@@ -1689,6 +1598,95 @@ impl<'a> Tracees<'a> {
         }
         self.resume_mode(pid, None, observations.resume_mode())?;
         Ok(())
+    }
+
+    fn witness_entry(
+        &mut self,
+        pid: Pid,
+        observations: &mut Observations<'_>,
+        number: u64,
+        arguments: [u64; 6],
+    ) {
+        observations.descriptor_origins.syscall(number, arguments);
+        if observations.mode == DiscoveryMode::NormalizeAndWitness {
+            observations.output_syscall_entry(pid, number, arguments);
+        }
+        if let Some(operation) = Operation::decode(number, arguments) {
+            let path = operation
+                .path()
+                .resolve_with_origin(pid)
+                .map(|(path, origin)| {
+                    if origin.is_some_and(|fd| {
+                        fd == libc::AT_FDCWD
+                            || (path.is_some()
+                                && !observations.descriptor_origins.opened.contains_key(&fd))
+                    }) {
+                        observations.observe_cwd();
+                    }
+                    path
+                });
+            let flags = operation.open_flags(pid);
+            // openat2 can interpret an absolute name relative to a
+            // directory descriptor; the ordinary path witness cannot.
+            if let Operation::OpenAt2 { how, .. } = operation
+                && how
+                    .checked_add(16)
+                    .and_then(|address| read_bytes::<8>(pid, address).ok())
+                    .is_none_or(|bytes| u64::from_ne_bytes(bytes) & libc::RESOLVE_IN_ROOT != 0)
+            {
+                observations.invalidate_witness();
+            }
+            if observations.mode == DiscoveryMode::NormalizeAndWitness
+                && let Ok(Some(path)) = &path
+                && observations.excluded.contains(path)
+                && let Ok(Some(flags)) = &flags
+                && writable_open(*flags)
+                && !ordinary_output_open(number, arguments, *flags)
+            {
+                observations.invalidate_witness();
+            }
+            observations.witness_pending(pid, operation, &path, &flags);
+            self.pending.insert(
+                pid,
+                Pending {
+                    #[cfg(feature = "mapping")]
+                    runtime: None,
+                    operation,
+                    path,
+                    flags,
+                },
+            );
+        } else if matches!(
+            libc::c_long::try_from(number).ok(),
+            Some(
+                libc::SYS_connect
+                    | libc::SYS_recvfrom
+                    | libc::SYS_recvmsg
+                    | libc::SYS_io_uring_enter
+            )
+        ) {
+            // External communication is not a filesystem witness.
+            observations.invalidate_witness();
+        } else if !independent_probe_syscall(number) {
+            observations.observe_cwd();
+            if observations.mode == DiscoveryMode::NormalizeAndWitness
+                && !matches!(
+                    libc::c_long::try_from(number).ok(),
+                    Some(libc::SYS_clone | libc::SYS_clone3 | libc::SYS_getcwd | libc::SYS_sysinfo)
+                )
+            {
+                #[cfg(target_arch = "x86_64")]
+                let allowed = matches!(
+                    libc::c_long::try_from(number).ok(),
+                    Some(libc::SYS_fork | libc::SYS_vfork)
+                );
+                #[cfg(not(target_arch = "x86_64"))]
+                let allowed = false;
+                if !allowed {
+                    observations.invalidate_witness();
+                }
+            }
+        }
     }
 
     fn guarded_syscall(&mut self, pid: Pid, observations: &Observations<'_>) -> Result<()> {

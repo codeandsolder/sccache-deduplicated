@@ -372,7 +372,17 @@ impl<'a> RuntimeOverlay<'a> {
         self.mount_private_cow(std::borrow::Cow::Borrowed(mounts))
     }
 
-    #[cfg(all(target_os = "linux", feature = "mapping"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            feature = "mapping",
+            all(
+                feature = "normalized-discovery",
+                target_env = "gnu",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
     fn mount_private_cow(
         &mut self,
         mounts: std::borrow::Cow<'a, BTreeMap<BuildPath, crate::TreeManifest>>,

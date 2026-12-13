@@ -103,6 +103,9 @@ impl MappedTree {
 
     /// Physical metadata exposed by discovery-only bind mounts. The
     /// normalized tree ID alone does not identify this metadata.
+    ///
+    /// # Errors
+    /// A physical input is unavailable, not regular, or too recently mutated.
     pub fn discovery_versions(&self) -> Result<BTreeMap<crate::TreePath, FileVersion>> {
         let mut versions = BTreeMap::new();
         for (destination, source) in &self.entries {
@@ -120,6 +123,9 @@ impl MappedTree {
     }
 
     /// Execute discovery using exactly this input placement.
+    ///
+    /// # Errors
+    /// Sandbox construction, process execution or status verification fails.
     pub fn projected_discovery(
         self,
         invocation: &crate::sandbox::SandboxInvocation,
