@@ -135,10 +135,18 @@ impl NativeStore {
         &self,
         blob: BlobRef,
     ) -> Result<Option<(File, crate::BlobEncoding)>> {
+        // A short-lived indexed pin prevents collection/re-admission from
+        // moving the successful source observation to a different residency.
+        // Pending-only content uses the ordinary reservation barrier.
+        let reservation = self.pin_indexed_blobs(&BTreeMap::from([(blob.id, blob.size)]))?;
+        if !reservation.missing().is_empty() {
+            return Ok(None);
+        }
         let source = self.open_available_physical(blob)?;
         if source.is_some() {
             self.record_delivery_open(blob.id);
         }
+        drop(reservation);
         Ok(source)
     }
 

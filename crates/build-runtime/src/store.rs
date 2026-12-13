@@ -31,6 +31,8 @@ use super::{
 
 mod allocation;
 mod integrity;
+mod regret;
+pub use regret::EvictionRegret;
 // This is an application-level page cache, in addition to the filesystem
 // cache/ARC. Keep the durable index useful without pinning a GiB per store.
 const INDEX_PAGE_CACHE_BYTES: usize = 128 * 1024 * 1024;
@@ -691,6 +693,7 @@ pub struct GarbageCollected {
     /// Ledger allocation removed after unlink and directory sync; not a
     /// claim about blocks freed by ZFS snapshots or shared extents.
     pub allocated_bytes: u64,
+    pub demand_allocated_bytes: ReclamationDemand,
     pub failed: Vec<ContentId>,
 }
 
@@ -699,6 +702,8 @@ impl GarbageCollected {
         self.blobs = self.blobs.saturating_add(other.blobs);
         self.logical_bytes = self.logical_bytes.saturating_add(other.logical_bytes);
         self.allocated_bytes = self.allocated_bytes.saturating_add(other.allocated_bytes);
+        self.demand_allocated_bytes
+            .merge(other.demand_allocated_bytes);
         self.failed.extend(other.failed);
     }
 }
@@ -779,6 +784,7 @@ fn persist_usage(db: &Database, records: &[(space::UsageRoot, space::UsageRecord
         let mut usage = write.open_table(USAGE)?;
         let mut input = write.open_table(BLOB_DEMAND)?;
         let mut delivery = write.open_table(BLOB_DELIVERY)?;
+        let mut regret = regret::Journal::open(&write)?;
         for (root, record) in records {
             if let space::UsageRoot::Blob(id, kind) = root {
                 let bytes = encoding().encode(&(record, record.demand_generation))?;
@@ -787,11 +793,13 @@ fn persist_usage(db: &Database, records: &[(space::UsageRoot, space::UsageRecord
                     space::DemandKind::Delivery => &mut delivery,
                 };
                 table.insert(&id.0, bytes.as_slice())?;
+                regret.observe(*id, *kind, *record)?;
             } else {
                 let bytes = encoding().encode(record)?;
                 usage.insert(&root.key(), bytes.as_slice())?;
             }
         }
+        regret.finish()?;
     }
     write.commit()?;
     Ok(())
@@ -1628,6 +1636,7 @@ impl Inner {
             let blobs = read.open_table(BLOBS)?;
             let layouts = read.open_table(BLOB_LAYOUTS)?;
             let mut allocations = allocation::Ledger::open(&write)?;
+            regret::recover_pending(&read, &write, &allocations, self.demand_generation)?;
             allocations.reset()?;
             for entry in blobs.iter()? {
                 let (id, _) = entry?;
@@ -1683,14 +1692,20 @@ fn read_usage_records(
         for entry in read.open_table(kind.table())?.iter()? {
             let (id, value) = entry?;
             if live.get(id.value())?.is_some() {
-                let (mut record, generation): (space::UsageRecord, u64) =
-                    encoding().decode(value.value())?;
-                record.demand_generation = generation;
-                usage.insert(space::UsageRoot::Blob(ContentId(*id.value()), kind), record);
+                usage.insert(
+                    space::UsageRoot::Blob(ContentId(*id.value()), kind),
+                    decode_demand(value.value())?,
+                );
             }
         }
     }
     Ok(usage)
+}
+
+fn decode_demand(value: &[u8]) -> Result<space::UsageRecord> {
+    let (mut record, generation): (space::UsageRecord, u64) = encoding().decode(value)?;
+    record.demand_generation = generation;
+    Ok(record)
 }
 
 fn prune_blob_observations<V: redb::Value + 'static>(
@@ -1965,6 +1980,7 @@ impl NativeStore {
             write.open_table(kind.table())?;
         }
         write.open_table(BLOB_BIRTH)?;
+        regret::initialize(&write, space::now_ms())?;
         write.open_table(BLOB_LAYOUTS)?;
         write.open_table(integrity::ATTESTATIONS)?;
         write.open_multimap_table(RESULT_ACTIONS)?;
@@ -2167,6 +2183,7 @@ impl NativeStore {
         });
         inner.initialize_physical_paths()?;
         inner.recover_orphans()?;
+        // Recovery retires pending observation rows before any reader can acquire a lease.
         Ok(Self {
             inner,
             #[cfg(target_os = "linux")]
@@ -2391,17 +2408,7 @@ impl NativeStore {
                 missing: Vec::new(),
             });
         }
-        // Live references can be pinned under the same lock used by GC's
-        // candidate selection. Only pending-only references require exclusion
-        // of a collector that may already have selected their files.
-        let live = self.reserve_indexed_blobs(blobs, false)?;
-        let mut reservation = if let Some(reservation) = live {
-            reservation
-        } else {
-            let _mutation = self.inner.lock_mutations()?;
-            self.reserve_indexed_blobs(blobs, true)?
-                .context("pending reservation unexpectedly declined")?
-        };
+        let mut reservation = self.pin_indexed_blobs(blobs)?;
         #[cfg(test)]
         self.inner.reservation_observation.pause()?;
         let read = self.inner.db.begin_read()?;
@@ -2459,6 +2466,20 @@ impl NativeStore {
             Ok(reservation)
         })
         .await?
+    }
+
+    fn pin_indexed_blobs(&self, blobs: &BTreeMap<ContentId, u64>) -> Result<UploadReservation> {
+        // Live references can be pinned under the same lock used by GC's
+        // candidate selection. Only pending-only references require exclusion
+        // of a collector that may already have selected their files.
+        let live = self.reserve_indexed_blobs(blobs, false)?;
+        if let Some(reservation) = live {
+            Ok(reservation)
+        } else {
+            let _mutation = self.inner.lock_mutations()?;
+            self.reserve_indexed_blobs(blobs, true)?
+                .context("pending reservation unexpectedly declined")
+        }
     }
 
     fn reserve_indexed_blobs(
@@ -2876,6 +2897,7 @@ impl NativeStore {
         let mut pending = write.open_table(PENDING_DELETIONS)?;
         let mut allocations = allocation::Ledger::open(write)?;
         let mut birth = write.open_table(BLOB_BIRTH)?;
+        let mut regret = regret::Journal::open(write)?;
         let plans = {
             let index = BlobIndex {
                 live: &blob_table,
@@ -2949,6 +2971,7 @@ impl NativeStore {
                     // content ID, begins a new residency lifetime.
                     if from.is_none() {
                         birth.insert(&id.0, self.inner.demand_generation)?;
+                        regret.admit(id, size, space::now_ms())?;
                     }
                     blob_table.insert(&id.0, size)?;
                     added = added.checked_add(size).context("store size overflow")?;
@@ -2963,6 +2986,7 @@ impl NativeStore {
                 blob_roots.insert(&id.0, root)?;
             }
         }
+        regret.finish()?;
         Self::account_attachments(write, added, pending_removed)
     }
 
@@ -3368,6 +3392,14 @@ impl NativeStore {
         };
         let (completed, mut report) = self.inner.reclaim_blobs(candidates)?;
         if !completed.is_empty() {
+            // Completed IDs cannot gain new leases under mutation exclusion.
+            let observations = {
+                let pins = self.inner.lock_pins()?;
+                completed
+                    .iter()
+                    .map(|&id| pins.demand_observations(id))
+                    .collect::<Vec<_>>()
+            };
             let write = self.inner.db.begin_write()?;
             {
                 let mut pending = write.open_table(PENDING_DELETIONS)?;
@@ -3378,10 +3410,29 @@ impl NativeStore {
                 let mut birth = write.open_table(BLOB_BIRTH)?;
                 let mut accounting = write.open_table(ACCOUNTING)?;
                 let mut allocations = allocation::Ledger::open(&write)?;
-                for id in &completed {
+                let mut regret = regret::Journal::open(&write)?;
+                let now = space::now_ms();
+                for (id, observations) in completed.iter().zip(&observations) {
+                    let allocated = allocations.allocation(*id)?;
+                    report.demand_allocated_bytes.record(
+                        allocated,
+                        observations,
+                        Some(self.inner.demand_generation),
+                    );
+                    regret.collect(
+                        *id,
+                        Some(allocated),
+                        observations,
+                        self.inner.demand_generation,
+                        now,
+                        false,
+                    )?;
+                    regret.prune_capacity(now, |id| {
+                        Ok(self.inner.lock_pins()?.demand_observations(id))
+                    })?;
                     report.allocated_bytes = report
                         .allocated_bytes
-                        .checked_add(allocations.allocation(*id)?)
+                        .checked_add(allocated)
                         .context("GC allocation overflow")?;
                     allocations.transition(*id, Some(allocation::Class::Pending), None, None)?;
                     ensure!(pending.remove(&id.0)?.is_some(), "missing pending deletion");
@@ -3394,6 +3445,10 @@ impl NativeStore {
                     delivery.remove(&id.0)?;
                     birth.remove(&id.0)?;
                 }
+                regret.prune(now, |id| {
+                    Ok(self.inner.lock_pins()?.demand_observations(id))
+                })?;
+                regret.finish()?;
                 let queued = accounting
                     .get(PENDING_BYTES)?
                     .context("missing pending accounting")?
@@ -3417,6 +3472,30 @@ impl NativeStore {
             self.inner.remove_allocations(&completed);
         }
         Ok(report)
+    }
+
+    /// Durable cumulative physical collection and exact-ID readmission evidence.
+    /// # Errors
+    /// Returns an error if the witness index cannot be read.
+    pub fn eviction_regret(&self) -> Result<EvictionRegret> {
+        regret::snapshot(&self.inner.db)
+    }
+
+    fn expire_eviction_witnesses(&self) -> Result<()> {
+        let now = space::now_ms();
+        if regret::needs_expiry(&self.inner.db, now)? {
+            let _mutation = self.inner.lock_mutations()?;
+            let write = self.inner.db.begin_write()?;
+            {
+                let mut regret = regret::Journal::open(&write)?;
+                regret.prune(space::now_ms(), |id| {
+                    Ok(self.inner.lock_pins()?.demand_observations(id))
+                })?;
+                regret.finish()?;
+            }
+            write.commit()?;
+        }
+        Ok(())
     }
 
     /// Return logical and physical accounting from a consistent index snapshot.

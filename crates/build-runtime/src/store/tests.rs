@@ -2137,10 +2137,14 @@ fn garbage_collection_failures_remain_queued() -> Result<()> {
     fs::create_dir(&path)?;
     let failed = store.collect_garbage(1)?;
     assert_eq!(failed.failed, vec![content.id]);
+    assert_eq!(store.eviction_regret()?.collected_blobs, 0);
+    assert_eq!(store.eviction_regret()?.retained_witnesses, 0);
     assert_eq!(store.stats()?.pending_gc_bytes, 4);
     fs::remove_dir(&path)?;
     assert_eq!(store.collect_garbage(1)?.logical_bytes, 4);
     assert_eq!(store.stats()?.pending_gc_bytes, 0);
+    assert_eq!(store.eviction_regret()?.collected_blobs, 1);
+    assert_eq!(store.eviction_regret()?.retained_witnesses, 1);
     Ok(())
 }
 
@@ -3363,13 +3367,45 @@ fn demand_cohort_tracks_epoch_activation_and_re_admission() -> Result<()> {
     assert_eq!(rolled_back.delivery_demand.retained_in_epoch.objects, 0);
     assert_eq!(rolled_back.retained_reused_in_epoch.objects, 0);
     assert!(matches!(store.evict_tree(id)?, Eviction::Removed { .. }));
-    assert_eq!(store.collect_garbage(16)?.blobs, 1);
+    let gc = store.collect_garbage(16)?;
+    assert_eq!(gc.blobs, 1);
+    assert_eq!(gc.demand_allocated_bytes.input, gc.allocated_bytes);
+    assert_eq!(gc.demand_allocated_bytes.delivery, gc.allocated_bytes);
+    assert_eq!(gc.demand_allocated_bytes.either, gc.allocated_bytes);
+    assert_eq!(gc.demand_allocated_bytes.current_generation, 0);
     let stage = store.stage(&b"retained input"[..])?;
     assert_eq!(store.publish_tree(&tree, vec![stage])?, id);
     let admitted = store.cache_distribution()?;
     assert_eq!(admitted.retained_at_epoch.objects, 0);
     assert_eq!(admitted.input_demand.in_epoch.objects, 0);
     assert_eq!(admitted.delivery_demand.in_epoch.objects, 0);
+    assert_readmitted_generation_demand(&store, id, gc.allocated_bytes)?;
+
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn assert_readmitted_generation_demand(
+    store: &NativeStore,
+    id: crate::TreeId,
+    allocated: u64,
+) -> Result<()> {
+    let regret = store.eviction_regret()?;
+    assert_eq!(regret.readmitted_blobs, 1);
+    assert_eq!(regret.readmitted_prior_allocated_bytes, allocated);
+    assert_eq!(regret.readmitted_input_blobs, 0);
+    assert_eq!(regret.readmitted_successful_execution_blobs, 0);
+    let lease = store.lookup_tree(id)?.context("missing readmitted tree")?;
+    store.record_input_demand([&lease])?;
+    store.record_successful_input_demand([&lease])?;
+    store.checkpoint_usage()?;
+    assert_eq!(store.eviction_regret()?.readmitted_input_blobs, 1);
+    assert_eq!(
+        store
+            .eviction_regret()?
+            .readmitted_successful_execution_blobs,
+        1
+    );
     Ok(())
 }
 

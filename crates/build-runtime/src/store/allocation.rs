@@ -650,6 +650,10 @@ impl<'txn> Ledger<'txn> {
         Ok(())
     }
 
+    pub(super) fn allocation_if_present(&self, id: ContentId) -> Result<Option<u64>> {
+        Ok(self.objects.get(&id.0)?.map(|value| value.value()))
+    }
+
     pub fn allocation(&self, id: ContentId) -> Result<u64> {
         Ok(self
             .objects

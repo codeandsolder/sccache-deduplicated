@@ -83,6 +83,8 @@ impl NativeStore {
             let mut live = write.open_table(BLOBS)?;
             let mut layouts = write.open_table(BLOB_LAYOUTS)?;
             let mut allocations = allocation::Ledger::open(&write)?;
+            let mut regret = super::regret::Journal::open(&write)?;
+            let mut birth = write.open_table(super::BLOB_BIRTH)?;
             let temporary = tempfile::tempdir_in(self.root().join("staging"))?;
             let link = temporary.path().join("blob");
             for (&blob, (size, encoding, allocated)) in &linked {
@@ -93,6 +95,8 @@ impl NativeStore {
                     "seed allocation changed during linking"
                 );
                 live.insert(&blob.0, *size)?;
+                birth.insert(&blob.0, self.inner.demand_generation)?;
+                regret.admit(blob, *size, super::space::now_ms())?;
                 layouts.insert(&blob.0, *encoding as u8)?;
                 allocations.transition(
                     blob,
@@ -101,6 +105,7 @@ impl NativeStore {
                     Some(*allocated),
                 )?;
             }
+            regret.finish()?;
             write
                 .open_table(ACCOUNTING)?
                 .insert(LIVE_BYTES, linked_bytes)?;
