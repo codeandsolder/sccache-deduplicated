@@ -14,6 +14,21 @@ diagnostic sources. A separate marker records successful compilation
 completion. The primary compiler thread group owns these markers; a child
 process running the same image is not the authority.
 
+## Source installation probes
+
+The companion brackets the pinned compiler's argument and session-option
+construction on its primary startup thread. At the configuration callback,
+if imported source translation and simulated source remapping are both
+disabled, it clears the two unused local source-base options and certifies
+the effective sysroot. The origin recognizes the complete ordered
+symlink-metadata/readlink/sentinel-metadata probe sequence for both optional
+source installations. No unrelated lookup, incomplete startup, or access
+outside that phase is exempted. In particular a proc macro inspecting a
+source-installation path establishes the normal presence, metadata or
+content dependency. Explicit source translation retains ordinary runtime
+evidence. Custom codegen backends and dynamic-loader injection do not
+qualify for probe projection.
+
 ## Incremental proof contract
 
 The compiler owns the invalidation of parsed source queries and work products
@@ -51,8 +66,9 @@ The managed Cargo build is temporary, and installation verifies the full
 compiler version, sysroot and source-access ABI before atomic publication.
 Use it on the matching pinned installation; it never replaces stock rustc.
 The production planner selects an installed regular companion only for
-observed incremental stock Rust invocations, verifies its ABI and full
-compiler version through the managed query path, and binds its packaged
-bytes to the source authority. The ordinary split-link stage uses stock rustc.
+observed incremental or virtual-source stock Rust invocations, verifies its
+ABI and full compiler version through the managed query path, and binds its
+packaged bytes to the source authority. Split-link continuation retains the
+same admitted driver because its session startup performs the same probes.
 The routine Linux gate exercises the synthetic dual-role observer fixture;
 the release-core inventory additionally exercises real rustc analysis.
