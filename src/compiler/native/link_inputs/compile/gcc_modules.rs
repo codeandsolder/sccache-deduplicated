@@ -207,17 +207,6 @@ fn dependency_coordinates(bytes: &[u8]) -> Result<BTreeSet<PathBuf>> {
     Ok(coordinates)
 }
 
-pub(super) fn dependency_writer_option(bytes: &[u8]) -> bool {
-    matches!(bytes, b"-Mmodules" | b"-Mno-modules")
-        || [
-            b"-fdeps-format=".as_slice(),
-            b"-fdeps-file=",
-            b"-fdeps-target=",
-        ]
-        .iter()
-        .any(|flag| bytes.starts_with(flag))
-}
-
 /// Keep typed driver operands intact (a filename or macro value may
 /// itself resemble a phase switch). Only remove dependency-writer
 /// options and terminal phases from the metadata invocation.
@@ -245,7 +234,7 @@ pub(super) fn metadata_arguments(query: &[OsString], preprocess: bool) -> Result
         if !matches!(arg, Argument::Raw(_)) {
             let bytes = arg.flag_or_raw().as_encoded_bytes();
             if matches!(bytes, b"-c" | b"-S" | b"-E" | b"-fsyntax-only")
-                || dependency_writer_option(bytes)
+                || gcc::module_dependency_writer_option(bytes)
                 || (preprocess && bytes == b"-fmodule-only")
             {
                 continue;

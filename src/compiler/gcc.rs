@@ -49,6 +49,18 @@ pub(super) enum ForwardedDependencyOption {
     Operand,
 }
 
+/// GCC module dependency writers are not part of a discovery query.
+pub(super) fn module_dependency_writer_option(bytes: &[u8]) -> bool {
+    matches!(bytes, b"-Mmodules" | b"-Mno-modules")
+        || [
+            b"-fdeps-format=".as_slice(),
+            b"-fdeps-file=",
+            b"-fdeps-target=",
+        ]
+        .iter()
+        .any(|flag| bytes.starts_with(flag))
+}
+
 /// GCC cc1 and Clang's comma forwarding differ from their driver options.
 pub(super) fn forwarded_dependency_option(
     token: &[u8],
@@ -59,15 +71,7 @@ pub(super) fn forwarded_dependency_option(
         || ((gcc || wp) && matches!(token, b"-MD" | b"-MMD"))
     {
         Some(ForwardedDependencyOption::Operand)
-    } else if (gcc
-        && (matches!(token, b"-Mmodules" | b"-Mno-modules")
-            || [
-                b"-fdeps-format=".as_slice(),
-                b"-fdeps-file=",
-                b"-fdeps-target=",
-            ]
-            .iter()
-            .any(|prefix| token.starts_with(prefix))))
+    } else if (gcc && module_dependency_writer_option(token))
         || matches!(token, b"-M" | b"-MM" | b"-MD" | b"-MMD" | b"-MP" | b"-MG")
         || [b"-MF".as_slice(), b"-MT", b"-MQ"]
             .iter()

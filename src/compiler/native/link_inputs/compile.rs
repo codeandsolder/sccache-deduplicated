@@ -103,6 +103,7 @@ fn output_paths(program: &Path, args: &[OsString]) -> Result<Vec<PathBuf>> {
     let mut outputs = Vec::new();
     let mut dependency = None;
     let mut structured_dependency = None;
+    let mut structured_format = false;
     let gcc = gcc_frontend(program);
     let clang = args.first().is_some_and(|arg| arg == "-cc1");
     let module_only = gcc
@@ -154,6 +155,10 @@ fn output_paths(program: &Path, args: &[OsString]) -> Result<Vec<PathBuf>> {
                 args.next();
             }
             _ => {
+                if gcc && let Some(format) = arg.as_bytes().strip_prefix(b"-fdeps-format=") {
+                    structured_format = format == b"p1689r5";
+                    continue;
+                }
                 if gcc && let Some(path) = arg.as_bytes().strip_prefix(b"-fdeps-file=") {
                     ensure!(
                         !path.is_empty(),
@@ -180,7 +185,9 @@ fn output_paths(program: &Path, args: &[OsString]) -> Result<Vec<PathBuf>> {
     // GCC cc1 processes dependency output selectors in argument order;
     // -MF may override -MMD, or a later -MMD may replace -MF.
     outputs.extend(dependency);
-    outputs.extend(structured_dependency);
+    if structured_format {
+        outputs.extend(structured_dependency);
+    }
     outputs.retain(|path| !matches!(path.to_str(), Some("-" | "/dev/null" | "/dev/stdout")));
     Ok(outputs)
 }
@@ -530,7 +537,7 @@ fn strip_arguments(
         if matches!(&arg, Argument::UnknownFlag(flag) if flag == "-MG")
             || (gcc
                 && !matches!(&arg, Argument::Raw(_))
-                && gcc_modules::dependency_writer_option(arg.flag_or_raw().as_encoded_bytes()))
+                && gcc::module_dependency_writer_option(arg.flag_or_raw().as_encoded_bytes()))
             || super::auxiliary::output_only_option(&arg)
         {
             continue;
