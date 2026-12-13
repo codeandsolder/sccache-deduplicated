@@ -12,7 +12,8 @@ use crate::{
 };
 
 /// Whether the query's result may be reused from a verified witness.
-/// Hardware-sensitive and opaque invocations always execute.
+/// Opaque invocations always execute. Hardware capabilities are stable within
+/// the host-local memo lifetime.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Reuse {
     Verified,
@@ -131,7 +132,7 @@ pub(super) fn run_sync(
                 arguments,
                 stdin.map(super::probe_memo::ProbeInput::Stdin),
             )
-            .host_sensitive(reuse == Reuse::CaptureOnly)
+            .capture_only(reuse == Reuse::CaptureOnly)
             .interval(reuse.interval());
             return memo.run_sync(&invocation);
         }

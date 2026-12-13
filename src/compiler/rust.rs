@@ -1339,6 +1339,30 @@ fn native_unstable_permission<'a>(
     }
 }
 
+/// Keep compiler and loader inputs, not per-crate Cargo metadata or
+/// orchestration, in the identity of synthetic host CPU queries.
+fn cpu_query_environment(env: &[(OsString, OsString)]) -> Vec<(OsString, OsString)> {
+    env.iter()
+        .filter(|(name, _)| {
+            !compiler_control_environment(name)
+                && !name.starts_with("CARGO_")
+                && !matches!(
+                    name.to_str(),
+                    Some(
+                        "OUT_DIR"
+                            | "NUM_JOBS"
+                            | "OPT_LEVEL"
+                            | "PROFILE"
+                            | "DEBUG"
+                            | "HOST"
+                            | "TARGET"
+                    )
+                )
+        })
+        .cloned()
+        .collect()
+}
+
 /// Internal compiler introspection may use unstable print-only options.
 /// Never pass this environment to source compilation or dependency scanning.
 fn compiler_query_environment(
@@ -2202,11 +2226,9 @@ impl CompilerQuery<'_> {
                 &creator,
                 arguments,
                 source.map(<[u8]>::to_vec),
-                if cpu == Some("native") {
-                    Reuse::CaptureOnly
-                } else {
-                    Reuse::Verified
-                },
+                // The caller's CPU capabilities are stable for the lifetime
+                // of the host-local daemon memo, including native queries.
+                Reuse::Verified,
             )
             .await?;
         String::from_utf8(output.stdout).context("Rust CPU probe output was not UTF-8")
@@ -3689,10 +3711,13 @@ where
             }
         };
 
+        // Synthetic CPU queries do not compile caller source or execute its
+        // macros. Cargo package metadata and orchestration are not inputs.
+        let cpu_environment = cpu_query_environment(&env_vars);
         let cpu_queries = CompilerQuery {
             executable: &self.executable,
             cwd: &cwd,
-            environment: &env_vars,
+            environment: &cpu_environment,
             pool,
         };
         let resolved_native_profile = if native_requested {
@@ -7415,26 +7440,75 @@ mod test {
     }
 
     #[test]
-    fn native_cpu_queries_do_not_reuse_unverified_process_global_observations() -> Result<()> {
-        let fixture = TestFixture::new();
-        let creator = new_creator();
-        let runtime = single_threaded_runtime();
-        let query = CompilerQuery {
-            executable: Path::new("rustc"),
-            cwd: fixture.tempdir.path(),
-            environment: &[],
-            pool: runtime.handle(),
+    fn native_cpu_query_environment_ignores_crate_metadata() {
+        let environment = |name: &str, path: &str| {
+            [
+                ("CARGO_PKG_NAME".into(), name.into()),
+                ("CARGO_MANIFEST_DIR".into(), path.into()),
+                ("OUT_DIR".into(), path.into()),
+                ("LD_LIBRARY_PATH".into(), "/compiler/lib".into()),
+                ("CLIPPY_ARGS".into(), "--cap-lints=allow".into()),
+            ]
         };
-        for cpu in ["znver2", "znver5"] {
-            let ir = format!(r#"attributes #0 = {{ "target-cpu"="{cpu}" }}"#);
-            next_command(
-                &creator,
-                Ok(MockChild::new(exit_status(0), ir.as_str(), "")),
-            );
-            let result = runtime.block_on(query.profile(creator.clone(), Some("native")))?;
-            assert_eq!(result, format!("{cpu}|"));
-        }
-        Ok(())
+        let first = cpu_query_environment(&environment("first", "/first"));
+        assert_eq!(
+            first,
+            cpu_query_environment(&environment("second", "/second"))
+        );
+        assert_eq!(
+            first,
+            [
+                ("LD_LIBRARY_PATH".into(), "/compiler/lib".into()),
+                ("CLIPPY_ARGS".into(), "--cap-lints=allow".into()),
+            ]
+        );
+    }
+
+    #[cfg(all(
+        feature = "dist-client",
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[tokio::test]
+    #[ignore = "requires installed rustc and Linux ptrace"]
+    async fn native_cpu_queries_reuse_actual_compiler_results() -> Result<()> {
+        let output = process::Command::new("rustup")
+            .args(["which", "rustc"])
+            .output()?;
+        assert!(output.status.success());
+        let rustc = PathBuf::from(std::str::from_utf8(&output.stdout)?.trim());
+        let directory = tempfile::tempdir()?;
+        let creator = new_creator();
+        let pool = tokio::runtime::Handle::current();
+        let memo = Arc::new(super::super::probe_memo::ProbeMemo::default());
+        let admission =
+            super::super::preparation::Admission::default().with_probes(Arc::clone(&memo));
+        let environment = [("PATH".into(), "/usr/bin:/bin".into())];
+        let query = CompilerQuery {
+            executable: &rustc,
+            cwd: directory.path(),
+            environment: &environment,
+            pool: &pool,
+        };
+        // Let the freshly created directory pass the filesystem witness's
+        // timestamp window before collecting the first observation.
+        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+        admission
+            .scope(async {
+                let profile = query.profile(creator.clone(), Some("native")).await?;
+                let features = query.features(creator.clone(), Some("native")).await?;
+                assert!(native_profile_parts(&profile).is_some());
+                let hits = memo.hits();
+                assert_eq!(
+                    query.profile(creator.clone(), Some("native")).await?,
+                    profile
+                );
+                assert_eq!(query.features(creator, Some("native")).await?, features);
+                assert_eq!(memo.hits() - hits, 2, "native CPU probes executed again");
+                Ok(())
+            })
+            .await
     }
 
     #[test]

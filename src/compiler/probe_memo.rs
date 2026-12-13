@@ -45,7 +45,7 @@ pub(super) struct Invocation {
     environment: BTreeMap<OsString, OsString>,
     arguments: Vec<OsString>,
     input: Option<ProbeInput>,
-    host_sensitive: bool,
+    capture_only: bool,
     interval: Option<crate::server::activity::IntervalKind>,
 }
 
@@ -80,14 +80,14 @@ impl Invocation {
             environment,
             arguments,
             input,
-            host_sensitive: false,
+            capture_only: false,
             interval: None,
         }
     }
 
-    /// Hardware queries observe CPU state outside the filesystem witness.
-    pub(super) const fn host_sensitive(mut self, host_sensitive: bool) -> Self {
-        self.host_sensitive = host_sensitive;
+    /// Explicitly opaque queries must execute, even when their inputs match.
+    pub(super) const fn capture_only(mut self, capture_only: bool) -> Self {
+        self.capture_only = capture_only;
         self
     }
 
@@ -296,12 +296,16 @@ enum Backend {
 /// records, and every hit is validated under its own credentials.
 pub struct ProbeMemo {
     backend: Backend,
+    #[cfg(test)]
+    hits: std::sync::atomic::AtomicUsize,
 }
 
 impl Default for ProbeMemo {
     fn default() -> Self {
         Self {
             backend: Backend::Local(Arc::default()),
+            #[cfg(test)]
+            hits: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 }
@@ -311,6 +315,8 @@ impl ProbeMemo {
     pub(crate) const fn local_with_store(store: Arc<ProbeStore>) -> Self {
         Self {
             backend: Backend::Local(store),
+            #[cfg(test)]
+            hits: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -342,6 +348,8 @@ impl ProbeMemo {
     pub(crate) const fn shared(transport: MemoTransport) -> Self {
         Self {
             backend: Backend::Shared(transport),
+            #[cfg(test)]
+            hits: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -369,10 +377,9 @@ impl ProbeMemo {
     ) -> Result<Output> {
         control.check()?;
         // An initial PATH search occurs before the tracer attaches.
-        // Opaque scripts may also reenter the managed daemon. Host-sensitive
-        // queries depend on state a filesystem witness cannot verify. None
-        // can hold a reusable query slot while executing.
-        if invocation.host_sensitive || !invocation.witnessable() {
+        // Opaque scripts may also reenter the managed daemon. Explicitly opaque
+        // queries are not retained and cannot hold a reusable query slot.
+        if invocation.capture_only || !invocation.witnessable() {
             return invocation
                 .execute(DiscoveryMode::CaptureOnly, control)
                 .map(|(output, _)| output);
@@ -388,7 +395,7 @@ impl ProbeMemo {
             {
                 return Ok((None, Update::Keep));
             }
-            Self::query_record(invocation, candidate, control)
+            self.query_retained(invocation, candidate, control)
                 .map(|(output, update)| (Some(output), update))
         })?;
         control.check()?;
@@ -396,10 +403,31 @@ impl ProbeMemo {
             return Ok(output);
         }
         let output = self.transact(invocation.key(), |candidate| {
-            Self::query_record(invocation, candidate.and_then(Record::decode), control)
+            self.query_retained(invocation, candidate.and_then(Record::decode), control)
         })?;
         control.check()?;
         Ok(output)
+    }
+
+    fn query_retained(
+        &self,
+        invocation: &Invocation,
+        candidate: Option<Record>,
+        control: &QueryControl<'_>,
+    ) -> Result<(Output, Update)> {
+        #[cfg(test)]
+        let observed = matches!(&candidate, Some(Record::Observed(_)));
+        let result = Self::query_record(invocation, candidate, control)?;
+        #[cfg(test)]
+        if observed && matches!(&result.1, Update::Keep) {
+            self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(result)
+    }
+
+    #[cfg(test)]
+    pub(super) fn hits(&self) -> usize {
+        self.hits.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Reuse a positive qualification only within the same scoped memo.
@@ -1063,7 +1091,7 @@ int main(int argc, char **argv) {
     }
 
     #[test]
-    fn stdin_probe_uses_exact_input_and_host_sensitive_queries_execute() -> Result<()> {
+    fn stdin_probe_uses_exact_input_and_capture_only_queries_execute() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let memo = ProbeMemo::default();
         for bytes in [b"first".as_slice(), b"second".as_slice()] {
@@ -1074,7 +1102,7 @@ int main(int argc, char **argv) {
                 Vec::new(),
                 Some(ProbeInput::Stdin(bytes.to_vec())),
             )
-            .host_sensitive(true);
+            .capture_only(true);
             assert_eq!(memo.run_sync(&input)?.stdout, bytes);
             let file = Invocation::new(
                 Path::new("/usr/bin/cat"),
