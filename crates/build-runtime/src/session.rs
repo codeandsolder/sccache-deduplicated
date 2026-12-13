@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::remote_ingress::RemoteInputOffer;
+use crate::remote_ingress::{PackageCatalogQuery, RemoteInputOffer};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
@@ -82,8 +82,7 @@ impl AdmissionDecision {
 /// the hit, so quote its complete selected fraction rather than only misses.
 pub struct PreparedRecompute {
     pub witness: RecomputeWitness,
-    pub blobs: BTreeMap<ContentId, u64>,
-    pub trees: Vec<Arc<BTreeMap<ContentId, u64>>>,
+    pub placement: Arc<PlacementInputs>,
     pub remote_fraction: u64,
     inputs: ResolvedInputs,
     request: ActionRequest,
@@ -171,19 +170,45 @@ struct InputPreparationCounts {
     root_compositions: std::sync::atomic::AtomicUsize,
     root_identities: std::sync::atomic::AtomicUsize,
     placement_closures: std::sync::atomic::AtomicUsize,
+    placement_entries: std::sync::atomic::AtomicUsize,
 }
 
-struct PlacementInputs {
-    blobs: BTreeMap<ContentId, u64>,
-    trees: Vec<TreeBlobClosure>,
+/// Immutable placement metadata for exactly one verified input tree set.
+/// A scheduling attempt borrows this preparation; worker availability,
+/// package coverage and forecasts are deliberately not part of it.
+pub struct PlacementInputs {
+    blobs: Arc<BTreeMap<ContentId, u64>>,
+    trees: Arc<[TreeBlobClosure]>,
+    query: Arc<PackageCatalogQuery>,
 }
 
 impl PlacementInputs {
-    fn prepare(inputs: &ResolvedInputs) -> Result<Self> {
+    #[must_use = "the verified union is shared by placement attempts"]
+    pub fn blobs(&self) -> &Arc<BTreeMap<ContentId, u64>> {
+        &self.blobs
+    }
+
+    #[must_use = "the verified tree closures are shared by placement attempts"]
+    pub fn trees(&self) -> &Arc<[TreeBlobClosure]> {
+        &self.trees
+    }
+
+    fn prepare(
+        inputs: &ResolvedInputs,
+        #[cfg(test)] counts: &InputPreparationCounts,
+    ) -> Result<Self> {
+        #[cfg(test)]
+        counts
+            .placement_closures
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut blobs = BTreeMap::new();
         let mut trees = Vec::with_capacity(inputs.len());
         for tree in inputs.values() {
             for (&id, &size) in tree.blobs() {
+                #[cfg(test)]
+                counts
+                    .placement_entries
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 ensure!(
                     blobs
                         .insert(id, size)
@@ -193,7 +218,17 @@ impl PlacementInputs {
             }
             trees.push(tree.shared_blobs());
         }
-        Ok(Self { blobs, trees })
+        let query = Arc::new(PackageCatalogQuery::new(
+            blobs
+                .iter()
+                .map(|(&id, &size)| BlobRef { id, size })
+                .collect(),
+        ));
+        Ok(Self {
+            blobs: Arc::new(blobs),
+            trees: trees.into(),
+            query,
+        })
     }
 }
 
@@ -266,7 +301,7 @@ struct PendingAction {
     request: ActionRequest,
     permit: OwnerCompilePermit,
     inputs: ResolvedInputs,
-    prepared_placement: Option<PlacementInputs>,
+    prepared_placement: Option<Arc<PlacementInputs>>,
     inputs_staged: bool,
     demands: BTreeMap<ContentId, (TreeId, Arc<Backfill>)>,
     unavailable: BTreeSet<(TreeId, ContentId)>,
@@ -546,8 +581,7 @@ pub enum SchedulePreparation {
 pub struct ScheduleReservation {
     recompute: Option<RecomputeConstraint>,
     claim: AllocationClaim,
-    blobs: BTreeMap<ContentId, u64>,
-    trees: Vec<TreeBlobClosure>,
+    placement: Arc<PlacementInputs>,
     allocation_started: Instant,
     idle_timeout: Duration,
 }
@@ -560,14 +594,11 @@ impl ScheduleReservation {
         self.recompute
     }
 
-    /// Move the exact union into worker transport and share the immutable
-    /// per-tree closures with the scheduler's placement state.
+    /// Share the verified union, per-tree closures and package query across
+    /// allocation attempts without transferring ownership out of the action.
     #[must_use = "placement must use the admitted input closure"]
-    pub fn placement_inputs(&mut self) -> (BTreeMap<ContentId, u64>, Vec<TreeBlobClosure>) {
-        (
-            std::mem::take(&mut self.blobs),
-            std::mem::take(&mut self.trees),
-        )
+    pub fn placement_inputs(&self) -> &Arc<PlacementInputs> {
+        &self.placement
     }
 
     /// Install the delegated publisher after the worker acknowledges.
@@ -602,6 +633,11 @@ impl ScheduleReservation {
                 peer: allocation.peer,
                 job: allocation.job,
             };
+            // Successful assignment ends the preparation's useful lifetime:
+            // all later schedule calls replay the allocation without placement.
+            if let Phase::Pending(action) = &mut state.phase {
+                action.prepared_placement = None;
+            }
         }
         state.allocating = None;
         state.expires = Instant::now() + self.idle_timeout;
@@ -1310,16 +1346,14 @@ impl NativeSessions {
                 Ok(inputs) => inputs,
                 Err(trees) => return Ok(RecomputePreparation::MissingInputs { trees }),
             };
-            #[cfg(test)]
-            sessions
-                .preparation_counts
-                .placement_closures
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let PlacementInputs { blobs, trees } = PlacementInputs::prepare(&inputs)?;
+            let placement = Arc::new(PlacementInputs::prepare(
+                &inputs,
+                #[cfg(test)]
+                &sessions.preparation_counts,
+            )?);
             Ok(RecomputePreparation::Ready(Box::new(PreparedRecompute {
                 witness,
-                blobs,
-                trees,
+                placement,
                 remote_fraction,
                 inputs,
                 request,
@@ -1447,7 +1481,7 @@ impl NativeSessions {
             "recompute allocation differs from comparison"
         );
         let inputs = Arc::clone(&action.inputs);
-        let prepared = action.prepared_placement.take();
+        let prepared = action.prepared_placement.clone();
         let intent = Arc::new(AllocationIntent {
             declaration,
             requester,
@@ -1459,21 +1493,37 @@ impl NativeSessions {
             session: Arc::clone(&session),
             intent,
         };
-        let PlacementInputs { blobs, trees } = match prepared {
+        let placement = match prepared {
             Some(placement) => placement,
             None => {
-                #[cfg(test)]
-                self.preparation_counts
-                    .placement_closures
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                PlacementInputs::prepare(&inputs)?
+                let placement = Arc::new(PlacementInputs::prepare(
+                    &inputs,
+                    #[cfg(test)]
+                    &self.preparation_counts,
+                )?);
+                // Publish before returning the reservation, even when the HTTP
+                // caller has already cancelled its blocking preparation future.
+                // The claim prevents a second preparation until this completes.
+                let mut state = Self::lock(&session)?;
+                ensure!(
+                    state
+                        .allocating
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &claim.intent)),
+                    NativeLeaseRejected::Expired
+                );
+                let Phase::Pending(action) = &mut state.phase else {
+                    return Err(NativeLeaseRejected::Expired.into());
+                };
+                action.prepared_placement = Some(Arc::clone(&placement));
+                drop(state);
+                placement
             }
         };
         Ok(SchedulePreparation::Dispatch(ScheduleReservation {
             recompute,
             claim,
-            blobs,
-            trees,
+            placement,
             allocation_started: Instant::now(),
             idle_timeout: self.limits.idle_timeout,
         }))
@@ -1836,22 +1886,22 @@ impl NativeSessions {
     async fn collect_package_catalog(
         &self,
         requester: Option<crate::PeerId>,
-        missing: &[BlobRef],
+        declared: &BTreeMap<ContentId, u64>,
+        query: Arc<PackageCatalogQuery>,
         budget: Duration,
     ) -> (PackageCatalog, BTreeMap<ContentId, BTreeSet<crate::PeerId>>) {
-        let declared: BTreeMap<_, _> = missing.iter().map(|blob| (blob.id, blob.size)).collect();
         let mut catalog = PackageCatalog::default();
         let mut owners: BTreeMap<ContentId, BTreeSet<crate::PeerId>> = BTreeMap::new();
         let mut associations = 0_usize;
         for (worker, incoming) in self
             .tree_offers
-            .package_catalogs(requester, Arc::from(missing), budget)
+            .package_catalogs(requester, query, budget)
             .await
         {
             let archives: Vec<_> = incoming.archives().collect();
             // An invalid advisory report must not partially mutate the
             // combined catalog or grant authority to transfer an archive.
-            if let Err(error) = catalog.merge(incoming, &declared) {
+            if let Err(error) = catalog.merge(incoming, declared) {
                 log::warn!("invalid worker package catalog: {error:#}");
                 continue;
             }
@@ -1869,14 +1919,17 @@ impl NativeSessions {
 
     /// Advisory package coverage from worker indexes. No body I/O or
     /// storage ownership on the scheduler.
-    pub async fn placement_package_catalog(&self, missing: &[BlobRef]) -> PackageCatalog {
-        self.collect_package_catalog(
-            None,
-            missing,
-            sccache_timing::timeouts().scheduler_package_placement(),
-        )
-        .await
-        .0
+    pub async fn placement_package_catalog(&self, placement: &PlacementInputs) -> PackageCatalog {
+        let (mut catalog, _) = self
+            .collect_package_catalog(
+                None,
+                &placement.blobs,
+                Arc::clone(&placement.query),
+                sccache_timing::timeouts().scheduler_package_placement(),
+            )
+            .await;
+        catalog.restrict_to_trees(placement.trees.iter().map(AsRef::as_ref));
+        catalog
     }
 
     /// Discover verified package coverage without selecting or pinning a source.
@@ -1899,10 +1952,12 @@ impl NativeSessions {
                 .context("invalid package request content")?;
             drop(state);
         }
+        let declared = missing.iter().map(|blob| (blob.id, blob.size)).collect();
         let (catalog, mut owners) = self
             .collect_package_catalog(
                 Some(peer),
-                missing,
+                &declared,
+                Arc::new(PackageCatalogQuery::new(missing.to_vec())),
                 sccache_timing::timeouts().scheduler_package_discovery(),
             )
             .await;

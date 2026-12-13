@@ -419,10 +419,12 @@ impl NativeSessions {
         else {
             bail!("missing dependency input manifest")
         };
+        if request.input_trees != action.request.input_trees {
+            action.prepared_placement = None;
+        }
         action.request = request;
         link.outputs = supply.resolution.outputs.clone();
         action.inputs = inputs;
-        action.prepared_placement = None;
         action.inputs_staged = false;
         if matches!(
             supply.resolution.decision,

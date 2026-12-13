@@ -513,10 +513,7 @@ impl NativeSessions {
                 prepared.inputs,
                 permit,
                 Some(constraint),
-                Some(PlacementInputs {
-                    blobs: prepared.blobs,
-                    trees: prepared.trees,
-                }),
+                Some(prepared.placement),
             ),
             None,
             Some(identity),
@@ -531,7 +528,7 @@ fn pending_action(
     inputs: ResolvedInputs,
     permit: OwnerCompilePermit,
     recompute: Option<RecomputeConstraint>,
-    prepared_placement: Option<PlacementInputs>,
+    prepared_placement: Option<Arc<PlacementInputs>>,
 ) -> Phase {
     Phase::Pending(Box::new(PendingAction {
         dependency: request

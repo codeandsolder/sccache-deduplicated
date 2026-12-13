@@ -844,7 +844,7 @@ pub struct NativeAssignment {
     pub trace: Option<crate::latency_trace::TraceContext>,
     pub ticket: crate::build_runtime::wire::Ticket,
     pub spec: crate::build_runtime::ExecutionSpec,
-    pub input_blobs: NativeInputBlobs,
+    pub input_blobs: std::sync::Arc<NativeInputBlobs>,
     /// Scheduler-local shared tree closures. The flattened union above is
     /// the transport declaration; the worker does not need this ownership.
     #[serde(skip)]

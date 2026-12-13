@@ -4,7 +4,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -29,13 +29,52 @@ pub type TreeIngressFuture<'a> =
 pub type PackageCatalogFuture<'a> =
     Pin<Box<dyn Future<Output = Result<PackageCatalog>> + Send + 'a>>;
 
+/// Share a canonical package query across workers, routes and scheduling
+/// attempts. Only its immutable request bytes are cached, never the replies.
+pub struct PackageCatalogQuery {
+    blobs: Vec<BlobRef>,
+    encoded: OnceLock<sccache_binary_codec::Result<bytes::Bytes>>,
+}
+
+impl PackageCatalogQuery {
+    pub(crate) fn new(blobs: Vec<BlobRef>) -> Self {
+        Self {
+            blobs,
+            encoded: OnceLock::new(),
+        }
+    }
+
+    #[must_use = "the query contains the exact requested blobs"]
+    pub fn blobs(&self) -> &[BlobRef] {
+        &self.blobs
+    }
+
+    /// Return the exact wire body, sharing its allocation across retries.
+    ///
+    /// # Errors
+    /// The query exceeds the metadata encoding limit.
+    pub fn encoded(&self) -> sccache_binary_codec::Result<bytes::Bytes> {
+        self.encoded
+            .get_or_init(|| {
+                sccache_binary_codec::encoding()
+                    .encode(self.blobs())
+                    .map(bytes::Bytes::from)
+            })
+            .clone()
+    }
+}
+
 /// Authenticated scheduler-to-worker control, never a body relay.
 pub trait TreeIngressTransport: Send + Sync {
     /// # Errors
     /// Worker route registry unavailable.
     fn workers(&self) -> Result<BTreeMap<PeerId, RouteSet>>;
     fn ingress(&self, worker: PeerId, request: TreeIngressRequest) -> TreeIngressFuture<'_>;
-    fn package_catalog(&self, worker: PeerId, missing: Arc<[BlobRef]>) -> PackageCatalogFuture<'_>;
+    fn package_catalog(
+        &self,
+        worker: PeerId,
+        query: Arc<PackageCatalogQuery>,
+    ) -> PackageCatalogFuture<'_>;
 }
 
 struct RemoteTicket {
@@ -334,10 +373,10 @@ impl RemoteTreeOffers {
     pub(crate) async fn package_catalogs(
         &self,
         requester: Option<PeerId>,
-        missing: Arc<[BlobRef]>,
+        query: Arc<PackageCatalogQuery>,
         budget: Duration,
     ) -> Vec<(PeerId, PackageCatalog)> {
-        if missing.is_empty() {
+        if query.blobs().is_empty() {
             return Vec::new();
         }
         let Ok(workers) = self.workers() else {
@@ -355,10 +394,9 @@ impl RemoteTreeOffers {
                     break;
                 };
                 let transport = Arc::clone(&self.transport);
-                let missing = Arc::clone(&missing);
-                active.spawn(
-                    async move { (worker, transport.package_catalog(worker, missing).await) },
-                );
+                let query = Arc::clone(&query);
+                active
+                    .spawn(async move { (worker, transport.package_catalog(worker, query).await) });
             }
             if active.is_empty() {
                 break;

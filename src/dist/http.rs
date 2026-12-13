@@ -1716,7 +1716,18 @@ mod server {
             request: &T,
             deadline: Instant,
         ) -> Result<R> {
-            let data = crate::dist::native::codec().encode(request)?;
+            let data = bytes::Bytes::from(crate::dist::native::codec().encode(request)?);
+            self.worker_control_encoded(worker, path, data, deadline)
+                .await
+        }
+
+        async fn worker_control_encoded<R: serde::de::DeserializeOwned>(
+            &self,
+            worker: ServerId,
+            path: &str,
+            data: bytes::Bytes,
+            deadline: Instant,
+        ) -> Result<R> {
             let mut last_error = None;
             for address in self.endpoints(worker)? {
                 let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1877,13 +1888,14 @@ mod server {
         fn package_catalog(
             &self,
             worker: ServerId,
-            missing: Arc<[BlobRef]>,
+            query: Arc<crate::build_runtime::PackageCatalogQuery>,
         ) -> crate::build_runtime::PackageCatalogFuture<'_> {
             Box::pin(async move {
-                self.worker_control(
+                self.worker_control_encoded(
                     worker,
                     "/api/v1/distserver/package_catalog",
-                    &missing.as_ref(),
+                    query.encoded()?,
+                    Instant::now() + sccache_timing::timeouts().cluster_assignment(),
                 )
                 .await
             })

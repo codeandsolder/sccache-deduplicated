@@ -3830,7 +3830,7 @@ mod scheduler_tests {
             trace: None,
             ticket: Ticket([42; 32]),
             input_closure: input_blobs.clone().into(),
-            input_blobs,
+            input_blobs: Arc::new(input_blobs),
             estimated_result_bytes: None,
             receiver: None,
             delivery_profile: None,

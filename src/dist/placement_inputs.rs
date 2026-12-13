@@ -19,7 +19,7 @@ pub struct NativeInputClosure {
 }
 
 impl NativeInputClosure {
-    pub(super) fn from_trees(trees: Vec<Arc<NativeInputBlobs>>) -> Self {
+    pub(super) fn from_trees(trees: impl Into<Arc<[Arc<NativeInputBlobs>]>>) -> Self {
         Self {
             trees: trees.into(),
         }

@@ -317,7 +317,7 @@ impl crate::build_runtime::TreeIngressTransport for TestOwnerTransport {
     fn package_catalog(
         &self,
         _: ServerId,
-        _: Arc<[BlobRef]>,
+        _: Arc<crate::build_runtime::PackageCatalogQuery>,
     ) -> crate::build_runtime::PackageCatalogFuture<'_> {
         Box::pin(async { Ok(PackageCatalog::default()) })
     }
