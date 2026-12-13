@@ -18,8 +18,8 @@ use anyhow::{Context, Result, ensure};
 use crate::{
     build_runtime::{
         ActionMode, Artifact, BlobRef, BuildPath, CommandSpec, CompilerResultIdentity, ContentId,
-        DescriptorDigestProvider, ExecutionRoot, ExecutionSpec, InvocationDigests,
-        MAX_DESCRIPTOR_BATCH, MappedTree, OutputKind, OutputSpec, PreparedTree,
+        DescriptorDigestProvider, ExecutionSpec, InvocationDigests, MAX_DESCRIPTOR_BATCH,
+        MappedTree, OutputKind, OutputSpec, PreparedComposition, PreparedNamespace, PreparedTree,
         ReferenceBlobProvider, ResultManifest, SourceDigestCache, TreeEntry, TreeLayer,
         TreeLayerKind, TreeManifest, TreePath, TreeRecipe,
         intermediate_fs::{IntermediateReference, intermediate_reference},
@@ -1605,8 +1605,41 @@ type PendingLiveLink = (
     Arc<link_capture::LinkProbeScope>,
 );
 
+/// Invocation-local immutable metadata only. Caller witnesses, source handles
+/// and response-file lowering are deliberately not cached here.
+struct RuntimeNamespace {
+    prepared: PreparedNamespace,
+    members: BTreeSet<BuildPath>,
+    inodes: runtime_dependencies::ObservableInodes,
+}
+
+impl RuntimeNamespace {
+    fn new(prepared: PreparedNamespace) -> Result<Self> {
+        let members = prepared
+            .members()
+            .iter()
+            .map(|path| BuildPath::new([b"/", path.as_bytes()].concat()))
+            .collect::<Result<_>>()?;
+        let inodes = runtime_dependencies::ObservableInodes::new(prepared.manifest());
+        Ok(Self {
+            prepared,
+            members,
+            inodes,
+        })
+    }
+}
+
+#[derive(Clone)]
+struct CachedRuntimeNamespace {
+    namespace: Arc<RuntimeNamespace>,
+    // Live link extensions defer new alias bindings until the next complete
+    // attempt. Other installed namespaces have captured all caller aliases.
+    hardlinks_bound: bool,
+}
+
 #[derive(Clone)]
 struct CompilerPlan {
+    runtime_namespace: Option<CachedRuntimeNamespace>,
     live_link_inputs: Option<Arc<link_inputs::LinkInputs>>,
     runtime_coordinates: Vec<dist::PathLayout>,
     runtime_link_required: BTreeSet<TreePath>,
@@ -1840,6 +1873,59 @@ fn internal_rust_artifact_messages_preserve_diagnostic_format() {
 }
 
 impl CompilerPlan {
+    fn current_namespace(&self) -> Option<&CachedRuntimeNamespace> {
+        self.runtime_namespace
+            .as_ref()
+            .filter(|cached| cached.namespace.prepared.root() == &self.spec.root)
+    }
+
+    fn runtime_namespace(&mut self) -> Result<Arc<RuntimeNamespace>> {
+        if let Some(cached) = self.current_namespace() {
+            return Ok(Arc::clone(&cached.namespace));
+        }
+        let prepared = PreparedComposition::new(self.spec.root.recipe.clone(), &self.inputs)?
+            .finish_namespace()?;
+        self.spec.root.verify(prepared.root().id)?;
+        let namespace = Arc::new(RuntimeNamespace::new(prepared)?);
+        self.runtime_namespace = Some(CachedRuntimeNamespace {
+            namespace: Arc::clone(&namespace),
+            hardlinks_bound: false,
+        });
+        Ok(namespace)
+    }
+
+    fn install_namespace(
+        &mut self,
+        prepared: PreparedNamespace,
+        hardlinks_bound: bool,
+    ) -> Result<()> {
+        let root = prepared.root().clone();
+        self.runtime_namespace = if self.spec.runtime_dependencies.observes() {
+            Some(CachedRuntimeNamespace {
+                namespace: Arc::new(RuntimeNamespace::new(prepared)?),
+                hardlinks_bound,
+            })
+        } else {
+            None
+        };
+        self.spec.root = root;
+        Ok(())
+    }
+
+    fn install_composition(
+        &mut self,
+        composition: PreparedComposition,
+        hardlinks_bound: bool,
+    ) -> Result<()> {
+        if self.spec.runtime_dependencies.observes() {
+            self.install_namespace(composition.finish_namespace()?, hardlinks_bound)
+        } else {
+            self.spec.root = composition.finish()?;
+            self.runtime_namespace = None;
+            Ok(())
+        }
+    }
+
     // Only normalized Rust invocations have delivery-only artifact messages.
     // Keep early eligibility outside the semantic result key, and do not
     // change user-visible diagnostics or exact-output compiler actions.
@@ -2209,32 +2295,23 @@ impl CompilerPlan {
             recipe.hardlinks.clear();
             recipe.capture_hardlinks(&self.inputs)?;
         }
-        self.spec.root = ExecutionRoot::resolve_prepared(recipe, &self.inputs)?;
+        self.install_composition(PreparedComposition::new(recipe, &self.inputs)?, true)?;
         self.spec.compiler_result = None;
         self.spec.validate()
     }
 
-    /// Append a directory topology layer without importing member bytes.
-    fn extend_membership(&mut self, tree: PreparedTree) -> Result<()> {
-        if tree.manifest().entries.is_empty() {
-            return Ok(());
+    /// Append the directory topology and discovered content as one new
+    /// immutable namespace. No intermediate membership-only root is used.
+    fn extend_runtime_inputs(&mut self, members: PreparedTree, tree: PreparedTree) -> Result<()> {
+        if !self.extend_layers(
+            Some(members),
+            vec![tree],
+            TreeLayerKind::RuntimeContent,
+            true,
+        )? {
+            self.bind_runtime_hardlinks()?;
         }
-        let root = crate::build_runtime::PreparedComposition::new(
-            self.spec.root.recipe.clone(),
-            &self.inputs,
-        )?;
-        let root = root.append(
-            TreeLayer {
-                tree: tree.id(),
-                kind: crate::build_runtime::TreeLayerKind::RuntimeMembership,
-                source: None,
-                destination: None,
-            },
-            &tree,
-        )?;
-        self.spec.root = root.finish()?;
-        self.inputs.push(tree);
-        self.spec.validate()
+        Ok(())
     }
 
     /// Extend a completed root using its existing snapshot as the authority.
@@ -2430,6 +2507,7 @@ impl CompilerPlan {
                 }
                 self.spec = spec;
                 self.inputs = candidate.inputs;
+                self.runtime_namespace = candidate.runtime_namespace;
                 self.runtime_coordinates = candidate.runtime_coordinates;
                 debug!("verified runtime replay seeded cold execution");
                 true
@@ -2516,10 +2594,24 @@ impl CompilerPlan {
     }
 
     fn bind_runtime_hardlinks(&mut self) -> Result<()> {
+        if self
+            .current_namespace()
+            .is_some_and(|cached| cached.hardlinks_bound)
+        {
+            return self.spec.validate();
+        }
         let mut recipe = self.spec.root.recipe.clone();
         recipe.capture_hardlinks(&self.inputs)?;
         if recipe != self.spec.root.recipe {
-            self.spec.root = ExecutionRoot::resolve_prepared(recipe, &self.inputs)?;
+            let composition = self
+                .runtime_namespace()?
+                .prepared
+                .rebind(recipe.hardlinks)?;
+            self.install_composition(composition, true)?;
+        } else if let Some(cached) = &mut self.runtime_namespace
+            && cached.namespace.prepared.root() == &self.spec.root
+        {
+            cached.hardlinks_bound = true;
         }
         self.spec.validate()
     }
@@ -2530,14 +2622,47 @@ impl CompilerPlan {
         kind: TreeLayerKind,
         bind_hardlinks: bool,
     ) -> Result<()> {
-        if additional.is_empty() {
-            return self.spec.validate();
+        self.extend_layers(None, additional, kind, bind_hardlinks)
+            .map(|_| ())
+    }
+
+    fn extend_layers(
+        &mut self,
+        membership: Option<PreparedTree>,
+        additional: Vec<PreparedTree>,
+        kind: TreeLayerKind,
+        bind_hardlinks: bool,
+    ) -> Result<bool> {
+        let membership = membership.filter(|tree| !tree.manifest().entries.is_empty());
+        if membership.is_none()
+            && additional
+                .iter()
+                .all(|tree| tree.manifest().entries.is_empty())
+        {
+            if !additional.is_empty() && !kind.is_runtime() {
+                self.spec.compiler_result = None;
+            }
+            self.spec.validate()?;
+            return Ok(false);
         }
-        let mut root = crate::build_runtime::PreparedComposition::new(
-            self.spec.root.recipe.clone(),
-            &self.inputs,
-        )?;
+        let mut root = if self.spec.runtime_dependencies.observes() {
+            self.runtime_namespace()?.prepared.composition()
+        } else {
+            PreparedComposition::new(self.spec.root.recipe.clone(), &self.inputs)?
+        };
         let mut added = Vec::new();
+        if let Some(tree) = membership {
+            root = root.append(
+                TreeLayer {
+                    tree: tree.id(),
+                    kind: TreeLayerKind::RuntimeMembership,
+                    source: None,
+                    destination: None,
+                },
+                &tree,
+            )?;
+            added.push(tree);
+        }
         for prepared in additional {
             let mut selected = Vec::new();
             for (path, entry) in &prepared.manifest().entries {
@@ -2591,17 +2716,19 @@ impl CompilerPlan {
             )?;
             added.push(prepared);
         }
-        if !added.is_empty() {
+        let changed = !added.is_empty();
+        if changed {
             if bind_hardlinks {
                 root.capture_hardlinks(self.inputs.iter().chain(&added))?;
             }
-            self.spec.root = root.finish()?;
+            self.install_composition(root, bind_hardlinks)?;
             self.inputs.extend(added);
         }
         if !kind.is_runtime() {
             self.spec.compiler_result = None;
         }
-        self.spec.validate()
+        self.spec.validate()?;
+        Ok(changed)
     }
 
     fn prepare(
@@ -2655,7 +2782,7 @@ impl CompilerPlan {
             normalized_environment,
             rust_argument_offset.is_some(),
         );
-        let (inputs, root) = prepare_execution_layout(
+        let (inputs, prepared_namespace) = prepare_execution_layout(
             layout,
             &mut scratch,
             (&paths, &private_roots),
@@ -2671,6 +2798,15 @@ impl CompilerPlan {
             inputs[1].manifest(),
             toolchain.additional_identity,
         )?;
+        let root = prepared_namespace.root().clone();
+        let runtime_namespace = if observes_runtime {
+            Some(CachedRuntimeNamespace {
+                namespace: Arc::new(RuntimeNamespace::new(prepared_namespace)?),
+                hardlinks_bound: true,
+            })
+        } else {
+            None
+        };
         let spec = ExecutionSpec {
             late_link: None,
             runtime_dependencies: runtime_dependencies::policy(observes_runtime),
@@ -2688,6 +2824,7 @@ impl CompilerPlan {
         };
         spec.validate()?;
         Ok(Self {
+            runtime_namespace,
             live_link_inputs: None,
             runtime_coordinates: vec![source_coordinates, toolchain.coordinates],
             runtime_link_required: BTreeSet::new(),
@@ -2722,7 +2859,7 @@ fn prepare_execution_layout(
     observes_runtime: bool,
     toolchain: PreparedTree,
     inputs: PreparedTree,
-) -> Result<(Vec<PreparedTree>, ExecutionRoot)> {
+) -> Result<(Vec<PreparedTree>, PreparedNamespace)> {
     let (paths, private_roots) = outputs;
     let mut layout = layout.into_native_mapping()?;
     if observes_runtime && runtime_dependencies::private_temp(command) {
@@ -2761,8 +2898,8 @@ fn prepare_execution_layout(
     if observes_runtime {
         recipe.capture_hardlinks(&inputs)?;
     }
-    let root = ExecutionRoot::resolve_prepared(recipe, &inputs)?;
-    Ok((inputs, root))
+    let namespace = PreparedComposition::new(recipe, &inputs)?.finish_namespace()?;
+    Ok((inputs, namespace))
 }
 
 fn prepare_verified_inputs(
@@ -3031,7 +3168,7 @@ impl NativeLink {
             plan.inputs.push(prepared);
         }
         let artifact = artifact.context("missing .rlink artifact")?;
-        plan.spec.root = ExecutionRoot::resolve_prepared(recipe, &plan.inputs)?;
+        plan.install_composition(PreparedComposition::new(recipe, &plan.inputs)?, false)?;
         // Linking uses the exact action contract, including all link arguments,
         // external dependencies, and generated codegen content.
         plan.spec.compiler_result = None;

@@ -1023,6 +1023,12 @@ impl PreparedTree {
             }
             selected.insert(path);
         }
+        // Every selected path and ancestor has been checked against this
+        // immutable manifest. A covering selection is the original tree,
+        // including its exact inode partition and content-source indexes.
+        if selected.len() == self.manifest.entries.len() {
+            return Ok(self.clone());
+        }
         let mapping = selected.iter().map(|path| (path, path.clone())).collect();
         let mut manifest = TreeManifest {
             root: self.manifest.root,
@@ -1039,6 +1045,40 @@ impl PreparedTree {
             }
         }
         self.with_manifest(manifest, std::iter::empty())
+    }
+
+    /// Select matching entries and their ancestors. A covering predicate
+    /// keeps the original manifest and source index without rebuilding either.
+    ///
+    /// # Errors
+    /// Invalid projected topology.
+    pub fn select_matching(
+        &self,
+        keep: impl Fn(&TreePath, &TreeEntry) -> bool,
+    ) -> Result<Option<Self>> {
+        let entries = &self.manifest.entries;
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        // Every non-leaf directory is implicitly retained by a selected leaf.
+        // Checking all leaves proves that ancestor closure covers this exact
+        // manifest, rather than inferring identity from a path count.
+        if entries.iter().all(|(path, entry)| {
+            keep(path, entry)
+                || (matches!(entry, TreeEntry::Directory(_))
+                    && path.descendants(entries).next().is_some())
+        }) {
+            return Ok(Some(self.clone()));
+        }
+        let mut selected = entries
+            .iter()
+            .filter(|(path, entry)| keep(path, entry))
+            .map(|(path, _)| path.clone())
+            .peekable();
+        if selected.peek().is_none() {
+            return Ok(None);
+        }
+        self.select_paths(selected).map(Some)
     }
 
     fn with_manifest(
@@ -1249,6 +1289,37 @@ mod tests {
         io::Read,
         os::unix::fs::{PermissionsExt, symlink},
     };
+
+    #[test]
+    fn covering_projection_retains_ancestors_and_aliases() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        fs::create_dir(temp.path().join("dir"))?;
+        fs::create_dir(temp.path().join("dir-"))?;
+        fs::write(temp.path().join("dir/file"), b"content")?;
+        fs::hard_link(temp.path().join("dir/file"), temp.path().join("dir/alias"))?;
+        symlink("file", temp.path().join("dir/link"))?;
+        let pinned = File::open(temp.path())?;
+        let tree = PreparedTree::capture_directory(&pinned, &mut || Ok(()), |_, _| Ok(None))?;
+        let projected = tree
+            .select_matching(|path, entry| {
+                !matches!(entry, TreeEntry::Directory(_)) || path.as_bytes() == b"dir-"
+            })?
+            .context("covering projection vanished")?;
+        assert_eq!(projected.id(), tree.id());
+        assert_eq!(projected.manifest(), tree.manifest());
+        let projected = tree
+            .select_matching(|path, _| path.as_bytes() == b"dir/file")?
+            .context("file projection vanished")?;
+        let expected = tree.select_paths([TreePath::new(b"dir/file".to_vec())?])?;
+        assert_eq!(projected.manifest(), expected.manifest());
+        let mut bytes = Vec::new();
+        projected
+            .open_blob(ContentId::of(b"content"))?
+            .read_to_end(&mut bytes)?;
+        assert_eq!(bytes, b"content");
+        assert!(tree.select_matching(|_, _| false)?.is_none());
+        Ok(())
+    }
 
     #[test]
     fn mapped_input_capture_can_abort_during_large_file_read() -> Result<()> {
