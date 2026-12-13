@@ -11,4 +11,4 @@ Rollback requires the same coordinated drain. Existing discovery receipts
 and result identities retain their encoding; no storage or result-catalog
 migration.
 
-Schema-change: 2a267c618b67be387edc9f6482dd6e720a45eb987d7e8e24d4b3e437a148347b
+Schema-change: 49c5c5cddf56ea0c71ce68d0dcff6864ecdf6d31ad15343820d41b407dd77578
