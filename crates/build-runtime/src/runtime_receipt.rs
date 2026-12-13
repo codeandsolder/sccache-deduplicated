@@ -116,9 +116,6 @@ pub enum MutationKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RuntimeObservation {
-    /// Metadata observed through an existing inode, independent of its
-    /// current pathname or the scope in which it was originally opened.
-    DescriptorMetadata { opened: u64 },
     /// A file created without a pathname by a kernel file constructor.
     AnonymousFile { opened: u64 },
     Lookup {
@@ -223,10 +220,6 @@ impl RuntimeReceipt {
         let mut descriptors = std::collections::BTreeSet::new();
         for observation in &self.observations {
             match observation {
-                RuntimeObservation::DescriptorMetadata { opened, .. } => ensure!(
-                    descriptors.contains(opened),
-                    "metadata refers to an unobserved descriptor"
-                ),
                 RuntimeObservation::AnonymousFile { opened } => ensure!(
                     descriptors.insert(*opened),
                     "duplicate observed open identity"

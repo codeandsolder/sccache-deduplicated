@@ -844,13 +844,6 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
 
     fn observe(&mut self, observation: &RuntimeObservation) -> Result<()> {
         match observation {
-            RuntimeObservation::DescriptorMetadata { opened } => {
-                let node = self.overlay.descriptor(*opened)?;
-                if let Some(origin) = &node.origin {
-                    self.caller.used_metadata(origin);
-                }
-                Ok(())
-            }
             RuntimeObservation::AnonymousFile { opened } => {
                 let node = self.overlay.unnamed_file(None);
                 self.overlay.remember_descriptor(*opened, node)

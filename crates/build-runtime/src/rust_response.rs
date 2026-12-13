@@ -45,7 +45,7 @@ pub fn is_clippy_driver(executable: &Path) -> bool {
 }
 
 /// Clippy reads these controls before rustc expands response files. The
-/// companion driver additionally removes its metadata operand at that point.
+/// managed Clippy driver additionally removes its metadata operand at that point.
 /// Keep the original raw option and separated value together, including
 /// occurrences after other options (the driver scans the raw argv).
 fn driver_visible(executable: &Path, arguments: &[OsString]) -> Vec<bool> {

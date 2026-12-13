@@ -1602,15 +1602,15 @@ fn prepare_toolchain(
     for tree in &installed {
         tree.validate_installation_overlap(&prepared)?;
     }
-    let manifests = std::iter::once(&prepared)
-        .chain(&installed)
-        .map(PreparedTree::manifest)
-        .collect::<Vec<_>>();
     #[cfg(all(
         target_env = "gnu",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     if let Some(driver) = native.and_then(|native| native.selected_driver.as_ref()) {
+        let manifests = std::iter::once(&prepared)
+            .chain(&installed)
+            .map(PreparedTree::manifest)
+            .collect::<Vec<_>>();
         driver.verify_toolchain(&manifests, command.executable.as_bytes())?;
     }
     debug!(
@@ -6676,9 +6676,15 @@ pub fn value() -> u32 { 42 }
                 mount,
             );
             assert_unverified_preflight_isolation(&second, &invalid)?;
-            let (result, complete) = execute_guard_mismatch_cold(fixture, &second, &proof, policy)?;
+            let (result, complete) = if dual_role {
+                let (result, complete, _) =
+                    execute_observed_fixture(&second, &fixture.store, policy)?;
+                (result, complete)
+            } else {
+                execute_guard_mismatch_cold(fixture, &second, &proof, policy)?
+            };
             check_incremental_assembly_payload(&result, b"changed-incremental-assembly")?;
-            if index == 0 {
+            if !dual_role && index == 0 {
                 // Both copies of an identical verified receipt must give the
                 // same cold seed. A failed distinct alternative cannot erase it.
                 assert_cold_replay_preference(

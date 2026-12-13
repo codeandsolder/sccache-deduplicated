@@ -403,7 +403,11 @@ impl ExecutionSpec {
             family
         };
         let disambiguator = ContentId(typed_digest(
-            b"sccache-rust-incremental-disambiguator-v5\0",
+            if self.runtime_dependencies == crate::wire::RuntimeDependencies::Static {
+                b"sccache-rust-incremental-disambiguator-v4\0"
+            } else {
+                b"sccache-rust-incremental-disambiguator-v5\0"
+            },
             &(
                 toolchain.tree,
                 stable.metadata,
