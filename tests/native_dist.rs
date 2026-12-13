@@ -4965,6 +4965,26 @@ struct DirectCompilerFixture<'a> {
 }
 
 impl DirectCompilerFixture<'_> {
+    /// Keep the exact key evidence from failed cross-invocation contracts.
+    fn verify_action(&self, output: &std::process::Output, expected: (&str, &str)) -> Result<()> {
+        let actual = action_report(output)?;
+        if (actual.0.as_str(), actual.1.as_str()) != expected {
+            if let Some(process) = &self.service.process {
+                for line in fs::read_to_string(&process.log)?.lines().filter(|line| {
+                    line.contains("native action")
+                        || line.contains("Native action")
+                        || line.contains("Canonical source")
+                        || line.contains("Source filename projection mismatch")
+                        || line.contains("projected preprocessing")
+                }) {
+                    eprintln!("{line}");
+                }
+            }
+            anyhow::bail!("expected action {expected:?}, got {actual:?}");
+        }
+        Ok(())
+    }
+
     fn run(
         &self,
         compiler: &Path,
@@ -9730,7 +9750,7 @@ fn native_compiler_metadata_normalization_contract(
     fs::remove_file(cwd.join("stamp.o"))?;
     fs::remove_file(cwd.join("stamp.d"))?;
     let hit = fixture.run(cc, &args, None)?;
-    assert_eq!(action_report(&hit)?, (key, "hit".into()));
+    fixture.verify_action(&hit, (&key, "hit"))?;
     assert_eq!(fs::read(cwd.join("stamp.o"))?, bytes);
     assert_eq!(fs::read(cwd.join("stamp.d"))?, depfile);
 
@@ -9926,12 +9946,11 @@ fn native_generated_prefix_map_identity(fixture: &DirectCompilerFixture<'_>) -> 
         let (key, origin) = action_report(&run(false, false)?)?;
         assert_eq!(origin, "worker");
         let bytes = fs::read(&object)?;
-        assert_eq!(
-            action_report(&run(true, false)?)?,
-            (key.clone(), "hit".into())
-        );
+        fs::remove_file(&object)?;
+        fixture.verify_action(&run(true, false)?, (&key, "hit"))?;
         assert_eq!(fs::read(&object)?, bytes);
-        assert_eq!(action_report(&run(true, true)?)?, (key, "worker".into()));
+        fs::remove_file(&object)?;
+        fixture.verify_action(&run(true, true)?, (&key, "worker"))?;
         assert_eq!(fs::read(&object)?, bytes);
     }
     Ok(())
