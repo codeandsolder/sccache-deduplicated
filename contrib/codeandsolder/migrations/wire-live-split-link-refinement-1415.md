@@ -19,3 +19,5 @@ advance because old receipts lack the explicit projection representation.
 Old discovery aliases and incremental proofs are not reused. Verified
 exact result identities, CAS tree/blob formats and persistent indexes
 are unchanged; no cache or result epoch bump is needed.
+
+Schema-change: 9f362006d6c722a6aad779b8b494f56e0d8d18751cfe7491b81028b4c6e03fe1
