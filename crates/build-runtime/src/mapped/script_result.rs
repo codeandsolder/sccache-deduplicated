@@ -169,6 +169,41 @@ mod tests {
         })
     }
 
+    fn script_fixture_spec(input: crate::TreeId) -> Result<ExecutionSpec> {
+        let outputs = ScriptOutputs {
+            tree: BuildPath::new(b"/out".to_vec())?,
+            stdout: BuildPath::new(b"/stdout".to_vec())?,
+            stderr: BuildPath::new(b"/stderr".to_vec())?,
+        };
+        Ok(ExecutionSpec {
+            late_link: None,
+            runtime_dependencies: crate::wire::RuntimeDependencies::Static,
+            rust_argument_offset: None,
+            source_driver: None,
+            early_outputs: std::collections::BTreeSet::new(),
+            compiler_result: None,
+            working_inputs: std::collections::BTreeSet::new(),
+            scratch: std::collections::BTreeSet::new(),
+            platform: ContentId::of(b"fixture"),
+            root: ExecutionRoot {
+                id: input,
+                recipe: TreeRecipe::union(TreeMetadata::COMPILER_DIRECTORY, [input]),
+            },
+            mounts: BTreeMap::new(),
+            command: CommandSpec {
+                address_space: crate::AddressSpaceLayout::Inherited,
+                argv0: None,
+                umask: 0o022,
+                stdin: None,
+                executable: BuildPath::new(b"/bin/sh".to_vec())?,
+                arguments: vec![],
+                cwd: BuildPath::new(b"/src".to_vec())?,
+                environment: BTreeMap::from([(b"OUT_DIR".to_vec(), b"/out".to_vec())]),
+            },
+            outputs: outputs.result_outputs(),
+        })
+    }
+
     #[test]
     fn exact_script_outputs_roundtrip_through_existing_result_store() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -201,39 +236,7 @@ mod tests {
         assert_eq!(manifest.blobs()?.len(), 2);
         // The same declared outputs are accepted by the worker's result
         // validator. Diagnostic streams are not extra filesystem artifacts.
-        let outputs = ScriptOutputs {
-            tree: BuildPath::new(b"/out".to_vec())?,
-            stdout: BuildPath::new(b"/stdout".to_vec())?,
-            stderr: BuildPath::new(b"/stderr".to_vec())?,
-        };
-        let input = expected_tree.id()?;
-        let spec = ExecutionSpec {
-            late_link: None,
-            runtime_dependencies: crate::wire::RuntimeDependencies::Static,
-            rust_argument_offset: None,
-            source_driver: None,
-            early_outputs: std::collections::BTreeSet::new(),
-            compiler_result: None,
-            working_inputs: std::collections::BTreeSet::new(),
-            scratch: std::collections::BTreeSet::new(),
-            platform: ContentId::of(b"fixture"),
-            root: ExecutionRoot {
-                id: input,
-                recipe: TreeRecipe::union(TreeMetadata::COMPILER_DIRECTORY, [input]),
-            },
-            mounts: BTreeMap::new(),
-            command: CommandSpec {
-                address_space: crate::AddressSpaceLayout::Inherited,
-                argv0: None,
-                umask: 0o022,
-                stdin: None,
-                executable: BuildPath::new(b"/bin/sh".to_vec())?,
-                arguments: vec![],
-                cwd: BuildPath::new(b"/src".to_vec())?,
-                environment: BTreeMap::from([(b"OUT_DIR".to_vec(), b"/out".to_vec())]),
-            },
-            outputs: outputs.result_outputs(),
-        };
+        let spec = script_fixture_spec(expected_tree.id()?)?;
         assert_eq!(spec.validate_result(manifest, None)?, manifest.blobs()?);
 
         // Only this fixture establishes a synthetic action identity. A
