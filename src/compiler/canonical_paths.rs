@@ -1085,6 +1085,44 @@ impl CanonicalRustPaths {
             && resolved.as_deref().is_some_and(system_path)
     }
 
+    /// Missing search directories are lookup coordinates, not file inputs.
+    /// Their absence can be represented in the native namespace provided
+    /// the existing ancestor and the missing suffix have compatible placement.
+    pub(super) fn absent_directory_is_visible(&self, path: &Path) -> bool {
+        if !self.literal_inputs || !path.is_absolute() {
+            return false;
+        }
+        let mut ancestor = path;
+        loop {
+            match std::fs::symlink_metadata(ancestor) {
+                Ok(metadata) => {
+                    if ancestor == path || !(metadata.is_dir() || ancestor.is_dir()) {
+                        return false;
+                    }
+                    return self.native_input_is_visible(ancestor)
+                        && path.strip_prefix(ancestor).is_ok_and(|suffix| {
+                            suffix
+                                .components()
+                                .all(|part| matches!(part, Component::Normal(_)))
+                                && self.to_canonical(path)
+                                    == self.to_canonical(ancestor).join(suffix)
+                                && !self.roots.iter().any(|root| {
+                                    self.to_canonical(path) == path
+                                        && root.canonical.starts_with(path)
+                                })
+                        });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    let Some(parent) = ancestor.parent() else {
+                        return false;
+                    };
+                    ancestor = parent;
+                }
+                Err(_) => return false,
+            }
+        }
+    }
+
     pub(crate) fn env_to_canonical(
         &self,
         env: &[(OsString, OsString)],

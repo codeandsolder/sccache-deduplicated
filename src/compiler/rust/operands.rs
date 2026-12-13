@@ -10,6 +10,8 @@ use std::{
 pub(super) enum Role {
     Source,
     File,
+    SearchDirectory,
+    Output,
     Prefix,
 }
 
@@ -80,13 +82,35 @@ pub(super) fn map_paths(
 ) -> Option<()> {
     match argument {
         Argument::Raw(input) => {
-            *input = map(Role::Source, Path::new(input))?.into_os_string();
+            if input != "-" {
+                *input = map(Role::Source, Path::new(input))?.into_os_string();
+            }
+        }
+        Argument::WithValue(_, ArgData::OutDir(path), _) => {
+            *path = map(Role::SearchDirectory, path)?;
+        }
+        Argument::WithValue(_, ArgData::OutputFile(path), _) => {
+            if path != Path::new("-") {
+                *path = map(Role::Output, path)?;
+            }
+        }
+        Argument::WithValue(_, ArgData::Emit(value), _) => {
+            let mut mapped = Vec::new();
+            for entry in value.split(',') {
+                if let Some((kind, destination)) = entry.split_once('=')
+                    && destination != "-"
+                {
+                    let path = map(Role::Output, Path::new(destination))?;
+                    mapped.push(format!("{kind}={}", path.to_str()?));
+                } else {
+                    mapped.push(entry.to_owned());
+                }
+            }
+            *value = mapped.join(",");
         }
         Argument::WithValue(
             _,
-            ArgData::OutDir(path)
-            | ArgData::OutputFile(path)
-            | ArgData::Sysroot(path)
+            ArgData::Sysroot(path)
             | ArgData::Target(ArgTarget::Path(path))
             | ArgData::ClippyMetadata(path),
             _,
@@ -99,7 +123,7 @@ pub(super) fn map_paths(
             }
         }
         Argument::WithValue(_, ArgData::LinkPath(link_path), _) => {
-            link_path.path = map(Role::File, &link_path.path)?;
+            link_path.path = map(Role::SearchDirectory, &link_path.path)?;
         }
         Argument::WithValue(_, ArgData::CodeGen(option), _) => {
             if let Some(value) = &mut option.value
@@ -208,8 +232,13 @@ pub(super) fn constrain_layout(
                 true
             } else {
                 let physical = cwd.join(path);
+                let coordinate = if role == Role::Output {
+                    physical.parent().unwrap_or(&physical)
+                } else {
+                    &physical
+                };
                 paths.preserve_literal_namespaces(
-                    std::iter::once(physical.as_path()).chain(path.is_relative().then_some(cwd)),
+                    std::iter::once(coordinate).chain(path.is_relative().then_some(cwd)),
                 ) && prepare_path(role, path, paths, cwd).is_some()
             };
             compatible.then(|| path.to_owned())
@@ -266,14 +295,30 @@ fn prepare_path(
                         == canonical.to_canonical(&physical))
                 .then(|| path.to_owned())
             } else {
-                canonical.root_is_known(&physical).then_some(physical)
+                let known = match role {
+                    Role::Output => physical
+                        .parent()
+                        .is_some_and(|parent| canonical.root_is_known(parent)),
+                    Role::SearchDirectory => {
+                        canonical.root_is_known(&physical)
+                            || canonical.absent_directory_is_visible(&physical)
+                    }
+                    _ => canonical.root_is_known(&physical),
+                };
+                known.then_some(physical)
             }
         })
         .or_else(|| {
             let literal = cwd.join(path);
-            (canonical.literal_input_is_visible(&literal)
-                && (path.is_absolute() || canonical.literal_input_is_visible(cwd)))
-            .then(|| path.to_owned())
+            let visible = if role == Role::Output {
+                literal
+                    .parent()
+                    .is_some_and(|parent| canonical.literal_input_is_visible(parent))
+            } else {
+                canonical.literal_input_is_visible(&literal)
+            };
+            (visible && (path.is_absolute() || canonical.literal_input_is_visible(cwd)))
+                .then(|| path.to_owned())
         })
 }
 
