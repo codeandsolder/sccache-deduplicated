@@ -707,7 +707,7 @@ pub(crate) fn successful_output(output: process::Output) -> Result<process::Outp
 }
 
 /// Run `command`, writing `input` to stdin when present.
-/// Non-successful exit status returns a ProcessError containing both streams.
+/// Non-successful exit status returns a `ProcessError` containing both streams.
 pub async fn run_input_output<C>(command: C, input: Option<Vec<u8>>) -> Result<process::Output>
 where
     C: RunCommand,
