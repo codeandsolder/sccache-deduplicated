@@ -7013,8 +7013,8 @@ impl RustToolchainPackager {
         if self.runtime.executable.canonicalize()? != stock.canonicalize()? {
             return Ok(None);
         }
-        let companion = stock
-            .with_file_name(crate::build_runtime::runtime_receipt::source_protocol::COMPANION_NAME);
+        let companion =
+            stock.with_file_name(crate::build_runtime::runtime_receipt::SOURCE_COMPANION_NAME);
         match fs::symlink_metadata(&companion) {
             Ok(metadata) if metadata.is_file() => {}
             Ok(_) => bail!("Rust provenance companion is not a regular file"),

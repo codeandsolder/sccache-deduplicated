@@ -13,6 +13,9 @@ pub(crate) mod kernel;
 pub mod namespace;
 pub mod overlay;
 pub mod source_protocol;
+
+/// Installation filename for the exact admitted compiler companion ABI.
+pub const SOURCE_COMPANION_NAME: &str = "sccache-rustc-provenance-v3";
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 pub mod validation;
 

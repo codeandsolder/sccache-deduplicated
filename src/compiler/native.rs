@@ -6027,16 +6027,20 @@ pub fn value() -> u32 { 42 }
         verify_runtime_incremental_input_mutation(true)
     }
 
-    /// Hardlink a private installation on the same filesystem. Its compiler
-    /// and libraries are byte-identical; only optional source files vary.
+    /// Copy an independent installation on the same filesystem. Hardlinks
+    /// would modify the shared toolchain's link counts and change times
+    /// during concurrent managed compiler snapshots. Only optional source
+    /// files vary between the two runs.
     fn rust_source_installation_fixture(sysroot: &Path) -> Result<tempfile::TempDir> {
-        let root = tempfile::tempdir_in(sysroot.parent().context("toolchain parent")?)?;
+        let root = tempfile::Builder::new()
+            .prefix("sccache-source-installation-")
+            .tempdir_in(sysroot.parent().context("toolchain parent")?)?;
         std::fs::create_dir(root.path().join("bin"))?;
         for name in [
             "rustc",
-            crate::build_runtime::runtime_receipt::source_protocol::COMPANION_NAME,
+            crate::build_runtime::runtime_receipt::SOURCE_COMPANION_NAME,
         ] {
-            std::fs::hard_link(
+            std::fs::copy(
                 sysroot.join("bin").join(name),
                 root.path().join("bin").join(name),
             )?;
@@ -6061,7 +6065,7 @@ pub fn value() -> u32 { 42 }
             } else if entry.file_type().is_symlink() {
                 std::os::unix::fs::symlink(std::fs::read_link(entry.path())?, destination)?;
             } else {
-                std::fs::hard_link(entry.path(), destination)?;
+                std::fs::copy(entry.path(), destination)?;
             }
         }
         Ok(root)

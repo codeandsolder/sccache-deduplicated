@@ -5,8 +5,6 @@
 /// worker observes it without changing ordinary compiler I/O semantics.
 pub const SOURCE_PRCTL: u32 = 0x5352_4350;
 pub const CAPABILITY: &str = "sccache-rustc-source-access-v3";
-/// Installation filename for this exact companion ABI.
-pub const COMPANION_NAME: &str = "sccache-rustc-provenance-v3";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u64)]
