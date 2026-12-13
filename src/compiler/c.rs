@@ -1900,6 +1900,7 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compiler<T> for CCompiler<I> {
             || super::native::direct_link::requires_auxiliary_driver(arguments)
             || assembler_information_query(arguments)
             || requires_exact_driver(arguments)
+            || (kind == CCompilerKind::Gcc && super::gcc::requires_module_driver(arguments))
             || matches!(&parsed, CompilerArguments::Ok(args) if
                     matches!(args.language, Language::Assembler | Language::AssemblerToPreprocess)
                         && args.common_args.iter().any(|arg| is_native_codegen_arg(arg))))

@@ -361,6 +361,7 @@ fn link_variable(name: &OsStr) -> bool {
                 | "C_INCLUDE_PATH"
                 | "CPLUS_INCLUDE_PATH"
                 | "OBJC_INCLUDE_PATH"
+                | "CXX_MODULE_MAPPER"
                 | "CCC_OVERRIDE_OPTIONS"
                 | "SOURCE_DATE_EPOCH"
                 | "LANG"

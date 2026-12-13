@@ -1586,10 +1586,13 @@ fn observe_compound_source(
     capture: &super::link_capture::CapturedInvocation,
     environment: &BTreeMap<OsString, OsString>,
 ) -> Option<compile::SourceObservation> {
-    if !driver.native_elf_linker || driver.opaque_driver || closure.information_exit {
+    let probe = driver.compilation.source_probe.as_ref()?;
+    if !(driver.native_elf_linker || (probe.is_module() && !driver.links))
+        || driver.opaque_driver
+        || closure.information_exit
+    {
         return None;
     }
-    let probe = driver.compilation.source_probe.as_ref()?;
     match probe.observe(
         &driver.executable,
         &capture.cwd,

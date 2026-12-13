@@ -30,6 +30,13 @@ pub(in crate::compiler::native::link_inputs) struct SourceProbe {
     kind: CCompilerKind,
     queries: Vec<Vec<OsString>>,
     raw_inputs: BTreeSet<PathBuf>,
+    modules: Option<ModuleQueries>,
+}
+
+#[derive(Clone, Default)]
+struct ModuleQueries {
+    queries: Vec<(Vec<OsString>, Vec<u8>)>,
+    coordinates: BTreeSet<PathBuf>,
 }
 
 fn ordinary_frontend(program: &Path, args: &[OsString]) -> bool {
@@ -90,6 +97,13 @@ fn ast_or_invocation_contract(arg: &OsStr) -> bool {
                 .strip_prefix(*flag)
                 .is_some_and(|tail| tail.starts_with(b"="))
     })
+}
+
+pub(super) fn module_coordinate_contract(arg: &OsStr) -> bool {
+    let bytes = arg.as_encoded_bytes();
+    ast_or_invocation_contract(arg)
+        && !matches!(bytes, b"-fmodules" | b"-fmodules-ts")
+        && !bytes.starts_with(b"-fmodule-mapper=")
 }
 
 impl SourceProbe {
@@ -162,7 +176,33 @@ impl SourceProbe {
             kind,
             queries: architecture_dependency_queries(preprocess)?,
             raw_inputs,
+            modules: None,
         }))
+    }
+
+    pub(super) fn for_modules(query: Vec<OsString>) -> Self {
+        Self {
+            kind: CCompilerKind::Gcc,
+            queries: vec![query],
+            raw_inputs: BTreeSet::new(),
+            modules: Some(ModuleQueries::default()),
+        }
+    }
+
+    pub(super) fn record_module_query(
+        &mut self,
+        query: Vec<OsString>,
+        transcript: Vec<u8>,
+        coordinates: BTreeSet<PathBuf>,
+    ) {
+        if let Some(modules) = &mut self.modules {
+            modules.queries.push((query, transcript));
+            modules.coordinates.extend(coordinates);
+        }
+    }
+
+    pub(in crate::compiler::native::link_inputs) const fn is_module(&self) -> bool {
+        self.modules.is_some()
     }
 
     pub(in crate::compiler::native::link_inputs) fn observe(
@@ -224,6 +264,7 @@ impl SourceProbe {
                 queries,
                 absolute_sources: raw_inputs,
                 parents,
+                modules: self.modules.clone(),
             },
             paths,
         ))
@@ -235,6 +276,17 @@ pub(in crate::compiler::native::link_inputs) struct SourceObservation {
     queries: Vec<(Vec<OsString>, Vec<u8>)>,
     pub absolute_sources: BTreeSet<PathBuf>,
     pub parents: usize,
+    modules: Option<ModuleQueries>,
+}
+
+impl SourceObservation {
+    pub const fn is_module(&self) -> bool {
+        self.modules.is_some()
+    }
+
+    pub fn module_coordinates(&self) -> impl Iterator<Item = &PathBuf> {
+        self.modules.iter().flat_map(|modules| &modules.coordinates)
+    }
 }
 
 pub(in crate::compiler::native::link_inputs) struct ProjectedSource {
@@ -285,6 +337,24 @@ impl SourceObservation {
         root: &Path,
         closure: &LinkClosure,
     ) -> Result<ProjectedSource> {
+        if self.is_module() {
+            // Serialized line tables retain literal source names even if
+            // a prefix map hides them from __FILE__. Unlike the ordinary
+            // object proof, a CMI must preserve every actual source name.
+            ensure!(
+                self.queries.iter().all(|(_, bytes)| {
+                    ExecutionProjection::relative_serialized_names(bytes, &capture.cwd, root)
+                }),
+                "GCC module contains literal source coordinates"
+            );
+            // An absolute output can also be emitted verbatim into a Make
+            // or structured dependency artifact. Retain its exact action.
+            ensure!(!ArgsIter::new(capture.arguments.iter().cloned(), (gcc::ARGS, clang::ARGS))
+                .with_double_dashes().any(|arg| arg.is_ok_and(|arg| {
+                    matches!(arg.get_data(), Some(gcc::ArgData::Output(path) | gcc::ArgData::DepArgumentPath(path))
+                        if path.is_absolute() && path.starts_with(root))
+                })), "GCC module contains literal output coordinates");
+        }
         let projection = ExecutionProjection::for_compound(
             self.kind,
             root,
@@ -325,6 +395,18 @@ impl SourceObservation {
                 query.arguments.into_iter().map(OsString::from).collect(),
                 projection.expected_preprocessing(original),
             ));
+        }
+        if let Some(modules) = &self.modules {
+            // Re-run the actual AST reader against the staged namespace.
+            // Unlike preprocessing, this exercises mapper lookup and CMI
+            // deserialization and verifies the compiler-selected outputs.
+            for (query, expected) in &modules.queries {
+                let query = projected_command(&projection, executable, &cwd, query, environment)?;
+                queries.push((
+                    query.arguments.into_iter().map(OsString::from).collect(),
+                    expected.clone(),
+                ));
+            }
         }
         Ok(ProjectedSource {
             arguments: command.arguments.into_iter().map(OsString::from).collect(),
@@ -384,7 +466,7 @@ impl ProjectedSource {
             })?;
             ensure!(
                 result.stdout == *expected,
-                "projected compound preprocessing differs"
+                "projected compound frontend observation differs"
             );
         }
         ensure!(

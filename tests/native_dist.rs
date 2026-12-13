@@ -6902,6 +6902,242 @@ fn native_staged_linker_runtime() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires Linux Bubblewrap, GCC C++20 modules and native distributed test fleet"]
+fn native_staged_gcc_module_coordinates() -> Result<()> {
+    direct_compiler_stages_with_inputs(
+        FixtureInputs::DiscoveredOnDemand,
+        &[("GCC named module chains", native_gcc_module_coordinates)],
+    )
+}
+
+fn native_gcc_module_coordinates(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let compiler = Path::new("/usr/bin/g++");
+    let help = Command::new(compiler).arg("--help=c++").output()?;
+    let structured = memchr::memmem::find(&help.stdout, b"-fdeps-format=").is_some();
+    for custom_mapper in [false, true] {
+        let root = fixture
+            .cwd
+            .join(if custom_mapper { "mapped" } else { "builtin" });
+        let roots = [root.join("first"), root.join("other/deep/second")];
+        for root in &roots {
+            fs::create_dir_all(root.join("src"))?;
+            fs::create_dir_all(root.join("build"))?;
+            fs::write(root.join("src/value.h"), "#define VALUE 42\n")?;
+            fs::write(
+                root.join("src/part.cpp"),
+                "module;\n#include \"value.h\"\nexport module math:part;\nexport constexpr int value(){return VALUE;}\nexport constexpr const char *name(){return __FILE__;}\nexport constexpr const char *builtin_name(){return __builtin_FILE();}\n",
+            )?;
+            fs::write(
+                root.join("src/math.cpp"),
+                "export module math;\nexport import :part;\nexport constexpr int result(){return value();}\n",
+            )?;
+            fs::write(
+                root.join("src/main.cpp"),
+                "import math;\nextern \"C\" int puts(const char *);\nint main(){puts(name());puts(builtin_name());return result();}\n",
+            )?;
+            if custom_mapper {
+                fs::write(
+                    root.join("mapper"),
+                    "$root ../cache dir\nmath:part part file.gcm\nmath main.gcm\nunused missing.gcm\n",
+                )?;
+            }
+        }
+        let cmi = |root: &Path, part: bool| {
+            root.join(if custom_mapper {
+                if part {
+                    "cache dir/part file.gcm"
+                } else {
+                    "cache dir/main.gcm"
+                }
+            } else if part {
+                "build/gcm.cache/math-part.gcm"
+            } else {
+                "build/gcm.cache/math.gcm"
+            })
+        };
+        let compile = |root: &Path, unit: &str, refresh: bool| -> Result<_> {
+            let input = format!("../src/{unit}.cpp");
+            let object = format!("{unit}.o");
+            let dependency = format!("{unit}.d");
+            let json = format!("-fdeps-file={unit}.json");
+            let target = format!("-fdeps-target={unit}.o");
+            let mut args = vec![
+                "-std=c++20",
+                "-fmodules-ts",
+                "-O2",
+                "-g",
+                "-c",
+                &input,
+                "-o",
+                &object,
+                "-MD",
+                "-MF",
+                &dependency,
+            ];
+            if custom_mapper && unit != "main" {
+                args.push("-fmodule-mapper=../mapper");
+            }
+            if structured && unit == "math" {
+                args.extend(["-fdeps-format=p1689r5", &json, &target]);
+            }
+            fixture.run_configured(compiler, &args, None, |command| {
+                command.current_dir(root.join("build"));
+                if custom_mapper && unit == "main" {
+                    command.env("CXX_MODULE_MAPPER", "../mapper");
+                }
+                if refresh {
+                    command.env("SCCACHE_RECACHE", "1");
+                }
+            })
+        };
+        let artifacts = |root: &Path, unit: &str| -> Vec<PathBuf> {
+            let mut files = vec![
+                root.join("build").join(format!("{unit}.o")),
+                root.join("build").join(format!("{unit}.d")),
+            ];
+            if unit != "main" {
+                files.push(cmi(root, unit == "part"));
+            }
+            if structured && unit == "math" {
+                files.push(root.join("build/math.json"));
+            }
+            files
+        };
+        let mut keys = BTreeMap::new();
+        for unit in ["part", "math", "main"] {
+            let (key, origin) = action_report(&compile(&roots[0], unit, false)?)?;
+            assert_eq!(origin, "worker");
+            let bytes = artifacts(&roots[0], unit)
+                .iter()
+                .map(fs::read)
+                .collect::<std::io::Result<Vec<_>>>()?;
+            for refresh in [false, true] {
+                fixture.verify_action(
+                    &compile(&roots[1], unit, refresh)?,
+                    (&key, if refresh { "worker" } else { "hit" }),
+                )?;
+                for (file, expected) in artifacts(&roots[1], unit).iter().zip(&bytes) {
+                    assert_eq!(&fs::read(file)?, expected, "{}", file.display());
+                }
+            }
+            keys.insert(unit, key);
+        }
+        let deps = fs::read_to_string(roots[1].join("build/part.d"))?;
+        assert!(
+            deps.contains("../src/part.cpp") && deps.contains("../src/value.h"),
+            "{deps}"
+        );
+        if custom_mapper {
+            assert!(deps.contains("../cache\\ dir/part\\ file.gcm"), "{deps}");
+        } else {
+            assert!(deps.contains("gcm.cache/math-part.gcm"), "{deps}");
+        }
+        if structured {
+            let json: serde_json::Value =
+                serde_json::from_slice(&fs::read(roots[1].join("build/math.json"))?)?;
+            assert_eq!(json["rules"][0]["provides"][0]["logical-name"], "math");
+        }
+
+        let link = |expected| -> Result<()> {
+            let cwd = roots[1].join("build");
+            fixture.run_configured(
+                compiler,
+                &["part.o", "math.o", "main.o", "-o", "program"],
+                None,
+                |command| {
+                    command.current_dir(&cwd);
+                },
+            )?;
+            let result = Command::new(cwd.join("program")).output()?;
+            assert_eq!(result.status.code(), Some(expected));
+            assert_eq!(result.stdout, b"../src/part.cpp\n../src/part.cpp\n");
+            Ok(())
+        };
+        link(42)?;
+        fs::remove_dir_all(&roots[0])?;
+        fs::write(roots[1].join("src/value.h"), "#define VALUE 43\n")?;
+        for unit in ["part", "math", "main"] {
+            assert_ne!(
+                action_report(&compile(&roots[1], unit, false)?)?.0,
+                keys[unit]
+            );
+        }
+        link(43)?;
+        fs::remove_file(roots[1].join("src/part.cpp"))?;
+        fs::remove_file(roots[1].join("src/math.cpp"))?;
+        let (key, origin) = action_report(&compile(&roots[1], "main", false)?)?;
+        assert_eq!(origin, "hit");
+        assert_ne!(key, keys["main"]);
+
+        // The second imported CMI is needed even after its source is gone.
+        fs::remove_file(cmi(&roots[1], true))?;
+        let mut args = vec![
+            "-std=c++20",
+            "-fmodules-ts",
+            "-c",
+            "../src/main.cpp",
+            "-o",
+            "main.o",
+        ];
+        if custom_mapper {
+            args.push("-fmodule-mapper=../mapper");
+        }
+        let result = fixture.run_raw(compiler, &args, None, |command| {
+            command.current_dir(roots[1].join("build"));
+        })?;
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("math"));
+    }
+    native_gcc_module_literal_coordinates(fixture)
+}
+
+fn native_gcc_module_literal_coordinates(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let compiler = Path::new("/usr/bin/g++");
+    let roots = [
+        fixture.cwd.join("literal/first"),
+        fixture.cwd.join("literal/second"),
+    ];
+    let mut keys = Vec::new();
+    for root in roots {
+        fs::create_dir_all(&root)?;
+        let source = root.join("literal.cpp");
+        fs::write(
+            &source,
+            "export module literal;\nexport constexpr const char *filename(){return __builtin_FILE();}\n",
+        )?;
+        let source_name = source.to_str().context("non-UTF8 fixture source")?;
+        let args = [
+            "-std=c++20",
+            "-fmodules-ts",
+            "-fmodule-only",
+            "-c",
+            source_name,
+            "-o",
+            "unwritten.o",
+        ];
+        let (key, origin) =
+            action_report(&fixture.run_configured(compiler, &args, None, |command| {
+                command.current_dir(&root);
+            })?)?;
+        assert_eq!(origin, "worker");
+        assert!(!root.join("unwritten.o").exists());
+        assert!(root.join("gcm.cache/literal.gcm").is_file());
+        keys.push(key);
+        fs::write(
+            &source,
+            "export module literal;\nexport int broken = missing;\n",
+        )?;
+        let result = fixture.run_raw(compiler, &args, None, |command| {
+            command.current_dir(&root);
+        })?;
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains(source_name));
+    }
+    assert_ne!(keys[0], keys[1]);
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires Linux Bubblewrap, GCC and nonrandomized worker address layout"]
 fn native_staged_gcc_pch_coordinates() -> Result<()> {
     direct_compiler_stages_with_inputs(

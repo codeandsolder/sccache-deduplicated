@@ -19,6 +19,7 @@ const DEP_TARGET: &str = "__sccache_compound_input__";
 const DEP_PREFIX: [&str; 5] = ["-M", "-MF", "-", "-MT", DEP_TARGET];
 const AST_DEP_PREFIX: [&str; 6] = ["-fsyntax-only", "-MD", "-MF", "-", "-MT", DEP_TARGET];
 
+mod gcc_modules;
 mod projection;
 pub(super) use projection::{ProjectedSource, SourceObservation, SourceProbe};
 
@@ -31,6 +32,7 @@ pub(super) struct CompileGraph {
     pub tools: BTreeSet<PathBuf>,
     pub directories: BTreeSet<PathBuf>,
     pub source_probe: Option<SourceProbe>,
+    module_outputs: BTreeSet<PathBuf>,
 }
 
 fn gcc_frontend(program: &Path) -> bool {
@@ -100,8 +102,12 @@ fn preprocesses(program: &Path, args: &[OsString]) -> bool {
 fn output_paths(program: &Path, args: &[OsString]) -> Result<Vec<PathBuf>> {
     let mut outputs = Vec::new();
     let mut dependency = None;
+    let mut structured_dependency = None;
     let gcc = gcc_frontend(program);
     let clang = args.first().is_some_and(|arg| arg == "-cc1");
+    let module_only = gcc
+        && gcc_modules::frontend_options(args)
+            .any(|arg| arg == "-fmodule-only" || arg == "-fsyntax-only");
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -129,7 +135,9 @@ fn output_paths(program: &Path, args: &[OsString]) -> Result<Vec<PathBuf>> {
             }
             Some("-o") => {
                 let path = args.next().context("missing driver stage output operand")?;
-                outputs.push(PathBuf::from(path));
+                if !module_only {
+                    outputs.push(PathBuf::from(path));
+                }
             }
             Some("--output-pch") if gcc => {
                 outputs.push(PathBuf::from(
@@ -146,6 +154,14 @@ fn output_paths(program: &Path, args: &[OsString]) -> Result<Vec<PathBuf>> {
                 args.next();
             }
             _ => {
+                if gcc && let Some(path) = arg.as_bytes().strip_prefix(b"-fdeps-file=") {
+                    ensure!(
+                        !path.is_empty(),
+                        "missing GCC structured dependency output operand"
+                    );
+                    structured_dependency = Some(PathBuf::from(OsStr::from_bytes(path)));
+                    continue;
+                }
                 if clang && let Some(path) = arg.as_bytes().strip_prefix(b"-fmodule-output=") {
                     ensure!(!path.is_empty(), "missing Clang module output operand");
                     outputs.push(PathBuf::from(OsStr::from_bytes(path)));
@@ -164,6 +180,7 @@ fn output_paths(program: &Path, args: &[OsString]) -> Result<Vec<PathBuf>> {
     // GCC cc1 processes dependency output selectors in argument order;
     // -MF may override -MMD, or a later -MMD may replace -MF.
     outputs.extend(dependency);
+    outputs.extend(structured_dependency);
     outputs.retain(|path| !matches!(path.to_str(), Some("-" | "/dev/null" | "/dev/stdout")));
     Ok(outputs)
 }
@@ -511,6 +528,9 @@ fn strip_arguments(
             continue;
         }
         if matches!(&arg, Argument::UnknownFlag(flag) if flag == "-MG")
+            || (gcc
+                && !matches!(&arg, Argument::Raw(_))
+                && gcc_modules::dependency_writer_option(arg.flag_or_raw().as_encoded_bytes()))
             || super::auxiliary::output_only_option(&arg)
         {
             continue;
@@ -603,8 +623,35 @@ impl CompileGraph {
         let (mut query, inputs) =
             dependency_arguments(arguments, cwd, gcc, clang_sources.as_ref())?;
         graph.inputs.extend(inputs);
+        let modules = gcc_modules::ModuleAction::select(stages, environment)?;
         let ast_reader = !gcc && clang::selected_ast_input(stages) != clang::AstInput::None;
-        if ast_reader {
+        if modules.is_some() {
+            // Mixed frontend/assembler actions retain their exact namespace.
+            // Only a module frontend and its own private assembler edge
+            // can use the serialized filename qualification.
+            if !arguments
+                .iter()
+                .any(|arg| projection::module_coordinate_contract(arg))
+                && stages.iter().all(|(program, args)| {
+                    if gcc_frontend(program) {
+                        gcc_modules::modules_enabled(args)
+                            && preprocesses(program, args)
+                            && !gcc_modules::frontend_options(args)
+                                .any(projection::module_coordinate_contract)
+                    } else {
+                        external_assembler(program)
+                            && args
+                                .last()
+                                .is_some_and(|source| graph.generated.contains(&cwd.join(source)))
+                    }
+                })
+            {
+                graph.source_probe = Some(SourceProbe::for_modules(
+                    gcc_modules::metadata_arguments(&query, true)?,
+                ));
+            }
+            query = gcc_modules::metadata_arguments(&query, false)?;
+        } else if ast_reader {
             query.splice(..DEP_PREFIX.len(), AST_DEP_PREFIX.map(OsString::from));
         } else {
             graph.source_probe = SourceProbe::new(
@@ -616,9 +663,10 @@ impl CompileGraph {
                 gcc,
             )?;
         }
-        if stages
-            .iter()
-            .any(|(program, args)| preprocesses(program, args))
+        if modules.is_some()
+            || stages
+                .iter()
+                .any(|(program, args)| preprocesses(program, args))
         {
             // Make dependency rules do not describe all successful
             // preprocessor path observations (GCC __has_include, for
@@ -626,7 +674,7 @@ impl CompileGraph {
             let mut environment = environment.clone();
             environment.insert("TMPDIR".into(), private.as_os_str().to_owned());
             for query in architecture_dependency_queries(query)? {
-                let (result, observed) = DiscoveryPaths::query_native(
+                let (mut result, observed) = DiscoveryPaths::query_native(
                     driver,
                     &query,
                     cwd,
@@ -640,6 +688,10 @@ impl CompileGraph {
                 graph.inputs.extend(observed.executed_files);
                 graph.inputs.extend(observed.interpreter_files);
                 graph.directories.extend(observed.directories);
+                if modules.is_some() && !result.status.success() {
+                    result.stdout.clear();
+                    return Err(crate::errors::ProcessError(result).into());
+                }
                 ensure!(
                     result.status.success(),
                     "compound compiler dependency discovery failed: {}",
@@ -649,12 +701,29 @@ impl CompileGraph {
                     !result.stdout.is_empty(),
                     "compound dependency discovery produced no dependency rule"
                 );
-                graph.inputs.extend(
-                    make_dependencies(&result.stdout)?
-                        .into_iter()
-                        .map(|path| cwd.join(path)),
-                );
+                if let Some(modules) = &modules {
+                    let coordinates =
+                        modules.record(&result.stdout, cwd, &observed.opened_files, &mut graph)?;
+                    if let Some(probe) = graph.source_probe.as_mut() {
+                        probe.record_module_query(query, result.stdout, coordinates);
+                    }
+                } else {
+                    graph.inputs.extend(
+                        make_dependencies(&result.stdout)?
+                            .into_iter()
+                            .map(|path| cwd.join(path)),
+                    );
+                }
             }
+        }
+        // The mapper creates its repository lazily, unlike an explicit
+        // -o parent. Prepare only compiler-selected CMI destinations after
+        // the complete metadata reader has succeeded. Include their parent
+        // directory consistently whether or not a previous CMI existed.
+        for path in &graph.module_outputs {
+            let parent = path.parent().context("missing GCC CMI parent")?;
+            std::fs::create_dir_all(parent)?;
+            graph.directories.insert(parent.to_owned());
         }
         add_assembler_sources(cwd, stages, &mut graph, stdin)?;
         let null_input = graph.inputs.remove(Path::new("/dev/null"));

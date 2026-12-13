@@ -920,6 +920,18 @@ of an incidental enclosing Git repository. Native Rust preparation may
 capture external literal dependencies without abandoning independent
 canonical workspace, output and toolchain coordinates.
 
+GCC named-module actions use the native driver contract rather than a
+single-object preprocessing key. A syntax-only AST reader captures the
+actual loaded CMI closure, including mapper files and transitive imports.
+GCC's extended Make rules identify the compiler-selected CMI destinations;
+the original worker invocation owns object, CMI, Make dependency and
+structured dependency output delivery. Builtin and static file mappers
+are supported; external mapper services require a separate replayable
+protocol contract. Relative source and module coordinates may share the
+qualified source namespace only when both the ordinary source filename
+proof and the restricted AST reader reproduce their respective observations.
+Literal serialized source coordinates retain physical execution identity.
+
 GCC driver links include the selected LTO wrapper and its deferred LTRANS
 compiler and assembler runtime when the linker can claim IR inputs, including
 ordinary and thin archives or IR generated in a compound compiler action.
