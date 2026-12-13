@@ -1004,7 +1004,10 @@ impl NativeCompilerClient {
         resolved: &Arc<std::sync::Mutex<Option<CompilerPlan>>>,
     ) -> Option<crate::dist::native::OriginDependencyResolver> {
         plan.spec.discovers_dependencies().then(|| {
-            let initial = plan.clone();
+            let mut initial = plan.clone();
+            initial.runtime_closure_audit = runtime_dependencies::ClosureAudit::for_request(
+                initial.spec.runtime_dependencies,
+            );
             let mut current = initial.clone();
             let mut attempt_root = initial.spec.root.id;
             let mut attempt_outputs = initial.live_companions.clone();
@@ -1136,7 +1139,7 @@ impl NativeCompilerClient {
 
     async fn execute(
         self: Arc<Self>,
-        mut plan: CompilerPlan,
+        plan: CompilerPlan,
         mode: ActionMode,
         retained: BTreeSet<crate::build_runtime::wire::Ticket>,
         pool: &tokio::runtime::Handle,
@@ -1148,11 +1151,6 @@ impl NativeCompilerClient {
                 crate::build_runtime::provenance::FrontendEvidence::default()
             }
         });
-        if crate::server::activity::trace_context().is_some()
-            && plan.spec.runtime_dependencies.observes()
-        {
-            plan.runtime_closure_audit = runtime_dependencies::ClosureAudit::Requested;
-        }
         let resolved = Arc::new(std::sync::Mutex::new(None));
         let dependency_resolver = self.dependency_resolver(&plan, &resolved);
         let key = record_native_command(&plan)?;
@@ -2904,6 +2902,10 @@ impl CompilerPlan {
         Ok(changed)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "construct and validate the complete compiler plan in one preparation transaction"
+    )]
     fn prepare(
         command: crate::compiler::NativeCommand,
         cwd: &Path,

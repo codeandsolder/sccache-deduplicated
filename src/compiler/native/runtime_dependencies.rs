@@ -1242,8 +1242,24 @@ pub(super) enum ClosureAudit {
 }
 
 impl ClosureAudit {
-    fn enabled(&self) -> bool {
+    pub(super) fn for_request(dependencies: RuntimeDependencies) -> Self {
+        if dependencies.observes() && crate::server::activity::trace_context().is_some() {
+            Self::Requested
+        } else {
+            Self::Disabled
+        }
+    }
+
+    const fn enabled(&self) -> bool {
         !matches!(self, Self::Disabled)
+    }
+
+    fn approve(&mut self, audit: Option<Self>, decision: &DependencyDecision) {
+        if matches!(decision, DependencyDecision::Verified { .. })
+            && let Some(audit) = audit
+        {
+            *self = audit;
+        }
     }
 
     pub(super) fn emit(
@@ -1850,11 +1866,7 @@ fn resolve_attempt(
             return Ok(DependencyDecision::Retry);
         }
         let decision = scope.verified(receipt, proof.full, incremental_guard);
-        if matches!(decision, DependencyDecision::Verified { .. })
-            && let Some(audit) = proof.audit
-        {
-            plan.runtime_closure_audit = audit;
-        }
+        plan.runtime_closure_audit.approve(proof.audit, &decision);
         return Ok(decision);
     }
     if scope == ValidationScope::Early {

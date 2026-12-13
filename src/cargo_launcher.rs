@@ -376,9 +376,9 @@ impl ScratchLease {
                 // No ancestor-directory config is installed in the runtime.
                 command.env(
                     "CARGO_BUILD_BUILD_DIR",
-                    intermediates.join("nested/{workspace-path-hash}"),
+                    primary_nested_directory(&intermediates),
                 );
-                let primary = intermediates.join("primary");
+                let primary = primary_build_directory(&intermediates);
                 let primary = primary
                     .to_str()
                     .context("non-Unicode primary Cargo directory")?;
@@ -522,14 +522,41 @@ fn command_index_with_directory(
 struct ExecutionRoots {
     target: PathBuf,
     build: PathBuf,
+    nested: PathBuf,
+}
+
+fn primary_build_directory(intermediates: &Path) -> PathBuf {
+    intermediates.join("primary")
+}
+
+fn primary_nested_directory(intermediates: &Path) -> PathBuf {
+    intermediates.join("nested/{workspace-path-hash}")
 }
 
 impl ScratchLease {
     fn execution_roots(&self) -> ExecutionRoots {
         let intermediates = self.process.path.join("intermediates");
+        let (build, nested) = match self.layout {
+            // The complete lease and its private /tmp already belong to this
+            // invocation. A workspace hash would change literal OUT_DIR and
+            // generated source identities on relocation, and a separate build
+            // root would prevent reuse between build and run/test/bench.
+            ScratchLayout::RuntimePrimary => (
+                primary_build_directory(&intermediates),
+                primary_nested_directory(&intermediates),
+            ),
+            ScratchLayout::Unique => {
+                let execution = intermediates.join("execution");
+                (
+                    execution.join("{workspace-path-hash}"),
+                    execution.join("nested/{workspace-path-hash}"),
+                )
+            }
+        };
         ExecutionRoots {
             target: intermediates.join("final"),
-            build: intermediates.join("execution"),
+            build,
+            nested,
         }
     }
 }

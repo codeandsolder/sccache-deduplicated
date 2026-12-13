@@ -2069,9 +2069,15 @@ selects and invokes the configured runner; application/test arguments are
 unchanged. This prevents a different workspace from replacing a final
 executable while the runner is waiting to open it. Execution leases own the complete intermediate transaction, including test
 binaries, generated files and build-script outputs, and reclaim it with the
-private final target. Even two exclusive runtimes with equal literal target
-paths must not share those mutable execution inputs. Stable runtime paths
-permit compiler CAS reuse without sharing mutable execution fingerprints. The caller must not
+private final target. Exclusive managed runtimes use the same actual
+primary build directory for both compile-only and executing invocations,
+including their recursive Cargo template. Each invocation still owns its
+own private /tmp, so there is no need to introduce a workspace hash or
+a second execution-only build-script coordinate for its top-level Cargo.
+This preserves literal OUT_DIR and generated source paths across command
+types and relocated workspaces. Even two exclusive runtimes with equal
+literal paths must not share those mutable execution inputs. Stable runtime
+paths permit compiler CAS reuse without sharing mutable execution fingerprints. The caller must not
 concurrently mutate or clean the same retained workspace transaction.
 `build`, `test --no-run`, `bench --no-run`, and compile-only Nextest
 commands retain publication semantics. Test harness paths reported by
