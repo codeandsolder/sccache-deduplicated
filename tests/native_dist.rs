@@ -7781,8 +7781,10 @@ fn native_rust_consumer_path_constraints(fixture: &DirectCompilerFixture<'_>) ->
     fs::create_dir_all(&inputs.cargo_home)?;
     fs::create_dir_all(&inputs.search)?;
     inputs.verify_named_target()?;
+    inputs.verify_explicit_target_alias()?;
     inputs.verify_thin_archive()?;
-    inputs.verify_observed_environment()
+    inputs.verify_observed_environment()?;
+    inputs.verify_layout_identity()
 }
 
 struct RustConsumerConstraintFixture<'a, 'b> {
@@ -7808,6 +7810,10 @@ impl RustConsumerConstraintFixture<'_, '_> {
         fs::create_dir_all(&output)?;
         fs::write(lease.join("CACHEDIR.TAG"), b"")?;
         fs::write(workspace.join("probe.rs"), source)?;
+        let artifact = output.join(artifact);
+        if artifact.exists() {
+            fs::remove_file(&artifact)?;
+        }
         let mut args = vec![
             "--edition=2024",
             "--crate-name=constraint_probe",
@@ -7830,7 +7836,7 @@ impl RustConsumerConstraintFixture<'_, '_> {
                     .env_remove("CARGO_BUILD_BUILD_DIR");
                 configure(command);
             })?;
-        Ok((action_report(&result)?, fs::read(output.join(artifact))?))
+        Ok((action_report(&result)?, fs::read(artifact)?))
     }
 
     fn verify_named_target(&self) -> Result<()> {
@@ -7871,6 +7877,43 @@ impl RustConsumerConstraintFixture<'_, '_> {
         changed["max-atomic-width"] = serde_json::json!(32);
         fs::write(&spec, serde_json::to_vec(&changed)?)?;
         let ((different, origin), _) = target("third")?;
+        assert_ne!(different, first);
+        assert_eq!(origin, "worker");
+        Ok(())
+    }
+
+    fn verify_explicit_target_alias(&self) -> Result<()> {
+        // An explicit JSON operand can resolve to a file without the
+        // .json extension. The compiler must still recognize the operand
+        // as a specification while using the resolved target's identity.
+        let alias = self.search.join("explicit.json");
+        let target = self.cargo_home.join("explicit.spec");
+        fs::copy(self.cargo_home.join("spec.json"), &target)?;
+        std::os::unix::fs::symlink("../cargo/explicit.spec", &alias)?;
+        let run = |lease| {
+            self.compile(
+                "explicit-target",
+                lease,
+                b"#![feature(no_core)]\n#![no_core]\n",
+                &[
+                    "--emit=metadata",
+                    "-Zunstable-options",
+                    "--target",
+                    alias.to_str().context("target path")?,
+                ],
+                "libconstraint_probe.rmeta",
+                |_| {},
+            )
+        };
+        let ((first, origin), bytes) = run("first")?;
+        assert_eq!(origin, "worker");
+        let ((second, origin), restored) = run("second")?;
+        assert_eq!((second, origin), (first.clone(), "hit".into()));
+        assert_eq!(bytes, restored);
+        let mut changed: serde_json::Value = serde_json::from_slice(&fs::read(&target)?)?;
+        changed["max-atomic-width"] = serde_json::json!(64);
+        fs::write(&target, serde_json::to_vec(&changed)?)?;
+        let ((different, origin), _) = run("third")?;
         assert_ne!(different, first);
         assert_eq!(origin, "worker");
         Ok(())
@@ -7956,6 +7999,35 @@ impl RustConsumerConstraintFixture<'_, '_> {
         assert_eq!((second, origin), (first.clone(), "hit".into()));
         assert_eq!(bytes, restored);
         let ((different, origin), changed) = run("third", &format!("{value}-changed"))?;
+        assert_ne!(different, first);
+        assert_eq!(origin, "worker");
+        assert_ne!(bytes, changed);
+        Ok(())
+    }
+    /// A remap of the complete physical namespace prevents independent root
+    /// relocation. Enabling the planner does not change the actual result.
+    fn verify_layout_identity(&self) -> Result<()> {
+        let run = |canonical, value| {
+            let source = format!("pub const VALUE: u32 = {value};");
+            self.compile(
+                "layout",
+                "same",
+                source.as_bytes(),
+                &["--emit=metadata", "--remap-path-prefix=/=/literal"],
+                "libconstraint_probe.rmeta",
+                |command| {
+                    if !canonical {
+                        command.env_remove("SCCACHE_EXPERIMENTAL_CANONICAL_RUST");
+                    }
+                },
+            )
+        };
+        let ((first, origin), bytes) = run(true, 42)?;
+        assert_eq!(origin, "worker");
+        let ((second, origin), restored) = run(false, 42)?;
+        assert_eq!((second, origin), (first.clone(), "hit".into()));
+        assert_eq!(bytes, restored);
+        let ((different, origin), changed) = run(true, 17)?;
         assert_ne!(different, first);
         assert_eq!(origin, "worker");
         assert_ne!(bytes, changed);
