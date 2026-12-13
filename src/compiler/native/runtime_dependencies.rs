@@ -227,9 +227,25 @@ impl Coordinates<'_> {
     }
 
     fn parent_conflict(&self, from: &BuildPath, to: &BuildPath) -> Option<PathBuf> {
+        let from = host_path(from);
+        let to = host_path(to);
+        // Toolchain packages own their declared virtual topology. A source
+        // layout can also map the same installation, but a parent lookup
+        // from the packaged root must use the worker's parent, not the
+        // unrelated caller installation directory.
+        let fixed = |depth| {
+            self.0.iter().any(|layout| {
+                layout
+                    .runtime_candidates(from)
+                    .into_iter()
+                    .any(|(candidate, physical)| {
+                        candidate >= depth && !layout.replannable_root_moves(&physical)
+                    })
+            })
+        };
         self.0
             .iter()
-            .find_map(|layout| layout.projection_parent_conflict(host_path(from), host_path(to)))
+            .find_map(|layout| layout.projection_parent_conflict(from, to, fixed))
     }
 
     fn logical(&self, physical: &Path) -> Result<PathBuf> {
@@ -2055,6 +2071,57 @@ mod tests {
                 .context("missing resolved output")?;
             assert_eq!(path.as_bytes(), expected.as_bytes());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn virtual_toolchain_parent_is_not_a_caller_installation_parent() -> Result<()> {
+        use crate::build_runtime::runtime_receipt::{
+            ObservedPath,
+            namespace::{NamespaceLookup, ResolutionPolicy, resolve_path_with_parent},
+        };
+        let rust = PathBuf::from("/install/toolchains/nightly");
+        let project = PathBuf::from("/checkout/project");
+        let mut source = crate::dist::PathTransformer::new();
+        source.add_replannable_root_mapping(rust.clone(), "/rust");
+        source.add_replannable_root_mapping(PathBuf::from("/install/alias"), "/rust");
+        source.add_replannable_root_mapping(project.clone(), "/project");
+        let mut toolchain = crate::dist::PathTransformer::new();
+        toolchain.add_root_mapping(rust.clone(), "/rust");
+        let layouts = [source.into_layout(), toolchain.into_layout()];
+        let coordinates = Coordinates(&layouts);
+        let lookup = |operand: &[u8]| {
+            resolve_path_with_parent(
+                &ObservedPath::new(operand.to_vec())?,
+                ResolutionPolicy::ordinary(true),
+                |path, from| {
+                    if let Some(from) = from
+                        && let Some(conflict) = coordinates.parent_conflict(from, path)
+                    {
+                        return Err(super::super::RuntimeLiteralConflict(conflict).into());
+                    }
+                    Ok(match path.as_bytes() {
+                        b"/" | b"/rust" | b"/project" => Some(PathKind::Directory),
+                        b"/config" => Some(PathKind::File),
+                        _ => None,
+                    })
+                },
+            )
+        };
+        assert!(matches!(
+            lookup(b"/rust/../config")?,
+            NamespaceLookup::Present { path, .. } if path.as_bytes() == b"/config"
+        ));
+        let error = lookup(b"/project/../config").expect_err("source parent must be preserved");
+        assert_eq!(
+            error
+                .downcast_ref::<super::super::RuntimeLiteralConflict>()
+                .map(|conflict| &conflict.0),
+            Some(&project)
+        );
+        // A literal caller-side reference into the installation is still
+        // different from a traversal of the packaged virtual root.
+        assert!(coordinates.moved_literal(&rust.join("lib/input")));
         Ok(())
     }
 

@@ -323,15 +323,21 @@ mod path_transform {
         }
 
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        pub(crate) fn projection_parent_conflict(&self, from: &Path, to: &Path) -> Option<PathBuf> {
+        pub(crate) fn projection_parent_conflict(
+            &self,
+            from: &Path,
+            to: &Path,
+            fixed: impl Fn(usize) -> bool,
+        ) -> Option<PathBuf> {
             self.runtime_candidates(from)
                 .into_iter()
-                .map(|(_, physical)| physical)
-                .find(|physical| {
-                    self.replannable_root_moves(physical)
+                .find_map(|(depth, physical)| {
+                    (self.replannable_root_moves(&physical)
                         && physical
                             .parent()
                             .is_none_or(|parent| self.runtime_logical_path(parent) != to)
+                        && !fixed(depth))
+                    .then_some(physical)
                 })
         }
 
@@ -433,11 +439,15 @@ mod path_transform {
         );
         let layout = transformer.into_layout();
         assert_eq!(
-            layout.projection_parent_conflict(Path::new("/project/subdir"), Path::new("/project")),
+            layout.projection_parent_conflict(
+                Path::new("/project/subdir"),
+                Path::new("/project"),
+                |_| false
+            ),
             None
         );
         assert_eq!(
-            layout.projection_parent_conflict(Path::new("/project"), Path::new("/")),
+            layout.projection_parent_conflict(Path::new("/project"), Path::new("/"), |_| false),
             Some(PathBuf::from("/checkout/project"))
         );
         assert!(layout.replannable_root_moves(Path::new("/checkout/project/source.rs")));
