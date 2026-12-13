@@ -2209,13 +2209,22 @@ impl TraceCollector {
                     .with_context(|| {
                         format!(
                             "trace collection timed out: {:?}",
-                            spans.iter().filter(|span| span.name == "compile" || span.name == "native_stage")
+                            spans
+                                .iter()
+                                .filter(|span| matches!(
+                                    span.name.as_str(),
+                                    "compile" | "native_stage" | "cache_key_components"
+                                ))
                                 .map(|span| (
                                     &span.name,
                                     trace_attribute(span, "sccache.action_key"),
                                     trace_attribute(span, "sccache.outcome"),
                                     trace_attribute(span, "sccache.output"),
-                                )).collect::<Vec<_>>()
+                                    trace_attribute(span, "sccache.compiler"),
+                                    trace_attribute(span, "sccache.key.kind"),
+                                    trace_attribute(span, "sccache.key.digest"),
+                                ))
+                                .collect::<Vec<_>>()
                         )
                     })?,
             );
@@ -2644,7 +2653,14 @@ fn request_traces_follow_real_worker_and_cache_hit() -> Result<()> {
         };
         collector.collect(|spans| spans.iter().any(matches_failure))?;
     }
-    trace_rust_closure_pair(root, &service, &collector)?;
+    trace_rust_closure_pair(root, &service, &collector).with_context(|| {
+        let log = fs::read_to_string(root.join("node.log")).unwrap_or_default();
+        let relevant = log
+            .lines()
+            .filter(|line| line.contains("closure audit diagnostic"))
+            .collect::<Vec<_>>();
+        format!("closure audit diagnostic: {relevant:?}")
+    })?;
     service.stop()?;
     fleet.finish()?;
     Ok(())
