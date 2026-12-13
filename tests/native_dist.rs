@@ -7159,88 +7159,24 @@ fn native_relocatable_module_coordinates(fixture: &DirectCompilerFixture<'_>) ->
             "#include <cstring>\nimport outer;\nint main() { return outer_answer() + (std::strcmp(outer_name(), \"math.cppm\") != 0); }\n",
         )?;
     }
-    let produce = |root: &Path, refresh: bool| -> Result<_> {
-        fixture.run_configured(
-            compiler,
-            &[
-                "-std=c++20",
-                "-g",
-                "-O2",
-                "-c",
-                "math.cppm",
-                "-fmodule-output=math.pcm",
-                "-Xclang",
-                "-fmodule-file-home-is-cwd",
-                "-o",
-                "math.o",
-            ],
-            None,
-            |command| {
-                command.current_dir(root);
-                if refresh {
-                    command.env("SCCACHE_RECACHE", "1");
-                }
-            },
-        )
+    let produce = |root: &Path, refresh: bool| {
+        produce_relocatable_module(fixture, root, refresh, "math", &[])
     };
-    let (key, origin) = action_report(&produce(&roots[0], false)?)?;
-    assert_eq!(origin, "worker");
-    let artifacts = [
-        fs::read(roots[0].join("math.pcm"))?,
-        fs::read(roots[0].join("math.o"))?,
-    ];
-    for refresh in [false, true] {
-        assert_eq!(
-            action_report(&produce(&roots[1], refresh)?)?,
-            (key.clone(), if refresh { "worker" } else { "hit" }.into())
-        );
-        assert_eq!(fs::read(roots[1].join("math.pcm"))?, artifacts[0]);
-        assert_eq!(fs::read(roots[1].join("math.o"))?, artifacts[1]);
-    }
-    let produce_outer = |root: &Path, refresh: bool| -> Result<_> {
-        fixture.run_configured(
-            compiler,
+    let (key, artifacts) = verify_module_pair(&roots, "math", &produce)?;
+    let produce_outer = |root: &Path, refresh: bool| {
+        produce_relocatable_module(
+            fixture,
+            root,
+            refresh,
+            "outer",
             &[
-                "-std=c++20",
-                "-g",
-                "-O2",
                 "-Werror",
                 "-fmodule-file=math=math.pcm",
                 "-fmodule-file=unused=missing.pcm",
-                "-c",
-                "outer.cppm",
-                "-fmodule-output=outer.pcm",
-                "-Xclang",
-                "-fmodule-file-home-is-cwd",
-                "-o",
-                "outer.o",
             ],
-            None,
-            |command| {
-                command.current_dir(root);
-                if refresh {
-                    command.env("SCCACHE_RECACHE", "1");
-                }
-            },
         )
     };
-    let (outer_key, origin) = action_report(&produce_outer(&roots[0], false)?)?;
-    assert_eq!(origin, "worker");
-    let outer_artifacts = [
-        fs::read(roots[0].join("outer.pcm"))?,
-        fs::read(roots[0].join("outer.o"))?,
-    ];
-    for refresh in [false, true] {
-        assert_eq!(
-            action_report(&produce_outer(&roots[1], refresh)?)?,
-            (
-                outer_key.clone(),
-                if refresh { "worker" } else { "hit" }.into()
-            )
-        );
-        assert_eq!(fs::read(roots[1].join("outer.pcm"))?, outer_artifacts[0]);
-        assert_eq!(fs::read(roots[1].join("outer.o"))?, outer_artifacts[1]);
-    }
+    let (outer_key, outer_artifacts) = verify_module_pair(&roots, "outer", &produce_outer)?;
     let consume = |expected| -> Result<()> {
         let cwd = &roots[1];
         fixture.run_configured(
@@ -7286,6 +7222,60 @@ fn native_relocatable_module_coordinates(fixture: &DirectCompilerFixture<'_>) ->
     );
     assert_ne!(fs::read(roots[1].join("outer.pcm"))?, outer_artifacts[0]);
     consume(43)
+}
+
+fn produce_relocatable_module(
+    fixture: &DirectCompilerFixture<'_>,
+    root: &Path,
+    refresh: bool,
+    name: &str,
+    extra: &[&str],
+) -> Result<std::process::Output> {
+    let source = format!("{name}.cppm");
+    let module = format!("-fmodule-output={name}.pcm");
+    let object = format!("{name}.o");
+    let mut args = vec!["-std=c++20", "-g", "-O2"];
+    args.extend_from_slice(extra);
+    args.extend([
+        "-c",
+        &source,
+        &module,
+        "-Xclang",
+        "-fmodule-file-home-is-cwd",
+        "-o",
+        &object,
+    ]);
+    fixture.run_configured(Path::new("/usr/bin/clang++"), &args, None, |command| {
+        command.current_dir(root);
+        if refresh {
+            command.env("SCCACHE_RECACHE", "1");
+        }
+    })
+}
+
+/// Both artifacts must be interchangeable, not merely the resulting object.
+fn verify_module_pair(
+    roots: &[PathBuf; 2],
+    name: &str,
+    produce: impl Fn(&Path, bool) -> Result<std::process::Output>,
+) -> Result<(String, [Vec<u8>; 2])> {
+    let (key, origin) = action_report(&produce(&roots[0], false)?)?;
+    assert_eq!(origin, "worker");
+    let paths = [format!("{name}.pcm"), format!("{name}.o")];
+    let artifacts = [
+        fs::read(roots[0].join(&paths[0]))?,
+        fs::read(roots[0].join(&paths[1]))?,
+    ];
+    for refresh in [false, true] {
+        assert_eq!(
+            action_report(&produce(&roots[1], refresh)?)?,
+            (key.clone(), if refresh { "worker" } else { "hit" }.into())
+        );
+        for (path, expected) in paths.iter().zip(&artifacts) {
+            assert_eq!(fs::read(roots[1].join(path))?, *expected);
+        }
+    }
+    Ok((key, artifacts))
 }
 
 // Keep the wrapper process alive through code generation. Its query
@@ -7425,70 +7415,8 @@ fn native_wrapped_clang_pch_reader(fixture: &DirectCompilerFixture<'_>) -> Resul
     implicit[include + 1] = "pch.h";
     let key = verify_pch_reader_object(fixture, &driver, &compile)?;
     let implicit_key = verify_pch_reader_object(fixture, compiler, &implicit)?;
-    fs::write(
-        cwd.join("nested.h"),
-        "static inline int nested_value(void) { return value(); }\n",
-    )?;
-    fs::write(
-        cwd.join("nested.c"),
-        "int main(void) { return nested_value(); }\n",
-    )?;
-    let nested = [
-        "-O2",
-        "-Werror",
-        "-include-pch",
-        "pch.h.pch",
-        "-x",
-        "c-header",
-        "-c",
-        "nested.h",
-        "-o",
-        "nested.pch",
-        "-MD",
-        "-MF",
-        "nested.d",
-    ];
-    let (nested_key, origin) = action_report(&fixture.run(compiler, &nested, None)?)?;
-    assert_eq!(origin, "worker");
-    let nested_bytes = fs::read(cwd.join("nested.pch"))?;
-    let nested_deps = fs::read_to_string(cwd.join("nested.d"))?;
-    for dependency in ["pch.h", "value.h", "nested.h"] {
-        assert!(
-            nested_deps.contains(dependency),
-            "missing {dependency}: {nested_deps}"
-        );
-    }
-    fs::remove_file(cwd.join("nested.pch"))?;
-    fs::remove_file(cwd.join("nested.d"))?;
-    assert_eq!(
-        action_report(&fixture.run(compiler, &nested, None)?)?,
-        (nested_key.clone(), "hit".into())
-    );
-    assert_eq!(fs::read(cwd.join("nested.pch"))?, nested_bytes);
-    assert_eq!(fs::read_to_string(cwd.join("nested.d"))?, nested_deps);
-    let consume_nested = |expected| -> Result<()> {
-        fixture.run(
-            compiler,
-            &[
-                "-O2",
-                "-Werror",
-                "-include-pch",
-                "nested.pch",
-                "-c",
-                "nested.c",
-                "-o",
-                "nested.o",
-            ],
-            None,
-        )?;
-        fixture.run(compiler, &["nested.o", "-o", "nested-program"], None)?;
-        assert_eq!(
-            Command::new(cwd.join("nested-program")).status()?.code(),
-            Some(expected)
-        );
-        Ok(())
-    };
-    consume_nested(42)?;
+    let nested_key = verify_nested_pch_producer(fixture, compiler)?;
+    consume_nested_pch(fixture, compiler, 42)?;
     let (link_key, _) = action_report(&fixture.run(&driver, &link, None)?)?;
     execute(42)?;
     fs::write(cwd.join("value.h"), "#define VALUE 43\n")?;
@@ -7502,17 +7430,17 @@ fn native_wrapped_clang_pch_reader(fixture: &DirectCompilerFixture<'_>) -> Resul
     }
     assert!(
         !fixture
-            .run_raw(compiler, &nested, None, |_| {})?
+            .run_raw(compiler, NESTED_PCH_ARGS, None, |_| {})?
             .status
             .success(),
         "stale parent PCH accepted by nested producer"
     );
     produce()?;
     assert_ne!(
-        action_report(&fixture.run(compiler, &nested, None)?)?.0,
+        action_report(&fixture.run(compiler, NESTED_PCH_ARGS, None)?)?.0,
         nested_key
     );
-    consume_nested(43)?;
+    consume_nested_pch(fixture, compiler, 43)?;
     assert_ne!(
         action_report(&fixture.run(&driver, &compile, None)?)?.0,
         key
@@ -7526,6 +7454,84 @@ fn native_wrapped_clang_pch_reader(fixture: &DirectCompilerFixture<'_>) -> Resul
         link_key
     );
     execute(43)
+}
+
+const NESTED_PCH_ARGS: &[&str] = &[
+    "-O2",
+    "-Werror",
+    "-include-pch",
+    "pch.h.pch",
+    "-x",
+    "c-header",
+    "-c",
+    "nested.h",
+    "-o",
+    "nested.pch",
+    "-MD",
+    "-MF",
+    "nested.d",
+];
+
+fn verify_nested_pch_producer(
+    fixture: &DirectCompilerFixture<'_>,
+    compiler: &Path,
+) -> Result<String> {
+    let cwd = fixture.cwd;
+    fs::write(
+        cwd.join("nested.h"),
+        "static inline int nested_value(void) { return value(); }\n",
+    )?;
+    fs::write(
+        cwd.join("nested.c"),
+        "int main(void) { return nested_value(); }\n",
+    )?;
+    let (nested_key, origin) = action_report(&fixture.run(compiler, NESTED_PCH_ARGS, None)?)?;
+    assert_eq!(origin, "worker");
+    let nested_bytes = fs::read(cwd.join("nested.pch"))?;
+    let nested_deps = fs::read_to_string(cwd.join("nested.d"))?;
+    for dependency in ["pch.h", "value.h", "nested.h"] {
+        assert!(
+            nested_deps.contains(dependency),
+            "missing {dependency}: {nested_deps}"
+        );
+    }
+    fs::remove_file(cwd.join("nested.pch"))?;
+    fs::remove_file(cwd.join("nested.d"))?;
+    assert_eq!(
+        action_report(&fixture.run(compiler, NESTED_PCH_ARGS, None)?)?,
+        (nested_key.clone(), "hit".into())
+    );
+    assert_eq!(fs::read(cwd.join("nested.pch"))?, nested_bytes);
+    assert_eq!(fs::read_to_string(cwd.join("nested.d"))?, nested_deps);
+    Ok(nested_key)
+}
+
+fn consume_nested_pch(
+    fixture: &DirectCompilerFixture<'_>,
+    compiler: &Path,
+    expected: i32,
+) -> Result<()> {
+    let cwd = fixture.cwd;
+    fixture.run(
+        compiler,
+        &[
+            "-O2",
+            "-Werror",
+            "-include-pch",
+            "nested.pch",
+            "-c",
+            "nested.c",
+            "-o",
+            "nested.o",
+        ],
+        None,
+    )?;
+    fixture.run(compiler, &["nested.o", "-o", "nested-program"], None)?;
+    assert_eq!(
+        Command::new(cwd.join("nested-program")).status()?.code(),
+        Some(expected)
+    );
+    Ok(())
 }
 
 fn verify_pch_reader_object(
