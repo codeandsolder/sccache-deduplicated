@@ -991,6 +991,7 @@ enum PreparedContent {
 }
 
 /// Metadata for a tree already indexed by the immutable installation owner.
+///
 /// Serialize this once when publishing a generation, not on each action.
 /// The receiver must obtain it from the authenticated local owner, never
 /// from an untrusted network manifest or a caller assertion.
