@@ -127,6 +127,55 @@ fn option_family(flag: &OsStr) -> String {
     name.into()
 }
 
+/// Compare realized argv independently of the frontend's projected identity.
+/// The token multiset distinguishes reordering from additions and removals;
+/// option families additionally associate separated operands with their flags.
+#[cfg(all(target_os = "linux", feature = "dist-client"))]
+pub(super) fn native_argument_fields(
+    command: &crate::build_runtime::CommandSpec,
+    gnu_driver: bool,
+) -> anyhow::Result<Vec<(String, ContentId)>> {
+    use std::os::unix::ffi::OsStringExt as _;
+    let mut fields = vec![("command/arguments".into(), command.argument_digest()?)];
+    let mut counts = BTreeMap::<ContentId, u64>::new();
+    let positional = indexed_fields(
+        "argument",
+        command.arguments.iter().map(|arg| {
+            let digest = ContentId::of(arg);
+            *counts.entry(digest).or_default() += 1;
+            digest
+        }),
+    );
+    fields.extend(positional);
+    fields.extend(bounded_role(
+        "token",
+        counts
+            .into_iter()
+            .map(|(digest, count)| {
+                (
+                    format!("token/{}", digest.to_hex()),
+                    ContentId::of(&count.to_le_bytes()),
+                )
+            })
+            .collect(),
+    ));
+    if gnu_driver {
+        let arguments = command
+            .arguments
+            .iter()
+            .cloned()
+            .map(OsString::from_vec)
+            .collect::<Vec<_>>();
+        let exact = command
+            .arguments
+            .iter()
+            .map(|arg| Cow::Borrowed(arg.as_slice()))
+            .collect::<Vec<_>>();
+        fields.extend(c_option_families(&arguments, &exact));
+    }
+    Ok(fields)
+}
+
 pub(super) fn emit(kind: &str, digest: ContentId, fields: Vec<(String, ContentId)>) {
     activity::key_evidence(
         kind,
@@ -141,6 +190,68 @@ pub(super) fn emit(kind: &str, digest: ContentId, fields: Vec<(String, ContentId
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    #[test]
+    fn native_argument_evidence_distinguishes_values_order_and_multiplicity() -> anyhow::Result<()>
+    {
+        use crate::build_runtime::{BuildPath, CommandSpec};
+        let mut command = CommandSpec {
+            argv0: None,
+            umask: 0o022,
+            stdin: None,
+            executable: BuildPath::new(b"/bin/cc".to_vec())?,
+            arguments: vec![b"-I".to_vec(), b"/one".to_vec(), b"-O2".to_vec(), vec![255]],
+            cwd: BuildPath::new(b"/src".to_vec())?,
+            environment: BTreeMap::new(),
+        };
+        let fields = |command: &CommandSpec, gnu| -> anyhow::Result<BTreeMap<_, _>> {
+            Ok(native_argument_fields(command, gnu)?.into_iter().collect())
+        };
+        let initial = fields(&command, true)?;
+        assert_eq!(
+            initial["command/arguments"],
+            command.input_components()?["command/arguments"]
+        );
+        assert_eq!(initial["argument/00000003"], ContentId::of(&[255]));
+        command.arguments[1] = b"/two".to_vec();
+        let changed = fields(&command, true)?;
+        assert_ne!(initial["option/-I"], changed["option/-I"]);
+        assert_eq!(initial["option/-O"], changed["option/-O"]);
+        assert_eq!(initial["option/operand"], changed["option/operand"]);
+        assert_ne!(initial["command/arguments"], changed["command/arguments"]);
+        command.arguments.rotate_left(2);
+        let reordered = fields(&command, true)?;
+        let tokens = |evidence: &BTreeMap<String, ContentId>| {
+            evidence
+                .iter()
+                .filter(|(k, _)| k.starts_with("token/"))
+                .map(|(k, v)| (k.clone(), *v))
+                .collect::<BTreeMap<_, _>>()
+        };
+        assert_eq!(tokens(&changed), tokens(&reordered));
+        assert_ne!(changed["command/arguments"], reordered["command/arguments"]);
+        assert_eq!(changed["option/-I"], reordered["option/-I"]);
+        command.arguments.push(b"-O2".to_vec());
+        let repeated = fields(&command, true)?;
+        assert_ne!(tokens(&reordered), tokens(&repeated));
+        assert_ne!(reordered["option/-O"], repeated["option/-O"]);
+        assert!(
+            fields(&command, false)?
+                .keys()
+                .all(|key| !key.starts_with("option/"))
+        );
+        command.arguments = (0_u32..1024).map(|i| i.to_string().into_bytes()).collect();
+        let large = fields(&command, true)?;
+        assert!(large.len() <= 1 + MAX_PER_ROLE * 3);
+        assert!(large.keys().any(|key| key.starts_with("argument-bucket/")));
+        assert!(large.keys().any(|key| key.starts_with("token-bucket/")));
+        command.arguments[1023] = b"changed".to_vec();
+        let mutated = fields(&command, true)?;
+        assert_ne!(large["option/operand"], mutated["option/operand"]);
+        assert_ne!(large, mutated);
+        Ok(())
+    }
 
     #[test]
     fn large_ordered_roles_remain_bounded_and_cover_every_input() {
