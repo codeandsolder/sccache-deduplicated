@@ -12480,8 +12480,8 @@ fn driver_and_stream_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()>
     Ok(())
 }
 
-/// Diagnostic traces and maps describe the actual normalized link, not the
-/// incidental physical checkout. A report must still be delivered on a hit.
+/// Diagnostic traces and maps must describe the caller's link coordinates.
+/// Repeated identical invocations must replay the complete report on a hit.
 fn verify_linker_report_relocation(fixture: &DirectCompilerFixture<'_>, cc: &Path) -> Result<()> {
     fixture.run(cc, &["-c", "main.c", "-o", "report-main.o"], None)?;
     fixture.run(cc, &["-c", "value.c", "-o", "report-value.o"], None)?;
@@ -12555,23 +12555,44 @@ fn verify_linker_path_spelling(
             }
         })
     };
-    let first = link(&roots[0], true, false)?;
-    let (key, origin) = action_report(&first)?;
-    assert_eq!(origin, "worker");
-    assert!(String::from_utf8_lossy(&first.stdout).contains("report-main.o"));
-    let report = fs::read(roots[0].join("report.map"))?;
-    let program = fs::read(roots[0].join("program"))?;
-    assert!(String::from_utf8_lossy(&report).contains("libreport.a"));
-    for (absolute, refresh) in [(true, false), (false, false), (true, true)] {
-        let result = link(&roots[1], absolute, refresh)?;
-        assert_eq!(
-            action_report(&result)?,
-            (key.clone(), if refresh { "worker" } else { "hit" }.into())
+    let mut keys = BTreeSet::new();
+    for (root, absolute) in [(&roots[0], true), (&roots[1], true), (&roots[1], false)] {
+        let first = link(root, absolute, false)?;
+        let (key, origin) = action_report(&first)?;
+        assert_eq!(origin, "worker");
+        assert!(
+            keys.insert(key.clone()),
+            "distinct literal link coordinates reused {key}"
         );
-        assert_eq!(result.stdout, first.stdout);
-        assert_eq!(fs::read(roots[1].join("report.map"))?, report);
-        assert_eq!(fs::read(roots[1].join("program"))?, program);
-        assert!(Command::new(roots[1].join("program")).status()?.success());
+        let expected_input = if absolute {
+            root.join("report-main.o").display().to_string()
+        } else {
+            "report-main.o".into()
+        };
+        let trace = String::from_utf8_lossy(&first.stdout);
+        let report = fs::read(root.join("report.map"))?;
+        let map = String::from_utf8_lossy(&report);
+        assert!(trace.contains(&expected_input), "{trace}");
+        assert!(
+            map.contains(&expected_input) && map.contains("libreport.a"),
+            "{map}"
+        );
+        assert!(!trace.contains("/__sccache/link-root"), "{trace}");
+        assert!(!map.contains("/__sccache/link-root"), "{map}");
+        let program = fs::read(root.join("program"))?;
+        for refresh in [false, true] {
+            fs::remove_file(root.join("report.map"))?;
+            fs::remove_file(root.join("program"))?;
+            let result = link(root, absolute, refresh)?;
+            assert_eq!(
+                action_report(&result)?,
+                (key.clone(), if refresh { "worker" } else { "hit" }.into())
+            );
+            assert_eq!(result.stdout, first.stdout);
+            assert_eq!(fs::read(root.join("report.map"))?, report);
+            assert_eq!(fs::read(root.join("program"))?, program);
+            assert!(Command::new(root.join("program")).status()?.success());
+        }
     }
     Ok(())
 }
