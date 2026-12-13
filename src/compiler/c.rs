@@ -2395,14 +2395,13 @@ where
             // No caller epoch means the real compiler should use its clock.
             // Only the key query receives a synthetic epoch and clock macros.
             environment.retain(|(name, _)| name != "SOURCE_DATE_EPOCH");
-            environment.extend(
-                original_environment
-                    .as_ref()
-                    .into_iter()
-                    .flatten()
-                    .filter(|(name, _)| name == "SOURCE_DATE_EPOCH")
-                    .cloned(),
-            );
+            if let Some(epoch) = original_environment.as_ref().and_then(|env| {
+                env.iter()
+                    .rev()
+                    .find(|(name, _)| name == "SOURCE_DATE_EPOCH")
+            }) {
+                environment.push(epoch.clone());
+            }
             environment.sort_unstable_by(|a, b| a.0.cmp(&b.0));
             // Only ordinary compiler source discovery can use relative
             // semantic coordinates. User extensions and unexpected helpers

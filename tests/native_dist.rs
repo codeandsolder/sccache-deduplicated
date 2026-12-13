@@ -3983,7 +3983,8 @@ fn run_c_epoch_audit(service: &LocalService, root: &Path, config: &Path) -> Resu
         assert!(first.windows(8).any(|bytes| bytes == b"22:13:20"));
         for epoch in [Some("1800000000"), None, Some("0")] {
             fs::File::open(&source)?.set_times(
-                fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(12345)),
+                fs::FileTimes::new()
+                    .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(12345)),
             )?;
             let ((same, origin), bytes) = compile(epoch, &[])?;
             assert_eq!((same, origin), (key.clone(), "hit".into()));
