@@ -1878,7 +1878,7 @@ mod test {
             vec![std::env::current_dir().unwrap().join(expected_path)],
             actual
         );
-        assert!(other.is_empty());
+        assert_eq!(other, [] as [PathBuf; 0]);
     }
 
     #[test]
@@ -1932,7 +1932,7 @@ mod test {
                 panic!("failed to parse non-Unicode module file argument: {parsed:?}");
             };
             assert_eq!(parsed.named_module_files, vec![cwd.join(&raw_path)]);
-            assert!(parsed.extra_hash_files.is_empty());
+            assert_eq!(parsed.extra_hash_files, [] as [PathBuf; 0]);
         }
     }
 
@@ -2035,7 +2035,7 @@ mod test {
             ],
             a.named_module_files
         );
-        assert!(a.extra_hash_files.is_empty());
+        assert_eq!(a.extra_hash_files, [] as [PathBuf; 0]);
     }
 
     #[test]
