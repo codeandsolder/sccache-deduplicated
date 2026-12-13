@@ -514,11 +514,12 @@ fn prepare_cached_files(
     if pending.is_empty() {
         return Ok(());
     }
+    let clock = crate::MetadataClock::capture();
     let opened = pending
         .drain(..)
         .map(|(destination, path, policy)| {
             let (file, stat) = open_source(&path)?;
-            let mature = crate::source::version_is_mature(&stat);
+            let mature = clock.filter(|_| crate::source::version_is_mature(&stat));
             Ok((destination, policy, path, stat, mature, file))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -616,12 +617,14 @@ fn regular_source_stat(file: &File) -> Result<Stat> {
 pub struct PinnedInput {
     file: File,
     version: Stat,
-    mature: bool,
+    mature: Option<crate::MetadataClock>,
 }
 
 impl PinnedInput {
     fn from_observation(file: File, version: Stat) -> Self {
-        let mature = crate::source::version_is_mature(&version);
+        let mature = crate::source::version_is_mature(&version)
+            .then(crate::MetadataClock::capture)
+            .flatten();
         Self {
             file,
             version,
@@ -698,11 +701,16 @@ enum FileLocator {
 struct PreparedFile {
     locator: FileLocator,
     stat: Stat,
-    mature: bool,
+    mature: Option<crate::MetadataClock>,
 }
 
 impl PreparedFile {
-    const fn path(path: PathBuf, root: Option<Arc<File>>, stat: Stat, mature: bool) -> Self {
+    const fn path(
+        path: PathBuf,
+        root: Option<Arc<File>>,
+        stat: Stat,
+        mature: Option<crate::MetadataClock>,
+    ) -> Self {
         Self {
             locator: FileLocator::Path { path, root },
             stat,
@@ -718,9 +726,13 @@ impl PreparedFile {
         }
     }
 
-    fn installation_path(&self) -> Option<&Path> {
+    fn installation_path(&self, current: crate::MetadataClock) -> Option<&Path> {
         match &self.locator {
-            FileLocator::Path { path, root: None } if self.mature => Some(path),
+            FileLocator::Path { path, root: None }
+                if self.mature.is_some_and(|stamp| current.accepts(stamp)) =>
+            {
+                Some(path)
+            }
             _ => None,
         }
     }
@@ -936,11 +948,15 @@ impl PreparedTree {
     /// # Errors
     /// One physical version has contradictory content identities.
     pub fn file_digest_evidence(&self) -> Result<FileDigestEvidence> {
-        let mut evidence = FileDigestEvidence::default();
+        let clock = crate::MetadataClock::capture();
+        let mut evidence = FileDigestEvidence::new(clock);
         for (&id, blob) in self.content.0.iter() {
             if let Some(PreparedSource::File(files)) = &blob.local {
                 for file in std::iter::once(&files.primary).chain(&files.alternatives) {
-                    if file.mature {
+                    if clock
+                        .zip(file.mature)
+                        .is_some_and(|(current, previous)| current.accepts(previous))
+                    {
                         evidence.record(
                             FileVersion::from(&file.stat),
                             BlobRef {

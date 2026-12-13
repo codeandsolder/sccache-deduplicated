@@ -1,7 +1,7 @@
 //! Retained compiler probe records cross private executor lifetimes, but
 //! never cross authenticated caller scopes. The supervisor treats records as
 //! opaque bounded bytes; only an executor may interpret and validate paths.
-use crate::build_runtime::ContentId;
+use crate::build_runtime::{ContentId, MetadataClock};
 use anyhow::{Result, ensure};
 use lru::LruCache;
 use serde::{Deserialize, Serialize};
@@ -34,11 +34,16 @@ struct Budget {
 
 struct RetainedRecord {
     bytes: Box<[u8]>,
+    clock: Option<MetadataClock>,
     budget: Arc<Budget>,
 }
 
 impl RetainedRecord {
-    fn try_new(bytes: Vec<u8>, budget: &Arc<Budget>) -> std::result::Result<Self, Vec<u8>> {
+    fn try_new(
+        bytes: Vec<u8>,
+        clock: Option<MetadataClock>,
+        budget: &Arc<Budget>,
+    ) -> std::result::Result<Self, Vec<u8>> {
         let size = bytes.len();
         if budget
             .used
@@ -51,6 +56,7 @@ impl RetainedRecord {
         }
         Ok(Self {
             bytes: bytes.into_boxed_slice(),
+            clock,
             budget: Arc::clone(budget),
         })
     }
@@ -100,8 +106,17 @@ impl Slot {
         } else {
             state
         };
+        let clock = MetadataClock::capture();
+        if state.entry.as_ref().is_some_and(|record| {
+            record
+                .clock
+                .is_some_and(|old| !clock.is_some_and(|now| now.accepts(old)))
+        }) {
+            state.entry = None;
+        }
         if let Some(record) = &state.entry {
             return Ok(Some(LeaseState {
+                clock,
                 candidate: Some(Arc::clone(record)),
                 producer: false,
             }));
@@ -112,6 +127,7 @@ impl Slot {
         state.producing = true;
         drop(state);
         Ok(Some(LeaseState {
+            clock,
             candidate: None,
             producer: true,
         }))
@@ -122,6 +138,7 @@ impl Slot {
 /// Only a missing record requires a producer lease. A stale validator may
 /// replace or discard its own snapshot, never a later observation.
 struct LeaseState {
+    clock: Option<MetadataClock>,
     candidate: Option<Arc<RetainedRecord>>,
     producer: bool,
 }
@@ -169,8 +186,14 @@ impl ProbeLease<'_> {
         // their observations are no longer in use.
         state.entry = None;
         self.state.candidate = None;
-        if let Update::Publish(bytes) = update {
-            state.entry = index.retain(bytes).map(Arc::new);
+        match update {
+            Update::Publish(bytes) if self.state.clock.is_some_and(MetadataClock::is_current) => {
+                state.entry = index.retain(bytes, self.state.clock).map(Arc::new);
+            }
+            Update::PublishImmutable(bytes) => {
+                state.entry = index.retain(bytes, None).map(Arc::new);
+            }
+            _ => {}
         }
         drop(state);
         drop(index);
@@ -207,6 +230,7 @@ pub enum Update {
     Keep,
     Discard,
     Publish(#[serde(with = "serde_bytes")] Vec<u8>),
+    PublishImmutable(#[serde(with = "serde_bytes")] Vec<u8>),
 }
 
 impl Update {
@@ -214,7 +238,7 @@ impl Update {
         match self {
             Self::Keep => ensure!(has_candidate, "cannot retain an absent probe record"),
             Self::Discard => {}
-            Self::Publish(bytes) => ensure!(
+            Self::Publish(bytes) | Self::PublishImmutable(bytes) => ensure!(
                 !bytes.is_empty() && bytes.len() <= MAX_ENTRY_BYTES,
                 "invalid retained probe size"
             ),
@@ -253,12 +277,16 @@ impl Index {
         Some(slot)
     }
 
-    fn retain(&mut self, mut bytes: Vec<u8>) -> Option<RetainedRecord> {
+    fn retain(
+        &mut self,
+        mut bytes: Vec<u8>,
+        clock: Option<MetadataClock>,
+    ) -> Option<RetainedRecord> {
         if bytes.len() > self.budget.limit {
             return None;
         }
         loop {
-            match RetainedRecord::try_new(bytes, &self.budget) {
+            match RetainedRecord::try_new(bytes, clock, &self.budget) {
                 Ok(record) => return Some(record),
                 Err(unretained) => bytes = unretained,
             }

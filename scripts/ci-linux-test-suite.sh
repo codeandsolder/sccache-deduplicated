@@ -57,11 +57,10 @@ case "$tier" in
       compiler::native::tests::native_runtime_loader_bootstrap_executes_once
       compiler::native::tests::native_runtime_incremental_external_input_mutation
       compiler::native::tests::native_runtime_incremental_dual_role_input_mutation
-      execution::tests::incremental_split_link_capture_has_identical_complete_results
+      execution::tests::incremental_split_link_capture_replays_opaque_results
       execution::tests::incremental_split_link_capture_preserves_explicit_auxiliary_outputs
       execution::tests::split_link_capture_preserves_colliding_immutable_input
       execution::tests::file_replacement_preserves_read_before_write_and_optional_presence
-      execution::rust_link::codec::tests::metadata_bearing_rlink_preserves_link_and_consumer
       compiler::native::link_inputs::closure::tests::bfd_records_skipped_incompatible_candidates
       compiler::native::link_inputs::closure::tests::bfd_skips_wrong_format_script_without_opening_its_children
       compiler::native::link_inputs::closure::tests::thin_archive_references_are_part_of_the_closure
@@ -69,6 +68,7 @@ case "$tier" in
       compiler::native::link_inputs::compile::tests::dependency_scan_captures_successful_header_existence_probes
       compiler::probe_memo::tests::mature_compiler_probe_contracts
       compiler::rust::test::native_rust_compiler_files_include_actual_versioned_libraries
+      compiler::rust::test::target_facts_reuse_across_crates_and_workspaces
       discovery::cancellation_stops_detached_descendants_after_pipes_close
       discovery::cancelled_discovery_does_not_launch_a_process
       discovery::capture_only_preserves_eof_output_and_status_without_observations

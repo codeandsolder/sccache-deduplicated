@@ -2,7 +2,7 @@
 //! A read-only bind mount is not an immutable installation: other mounts
 //! may still change its files. Validate the observed directory memberships,
 //! lexical links, followed targets and absent selection probes.
-use crate::build_runtime::FileVersion;
+use crate::build_runtime::{FileVersion, MetadataClock};
 use rustix::{
     fs::{Access, AtFlags, CWD, FileType, accessat, lstat, stat},
     io::Errno,
@@ -84,6 +84,7 @@ impl Lookup {
 /// separately by `InstalledTreeRecord`; no data is opened during validation.
 #[derive(Default, Serialize, Deserialize)]
 pub struct InventoryWitness {
+    clock: Option<MetadataClock>,
     lookups: BTreeMap<Vec<u8>, Lookup>,
     ancestors: BTreeSet<Vec<u8>>,
     enumerated: BTreeSet<Vec<u8>>,
@@ -94,6 +95,9 @@ impl InventoryWitness {
     pub(crate) fn observe(&mut self, path: &Path) {
         if self.volatile {
             return;
+        }
+        if self.clock.is_none() {
+            self.clock = MetadataClock::capture();
         }
         let Some(lookup) = Lookup::capture(path) else {
             self.volatile = true;
@@ -159,6 +163,7 @@ impl InventoryWitness {
             Path::new(std::ffi::OsStr::from_bytes(bytes))
         }
         !self.volatile
+            && self.clock.is_some_and(MetadataClock::is_current)
             && self
                 .lookups
                 .iter()
@@ -177,6 +182,7 @@ impl InventoryWitness {
                 )
                 .is_ok()
             })
+            && self.clock.is_some_and(MetadataClock::is_current)
     }
 }
 

@@ -182,6 +182,10 @@ fn prepare_outputs(
     Ok((outputs, destinations))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "prepare one complete declared action transaction"
+)]
 fn prepare(
     declaration: Declaration,
     base: &Path,
@@ -247,6 +251,7 @@ fn prepare(
         early_outputs: BTreeSet::new(),
         compiler_result: None,
         working_inputs: BTreeSet::new(),
+        working_producer: None,
         scratch,
         platform: ContentId::of(declaration.platform_contract.as_bytes()),
         root: ExecutionRoot::resolve_prepared(recipe, &inputs)?,

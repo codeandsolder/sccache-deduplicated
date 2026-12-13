@@ -18,22 +18,30 @@ use serde::{Deserialize, Serialize};
 
 use super::{PreparedSource, PreparedTree, hash_open_source, open_source};
 use crate::{
-    BlobRef, InstallationManifest,
+    BlobRef, InstallationManifest, MetadataClock,
     installation::{read_document, write_document},
     source::{FileVersion, version_is_mature},
 };
 
-const CATALOG_MAGIC: &[u8] = b"sccache-installation-catalog-v3\0";
+const CATALOG_MAGIC: &[u8] = b"sccache-installation-catalog-v4\0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct AttestedFile {
     version: FileVersion,
     blob: BlobRef,
+    clock: MetadataClock,
 }
 
 impl AttestedFile {
+    pub(super) fn equivalent(self, other: Self) -> bool {
+        self.version == other.version && self.blob == other.blob && self.clock.accepts(other.clock)
+    }
+
     pub(super) fn lookup(self, stat: &Stat) -> Option<BlobRef> {
-        (self.version == FileVersion::from(stat) && version_is_mature(stat)).then_some(self.blob)
+        (self.version == FileVersion::from(stat)
+            && version_is_mature(stat)
+            && self.clock.is_current())
+        .then_some(self.blob)
     }
 }
 
@@ -148,7 +156,8 @@ impl InstallationCatalog {
                 report.differing_files += 1;
                 continue;
             }
-            let mature_at_start = mature(&stat);
+            let clock = MetadataClock::capture().filter(|_| mature(&stat));
+            let mature_at_start = clock.is_some();
             let reused =
                 mature_at_start && lookup(&previous, &resolved, &file, &stat)? == Some(blob);
             if reused {
@@ -161,14 +170,18 @@ impl InstallationCatalog {
             // Attest the verified bytes, but never publish a metadata-only
             // fast path for a file whose original digest was acquired within
             // a timestamp tick that may still conceal same-size rewrites.
-            if mature_at_start {
+            if let Some(clock) = clock.filter(|clock| clock.is_current()) {
                 let record = AttestedFile {
                     version: FileVersion::from(&stat),
                     blob,
+                    clock,
                 };
                 let path = resolved.into_os_string().into_vec();
                 if let Some(previous) = catalog.files.insert(path, record) {
-                    ensure!(previous == record, "installation changed while verifying");
+                    ensure!(
+                        previous.equivalent(record),
+                        "installation changed while verifying"
+                    );
                 }
             }
             report.verified_files += 1;
@@ -212,9 +225,9 @@ impl InstallationCatalog {
             let (file, stat) = open_source(&path)?;
             // A newly installed file cannot yet enter a metadata-only
             // catalog. Do not waste a content read on an ineligible version.
-            if !mature(&stat) {
+            let Some(clock) = MetadataClock::capture().filter(|_| mature(&stat)) else {
                 continue;
-            }
+            };
             let blob = if let Some(blob) = lookup(&previous, &path, &file, &stat)? {
                 report.reused_files += 1;
                 report.reused_bytes += blob.size;
@@ -222,9 +235,13 @@ impl InstallationCatalog {
             } else {
                 hash(&file, &stat)?
             };
+            if !clock.is_current() {
+                continue;
+            }
             let record = AttestedFile {
                 version: FileVersion::from(&stat),
                 blob,
+                clock,
             };
             catalog
                 .files
@@ -253,12 +270,15 @@ impl InstallationCatalog {
             files: BTreeMap::new(),
         };
         let mut report = InstallationReport::default();
+        let Some(clock) = MetadataClock::capture() else {
+            return Ok((catalog, report));
+        };
         for (&id, source) in prepared.content.0.iter() {
             let Some(PreparedSource::File(files)) = &source.local else {
                 continue;
             };
             for captured in std::iter::once(&files.primary).chain(&files.alternatives) {
-                let Some(path) = captured.installation_path() else {
+                let Some(path) = captured.installation_path(clock) else {
                     continue;
                 };
                 let resolved = path.canonicalize()?;
@@ -275,13 +295,14 @@ impl InstallationCatalog {
                 let record = AttestedFile {
                     version: FileVersion::from(&stat),
                     blob,
+                    clock,
                 };
                 if let Some(previous) = catalog
                     .files
                     .insert(resolved.into_os_string().into_vec(), record)
                 {
                     ensure!(
-                        previous == record,
+                        previous.equivalent(record),
                         "installation changed during catalog creation"
                     );
                 } else {

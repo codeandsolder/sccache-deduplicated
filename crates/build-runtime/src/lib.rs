@@ -289,6 +289,22 @@ mod tree_fs;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 pub use tree_fs::{MaterializationStats, MaterializedTree, TreeStaging, materialize_tree};
 
+#[cfg(any(
+    all(unix, feature = "store"),
+    all(
+        target_os = "linux",
+        any(feature = "mapping", feature = "normalized-discovery")
+    )
+))]
+mod metadata_clock;
+#[cfg(any(
+    all(unix, feature = "store"),
+    all(
+        target_os = "linux",
+        any(feature = "mapping", feature = "normalized-discovery")
+    )
+))]
+pub use metadata_clock::MetadataClock;
 #[cfg(any(target_os = "linux", all(unix, feature = "store")))]
 mod file_version;
 #[cfg(all(

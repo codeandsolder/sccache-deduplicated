@@ -187,6 +187,7 @@ enum WitnessState {
 /// unsettled mutable inputs disqualify it.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ProbeWitness {
+    clock: Option<crate::MetadataClock>,
     program: Option<OsString>,
     cwd: Option<WorkingDirectory>,
     cwd_sensitive: bool,
@@ -313,6 +314,9 @@ impl ProbeWitness {
     pub(super) fn observe(&mut self, path: &Path) {
         if !self.viable() {
             return;
+        }
+        if self.paths.is_empty() {
+            self.clock = crate::MetadataClock::capture();
         }
         let observation = match Lookup::capture(path) {
             Ok(observation) => observation,
@@ -475,6 +479,7 @@ impl ProbeWitness {
     pub fn validate(&self, control: &crate::QueryControl<'_>) -> anyhow::Result<bool> {
         control.check()?;
         if !self.viable()
+            || !self.clock.is_some_and(crate::MetadataClock::is_current)
             || (self.cwd_sensitive && !self.cwd.as_ref().is_some_and(WorkingDirectory::is_current))
             || self.paths.is_empty()
             || self
@@ -498,7 +503,7 @@ impl ProbeWitness {
             }
         }
         control.check()?;
-        Ok(true)
+        Ok(self.clock.is_some_and(crate::MetadataClock::is_current))
     }
 }
 
