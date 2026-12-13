@@ -874,6 +874,8 @@ struct Inner {
     // inversion with transactional publication and eviction.
     space_released: space::SpaceReleases,
     result_history_limit: AtomicU64,
+    #[cfg(test)]
+    reservation_observation: reservation_observation::Observation,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1295,6 +1297,8 @@ impl Inner {
         id: ContentId,
         size: u64,
     ) -> Result<bool> {
+        #[cfg(test)]
+        self.reservation_observation.probe();
         Ok(self.open_checked_reader(layouts, id, size)?.is_some())
     }
 
@@ -2158,6 +2162,8 @@ impl NativeStore {
             incremental_retirement_pending,
             space_released: space::SpaceReleases::default(),
             result_history_limit: AtomicU64::new(result_history_limit),
+            #[cfg(test)]
+            reservation_observation: reservation_observation::Observation::default(),
         });
         inner.initialize_physical_paths()?;
         inner.recover_orphans()?;
@@ -2376,6 +2382,8 @@ impl NativeStore {
     /// # Errors
     /// Returns an error for inconsistent lengths or storage failure.
     pub fn reserve_blobs(&self, blobs: &BTreeMap<ContentId, u64>) -> Result<UploadReservation> {
+        #[cfg(test)]
+        self.inner.reservation_observation.call();
         if blobs.is_empty() {
             return Ok(UploadReservation {
                 inner: Arc::clone(&self.inner),
@@ -2394,6 +2402,8 @@ impl NativeStore {
             self.reserve_indexed_blobs(blobs, true)?
                 .context("pending reservation unexpectedly declined")?
         };
+        #[cfg(test)]
+        self.inner.reservation_observation.pause()?;
         let read = self.inner.db.begin_read()?;
         let layouts = read.open_table(BLOB_LAYOUTS)?;
         let mut unavailable = Vec::new();
@@ -2481,6 +2491,8 @@ impl NativeStore {
             }
         }
         pins.reserve_content(reserved.iter())?;
+        #[cfg(test)]
+        self.inner.reservation_observation.pins(reserved.len());
         drop(pins);
         Ok(Some(UploadReservation {
             inner: Arc::clone(&self.inner),
@@ -3482,24 +3494,6 @@ impl ContentAdmission<'_> {
 }
 
 impl UploadReservation {
-    // A group already holds these immutable blobs. Release redundant pins
-    // without sorting or traversing its entire accumulated closure.
-    pub(crate) fn discard_covered_pins(
-        &mut self,
-        covered: &BTreeMap<ContentId, u64>,
-    ) -> Result<()> {
-        let mut pins = self.inner.lock_pins()?;
-        self.reserved.retain(|id| {
-            if covered.contains_key(id) {
-                release_pin(&mut pins.blobs, id);
-                false
-            } else {
-                true
-            }
-        });
-        Ok(())
-    }
-
     // Retention charges count only the distinct IDs this reservation still
     // owns. Vec::retain alone preserves the old allocation.
     pub(crate) fn compact_owner_pins(&mut self) -> Result<()> {
@@ -3723,5 +3717,7 @@ mod trees;
 pub use trees::MountedTree;
 pub use trees::{BlobAcquisition, TreeLease, TreePin};
 
+#[cfg(test)]
+pub(crate) mod reservation_observation;
 #[cfg(test)]
 mod tests;

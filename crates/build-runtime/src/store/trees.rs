@@ -24,6 +24,14 @@ enum TreeEviction {
     SupersededIncremental,
 }
 
+// A root pin and its independently verified indexed record. Only full
+// availability validation can turn this into a public content lease.
+struct VerifiedTreeRecord {
+    pin: TreePin,
+    manifest: TreeManifest,
+    blobs: BTreeMap<ContentId, u64>,
+}
+
 mod acquisition;
 pub use acquisition::BlobAcquisition;
 pub(super) use acquisition::TreeSlots;
@@ -434,6 +442,8 @@ impl NativeStore {
     ) -> Result<TreePin> {
         let count = pins.trees.entry(id).or_default();
         *count = count.checked_add(1).context("tree pin count overflow")?;
+        #[cfg(test)]
+        self.inner.reservation_observation.tree_pin();
         drop(pins);
         Ok(TreePin {
             inner: Arc::clone(&self.inner),
@@ -447,25 +457,67 @@ impl NativeStore {
         encoded: &[u8],
         pins: MutexGuard<'_, Pins>,
     ) -> Result<Option<TreeLease>> {
+        Ok(self
+            .pin_verified_tree_record(id, encoded, pins, None)?
+            .map(|record| TreeLease {
+                data: LeasedContent {
+                    inner: Arc::clone(&self.inner),
+                    blobs: record.blobs,
+                },
+                id,
+                manifest: record.manifest,
+                pins: vec![record.pin],
+                constituents: Vec::new(),
+            }))
+    }
+
+    // Only owner acquisition may supply an already retained closure. Return
+    // an indexed root pin, not a separately usable content lease: the caller
+    // must revalidate ownership of the skipped files before committing.
+    pub(super) fn pin_owner_tree_record(
+        &self,
+        id: TreeId,
+        encoded: &[u8],
+        pins: MutexGuard<'_, Pins>,
+        required: &BTreeMap<ContentId, u64>,
+    ) -> Result<Option<TreePin>> {
+        Ok(self
+            .pin_verified_tree_record(id, encoded, pins, Some(required))?
+            .map(|record| record.pin))
+    }
+
+    fn pin_verified_tree_record(
+        &self,
+        id: TreeId,
+        encoded: &[u8],
+        pins: MutexGuard<'_, Pins>,
+        required: Option<&BTreeMap<ContentId, u64>>,
+    ) -> Result<Option<VerifiedTreeRecord>> {
         // Pin before validating the manifest and files, without retaining
         // the shared pin mutex during filesystem or digest work.
         let pin = self.pin_indexed_tree(id, pins)?;
         let manifest: TreeManifest = encoding().decode(encoded)?;
         let (actual, blobs) = manifest.identity_and_blobs()?;
         ensure!(actual == id, "invalid indexed tree");
-        if !self.blobs_present(&blobs)? {
+        let required = if let Some(required) = required {
+            ensure!(
+                required
+                    .iter()
+                    .all(|(id, size)| blobs.get(id) == Some(size)),
+                "owner package closure does not match indexed tree"
+            );
+            required
+        } else {
+            &blobs
+        };
+        if !required.is_empty() && !self.blobs_present(required)? {
             return Ok(None);
         }
         self.inner.lock_pins()?.touch(UsageRoot::Tree(id));
-        Ok(Some(TreeLease {
-            data: LeasedContent {
-                inner: Arc::clone(&self.inner),
-                blobs,
-            },
-            id,
+        Ok(Some(VerifiedTreeRecord {
+            pin,
             manifest,
-            pins: vec![pin],
-            constituents: Vec::new(),
+            blobs,
         }))
     }
 
@@ -562,18 +614,6 @@ pub struct TreeLease {
 }
 
 impl TreeLease {
-    // Transfer the exact indexed root's RAII pin without retaining its
-    // decoded manifest or content map. Composed leases are not eligible.
-    pub(super) fn into_indexed_pin(mut self) -> Result<TreePin> {
-        ensure!(
-            self.constituents.is_empty() && self.pins.len() == 1,
-            "expected one indexed tree pin"
-        );
-        let pin = self.pins.pop().context("missing indexed tree pin")?;
-        ensure!(pin.id == self.id, "indexed tree pin identity mismatch");
-        Ok(pin)
-    }
-
     pub(crate) fn belongs_to(&self, store: &NativeStore) -> bool {
         Arc::ptr_eq(&self.data.inner, &store.inner)
     }
