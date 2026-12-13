@@ -1739,9 +1739,6 @@ impl NativeSessions {
         // best-effort close is still in flight. Never depend on that RPC to
         // free this action's staging capacity.
         self.revoke_deliveries(state.deliveries.required.take())?;
-        let capacity = Arc::clone(&self.required_delivery_slots)
-            .try_acquire_owned()
-            .map_err(|_| NativeServiceBusy)?;
         let result = self.register_tree_delivery(
             &mut state,
             reader,
@@ -1753,7 +1750,9 @@ impl NativeSessions {
                 packages: BTreeMap::new(),
                 package_offers: BTreeMap::new(),
             },
-            capacity,
+            Arc::clone(&self.required_delivery_slots)
+                .try_acquire_owned()
+                .map_err(|_| NativeServiceBusy)?,
         );
         drop(state);
         result

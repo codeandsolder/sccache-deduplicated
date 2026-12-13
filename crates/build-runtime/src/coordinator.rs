@@ -13,7 +13,7 @@ use tokio::sync::watch;
 /// Only callers using the same result lookup policy may share its negative
 /// observation. Refresh and recomputation flights do not hide reuse hits.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ReuseSelection {
+pub enum ReuseSelection {
     Exact,
     Discovery(ContentId),
 }
@@ -107,6 +107,7 @@ impl ActionFlight {
             .get_mut(&self.key)
             .ok_or_else(|| anyhow!("native compilation permit lost its reservation"))?;
         owner.confirmed_miss = Some(selection);
+        drop(running);
         Ok(())
     }
 }

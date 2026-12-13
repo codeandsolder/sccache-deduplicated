@@ -37,11 +37,11 @@ pub(super) struct AdmissionState {
 }
 
 impl AdmissionState {
-    pub(super) fn active(&self) -> bool {
+    pub(super) const fn active(&self) -> bool {
         self.attempt.is_some()
     }
 
-    pub(super) fn negotiating(&self) -> bool {
+    pub(super) const fn negotiating(&self) -> bool {
         self.deadline.is_some()
     }
 }
@@ -557,14 +557,13 @@ impl NativeSessions {
             let mut added = Vec::new();
             let missing =
                 sessions.collect_action_inputs(&request, declared, &mut partial.inputs, |id| {
-                    added.push(id)
+                    added.push(id);
                 })?;
             if missing.is_empty() {
                 let inputs =
                     sessions.validate_action_inputs(&request, partial.inputs, |_| Ok(()))?;
-                let capacity = Arc::clone(&sessions.session_slots).try_acquire_owned();
                 let mut charge = partial.charge;
-                let capacity = match capacity {
+                let capacity = match Arc::clone(&sessions.session_slots).try_acquire_owned() {
                     Ok(capacity) => Some(capacity),
                     Err(_) if continuation => {
                         // Waiting for promotion must also be bounded when
@@ -596,8 +595,8 @@ impl NativeSessions {
         .await??;
         let (request, policy, resolution) = prepared;
         let (reply, reason) = match resolution {
-            Ok((inputs, charge, capacity)) => {
-                let capacity = match capacity {
+            Ok((inputs, charge, reserved_capacity)) => {
+                let capacity = match reserved_capacity {
                     Some(capacity) => capacity,
                     None => Arc::clone(&claim.session_slots).acquire_owned().await?,
                 };
