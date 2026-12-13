@@ -38,8 +38,12 @@ pub struct Index {
     pub libraries: BTreeMap<TreePath, LibraryGroup>,
 }
 
+fn within_levels(path: &[u8], levels: usize) -> bool {
+    path.split(|&byte| byte == b'/').nth(levels).is_none()
+}
+
 fn shallow(path: &[u8]) -> bool {
-    path.iter().filter(|&&byte| byte == b'/').count() < 3
+    within_levels(path, 3)
 }
 
 impl Index {
@@ -389,7 +393,7 @@ impl VerifiedRoot {
     }
 
     pub(crate) fn children(&self, path: &[u8]) -> Result<Entries> {
-        if path.iter().filter(|&&byte| byte == b'/').count() < 2 {
+        if within_levels(path, 2) {
             return Ok(subtree(&self.proof.index.entries, path, true));
         }
         self.fetch_subtree(path, true)

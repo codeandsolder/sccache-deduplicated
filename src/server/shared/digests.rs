@@ -379,30 +379,21 @@ pub(super) fn serve(
                 )?;
             }
             MemoRequest::Probe(ProbeRequest::InstallationEntries { generation, paths }) => {
-                let result =
-                    admitted_installation(probes, &installations, generation).and_then(|mount| {
-                        ensure!(
-                            !paths.is_empty() && paths.len() <= MAX_DESCRIPTOR_BATCH,
-                            "invalid installation entry batch"
-                        );
-                        Ok(mount.entries(&paths))
-                    });
-                reply(&mut stream, result)?;
+                send_installation_entries(&mut stream, probes, &installations, generation, &paths)?;
             }
             MemoRequest::Probe(ProbeRequest::InstallationSubtree {
                 generation,
                 root,
                 direct,
             }) => {
-                let result = admitted_installation(probes, &installations, generation)
-                    .and_then(|mount| probe_artifact::encode(&mount.subtree(&root, direct)));
-                match result {
-                    Ok(file) => {
-                        reply(&mut stream, Ok(()))?;
-                        send_descriptors(&stream, &[&file])?;
-                    }
-                    Err(error) => reply::<()>(&mut stream, Err(error))?,
-                }
+                send_installation_subtree(
+                    &mut stream,
+                    probes,
+                    &installations,
+                    generation,
+                    &root,
+                    direct,
+                )?;
             }
             MemoRequest::Probe(ProbeRequest::Begin(key)) => {
                 offer_probe(
@@ -441,22 +432,7 @@ pub(super) fn serve(
                 )?;
             }
             MemoRequest::Probe(ProbeRequest::PublishArtifact { ticket }) => {
-                // Consume exactly one passed descriptor before replying.
-                let file = receive_artifact_file(&stream)?;
-                let result = (|| {
-                    let lease = artifacts
-                        .remove(&ticket)
-                        .ok_or_else(|| anyhow::anyhow!("unknown artifact ticket"))?;
-                    let store = probes
-                        .artifact_store()
-                        .ok_or_else(|| anyhow::anyhow!("artifact store unavailable"))?;
-                    let update = probe_artifact::publish(store, &file).unwrap_or_else(|error| {
-                        debug!("could not retain compiler observation: {error:#}");
-                        Update::Discard
-                    });
-                    lease.complete(update)
-                })();
-                reply(&mut stream, result)?;
+                publish_artifact(&mut stream, probes, &mut artifacts, ticket)?;
             }
         }
     }
@@ -465,6 +441,30 @@ pub(super) fn serve(
         stats.hits, stats.bytes, stats.attested_hits, stats.attested_bytes
     );
     Ok(())
+}
+
+fn publish_artifact(
+    stream: &mut UnixStream,
+    probes: &ProbeStore,
+    artifacts: &mut BTreeMap<u64, ProbeLease<'_>>,
+    ticket: u64,
+) -> Result<()> {
+    // Consume exactly one passed descriptor before replying.
+    let file = receive_artifact_file(stream)?;
+    let result = (|| {
+        let lease = artifacts
+            .remove(&ticket)
+            .ok_or_else(|| anyhow::anyhow!("unknown artifact ticket"))?;
+        let store = probes
+            .artifact_store()
+            .ok_or_else(|| anyhow::anyhow!("artifact store unavailable"))?;
+        let update = probe_artifact::publish(store, &file).unwrap_or_else(|error| {
+            debug!("could not retain compiler observation: {error:#}");
+            Update::Discard
+        });
+        lease.complete(update)
+    })();
+    reply(stream, result)
 }
 
 fn offer_installation(
@@ -497,6 +497,42 @@ fn admitted_installation<'a>(
         .get(generation)
         .map(Arc::as_ref)
         .context("installation generation expired")
+}
+
+fn send_installation_entries(
+    stream: &mut UnixStream,
+    probes: &ProbeStore,
+    admitted: &std::collections::BTreeSet<super::installations::Generation>,
+    generation: super::installations::Generation,
+    paths: &[crate::build_runtime::TreePath],
+) -> Result<()> {
+    let result = admitted_installation(probes, admitted, generation).and_then(|mount| {
+        ensure!(
+            !paths.is_empty() && paths.len() <= MAX_DESCRIPTOR_BATCH,
+            "invalid installation entry batch"
+        );
+        Ok(mount.entries(paths))
+    });
+    reply(stream, result)
+}
+
+fn send_installation_subtree(
+    stream: &mut UnixStream,
+    probes: &ProbeStore,
+    admitted: &std::collections::BTreeSet<super::installations::Generation>,
+    generation: super::installations::Generation,
+    root: &crate::build_runtime::TreePath,
+    direct: bool,
+) -> Result<()> {
+    let result = admitted_installation(probes, admitted, generation)
+        .and_then(|mount| probe_artifact::encode(&mount.subtree(root, direct)));
+    match result {
+        Ok(file) => {
+            reply(stream, Ok(()))?;
+            send_descriptors(stream, &[&file])
+        }
+        Err(error) => reply::<()>(stream, Err(error)),
+    }
 }
 
 fn send_installation_blob(
@@ -829,40 +865,7 @@ impl MemoTransport {
                         .context("installation subtree lease connection unavailable")
                 }),
                 libraries: Arc::new(move |trees| {
-                    let mut manifests = Vec::with_capacity(trees.len());
-                    for batch in trees.chunks(MAX_DESCRIPTOR_BATCH) {
-                        let decoded = libraries
-                            .exchange(
-                                &ProbeRequest::InstallationLibraries {
-                                    generation,
-                                    trees: batch.to_vec(),
-                                },
-                                |stream| {
-                                    let response: Reply<()> = read_sync_frame(stream)?;
-                                    response.map_err(anyhow::Error::msg)?;
-                                    let mut marker = [0];
-                                    let (bytes, files) = descriptor_wire::receive(
-                                        &*stream,
-                                        &mut marker,
-                                        Mode::Blocking,
-                                    )?;
-                                    ensure!(
-                                        bytes == 1
-                                            && usize::from(marker[0]) == batch.len()
-                                            && files.len() == batch.len(),
-                                        "invalid installation library descriptor batch"
-                                    );
-                                    files
-                                        .iter()
-                                        .map(probe_artifact::decode_sealed)
-                                        .collect::<Result<Vec<crate::build_runtime::TreeManifest>>>(
-                                        )
-                                },
-                            )?
-                            .context("installation library lease connection unavailable")?;
-                        manifests.extend(decoded);
-                    }
-                    Ok(manifests)
+                    libraries.installation_libraries(generation, trees)
                 }),
                 provider: ReferenceBlobProvider::new(move |blob| {
                     let (file, encoding) = transport
@@ -882,6 +885,47 @@ impl MemoTransport {
                 }),
             }
         }))
+    }
+
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn installation_libraries(
+        &self,
+        generation: super::installations::Generation,
+        trees: &[crate::build_runtime::TreeId],
+    ) -> Result<Vec<crate::build_runtime::TreeManifest>> {
+        let mut manifests = Vec::with_capacity(trees.len());
+        for batch in trees.chunks(MAX_DESCRIPTOR_BATCH) {
+            let decoded = self
+                .exchange(
+                    &ProbeRequest::InstallationLibraries {
+                        generation,
+                        trees: batch.to_vec(),
+                    },
+                    |stream| {
+                        let response: Reply<()> = read_sync_frame(stream)?;
+                        response.map_err(anyhow::Error::msg)?;
+                        let mut marker = [0];
+                        let (bytes, files) =
+                            descriptor_wire::receive(&*stream, &mut marker, Mode::Blocking)?;
+                        ensure!(
+                            bytes == 1
+                                && usize::from(marker[0]) == batch.len()
+                                && files.len() == batch.len(),
+                            "invalid installation library descriptor batch"
+                        );
+                        files
+                            .iter()
+                            .map(probe_artifact::decode_sealed)
+                            .collect::<Result<Vec<crate::build_runtime::TreeManifest>>>()
+                    },
+                )?
+                .context("installation library lease connection unavailable")?;
+            manifests.extend(decoded);
+        }
+        Ok(manifests)
     }
 
     /// Reuse the private executor's exact descriptor protocol on a separate
