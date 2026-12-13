@@ -800,7 +800,7 @@ impl DependencyDiscovery {
     /// Distinct verified receipts under one provisional action must own
     /// independent, normally evictable CAS roots on both workers and the
     /// scheduler. Re-observing identical receipt bytes is idempotent.
-    #[must_use]
+    #[must_use = "the receipt fingerprint identifies the independent CAS alias"]
     pub fn fingerprint(
         provisional: crate::ActionKey,
         result: crate::ResultId,

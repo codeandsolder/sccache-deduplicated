@@ -516,7 +516,7 @@ impl ResultCatalog {
     ) -> Result<ResultId> {
         crate::wire::DependencyDiscovery::reference(manifest.manifest())?;
         let action = crate::wire::DependencyDiscovery::fingerprint(group, manifest.id()).key()?;
-        self.publish_receipt(action, manifest, producer, Publication::Discovery(group))
+        self.publish_receipt(action, manifest, producer, &Publication::Discovery(group))
             .map(|(id, _)| id)
     }
 
@@ -560,7 +560,7 @@ impl ResultCatalog {
             fingerprint.key()?,
             manifest,
             producer,
-            Publication::Exact { expected, mode },
+            &Publication::Exact { expected, mode },
         )
     }
 
@@ -569,12 +569,12 @@ impl ResultCatalog {
         action: ActionKey,
         manifest: &VerifiedOwnerManifest<ResultManifest>,
         producer: PeerId,
-        publication: Publication,
+        publication: &Publication,
     ) -> Result<(ResultId, Option<DuplicatePublication>)> {
         let result = manifest.id();
         let manifest = manifest.manifest();
         let write = self.db.begin_write()?;
-        let (expected, group, mode) = match publication {
+        let (expected, group, mode) = match *publication {
             Publication::Exact { expected, mode } => (expected, None, mode),
             Publication::Discovery(group) => (None, Some(group), ActionMode::Refresh),
         };
@@ -1008,7 +1008,10 @@ mod tests {
             candidates(&catalog, group, &BTreeSet::from([second_generation]))?,
             vec![first_key]
         );
-        assert!(candidates(&catalog, other_group, &empty)?.is_empty());
+        assert_eq!(
+            candidates(&catalog, other_group, &empty)?,
+            Vec::<ActionKey>::new()
+        );
         let charge = catalog.stats()?.metadata_bytes;
         assert_eq!(charge, 2 * first_charge);
         catalog.publish_discovery(group, &second, peer(2))?;
@@ -1028,7 +1031,10 @@ mod tests {
         assert!(catalog.lookup(first_key)?.is_none());
         let other_key = key(other_group, &first)?;
         catalog.publish_discovery(other_group, &first, peer(1))?;
-        assert!(candidates(&catalog, group, &empty)?.is_empty());
+        assert_eq!(
+            candidates(&catalog, group, &empty)?,
+            Vec::<ActionKey>::new()
+        );
         assert_eq!(candidates(&catalog, other_group, &empty)?, vec![other_key]);
         assert!(catalog.lookup(second_key)?.is_none());
         assert_eq!(catalog.stats()?.metadata_bytes, first_charge);
@@ -1037,7 +1043,10 @@ mod tests {
         // Result epoch retirement must clear the group indexes too.
         let catalog =
             ResultCatalog::open_inner(dir.path(), 11, crate::RESULT_EPOCH + 1, first_charge)?;
-        assert!(candidates(&catalog, other_group, &empty)?.is_empty());
+        assert_eq!(
+            candidates(&catalog, other_group, &empty)?,
+            Vec::<ActionKey>::new()
+        );
         assert_eq!(catalog.stats()?.metadata_bytes, 0);
         catalog.publish_discovery(group, &first, peer(1))?;
         assert_eq!(candidates(&catalog, group, &empty)?, vec![first_key]);

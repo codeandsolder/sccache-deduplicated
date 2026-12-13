@@ -654,6 +654,26 @@ mod tests {
         Ok(generation)
     }
 
+    async fn assert_discovery_result_resident(
+        results: &OwnerResults,
+        store: &NativeStore,
+        provisional: &ActionFingerprint,
+        marker: &str,
+        receipt: &ResultManifest,
+    ) -> Result<()> {
+        let key = crate::wire::DependencyDiscovery::fingerprint(provisional.key()?, receipt.id()?)
+            .key()?;
+        assert!(store.lookup(key)?.is_some());
+        let OwnerLookup::Hit(lease) = results.lookup(action(marker).key()?).await? else {
+            anyhow::bail!("missing independently published exact result");
+        };
+        let Artifact::File { blob, .. } = &lease.manifest().outputs["obj"] else {
+            anyhow::bail!("expected final file");
+        };
+        assert_eq!(blob.id, crate::ContentId::of(marker.as_bytes()));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn alternate_discovery_receipts_remain_resident_and_share_the_provisional_flight()
     -> Result<()> {
@@ -700,20 +720,10 @@ mod tests {
         let second = commit_discovery(*second, &store, peer, "second").await?;
         assert_ne!(first, second);
 
-        // Both independently evictable worker roots remain, not just the
-        // latest alias, and both resolved output receipts are ordinary hits.
+        // Both independently evictable worker roots and resolved exact results remain.
         for (marker, receipt) in [("first", &first), ("second", &second)] {
-            let key =
-                crate::wire::DependencyDiscovery::fingerprint(provisional.key()?, receipt.id()?)
-                    .key()?;
-            assert!(store.lookup(key)?.is_some());
-            let OwnerLookup::Hit(lease) = results.lookup(action(marker).key()?).await? else {
-                anyhow::bail!("missing independently published exact result");
-            };
-            let Artifact::File { blob, .. } = &lease.manifest().outputs["obj"] else {
-                anyhow::bail!("expected final file");
-            };
-            assert_eq!(blob.id, crate::ContentId::of(marker.as_bytes()));
+            assert_discovery_result_resident(&results, &store, &provisional, marker, receipt)
+                .await?;
         }
         let second_generation = discovery_hit(&results, &provisional, &empty, &second).await?;
         assert_eq!(
