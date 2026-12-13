@@ -87,51 +87,47 @@ impl Inputs {
         &self,
         digest: &mut CompilerKeyHasher,
         canonical: Option<&CanonicalRustPaths>,
-        verified: Option<&[u8]>,
-    ) {
+        realized: Option<&[u8]>,
+    ) -> Result<()> {
         if self.is_empty() {
-            return;
+            return Ok(());
         }
-        if let (Some(paths), Some(realized)) = (canonical, verified) {
-            digest.delimiter(b"cargo-metadata-realized-graph-v1");
-            let root = paths.to_canonical(&self.root);
-            hash_length_prefixed(digest, root.as_os_str().as_encoded_bytes());
-            for (domain, inputs) in [
-                (
-                    b"files".as_slice(),
-                    self.physical_files().collect::<Vec<_>>(),
-                ),
-                (
-                    b"presence".as_slice(),
-                    self.presence_paths.iter().map(PathBuf::as_path).collect(),
-                ),
-            ] {
-                digest.delimiter(domain);
-                let logical = inputs
-                    .into_iter()
-                    .map(|path| paths.to_canonical(path))
-                    .collect::<BTreeSet<_>>();
-                digest.update(&(logical.len() as u128).to_le_bytes());
-                for path in logical {
-                    hash_length_prefixed(digest, path.as_os_str().as_encoded_bytes());
-                }
+        let coordinate = |path: &Path| {
+            canonical.map_or_else(|| path.to_owned(), |paths| paths.to_canonical(path))
+        };
+        // One graph identity regardless of whether relocation was verified.
+        // The serialized graph is the observed value, not a proof-status bit.
+        digest.delimiter(b"cargo-metadata-realized-graph-v1");
+        hash_length_prefixed(
+            digest,
+            coordinate(&self.root).as_os_str().as_encoded_bytes(),
+        );
+        for (domain, inputs) in [
+            (
+                b"files".as_slice(),
+                self.physical_files().collect::<Vec<_>>(),
+            ),
+            (
+                b"presence".as_slice(),
+                self.presence_paths.iter().map(PathBuf::as_path).collect(),
+            ),
+        ] {
+            digest.delimiter(domain);
+            let logical = inputs.into_iter().map(coordinate).collect::<BTreeSet<_>>();
+            digest.update(&(logical.len() as u128).to_le_bytes());
+            for path in logical {
+                hash_length_prefixed(digest, path.as_os_str().as_encoded_bytes());
             }
-            hash_length_prefixed(digest, realized);
-            return;
         }
-        // Preserve the literal graph identity when the proposed namespace
-        // cannot realize Cargo's observed graph.
-        digest.delimiter(b"cargo-metadata-physical-graph-v1");
-        hash_length_prefixed(digest, self.root.as_os_str().as_encoded_bytes());
-        digest.update(&(self.physical_files().count() as u128).to_le_bytes());
-        for path in self.physical_files() {
-            hash_length_prefixed(digest, path.as_os_str().as_encoded_bytes());
-        }
-        digest.delimiter(b"cargo-metadata-path-presence-v2");
-        digest.update(&(self.presence_paths.len() as u128).to_le_bytes());
-        for path in &self.presence_paths {
-            hash_length_prefixed(digest, path.as_os_str().as_encoded_bytes());
-        }
+        let physical_graph;
+        let graph = if let Some(realized) = realized {
+            realized
+        } else {
+            physical_graph = self.metadata.as_ref().map(serde_json::to_vec).transpose()?;
+            physical_graph.as_deref().unwrap_or_default()
+        };
+        hash_length_prefixed(digest, graph);
+        Ok(())
     }
 
     /// Check Cargo against the same sparse input placement as the worker.
@@ -155,10 +151,6 @@ impl Inputs {
             .metadata
             .as_ref()
             .context("missing observed Cargo metadata")?;
-        ensure!(
-            paths.to_canonical(&self.root) != self.root,
-            "workspace is not relocated"
-        );
         if let Some(path) = self
             .physical_paths()
             .find(|path| !paths.native_input_is_visible(path))
@@ -538,22 +530,26 @@ mod tests {
         fs::write(&target, b"pub fn first() {}")?;
         let mut inputs = Inputs {
             root: root.to_owned(),
+            metadata: Some(serde_json::json!({"workspace_root": root, "packages": []})),
             presence_paths: vec![target.clone()],
             ..Inputs::default()
         };
-        let key = |inputs: &Inputs| {
+        let key = |inputs: &Inputs, realized: Option<&[u8]>| -> Result<_> {
             let mut digest = CompilerKeyHasher::new();
-            inputs.hash_identity(&mut digest, None, None);
-            digest.finish()
+            inputs.hash_identity(&mut digest, None, realized)?;
+            Ok(digest.finish())
         };
-        let before = key(&inputs);
+        let before = key(&inputs, None)?;
+        let observed = serde_json::to_vec(&inputs.metadata)?;
+        assert_eq!(before, key(&inputs, Some(&observed))?);
+        assert_ne!(before, key(&inputs, Some(b"{}"))?);
         fs::write(&target, b"pub fn second() {}")?;
-        assert_eq!(before, key(&inputs));
+        assert_eq!(before, key(&inputs, None)?);
         let mut generated = BTreeMap::new();
         inputs.add_presence_files(&mut generated, [])?;
         assert_eq!(generated.get(&target.canonicalize()?), Some(&Vec::new()));
         inputs.presence_paths.push(root.join("sibling/src/main.rs"));
-        assert_ne!(before, key(&inputs));
+        assert_ne!(before, key(&inputs, None)?);
         Ok(())
     }
 

@@ -3880,7 +3880,7 @@ where
         let mut canonical_paths = canonical_output_dir
             .as_ref()
             .filter(|_| {
-                !explicit_alias
+                (!explicit_alias || native_discovery)
                     && !self.parsed_args.exact_outputs
                     && !operands::requires_physical_layout(&effective_arguments)
             })
@@ -4633,6 +4633,10 @@ where
                 }
                 if !paths.constrain_observed_environment(&env_vars, &env_dep_names, &cwd)
                     || !operands::constrain_layout(&effective_arguments, paths, &cwd)
+                    || explicit_alias
+                        && !paths.preserve_literal_namespaces(
+                            target_json_files.iter().map(PathBuf::as_path),
+                        )
                     || !paths.preserve_literal_input_paths(constraint_inputs.iter().copied())
                     || !paths.preserve_alias_namespaces(constraint_inputs.iter().copied())
                     || !abs_staticlibs
@@ -4669,9 +4673,6 @@ where
         let workspace_projection = if !workspace_inputs.is_empty()
             && let Some(paths) = canonical_paths.as_mut()
         {
-            let graph = workspace_inputs.clone();
-            let candidate = paths.clone();
-            let directory = cwd.clone();
             let cargo = rust_dist_cargo_executable(&self.sysroot)
                 .context("missing Cargo workspace metadata executable")?;
             let environment = compiler_execution_environment(
@@ -4680,25 +4681,49 @@ where
                 &self.parsed_args.crate_name,
                 true,
             );
-            let observed = env_dep_names.clone();
-            let _interval = crate::server::activity::TraceInterval::new(
-                crate::server::activity::IntervalKind::CargoMetadataProjection,
-            );
-            let verified = super::preparation::blocking(pool, move || {
-                graph.verify_projection(&cargo, &directory, &environment, &observed, &candidate)
-            })
-            .await?
-            .map_err(|error| {
-                debug!("Cargo workspace projection rejected: {error:#}");
-                error
-            })
-            .ok();
-            if verified.is_none()
-                && !(paths.preserve_workspace_namespace(
+            let verify = |candidate: CanonicalRustPaths| {
+                let graph = workspace_inputs.clone();
+                let directory = cwd.clone();
+                let cargo = cargo.clone();
+                let environment = environment.clone();
+                let observed = env_dep_names.clone();
+                async move {
+                    let _interval = crate::server::activity::TraceInterval::new(
+                        crate::server::activity::IntervalKind::CargoMetadataProjection,
+                    );
+                    super::preparation::blocking(pool, move || {
+                        graph.verify_projection(
+                            &cargo,
+                            &directory,
+                            &environment,
+                            &observed,
+                            &candidate,
+                        )
+                    })
+                    .await
+                    .map(|result| {
+                        result
+                            .map_err(|error| {
+                                debug!("Cargo workspace projection rejected: {error:#}");
+                                error
+                            })
+                            .ok()
+                    })
+                }
+            };
+            let mut verified = verify(paths.clone()).await?;
+            if verified.is_none() {
+                let previous = paths.clone();
+                if paths.preserve_workspace_namespace(
                     std::iter::once(cwd.as_path()).chain(workspace_inputs.physical_paths()),
-                ) && constrain_layout(paths))
-            {
-                canonical_paths = None;
+                ) && constrain_layout(paths)
+                    && *paths != previous
+                {
+                    verified = verify(paths.clone()).await?;
+                }
+                if verified.is_none() {
+                    canonical_paths = None;
+                }
             }
             verified
         } else {
@@ -4950,7 +4975,9 @@ where
             m.update(d.as_bytes());
         }
         m.audit_field("sccache.key.layout");
-        if canonical_paths.is_some() {
+        // This is a fixed native coordinate schema, not a distinction
+        // between a projected and a literal layout.
+        if native_discovery || canonical_paths.is_some() {
             m.update(b"canonical-rust-layout-v2");
         }
         // The selected auxiliary closure participates in result identity.
@@ -4991,12 +5018,27 @@ where
                 source_records.iter().map(|(_, hash)| hash),
             );
         } else {
+            let execution_cwd = canonical_paths
+                .as_ref()
+                .map_or_else(|| cwd.clone(), |paths| paths.canonical_cwd(&cwd));
             let remapping = (native_discovery
-                && canonical_paths.is_none()
+                && execution_cwd == cwd
                 && !self.parsed_args.exact_outputs
                 && native_normalizes_cwd(&effective_arguments))
-            .then(|| RustPathRemapping::new(&cwd, &effective_arguments, None, true));
-            hash_observable_source_records(&mut m, &source_records, &cwd, remapping.as_ref());
+            .then(|| {
+                RustPathRemapping::new(
+                    &execution_cwd,
+                    &effective_arguments,
+                    canonical_paths.as_ref(),
+                    true,
+                )
+            });
+            hash_observable_source_records(
+                &mut m,
+                &source_records,
+                &execution_cwd,
+                remapping.as_ref(),
+            );
         }
         if opaque || coverage {
             m.delimiter(if coverage {
@@ -5032,8 +5074,10 @@ where
             workspace_inputs.hash_identity(
                 &mut m,
                 canonical_paths.as_ref(),
-                workspace_projection.as_deref(),
-            );
+                workspace_projection
+                    .as_deref()
+                    .filter(|_| canonical_paths.is_some()),
+            )?;
         }
         m.audit_field("sccache.key.extern_bindings");
         hash_rust_extern_bindings(&mut m, &extern_bindings);
@@ -5146,7 +5190,7 @@ where
         }
         m.audit_field("sccache.key.clippy_environment");
         if is_clippy_driver(&self.executable) {
-            if canonical_paths.is_some() {
+            if native_discovery || canonical_paths.is_some() {
                 m.delimiter(b"canonical-clippy-env-v1");
             }
             if let Some(clippy) = &clippy_invocation {
@@ -5195,8 +5239,11 @@ where
                 m.delimiter(b"native-opaque-process-cwd-v1");
                 hash_cwd.hash(&mut HashToDigest { digest: &mut m });
             }
-            let effective_cwd =
-                native_cwd_identity(&hash_cwd, &effective_arguments, canonical_paths.as_ref());
+            let effective_cwd = if self.parsed_args.exact_outputs {
+                hash_cwd
+            } else {
+                native_cwd_identity(&hash_cwd, &effective_arguments, canonical_paths.as_ref())
+            };
             if effective_cwd != Path::new(NATIVE_REMAPPED_CWD) {
                 effective_cwd.hash(&mut HashToDigest { digest: &mut m });
             }
