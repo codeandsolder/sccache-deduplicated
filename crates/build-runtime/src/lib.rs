@@ -138,7 +138,10 @@ mod package;
 mod placement_class;
 pub use owner_ranking::ranked_worker_routes;
 pub mod provenance;
-pub use installation::{InstallationManifest, InstallationRecipe, InstalledComponent};
+pub use installation::{
+    COMPILER_METADATA_PATH, CompilerDescriptors, CompilerDriver, CudaHost, InstallationManifest,
+    InstallationRecipe, InstalledComponent, read_compiler_descriptors, write_compiler_descriptors,
+};
 pub use package::{
     ArchiveLength, OriginRouteCosts, PackageArchive, PackageCatalog, PackageCompression,
     PackageDeliveryLimits, PackageIdentity, PackageOffer, PackageOrigin, PackageReceipt,

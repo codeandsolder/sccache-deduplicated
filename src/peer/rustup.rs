@@ -12,8 +12,8 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use sccache::{
     build_runtime::{
-        InstallationCatalog, InstallationRecipe, InstalledComponent, PackageCompression,
-        PackageIdentity, TreePath,
+        CompilerDriver, InstallationCatalog, InstallationRecipe, InstalledComponent,
+        PackageCompression, PackageIdentity, TreePath,
     },
     dist::native::{NativeCacheClient, PackageLocator, map_bounded},
 };
@@ -62,6 +62,7 @@ struct Rename {
 
 #[derive(Deserialize)]
 struct DistributionPackage {
+    version: String,
     target: BTreeMap<String, DistributionTarget>,
 }
 
@@ -105,6 +106,7 @@ struct SelectedComponent {
 struct Inventory {
     release: String,
     selected: BTreeMap<String, SelectedComponent>,
+    compilers: BTreeMap<TreePath, CompilerDriver>,
     skipped: BTreeSet<String>,
 }
 
@@ -173,6 +175,7 @@ impl Inventory {
         let mut inventory = Self {
             release: channel.date.clone(),
             selected: BTreeMap::new(),
+            compilers: BTreeMap::new(),
             skipped: BTreeSet::new(),
         };
         for component in config.components {
@@ -197,6 +200,30 @@ impl Inventory {
                     .as_str()
             };
             validate_name(package)?;
+            if package == "rustc" {
+                let version = &channel.pkg[package].version;
+                let release = version
+                    .split_whitespace()
+                    .next()
+                    .context("missing rustc release")?;
+                let verbose_version = format!(
+                    "rustc {version}\nbinary: rustc\nhost: {}\nrelease: {release}\n",
+                    component.target
+                );
+                ensure!(
+                    inventory
+                        .compilers
+                        .insert(
+                            TreePath::new(b"bin/rustc".to_vec())?,
+                            CompilerDriver::Rust {
+                                verbose_version,
+                                clippy_metadata: None
+                            },
+                        )
+                        .is_none(),
+                    "multiple rustc host installations"
+                );
+            }
             let target = channel
                 .pkg
                 .get(package)
@@ -229,6 +256,22 @@ impl Inventory {
             !inventory.selected.is_empty(),
             "no installed Rust build components selected"
         );
+        // Clippy is built against the same Rust release and uses rustc's
+        // host and release metadata, not its own package version.
+        if inventory
+            .selected
+            .keys()
+            .any(|name| name.starts_with("clippy-"))
+        {
+            let driver = inventory
+                .compilers
+                .get(&TreePath::new(b"bin/rustc".to_vec())?)
+                .context("Clippy installation missing rustc")?
+                .clone();
+            inventory
+                .compilers
+                .insert(TreePath::new(b"bin/clippy-driver".to_vec())?, driver);
+        }
         Ok(inventory)
     }
 
@@ -261,6 +304,7 @@ impl Inventory {
             release: self.release.clone(),
             packages: BTreeMap::new(),
             components: BTreeMap::new(),
+            compilers: self.compilers.clone(),
         };
         let mut report = ProvisioningReport::default();
         for package in acquired {

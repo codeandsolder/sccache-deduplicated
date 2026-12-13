@@ -13,7 +13,28 @@ use std::{
 };
 
 const MANIFEST_MAGIC: &[u8] = b"sccache-installation-manifest-v3\0";
-const RECIPE_MAGIC: &[u8] = b"sccache-installation-recipe-v2\0";
+const RECIPE_MAGIC: &[u8] = b"sccache-installation-recipe-v3\0";
+const COMPILER_MAGIC: &[u8] = b"sccache-installation-compilers-v1\0";
+pub const COMPILER_METADATA_PATH: &str = ".sccache-compilers";
+
+pub type CompilerDescriptors = BTreeMap<TreePath, CompilerDriver>;
+
+/// Read the installation's compiler role table, independent of host paths.
+/// # Errors
+/// Invalid or unsupported metadata.
+pub fn read_compiler_descriptors(reader: impl Read) -> Result<CompilerDescriptors> {
+    read_document(reader, COMPILER_MAGIC)
+}
+
+/// Write the role table to a portable immutable installation artifact.
+/// # Errors
+/// Serialization or I/O failure.
+pub fn write_compiler_descriptors(
+    writer: impl Write,
+    descriptors: &CompilerDescriptors,
+) -> Result<()> {
+    write_document(writer, COMPILER_MAGIC, descriptors)
+}
 const MAX_METADATA_BYTES: u64 = 64 * 1024 * 1024;
 
 /// A portable manifest derived from an original verified package. It contains
@@ -120,6 +141,65 @@ pub struct InstalledComponent {
     pub component: String,
 }
 
+/// Compiler driver metadata supplied by the release owner. The driver path
+/// in the installation recipe selects its invocation grammar; the tree
+/// supplies the executable content identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CompilerDriver {
+    Rust {
+        verbose_version: String,
+        clippy_metadata: Option<String>,
+    },
+    Gcc {
+        version: String,
+        cxx: bool,
+    },
+    Clang {
+        version: String,
+        cxx: bool,
+        apple: bool,
+    },
+    ClangCl {
+        version: String,
+        includes_prefix: String,
+    },
+    Msvc {
+        version: String,
+        includes_prefix: String,
+    },
+    Nvcc {
+        version: String,
+        host: CudaHost,
+        host_version: String,
+    },
+    CudaFrontend {
+        version: String,
+    },
+    CudaOptimizer {
+        version: String,
+    },
+    CudaAssembler {
+        version: String,
+    },
+    Nvhpc {
+        version: String,
+        cxx: bool,
+    },
+    Diab {
+        version: String,
+    },
+    TaskingVx,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CudaHost {
+    Gcc,
+    Msvc,
+    Nvhpc,
+}
+
 /// Portable release selection, independent of the installing host and its
 /// inode versions. Each original package appears once and its selected
 /// component trees can be composed without reading file bytes.
@@ -128,6 +208,71 @@ pub struct InstallationRecipe {
     pub release: String,
     pub packages: BTreeMap<PackageIdentity, InstallationManifest>,
     pub components: BTreeMap<String, InstalledComponent>,
+    pub compilers: CompilerDescriptors,
+}
+
+#[cfg(all(target_os = "linux", feature = "store"))]
+impl crate::NativeStore {
+    /// Project the declared installation payload of an original toolchain
+    /// archive without executing installer scripts or reading file contents.
+    ///
+    /// # Errors
+    /// Missing payload, invalid topology or CAS publication failure.
+    pub fn publish_toolchain_component(
+        &self,
+        package: &crate::VerifiedPackage,
+        source: Option<&TreePath>,
+        excluded: &std::collections::BTreeSet<TreePath>,
+    ) -> Result<InstallationManifest> {
+        use crate::TreeMetadata;
+        let original = package.tree().manifest();
+        if let Some(source) = source {
+            ensure!(
+                matches!(original.entries.get(source), Some(TreeEntry::Directory(_))),
+                "toolchain payload root is not a directory"
+            );
+        }
+        let mut selected = BTreeMap::new();
+        for path in original.entries.keys() {
+            let bytes = path.as_bytes();
+            let relative = match source {
+                Some(source) => {
+                    let Some(relative) = bytes
+                        .strip_prefix(source.as_bytes())
+                        .and_then(|path| path.strip_prefix(b"/"))
+                    else {
+                        continue;
+                    };
+                    relative
+                }
+                None => bytes,
+            };
+            let relative = TreePath::new(relative.to_vec())?;
+            if excluded.contains(&relative)
+                || relative.ancestors().any(|parent| excluded.contains(parent))
+            {
+                continue;
+            }
+            selected.insert(path, relative);
+        }
+        ensure!(
+            !selected.is_empty(),
+            "toolchain archive has no selected installation payload"
+        );
+        let mut component = TreeManifest {
+            root: TreeMetadata::COMPILER_DIRECTORY,
+            entries: BTreeMap::new(),
+        };
+        crate::recipe::project_entries(original, &selected, &mut component)?;
+        component.normalize_generated_metadata();
+        component.validate()?;
+        self.publish_tree(&component, Vec::new())?;
+        Ok(InstallationManifest {
+            source: package.source(),
+            package: package.tree().id(),
+            components: BTreeMap::from([("toolchain".to_owned(), component)]),
+        })
+    }
 }
 
 impl InstallationRecipe {
@@ -211,7 +356,42 @@ impl InstallationRecipe {
             directories.context("empty installation tree")?,
             trees.keys().copied(),
         );
-        recipe.compose(&trees)?;
+        let manifest = recipe.compose(&trees)?;
+        ensure!(
+            !manifest
+                .entries
+                .contains_key(COMPILER_METADATA_PATH.as_bytes()),
+            "reserved installation compiler metadata path"
+        );
+        ensure!(
+            !self.compilers.is_empty(),
+            "installation has no compiler descriptors"
+        );
+        for (path, driver) in &self.compilers {
+            ensure!(
+                matches!(manifest.entries.get(path), Some(TreeEntry::File { metadata, .. }) if metadata.mode & 0o100 != 0)
+                    || matches!(
+                        manifest.entries.get(path),
+                        Some(TreeEntry::Symlink { .. } | TreeEntry::Hardlink(_))
+                    ),
+                "compiler descriptor does not name an executable installation entry"
+            );
+            if let CompilerDriver::Rust {
+                verbose_version, ..
+            } = driver
+            {
+                ensure!(
+                    verbose_version.starts_with("rustc ")
+                        && verbose_version.lines().any(|line| line
+                            .strip_prefix("host: ")
+                            .is_some_and(|host| !host.is_empty()))
+                        && verbose_version.lines().any(|line| line
+                            .strip_prefix("release: ")
+                            .is_some_and(|release| !release.is_empty())),
+                    "invalid Rust compiler release metadata"
+                );
+            }
+        }
         Ok(recipe)
     }
 
