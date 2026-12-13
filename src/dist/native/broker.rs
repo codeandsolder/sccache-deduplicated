@@ -252,6 +252,10 @@ fn validate_offer(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one connection owns the result delivery protocol and its state transitions"
+)]
 fn serve_inner(
     client: &NativeCacheClient,
     policy: &NativeNamespacePolicy,

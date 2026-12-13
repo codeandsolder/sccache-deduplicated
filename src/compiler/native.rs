@@ -1017,23 +1017,9 @@ impl NativeCompilerClient {
                             }
                         }
                         DependencyRequest::Runtime(receipt) => {
-                            let decision = if current.spec.root.id == attempt_root
-                                && current.live_companions == attempt_outputs {
-                                if receipt.incremental_guard.is_none() && current.finish_live_companions()? {
-                                    DependencyDecision::Retry
-                                } else {
-                                    runtime_dependencies::resolve(&mut current, Some(&native), receipt)?
-                                }
-                            } else {
-                                // A live linker expanded the root during this
-                                // attempt. Only the next whole execution sees
-                                // the same immutable namespace throughout.
-                                // Inode equivalences may rehome a previously
-                                // admitted file, so establish them only before
-                                // the next whole attempt, never in the live view.
-                                current.bind_runtime_hardlinks()?;
-                                DependencyDecision::Retry
-                            };
+                            let decision = current.resolve_runtime_attempt(
+                                &native, receipt, attempt_root, &attempt_outputs,
+                            )?;
                             current.runtime_link_required.clear();
                             current.runtime_link_contexts.clear();
                             attempt_root = current.spec.root.id;
@@ -2340,6 +2326,26 @@ impl CompilerPlan {
         Ok(command)
     }
 
+    fn resolve_runtime_attempt(
+        &mut self,
+        native: &NativePreparation,
+        receipt: &crate::build_runtime::runtime_receipt::RuntimeReceipt,
+        attempt_root: crate::build_runtime::TreeId,
+        attempt_outputs: &crate::build_runtime::wire::LinkOutputs,
+    ) -> Result<crate::build_runtime::wire::DependencyDecision> {
+        use crate::build_runtime::wire::DependencyDecision;
+        if self.spec.root.id != attempt_root || &self.live_companions != attempt_outputs {
+            // Establish changed inode equivalences only before the next
+            // complete attempt, never in the current live namespace.
+            self.bind_runtime_hardlinks()?;
+            return Ok(DependencyDecision::Retry);
+        }
+        if receipt.incremental_guard.is_none() && self.finish_live_companions()? {
+            return Ok(DependencyDecision::Retry);
+        }
+        runtime_dependencies::resolve(self, Some(native), receipt)
+    }
+
     /// An earlier session may prepopulate the next attempt's namespace,
     /// but only a proof revalidated against this caller authorizes restore.
     /// Keep a failed speculative replay entirely outside the current plan.
@@ -2499,6 +2505,10 @@ impl CompilerPlan {
         self.spec.validate()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "assemble and validate the complete compiler plan in dependency order"
+    )]
     fn prepare(
         command: crate::compiler::NativeCommand,
         cwd: &Path,
@@ -2992,7 +3002,7 @@ impl NativeLink {
                 if components.peek().is_some() {
                     match std::fs::symlink_metadata(&destination) {
                         Ok(metadata) => {
-                            ensure!(metadata.is_dir(), "invalid staged companion parent")
+                            ensure!(metadata.is_dir(), "invalid staged companion parent");
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                             std::fs::create_dir(&destination)?;
