@@ -1,5 +1,6 @@
 use crate::{
     TargetSelector,
+    toml_fields::optional_string as text,
     workspace_io::{Reader, lexical_path, relative_path},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -122,16 +123,6 @@ fn strings(value: Option<&Value>) -> Result<Vec<String>> {
                 .collect()
         },
     )
-}
-
-fn text<'a>(table: &'a Table, key: &str) -> Result<Option<&'a str>> {
-    table
-        .get(key)
-        .map(|v| {
-            v.as_str()
-                .with_context(|| format!("{key} must be a string"))
-        })
-        .transpose()
 }
 
 fn boolean(table: &Table, key: &str, default: bool) -> Result<bool> {

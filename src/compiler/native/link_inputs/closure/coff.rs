@@ -1,5 +1,5 @@
 //! COFF linker grammar is independent of GNU ld, even on a Unix host.
-use super::{LinkClosure, LinkerSearch, OutputPresence};
+use super::{InputPresence, LinkClosure, LinkerSearch, OutputPresence};
 use crate::compiler::response_files::ResponseBudget;
 
 mod definition;
@@ -702,24 +702,7 @@ enum RecordedInput {
 
 impl Resolver<'_> {
     fn exists(&self, path: &Path) -> Result<bool> {
-        let path = self.cwd.join(path);
-        match (self.file_state)(&path)? {
-            super::LinkFileState::Generated => return Ok(true),
-            super::LinkFileState::Shadowed => return Ok(false),
-            super::LinkFileState::Caller => {}
-        }
-        match (self.physical)(&path)?.metadata() {
-            Ok(metadata) => Ok(metadata.is_file()),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                Ok(false)
-            }
-            Err(error) => Err(error.into()),
-        }
+        Ok(InputPresence::observe(&self.cwd.join(path), self.file_state, self.physical)?.exists())
     }
 
     // LLD tries the exact name and the implied .obj spelling in each
@@ -773,25 +756,20 @@ impl Resolver<'_> {
     fn record(&mut self, path: &Path, required: bool) -> Result<RecordedInput> {
         self.closure.paths.observe(self.cwd, path);
         let resolved = self.cwd.join(path);
-        let state = (self.file_state)(&resolved)?;
-        if state == super::LinkFileState::Shadowed {
-            return Ok(RecordedInput::Absent);
+        match self.closure.record_input(
+            &resolved,
+            required && !self.observed,
+            self.file_state,
+            self.physical,
+        )? {
+            InputPresence::Shadowed | InputPresence::Missing => Ok(RecordedInput::Absent),
+            InputPresence::Generated => {
+                self.closure.paths.opaque = true;
+                self.possible_exports = true;
+                Ok(RecordedInput::Virtual)
+            }
+            InputPresence::Physical => Ok(RecordedInput::Physical(resolved)),
         }
-        if state == super::LinkFileState::Generated {
-            self.closure.paths.opaque = true;
-            self.possible_exports = true;
-            return Ok(RecordedInput::Virtual);
-        }
-        if !self.exists(path)? {
-            ensure!(
-                !required || self.observed,
-                "missing linker input {}",
-                resolved.display()
-            );
-            return Ok(RecordedInput::Absent);
-        }
-        self.closure.files.insert(resolved.clone());
-        Ok(RecordedInput::Physical(resolved))
     }
 
     fn record_opaque(&mut self, path: &Path, required: bool) -> Result<()> {

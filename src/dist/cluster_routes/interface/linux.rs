@@ -6,7 +6,7 @@ mod overlap;
 use super::super::Route;
 use super::{Binding, Evidence, Quality, SAMPLE_INTERVAL, Transfer};
 use crate::build_runtime::{
-    Direction, NetworkPath,
+    Direction, FlowCounters, NetworkPath,
     wire::{EndpointFlow, EndpointOverlap},
 };
 #[cfg(feature = "dist-server")]
@@ -325,7 +325,7 @@ pub(in crate::dist) struct Activity {
     generation: u64,
     bytes: u64,
     evidence: Evidence,
-    flow: Option<Arc<overlap::Counters>>,
+    flow: Option<Arc<FlowCounters>>,
     next_sample: Instant,
 }
 

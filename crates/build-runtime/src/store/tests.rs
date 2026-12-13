@@ -1261,6 +1261,18 @@ fn existing_leases_reject_replaced_cas_paths_and_wrong_lengths() -> Result<()> {
     )?;
     let tree =
         store.publish_tree_pinned(&NativeStore::blob_retention_manifest(blob)?, Vec::new())?;
+    let unrelated = store.stage(b"another resident blob".as_slice())?;
+    let unrelated_ref = unrelated.reference();
+    let unrelated_tree = store.publish_tree_pinned(
+        &NativeStore::blob_retention_manifest(unrelated_ref)?,
+        vec![unrelated],
+    )?;
+    for lease in [&*result, &*tree] {
+        assert!(lease.open_file(unrelated_ref.id).is_err());
+        assert!(lease.open_blob(unrelated_ref.id).is_err());
+        assert!(lease.open_physical(unrelated_ref.id).is_err());
+    }
+    assert!(unrelated_tree.open_decoded(unrelated_ref.id).is_ok());
     let path = store.inner.encoded_blob_path(blob.id);
     let backup = dir.path().join("retained-inode");
     fs::rename(&path, &backup)?;

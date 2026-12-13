@@ -676,9 +676,12 @@ impl Pins {
         } else if let Some(snapshot) = prepared.take() {
             self.reserve_content(snapshot.blobs.keys())?;
             let content = Arc::new(ResultContent {
-                inner: Arc::clone(inner),
                 id: result,
-                snapshot,
+                manifest: snapshot.manifest,
+                data: LeasedContent {
+                    inner: Arc::clone(inner),
+                    blobs: snapshot.blobs,
+                },
             });
             self.results.insert(result, Arc::downgrade(&content));
             content
@@ -3406,16 +3409,16 @@ struct ResultSnapshot {
 // One verified immutable content closure per concurrently leased result
 // identity, irrespective of how many action aliases refer to it.
 struct ResultContent {
-    inner: Arc<Inner>,
     id: ResultId,
-    snapshot: ResultSnapshot,
+    manifest: ResultManifest,
+    data: LeasedContent,
 }
 
 impl Drop for ResultContent {
     fn drop(&mut self) {
-        match self.inner.lock_pins() {
+        match self.data.inner.lock_pins() {
             Ok(mut pins) => {
-                for id in self.snapshot.blobs.keys() {
+                for id in self.data.blobs.keys() {
                     release_pin(&mut pins.blobs, id);
                 }
                 // A new generation can be installed after our strong count
@@ -3437,18 +3440,14 @@ impl Drop for ResultContent {
 impl ResultLease {
     #[must_use = "the manifest identifies the leased result"]
     pub fn manifest(&self) -> &ResultManifest {
-        &self.content.snapshot.manifest
-    }
-
-    pub(crate) fn blobs(&self) -> &BTreeMap<ContentId, u64> {
-        &self.content.snapshot.blobs
+        &self.content.manifest
     }
 
     /// Allocated bytes for each distinct blob held by this result lease.
     /// # Errors
     /// Returns an error for missing allocation metadata.
     pub fn allocated_blobs(&self) -> Result<BTreeMap<ContentId, u64>> {
-        let read = self.content.inner.db.begin_read()?;
+        let read = self.content.data.inner.db.begin_read()?;
         let allocations = allocation::allocated(&read)?;
         self.blobs()
             .keys()
@@ -3463,42 +3462,58 @@ impl ResultLease {
             })
             .collect()
     }
+}
 
-    /// Open a file for transport. Its inode remains valid after unlinking,
-    /// so a response can own it independently of this lease.
-    ///
-    /// # Errors
-    /// Returns an error for undeclared content or filesystem failure.
-    pub fn open_file(&self, id: ContentId) -> Result<File> {
-        Ok(self.open_owned_blob(id)?.into_file())
+impl std::ops::Deref for ResultLease {
+    type Target = LeasedContent;
+
+    fn deref(&self) -> &Self::Target {
+        &self.content.data
+    }
+}
+
+/// Verified declared content shared by result and tree leases. This is
+/// accessible only through a lease that retains the relevant eviction pins.
+pub struct LeasedContent {
+    inner: Arc<Inner>,
+    blobs: BTreeMap<ContentId, u64>,
+}
+
+impl LeasedContent {
+    /// Unique content lengths in the verified closure.
+    #[must_use = "use the pinned content map"]
+    pub const fn blobs(&self) -> &BTreeMap<ContentId, u64> {
+        &self.blobs
     }
 
-    /// Open declared physical content and the encoding of that descriptor.
-    ///
+    /// Open a physical file whose descriptor survives eviction.
     /// # Errors
-    /// Returns an error for undeclared content, invalid payload or storage failure.
+    /// Undeclared content, invalid payload or filesystem failure.
+    pub fn open_file(&self, id: ContentId) -> Result<File> {
+        Ok(self.open_decoded(id)?.into_file())
+    }
+
+    /// Open the physical file together with its indexed representation.
+    /// # Errors
+    /// Undeclared content, invalid payload or filesystem failure.
     pub fn open_physical(&self, id: ContentId) -> Result<(File, BlobEncoding)> {
-        let (reader, encoding) = self.content.inner.open_declared(self.blobs(), id)?;
+        let (reader, encoding) = self.inner.open_declared(&self.blobs, id)?;
         Ok((reader.into_file(), encoding))
     }
 
-    /// Open a decoded blob as an owned reader. Its open file descriptor
-    /// retains the bytes even if the corresponding action is evicted.
-    ///
+    /// Open a decoded reader whose descriptor survives eviction.
     /// # Errors
-    /// Undeclared content, invalid encoding or filesystem failure fails.
-    pub(crate) fn open_owned_blob(&self, id: ContentId) -> Result<BlobReader> {
-        Ok(self.content.inner.open_declared(self.blobs(), id)?.0)
+    /// Undeclared content, invalid payload or filesystem failure.
+    pub fn open_decoded(&self, id: ContentId) -> Result<BlobReader> {
+        Ok(self.inner.open_declared(&self.blobs, id)?.0)
     }
 
-    /// Open a blob belonging to this result. The reader borrows the lease and
-    /// cannot outlive the corresponding eviction pin.
-    ///
+    /// Open decoded content while retaining the borrowing lease's eviction pin.
     /// # Errors
-    /// Returns an error for an undeclared blob or filesystem failure.
+    /// Undeclared content, invalid payload or filesystem failure.
     pub fn open_blob(&self, id: ContentId) -> Result<impl Read + Seek + '_> {
         Ok(LeasedReader {
-            file: self.open_owned_blob(id)?,
+            file: self.open_decoded(id)?,
             _lease: self,
         })
     }
@@ -3506,7 +3521,7 @@ impl ResultLease {
 
 impl Drop for ResultLease {
     fn drop(&mut self) {
-        match self.content.inner.lock_pins() {
+        match self.content.data.inner.lock_pins() {
             Ok(mut pins) => {
                 release_pin(&mut pins.actions, &self.action);
             }
@@ -3515,18 +3530,18 @@ impl Drop for ResultLease {
     }
 }
 
-struct LeasedReader<'a, L> {
+struct LeasedReader<'a> {
     file: BlobReader,
-    _lease: &'a L,
+    _lease: &'a LeasedContent,
 }
 
-impl<L> Read for LeasedReader<'_, L> {
+impl Read for LeasedReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.file.read(buf)
     }
 }
 
-impl<L> Seek for LeasedReader<'_, L> {
+impl Seek for LeasedReader<'_> {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         self.file.seek(pos)
     }

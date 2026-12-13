@@ -2,7 +2,6 @@ use std::{
     borrow::Cow,
     collections::BTreeMap,
     fs::File,
-    io::{Read, Seek},
     sync::{Arc, MutexGuard},
 };
 
@@ -12,7 +11,7 @@ use redb::{ReadTransaction, ReadableDatabase, ReadableTable, WriteTransaction};
 
 use super::packages::PackagePublication;
 use super::{
-    Eviction, Inner, LeasedReader, NativeStore, Pins, Publication, StagedBlob, TREES, USAGE,
+    Eviction, Inner, LeasedContent, NativeStore, Pins, Publication, StagedBlob, TREES, USAGE,
     UploadReservation, encoding, release_pin,
     space::{Root, UsageRoot},
 };
@@ -360,10 +359,12 @@ impl NativeStore {
         let manifest = recipe.compose_verified(&packages)?;
         let (id, blobs) = manifest.identity_and_blobs()?;
         Ok(TreeLease {
-            inner: Arc::clone(&self.inner),
+            data: LeasedContent {
+                inner: Arc::clone(&self.inner),
+                blobs,
+            },
             id,
             manifest,
-            blobs,
             pins: Vec::new(),
             constituents: leases.into_values().collect(),
         })
@@ -381,10 +382,12 @@ impl NativeStore {
         pins.touch(UsageRoot::Tree(id));
         drop(pins);
         Ok(TreeLease {
-            inner: Arc::clone(&self.inner),
+            data: LeasedContent {
+                inner: Arc::clone(&self.inner),
+                blobs,
+            },
             id,
             manifest,
-            blobs,
             pins: vec![TreePin {
                 inner: Arc::clone(&self.inner),
                 id,
@@ -455,10 +458,12 @@ impl NativeStore {
         }
         self.inner.lock_pins()?.touch(UsageRoot::Tree(id));
         Ok(Some(TreeLease {
-            inner: Arc::clone(&self.inner),
+            data: LeasedContent {
+                inner: Arc::clone(&self.inner),
+                blobs,
+            },
             id,
             manifest,
-            blobs,
             pins: vec![pin],
             constituents: Vec::new(),
         }))
@@ -549,10 +554,9 @@ impl NativeStore {
 /// # Ok::<(), anyhow::Error>(())
 /// ```
 pub struct TreeLease {
-    pub(super) inner: Arc<Inner>,
+    data: LeasedContent,
     id: TreeId,
     manifest: TreeManifest,
-    blobs: BTreeMap<ContentId, u64>,
     pins: Vec<TreePin>,
     constituents: Vec<Arc<Self>>,
 }
@@ -571,7 +575,7 @@ impl TreeLease {
     }
 
     pub(crate) fn belongs_to(&self, store: &NativeStore) -> bool {
-        Arc::ptr_eq(&self.inner, &store.inner)
+        Arc::ptr_eq(&self.data.inner, &store.inner)
     }
 
     /// Whether this lease owns a pin on its own indexed identity.
@@ -596,48 +600,13 @@ impl TreeLease {
     pub const fn manifest(&self) -> &TreeManifest {
         &self.manifest
     }
+}
 
-    /// Unique content lengths in this verified tree closure.
-    #[must_use = "the returned map describes the pinned content"]
-    pub const fn blobs(&self) -> &BTreeMap<ContentId, u64> {
-        &self.blobs
-    }
+impl std::ops::Deref for TreeLease {
+    type Target = LeasedContent;
 
-    /// Open declared content for streaming independently of the tree lease.
-    ///
-    /// # Errors
-    /// Returns an error for undeclared content or storage failure.
-    pub fn open_file(&self, id: ContentId) -> Result<File> {
-        Ok(self.open_decoded(id)?.into_file())
-    }
-
-    /// Open declared physical content together with its indexed representation.
-    ///
-    /// # Errors
-    /// Returns an error for undeclared content, invalid payload or storage failure.
-    pub fn open_physical(&self, id: ContentId) -> Result<(File, crate::BlobEncoding)> {
-        let (reader, encoding) = self.inner.open_declared(&self.blobs, id)?;
-        Ok((reader.into_file(), encoding))
-    }
-
-    /// Open decoded content as an owned reader. The file descriptor remains
-    /// valid independently of the tree lease, including during a network upload.
-    ///
-    /// # Errors
-    /// Returns an error for missing content or an invalid physical payload.
-    pub fn open_decoded(&self, id: ContentId) -> Result<crate::BlobReader> {
-        Ok(self.inner.open_declared(&self.blobs, id)?.0)
-    }
-
-    /// Open an independent reader for content declared by this tree.
-    ///
-    /// # Errors
-    /// Returns an error for undeclared content or filesystem failure.
-    pub fn open_blob(&self, id: ContentId) -> Result<impl Read + Seek + '_> {
-        Ok(LeasedReader {
-            file: self.open_decoded(id)?,
-            _lease: self,
-        })
+    fn deref(&self) -> &Self::Target {
+        &self.data
     }
 }
 

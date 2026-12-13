@@ -204,6 +204,51 @@ impl<T: ArgumentValue> Argument<T> {
     }
 }
 
+// The disposition controls token boundaries independently of how an
+// operand is encoded or its paths are transformed.
+enum Emission<'a, T> {
+    Raw(&'a OsString),
+    Flag(&'static str),
+    Value(&'a T),
+    Joined(&'static str, Delimiter, &'a T),
+}
+
+impl<T> Argument<T> {
+    fn next_emission(&self, emitted: &mut usize) -> Option<Emission<'_, T>> {
+        let emission = match (self, *emitted) {
+            (Self::Raw(raw) | Self::UnknownFlag(raw), 0) => Emission::Raw(raw),
+            (Self::Flag(flag, _), 0) => Emission::Flag(flag),
+            (
+                Self::WithValue(
+                    flag,
+                    value,
+                    ArgDisposition::CanBeSeparated(d) | ArgDisposition::Concatenated(d),
+                ),
+                0,
+            ) => Emission::Joined(flag, *d, value),
+            (
+                Self::WithValue(
+                    flag,
+                    _,
+                    ArgDisposition::Separated | ArgDisposition::CanBeConcatenated(_),
+                ),
+                0,
+            ) => Emission::Flag(flag),
+            (
+                Self::WithValue(
+                    _,
+                    value,
+                    ArgDisposition::Separated | ArgDisposition::CanBeConcatenated(_),
+                ),
+                1,
+            ) => Emission::Value(value),
+            _ => return None,
+        };
+        *emitted += 1;
+        Some(emission)
+    }
+}
+
 pub struct Iter<'a, T> {
     arg: &'a Argument<T>,
     emitted: usize,
@@ -213,38 +258,19 @@ impl<T: ArgumentValue> Iterator for Iter<'_, T> {
     type Item = OsString;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let result = match *self.arg {
-            Argument::Raw(ref s) | Argument::UnknownFlag(ref s) => match self.emitted {
-                0 => Some(s.clone()),
-                _ => None,
-            },
-            Argument::Flag(s, _) => match self.emitted {
-                0 => Some(s.into()),
-                _ => None,
-            },
-            Argument::WithValue(s, ref v, ref d) => match (self.emitted, d) {
-                (0, &ArgDisposition::CanBeSeparated(d) | &ArgDisposition::Concatenated(d)) => {
-                    let mut s = OsString::from(s);
-                    let v = v.clone().into_arg_os_string();
-                    if let Some(d) = d {
-                        s.push(char::from(d).to_string());
-                    }
-                    s.push(v);
-                    Some(s)
+        Some(match self.arg.next_emission(&mut self.emitted)? {
+            Emission::Raw(raw) => raw.clone(),
+            Emission::Flag(flag) => flag.into(),
+            Emission::Value(value) => value.clone().into_arg_os_string(),
+            Emission::Joined(flag, delimiter, value) => {
+                let mut arg = OsString::from(flag);
+                if let Some(delimiter) = delimiter {
+                    arg.push(char::from(delimiter).to_string());
                 }
-                (0, &ArgDisposition::Separated | &ArgDisposition::CanBeConcatenated(_)) => {
-                    Some(s.into())
-                }
-                (1, &ArgDisposition::Separated | &ArgDisposition::CanBeConcatenated(_)) => {
-                    Some(v.clone().into_arg_os_string())
-                }
-                _ => None,
-            },
-        };
-        if result.is_some() {
-            self.emitted += 1;
-        }
-        result
+                arg.push(value.clone().into_arg_os_string());
+                arg
+            }
+        })
     }
 }
 
@@ -258,41 +284,22 @@ impl<T: ArgumentValue, F: FnMut(&Path) -> Option<String>> Iterator for IterStrin
     type Item = ArgToStringResult;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let result: Option<Self::Item> = match *self.arg {
-            Argument::Raw(ref s) | Argument::UnknownFlag(ref s) => match self.emitted {
-                0 => Some(s.clone().into_arg_string(&mut self.path_transformer)),
-                _ => None,
-            },
-            Argument::Flag(s, _) => match self.emitted {
-                0 => Some(Ok(s.to_owned())),
-                _ => None,
-            },
-            Argument::WithValue(s, ref v, ref d) => match (self.emitted, d) {
-                (0, &ArgDisposition::CanBeSeparated(d) | &ArgDisposition::Concatenated(d)) => Some(
-                    v.clone()
-                        .into_arg_string(&mut self.path_transformer)
-                        .map(|v| {
-                            let mut arg = s.to_owned();
-                            if let Some(d) = d {
-                                arg.push(char::from(d));
-                            }
-                            arg.push_str(&v);
-                            arg
-                        }),
-                ),
-                (0, &ArgDisposition::Separated | &ArgDisposition::CanBeConcatenated(_)) => {
-                    Some(Ok(s.to_owned()))
-                }
-                (1, &ArgDisposition::Separated | &ArgDisposition::CanBeConcatenated(_)) => {
-                    Some(v.clone().into_arg_string(&mut self.path_transformer))
-                }
-                _ => None,
-            },
-        };
-        if result.is_some() {
-            self.emitted += 1;
-        }
-        result
+        Some(match self.arg.next_emission(&mut self.emitted)? {
+            Emission::Raw(raw) => raw.clone().into_arg_string(&mut self.path_transformer),
+            Emission::Flag(flag) => Ok(flag.to_owned()),
+            Emission::Value(value) => value.clone().into_arg_string(&mut self.path_transformer),
+            Emission::Joined(flag, delimiter, value) => value
+                .clone()
+                .into_arg_string(&mut self.path_transformer)
+                .map(|value| {
+                    let mut arg = flag.to_owned();
+                    if let Some(delimiter) = delimiter {
+                        arg.push(char::from(delimiter));
+                    }
+                    arg.push_str(&value);
+                    arg
+                }),
+        })
     }
 }
 
@@ -1188,6 +1195,67 @@ pub(super) mod tests {
 
         let arg = arg!(WithValue("-foo", Foo("bar"), Separated));
         assert_eq!(arg.iter_os_strings().collect_vec(), ovec!["-foo", "bar"]);
+    }
+
+    #[test]
+    fn transformed_argument_preserves_token_boundaries_and_errors() {
+        let path = PathBuf::from("input path");
+        for (disposition, native, mapped) in [
+            (
+                ArgDisposition::Separated,
+                vec!["-I", "input path"],
+                vec!["-I", "/mapped path"],
+            ),
+            (
+                ArgDisposition::CanBeConcatenated(Some(b'=')),
+                vec!["-I", "input path"],
+                vec!["-I", "/mapped path"],
+            ),
+            (
+                ArgDisposition::Concatenated(Some(b'=')),
+                vec!["-I=input path"],
+                vec!["-I=/mapped path"],
+            ),
+            (
+                ArgDisposition::CanBeSeparated(None),
+                vec!["-Iinput path"],
+                vec!["-I/mapped path"],
+            ),
+        ] {
+            let argument = Argument::WithValue("-I", path.clone(), disposition);
+            assert_eq!(
+                argument.iter_os_strings().collect::<Vec<_>>(),
+                native.into_iter().map(OsString::from).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                argument
+                    .iter_strings(|operand| {
+                        assert_eq!(operand, path);
+                        Some("/mapped path".to_owned())
+                    })
+                    .collect::<Vec<_>>(),
+                mapped
+                    .into_iter()
+                    .map(|value| Ok(value.to_owned()))
+                    .collect::<Vec<_>>()
+            );
+            let mut failed = argument.iter_strings(|_| None);
+            if matches!(
+                argument,
+                Argument::WithValue(
+                    _,
+                    _,
+                    ArgDisposition::Separated | ArgDisposition::CanBeConcatenated(_)
+                )
+            ) {
+                assert_eq!(failed.next(), Some(Ok("-I".to_owned())));
+            }
+            assert_eq!(
+                failed.next(),
+                Some(Err(ArgToStringError::FailedPathTransform(path.clone())))
+            );
+            assert_eq!(failed.next(), None);
+        }
     }
 
     #[test]

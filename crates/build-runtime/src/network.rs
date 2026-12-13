@@ -78,10 +78,106 @@ struct Activity {
     idle_epoch: u64,
 }
 
+impl Activity {
+    fn start(&mut self) {
+        self.active += 1;
+    }
+
+    fn finish(&mut self) {
+        self.active -= 1;
+        if self.active == 0 {
+            self.idle_epoch = self.idle_epoch.wrapping_add(1);
+        }
+    }
+}
+
+/// Byte counters and a coherent active-transfer epoch shared by peer and
+/// endpoint estimators. Going idle invalidates continuity even if another
+/// transfer starts before the next sample.
 #[derive(Default)]
-struct Counters {
+pub struct FlowCounters {
     activity: Mutex<Activity>,
     bytes: AtomicU64,
+}
+
+impl FlowCounters {
+    /// Register a new active transfer.
+    pub fn start(&self) {
+        self.activity
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .start();
+    }
+
+    /// Record bytes consumed by an active transfer.
+    pub fn bytes(&self, bytes: u64) {
+        self.bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Release a registered transfer, including aborted transfers.
+    pub fn finish(&self) {
+        self.activity
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .finish();
+    }
+
+    fn snapshot(&self, activity: &Activity) -> FlowSample {
+        FlowSample {
+            bytes: self.bytes.load(Ordering::Relaxed),
+            active: activity.active,
+            idle_epoch: activity.idle_epoch,
+        }
+    }
+
+    /// Snapshot the byte total and active-transfer epoch.
+    #[must_use = "use the observation to measure a complete window"]
+    pub fn sample(&self) -> FlowSample {
+        self.snapshot(&self.activity.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+/// One endpoint or peer observation, not a measured capacity by itself.
+#[derive(Clone, Copy, Default)]
+pub struct FlowSample {
+    bytes: u64,
+    active: usize,
+    idle_epoch: u64,
+}
+
+/// Common measurement evidence; the callers decide expiry and forecast policy.
+pub struct FlowWindow {
+    pub bytes: u64,
+    pub rate: u64,
+    pub active: bool,
+    pub sustained: bool,
+}
+
+impl FlowSample {
+    /// Evaluate only uninterrupted active windows as sustained traffic.
+    #[must_use = "use the measured traffic window"]
+    pub fn window(self, previous: Self, elapsed: Duration) -> FlowWindow {
+        let bytes = self.bytes.wrapping_sub(previous.bytes);
+        let rate = u64::try_from(u128::from(bytes) * 1_000_000_000 / elapsed.as_nanos().max(1))
+            .unwrap_or(MAX_RATE)
+            .min(MAX_RATE);
+        let active = self.active != 0 || previous.active != 0 || bytes != 0;
+        let sustained = self.active != 0
+            && previous.active != 0
+            && self.idle_epoch == previous.idle_epoch
+            && rate >= MIN_RATE;
+        FlowWindow {
+            bytes,
+            rate,
+            active,
+            sustained,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Counters {
+    flow: FlowCounters,
     remaining: AtomicU64,
     completed_wire: AtomicU64,
     completed_logical: AtomicU64,
@@ -89,20 +185,20 @@ struct Counters {
 
 #[derive(Clone, Copy, Default)]
 struct Sample {
-    bytes: u64,
-    active: usize,
-    idle_epoch: u64,
+    flow: FlowSample,
     completed_wire: u64,
     completed_logical: u64,
 }
 
 impl Counters {
     fn sample(&self) -> Sample {
-        let activity = self.activity.lock().unwrap_or_else(PoisonError::into_inner);
+        let activity = self
+            .flow
+            .activity
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         Sample {
-            bytes: self.bytes.load(Ordering::Relaxed),
-            active: activity.active,
-            idle_epoch: activity.idle_epoch,
+            flow: self.flow.snapshot(&activity),
             completed_wire: self.completed_wire.load(Ordering::Relaxed),
             completed_logical: self.completed_logical.load(Ordering::Relaxed),
         }
@@ -136,6 +232,7 @@ impl TransferMeter {
             self.trace_observation();
             let _activity = self
                 .counters
+                .flow
                 .activity
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
@@ -180,7 +277,7 @@ impl TransferMeter {
         self.counters
             .remaining
             .fetch_sub(consumed, Ordering::Relaxed);
-        self.counters.bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.counters.flow.bytes(bytes);
         if self.exact_wire_size == Some(self.read) {
             self.finish();
         }
@@ -214,16 +311,14 @@ impl Drop for TransferMeter {
         }
         let mut activity = self
             .counters
+            .flow
             .activity
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         self.counters
             .remaining
             .fetch_sub(self.remaining, Ordering::Relaxed);
-        activity.active -= 1;
-        if activity.active == 0 {
-            activity.idle_epoch = activity.idle_epoch.wrapping_add(1);
-        }
+        activity.finish();
     }
 }
 
@@ -253,7 +348,12 @@ impl PeerRecord {
     }
     fn sample(&mut self, now: Instant, elapsed: Duration) -> PeerWindow {
         let current = self.counters.sample();
-        let bytes = current.bytes.wrapping_sub(self.previous.bytes);
+        let FlowWindow {
+            bytes,
+            rate,
+            active,
+            sustained,
+        } = current.flow.window(self.previous.flow, elapsed);
         let wire = current
             .completed_wire
             .wrapping_sub(self.previous.completed_wire);
@@ -271,22 +371,14 @@ impl PeerRecord {
         if now.duration_since(self.isolated_at) > MAX_AGE {
             self.isolated = 0;
         }
-        if bytes != 0 || current.active != 0 {
+        if bytes != 0 || current.flow.active != 0 {
             self.last_active = now;
         }
-        let rate = u64::try_from(u128::from(bytes) * 1_000_000_000 / elapsed.as_nanos())
-            .unwrap_or(MAX_RATE)
-            .min(MAX_RATE);
-        let continuous = current.active > 0
-            && self.previous.active > 0
-            && current.idle_epoch == self.previous.idle_epoch;
-        let sustained = continuous && rate >= MIN_RATE;
         if sustained && rate >= self.peak {
             self.peak = rate;
             self.peak_at = now;
         }
-        let partial =
-            !sustained && (bytes != 0 || current.active != 0 || self.previous.active != 0);
+        let partial = !sustained && active;
         self.previous = current;
         PeerWindow {
             bytes,
@@ -428,7 +520,7 @@ impl DirectionMeter {
 
         partial |= !clean(&current_bytes);
         self.peers.retain(|_, record| {
-            record.previous.active != 0 || now.duration_since(record.last_active) <= MAX_AGE
+            record.previous.flow.active != 0 || now.duration_since(record.last_active) <= MAX_AGE
         });
         // Any observation that exceeds a prior group ceiling contradicts that
         // ceiling, even if the active set has changed.
@@ -518,7 +610,7 @@ impl DirectionMeter {
                                 .counters
                                 .remaining
                                 .load(Ordering::Relaxed),
-                            body_bytes: record.counters.bytes.load(Ordering::Relaxed),
+                            body_bytes: record.counters.flow.bytes.load(Ordering::Relaxed),
                         },
                     )
                 })
@@ -614,11 +706,12 @@ impl NetworkMeter {
         let remaining = remaining.min(1 << 40);
         {
             let mut activity = counters
+                .flow
                 .activity
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             counters.remaining.fetch_add(remaining, Ordering::Relaxed);
-            activity.active += 1;
+            activity.start();
         }
         drop(state);
         TransferMeter {

@@ -284,7 +284,7 @@ mod cleanup_tests {
         };
         // Model a storage read failure after the region root, nested
         // directories and preceding regular files have been created.
-        fs::remove_file(lease.inner.encoded_blob_path(blob.id))?;
+        fs::remove_file(lease.data.inner.encoded_blob_path(blob.id))?;
         let scratch = temp.path().join("scratch");
         fs::create_dir(&scratch)?;
         let plan = OverlayPlan {
