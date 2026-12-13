@@ -5521,6 +5521,14 @@ where
             && !native_coverage_enabled(&arguments)
             && native_normalizes_cwd(&arguments)
             && !operands::requires_physical_layout(&arguments);
+        if !opaque
+            && !custom_backend
+            && self.parsed_args.link_mode != RustLinkMode::Whole
+            && let Some(clippy) = &clippy_invocation
+        {
+            clippy.normalize_environment(&mut env_vars, &env_dep_names);
+        }
+
         Ok(HashResult {
             key,
             compilation: Box::new(RustCompilation {
