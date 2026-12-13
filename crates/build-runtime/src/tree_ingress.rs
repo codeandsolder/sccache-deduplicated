@@ -13,7 +13,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
-    BlobEncoding, BlobRef, ContentId, NativeLeaseRejected, NativeServiceBusy, NativeStore,
+    BlobEncoding, BlobRef, NativeLeaseRejected, NativeServiceBusy, NativeStore,
     NativeUploadAlreadyStaged, PeerId, PhysicalStager, StagedBlob, TreeId, TreeLease, TreeManifest,
     VerifiedOwnerManifest,
     transfer::Transfer,
@@ -1081,7 +1081,10 @@ mod tests {
             store.evict_tree(id)?,
             crate::Eviction::Removed { .. }
         ));
-        assert_eq!(store.collect_garbage(32)?.blobs, payloads.len());
+        assert_eq!(
+            store.collect_garbage(32)?.blobs,
+            u64::try_from(payloads.len())?
+        );
         Ok(())
     }
 
@@ -1128,6 +1131,107 @@ mod tests {
         assert_eq!(service.commit(ticket).await?, tree.id()?);
         assert!(service.offer(ticket, other, tree.clone()).is_err());
         assert_eq!(service.offer(ticket, owner, tree)?.missing, []);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn release_during_publication_does_not_resurrect_ingress_ticket() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = NativeStore::open(dir.path())?;
+        let service = Arc::new(TreeIngress::new(store.clone(), limits())?);
+        let owner = PeerId::from_digest([1; 32]);
+        let ticket = Ticket(rand::random());
+        let tree = manifest(&[("a", b"alpha")])?;
+        let id = tree.id()?;
+        service.offer(ticket, owner, tree.clone())?;
+        supply(&service, ticket, owner, b"alpha")?;
+        let (entered, resume) = store.pause_next_reservation()?;
+        let commit = {
+            let service = Arc::clone(&service);
+            tokio::spawn(async move { service.commit(ticket).await })
+        };
+        tokio::task::spawn_blocking(move || entered.recv_timeout(Duration::from_secs(10)))
+            .await??;
+        assert!(
+            matches!(service.offer(ticket, owner, tree), Err(error) if error.is::<NativeServiceBusy>())
+        );
+        service.release(ticket)?;
+        resume.send(())?;
+        let error = commit
+            .await?
+            .expect_err("released ticket must not acquire a lease");
+        assert_eq!(
+            error.downcast_ref::<NativeLeaseRejected>(),
+            Some(&NativeLeaseRejected::Expired)
+        );
+        assert!(service.refresh(ticket).is_err());
+        assert_eq!(service.registry()?.bytes, 0);
+        let lease = store
+            .lookup_tree(id)?
+            .context("owned publication must finish durably")?;
+        assert_eq!(lease.id(), id);
+        drop(lease);
+        assert!(matches!(
+            store.evict_tree(id)?,
+            crate::Eviction::Removed { .. }
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retryable_resident_pressure_preserves_verified_ingress_stages() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let probe_dir = tempfile::tempdir_in(dir.path())?;
+        let probe = NativeStore::open(probe_dir.path())?;
+        let footprint = probe.stage(&b"first"[..])?.allocated_bytes();
+        drop(probe);
+        probe_dir.close()?;
+        let store = NativeStore::open_managed(
+            1,
+            dir.path(),
+            dir.path(),
+            crate::SpacePolicy {
+                min_available_bytes: 1,
+                target_available_bytes: 1,
+                max_resident_bytes: Some(footprint),
+                target_resident_bytes: Some(footprint),
+                max_evictions_per_pass: 8,
+                gc_batch: 8,
+            },
+        )?;
+        let service = Arc::new(TreeIngress::new(store.clone(), limits())?);
+        let owner = PeerId::from_digest([1; 32]);
+        let a = Ticket(rand::random());
+        let b = Ticket(rand::random());
+        let first = manifest(&[("first", b"first")])?;
+        let second = manifest(&[("second", b"other")])?;
+        service.offer(a, owner, first.clone())?;
+        supply(&service, a, owner, b"first")?;
+        assert_eq!(service.commit(a).await?, first.id()?);
+        service.offer(b, owner, second.clone())?;
+        supply(&service, b, owner, b"other")?;
+        store.take_tree_work();
+        let error = service
+            .commit(b)
+            .await
+            .expect_err("pinned resident quota must prevent publication");
+        assert!(error.is::<crate::StageSpaceExhausted>() || error.is::<NativeServiceBusy>());
+        assert!(
+            service.refresh(b)?.missing.is_empty(),
+            "stage lost on retryable pressure"
+        );
+        assert_eq!(
+            store.take_tree_work(),
+            crate::store::reservation_observation::TreeWork::default()
+        );
+        service.release(a)?;
+        assert_eq!(service.commit(b).await?, second.id()?);
+        assert_eq!(
+            store.take_tree_work(),
+            crate::store::reservation_observation::TreeWork::default()
+        );
+        assert_eq!(store.stats()?.allocated_bytes, footprint);
+        assert_eq!(store.space_status()?.staged_bytes, Some(0));
         Ok(())
     }
 

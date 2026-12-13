@@ -196,12 +196,9 @@ impl Request {
         match self {
             Self::Tree(work) => work
                 .advance(|request| {
-                    PreparedTree::from_verified(
-                        store,
-                        &request.manifest.verify(store)?,
-                        request.staged,
-                    )
-                    .map(PublicationProgress::Continue)
+                    let tree = request.manifest.verify(store)?;
+                    PreparedTree::from_verified(store, &tree, request.staged)
+                        .map(PublicationProgress::Continue)
                 })
                 .map(Prepared::Tree),
             Self::Result(work) => work
