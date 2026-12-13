@@ -5911,6 +5911,10 @@ fn native_staged_metadata_and_leases() -> Result<()> {
             "Rust outputs within generated and source roots",
             native_rust_output_namespace_contract,
         ),
+        (
+            "Rust named target and archive path constraints",
+            native_rust_consumer_path_constraints,
+        ),
     ])
 }
 
@@ -7762,6 +7766,144 @@ fn native_rust_external_literal_dependency_contract(
     assert_ne!(changed, key);
     assert_eq!(origin, "worker");
     assert_ne!(bytes, changed_bytes);
+    Ok(())
+}
+
+/// A format-level path reference must not turn an otherwise identical
+/// compiler invocation into a checkout- or lease-specific result.
+fn native_rust_consumer_path_constraints(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let shared = fixture.root.join("shared-consumer-paths");
+    let cargo_home = shared.join("cargo");
+    let search = shared.join("search");
+    fs::create_dir_all(&cargo_home)?;
+    fs::create_dir_all(&search)?;
+    let spec = cargo_home.join("spec.json");
+    let specification = Command::new(&fixture.rustc)
+        .args(["-Zunstable-options", "--print", "target-spec-json"])
+        .output()?;
+    ensure!(
+        specification.status.success(),
+        "obtain host target specification"
+    );
+    fs::write(&spec, &specification.stdout)?;
+    symlink("../cargo/spec.json", search.join("constraint_alias.json"))?;
+
+    let native_source = cargo_home.join("native.c");
+    let member = cargo_home.join("member.o");
+    let archive = search.join("libconstraint.a");
+    let build_member = |value: u32| -> Result<()> {
+        fs::write(
+            &native_source,
+            format!("int native_value(void) {{ return {value}; }}"),
+        )?;
+        fixture.run(
+            Path::new("/usr/bin/gcc"),
+            &[
+                "-c",
+                native_source.to_str().context("native source path")?,
+                "-o",
+                member.to_str().context("member path")?,
+            ],
+            None,
+        )?;
+        Ok(())
+    };
+    build_member(42)?;
+    ensure!(
+        Command::new("/usr/bin/ar")
+            .arg("crsT")
+            .arg(&archive)
+            .arg(&member)
+            .status()?
+            .success(),
+        "create absolute-member thin archive"
+    );
+
+    let compile = |case: &str,
+                   lease_name: &str,
+                   source: &[u8],
+                   extra: &[&str],
+                   artifact: &str|
+     -> Result<_> {
+        let workspace = fixture.cwd.join(format!("{case}-{lease_name}"));
+        let lease = fixture.cwd.join(format!("{case}-lease-{lease_name}"));
+        let output = lease.join("debug/deps");
+        fs::create_dir_all(&workspace)?;
+        fs::create_dir_all(&output)?;
+        fs::write(lease.join("CACHEDIR.TAG"), b"")?;
+        fs::write(workspace.join("probe.rs"), source)?;
+        let mut args = vec![
+            "--edition=2024",
+            "--crate-name=constraint_probe",
+            "--crate-type=rlib",
+            "--out-dir",
+            output.to_str().context("output path")?,
+            "probe.rs",
+        ];
+        args.extend_from_slice(extra);
+        let result = fixture.run_configured(&fixture.rustc, &args, None, |command| {
+            command
+                .current_dir(&workspace)
+                .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
+                .env("SCCACHE_CANONICAL_BUILD_ROOT", &workspace)
+                .env("CARGO_TARGET_DIR", &lease)
+                .env("CARGO_HOME", &cargo_home)
+                .env("RUST_TARGET_PATH", &search)
+                .env_remove("CARGO_BUILD_BUILD_DIR");
+        })?;
+        Ok((action_report(&result)?, fs::read(output.join(artifact))?))
+    };
+
+    let target = |name| {
+        compile(
+            "target",
+            name,
+            b"#![feature(no_core)]\n#![no_core]\n",
+            &[
+                "--emit=metadata",
+                "-Zunstable-options",
+                "--target",
+                "constraint_alias",
+            ],
+            "libconstraint_probe.rmeta",
+        )
+    };
+    let ((first, origin), bytes) = target("first")?;
+    assert_eq!(origin, "worker");
+    let ((second, origin), restored) = target("second")?;
+    assert_eq!((second, origin), (first.clone(), "hit".into()));
+    assert_eq!(bytes, restored);
+    let mut changed: serde_json::Value = serde_json::from_slice(&specification.stdout)?;
+    changed["max-atomic-width"] = serde_json::json!(32);
+    fs::write(&spec, serde_json::to_vec(&changed)?)?;
+    let ((different, origin), _) = target("third")?;
+    assert_ne!(different, first);
+    assert_eq!(origin, "worker");
+
+    let search_flag = format!("-Lnative={}", search.display());
+    let bundled = |name| {
+        compile(
+            "archive",
+            name,
+            b"pub fn rust_value() -> u32 { 42 }",
+            &["--emit=link", "-lstatic=constraint", &search_flag],
+            "libconstraint_probe.rlib",
+        )
+    };
+    let archive_bytes = fs::read(&archive)?;
+    let ((first, origin), bytes) = bundled("first")?;
+    assert_eq!(origin, "worker");
+    let ((second, origin), restored) = bundled("second")?;
+    assert_eq!((second, origin), (first.clone(), "hit".into()));
+    assert_eq!(bytes, restored);
+    build_member(17)?;
+    assert_eq!(fs::read(&archive)?, archive_bytes);
+    let ((different, origin), changed) = bundled("third")?;
+    assert_ne!(different, first);
+    assert_eq!(origin, "worker");
+    assert_ne!(bytes, changed);
     Ok(())
 }
 

@@ -31,6 +31,20 @@ impl DlltoolPlan {
                 && canonical.to_canonical(path) == *path
         })
     }
+    /// The toolchain packager only relocates the Rust installation itself;
+    /// auxiliary tool and loader paths must agree with the command's layout.
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    pub(super) fn constrain_layout(
+        &self,
+        paths: &mut super::canonical_paths::CanonicalRustPaths,
+    ) -> bool {
+        paths.preserve_literal_namespaces(
+            self.files
+                .iter()
+                .chain(&self.search_dirs)
+                .map(PathBuf::as_path),
+        )
+    }
 }
 
 // rustc_codegen_ssa::common::is_using_dlltool requires windows, gnu and
