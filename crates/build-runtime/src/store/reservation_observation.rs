@@ -11,7 +11,7 @@ use std::{
 };
 
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct Work {
+pub struct Work {
     pub calls: usize,
     pub probes: usize,
     pub pins: usize,
@@ -85,6 +85,7 @@ impl NativeStore {
             .context("reservation pause poisoned")?;
         ensure!(pause.is_none(), "reservation pause already armed");
         *pause = Some((entered_tx, resume_rx));
+        drop(pause);
         Ok((entered_rx, resume_tx))
     }
 }

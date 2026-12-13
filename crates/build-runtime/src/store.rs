@@ -3718,6 +3718,6 @@ pub use trees::MountedTree;
 pub use trees::{BlobAcquisition, TreeLease, TreePin};
 
 #[cfg(test)]
-pub(crate) mod reservation_observation;
+pub mod reservation_observation;
 #[cfg(test)]
 mod tests;

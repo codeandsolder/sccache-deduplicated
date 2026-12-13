@@ -791,33 +791,77 @@ mod tests {
         }
         let base = TreeManifest {
             root,
-            entries: common.clone(),
+            entries: common,
         };
         let base_id = store.publish_tree(&base, staged)?;
         let limit = GROUP_BYTES + 12 * OBJECT_BYTES + (512 + 12) * BLOB_BYTES;
         let leases = OwnerLeases::new(store.clone(), Duration::from_secs(60), limit)?;
         let group = Ticket(rand::random());
-        let mut tree_ids = Vec::new();
-        let mut acquisition_time = Duration::ZERO;
-        let mut replay_time = Duration::ZERO;
         let mut expected_blobs = BTreeMap::new();
         for index in 0..512_u32 {
             let data = index.to_le_bytes();
             expected_blobs.insert(ContentId::of(&data), data.to_vec());
         }
+        let tree_ids =
+            assert_overlapping_acquisitions(&store, &leases, group, &base, &mut expected_blobs)?;
+        assert!(matches!(
+            store.evict_tree(base_id)?,
+            Eviction::Removed { .. }
+        ));
+        for id in tree_ids {
+            assert!(matches!(store.evict_tree(id)?, Eviction::Removed { .. }));
+        }
+        store.collect_garbage(1024)?;
+        for (&id, expected) in &expected_blobs {
+            let blob = crate::BlobRef {
+                id,
+                size: u64::try_from(expected.len())?,
+            };
+            let mut bytes = Vec::new();
+            store
+                .open_available_blob(blob)?
+                .context("leased closure lost content")?
+                .read_to_end(&mut bytes)?;
+            assert_eq!(&bytes, expected);
+        }
+        leases.handle(OwnerLeaseRequest::Release { group })?;
+        store.collect_garbage(1024)?;
+        for (id, expected) in expected_blobs {
+            let blob = crate::BlobRef {
+                id,
+                size: u64::try_from(expected.len())?,
+            };
+            assert!(store.open_available_blob(blob)?.is_none());
+        }
+        Ok(())
+    }
+
+    fn assert_overlapping_acquisitions(
+        store: &NativeStore,
+        leases: &OwnerLeases,
+        group: Ticket,
+        base: &TreeManifest,
+        expected_blobs: &mut BTreeMap<ContentId, Vec<u8>>,
+    ) -> Result<Vec<TreeId>> {
+        let mut tree_ids = Vec::new();
+        let mut acquisition_time = Duration::ZERO;
+        let mut replay_time = Duration::ZERO;
         for index in 0..12_u32 {
             let data = [0xff, u8::try_from(index)?];
             let blob = store.stage(&data[..])?;
             expected_blobs.insert(blob.reference().id, data.to_vec());
-            let mut entries = common.clone();
+            let mut entries = base.entries.clone();
             entries.insert(
                 TreePath::new(b"unique".to_vec())?,
                 TreeEntry::File {
                     blob: blob.reference(),
-                    metadata: root,
+                    metadata: base.root,
                 },
             );
-            let manifest = TreeManifest { root, entries };
+            let manifest = TreeManifest {
+                root: base.root,
+                entries,
+            };
             let id = store.publish_tree(&manifest, vec![blob])?;
             tree_ids.push(id);
             let object = if index % 2 == 0 {
@@ -874,40 +918,12 @@ mod tests {
                 (expected, expected)
             );
         }
+        let limit = leases.max_metadata_bytes;
         assert_eq!(leases.lock()?.bytes, limit);
         eprintln!(
             "mixed 513-blob closure workload: 12 acquisitions in {acquisition_time:?}, 96 replays in {replay_time:?}; 524 pins/probes, 12 reservations, zero replay CAS work, {limit} metadata bytes"
         );
-        assert!(matches!(
-            store.evict_tree(base_id)?,
-            Eviction::Removed { .. }
-        ));
-        for id in tree_ids {
-            assert!(matches!(store.evict_tree(id)?, Eviction::Removed { .. }));
-        }
-        store.collect_garbage(1024)?;
-        for (&id, expected) in &expected_blobs {
-            let blob = crate::BlobRef {
-                id,
-                size: u64::try_from(expected.len())?,
-            };
-            let mut bytes = Vec::new();
-            store
-                .open_available_blob(blob)?
-                .context("leased closure lost content")?
-                .read_to_end(&mut bytes)?;
-            assert_eq!(&bytes, expected);
-        }
-        leases.handle(OwnerLeaseRequest::Release { group })?;
-        store.collect_garbage(1024)?;
-        for (id, expected) in expected_blobs {
-            let blob = crate::BlobRef {
-                id,
-                size: u64::try_from(expected.len())?,
-            };
-            assert!(store.open_available_blob(blob)?.is_none());
-        }
-        Ok(())
+        Ok(tree_ids)
     }
 
     #[test]
@@ -1109,6 +1125,7 @@ mod tests {
                             groups.get_mut(&group).context("missing group")?,
                             Instant::now(),
                         );
+                        drop(state);
                     }
                 }
                 store.collect_garbage(32)?;
@@ -1172,6 +1189,23 @@ mod tests {
         Ok((package.retained_package(), policy))
     }
 
+    fn import_two_file_package(
+        store: &NativeStore,
+        shared: &[u8],
+        unique: &[u8],
+    ) -> Result<(crate::RetainedPackage, PackagePolicy)> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (path, data) in [("component/shared", shared), ("component/unique", unique)] {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_mode(0o644);
+            header.set_size(u64::try_from(data.len())?);
+            header.set_cksum();
+            builder.append_data(&mut header, path, data)?;
+        }
+        import_fixture_package(store, builder)
+    }
+
     #[test]
     fn package_and_blob_owners_share_content_but_preserve_package_root_pin() -> Result<()> {
         for covered in 0..=2 {
@@ -1185,19 +1219,7 @@ mod tests {
                 id: ContentId::of(unique),
                 size: u64::try_from(unique.len())?,
             };
-            let mut builder = tar::Builder::new(Vec::new());
-            for (path, data) in [
-                ("component/shared", &shared[..]),
-                ("component/unique", &unique[..]),
-            ] {
-                let mut header = tar::Header::new_gnu();
-                header.set_entry_type(tar::EntryType::Regular);
-                header.set_mode(0o644);
-                header.set_size(u64::try_from(data.len())?);
-                header.set_cksum();
-                builder.append_data(&mut header, path, data)?;
-            }
-            let (retained, policy) = import_fixture_package(&store, builder)?;
+            let (retained, policy) = import_two_file_package(&store, shared, unique)?;
             let tree = retained.receipt.tree;
             assert_eq!(
                 retained.manifest.blobs()?,
