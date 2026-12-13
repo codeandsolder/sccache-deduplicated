@@ -79,11 +79,11 @@ struct Activity {
 }
 
 impl Activity {
-    fn start(&mut self) {
+    const fn start(&mut self) {
         self.active += 1;
     }
 
-    fn finish(&mut self) {
+    const fn finish(&mut self) {
         self.active -= 1;
         if self.active == 0 {
             self.idle_epoch = self.idle_epoch.wrapping_add(1);
