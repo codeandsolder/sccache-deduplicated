@@ -71,14 +71,14 @@ jobs:
           set -euo pipefail
           archive="$RUNNER_TEMP/baseline-snapshot/cache.tar.zst"
           stat -c 'Restored compressed bytes: %s' "$archive"
-          /usr/bin/time -v tar -C "$RUNNER_TEMP" --zstd -xf "$archive"
+          command time -v tar -C "$RUNNER_TEMP" --zstd -xf "$archive"
           case "$MODE" in
             compiler-cache) test -d "$RUNNER_TEMP/sccache" ;;
             *) test -d "$CARGO_TARGET_DIR" ;;
           esac
           rm "$archive"
       - name: Setup independent upstream compiler cache
-        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@26132a09c2d15d0ebda37c665f189560a5106aa4 # ci-release
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@8d8bad406644418fa0043e6a95bb04adaf844f17 # ci-release
         with:
           rust-toolchain: ${{ steps.rust.outputs.name }}
           transfer-cache: false
@@ -90,7 +90,7 @@ jobs:
         run: bash scripts/ci-prepare-linux-tests.sh --routine
       - name: Fetch locked source dependencies separately
         shell: bash
-        run: /usr/bin/time -v cargo fetch --locked
+        run: command time -v cargo fetch --locked
       - name: Measure exact routine test inventory compilation
         shell: bash
         env:
@@ -107,7 +107,7 @@ jobs:
           case "$MODE" in
             cargo-artifacts|cargo-incremental) cargo_flags+=(-Z checksum-freshness) ;;
           esac
-          /usr/bin/time -v -o "$RUNNER_TEMP/compile-time.txt" cargo nextest list "${cargo_flags[@]}" \
+          command time -v -o "$RUNNER_TEMP/compile-time.txt" cargo nextest list "${cargo_flags[@]}" \
             --locked --workspace --target x86_64-unknown-linux-gnu \
             --no-default-features \
             --features sccache/dist-tests,sccache/gpu-cas,sccache/direct-metrics,sccache/scheduler-dashboard,sccache-dashboard/ssr \
@@ -132,7 +132,7 @@ jobs:
             -E 'test(=native_runtime_loader_bootstrap_executes_once) | test(=native_driver_wrapper_contracts)'
       - name: Finalize mandatory upstream compiler cache
         if: always()
-        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@26132a09c2d15d0ebda37c665f189560a5106aa4 # ci-release
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@8d8bad406644418fa0043e6a95bb04adaf844f17 # ci-release
       - name: Preserve only the selected baseline state
         if: inputs.phase == 'prime'
         shell: bash
@@ -141,7 +141,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$MODE" in compiler-cache) directory=sccache ;; *) directory=cargo-target ;; esac
-          /usr/bin/time -v tar -C "$RUNNER_TEMP" -I 'zstd -1 -T0' -cf "$RUNNER_TEMP/cache.tar.zst" "$directory"
+          command time -v tar -C "$RUNNER_TEMP" -I 'zstd -1 -T0' -cf "$RUNNER_TEMP/cache.tar.zst" "$directory"
           stat -c 'Compressed snapshot bytes: %s' "$RUNNER_TEMP/cache.tar.zst" | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: inputs.phase == 'prime'
