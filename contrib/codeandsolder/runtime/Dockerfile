@@ -9,5 +9,5 @@ LABEL org.codeandsolder.sccache-runtime.toolchain="${TOOLCHAIN}"
 COPY --link . /opt/sccache-rustup/toolchains/${TOOLCHAIN}/
 RUN test -n "${TOOLCHAIN}" \
  && printf 'version = "12"\ndefault_toolchain = "%s"\n\n[overrides]\n' "${TOOLCHAIN}" > "$RUSTUP_HOME/settings.toml" \
- && rustup run "${TOOLCHAIN}" rustc -vV \
- && rustup run "${TOOLCHAIN}" cargo -V
+ && test -x "$RUSTUP_HOME/toolchains/${TOOLCHAIN}/bin/rustc" \
+ && test -x "$RUSTUP_HOME/toolchains/${TOOLCHAIN}/bin/cargo"

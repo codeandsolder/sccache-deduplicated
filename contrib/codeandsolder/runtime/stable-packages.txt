@@ -1,0 +1,30 @@
+# Selected package roots. Dependencies are resolved from stable.sources.
+# All resolved versions are frozen by the resulting image and package inventory.
+ca-certificates
+gcc
+g++
+gcc-16
+g++-16
+libgcc-s1
+libstdc++6
+libstdc++-16-dev
+clang
+clang-23
+lld
+lld-23
+llvm-23
+libc++-23-dev
+libc++abi-23-dev
+libclang-rt-23-dev
+binutils
+libc6
+libc6-dev
+make
+cmake
+ninja-build
+pkg-config
+git
+bubblewrap
+fuse3
+rustup
+strace

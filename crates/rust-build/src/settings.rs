@@ -110,7 +110,37 @@ pub fn installation_tool(root: &Path, name: &str) -> Result<PathBuf> {
 fn installation_compilers(root: &Path) -> Result<Option<sccache_build::CompilerDescriptors>> {
     match std::fs::File::open(root.join(sccache_build::COMPILER_METADATA_PATH)) {
         Ok(file) => Ok(Some(sccache_build::read_compiler_descriptors(file)?)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                let file = match std::fs::File::open(
+                    Path::new("/run/sccache-environment")
+                        .join(sccache_build::COMPILER_METADATA_PATH),
+                ) {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(error) => return Err(error.into()),
+                };
+                let relative = root.strip_prefix("/")?.as_os_str().as_bytes();
+                let mut prefix = relative.to_vec();
+                if !prefix.is_empty() {
+                    prefix.push(b'/');
+                }
+                let mut compilers = sccache_build::CompilerDescriptors::default();
+                for (path, driver) in sccache_build::read_compiler_descriptors(file)? {
+                    if let Some(path) = path.as_bytes().strip_prefix(prefix.as_slice())
+                        && !path.is_empty()
+                    {
+                        compilers.insert(sccache_build::TreePath::new(path.to_vec())?, driver);
+                    }
+                }
+                if compilers.contains_key(b"bin/rustc".as_slice()) {
+                    return Ok(Some(compilers));
+                }
+            }
+            Ok(None)
+        }
         Err(error) => Err(error.into()),
     }
 }

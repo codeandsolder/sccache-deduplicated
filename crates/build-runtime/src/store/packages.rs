@@ -469,6 +469,56 @@ impl NativeStore {
         index::load_origins(&origins, package.key)
     }
 
+    /// Import a trusted, already selected OCI filesystem stream without
+    /// retaining a duplicate archive. The producer's successful completion
+    /// is part of the publication transaction.
+    ///
+    /// # Errors
+    /// Invalid archive, failed producer, or CAS publication failure.
+    pub fn import_runtime_environment(
+        &self,
+        input: impl Read,
+        compilers: &crate::CompilerDescriptors,
+        complete: impl FnOnce() -> Result<()>,
+    ) -> Result<TreeLease> {
+        let policy = PackagePolicy::normalized_archive(
+            4_000_000,
+            128 * 1024 * 1024 * 1024,
+            160 * 1024 * 1024 * 1024,
+            1024 * 1024 * 1024,
+        )?;
+        let mut imported = ImportedTree::new(policy);
+        decoder::decode(
+            input,
+            crate::PackageCompression::Tar,
+            policy.max_tar_bytes,
+            |entry, data| imported.add(self, entry, data),
+        )?;
+        complete()?;
+        imported.manifest.normalize_generated_metadata();
+        let mut bytes = Vec::new();
+        crate::write_compiler_descriptors(&mut bytes, compilers)?;
+        let staged = self.stage(bytes.as_slice())?;
+        let blob = staged.reference();
+        ensure!(
+            imported
+                .manifest
+                .entries
+                .insert(
+                    TreePath::new(crate::COMPILER_METADATA_PATH.as_bytes().to_vec())?,
+                    TreeEntry::File {
+                        blob,
+                        metadata: TreeMetadata::compiler_file(0o644)
+                    },
+                )
+                .is_none(),
+            "runtime image already contains reserved compiler metadata"
+        );
+        imported.staged.insert(blob.id, staged);
+        let (manifest, staged) = imported.finish()?;
+        self.publish_tree_pinned(&manifest, staged.into_values().collect())
+    }
+
     /// Verify the compressed package against its upstream SHA-256 and length,
     /// then import its files directly into content-addressed storage.
     ///
@@ -1588,6 +1638,56 @@ mod tests {
         );
         assert_eq!(store.stats()?.blobs, 0);
         assert_eq!(store.stats()?.trees, 0);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod runtime_environment_tests {
+    use super::*;
+    use crate::{COMPILER_METADATA_PATH, CompilerDriver, read_compiler_descriptors};
+
+    #[test]
+    fn imports_runtime_directly_and_binds_release_metadata() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = NativeStore::open(temp.path())?;
+        let mut archive = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o4755);
+        header.set_size(4);
+        header.set_cksum();
+        archive.append_data(&mut header, "usr/bin/gcc", &b"tool"[..])?;
+        let archive = archive.into_inner()?;
+        let compiler = TreePath::new(b"usr/bin/gcc".to_vec())?;
+        let roles = BTreeMap::from([(
+            compiler.clone(),
+            CompilerDriver::Gcc {
+                version: "16.2.1".into(),
+                cxx: false,
+            },
+        )]);
+        assert!(
+            store
+                .import_runtime_environment(archive.as_slice(), &roles, || {
+                    anyhow::bail!("failed image export")
+                })
+                .is_err()
+        );
+        let tree = store.import_runtime_environment(archive.as_slice(), &roles, || Ok(()))?;
+        let TreeEntry::File { blob, metadata } = &tree.manifest().entries[&compiler] else {
+            anyhow::bail!("missing imported compiler")
+        };
+        assert_eq!(*metadata, TreeMetadata::compiler_file(0o755));
+        assert_eq!(blob.id, ContentId::of(b"tool"));
+        let TreeEntry::File { blob, .. } =
+            &tree.manifest().entries[COMPILER_METADATA_PATH.as_bytes()]
+        else {
+            anyhow::bail!("missing environment descriptor")
+        };
+        assert_eq!(
+            read_compiler_descriptors(tree.open_decoded(blob.id)?)?,
+            roles
+        );
         Ok(())
     }
 }

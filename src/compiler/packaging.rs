@@ -155,6 +155,48 @@ impl NativePackaging {
 }
 
 impl DeferredToolchain {
+    pub(super) fn managed_executable(&self) -> Option<&std::path::Path> {
+        match self {
+            Self::C(toolchain, _) => Some(toolchain.executable()),
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            Self::Rust(toolchain, _) => Some(toolchain.managed_executable()),
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+            Self::Rust(..) => None,
+            Self::DirectDriver(..) => None,
+        }
+    }
+
+    pub(super) fn managed_covers_inputs(
+        &self,
+        environment: &crate::server::shared::installations::ManagedEnvironment,
+    ) -> Result<bool> {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if let Self::Rust(toolchain, _) = self {
+            return toolchain.managed_covers_inputs(environment);
+        }
+        let _ = environment;
+        Ok(true)
+    }
+
+    pub(super) const fn preprocessed_c(&self, opaque: bool) -> bool {
+        matches!(
+            self,
+            Self::C(
+                _,
+                CPackagingPolicy::SourceReplay
+                    | CPackagingPolicy::ExactSourceReplay
+                    | CPackagingPolicy::ProjectedSourceReplay(_)
+            )
+        ) || (!opaque
+            && matches!(
+                self,
+                Self::C(
+                    _,
+                    CPackagingPolicy::Preprocessed | CPackagingPolicy::ProjectedPreprocessed(_)
+                )
+            ))
+    }
+
     pub(super) const fn gnu_driver_arguments(&self) -> bool {
         matches!(self, Self::C(toolchain, _) if toolchain.gnu_driver_arguments())
     }

@@ -1884,6 +1884,11 @@ where
         let executable = cwd.join(executable);
         let memo = Arc::clone(memo);
         if let Some(managed) = super::preparation::blocking(pool, move || {
+            if let Some(environment) = memo.managed_environment()?
+                && let Some(compiler) = environment.compiler(&executable)?
+            {
+                return Ok(Some(compiler));
+            }
             crate::server::shared::installations::compiler_descriptor(&executable, |root| {
                 memo.installation(root)
             })
@@ -2925,6 +2930,18 @@ LLVM version: 6.0",
         };
         assert_eq!(blob.id, ContentId::of(b"gcc"));
         assert!(environment.open_blob(blob.id).is_ok());
+        drop(environment);
+        let environment = crate::server::shared::installations::ManagedEnvironment::select(
+            &mounted,
+            |descriptor| transport.installation(descriptor),
+        )?
+        .context("missing environment")?;
+        let alias = environment
+            .compiler(Path::new("/bin/g++"))?
+            .context("missing C++ role")?;
+        assert!(matches!(alias.driver, D::Gcc { cxx: true, .. }));
+        assert_eq!(alias.digest, ContentId::of(b"gcc"));
+        assert!(environment.file(Path::new("/bin/missing"))?.is_none());
         drop(environment);
         let discovery = CompilerDiscovery {
             native_digests: Some(Arc::default()),

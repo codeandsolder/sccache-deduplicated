@@ -3762,32 +3762,51 @@ where
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        let compiler_shlibs_digests: Cow<'_, [ContentId]> = if let Some(native) = &native {
-            let executable = self.executable.clone();
-            let sysroot = self.sysroot.clone();
-            let directory = cwd.clone();
-            let environment = compiler_execution_environment(
-                &env_vars,
-                &HashSet::new(),
-                &self.parsed_args.crate_name,
-                is_clippy_driver(&executable),
-            );
-            let files = {
-                use crate::server::activity::{IntervalKind, TraceInterval};
-                let _interval = TraceInterval::new(IntervalKind::RustCompilerClosure);
-                super::preparation::blocking(pool, move || {
-                    native_rust_compiler_files(&executable, &sysroot, &directory, &environment)
-                })
-                .await??
+        let managed_generation = native
+            .map(|preparation| preparation.managed_compiler(&self.executable))
+            .transpose()?
+            .flatten();
+        #[cfg(all(
+            feature = "dist-client",
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        let compiler_shlibs_digests: Cow<'_, [ContentId]> =
+            if let Some(generation) = managed_generation {
+                let environment = native
+                    .context("managed Rust environment")?
+                    .managed_environment()?
+                    .context("managed Rust environment")?;
+                let compiler = environment
+                    .compiler(&self.executable)?
+                    .context("managed Rust compiler")?;
+                Cow::Owned(vec![generation, compiler.digest])
+            } else if let Some(native) = &native {
+                let executable = self.executable.clone();
+                let sysroot = self.sysroot.clone();
+                let directory = cwd.clone();
+                let environment = compiler_execution_environment(
+                    &env_vars,
+                    &HashSet::new(),
+                    &self.parsed_args.crate_name,
+                    is_clippy_driver(&executable),
+                );
+                let files = {
+                    use crate::server::activity::{IntervalKind, TraceInterval};
+                    let _interval = TraceInterval::new(IntervalKind::RustCompilerClosure);
+                    super::preparation::blocking(pool, move || {
+                        native_rust_compiler_files(&executable, &sysroot, &directory, &environment)
+                    })
+                    .await??
+                };
+                let digests = native
+                    .hash_compiler_inputs(&files, &self.sysroot, pool)
+                    .await?;
+                crate::server::activity::compiler_libraries(&files, &digests);
+                Cow::Owned(digests)
+            } else {
+                Cow::Borrowed(self.compiler_shlibs_digests.as_slice())
             };
-            let digests = native
-                .hash_compiler_inputs(&files, &self.sysroot, pool)
-                .await?;
-            crate::server::activity::compiler_libraries(&files, &digests);
-            Cow::Owned(digests)
-        } else {
-            Cow::Borrowed(self.compiler_shlibs_digests.as_slice())
-        };
         #[cfg(not(all(
             feature = "dist-client",
             target_os = "linux",
@@ -4155,6 +4174,14 @@ where
         if native_discovery && let Some(paths) = canonical_paths.as_mut() {
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             paths.register_compiler_alias(&self.executable);
+            #[cfg(all(
+                feature = "dist-client",
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            if managed_generation.is_some() {
+                paths.preserve_toolchain_placement();
+            }
             if native_coverage_enabled(&effective_arguments) {
                 paths.preserve_coverage_source_roots();
             } else {
@@ -7307,6 +7334,32 @@ fn test_native_toolchain_contains_only_required_installed_targets() -> Result<()
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 impl RustToolchainPackager {
+    pub(super) fn managed_executable(&self) -> &Path {
+        &self.runtime.executable
+    }
+
+    pub(super) fn managed_covers_inputs(
+        &self,
+        environment: &crate::server::shared::installations::ManagedEnvironment,
+    ) -> Result<bool> {
+        use std::os::unix::ffi::OsStrExt;
+        let tree = environment.tree()?;
+        for dependency in self.dlltool_files.iter().chain(&self.declared_inputs) {
+            let Ok(path) = dependency.strip_prefix("/") else {
+                return Ok(false);
+            };
+            if !tree
+                .manifest()
+                .entries
+                .contains_key(path.as_os_str().as_bytes())
+                && environment.file(dependency)?.is_none()
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     pub(super) fn package_builder(
         self,
         scope: RustToolchainScope,
