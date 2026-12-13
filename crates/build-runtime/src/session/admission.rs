@@ -30,7 +30,33 @@ struct Claim {
     session_slots: Arc<Semaphore>,
 }
 
+// Keep cancellation and ownership in one value: dropping the awaiting
+// operation releases the claim, even when its reply is never observed.
+struct AdmissionAttempt {
+    claim: Claim,
+    cancelled: oneshot::Receiver<()>,
+}
+
+impl AdmissionAttempt {
+    async fn run<T>(self, operation: impl AsyncFnOnce(&Claim) -> Result<T>) -> Result<T> {
+        let Self { claim, cancelled } = self;
+        tokio::select! {
+            biased;
+            _ = cancelled => Err(NativeLeaseRejected::Expired.into()),
+            result = Box::pin(operation(&claim)) => result,
+        }
+    }
+}
+
 impl Claim {
+    fn ensure_active(state: &super::Session) -> Result<()> {
+        ensure!(
+            matches!(state.phase, Phase::Admitting(Some(_))) && state.expires > Instant::now(),
+            NativeLeaseRejected::Expired
+        );
+        Ok(())
+    }
+
     fn publish(
         &self,
         phase: Phase,
@@ -38,10 +64,7 @@ impl Claim {
         recompute_identity: Option<ContentId>,
     ) -> Result<()> {
         let mut state = NativeSessions::lock(&self.session)?;
-        ensure!(
-            matches!(state.phase, Phase::Admitting(Some(_))) && state.expires > Instant::now(),
-            NativeLeaseRejected::Expired
-        );
+        Self::ensure_active(&state)?;
         // Admission waiters must not exhaust the slots needed by an admitted
         // producer and its transfers. Promote atomically, retaining the
         // reservation if active capacity is temporarily unavailable.
@@ -60,10 +83,7 @@ impl Claim {
     }
     fn observe(&self, observation: crate::FlightObservation) -> Result<()> {
         let mut state = NativeSessions::lock(&self.session)?;
-        ensure!(
-            matches!(state.phase, Phase::Admitting(Some(_))) && state.expires > Instant::now(),
-            NativeLeaseRejected::Expired
-        );
+        Self::ensure_active(&state)?;
         state.admission_wait = Some(observation);
         drop(state);
         Ok(())
@@ -114,21 +134,7 @@ impl NativeSessions {
     /// # Errors
     /// The ticket belongs to another peer, publication has begun, or state is unavailable.
     pub fn cancel_admission(&self, ticket: Ticket, owner: crate::PeerId) -> Result<()> {
-        match self.close_checked(ticket, |state| {
-            ensure!(
-                state.admission_owner == Some(owner),
-                NativeLeaseRejected::Unauthorized
-            );
-            Ok(true)
-        }) {
-            Err(error)
-                if error.downcast_ref::<NativeLeaseRejected>()
-                    == Some(&NativeLeaseRejected::Expired) =>
-            {
-                Ok(())
-            }
-            result => result.map(|_| ()),
-        }
+        self.release_admission(ticket, owner, false).map(|_| ())
     }
 
     /// Release a reservation whose reliable open reply was abandoned. Once
@@ -137,12 +143,22 @@ impl NativeSessions {
     /// # Errors
     /// A different owner supplied this ticket or session state is unavailable.
     pub fn abandon_admission(&self, ticket: Ticket, owner: crate::PeerId) -> Result<bool> {
+        self.release_admission(ticket, owner, true)
+    }
+
+    fn release_admission(
+        &self,
+        ticket: Ticket,
+        owner: crate::PeerId,
+        only_unclaimed: bool,
+    ) -> Result<bool> {
         match self.close_checked(ticket, |state| {
             ensure!(
                 state.admission_owner == Some(owner),
                 NativeLeaseRejected::Unauthorized
             );
-            Ok(!state.admission_claimed && matches!(state.phase, Phase::Admitting(None)))
+            Ok(!only_unclaimed
+                || !state.admission_claimed && matches!(state.phase, Phase::Admitting(None)))
         }) {
             Err(error)
                 if error.downcast_ref::<NativeLeaseRejected>()
@@ -159,7 +175,7 @@ impl NativeSessions {
         ticket: Ticket,
         owner: crate::PeerId,
         generation: Option<Ticket>,
-    ) -> Result<(Claim, oneshot::Receiver<()>)> {
+    ) -> Result<AdmissionAttempt> {
         let session = self.get(ticket)?;
         let (sender, cancelled) = oneshot::channel();
         {
@@ -189,15 +205,15 @@ impl NativeSessions {
             }
             state.expires = self.deadline();
         }
-        Ok((
-            Claim {
+        Ok(AdmissionAttempt {
+            claim: Claim {
                 session,
                 ticket,
                 idle_timeout: self.limits.idle_timeout,
                 session_slots: Arc::clone(&self.session_slots),
             },
             cancelled,
-        ))
+        })
     }
 
     /// Admit an action using the caller's existing reservation. Nonterminal
@@ -213,12 +229,13 @@ impl NativeSessions {
         mode: ActionMode,
         declared: BTreeMap<TreeId, TreeManifest>,
     ) -> Result<AdmissionDecision> {
-        let (claim, cancelled) = self.claim_admission(ticket, owner, None)?;
-        let result = tokio::select! {
-            biased;
-            _ = cancelled => Err(NativeLeaseRejected::Expired.into()),
-            result = Box::pin(self.admit_inner(&claim, trace, request, mode, declared)) => result,
-        };
+        let result = self
+            .claim_admission(ticket, owner, None)?
+            .run(async |claim| {
+                self.admit_inner(claim, trace, request, mode, declared)
+                    .await
+            })
+            .await;
         self.admission_counters
             .record(result.as_ref().map(AdmissionDecision::reason));
         result
@@ -235,16 +252,12 @@ impl NativeSessions {
         owner: crate::PeerId,
         watch: crate::wire::AdmissionWatch,
     ) -> Result<()> {
-        let (claim, cancelled) =
-            self.claim_admission(watch.ticket, owner, Some(watch.generation))?;
-        let observation = claim.observation()?;
-        let result = tokio::select! {
-            biased;
-            _ = cancelled => Err(NativeLeaseRejected::Expired.into()),
-            () = observation.released() => Ok(()),
-        };
-        drop(claim);
-        result
+        self.claim_admission(watch.ticket, owner, Some(watch.generation))?
+            .run(async |claim| {
+                claim.observation()?.released().await;
+                Ok(())
+            })
+            .await
     }
 
     async fn admit_inner(
@@ -391,12 +404,12 @@ impl NativeSessions {
             ticket != reservation.comparison.ticket,
             "alternate must own a distinct ticket"
         );
-        let (claim, cancelled) = self.claim_admission(ticket, requester, None)?;
-        tokio::select! {
-            biased;
-            _ = cancelled => Err(NativeLeaseRejected::Expired.into()),
-            result = Box::pin(self.reserve_recompute_inner(&claim, reservation, requester, identity)) => result,
-        }
+        self.claim_admission(ticket, requester, None)?
+            .run(async |claim| {
+                self.reserve_recompute_inner(claim, reservation, requester, identity)
+                    .await
+            })
+            .await
     }
 
     async fn reserve_recompute_inner(

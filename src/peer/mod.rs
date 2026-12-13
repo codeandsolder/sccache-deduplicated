@@ -187,10 +187,7 @@ fn provision_rust_package(
     let (manifest, reused) = if let Some(manifest) =
         runtime.block_on(client.lookup_rust_package(source.identity))?
     {
-        anyhow::ensure!(
-            manifest.source == source,
-            "original package length differs from verified source"
-        );
+        manifest.source.verify(source.identity, Some(source.size))?;
         (manifest, true)
     } else {
         let archive = archive.context("upstream package unavailable; supply --archive")?;
@@ -199,15 +196,23 @@ fn provision_rust_package(
             false,
         )
     };
-    if let Some(path) = manifest_output {
-        sccache_atomic_file::replace(path, sccache_atomic_file::Durability::File, |file| {
-            manifest.write(file.as_file_mut())
-        })?;
-    }
+    write_package_manifest(manifest_output, &manifest)?;
     println!(
         "{}",
         serde_json::to_string_pretty(&package_report(source, &manifest, reused)?)?
     );
+    Ok(())
+}
+
+fn write_package_manifest(
+    output: Option<&Path>,
+    manifest: &sccache::build_runtime::InstallationManifest,
+) -> Result<()> {
+    if let Some(path) = output {
+        sccache_atomic_file::replace(path, sccache_atomic_file::Durability::File, |file| {
+            manifest.write(file.as_file_mut())
+        })?;
+    }
     Ok(())
 }
 
@@ -483,20 +488,14 @@ fn provision_package(
                 "upstream package unavailable; supply --archive or --upstream and --path",
             )?)?;
             let size = archive.metadata()?.len();
-            anyhow::ensure!(
-                expected_size.is_none_or(|expected| expected == size),
-                "original package length differs from supplied size"
-            );
+            let source = PackageSource { identity, size };
+            source.verify(identity, expected_size)?;
             (
-                runtime
-                    .block_on(client.import_package(PackageSource { identity, size }, archive))?,
+                runtime.block_on(client.import_package(source, archive))?,
                 false,
             )
         };
-    anyhow::ensure!(
-        expected_size.is_none_or(|expected| expected == receipt.source.size),
-        "original package length differs from supplied size"
-    );
+    receipt.source.verify(identity, expected_size)?;
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
@@ -524,10 +523,9 @@ fn import_rust_package(
     policy.retain_original = true;
     let store = NativeStore::open(store)?;
     let (package, reused) = if let Some(existing) = store.lookup_package(source.identity, policy)? {
-        anyhow::ensure!(
-            existing.source() == source,
-            "original package length differs from verified source"
-        );
+        existing
+            .source()
+            .verify(source.identity, Some(source.size))?;
         (existing, true)
     } else {
         let archive = archive.context("upstream package unavailable; supply --archive")?;
@@ -548,11 +546,7 @@ fn import_rust_package(
     };
     let before = store.stats()?;
     let manifest = store.publish_rust_installer(&package, policy.directory)?;
-    if let Some(path) = manifest_output {
-        sccache_atomic_file::replace(&path, sccache_atomic_file::Durability::File, |file| {
-            manifest.write(file.as_file_mut())
-        })?;
-    }
+    write_package_manifest(manifest_output.as_deref(), &manifest)?;
     let after = store.stats()?;
     anyhow::ensure!(
         before.logical_bytes == after.logical_bytes && before.blobs == after.blobs,

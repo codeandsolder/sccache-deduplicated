@@ -106,9 +106,8 @@ impl OwnerManifest for RetainedPackage {
     type Id = PackageIdentity;
 
     fn verified_identity(&self) -> Result<(Self::Id, BTreeMap<ContentId, u64>)> {
-        let (id, blobs) = self.manifest.identity_and_blobs()?;
-        ensure!(id == self.receipt.tree, "owner lease package tree mismatch");
-        Ok((self.receipt.source.identity, blobs))
+        let identity = self.receipt.source.identity;
+        Ok((identity, self.verified_blobs(identity)?))
     }
 
     fn object(manifest: Arc<Self>, _id: Self::Id) -> OwnerObject {
