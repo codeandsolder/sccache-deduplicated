@@ -7161,7 +7161,9 @@ impl RustToolchainPackager {
             observe(&path, None);
             let entries = if path == rustlib && path.is_dir() {
                 rustlib_entries_for_target(
-                    &rustlib, &self.host, &self.target,
+                    &rustlib,
+                    &self.host,
+                    &self.target,
                     self.virtual_source_locations && scope == RustToolchainScope::Compiler,
                     |path| observe(path, None),
                 )?
@@ -7199,7 +7201,11 @@ impl RustToolchainPackager {
         }
         #[cfg(not(target_env = "gnu"))]
         let _ = native;
-        Ok((self.package_builder(scope, source_driver)?.into_native_toolchain()?, None))
+        Ok((
+            self.package_builder(scope, source_driver)?
+                .into_native_toolchain()?,
+            None,
+        ))
     }
 }
 

@@ -269,7 +269,8 @@ impl DeferredToolchain {
                 } else {
                     None
                 };
-                let (package, installed) = toolchain.prepare_package(scope, driver.as_deref(), native)?;
+                let (package, installed) =
+                    toolchain.prepare_package(scope, driver.as_deref(), native)?;
                 let source_driver = driver
                     .map(|physical| -> Result<_> {
                         use std::os::unix::ffi::OsStrExt;

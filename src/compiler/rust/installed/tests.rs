@@ -111,8 +111,10 @@ fn installed_rust_tree_reuses_across_private_executors_and_invalidates_changes()
     let mut original = Vec::new();
     for fixture in &fixtures {
         let packager = fixture.packager(HOST);
-        let (cold, _) = packager.memo_libraries(RustToolchainScope::Compiler, &writer, MappedTree::prepare)?;
-        let (warm, _) = packager.memo_libraries(RustToolchainScope::Compiler, &reader, no_capture)?;
+        let (cold, _) =
+            packager.memo_libraries(RustToolchainScope::Compiler, &writer, MappedTree::prepare)?;
+        let (warm, _) =
+            packager.memo_libraries(RustToolchainScope::Compiler, &reader, no_capture)?;
         assert_eq!(cold.id(), warm.id());
         assert_eq!(cold.id(), fresh(&packager)?.id());
         assert_eq!(cold.hardlink_sources(), warm.hardlink_sources());
@@ -139,10 +141,11 @@ fn installed_rust_tree_reuses_across_private_executors_and_invalidates_changes()
     for (fixture, previous) in fixtures.iter().zip(original) {
         let packager = fixture.packager(HOST);
         let captures = AtomicUsize::new(0);
-        let (actual, _) = packager.memo_libraries(RustToolchainScope::Compiler, &reader, |mapping| {
-            captures.fetch_add(1, Ordering::Relaxed);
-            mapping.prepare()
-        })?;
+        let (actual, _) =
+            packager.memo_libraries(RustToolchainScope::Compiler, &reader, |mapping| {
+                captures.fetch_add(1, Ordering::Relaxed);
+                mapping.prepare()
+            })?;
         assert_eq!(captures.load(Ordering::Relaxed), 1);
         assert_ne!(previous, actual.id());
         assert_eq!(actual.id(), fresh(&packager)?.id());
@@ -174,7 +177,11 @@ fn installed_rust_tree_matches_complete_inventory_for_target_and_explicit_aliase
                 packager
             };
             let packager = make();
-            let (installed, files) = packager.memo_libraries(RustToolchainScope::Compiler, &memo, MappedTree::prepare)?;
+            let (installed, files) = packager.memo_libraries(
+                RustToolchainScope::Compiler,
+                &memo,
+                MappedTree::prepare,
+            )?;
             let runtime = packager
                 .runtime_builder(RustToolchainScope::Compiler, None, Some(&files))?
                 .into_native_toolchain()?
@@ -266,7 +273,9 @@ fn installed_rust_tree_real_toolchain_benchmark() -> Result<()> {
         let packager = fixture_rust_toolchain(&sysroot, host, &target, sysroot.join("bin/rustc"));
         let start = Instant::now();
         let (cold, _) =
-            packager.memo_libraries(RustToolchainScope::Compiler, &memo, |mapping| mapping.prepare_with_cache(&cache(), None))?;
+            packager.memo_libraries(RustToolchainScope::Compiler, &memo, |mapping| {
+                mapping.prepare_with_cache(&cache(), None)
+            })?;
         let cold_time = start.elapsed();
         descriptor_count.store(0, Ordering::Relaxed);
         let start = Instant::now();
@@ -282,7 +291,8 @@ fn installed_rust_tree_real_toolchain_benchmark() -> Result<()> {
         let baseline_descriptors = descriptor_count.swap(0, Ordering::Relaxed) / 5;
         let start = Instant::now();
         for _ in 0..20 {
-            let (warm, _) = packager.memo_libraries(RustToolchainScope::Compiler, &memo, no_capture)?;
+            let (warm, _) =
+                packager.memo_libraries(RustToolchainScope::Compiler, &memo, no_capture)?;
             assert_eq!(warm.id(), cold.id());
         }
         let warm = start.elapsed() / 20;
