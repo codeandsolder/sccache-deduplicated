@@ -6927,7 +6927,8 @@ fn native_gcc_module_coordinates(fixture: &DirectCompilerFixture<'_>) -> Result<
         chain.verify_dependencies(&roots[1])?;
         chain.verify_mutation(fixture, &roots, &keys)?;
     }
-    native_gcc_module_literal_coordinates(fixture)
+    native_gcc_module_literal_coordinates(fixture)?;
+    native_gcc_module_failed_codegen(fixture)
 }
 
 #[test]
@@ -7089,7 +7090,7 @@ impl GccModuleChain {
             if self.custom_mapper {
                 fs::write(
                     root.join("mapper"),
-                    "$root ../cache dir\nbase base.gcm\nmath:part part file.gcm\nmath main.gcm\nunused missing.gcm\n",
+                    "$root ../cache dir\nbase base.gcm\nmath:part nested/deep/part file.gcm\nmath main.gcm\nunused missing.gcm\n",
                 )?;
             }
         }
@@ -7099,7 +7100,7 @@ impl GccModuleChain {
     fn cmi(&self, root: &Path, unit: &str) -> PathBuf {
         root.join(match (self.custom_mapper, unit) {
             (true, "base") => "cache dir/base.gcm",
-            (true, "part") => "cache dir/part file.gcm",
+            (true, "part") => "cache dir/nested/deep/part file.gcm",
             (true, _) => "cache dir/main.gcm",
             (false, "base") => "build/gcm.cache/base.gcm",
             (false, "part") => "build/gcm.cache/math-part.gcm",
@@ -7199,7 +7200,10 @@ impl GccModuleChain {
         );
         assert!(fs::read_to_string(root.join("build/base.d"))?.contains("../src/value.h"));
         if self.custom_mapper {
-            assert!(deps.contains("../cache\\ dir/part\\ file.gcm"), "{deps}");
+            assert!(
+                deps.contains("../cache\\ dir/nested/deep/part\\ file.gcm"),
+                "{deps}"
+            );
         } else {
             assert!(deps.contains("gcm.cache/math-part.gcm"), "{deps}");
         }
@@ -7260,6 +7264,28 @@ impl GccModuleChain {
         assert!(String::from_utf8_lossy(&result.stderr).contains("base"));
         Ok(())
     }
+}
+
+/// This source passes GCC's syntax-only AST reader but fails code generation.
+fn native_gcc_module_failed_codegen(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let root = fixture.cwd.join("failed-codegen");
+    fs::create_dir_all(&root)?;
+    fs::write(
+        root.join("broken.cpp"),
+        "export module broken;\nexport int test(int value) { asm volatile (\"\" : : \"i\"(value)); return value; }\n",
+    )?;
+    let result = fixture.run_raw(
+        Path::new("/usr/bin/g++"),
+        &["-std=c++20", "-fmodules-ts", "-c", "-O0", "broken.cpp"],
+        None,
+        |command| {
+            command.current_dir(&root);
+        },
+    )?;
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("constraint"));
+    assert!(!root.join("gcm.cache").exists());
+    Ok(())
 }
 
 fn native_gcc_module_literal_coordinates(fixture: &DirectCompilerFixture<'_>) -> Result<()> {

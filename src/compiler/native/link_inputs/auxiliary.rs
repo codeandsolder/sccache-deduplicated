@@ -25,6 +25,7 @@ pub(in crate::compiler::native) struct AuxiliaryFile {
 pub(in crate::compiler::native) struct AuxiliaryOutputs {
     pub files: BTreeMap<PathBuf, AuxiliaryFile>,
     pub generated_dirs: BTreeSet<PathBuf>,
+    pub create_parent_files: BTreeSet<PathBuf>,
     pub fresh: bool,
 }
 
@@ -59,6 +60,7 @@ impl AuxiliaryOutputs {
             self.declare(path, file);
         }
         self.generated_dirs.extend(other.generated_dirs);
+        self.create_parent_files.extend(other.create_parent_files);
         self.fresh |= other.fresh;
     }
 }

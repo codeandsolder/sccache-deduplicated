@@ -435,6 +435,7 @@ impl InputProvider for LocalInputs<'_> {
 
 enum StagedOutput {
     File(StagedFile),
+    FileWithParents(StagedFile, u32),
     Append(StagedFile, u32),
     Tree(MaterializedTree),
 }
@@ -444,6 +445,9 @@ impl StagedOutput {
         match self {
             Self::File(file) => {
                 file.persist(path)?;
+            }
+            Self::FileWithParents(file, mode) => {
+                file.persist_creating_parents(path, mode)?;
             }
             Self::Append(file, mode) => {
                 use std::os::unix::fs::OpenOptionsExt as _;
@@ -468,7 +472,7 @@ impl StagedOutput {
                     })?;
                 ensure!(
                     destination.metadata()?.is_file(),
-                    "append output destination is not a regular file"
+                    "native output destination is not a regular file"
                 );
                 io::copy(&mut file, &mut destination)?;
             }
@@ -2010,13 +2014,15 @@ pub(super) fn verify_destinations(
             path.is_absolute() && path != Path::new("/dev/null"),
             "invalid native output destination"
         );
-        let parent = path
-            .parent()
-            .context("output parent missing")?
-            .canonicalize()?;
+        let output = &spec.outputs[name];
+        let parent = path.parent().context("output parent missing")?;
+        let parent = if output.kind == OutputKind::FileWithParents {
+            crate::output_staging::resolve_output_parent(parent)?.1
+        } else {
+            parent.canonicalize()?
+        };
         let filename = path.file_name().context("output file name missing")?;
         let path = parent.join(filename);
-        let output = &spec.outputs[name];
         for (other, other_name) in &seen {
             let other_output = &spec.outputs[*other_name];
             let allowed =
@@ -2044,7 +2050,10 @@ pub(super) fn verify_destinations(
                 fs::symlink_metadata(&path)?.is_dir(),
                 "generated files destination must be an existing directory"
             );
-        } else if output.kind == OutputKind::AppendFile {
+        } else if matches!(
+            output.kind,
+            OutputKind::AppendFile | OutputKind::FileWithParents
+        ) {
             match fs::symlink_metadata(&path) {
                 Ok(metadata) => ensure!(
                     metadata.is_file(),
@@ -2383,6 +2392,60 @@ mod result_tests {
         );
         assert!(failed.is_err());
         assert_eq!(fs::read(&path)?, b"priordeltadelta");
+        Ok(())
+    }
+
+    #[test]
+    fn generated_file_parents_are_published_only_after_verified_delivery() -> Result<()> {
+        let (mut spec, input, mut manifest) = fixture()?;
+        spec.outputs.remove("intermediate");
+        manifest.outputs.remove("intermediate");
+        let output = spec.outputs.get_mut("final").context("missing output")?;
+        output.kind = OutputKind::FileWithParents;
+        let root = tempfile::tempdir()?;
+        let root = root.path().canonicalize()?;
+        let repository = root.join("repository");
+        let path = repository.join("nested/artifact");
+        let destinations =
+            verify_destinations(&spec, &BTreeMap::from([("final".into(), path.clone())]))?;
+        let inputs = [input];
+        let inputs = LocalInputs::new(&spec, &inputs)?;
+        assert!(!repository.exists());
+        let failed = fetch_result(
+            &spec,
+            &manifest,
+            &destinations,
+            &inputs,
+            1024,
+            None,
+            |content, sink| copy_verified(&b"wrong"[..], content, sink),
+        );
+        assert!(failed.is_err());
+        assert!(!repository.exists());
+        let staged = fetch_result(
+            &spec,
+            &manifest,
+            &destinations,
+            &inputs,
+            1024,
+            None,
+            |content, sink| copy_verified(&b"final"[..], content, sink),
+        )?;
+        assert!(!repository.exists());
+        staged.install()?;
+        assert_eq!(fs::read(&path)?, b"final");
+        fs::write(repository.join("unrelated"), b"keep")?;
+        fetch_result(
+            &spec,
+            &manifest,
+            &destinations,
+            &inputs,
+            1024,
+            None,
+            |content, sink| copy_verified(&b"final"[..], content, sink),
+        )?
+        .install()?;
+        assert_eq!(fs::read(repository.join("unrelated"))?, b"keep");
         Ok(())
     }
 

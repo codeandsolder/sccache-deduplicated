@@ -637,6 +637,12 @@ pub trait Compilation: Send {
         std::collections::BTreeSet::new()
     }
 
+    /// Compiler-selected file outputs that may create parent directories.
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn native_create_parent_files(&self) -> std::collections::BTreeSet<PathBuf> {
+        std::collections::BTreeSet::new()
+    }
+
     /// Directories in which the compiler produces dynamically named files.
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_generated_file_directories(&self) -> Vec<PathBuf> {

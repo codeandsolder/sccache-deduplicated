@@ -13,6 +13,35 @@ use std::{
 };
 use tempfile::TempDir;
 
+/// Resolve an output parent without creating anything. Preserve the existing
+/// kernel-resolved prefix and append only normal, absent path components.
+pub(crate) fn resolve_output_parent(parent: &Path) -> Result<(&Path, PathBuf)> {
+    ensure!(parent.is_absolute(), "output parent is not absolute");
+    let mut existing = parent;
+    let mut missing = Vec::new();
+    loop {
+        match fs::symlink_metadata(existing) {
+            Ok(_) => {
+                let mut resolved = existing.canonicalize()?;
+                ensure!(resolved.is_dir(), "output parent is not a directory");
+                resolved.extend(missing.into_iter().rev());
+                return Ok((existing, resolved));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(
+                    existing
+                        .file_name()
+                        .context("missing output parent component")?,
+                );
+                existing = existing
+                    .parent()
+                    .context("missing existing output ancestor")?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Inode {
     device: u64,
@@ -179,6 +208,42 @@ impl StagedFile {
     }
 
     pub(super) fn persist(self, destination: &Path) -> Result<()> {
+        self.persist_at(CWD, destination)
+    }
+
+    /// The verified result may create compiler-selected directories, but
+    /// only at publication and without following substituted symlinks.
+    pub(super) fn persist_creating_parents(self, destination: &Path, mode: u32) -> Result<()> {
+        use rustix::{fs::mkdirat, io::Errno};
+        use std::path::Component;
+        let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let parent = destination
+            .parent()
+            .context("missing generated output parent")?;
+        let mut current = open("/", flags, Mode::empty())?;
+        for component in parent.strip_prefix("/")?.components() {
+            let Component::Normal(name) = component else {
+                anyhow::bail!("noncanonical generated output parent");
+            };
+            current = match openat(&current, name, flags, Mode::empty()) {
+                Ok(directory) => directory,
+                Err(Errno::NOENT) => {
+                    match mkdirat(&current, name, Mode::from_bits_truncate(mode)) {
+                        Ok(()) | Err(Errno::EXIST) => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                    openat(&current, name, flags, Mode::empty())?
+                }
+                Err(error) => return Err(error.into()),
+            };
+        }
+        let name = destination
+            .file_name()
+            .context("missing generated output filename")?;
+        self.persist_at(current, Path::new(name))
+    }
+
+    fn persist_at(self, directory: impl std::os::fd::AsFd, destination: &Path) -> Result<()> {
         let root = self.directory.open()?;
         // O_PATH also permits publishing a mode-000 output without reopening
         // its data. A symlink descriptor fails the regular-file check.
@@ -189,7 +254,7 @@ impl StagedFile {
             Mode::empty(),
         )?);
         self.verify(&file)?;
-        renameat(&root, self.name.as_str(), CWD, destination)?;
+        renameat(&root, self.name.as_str(), directory, destination)?;
         Ok(())
     }
 }
@@ -248,6 +313,26 @@ mod tests {
         drop(child.stdin.take());
         ensure!(child.wait()?.success(), "unrelated child failed");
         result
+    }
+
+    #[test]
+    fn generated_file_publication_does_not_follow_substituted_parent() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut directories = StageDirectories::default();
+        let root = temp.path().canonicalize()?;
+        let (staged, mut writer) = directories.create(&root)?;
+        writer.write_all(b"verified")?;
+        drop(writer);
+        let unrelated = root.join("unrelated");
+        fs::create_dir(&unrelated)?;
+        std::os::unix::fs::symlink(&unrelated, root.join("repository"))?;
+        assert!(
+            staged
+                .persist_creating_parents(&root.join("repository/artifact"), 0o755)
+                .is_err()
+        );
+        assert!(!unrelated.join("artifact").exists());
+        Ok(())
     }
 
     #[test]

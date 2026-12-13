@@ -32,7 +32,6 @@ pub(super) struct CompileGraph {
     pub tools: BTreeSet<PathBuf>,
     pub directories: BTreeSet<PathBuf>,
     pub source_probe: Option<SourceProbe>,
-    module_outputs: BTreeSet<PathBuf>,
 }
 
 fn gcc_frontend(program: &Path) -> bool {
@@ -597,19 +596,6 @@ impl CompileGraph {
         Ok(())
     }
 
-    fn prepare_module_output_directories(&mut self) -> Result<()> {
-        // The mapper creates its repository lazily, unlike an explicit
-        // -o parent. Prepare only compiler-selected CMI destinations after
-        // the complete metadata reader has succeeded. Include their parent
-        // directory consistently whether or not a previous CMI existed.
-        for path in &self.module_outputs {
-            let parent = path.parent().context("missing GCC CMI parent")?;
-            std::fs::create_dir_all(parent)?;
-            self.directories.insert(parent.to_owned());
-        }
-        Ok(())
-    }
-
     pub(super) fn discover(
         driver: &Path,
         stages: &[(PathBuf, Vec<OsString>)],
@@ -715,7 +701,6 @@ impl CompileGraph {
                 }
             }
         }
-        graph.prepare_module_output_directories()?;
         add_assembler_sources(cwd, stages, &mut graph, stdin)?;
         let null_input = graph.inputs.remove(Path::new("/dev/null"));
         graph.inputs.retain(|path| !graph.generated.contains(path));

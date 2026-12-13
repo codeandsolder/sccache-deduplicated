@@ -1142,6 +1142,42 @@ impl InputTreePaths {
         self.resolve_mapped(path)
     }
 
+    /// Preserve real prefix traversal, without turning a generated output
+    /// directory into an input merely because a previous build created it.
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn generated_output_parent(&mut self, path: &Path, cwd: &Path) -> Result<String> {
+        use crate::build_runtime::lexical_path;
+        let (existing, resolved) = crate::output_staging::resolve_output_parent(path)?;
+        let existing_resolved = existing.canonicalize()?;
+        if existing_resolved != lexical_path(existing) {
+            // Preserve a caller-provided symlink and its existing target.
+            // Projected module actions qualify only nonaliased parents.
+            self.directory(existing)?;
+        } else {
+            // Select a stable writable anchor independent of the presence
+            // of intermediate generated directories. Actual observed
+            // directories are separately captured by the input discovery.
+            let common = cwd
+                .ancestors()
+                .find(|ancestor| existing_resolved.starts_with(ancestor))
+                .context("missing generated output anchor")?;
+            let anchor = if common == Path::new("/") {
+                existing_resolved.components().take(2).collect::<PathBuf>()
+            } else {
+                common.to_owned()
+            };
+            self.directory(&anchor)?;
+            if self.layout.has_root_mapping(path) {
+                let logical = self.tree_path(path)?;
+                return self.normalize_logical_path(logical);
+            }
+            // Resolve existing lexical traversal and record any directories
+            // that must be entered before a parent step.
+            self.physical.resolve(existing)?;
+        }
+        self.tree_path(&resolved)
+    }
+
     pub(crate) fn directory(&mut self, path: &Path) -> Result<String> {
         #[cfg(unix)]
         if !self.layout.has_root_mapping(path) {

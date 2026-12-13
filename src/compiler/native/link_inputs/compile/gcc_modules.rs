@@ -191,7 +191,7 @@ impl<'a> ModuleAction<'a> {
                         }),
                     "GCC module action reads its own CMI output"
                 );
-                graph.module_outputs.insert(path.clone());
+                graph.auxiliary.create_parent_files.insert(path.clone());
                 graph.generated.insert(path.clone());
                 graph.outputs.insert(path);
             }

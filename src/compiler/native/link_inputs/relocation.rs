@@ -538,6 +538,17 @@ fn collision_free(
                 && !driver.compilation.inputs.contains(path)
         })
         || closure.outputs.keys().any(|path| !safe_output_parent(path))
+        || driver
+            .compilation
+            .auxiliary
+            .create_parent_files
+            .iter()
+            .any(|path| {
+                path.parent().is_none_or(|parent| {
+                    crate::output_staging::resolve_output_parent(parent)
+                        .map_or(true, |(_, resolved)| resolved != lexical_path(parent))
+                })
+            })
     {
         debug!(
             "link relocation rejected: path collision under {}; absolute={absolute:?}; opened={:?}; outputs={:?}",

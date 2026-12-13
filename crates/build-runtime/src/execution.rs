@@ -349,7 +349,7 @@ impl OutputLocation {
     }
 
     fn observe_file(&mut self, kind: OutputKind, caller_input: bool) -> Result<()> {
-        if kind == OutputKind::File
+        if kind.is_regular_file()
             && let Some(file) = self.open(kind, false)?
         {
             let stat = rustix::fs::fstat(&file)?;
@@ -2734,7 +2734,7 @@ impl Capture {
                 continue;
             };
             let artifact = match output.kind {
-                OutputKind::File | OutputKind::AppendFile => {
+                OutputKind::File | OutputKind::FileWithParents | OutputKind::AppendFile => {
                     let mode = Some(file.metadata()?.mode() & 0o777);
                     let normalize =
                         output.kind == OutputKind::File && spec.normalize_incremental_archives();
