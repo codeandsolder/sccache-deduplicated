@@ -224,9 +224,24 @@ pub enum OutputKind {
     /// A compiler-produced byte delta to append to the caller's existing
     /// regular file. The previous caller contents are not compilation inputs.
     AppendFile,
+    /// A compiler-selected regular file whose parent directories may be
+    /// created during execution and successful result publication.
+    FileWithParents,
 }
 
 impl OutputKind {
+    #[must_use = "regular replacement semantics depend on the file contract"]
+    pub const fn is_regular_file(self) -> bool {
+        matches!(self, Self::File | Self::FileWithParents)
+    }
+
+    const fn artifact_kind(self) -> Self {
+        match self {
+            Self::FileWithParents => Self::File,
+            other => other,
+        }
+    }
+
     #[must_use = "directory outputs must be captured using directory descriptors"]
     pub const fn is_tree(self) -> bool {
         matches!(
@@ -449,7 +464,7 @@ impl ResultManifest {
         );
         for (name, artifact) in &self.outputs {
             ensure!(
-                expected(name) == Some(artifact.kind()),
+                expected(name).map(OutputKind::artifact_kind) == Some(artifact.kind()),
                 "unexpected output name or kind"
             );
         }

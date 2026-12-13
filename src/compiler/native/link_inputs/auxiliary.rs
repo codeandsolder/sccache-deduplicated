@@ -25,6 +25,7 @@ pub(in crate::compiler::native) struct AuxiliaryFile {
 pub(in crate::compiler::native) struct AuxiliaryOutputs {
     pub files: BTreeMap<PathBuf, AuxiliaryFile>,
     pub generated_dirs: BTreeSet<PathBuf>,
+    pub create_parent_files: BTreeSet<PathBuf>,
     pub fresh: bool,
 }
 
@@ -54,11 +55,20 @@ impl AuxiliaryOutputs {
             })
             .or_insert(file);
     }
+    pub fn append_files(&self) -> BTreeSet<PathBuf> {
+        self.files
+            .iter()
+            .filter(|(_, file)| file.append)
+            .map(|(path, _)| path.clone())
+            .collect()
+    }
+
     pub fn merge(&mut self, other: Self) {
         for (path, file) in other.files {
             self.declare(path, file);
         }
         self.generated_dirs.extend(other.generated_dirs);
+        self.create_parent_files.extend(other.create_parent_files);
         self.fresh |= other.fresh;
     }
 }

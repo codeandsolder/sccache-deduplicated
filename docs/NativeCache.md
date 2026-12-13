@@ -931,6 +931,14 @@ protocol contract. Relative source and module coordinates may share the
 qualified source namespace only when both the ordinary source filename
 proof and the restricted AST reader reproduce their respective observations.
 Literal serialized source coordinates retain physical execution identity.
+Compiler-selected CMI files carry an explicit parent-creation contract:
+exact execution preserves observed directory topology and permits GCC to
+create missing parents inside the worker's writable ancestor. Projected
+execution uses stable repository directories qualified by preprocessing and
+the actual AST reader, including diagnostic silence. The caller
+does not create directories during discovery or result verification.
+Publication creates missing parents only after all selected bytes have
+been verified, without replacing the repository or unrelated modules.
 
 GCC driver links include the selected LTO wrapper and its deferred LTRANS
 compiler and assembler runtime when the linker can claim IR inputs, including

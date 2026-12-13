@@ -295,7 +295,10 @@ impl Destinations {
             installed: Mutex::default(),
         };
         for (name, path) in destinations {
-            if spec.outputs[&name].kind == OutputKind::AppendFile || delivery.requires_eager(&name)
+            if matches!(
+                spec.outputs[&name].kind,
+                OutputKind::AppendFile | OutputKind::FileWithParents
+            ) || delivery.requires_eager(&name)
             {
                 result.eager.insert(name, path);
                 continue;

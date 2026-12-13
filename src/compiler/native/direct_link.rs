@@ -81,6 +81,7 @@ struct LinkCompilation {
     outputs: Vec<FileObjectSource>,
     generated_dirs: BTreeSet<PathBuf>,
     append_files: BTreeSet<PathBuf>,
+    create_parent_files: BTreeSet<PathBuf>,
     fresh: bool,
     links: bool,
     relative_root: Option<PathBuf>,
@@ -170,12 +171,7 @@ impl LinkCompilation {
             },
             arguments,
         ) = inputs.prepare_direct(&capture, stdin.as_deref(), native)?;
-        let append_files = outputs
-            .files
-            .iter()
-            .filter(|(_, file)| file.append)
-            .map(|(path, _)| path.clone())
-            .collect();
+        let append_files = outputs.append_files();
         let files = outputs
             .files
             .into_iter()
@@ -197,6 +193,7 @@ impl LinkCompilation {
             inputs,
             outputs: files,
             generated_dirs: outputs.generated_dirs,
+            create_parent_files: outputs.create_parent_files,
             append_files,
             fresh: outputs.fresh,
             links,
@@ -307,6 +304,10 @@ impl Compilation for LinkCompilation {
 
     fn native_append_files(&self) -> BTreeSet<PathBuf> {
         self.append_files.clone()
+    }
+
+    fn native_create_parent_files(&self) -> BTreeSet<PathBuf> {
+        self.create_parent_files.clone()
     }
 
     fn native_generated_file_directories(&self) -> Vec<PathBuf> {

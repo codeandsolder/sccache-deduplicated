@@ -63,6 +63,11 @@ impl CompilerInputs {
         self.paths.directory(path)
     }
 
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    pub(crate) fn generated_output_parent(&mut self, path: &Path, cwd: &Path) -> Result<String> {
+        self.paths.generated_output_parent(path, cwd)
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn compiler_projected_directory(&mut self, path: &Path) -> Result<()> {
         let logical = crate::build_runtime::BuildPath::new(self.directory(path)?.into_bytes())?;

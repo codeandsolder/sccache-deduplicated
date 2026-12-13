@@ -269,7 +269,7 @@ impl<'a> ManifestNamespace<'a> {
             if let Some(entry) = overlay.or_else(|| tree.entries.get(&suffix[1..])) {
                 ensure!(
                     spec.compiler_result.is_none()
-                        && output.kind == crate::OutputKind::File
+                        && output.kind.is_regular_file()
                         && matches!(entry, TreeEntry::File { .. }),
                     "existing file output is not a regular replacement input"
                 );
@@ -278,6 +278,12 @@ impl<'a> ManifestNamespace<'a> {
             let object = self.object_at(&parent)?;
             if object.is_some_and(ManifestObject::is_directory) {
                 writable.insert(parent);
+                continue;
+            }
+            if output.kind == crate::OutputKind::FileWithParents && object.is_none() {
+                let mount = self.location(&parent).1;
+                let ancestor = self.generated_file_ancestor(&parent, mount)?;
+                writable.insert(ancestor);
                 continue;
             }
             // A generated tree's writable backing also covers descendants
@@ -306,6 +312,28 @@ impl<'a> ManifestNamespace<'a> {
             }
         }
         Ok(result)
+    }
+
+    fn generated_file_ancestor(&self, path: &BuildPath, mount: usize) -> Result<BuildPath> {
+        let mut ancestor = path.clone();
+        loop {
+            ensure!(
+                self.location(&ancestor).1 == mount,
+                "generated output parent crosses an input mount"
+            );
+            if let Some(object) = self.object_at(&ancestor)? {
+                ensure!(
+                    object.is_directory(),
+                    "generated output parent is not a directory"
+                );
+                ensure!(
+                    ancestor.as_bytes() != b"/",
+                    "generated output cannot make the root writable"
+                );
+                return Ok(ancestor);
+            }
+            ancestor = parent(&ancestor)?;
+        }
     }
 
     /// Include private writable and incremental mounts in replay geometry.

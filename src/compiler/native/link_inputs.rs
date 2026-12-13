@@ -1638,8 +1638,9 @@ fn finish_driver_mapping(
     let candidate = inputs
         .with_root_mapping(root.clone(), PathBuf::from(relocation::LOGICAL_ROOT))
         .and_then(pkg::ToolchainPackageBuilder::into_native_mapping)
-        .and_then(|candidate| {
+        .and_then(|mut candidate| {
             let verified = if let Some(projected) = &compound {
+                projected.prepare_generated_parents(&mut candidate)?;
                 Some(projected.verify(
                     &candidate,
                     tools,

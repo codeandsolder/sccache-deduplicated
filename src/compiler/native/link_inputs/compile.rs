@@ -32,7 +32,6 @@ pub(super) struct CompileGraph {
     pub tools: BTreeSet<PathBuf>,
     pub directories: BTreeSet<PathBuf>,
     pub source_probe: Option<SourceProbe>,
-    module_outputs: BTreeSet<PathBuf>,
 }
 
 fn gcc_frontend(program: &Path) -> bool {
@@ -597,15 +596,25 @@ impl CompileGraph {
         Ok(())
     }
 
-    fn prepare_module_output_directories(&mut self) -> Result<()> {
-        // The mapper creates its repository lazily, unlike an explicit
-        // -o parent. Prepare only compiler-selected CMI destinations after
-        // the complete metadata reader has succeeded. Include their parent
-        // directory consistently whether or not a previous CMI existed.
-        for path in &self.module_outputs {
-            let parent = path.parent().context("missing GCC CMI parent")?;
-            std::fs::create_dir_all(parent)?;
-            self.directories.insert(parent.to_owned());
+    fn record_module_query(
+        &mut self,
+        modules: &gcc_modules::ModuleAction<'_>,
+        query: Vec<OsString>,
+        result: std::process::Output,
+        cwd: &Path,
+        opened_files: &BTreeSet<PathBuf>,
+    ) -> Result<()> {
+        let coordinates = modules.record(&result.stdout, cwd, opened_files, self)?;
+        if !result.stderr.is_empty() {
+            self.source_probe = None;
+        }
+        if let Some(probe) = self.source_probe.as_mut() {
+            probe.record_module_query(
+                query,
+                result.stdout,
+                coordinates,
+                &self.auxiliary.create_parent_files,
+            );
         }
         Ok(())
     }
@@ -701,11 +710,13 @@ impl CompileGraph {
                     "compound dependency discovery produced no dependency rule"
                 );
                 if let Some(modules) = &modules {
-                    let coordinates =
-                        modules.record(&result.stdout, cwd, &observed.opened_files, &mut graph)?;
-                    if let Some(probe) = graph.source_probe.as_mut() {
-                        probe.record_module_query(query, result.stdout, coordinates);
-                    }
+                    graph.record_module_query(
+                        modules,
+                        query,
+                        result,
+                        cwd,
+                        &observed.opened_files,
+                    )?;
                 } else {
                     graph.inputs.extend(
                         make_dependencies(&result.stdout)?
@@ -715,7 +726,6 @@ impl CompileGraph {
                 }
             }
         }
-        graph.prepare_module_output_directories()?;
         add_assembler_sources(cwd, stages, &mut graph, stdin)?;
         let null_input = graph.inputs.remove(Path::new("/dev/null"));
         graph.inputs.retain(|path| !graph.generated.contains(path));

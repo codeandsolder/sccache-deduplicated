@@ -5,7 +5,7 @@ use super::{
 };
 use crate::build_runtime::{
     Artifact, BlobDestinationError, BlobEncoding, BlobRef, ContentId, ExecutionSpec, OpenedBlob,
-    ResultManifest, TreeEntry, transfer_native_blob,
+    OutputKind, ResultManifest, TreeEntry, transfer_native_blob,
 };
 use crate::server::activity::{IntervalKind, TraceInterval};
 use anyhow::{Context, Result, bail, ensure};
@@ -77,7 +77,7 @@ struct PendingBlob {
 }
 
 enum PendingOutput<'a> {
-    File(StagedFile, Option<u32>),
+    File(StagedFile, Option<u32>, Option<u32>),
     Append(StagedFile, u32),
     Tree(crate::build_runtime::TreeStaging<'a>),
 }
@@ -85,19 +85,22 @@ enum PendingOutput<'a> {
 impl PendingOutput<'_> {
     fn file(&self) -> Result<ProtectedFile> {
         match self {
-            Self::File(file, _) | Self::Append(file, _) => file.open(),
+            Self::File(file, ..) | Self::Append(file, _) => file.open(),
             Self::Tree(_) => bail!("a tree cannot be opened as an output file"),
         }
     }
 
     fn finish(self) -> Result<StagedOutput> {
         Ok(match self {
-            Self::File(file, mode) => {
+            Self::File(file, mode, parent_mode) => {
                 if let Some(mode) = mode {
                     file.open()?
                         .set_permissions(fs::Permissions::from_mode(mode))?;
                 }
-                StagedOutput::File(file)
+                match parent_mode {
+                    Some(mode) => StagedOutput::FileWithParents(file, mode),
+                    None => StagedOutput::File(file),
+                }
             }
             Self::Append(file, mode) => StagedOutput::Append(file, mode),
             Self::Tree(tree) => StagedOutput::Tree(tree.finish(&mut || Ok(()))?),
@@ -148,6 +151,7 @@ struct GcovStaging {
 
 impl<'a> ResultPlan<'a> {
     fn new(
+        spec: &ExecutionSpec,
         manifest: &'a ResultManifest,
         destinations: &BTreeMap<String, PathBuf>,
         umask: Option<u32>,
@@ -176,11 +180,27 @@ impl<'a> ResultPlan<'a> {
             let parent = path.parent().context("native output has no parent")?;
             match artifact {
                 Artifact::File { blob, mode } => {
-                    let (file, _) = plan.directories.create(parent)?;
+                    let (stage_parent, parent_mode) =
+                        if spec.outputs[name].kind == OutputKind::FileWithParents {
+                            let (existing, resolved) =
+                                crate::output_staging::resolve_output_parent(parent)?;
+                            ensure!(
+                                resolved == parent,
+                                "generated output parent changed after verification"
+                            );
+                            (existing, Some(delivery_mode(0o777, umask)))
+                        } else {
+                            (parent, None)
+                        };
+                    let (file, _) = plan.directories.create(stage_parent)?;
                     plan.file(
                         *blob,
                         path,
-                        PendingOutput::File(file, mode.map(|mode| delivery_mode(mode, umask))),
+                        PendingOutput::File(
+                            file,
+                            mode.map(|mode| delivery_mode(mode, umask)),
+                            parent_mode,
+                        ),
                     );
                 }
                 Artifact::AppendFile { blob, mode } => {
@@ -201,7 +221,11 @@ impl<'a> ResultPlan<'a> {
                         plan.file(
                             *blob,
                             &destination,
-                            PendingOutput::File(file, Some(delivery_mode(metadata.mode, umask))),
+                            PendingOutput::File(
+                                file,
+                                Some(delivery_mode(metadata.mode, umask)),
+                                None,
+                            ),
                         );
                     }
                 }
@@ -543,7 +567,7 @@ pub(in crate::dist::native) fn prepare_result<'a>(
     let _interval = TraceInterval::new(IntervalKind::ResultLocalStage);
     let selected = destinations.keys().cloned().collect();
     let declared = validate_manifest(spec, manifest, max_result_bytes, Some(&selected))?;
-    let mut plan = ResultPlan::new(manifest, destinations, delivery_umask)?;
+    let mut plan = ResultPlan::new(spec, manifest, destinations, delivery_umask)?;
     match delivery {
         ArtifactDelivery::Exact => {}
         ArtifactDelivery::SplitDwarf => {

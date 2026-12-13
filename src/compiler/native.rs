@@ -1386,7 +1386,7 @@ impl NativeOutput {
         matches!(self.source.to_str(), Some("/dev/null" | "/dev/stdout"))
     }
 
-    fn remote_path(&self, layout: &mut pkg::CompilerInputs) -> Result<BuildPath> {
+    fn remote_path(&self, layout: &mut pkg::CompilerInputs, cwd: &Path) -> Result<BuildPath> {
         // Canonical relocatable artifacts are ordinary files on the worker;
         // the caller may select discard or stdout delivery instead.
         if self.is_stream() {
@@ -1417,7 +1417,12 @@ impl NativeOutput {
                 .source
                 .file_name()
                 .context("native output name missing")?;
-            Path::new(&layout.directory(parent)?).join(name)
+            let parent = if self.kind == OutputKind::FileWithParents {
+                layout.generated_output_parent(parent, cwd)?
+            } else {
+                layout.directory(parent)?
+            };
+            Path::new(&parent).join(name)
         };
         BuildPath::new(path.as_os_str().as_bytes().to_vec())
     }
@@ -2943,7 +2948,7 @@ impl CompilerPlan {
             destinations,
             private_roots,
             mut scratch,
-        } = prepare_output_layout(outputs, &scratch_directories, &mut layout)?;
+        } = prepare_output_layout(outputs, &scratch_directories, &mut layout, cwd)?;
         let observes_runtime = packagers.observes_runtime();
         let (inputs, toolchain) = packagers.discover_inputs()?;
         let gnu_driver_arguments = toolchain.gnu_driver_arguments();
@@ -3149,6 +3154,7 @@ fn prepare_output_layout(
     outputs: Vec<NativeOutput>,
     scratch_directories: &[PathBuf],
     layout: &mut pkg::CompilerInputs,
+    cwd: &Path,
 ) -> Result<PreparedOutputLayout> {
     let scratch = scratch_directories
         .iter()
@@ -3159,7 +3165,7 @@ fn prepare_output_layout(
     let mut private_roots = BTreeSet::new();
     for output in outputs {
         private_roots.extend(output.private_directory.iter().cloned());
-        let path = output.remote_path(layout)?;
+        let path = output.remote_path(layout, cwd)?;
         ensure!(
             paths
                 .insert(
@@ -3531,6 +3537,7 @@ fn prepare_dispatch(
         .collect::<Vec<_>>();
     let generated_directories = compilation.native_generated_file_directories();
     let append_files = compilation.native_append_files();
+    let create_parent_files = compilation.native_create_parent_files();
     let rust_link = compilation.native_link_layout();
     if let Some(layout) = rust_link.filter(|layout| !layout.split_codegen) {
         *split = Some(RustLinkExecution::Whole(rust_link_inputs(
@@ -3577,6 +3584,8 @@ fn prepare_dispatch(
             let mut output = NativeOutput::file(cwd, output);
             if append_files.contains(&output.source) {
                 output.kind = OutputKind::AppendFile;
+            } else if create_parent_files.contains(&output.source) {
+                output.kind = OutputKind::FileWithParents;
             }
             // Exact commands keep the actual sandbox device operands. Their
             // stdout is captured by the executor, and null has no artifact.
