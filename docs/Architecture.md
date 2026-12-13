@@ -8,8 +8,8 @@ Compiler jobs never fall back to local compilation. Client discovery may run
 compiler metadata queries and preprocessors; actual compilation and linking
 are scheduled worker actions in an isolated runtime.
 A shebang compiler launcher may be lowered into a typed C object action
-only after a guarded run of the original invocation reaches a silent terminal
-exec. The selected compiler never executes locally in that run. Its actual
+only after a guarded run of the original invocation reaches a terminal exec. Captured launcher stdout and stderr are delivered
+separately from cached compiler output and do not prevent lowering. The selected compiler never executes locally in that run. Its actual
 argv, environment and cwd feed the ordinary C parser; the installed executable
 digest must agree with the immutable toolchain. Launchers whose effects or
 invocation cannot be represented retain the exact managed driver contract.

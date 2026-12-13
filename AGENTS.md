@@ -46,6 +46,12 @@ explicit recache requests execute again. Do not conflate an inability to
 normalize an action across coordinates with an inability to cache that exact
 action or execute it remotely.
 
+Diagnostic paths, verbose diagnostics and informational reports are incidental
+result data. Never replay a compilation, split cache identity, or reject
+normalization to preserve their spelling. Cached diagnostics may use canonical
+or producer paths. Preserve exit status, actual dependencies, program-visible
+paths and output delivery semantics.
+
 New cache bypasses must have a concrete supported-use-case reason and a test
 of the desired externally visible behavior. Warm-hit regressions should test
 the absence of unnecessary compiler launches, not merely the final hit count.

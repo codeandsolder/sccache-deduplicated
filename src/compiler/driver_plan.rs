@@ -193,6 +193,17 @@ mod tests {
     }
 
     #[test]
+    fn indented_diagnostics_do_not_add_driver_stages() -> Result<()> {
+        let transcript = b"gcc: warning: /first/source.c\n    42 | can't parse 'source'\n      | ^\n /usr/bin/cc1 source.c -o temp.s\n as -o result.o temp.s\n";
+        let (link, stages) = dry_commands(transcript)?;
+        assert!(link.is_none());
+        assert_eq!(stages.len(), 2);
+        assert_eq!(stages[0].0, Path::new("/usr/bin/cc1"));
+        assert_eq!(stages[1].0, Path::new("as"));
+        Ok(())
+    }
+
+    #[test]
     fn dry_plan_preserves_newline_inside_argv() -> Result<()> {
         let transcript = b"COLLECT_GCC_OPTIONS='-o' 'out\n object.o'\n /usr/bin/cc1 \"source\n fake-stage.c\" -o temp.s\n as -o \"out\n object.o\" temp.s\n";
         let (link, stages) = dry_commands(transcript)?;

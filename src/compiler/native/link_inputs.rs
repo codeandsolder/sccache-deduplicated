@@ -923,10 +923,6 @@ impl LinkInputs {
             || !driver.compilation.inputs.is_empty()
             || !driver.compilation.generated.is_empty()
             || !driver.compilation.auxiliary.files.is_empty()
-            || capture
-                .arguments
-                .iter()
-                .any(|arg| arg == "-v" || arg == "--verbose")
         {
             return None;
         }

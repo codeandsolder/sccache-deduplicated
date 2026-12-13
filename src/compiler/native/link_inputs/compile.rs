@@ -604,9 +604,6 @@ impl CompileGraph {
         opened_files: &BTreeSet<PathBuf>,
     ) -> Result<()> {
         let coordinates = modules.record(&result.stdout, cwd, opened_files, self)?;
-        if !result.stderr.is_empty() {
-            self.source_probe = None;
-        }
         if let Some(probe) = self.source_probe.as_mut() {
             probe.record_module_query(coordinates, &self.auxiliary.create_parent_files);
         }
