@@ -478,6 +478,7 @@ fn host_runtime_probe_plan(root: &Path) -> Result<SandboxPlan> {
 }
 
 /// Qualify the actual isolated execution path before advertising support.
+///
 /// A successful personality syscall alone is insufficient: a privileged
 /// launcher could clear the flag during exec, or an outer filter deny it.
 ///
