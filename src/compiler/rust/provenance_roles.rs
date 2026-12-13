@@ -90,6 +90,7 @@ mod tests {
             early_outputs: std::collections::BTreeSet::new(),
             compiler_result: None,
             working_inputs: BTreeSet::new(),
+            working_producer: None,
             scratch: BTreeSet::new(),
             platform: ContentId::of(b"platform"),
             root: ExecutionRoot {

@@ -246,6 +246,7 @@ fn prepare(
         early_outputs: BTreeSet::new(),
         compiler_result: None,
         working_inputs: BTreeSet::new(),
+        working_producer: None,
         scratch,
         platform: ContentId::of(declaration.platform_contract.as_bytes()),
         root: ExecutionRoot::resolve_prepared(recipe, &inputs)?,

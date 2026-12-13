@@ -36,6 +36,7 @@ fn spec(tree: &TreeManifest, identity: &[u8]) -> Result<ExecutionSpec> {
             semantic: ContentId::of(identity),
         }),
         working_inputs: BTreeSet::new(),
+        working_producer: None,
         scratch: BTreeSet::new(),
         platform: ContentId::of(b"linux"),
         root: ExecutionRoot {

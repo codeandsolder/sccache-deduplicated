@@ -183,6 +183,7 @@ mod tests {
             early_outputs: std::collections::BTreeSet::new(),
             compiler_result: None,
             working_inputs: std::collections::BTreeSet::new(),
+            working_producer: None,
             scratch: std::collections::BTreeSet::new(),
             platform: ContentId::of(b"fixture"),
             root: ExecutionRoot {

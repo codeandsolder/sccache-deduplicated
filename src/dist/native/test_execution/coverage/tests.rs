@@ -33,6 +33,7 @@ fn case(name: &str) -> Result<TestCase> {
             early_outputs: std::collections::BTreeSet::new(),
             compiler_result: None,
             working_inputs: BTreeSet::new(),
+            working_producer: None,
             scratch: BTreeSet::new(),
             platform: ContentId::of(b"test runtime"),
             root: ExecutionRoot {

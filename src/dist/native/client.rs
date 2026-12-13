@@ -1103,10 +1103,20 @@ impl NativeCacheClient {
         let discovery = DependencyDiscovery::decode(&bytes, limits)?;
         drop(delivery);
         match discovery {
-            DependencyDiscovery::Runtime(replay) => {
+            discovery @ (DependencyDiscovery::Runtime(_)
+            | DependencyDiscovery::WorkingRuntime(_)) => {
+                let request = match discovery {
+                    DependencyDiscovery::Runtime(replay) => {
+                        crate::build_runtime::wire::DependencyRequest::Replay(replay)
+                    }
+                    DependencyDiscovery::WorkingRuntime(replay) => {
+                        crate::build_runtime::wire::DependencyRequest::ReplayWorking(replay)
+                    }
+                    DependencyDiscovery::Link(_) => unreachable!(),
+                };
                 let demand = DependencyDemand {
                     sequence: 0,
-                    request: crate::build_runtime::wire::DependencyRequest::Replay(replay),
+                    request,
                 };
                 let resolution = inputs.resolve_dependency(&demand)?;
                 let DependencyDecision::Verified { evidence, .. } = resolution.decision else {
@@ -2287,6 +2297,7 @@ mod result_tests {
             early_outputs: std::collections::BTreeSet::new(),
             compiler_result: None,
             working_inputs: std::collections::BTreeSet::new(),
+            working_producer: None,
             scratch: std::collections::BTreeSet::new(),
             platform: ContentId::of(b"platform"),
             root: ExecutionRoot::resolve(
