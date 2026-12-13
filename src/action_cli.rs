@@ -41,6 +41,9 @@ struct Declaration {
     environment: BTreeMap<String, String>,
     umask: u32,
     mounts: BTreeMap<String, DeclaredMount>,
+    /// Complete read-only environment from an administrator-provisioned
+    /// installation. The physical selection path is not a cache input.
+    environment_root: Option<PathBuf>,
     directories: Vec<String>,
     scratch: Vec<String>,
     stdin: Option<PathBuf>,
@@ -182,41 +185,18 @@ fn prepare_outputs(
     Ok((outputs, destinations))
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "prepare one complete declared action transaction"
-)]
-fn prepare(
-    declaration: Declaration,
+fn prepare_mounts(
     base: &Path,
+    declared: BTreeMap<String, DeclaredMount>,
+    skeleton: &mut MappedTree,
+    inputs: &mut Vec<PreparedTree>,
+    physical_inputs: &mut Vec<PathBuf>,
     check: &mut crate::build_runtime::Checkpoint<'_>,
-) -> Result<(ActionSubmission, Option<PathBuf>)> {
-    check()?;
-    ensure!(
-        declaration.reproducible && !declaration.platform_contract.is_empty(),
-        "native action requires an explicit reproducibility and platform declaration"
-    );
-    let mut skeleton = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
-    for path in ["/tmp", "/proc", "/dev"] {
-        directory(&mut skeleton, &sandbox_path(path.into())?)?;
-    }
-    for path in declaration.directories {
-        directory(&mut skeleton, &sandbox_path(path)?)?;
-    }
-    let scratch = declaration
-        .scratch
-        .into_iter()
-        .map(sandbox_path)
-        .collect::<Result<BTreeSet<_>>>()?;
-    for path in &scratch {
-        directory(&mut skeleton, path)?;
-    }
-    let mut inputs = Vec::new();
-    let mut physical_inputs = Vec::new();
+) -> Result<BTreeMap<BuildPath, crate::build_runtime::TreeId>> {
     let mut mounts = BTreeMap::new();
-    for (target, mount) in declaration.mounts {
+    for (target, mount) in declared {
         let target = sandbox_path(target)?;
-        directory(&mut skeleton, &target)?;
+        directory(skeleton, &target)?;
         let source = base.join(mount.source).canonicalize()?;
         physical_inputs.push(source.clone());
         let tree = PreparedTree::capture_directory(
@@ -231,6 +211,64 @@ fn prepare(
         mounts.insert(target, tree.id());
         inputs.push(tree);
     }
+    Ok(mounts)
+}
+
+fn prepare_layout(
+    directories: Vec<String>,
+    scratch: Vec<String>,
+) -> Result<(MappedTree, BTreeSet<BuildPath>)> {
+    let mut skeleton = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
+    for path in ["/tmp", "/proc", "/dev"] {
+        directory(&mut skeleton, &sandbox_path(path.into())?)?;
+    }
+    for path in directories {
+        directory(&mut skeleton, &sandbox_path(path)?)?;
+    }
+    let scratch = scratch
+        .into_iter()
+        .map(sandbox_path)
+        .collect::<Result<BTreeSet<_>>>()?;
+    for path in &scratch {
+        directory(&mut skeleton, path)?;
+    }
+    Ok((skeleton, scratch))
+}
+
+fn prepare(
+    declaration: Declaration,
+    base: &Path,
+    environment: Option<PreparedTree>,
+    check: &mut crate::build_runtime::Checkpoint<'_>,
+) -> Result<(ActionSubmission, Option<PathBuf>)> {
+    check()?;
+    ensure!(
+        declaration.reproducible && !declaration.platform_contract.is_empty(),
+        "native action requires an explicit reproducibility and platform declaration"
+    );
+    let (mut skeleton, scratch) = prepare_layout(declaration.directories, declaration.scratch)?;
+    let mut inputs = Vec::new();
+    let mut physical_inputs = Vec::new();
+    let mut base_layers = Vec::new();
+    if let Some(root) = declaration.environment_root {
+        let environment = environment.context("managed action requires an admitted environment")?;
+        physical_inputs.push(base.join(root).canonicalize()?);
+        base_layers.push(environment.id());
+        inputs.push(environment);
+    } else {
+        ensure!(
+            environment.is_none(),
+            "unexpected managed action environment"
+        );
+    }
+    let mounts = prepare_mounts(
+        base,
+        declaration.mounts,
+        &mut skeleton,
+        &mut inputs,
+        &mut physical_inputs,
+        check,
+    )?;
     let (outputs, destinations) = prepare_outputs(base, declaration.outputs)?;
     let stdin = prepare_stdin(
         base,
@@ -240,7 +278,8 @@ fn prepare(
         check,
     )?;
     let root = skeleton.prepare_checked(check)?;
-    let recipe = TreeRecipe::union(TreeMetadata::COMPILER_DIRECTORY, [root.id()]);
+    base_layers.push(root.id());
+    let recipe = TreeRecipe::union(TreeMetadata::COMPILER_DIRECTORY, base_layers);
     inputs.push(root);
     let spec = ExecutionSpec {
         unkeyed_environment: std::collections::BTreeSet::new(),
@@ -301,6 +340,7 @@ pub async fn execute(
     session: &IpcSession,
     preparation: Option<crate::jobserver::remote::RemoteClient>,
     descriptors: Option<std::sync::Arc<crate::dist::native::broker::NativeDescriptors>>,
+    memos: Option<crate::server::shared::digests::MemoTransport>,
     runtime: &tokio::runtime::Handle,
 ) -> Result<CompileFinished> {
     use crate::server::activity::{self, IntervalKind, Phase, TraceInterval};
@@ -316,9 +356,40 @@ pub async fn execute(
         let _capture = TraceInterval::new(IntervalKind::MappedInputCapture);
         let path = path.canonicalize()?;
         let declaration: Declaration = serde_json::from_reader(File::open(&path)?)?;
+        let base = path.parent().context("missing manifest parent")?;
+        #[cfg(all(
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        let environment = declaration
+            .environment_root
+            .as_ref()
+            .map(|root| {
+                let root = base.join(root).canonicalize()?;
+                let memos = memos
+                    .as_ref()
+                    .context("managed environment requires the installation broker")?;
+                crate::server::shared::installations::prepared_installation(&root, |descriptor| {
+                    memos.installation(descriptor)
+                })
+            })
+            .transpose()?;
+        #[cfg(not(all(
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        let environment = {
+            let _ = memos;
+            ensure!(
+                declaration.environment_root.is_none(),
+                "managed environment requires a supported GNU Linux architecture"
+            );
+            None
+        };
         prepare(
             declaration,
-            path.parent().context("missing manifest parent")?,
+            base,
+            environment,
             &mut crate::compiler::preparation::checkpoint,
         )
     })
@@ -394,7 +465,12 @@ fn run(path: &Path) -> Result<i32> {
             let runtime = crate::http_client::io_runtime()?;
             runtime.block_on(observer.run(async {
                 let session = IpcSession::connect(connection).await?;
-                execute(path, &session, None, None, runtime).await
+                let memos = if declaration.environment_root.is_some() {
+                    session.compiler_memos().await
+                } else {
+                    None
+                };
+                execute(path, &session, None, None, memos, runtime).await
             }))?
         }
         other => anyhow::bail!("unexpected declared command response: {other:?}"),
@@ -444,12 +520,69 @@ mod tests {
     }
 
     fn key(declaration: Declaration, base: &Path) -> Result<crate::build_runtime::ActionKey> {
-        prepare(declaration, base, &mut || Ok(()))?
+        prepare(declaration, base, None, &mut || Ok(()))?
             .0
             .spec
             .action_request()?
             .action_fingerprint()?
             .key()
+    }
+
+    #[test]
+    fn declared_action_reuses_complete_environment_as_an_immutable_root() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path();
+        fs::create_dir(base.join("source"))?;
+        fs::create_dir(base.join("environment"))?;
+        fs::write(base.join("source/input"), b"one")?;
+        fs::write(base.join("stdin"), b"stdin")?;
+        let prepare_with = |contents: &[u8]| -> Result<_> {
+            // The local selection directory has no compiler files. The
+            // retained CAS generation supplies the entire worker base.
+            let mut action = declaration("source", "result")?;
+            action.environment_root = Some("environment".into());
+            action.executable = "/usr/bin/tool".into();
+            let mut root = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
+            let path = TreePath::new(b"usr/bin/tool".to_vec())?;
+            root.add_bytes(
+                path.clone(),
+                contents.to_vec(),
+                TreeMetadata::compiler_file(0o755),
+            )?;
+            let root = root.prepare()?;
+            let id = root.id();
+            let (submission, _) = prepare(action, base, Some(root), &mut || Ok(()))?;
+            assert!(
+                submission
+                    .spec
+                    .root
+                    .recipe
+                    .layers
+                    .iter()
+                    .any(|layer| layer.tree == id)
+            );
+            let manifests = submission
+                .inputs
+                .iter()
+                .map(|tree| (tree.id(), tree.manifest()))
+                .collect();
+            let composed = submission.spec.root.recipe.compose(&manifests)?;
+            assert!(
+                matches!(composed.entries.get(&path), Some(TreeEntry::File { blob, .. }) if blob.id == ContentId::of(contents))
+            );
+            submission
+                .spec
+                .action_request()?
+                .action_fingerprint()?
+                .key()
+        };
+        let first = prepare_with(b"compiler v1")?;
+        assert_eq!(first, prepare_with(b"compiler v1")?);
+        assert_ne!(first, prepare_with(b"compiler v2")?);
+        let mut action = declaration("source", "result")?;
+        action.environment_root = Some("environment".into());
+        assert!(prepare(action, base, None, &mut || Ok(())).is_err());
+        Ok(())
     }
 
     #[test]
@@ -501,11 +634,12 @@ mod tests {
         assert_ne!(baseline()?, negative);
         let mut changed = declaration("relocated", "different-output")?;
         changed.reproducible = false;
-        assert!(prepare(changed, base, &mut || Ok(())).is_err());
+        assert!(prepare(changed, base, None, &mut || Ok(())).is_err());
         assert!(
             prepare(
                 declaration("relocated", "relocated/input")?,
                 base,
+                None,
                 &mut || Ok(())
             )
             .is_err()
