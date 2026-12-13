@@ -359,10 +359,9 @@ mod retained {
         }
 
         fn effects_match(&self, writes: &BTreeMap<PathBuf, Vec<u8>>) -> bool {
-            self.depfile.as_ref().map_or_else(
-                || writes.is_empty(),
-                |path| writes.len() == 1 && writes.contains_key(path),
-            )
+            self.depfile.as_ref().map_or(writes.is_empty(), |path| {
+                writes.len() == 1 && writes.contains_key(path)
+            })
         }
 
         fn current(

@@ -2078,6 +2078,10 @@ mod server {
     /// An initialized worker whose listener and heartbeat run on the node runtime.
     /// Keep this owner outside the runtime until all its blocking handlers have drained.
     pub struct WorkerService<S> {
+        #[cfg_attr(
+            not(all(target_os = "linux", feature = "dist-server", feature = "dist-client")),
+            expect(dead_code, reason = "owns worker until blocking handlers drain")
+        )]
         handler: Arc<S>,
         #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
         peer: Arc<PeerCredentials>,
@@ -2126,7 +2130,6 @@ mod server {
         /// # Errors
         /// Returns a listener failure or an attempt to run an already consumed service.
         pub async fn run(&mut self) -> Result<()> {
-            let _owner = &self.handler;
             self.runner
                 .take()
                 .context("worker service already run")?
