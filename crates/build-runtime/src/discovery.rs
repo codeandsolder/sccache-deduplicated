@@ -6,7 +6,7 @@
 //! variable is modified. The same canonical timestamp and executable class
 //! are used by the immutable worker snapshot.
 #[cfg(feature = "mapping")]
-use crate::logical_metadata::{Allocation, BLOCK_SIZE};
+use crate::logical_metadata::{LOGICAL_BLOCK_SIZE, LogicalAllocation};
 use crate::{
     DiscoveryMode, QueryControl, TreeMetadata, TreeTimestamp,
     process_capture::{CaptureState, drain_output},
@@ -864,9 +864,9 @@ fn normalize_logical_stat(
     );
     let size_offset = offset_of!(libc::stat, st_size);
     let allocation = if directory {
-        Allocation::directory()
+        LogicalAllocation::directory()
     } else {
-        Allocation::file(u64::try_from(i64::from_ne_bytes(get(bytes, size_offset)))?)
+        LogicalAllocation::file(u64::try_from(i64::from_ne_bytes(get(bytes, size_offset)))?)
     };
     put(
         bytes,
@@ -878,7 +878,7 @@ fn normalize_logical_stat(
         offset_of!(libc::stat, st_blocks),
         i64::try_from(allocation.blocks)?.to_ne_bytes(),
     );
-    let block_size = libc::blksize_t::from(BLOCK_SIZE);
+    let block_size = libc::blksize_t::from(LOGICAL_BLOCK_SIZE);
     put(
         bytes,
         offset_of!(libc::stat, st_blksize),
@@ -926,9 +926,9 @@ fn normalize_logical_statx(bytes: &mut [u8; size_of::<libc::statx>()], mask: u32
     }
     let size_offset = offset_of!(libc::statx, stx_size);
     let allocation = if directory {
-        Some(Allocation::directory())
+        Some(LogicalAllocation::directory())
     } else if mask & libc::STATX_SIZE != 0 {
-        Some(Allocation::file(u64::from_ne_bytes(get(
+        Some(LogicalAllocation::file(u64::from_ne_bytes(get(
             bytes,
             size_offset,
         ))))
@@ -950,7 +950,7 @@ fn normalize_logical_statx(bytes: &mut [u8; size_of::<libc::statx>()], mask: u32
     put(
         bytes,
         offset_of!(libc::statx, stx_blksize),
-        BLOCK_SIZE.to_ne_bytes(),
+        LOGICAL_BLOCK_SIZE.to_ne_bytes(),
     );
 }
 

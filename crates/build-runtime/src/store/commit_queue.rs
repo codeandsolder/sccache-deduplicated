@@ -50,17 +50,17 @@ struct QueueState {
 
 // A publication retains its typed reply and admission resources through
 // every stage. Only its payload changes as it moves toward durable commit.
-struct Work<T, L> {
+struct PublicationWork<T, L> {
     payload: T,
     completion: Completion<L>,
 }
 
-enum Progress<T, L> {
+enum PublicationProgress<T, L> {
     Continue(T),
     Complete(L),
 }
 
-impl<T, L> Work<T, L> {
+impl<T, L> PublicationWork<T, L> {
     const fn new(payload: T, completion: Completion<L>) -> Self {
         Self {
             payload,
@@ -68,10 +68,15 @@ impl<T, L> Work<T, L> {
         }
     }
 
-    fn advance<U>(self, next: impl FnOnce(T) -> Result<Progress<U, L>>) -> Option<Work<U, L>> {
+    fn advance<U>(
+        self,
+        next: impl FnOnce(T) -> Result<PublicationProgress<U, L>>,
+    ) -> Option<PublicationWork<U, L>> {
         match next(self.payload) {
-            Ok(Progress::Continue(payload)) => Some(Work::new(payload, self.completion)),
-            Ok(Progress::Complete(lease)) => {
+            Ok(PublicationProgress::Continue(payload)) => {
+                Some(PublicationWork::new(payload, self.completion))
+            }
+            Ok(PublicationProgress::Complete(lease)) => {
                 self.completion.send(Ok(lease));
                 None
             }
@@ -88,8 +93,8 @@ impl<T, L> Work<T, L> {
 }
 
 enum PublicationJob<T, R> {
-    Tree(Work<T, TreeLease>),
-    Result(Work<R, ResultLease>),
+    Tree(PublicationWork<T, TreeLease>),
+    Result(PublicationWork<R, ResultLease>),
 }
 
 impl<T, R> PublicationJob<T, R> {
@@ -170,7 +175,7 @@ impl Request {
             Self::Tree(work) => work
                 .advance(|request| {
                     PreparedTree::new(store, Cow::Owned(request.manifest), request.staged)
-                        .map(Progress::Continue)
+                        .map(PublicationProgress::Continue)
                 })
                 .map(Prepared::Tree),
             Self::Result(work) => work
@@ -182,7 +187,7 @@ impl Request {
                         request.staged,
                         request.mode,
                     )
-                    .map(Progress::Continue)
+                    .map(PublicationProgress::Continue)
                 })
                 .map(Prepared::Result),
         }
@@ -195,9 +200,9 @@ impl Prepared {
             Self::Tree(work) => work
                 .advance(|tree| {
                     if tree.preflight(store, read)? {
-                        Ok(Progress::Complete(tree.lease(store)?))
+                        Ok(PublicationProgress::Complete(tree.lease(store)?))
                     } else {
-                        Ok(Progress::Continue(tree))
+                        Ok(PublicationProgress::Continue(tree))
                     }
                 })
                 .map(Validated::Tree),
@@ -205,9 +210,9 @@ impl Prepared {
                 .advance(|result| {
                     let plan = result.preflight(store, read)?;
                     if plan.unchanged {
-                        Ok(Progress::Complete(result.lease(store)?))
+                        Ok(PublicationProgress::Complete(result.lease(store)?))
                     } else {
-                        Ok(Progress::Continue(ValidatedResult {
+                        Ok(PublicationProgress::Continue(ValidatedResult {
                             result: Box::new(result),
                             plan,
                         }))
@@ -267,7 +272,7 @@ impl NativeStore {
         retained: R,
     ) -> Result<TreeLease> {
         let (completion, receive) = self.publication_completion(retained).await?;
-        self.enqueue_publication(Request::Tree(Work::new(
+        self.enqueue_publication(Request::Tree(PublicationWork::new(
             TreeRequest { manifest, staged },
             completion,
         )));
@@ -291,7 +296,7 @@ impl NativeStore {
     ) -> Result<ResultLease> {
         let action = fingerprint.key()?;
         let (completion, receive) = self.publication_completion(retained).await?;
-        self.enqueue_publication(Request::Result(Work::new(
+        self.enqueue_publication(Request::Result(PublicationWork::new(
             ResultRequest {
                 action,
                 fingerprint,

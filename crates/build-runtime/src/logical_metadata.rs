@@ -1,15 +1,15 @@
 //! Logical filesystem allocation, independent of physical storage.
 
 /// Preferred logical I/O block size (not the 512-byte stat accounting unit).
-pub const BLOCK_SIZE: u32 = 4096;
+pub const LOGICAL_BLOCK_SIZE: u32 = 4096;
 
 /// Apparent length and dense logical allocation in POSIX 512-byte units.
-pub struct Allocation {
+pub struct LogicalAllocation {
     pub size: u64,
     pub blocks: u64,
 }
 
-impl Allocation {
+impl LogicalAllocation {
     #[must_use = "use the logical directory allocation"]
     pub const fn directory() -> Self {
         Self::file(0)

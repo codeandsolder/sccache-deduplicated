@@ -1,7 +1,7 @@
 //! Compiler-visible logical filesystem statistics. Physical disk capacity,
 //! filesystem type and allocation policy are not action inputs.
 use super::super::{get, put, read_bytes, write_bytes};
-use crate::{logical_metadata::BLOCK_SIZE, runtime_receipt::overlay::LogicalIdentity};
+use crate::{logical_metadata::LOGICAL_BLOCK_SIZE, runtime_receipt::overlay::LogicalIdentity};
 use anyhow::Result;
 use nix::unistd::Pid;
 use std::mem::{offset_of, size_of};
@@ -18,7 +18,7 @@ pub(super) fn normalize(pid: Pid, address: usize, identity: LogicalIdentity) -> 
     let original = read_bytes::<{ size_of::<libc::statfs>() }>(pid, address)?;
     let flags = u64::from_ne_bytes(get(&original, FLAGS_OFFSET));
     let mut normalized = [0; size_of::<libc::statfs>()];
-    let block_size = u64::from(BLOCK_SIZE);
+    let block_size = u64::from(LOGICAL_BLOCK_SIZE);
     let blocks = (1_u64 << 40) / block_size;
     // Logical storage has a fixed advertised capacity, not a reservation.
     // Actual I/O errors, read-only bindings and execution permissions remain
