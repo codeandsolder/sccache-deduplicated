@@ -721,6 +721,7 @@ fn shared_daemon_credential_isolation() -> Result<()> {
         fleet.worker_id,
     )?;
     verify_failed_command_trace(&collector)?;
+    shared_source_proof_traces(&collector)?;
     let (scheduler, worker) = fleet.finish()?;
     ensure!(
         scheduler.entries > 0 && worker.actions > 0,
@@ -2600,6 +2601,65 @@ fn request_traces_follow_real_worker_and_cache_hit() -> Result<()> {
 /// The complete client trace is emitted with its key evidence after the
 /// preparation intervals. Assert the actual compiler launch count rather than
 /// trusting a memo hit counter or an unchanged result key.
+fn is_c_preprocessing_launch(span: &opentelemetry_proto::tonic::trace::v1::Span) -> bool {
+    matches!(
+        span.name.as_str(),
+        "c_preprocessor"
+            | "c_preprocessor_alternate_clock"
+            | "c_preprocessor_tokenless"
+            | "c_preprocessor_projected"
+    )
+}
+
+fn shared_source_proof_traces(collector: &TraceCollector) -> Result<()> {
+    let source_root = |span: &opentelemetry_proto::tonic::trace::v1::Span| {
+        span.name == "compile"
+            && span.parent_span_id.is_empty()
+            && trace_attribute(span, "sccache.output")
+                .is_some_and(|output| output.ends_with("source-proof-isolation.o"))
+    };
+    let spans = collector.collect(|spans| {
+        spans
+            .iter()
+            .filter(|root| {
+                source_root(root)
+                    && spans.iter().any(|span| {
+                        span.trace_id == root.trace_id
+                            && trace_attribute(span, "sccache.key.kind").as_deref()
+                                == Some("c-input-details-v4")
+                    })
+            })
+            .count()
+            >= 3
+    })?;
+    let mut hits = Vec::new();
+    let mut workers = 0;
+    for root in spans.iter().filter(|span| source_root(span)) {
+        assert!(trace_attribute(root, "sccache.omitted_intervals").is_none());
+        let launches = spans
+            .iter()
+            .filter(|span| span.trace_id == root.trace_id && is_c_preprocessing_launch(span))
+            .count();
+        match trace_attribute(root, "sccache.outcome").as_deref() {
+            Some("worker") => {
+                assert!(launches > 0);
+                workers += 1;
+            }
+            Some("hit") => hits.push(launches),
+            other => anyhow::bail!("unexpected source-proof compile outcome: {other:?}"),
+        }
+    }
+    assert_eq!(workers, 1);
+    hits.sort_unstable();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(
+        hits[0], 0,
+        "same credential proof did not survive the executor"
+    );
+    assert!(hits[1] > 0, "source proof crossed credential scope");
+    Ok(())
+}
+
 fn c_preparation_trace(collector: &TraceCollector) -> Result<(String, usize, u64)> {
     let spans = collector.collect(|spans| {
         spans.iter().any(|root| {
@@ -2630,16 +2690,7 @@ fn c_preparation_trace(collector: &TraceCollector) -> Result<(String, usize, u64
     );
     let launches = spans
         .iter()
-        .filter(|span| {
-            span.trace_id == root.trace_id
-                && matches!(
-                    span.name.as_str(),
-                    "c_preprocessor"
-                        | "c_preprocessor_alternate_clock"
-                        | "c_preprocessor_tokenless"
-                        | "c_preprocessor_projected"
-                )
-        })
+        .filter(|span| span.trace_id == root.trace_id && is_c_preprocessing_launch(span))
         .count();
     let preparation = spans
         .iter()

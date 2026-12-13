@@ -520,6 +520,34 @@ for log in "$root/root-private/clippy-a.log" "$root/root-private/clippy-b.log"; 
 done
 cmp "$root/user-private/clippy-a/target/libmember.rmeta" "$root/user-private/clippy-b/deeper/target/libmember.rmeta"
 
+# Retained source proofs must survive separate private executor processes,
+# but must not cross the authenticated credential scope. Keep output
+# mutations out of the source search directory.
+install -d -o "$uid" -g "$gid" -m 755 "$root/user-private/proof" "$root/user-private/proof/out"
+cd "$root/user-private/proof"
+printf 'int shared_source_proof(void) { return 53; }\n' > source.c
+printf 'stale\n' > out/source.d
+chown "$uid:$gid" source.c out/source.d
+sleep 4
+proof_args=(/usr/bin/gcc -O2 -g -MD -MF out/source.d -c source.c -o out/source-proof-isolation.o)
+user_client "${proof_args[@]}" 2>"$root/root-private/proof-first.log"
+read -r proof_key proof_source < <(awk -v mode=reuse -v exact_source=1 -f "$report_parser" "$root/root-private/proof-first.log")
+[[ $proof_source == worker ]]
+cp out/source-proof-isolation.o "$root/root-private/proof-reference.o"
+cp out/source.d "$root/root-private/proof-reference.d"
+printf 'stale dependency output\n' > out/source.d
+user_client "${proof_args[@]}" 2>"$root/root-private/proof-warm.log"
+[[ $(awk -v mode=reuse -v exact_source=1 -f "$report_parser" "$root/root-private/proof-warm.log") == "$proof_key hit" ]]
+cmp out/source-proof-isolation.o "$root/root-private/proof-reference.o"
+cmp out/source.d "$root/root-private/proof-reference.d"
+[[ $(stat -c '%u:%g' out/source.d) == "$uid:$gid" ]]
+# The result is shareable across credentials, but physical proof evidence
+# is not. The root invocation must qualify the original source itself.
+client "${proof_args[@]}" 2>"$root/root-private/proof-root.log"
+[[ $(awk -v mode=reuse -v exact_source=1 -f "$report_parser" "$root/root-private/proof-root.log") == "$proof_key hit" ]]
+cmp out/source-proof-isolation.o "$root/root-private/proof-reference.o"
+cmp out/source.d "$root/root-private/proof-reference.d"
+
 stats | jq -e '[.stats.dist_compiles[]] | add > 0' >/dev/null
 rg -q 'shared toolchain memo: reused [1-9][0-9]* files' "$root/server.log"
 client --stop-server
