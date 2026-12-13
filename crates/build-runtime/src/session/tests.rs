@@ -2496,20 +2496,19 @@ fn verify_package_plan_authorization(
     Ok(())
 }
 
-#[test]
-fn package_discovery_pins_only_the_receiver_selected_exact_archive_owner() -> Result<()> {
+fn import_fixture_package(
+    store: &NativeStore,
+    bytes: &[u8],
+) -> Result<(crate::VerifiedPackage, BlobRef)> {
     use crate::{ArchiveLength, PackageCompression, PackageDecoder, PackagePolicy};
     use sha2::{Digest, Sha256};
 
-    let directory = tempfile::tempdir()?;
-    let service = service(directory.path())?;
-    let bytes = b"package payload".repeat(4096);
     let mut tar = tar::Builder::new(Vec::new());
     let mut header = tar::Header::new_gnu();
     header.set_mode(0o644);
     header.set_size(u64::try_from(bytes.len())?);
     header.set_cksum();
-    tar.append_data(&mut header, "release/payload", bytes.as_slice())?;
+    tar.append_data(&mut header, "release/payload", bytes)?;
     let archive_bytes = tar.into_inner()?;
     let identity = PackageIdentity {
         sha256: Sha256::digest(&archive_bytes).into(),
@@ -2519,13 +2518,80 @@ fn package_discovery_pins_only_the_receiver_selected_exact_archive_owner() -> Re
         retain_original: true,
         ..PackagePolicy::normalized_archive(100, 1 << 20, 1 << 20, 1 << 20)?
     };
-    let package = service.worker.import_package(
+    let package = store.import_package(
         identity,
         ArchiveLength::Exact(u64::try_from(archive_bytes.len())?),
         policy,
         archive_bytes.as_slice(),
         PackageDecoder::InProcess,
     )?;
+    let archive = BlobRef {
+        id: ContentId::of(&archive_bytes),
+        size: u64::try_from(archive_bytes.len())?,
+    };
+    Ok((package, archive))
+}
+
+#[test]
+fn placement_package_discovery_is_fresh_across_retries() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let service = service(directory.path())?;
+    let bytes = b"package payload".repeat(4096);
+    let tree = input_tree(&[("payload", &bytes)])?;
+    let id = tree.id()?;
+    let mut request = request()?;
+    request.root = ExecutionRoot {
+        id,
+        recipe: TreeRecipe::union(tree.root, [id]),
+    };
+    request.input_trees = BTreeSet::from([id]);
+    let NativeAdmission::Compile { ticket } = service.admit(
+        None,
+        request.clone(),
+        Publisher::Client,
+        ActionMode::Reuse,
+        BTreeMap::from([(id, tree)]),
+    )?
+    else {
+        bail!("expected compilation");
+    };
+    let SchedulePreparation::Dispatch(first) =
+        service.prepare_schedule(ticket, &request, test_peer(9), selection())?
+    else {
+        bail!("expected first placement");
+    };
+    let preparation = Arc::clone(first.placement_inputs());
+    assert_eq!(
+        run(service.placement_package_catalog(&preparation))
+            .archives()
+            .count(),
+        0
+    );
+    drop(first);
+    let (_package, archive) = import_fixture_package(&service.worker, &bytes)?;
+    let SchedulePreparation::Dispatch(retry) =
+        service.prepare_schedule(ticket, &request, test_peer(9), selection())?
+    else {
+        bail!("expected retry");
+    };
+    assert!(Arc::ptr_eq(&preparation, retry.placement_inputs()));
+    assert!(
+        run(service.placement_package_catalog(retry.placement_inputs()))
+            .archives()
+            .any(|offer| offer.blob == archive)
+    );
+    assert_eq!(preparation_counts(&service), (1, 1));
+    drop(retry);
+    service.close(ticket, Publisher::Client)?;
+    Ok(())
+}
+
+#[test]
+fn package_discovery_pins_only_the_receiver_selected_exact_archive_owner() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let service = service(directory.path())?;
+    let bytes = b"package payload".repeat(4096);
+    let (package, archive) = import_fixture_package(&service.worker, &bytes)?;
     let manifest = package.tree().manifest().clone();
     let id = manifest.id()?;
     let missing: Vec<_> = manifest
@@ -2546,10 +2612,6 @@ fn package_discovery_pins_only_the_receiver_selected_exact_archive_owner() -> Re
             None,
         )?
         .ticket;
-    let archive = BlobRef {
-        id: ContentId::of(&archive_bytes),
-        size: u64::try_from(archive_bytes.len())?,
-    };
     let selected = ArchiveSelection {
         blob: archive,
         owner: test_peer(1),
