@@ -663,6 +663,9 @@ impl ExecutionProjection {
         expected: &[u8],
         preparation: &super::super::native::NativePreparation,
     ) -> Result<Self> {
+        let _proof_interval = crate::server::activity::TraceInterval::new(
+            crate::server::activity::IntervalKind::CProjectionProof,
+        );
         let capture = || {
             preparation.prepare_mapping(
                 self.source_inputs(paths, additional)?
@@ -701,7 +704,7 @@ impl ExecutionProjection {
                     let tree = preparation.prepare_mapping(mapping.clone())?.id();
                     let launcher = projected_launcher_identity(preparation, physical_cwd)?;
                     let key = sccache_binary_codec::encoding().digest(
-                        b"c-projected-preprocessing-proof-v2",
+                        b"c-projected-preprocessing-proof-v3",
                         &(
                             before.id(),
                             tree,

@@ -52,10 +52,12 @@ impl Query<'_> {
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         if let Some(policy) = policy
-            && let Some(memo) = super::preparation::probe_memo()
             && self.eligible()
         {
-            return self.retained(policy, &memo);
+            if let Some(memo) = super::preparation::probe_memo() {
+                return self.retained(policy, &memo);
+            }
+            return self.closed_ordinary();
         }
         let _ = policy;
         self.ordinary()
@@ -347,6 +349,29 @@ mod retained {
     }
 
     impl Query<'_> {
+        fn closed_command(&self) -> std::process::Command {
+            let mut command = super::super::process_command(self.executable);
+            command
+                .current_dir(self.cwd)
+                .env_clear()
+                .envs(self.environment)
+                .args(self.arguments);
+            crate::build_runtime::discovery::close_inherited_on_exec(&mut command);
+            command
+        }
+
+        pub(super) fn closed_ordinary(&self) -> Result<(Output, DiscoveryPaths)> {
+            let _interval = TraceInterval::new(self.phase);
+            let (output, observed) = super::super::probe::run(
+                self.closed_command(),
+                self.private,
+                self.excluded,
+                self.stdin,
+                DiscoveryMode::NormalizeAndObserve,
+            )?;
+            Ok((output, DiscoveryPaths::from_runtime(observed)))
+        }
+
         pub(super) fn eligible(&self) -> bool {
             self.environment
                 .get(std::ffi::OsStr::new("SOURCE_DATE_EPOCH"))
@@ -371,6 +396,10 @@ mod retained {
                             )
                         )
                 })
+                // System-wide preload can run code without an explicit
+                // LD_PRELOAD or driver extension in the caller's command.
+                && fs::symlink_metadata("/etc/ld.so.preload")
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
                 && !super::super::c_driver_environment::opaque_driver_extension(self.arguments)
                 && witnessable_options(self.arguments)
                 && self
@@ -425,7 +454,12 @@ mod retained {
             policy: &Policy,
             control: &QueryControl<'_>,
         ) -> Result<Option<(Output, DiscoveryPaths)>> {
-            let mut proof: Proof = candidate.decode(&mut || control.check())?;
+            use crate::server::activity::IntervalKind;
+            let mut proof: Proof = {
+                let _interval = TraceInterval::new(IntervalKind::CSourceProofDecode);
+                candidate.decode(&mut || control.check())?
+            };
+            let _interval = TraceInterval::new(IntervalKind::CSourceProofValidate);
             if !self.current(&proof, policy, control)? {
                 return Ok(None);
             }
@@ -510,12 +544,7 @@ mod retained {
                 .as_ref()
                 .map(|path| OutputDestination::capture(path))
                 .transpose();
-            let mut command = super::super::process_command(self.executable);
-            command
-                .current_dir(self.cwd)
-                .env_clear()
-                .envs(self.environment)
-                .args(self.arguments);
+            let command = self.closed_command();
             let mut excluded = self.excluded.clone();
             excluded.extend(self.depfile.iter().cloned());
             let (output, mut observed) = {
@@ -560,7 +589,7 @@ mod retained {
             memo: &super::super::probe_memo::ProbeMemo,
         ) -> Result<(Output, DiscoveryPaths)> {
             let key = sccache_binary_codec::encoding().digest(
-                b"c-source-preprocessing-proof-v3",
+                b"c-source-preprocessing-proof-v4",
                 &(
                     self.executable,
                     super::super::invocation_argv0(self.executable.as_os_str()),
@@ -573,12 +602,13 @@ mod retained {
                 ),
             );
             let Ok(key) = key else {
-                return self.ordinary();
+                return self.closed_ordinary();
             };
+            let _interval = TraceInterval::new(crate::server::activity::IntervalKind::CSourceProof);
             super::super::preparation::with_discovery_control(|control| {
                 memo.artifact(key, |offer| {
                     let Offer::Retained(candidate) = offer else {
-                        return Ok((self.ordinary()?, ArtifactUpdate::Discard));
+                        return Ok((self.closed_ordinary()?, ArtifactUpdate::Discard));
                     };
                     if let Some(candidate) = candidate {
                         match self.reuse(candidate, policy, control) {

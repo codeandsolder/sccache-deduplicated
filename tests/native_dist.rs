@@ -712,18 +712,27 @@ fn shared_daemon_credential_isolation() -> Result<()> {
     );
     let receipt: serde_json::Value =
         serde_json::from_slice(&fs::read(declared.join("first.json"))?)?;
-    verify_declared_command_traces(
-        &collector,
-        receipt["action"]
-            .as_str()
-            .context("missing shared action receipt")?,
+    let declared_action = receipt["action"]
+        .as_str()
+        .context("missing shared action receipt")?;
+    let proof_keys = fs::read_to_string(declared.join("source-proof-keys"))?;
+    let keys = proof_keys.lines().collect::<Vec<_>>();
+    // All trace exporters run asynchronously. Do not drain and discard
+    // other requests while waiting for one earlier trace to arrive.
+    let spans = collector
+        .collect(|spans| {
+            declared_command_trace_ready(spans, declared_action)
+                && failed_command_trace_ready(spans)
+                && shared_source_proof_roots(spans, &keys).len() >= 4
+        })
+        .with_context(|| format!("shared compilation traces for {keys:?}"))?;
+    assert_declared_command_traces(
+        &spans,
+        declared_action,
         &fixture_worker_name(temporary.path())?,
         fleet.worker_id,
     )?;
-    verify_failed_command_trace(&collector).context("shared failed command trace")?;
-    let proof_keys = fs::read_to_string(declared.join("source-proof-keys"))?;
-    shared_source_proof_traces(&collector, &proof_keys.lines().collect::<Vec<_>>())
-        .context("shared source proof traces")?;
+    shared_source_proof_traces(&spans, &keys)?;
     let (scheduler, worker) = fleet.finish()?;
     ensure!(
         scheduler.entries > 0 && worker.actions > 0,
@@ -2167,7 +2176,13 @@ impl TraceCollector {
                     .with_context(|| {
                         format!(
                             "trace collection timed out: {:?}",
-                            spans.iter().map(|span| &span.name).collect::<Vec<_>>()
+                            spans.iter().filter(|span| span.name == "compile" || span.name == "native_stage")
+                                .map(|span| (
+                                    &span.name,
+                                    trace_attribute(span, "sccache.action_key"),
+                                    trace_attribute(span, "sccache.outcome"),
+                                    trace_attribute(span, "sccache.output"),
+                                )).collect::<Vec<_>>()
                         )
                     })?,
             );
@@ -2597,27 +2612,49 @@ fn is_c_preprocessing_launch(span: &opentelemetry_proto::tonic::trace::v1::Span)
     )
 }
 
-fn shared_source_proof_traces(collector: &TraceCollector, keys: &[&str]) -> Result<()> {
-    assert_eq!(keys.len(), 2);
-    let source_root = |span: &opentelemetry_proto::tonic::trace::v1::Span| {
-        span.name == "compile"
-            && span.parent_span_id.is_empty()
-            && trace_attribute(span, "sccache.action_key")
-                .is_some_and(|key| keys.contains(&key.as_str()))
-    };
-    let spans =
-        collector.collect(|spans| spans.iter().filter(|root| source_root(root)).count() >= 4)?;
-    let mut roots = spans
+fn shared_source_proof_roots<'a>(
+    spans: &'a [opentelemetry_proto::tonic::trace::v1::Span],
+    keys: &[&str],
+) -> Vec<(&'a opentelemetry_proto::tonic::trace::v1::Span, String)> {
+    spans
         .iter()
-        .filter(|span| source_root(span))
-        .collect::<Vec<_>>();
-    roots.sort_by_key(|root| root.start_time_unix_nano);
+        .filter(|root| root.name == "compile" && root.parent_span_id.is_empty())
+        .filter_map(|root| {
+            let key = spans
+                .iter()
+                .filter(|span| {
+                    span.trace_id == root.trace_id
+                        && span.name == "native_stage"
+                        && trace_attribute(span, "sccache.stage").as_deref() == Some("compile")
+                })
+                .find_map(|span| {
+                    trace_attribute(span, "sccache.action_key")
+                        .filter(|key| keys.contains(&key.as_str()))
+                })?;
+            // Complete client evidence is appended after the preparation
+            // intervals and stage reports; do not assert on a partial batch.
+            spans
+                .iter()
+                .any(|span| {
+                    span.trace_id == root.trace_id
+                        && trace_attribute(span, "sccache.key.kind").as_deref()
+                            == Some("c-input-details-v4")
+                })
+                .then_some((root, key))
+        })
+        .collect()
+}
+
+fn shared_source_proof_traces(
+    spans: &[opentelemetry_proto::tonic::trace::v1::Span],
+    keys: &[&str],
+) -> Result<()> {
+    assert_eq!(keys.len(), 2);
+    let mut roots = shared_source_proof_roots(spans, keys);
+    roots.sort_by_key(|(root, _)| root.start_time_unix_nano);
     assert_eq!(roots.len(), 4);
-    for (index, root) in roots.into_iter().enumerate() {
-        assert_eq!(
-            trace_attribute(root, "sccache.action_key").as_deref(),
-            Some(keys[index / 2])
-        );
+    for (index, (root, key)) in roots.into_iter().enumerate() {
+        assert_eq!(key, keys[index / 2]);
         assert!(trace_attribute(root, "sccache.omitted_intervals").is_none());
         let launches = spans
             .iter()
@@ -15551,19 +15588,47 @@ fn verify_failed_command_preparation(
     Ok(())
 }
 
+fn failed_command_trace_ready(spans: &[opentelemetry_proto::tonic::trace::v1::Span]) -> bool {
+    spans.iter().any(|span| {
+        span.name == "compile"
+            && span.parent_span_id.is_empty()
+            && trace_attribute(span, "sccache.compiler").as_deref() == Some("sh")
+            && trace_attribute(span, "sccache.outcome").as_deref() == Some("failed")
+            && trace_attribute(span, "sccache.exit_code").as_deref() == Some("7")
+            && trace_attribute(span, "sccache.diagnostic").as_deref() == Some("failed\n")
+            && trace_attribute(span, "sccache.abort_reason").is_none()
+    })
+}
+
 fn verify_failed_command_trace(collector: &TraceCollector) -> Result<()> {
-    collector.collect(|spans| {
-        spans.iter().any(|span| {
-            span.name == "compile"
-                && span.parent_span_id.is_empty()
-                && trace_attribute(span, "sccache.compiler").as_deref() == Some("sh")
-                && trace_attribute(span, "sccache.outcome").as_deref() == Some("failed")
-                && trace_attribute(span, "sccache.exit_code").as_deref() == Some("7")
-                && trace_attribute(span, "sccache.diagnostic").as_deref() == Some("failed\n")
-                && trace_attribute(span, "sccache.abort_reason").is_none()
-        })
-    })?;
+    collector.collect(failed_command_trace_ready)?;
     Ok(())
+}
+
+fn declared_command_trace_ready(
+    spans: &[opentelemetry_proto::tonic::trace::v1::Span],
+    action: &str,
+) -> bool {
+    ["worker", "hit"].iter().all(|outcome| {
+        spans.iter().any(|span| {
+            span.name == "native_stage"
+                && trace_attribute(span, "sccache.action_key").as_deref() == Some(action)
+                && trace_attribute(span, "sccache.stage").as_deref() == Some("command")
+                && trace_attribute(span, "sccache.outcome").as_deref() == Some(*outcome)
+                && spans.iter().any(|root| {
+                    root.name == "compile"
+                        && root.parent_span_id.is_empty()
+                        && root.trace_id == span.trace_id
+                })
+                && spans.iter().any(|capture| {
+                    capture.name == "mapped_input_capture" && capture.trace_id == span.trace_id
+                })
+                && (*outcome == "hit"
+                    || spans
+                        .iter()
+                        .any(|job| job.name == "worker_job" && job.trace_id == span.trace_id))
+        })
+    })
 }
 
 fn verify_declared_command_traces(
@@ -15572,28 +15637,16 @@ fn verify_declared_command_traces(
     worker_name: &str,
     worker_id: sccache_peer_identity::PeerId,
 ) -> Result<()> {
-    let spans = collector.collect(|spans| {
-        ["worker", "hit"].iter().all(|outcome| {
-            spans.iter().any(|span| {
-                span.name == "native_stage"
-                    && trace_attribute(span, "sccache.action_key").as_deref() == Some(action)
-                    && trace_attribute(span, "sccache.stage").as_deref() == Some("command")
-                    && trace_attribute(span, "sccache.outcome").as_deref() == Some(*outcome)
-                    && spans.iter().any(|root| {
-                        root.name == "compile"
-                            && root.parent_span_id.is_empty()
-                            && root.trace_id == span.trace_id
-                    })
-                    && spans.iter().any(|capture| {
-                        capture.name == "mapped_input_capture" && capture.trace_id == span.trace_id
-                    })
-                    && (*outcome == "hit"
-                        || spans
-                            .iter()
-                            .any(|job| job.name == "worker_job" && job.trace_id == span.trace_id))
-            })
-        })
-    })?;
+    let spans = collector.collect(|spans| declared_command_trace_ready(spans, action))?;
+    assert_declared_command_traces(&spans, action, worker_name, worker_id)
+}
+
+fn assert_declared_command_traces(
+    spans: &[opentelemetry_proto::tonic::trace::v1::Span],
+    action: &str,
+    worker_name: &str,
+    worker_id: sccache_peer_identity::PeerId,
+) -> Result<()> {
     let stage_for = |outcome| {
         spans.iter().find(|span| {
             span.name == "native_stage"

@@ -180,6 +180,7 @@ pub struct ProbeWitness {
     cwd: Option<WorkingDirectory>,
     cwd_sensitive: bool,
     paths: BTreeMap<OsString, Lookup>,
+    proc_descriptor_accesses: BTreeMap<(u32, u32), i32>,
     path_bytes: usize,
     volatile: bool,
 }
@@ -388,6 +389,37 @@ impl ProbeWitness {
         lookup.accesses.insert(key, result);
     }
 
+    /// Procfs self-descriptor directory metadata is intentionally volatile.
+    /// The compiler's availability check is nevertheless a real input.
+    pub(super) fn verify_proc_descriptor_access(&mut self, mode: u64, flags: u64, result: i64) {
+        if self.volatile {
+            return;
+        }
+        let key = u32::try_from(mode).ok().zip(u32::try_from(flags).ok());
+        let Some((mode, flags)) = key else {
+            self.invalidate();
+            return;
+        };
+        let Some(result) = i32::try_from(result).ok().filter(|result| {
+            access_result(Path::new("/proc/self/fd"), mode, flags) == Some(*result)
+        }) else {
+            self.invalidate();
+            return;
+        };
+        let key = (mode, flags);
+        if self
+            .proc_descriptor_accesses
+            .get(&key)
+            .is_some_and(|previous| *previous != result)
+            || (self.proc_descriptor_accesses.len() >= 16
+                && !self.proc_descriptor_accesses.contains_key(&key))
+        {
+            self.invalidate();
+        } else {
+            self.proc_descriptor_accesses.insert(key, result);
+        }
+    }
+
     pub(super) fn verify_failure(&mut self, path: &Path, result: i64) {
         if self.volatile {
             return;
@@ -412,6 +444,13 @@ impl ProbeWitness {
         if self.volatile
             || (self.cwd_sensitive && !self.cwd.as_ref().is_some_and(WorkingDirectory::is_current))
             || self.paths.is_empty()
+            || self.proc_descriptor_accesses.len() > 16
+            || self
+                .proc_descriptor_accesses
+                .iter()
+                .any(|(&(mode, flags), &result)| {
+                    access_result(Path::new("/proc/self/fd"), mode, flags) != Some(result)
+                })
             || self.paths.len() > max_paths
             || self.path_bytes > max_path_bytes
             || self

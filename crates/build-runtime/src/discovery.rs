@@ -2441,6 +2441,15 @@ impl Observations<'_> {
         let Ok(Some(path)) = &pending.path else {
             return;
         };
+        if self.mode == DiscoveryMode::NormalizeAndWitness
+            && path == Path::new("/proc/self/fd")
+            && let Operation::Access { mode, flags, .. } = pending.operation
+        {
+            if let Some(witness) = &mut self.paths.probe_witness {
+                witness.verify_proc_descriptor_access(mode, flags, result);
+            }
+            return;
+        }
         if let Operation::Readlink {
             buffer, capacity, ..
         } = pending.operation
@@ -3096,6 +3105,29 @@ pub(crate) fn projected_filter() -> Result<fs::File> {
     Ok(file)
 }
 
+/// A declared source query receives only its explicit stdin and captured
+/// diagnostic streams, like the managed worker action. Mark inherited
+/// non-stdio descriptors close-on-exec without closing the spawn error pipe.
+/// The child alone changes its descriptor flags.
+pub fn close_inherited_on_exec(command: &mut Command) {
+    // SAFETY: close_range with CLOEXEC only marks descriptor flags in
+    // the forked child, and requires no allocations or userspace pointers.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::syscall(
+                libc::SYS_close_range,
+                3_u32,
+                u32::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            ) < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
 fn configure_tracer(
     command: &mut Command,
     mode: DiscoveryMode,
@@ -3106,6 +3138,9 @@ fn configure_tracer(
     } else {
         (None, None)
     };
+    if sender.is_some() {
+        close_inherited_on_exec(command);
+    }
     let rules = filter(mode, false)?;
     let count = u16::try_from(rules.len())?;
     // SAFETY: the pre-exec closure only invokes kernel syscalls; the filter
@@ -3121,18 +3156,6 @@ fn configure_tracer(
                 return Err(io::Error::last_os_error());
             }
             if let Some(sender) = &sender {
-                // Cargo's jobserver and other inherited descriptors are not
-                // part of the worker invocation. Mark them close-on-exec
-                // without closing the listener transport or exec-error pipe.
-                if libc::syscall(
-                    libc::SYS_close_range,
-                    3_u32,
-                    u32::MAX,
-                    libc::CLOSE_RANGE_CLOEXEC,
-                ) < 0
-                {
-                    return Err(io::Error::last_os_error());
-                }
                 launcher::install_listener(&program, sender)?;
             } else if libc::prctl(
                 libc::PR_SET_SECCOMP,
@@ -4775,6 +4798,7 @@ fn verify_normalized_source_witness(compiler: &str) -> Result<()> {
                 "source.o",
                 "source.c",
             ]);
+        close_inherited_on_exec(&mut command);
         if let Some(inherited) = inherited {
             let fd = inherited.as_raw_fd();
             // SAFETY: the source remains open through spawn; fcntl is
