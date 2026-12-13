@@ -2357,7 +2357,10 @@ where
             // Only ordinary compiler source discovery can use relative
             // semantic coordinates. User extensions and unexpected helpers
             // can observe the entire physical namespace.
-            let absolute_identity = opaque || opaque_executable;
+            let absolute_identity = opaque
+                || opaque_executable
+                || (kind == CCompilerKind::Clang
+                    && super::clang::explicit_pch_reader_query(&parsed_args));
             // The ordinary source compiler consumes the reproducible
             // clock during preprocessing. Qualify equivalent epochs by
             // asking that compiler, then execute with the same canonical
@@ -2479,7 +2482,7 @@ where
             digest.audit_field("options/environment");
             for (name, value) in &environment {
                 if matches!(name.to_str(), Some("PATH" | "LD_LIBRARY_PATH" | "TMPDIR"))
-                    || (!opaque && name == "SOURCE_DATE_EPOCH")
+                    || (!absolute_identity && name == "SOURCE_DATE_EPOCH")
                 {
                     continue;
                 }

@@ -139,6 +139,68 @@ impl CCompilerImpl for Clang {
     }
 }
 
+/// Parse both driver options and the cc1 options passed through -Xclang.
+/// Keep option operands typed; a filename may itself spell an option.
+pub(super) fn frontend_options(
+    args: &ParsedArguments,
+) -> Option<Vec<super::args::Argument<gcc::ArgData>>> {
+    use super::args::ArgsIter;
+    let mut direct = Vec::new();
+    let mut forwarded = Vec::new();
+    for arg in ArgsIter::new(
+        args.common_args
+            .iter()
+            .chain(&args.preprocessor_args)
+            .cloned(),
+        (gcc::ARGS, ARGS),
+    )
+    .with_double_dashes()
+    {
+        let arg = arg.ok()?;
+        if let Some(XClang(value)) = arg.get_data() {
+            forwarded.push(value.clone());
+        } else {
+            direct.push(arg);
+        }
+    }
+    direct.extend(
+        ArgsIter::new(forwarded.into_iter(), (gcc::ARGS, ARGS))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .ok()?,
+    );
+    Some(direct)
+}
+
+/// The preprocessor-only frontend does not load an AST. Its implicit
+/// include of `ORIGINAL_FILE` is not equivalent to the PCH reader's source
+/// resolution, in particular for a relocatable PCH and consumer sysroot.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) fn explicit_pch_reader_query(args: &ParsedArguments) -> bool {
+    if args.compilation_flag != "-c"
+        // Parsed long option operands are normalized to separated form.
+        // Avoid allocating an option inventory for ordinary compilations.
+        || !args.preprocessor_args.iter().any(|arg| arg == "-include-pch")
+        || !matches!(
+            args.language,
+            Language::C | Language::Cxx | Language::ObjectiveC | Language::ObjectiveCxx
+        )
+    {
+        return false;
+    }
+    let Some(options) = frontend_options(args) else {
+        return false;
+    };
+    options
+        .iter()
+        .any(|arg| arg.flag_str() == Some("-include-pch"))
+        && !options.iter().any(|arg| {
+            matches!(
+                arg.flag_str(),
+                Some("-emit-pch" | "-verify-pch" | "-fmodule-output")
+            )
+        })
+}
+
 /// Clang normally copies the raw driver argv into its command-line and DWARF
 /// records, including physical prefix-map operands. Supply the logical argv
 /// through the frontend's explicit metadata options instead. Actual input
