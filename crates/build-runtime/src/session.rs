@@ -329,6 +329,7 @@ impl ManifestCatalog {
     }
 }
 
+mod backfill;
 mod dependency;
 
 struct PendingAction {
@@ -339,9 +340,8 @@ struct PendingAction {
     inputs: ResolvedInputs,
     prepared_placement: Option<Arc<PlacementInputs>>,
     inputs_staged: bool,
-    demands: BTreeMap<ContentId, (TreeId, Arc<Backfill>)>,
+    demands: Option<backfill::ActionDemands>,
     unavailable: BTreeSet<(TreeId, ContentId)>,
-    origin: Arc<()>,
     result: Option<ResultManifest>,
     early: early::EarlyPublications,
 }
@@ -414,53 +414,7 @@ fn validate_archive_selections(
     Ok(())
 }
 
-/// A missing input is shared by actions on the same receiving worker.
-/// Cross-worker reuse is a direct peer transfer, not a scheduler content pin.
-struct Backfill {
-    blob: BlobRef,
-    requester: crate::PeerId,
-    state: Mutex<BackfillState>,
-    changes: watch::Sender<()>,
-}
-
-#[derive(Default)]
-struct BackfillState {
-    claim: Option<BackfillClaim>,
-    complete: bool,
-}
-
 type ClaimedOffer = Arc<tokio::sync::Mutex<Option<RemoteInputOffer>>>;
-
-struct BackfillClaim {
-    ticket: Ticket,
-    expires: Instant,
-    origin: Weak<()>,
-    offer: ClaimedOffer,
-}
-
-impl BackfillClaim {
-    fn live(&self, now: Instant) -> bool {
-        self.expires > now && self.origin.strong_count() > 0
-    }
-}
-
-impl Backfill {
-    fn lock(&self) -> Result<MutexGuard<'_, BackfillState>> {
-        self.state
-            .lock()
-            .map_err(|_| anyhow!("native backfill lock poisoned"))
-    }
-
-    fn current(&self, ticket: Ticket, offer: &ClaimedOffer) -> Result<bool> {
-        let state = self.lock()?;
-        Ok(!state.complete
-            && state.claim.as_ref().is_some_and(|claim| {
-                claim.ticket == ticket
-                    && claim.live(Instant::now())
-                    && Arc::ptr_eq(&claim.offer, offer)
-            }))
-    }
-}
 
 enum InputSelection {
     Dependency(Box<crate::wire::DependencyDemand>),
@@ -468,7 +422,7 @@ enum InputSelection {
     Waiting,
     Claimed {
         demand: InputDemand,
-        flight: Arc<Backfill>,
+        flight: backfill::Backfill,
         offer: ClaimedOffer,
     },
 }
@@ -795,7 +749,7 @@ pub struct NativeSessions {
     required_delivery_slots: Arc<Semaphore>,
     advisory_delivery_slots: Arc<Semaphore>,
     retained: retention::RetentionGroups,
-    backfills: Mutex<HashMap<(crate::PeerId, ContentId), Weak<Backfill>>>,
+    backfills: backfill::Backfills,
     manifests: Mutex<ManifestCatalog>,
     live_traces: live::LiveTraces,
     #[cfg(test)]
@@ -930,7 +884,7 @@ impl NativeSessions {
             required_delivery_slots: Arc::new(Semaphore::new(limits.max_sessions)),
             advisory_delivery_slots: Arc::new(Semaphore::new(limits.max_sessions)),
             retained: retention::RetentionGroups::default(),
-            backfills: Mutex::new(HashMap::new()),
+            backfills: backfill::Backfills::default(),
             manifests: Mutex::new(ManifestCatalog::default()),
             live_traces: live::LiveTraces::default(),
             #[cfg(test)]
@@ -1226,36 +1180,8 @@ impl NativeSessions {
             drop(capacity);
         }
         drop(expired_quotes);
-        self.reap_backfills(now)?;
+        self.backfills.reap(now)?;
         Ok(count + retired + self.retained.reap(now)? + self.tree_offers.reap()?)
-    }
-
-    // A canceled origin can leave an upload claim alive in a flight shared
-    // by other actions. Reclaim those slots even if none of the remaining
-    // origins polls that particular blob again.
-    fn reap_backfills(&self, now: Instant) -> Result<()> {
-        let flights = {
-            let mut map = self
-                .backfills
-                .lock()
-                .map_err(|_| anyhow!("native backfill map poisoned"))?;
-            let mut live = Vec::new();
-            map.retain(|_, flight| {
-                flight.upgrade().is_some_and(|flight| {
-                    live.push(flight);
-                    true
-                })
-            });
-            live
-        };
-        for flight in flights {
-            let mut pending = flight.lock()?;
-            if pending.claim.as_ref().is_some_and(|claim| !claim.live(now)) {
-                pending.claim = None;
-                flight.changes.send_replace(());
-            }
-        }
-        Ok(())
     }
 
     fn input_manifest(
@@ -2706,7 +2632,7 @@ impl NativeSessions {
         missing: Vec<BlobRef>,
     ) -> Result<()> {
         let session = self.get(ticket)?;
-        let (action, tree, input) = {
+        let (action_ticket, tree, input) = {
             let mut state = Self::lock(&session)?;
             let delivery = self.tree_reader(&mut state, reader)?;
             ensure!(
@@ -2723,8 +2649,9 @@ impl NativeSessions {
         };
         crate::validate_blob_subset(input.blobs(), &missing)
             .context("invalid input prefetch content")?;
-        let session = self.get(action)?;
+        let session = self.get(action_ticket)?;
         let mut state = Self::lock(&session)?;
+        let changes = state.changes.clone();
         let action = self.pending_worker(&mut state, reader)?;
         ensure!(
             !action.inputs_staged,
@@ -2736,36 +2663,14 @@ impl NativeSessions {
         else {
             bail!("backfill requires a worker");
         };
-        let mut flights = self
-            .backfills
-            .lock()
-            .map_err(|_| anyhow!("native backfill map poisoned"))?;
-        for blob in missing {
-            if let Some((_, flight)) = action.demands.get(&blob.id)
-                && !flight.lock()?.complete
-            {
-                continue;
-            }
-            let key = (requester, blob.id);
-            let existing = flights.get(&key).and_then(Weak::upgrade);
-            let flight = if let Some(flight) =
-                existing.filter(|flight| flight.lock().is_ok_and(|state| !state.complete))
-            {
-                ensure!(flight.blob == blob, "conflicting requested blob length");
-                flight
-            } else {
-                let flight = Arc::new(Backfill {
-                    blob,
-                    requester,
-                    state: Mutex::default(),
-                    changes: watch::channel(()).0,
-                });
-                flights.insert(key, Arc::downgrade(&flight));
-                flight
-            };
-            action.demands.insert(blob.id, (tree, flight));
+        if missing.is_empty() {
+            return Ok(());
         }
-        drop(flights);
+        if action.demands.is_none() {
+            action.demands = Some(self.backfills.action(action_ticket, changes)?);
+        }
+        self.backfills
+            .register(action_ticket, requester, tree, missing, &action.unavailable)?;
         state.changes.send_replace(());
         drop(state);
         Ok(())
@@ -2795,12 +2700,8 @@ impl NativeSessions {
         let Phase::Pending(pending) = &mut state.phase else {
             return Ok(());
         };
-        if let Some((_, flight)) = pending.demands.remove(&id) {
-            let mut flight_state = flight.lock()?;
-            flight_state.complete = true;
-            flight_state.claim = None;
-            flight.changes.send_replace(());
-            drop(flight_state);
+        if pending.demands.is_some() {
+            self.backfills.received(action, id)?;
         }
         drop(state);
         Ok(())
@@ -2820,20 +2721,7 @@ impl NativeSessions {
         let action = self.pending_worker(&mut state, publisher)?;
         let changed = !action.inputs_staged;
         if changed {
-            // A flight can remain live through another action even when
-            // this action no longer needs it. Release only our own claim.
-            for (_, flight) in action.demands.values() {
-                let mut pending = flight.lock()?;
-                if pending
-                    .claim
-                    .as_ref()
-                    .is_some_and(|claim| claim.ticket == ticket)
-                {
-                    pending.claim = None;
-                    flight.changes.send_replace(());
-                }
-            }
-            action.demands.clear();
+            action.demands = None;
             action.unavailable.clear();
             action.inputs_staged = true;
             state.changes.send_replace(());
@@ -2879,57 +2767,11 @@ impl NativeSessions {
             }
             return Ok(InputSelection::Complete);
         }
-        let now = Instant::now();
-        let mut candidate = None;
-        for (tree, flight) in action.demands.values() {
-            if action.unavailable.contains(&(*tree, flight.blob.id)) {
-                continue;
-            }
-            let mut pending = flight.lock()?;
-            if pending.claim.as_ref().is_some_and(|claim| !claim.live(now)) {
-                pending.claim = None;
-                flight.changes.send_replace(());
-            }
-            if pending.complete {
-                continue;
-            }
-            if let Some(claim) = &mut pending.claim {
-                if claim.ticket == ticket {
-                    claim.expires = self.deadline();
-                    return Ok(InputSelection::Claimed {
-                        demand: InputDemand {
-                            tree: *tree,
-                            blob: flight.blob,
-                        },
-                        flight: Arc::clone(flight),
-                        offer: Arc::clone(&claim.offer),
-                    });
-                }
-            } else if candidate.is_none() {
-                candidate = Some((*tree, flight));
-            }
+        if action.demands.is_some() {
+            self.backfills.select(ticket, self.limits.idle_timeout)
+        } else {
+            Ok(InputSelection::Waiting)
         }
-        if let Some((tree, flight)) = candidate {
-            let mut pending = flight.lock()?;
-            if !pending.complete && pending.claim.is_none() {
-                let offer = Arc::new(tokio::sync::Mutex::new(None));
-                pending.claim = Some(BackfillClaim {
-                    ticket,
-                    expires: self.deadline(),
-                    origin: Arc::downgrade(&action.origin),
-                    offer: Arc::clone(&offer),
-                });
-                return Ok(InputSelection::Claimed {
-                    demand: InputDemand {
-                        tree,
-                        blob: flight.blob,
-                    },
-                    flight: Arc::clone(flight),
-                    offer,
-                });
-            }
-        }
-        Ok(InputSelection::Waiting)
     }
 
     /// Poll a sender-bound offer on the exact worker needing this input.
@@ -2939,7 +2781,11 @@ impl NativeSessions {
     /// Invalid origin, expired action, or worker ingress failure.
     pub async fn poll_input(&self, ticket: Ticket, sender: crate::PeerId) -> Result<InputPoll> {
         let (demand, flight, offer) = {
+            #[cfg(test)]
+            let start = Instant::now();
             let selected = self.select_input(ticket, sender)?;
+            #[cfg(test)]
+            self.backfills.record_selection(start.elapsed());
             match selected {
                 InputSelection::Complete => return Ok(InputPoll::Complete),
                 InputSelection::Dependency(demand) => return Ok(InputPoll::Dependency(demand)),
@@ -2952,7 +2798,7 @@ impl NativeSessions {
             }
         };
         let mut current = offer.lock().await;
-        if !flight.current(ticket, &offer)? {
+        if !self.backfills.current(&flight, ticket, &offer)? {
             return Ok(InputPoll::Waiting);
         }
         if current
@@ -2982,7 +2828,7 @@ impl NativeSessions {
             // that lease before allocating a distinct replacement, and avoid
             // provisioning an offer for a claim that has already been lost.
             *current = None;
-            if !flight.current(ticket, &offer)? {
+            if !self.backfills.current(&flight, ticket, &offer)? {
                 return Ok(InputPoll::Waiting);
             }
             let manifest = NativeStore::blob_retention_manifest(demand.blob)?;
@@ -2994,7 +2840,7 @@ impl NativeSessions {
                 )
                 .initial()
         };
-        if !flight.current(ticket, &offer)? {
+        if !self.backfills.current(&flight, ticket, &offer)? {
             return Ok(InputPoll::Waiting);
         }
         Ok(InputPoll::Demand {
@@ -3003,20 +2849,24 @@ impl NativeSessions {
         })
     }
 
-    fn input_observers(&self, ticket: Ticket) -> Result<Vec<watch::Receiver<()>>> {
+    fn input_observer(&self, ticket: Ticket) -> Result<watch::Receiver<()>> {
         let session = self.get(ticket)?;
         let state = Self::lock(&session)?;
-        let mut observers = vec![state.changes.subscribe()];
-        if let Phase::Pending(pending) = &state.phase {
-            observers.extend(
-                pending
-                    .demands
-                    .values()
-                    .map(|(_, flight)| flight.changes.subscribe()),
-            );
+        #[cfg(test)]
+        self.backfills.observe();
+        Ok(state.changes.subscribe())
+    }
+
+    fn input_deadline(&self, ticket: Ticket) -> Result<Option<Instant>> {
+        let session = self.get(ticket)?;
+        let state = Self::lock(&session)?;
+        if let Phase::Pending(action) = &state.phase
+            && action.demands.is_some()
+        {
+            return self.backfills.deadline(ticket);
         }
         drop(state);
-        Ok(observers)
+        Ok(None)
     }
 
     /// Wait for a sender-bound input offer or for staging to complete. The
@@ -3025,32 +2875,25 @@ impl NativeSessions {
     /// # Errors
     /// Invalid origin, expired action, or worker ingress failure.
     pub async fn wait_input(&self, ticket: Ticket, sender: crate::PeerId) -> Result<InputPoll> {
-        use std::{
-            future::{Future, poll_fn},
-            task::Poll,
-        };
+        let mut observer = self.input_observer(ticket)?;
         loop {
-            let mut observers = self.input_observers(ticket)?;
             let result = self.poll_input(ticket, sender).await?;
             if !matches!(result, InputPoll::Waiting) {
                 return Ok(result);
             }
-            // Do not retain the session or shared claim while waiting.
-            let mut changes = observers
-                .iter_mut()
-                .map(|observer| Box::pin(observer.changed()))
-                .collect::<Vec<_>>();
-            poll_fn(|cx| {
-                if changes
-                    .iter_mut()
-                    .any(|change| change.as_mut().poll(cx).is_ready())
-                {
-                    Poll::Ready(())
-                } else {
-                    Poll::Pending
-                }
-            })
-            .await;
+            let deadline = self.input_deadline(ticket)?;
+            #[cfg(test)]
+            self.backfills.record_wait();
+            tokio::select! {
+                _ = observer.changed() => {}
+                () = async {
+                    if let Some(deadline) = deadline {
+                        tokio::time::sleep_until(deadline.into()).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
+            }
         }
     }
 
@@ -3089,26 +2932,12 @@ impl NativeSessions {
         let Phase::Pending(pending) = &state.phase else {
             return Ok(None);
         };
-        let Some((tree, flight)) = pending.demands.get(&demand.blob.id) else {
-            return Ok(None);
-        };
-        ensure!(
-            *tree == demand.tree && flight.blob == demand.blob,
-            "input commit differs from demand"
-        );
-        let mut state = flight.lock()?;
-        if state.complete {
-            return Ok(None);
+        if pending.demands.is_some() {
+            self.backfills
+                .claim(ticket, demand, self.limits.idle_timeout)
+        } else {
+            Ok(None)
         }
-        let claim = state
-            .claim
-            .as_mut()
-            .filter(|claim| claim.ticket == ticket && claim.live(Instant::now()))
-            // The action principal and exact demand were already verified.
-            // Losing this claim is stale state, not an authorization failure.
-            .ok_or(NativeLeaseRejected::Expired)?;
-        claim.expires = self.deadline();
-        Ok(Some(Arc::clone(&claim.offer)))
     }
 
     /// Keep a sender-bound worker transfer alive while its origin streams bytes.
@@ -3168,34 +2997,16 @@ impl NativeSessions {
         if action.unavailable.contains(&(declined, blob.id)) {
             return Ok(());
         }
-        let Some((tree, flight)) = action.demands.get_mut(&blob.id) else {
-            // The worker can finish a download before the decline arrives.
-            return Ok(());
-        };
-        ensure!(
-            *tree == declined && flight.blob == blob,
-            "unavailable input differs from demand"
-        );
-        let mut pending = flight.lock()?;
-        // An expired claim may already belong to another origin. Do not
-        // disturb it; this notification applies only to our source.
-        if pending
-            .claim
-            .as_ref()
-            .is_some_and(|claim| claim.ticket == ticket)
-        {
-            pending.claim = None;
-            flight.changes.send_replace(());
+        let alternate = action.inputs.iter().find_map(|(&id, input)| {
+            (id != declined
+                && input.blobs().get(&blob.id) == Some(&blob.size)
+                && !action.unavailable.contains(&(id, blob.id)))
+            .then_some(id)
+        });
+        if action.demands.is_some() && self.backfills.decline(ticket, demand, alternate)? {
+            action.unavailable.insert((declined, blob.id));
+            state.changes.send_replace(());
         }
-        action.unavailable.insert((declined, blob.id));
-        if let Some((&alternate, _)) = action.inputs.iter().find(|(id, input)| {
-            input.blobs().get(&blob.id) == Some(&blob.size)
-                && !action.unavailable.contains(&(**id, blob.id))
-        }) {
-            *tree = alternate;
-        }
-        drop(pending);
-        state.changes.send_replace(());
         drop(state);
         Ok(())
     }

@@ -1847,6 +1847,15 @@ only after worker commit succeeds. Lazy backfill and original-package
 acquisition use peer-owned ingress and receiver-selected sources. The
 scheduler retains authorization, lease and catalog metadata only.
 
+Input backfill uses receiver/content single flights and an event-driven
+per-action index of ready, owned and blocked demands. A claim transition
+updates only the participating actions and signals their existing session
+watch; origin waits subscribe once and use the exact next relevant expiry.
+A claimed input takes precedence over a new ready demand, and expiration,
+declined sources, worker receipt or action teardown release the corresponding
+ownership without rescanning unrelated demands. The scheduler retains only
+active demand metadata and never holds its backfill lock across worker RPCs.
+
 Backfill observation refreshes an existing worker reservation and reports its
 currently missing stages; it never creates an absent reservation. An expired
 worker ticket is replaced under a new identity, and delayed commits or renewals
