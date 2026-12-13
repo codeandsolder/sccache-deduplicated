@@ -4078,6 +4078,53 @@ mod tests {
         execution.run(&command, checkpoint)
     }
 
+    fn verify_fixture_replay_identity(
+        replayed: &CompilerPlan,
+        executed: &CompilerPlan,
+    ) -> Result<()> {
+        let actual = replayed.spec.action_request()?.action_fingerprint()?;
+        let expected = executed.spec.action_request()?.action_fingerprint()?;
+        if actual != expected {
+            let actual_root = replayed
+                .spec
+                .root
+                .recipe
+                .compose_prepared(&replayed.inputs)?;
+            let expected_root = executed
+                .spec
+                .root
+                .recipe
+                .compose_prepared(&executed.inputs)?;
+            let paths = actual_root
+                .entries
+                .keys()
+                .chain(expected_root.entries.keys())
+                .collect::<BTreeSet<_>>();
+            for path in paths
+                .into_iter()
+                .filter(|path| actual_root.entries.get(*path) != expected_root.entries.get(*path))
+                .take(32)
+            {
+                eprintln!(
+                    "replay namespace difference {path:?}: replay={:?} executed={:?}",
+                    actual_root.entries.get(path),
+                    expected_root.entries.get(path)
+                );
+            }
+            eprintln!(
+                "replay archive roles: {:?}; executed archive roles: {:?}",
+                replayed.archive_projections, executed.archive_projections
+            );
+            eprintln!(
+                "replay link context: {:?}; executed link context: {:?}",
+                replayed.runtime_link_contexts, executed.runtime_link_contexts
+            );
+        }
+        assert_eq!(actual, expected);
+        assert_eq!(replayed.spec.outputs, executed.spec.outputs);
+        Ok(())
+    }
+
     fn verify_fixture_link_replay(
         plan: &CompilerPlan,
         next: &CompilerPlan,
@@ -4092,11 +4139,7 @@ mod tests {
             anyhow::bail!("live link receipt did not verify against the original plan");
         };
         replayed.spec.resolve_dependencies(Some(evidence))?;
-        assert_eq!(
-            replayed.spec.action_request()?.action_fingerprint()?,
-            next.spec.action_request()?.action_fingerprint()?
-        );
-        assert_eq!(replayed.spec.outputs, next.spec.outputs);
+        verify_fixture_replay_identity(&replayed, next)?;
         // A replay hit may subsequently become an exact-result
         // miss. Exercise the same verified seed and live linker
         // observations again, without a new planning action.
@@ -4111,11 +4154,7 @@ mod tests {
             anyhow::bail!("seeded live link could not be revalidated");
         };
         seeded.spec.resolve_dependencies(Some(evidence))?;
-        assert_eq!(
-            seeded.spec.action_request()?.action_fingerprint()?,
-            next.spec.action_request()?.action_fingerprint()?
-        );
-        assert_eq!(seeded.spec.outputs, next.spec.outputs);
+        verify_fixture_replay_identity(&seeded, next)?;
         Ok(())
     }
 
@@ -4224,9 +4263,11 @@ mod tests {
                         } else {
                             runtime_dependencies::resolve(next, None, &receipt)?
                         };
-                        next.runtime_link_required.clear();
-                        next.runtime_link_contexts.clear();
-                        next.seen_live_companions.clear();
+                        if !matches!(decision, DependencyDecision::Verified { .. }) {
+                            next.runtime_link_required.clear();
+                            next.runtime_link_contexts.clear();
+                            next.seen_live_companions.clear();
+                        }
                         requests.push(DependencyRequest::Runtime(Box::new(receipt.clone())));
                         receipts.push(receipt);
                         match decision {
@@ -5765,6 +5806,10 @@ void payload(void) {
     #[test]
     #[ignore = "requires nightly Rust, native archive tools and Linux Bubblewrap"]
     fn native_rust_compiler_plans() -> Result<()> {
+        let _ = env_logger::builder()
+            .is_test(true)
+            .filter_module("sccache::compiler::native", log::LevelFilter::Debug)
+            .try_init();
         let rustc = fixture_rustc()?;
         let fixture = CompilerPlanFixture::new()?;
         for (name, split_link) in [("completed rlib", false), ("split-linked bin", true)] {
@@ -6565,6 +6610,19 @@ pub fn value() -> u32 { 42 }
                 Vec::new(),
             ))?
             .context("missing retained incremental successor")?;
+        // A stock compiler cannot attest the analyzed source graph. It
+        // must reuse an unchanged verified session but reject it after a
+        // source edit; a provenance-aware compiler may reuse work products
+        // across the edit after its external closure is independently proven.
+        let source_provenance = first.spec.source_driver.is_some();
+        if !source_provenance {
+            let unchanged = execute_fixture_plan(&first, &fixture.store, &cwd)?;
+            assert!(
+                unchanged.incremental_seed_used(),
+                "unchanged stock compiler session was not restored"
+            );
+            assert_eq!(unchanged.successful_result(), baseline.successful_result());
+        }
         let (second, warm_link) = plan(43)?;
         assert_ne!(
             first.spec.action_request()?.action_fingerprint()?,
@@ -6576,9 +6634,10 @@ pub fn value() -> u32 { 42 }
         );
         assert!(first.spec.rust_incremental_family()?.is_some());
         let warm = execute_fixture_plan(&second, &fixture.store, &cwd)?;
-        assert!(
+        assert_eq!(
             warm.incremental_seed_used(),
-            "previous session was not restored"
+            source_provenance,
+            "a changed source may reuse retained work products only with compiler provenance"
         );
         let cold_store = NativeStore::open(&fixture.root.path().join("cold-reference-store"))?;
         let cold = execute_fixture_plan(&second, &cold_store, &cwd)?;
