@@ -306,23 +306,18 @@ fn install_panic_location_hook() {
     }));
 }
 
-fn initialize_server_session(
-    config: &Config,
-    notify: Option<&OsString>,
-) -> Result<Arc<CompilationSession>> {
-    match CompilationSession::from_config(config) {
-        Ok(session) => Ok(session),
-        Err(error) => {
-            error!("session init failed for: {error:?}");
-            notify_server_startup(
-                notify,
-                ServerStartup::Err {
-                    reason: error.to_string(),
-                },
-            )?;
-            Err(error)
+/// Report a startup failure before returning it to the process frontend.
+pub(crate) fn report_startup_error<T>(result: Result<T>, notify: Option<&OsString>) -> Result<T> {
+    result.inspect_err(|error| {
+        if let Err(notification) = notify_server_startup(
+            notify,
+            ServerStartup::Err {
+                reason: format!("{error:#}"),
+            },
+        ) {
+            warn!("could not notify server startup failure: {notification:#}");
         }
-    }
+    })
 }
 
 fn startup_runner<A: crate::net::Acceptor + Send + Sync + 'static>(
@@ -527,10 +522,10 @@ fn prepare_submission(
 ) -> Result<SubmissionService> {
     install_panic_location_hook();
     let client = Client::new();
-    let session = initialize_server_session(config, notify)?;
+    let session = report_startup_error(CompilationSession::from_config(config), notify)?;
     #[cfg(all(target_os = "linux", feature = "dist-client"))]
     if let Some(native) = native_client.native() {
-        native.prepare_recovery()?;
+        report_startup_error(native.prepare_recovery(), notify)?;
     }
     match bind_server(
         addr,
@@ -597,20 +592,26 @@ pub fn start_server(
     addr: &crate::net::SocketAddr,
     runtime: &Runtime,
 ) -> Result<()> {
-    anyhow::ensure!(
-        config.dist.native.is_none(),
-        "native submission requires a unified node (--peer node)"
-    );
-    info!("start_server: {addr}");
-    crate::config::configure_cas_codec(config.dist.cas_codec.as_deref())?;
-    crate::latency_trace::configure(config.traces.as_ref())?;
+    let notify = env::var_os("SCCACHE_STARTUP_NOTIFY");
+    report_startup_error(
+        (|| {
+            anyhow::ensure!(
+                config.dist.native.is_none(),
+                "native submission requires a unified node (--peer node)"
+            );
+            info!("start_server: {addr}");
+            crate::config::configure_cas_codec(config.dist.cas_codec.as_deref())?;
+            crate::latency_trace::configure(config.traces.as_ref())?;
+            Ok(())
+        })(),
+        notify.as_ref(),
+    )?;
 
     #[cfg(feature = "direct-metrics")]
     let _runtime_metrics = crate::telemetry::register_runtime(
         crate::telemetry::RuntimeRole::Submission,
         runtime.handle(),
     );
-    let notify = env::var_os("SCCACHE_STARTUP_NOTIFY");
     let service = prepare_submission(
         config,
         addr,
