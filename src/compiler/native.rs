@@ -3710,23 +3710,18 @@ fn record_compiler_stage(
     })
 }
 
+/// An exact replay is supplied only when the original invocation has a
+/// different compiler or filesystem coordinate contract. Arbitrary
+/// diagnostic streams are not a path grammar; do not rewrite or classify
+/// their contents using substrings of our synthetic namespace.
 fn requires_physical_replay(
     result: &Result<(NativeBuildResult, crate::build_runtime::ActionKey)>,
-    direct_link: bool,
 ) -> bool {
     match result {
         Ok((result, _)) => {
             !result.output.status.success()
-                || (direct_link
-                    && [&result.output.stdout, &result.output.stderr]
-                        .into_iter()
-                        .any(|bytes| {
-                            memchr::memmem::find(
-                                bytes,
-                                link_inputs::relocation::LOGICAL_ROOT.as_bytes(),
-                            )
-                            .is_some()
-                        }))
+                || !result.output.stdout.is_empty()
+                || !result.output.stderr.is_empty()
         }
         Err(error) => error.is::<super::artifact_relocation::RelocationFailure>(),
     }
@@ -3828,7 +3823,7 @@ pub(super) async fn compile(
             .execute(plan, mode, BTreeSet::new(), pool)
             .await;
         if let Some((replay, original_key)) = physical_replay
-            && requires_physical_replay(&result, direct_link)
+            && requires_physical_replay(&result)
         {
             let key = original_key.unwrap_or_else(|| {
                 if relocate_split_dwarf {
