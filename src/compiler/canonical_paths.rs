@@ -567,61 +567,27 @@ impl CanonicalRustPaths {
         self.literal_inputs = true;
     }
 
-    /// Cargo metadata observes the physical workspace, external manifests,
-    /// ancestor configuration and absolute package paths. Keep those names
-    /// unchanged, but independently relocate the compiler's output and
-    /// toolchain roots. A metadata input inside an output root requires the
-    /// physical layout instead: Cargo has not been given rewritten manifests.
+    /// Keep physical Cargo graph names without relocating unrelated output
+    /// leases. Output-root inputs may retain individual literal placements.
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     pub(super) fn preserve_workspace_namespace<'a>(
         &mut self,
         metadata_paths: impl IntoIterator<Item = &'a Path>,
     ) -> bool {
-        let Some(metadata_paths) = metadata_paths
-            .into_iter()
-            .map(|path| Some((path, path.canonicalize().ok()?)))
-            .collect::<Option<Vec<_>>>()
-        else {
-            return false;
-        };
-        self.preserve_observed_namespace(&metadata_paths)
+        self.preserve_observed_namespace(metadata_paths)
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    fn preserve_observed_namespace(&mut self, metadata_paths: &[(&Path, PathBuf)]) -> bool {
-        // Only the effective (longest-prefix) root owns an observation.
-        // Removing every ancestor also discards unrelated workspace reuse.
-        let physical: Vec<_> = metadata_paths
-            .iter()
-            .flat_map(|(path, resolved)| [*path, resolved.as_path()])
-            .collect();
-        let mut remove = HashSet::new();
-        for path in &physical {
-            if let Some((_, root, _)) = self.roots.mapped_root(path)
-                && !matches!(
-                    root.canonical.to_str(),
-                    Some("/target" | "/intermediate" | "/generated" | "/rust")
-                )
-            {
-                remove.insert(root.canonical.clone());
-            }
-        }
-        self.roots.retain(|root| !remove.contains(&root.canonical));
-        // A literal input inside a compiler-output root can be placed at
-        // its original location without relocating the whole output lease.
-        // Toolchain packaging has its own verified installation mapping.
-        for path in physical {
-            if let Some((_, root, _)) = self.roots.mapped_root(path) {
-                if root.canonical == Path::new("/rust") {
-                    return false;
-                }
-                self.roots.preserve_literal(path);
-            }
-        }
-        self.literal_inputs = true;
-        metadata_paths
-            .iter()
-            .all(|(path, resolved)| self.literal_paths_visible(path, resolved))
+    fn preserve_observed_namespace<'a>(
+        &mut self,
+        inputs: impl IntoIterator<Item = &'a Path>,
+    ) -> bool {
+        self.preserve_physical_topology(inputs, |root| {
+            matches!(
+                root.to_str(),
+                Some("/target" | "/intermediate" | "/generated")
+            )
+        })
     }
 
     /// Keep source-observed read-only namespaces literal without discarding
@@ -645,19 +611,20 @@ impl CanonicalRustPaths {
                 }
                 let resolved = path.canonicalize().ok()?;
                 (self.to_canonical(path) != path || self.to_canonical(&resolved) != resolved)
-                    .then_some((path, resolved))
+                    .then_some(path)
             })
             .collect::<Vec<_>>();
-        paths.is_empty() || self.preserve_observed_namespace(&paths)
+        paths.is_empty() || self.preserve_observed_namespace(paths)
     }
 
-    /// Keep exact input topology while preserving independent relocation
-    /// roots. Removing a nested root can expose a relocated ancestor; all
-    /// materialized coordinates must be independent of those roots too.
+    /// Preserve the actual physical planner coordinates. A consumer can
+    /// constrain an entire root or only the affected subtree; toolchain
+    /// packaging cannot split a relocated installation.
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    pub(super) fn preserve_literal_namespaces<'a>(
+    fn preserve_physical_topology<'a>(
         &mut self,
         inputs: impl IntoIterator<Item = &'a Path>,
+        literal_subtree: impl Fn(&Path) -> bool,
     ) -> bool {
         let Ok(coordinates) = inputs
             .into_iter()
@@ -666,14 +633,24 @@ impl CanonicalRustPaths {
         else {
             return false;
         };
-        let coordinates = coordinates.into_iter().flatten().collect::<Vec<_>>();
+        let coordinates = coordinates
+            .into_iter()
+            .flatten()
+            .collect::<std::collections::BTreeSet<_>>();
         loop {
-            let remove = coordinates
-                .iter()
-                .filter_map(|path| self.roots.mapped_root(path))
-                .map(|(_, root, _)| root.canonical.clone())
-                .collect::<HashSet<_>>();
-            if remove.is_empty() {
+            let mut remove = HashSet::new();
+            let mut literal = Vec::new();
+            for coordinate in &coordinates {
+                if let Some((_, root, _)) = self.roots.mapped_root(coordinate) {
+                    if literal_subtree(&root.canonical) {
+                        literal.push(coordinate);
+                    } else {
+                        remove.insert(root.canonical.clone());
+                    }
+                }
+            }
+            if remove.is_empty() && literal.is_empty() {
+                self.literal_inputs = true;
                 return coordinates.iter().all(|coordinate| {
                     !coordinate.starts_with("/tmp/home")
                         && !self
@@ -683,7 +660,19 @@ impl CanonicalRustPaths {
                 });
             }
             self.roots.retain(|root| !remove.contains(&root.canonical));
+            for coordinate in literal {
+                self.roots.preserve_literal(coordinate);
+            }
         }
+    }
+
+    /// Keep exact topology without discarding unrelated relocation roots.
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    pub(super) fn preserve_literal_namespaces<'a>(
+        &mut self,
+        inputs: impl IntoIterator<Item = &'a Path>,
+    ) -> bool {
+        self.preserve_physical_topology(inputs, |_| false)
     }
 
     /// The physical input planner retains the actual symlink and parent
@@ -745,31 +734,26 @@ impl CanonicalRustPaths {
         if self.roots.literal_roots.is_empty() {
             return true;
         }
-        for path in inputs {
-            if !self
-                .roots
-                .literal_roots
+        let inputs = inputs.into_iter().collect::<Vec<_>>();
+        loop {
+            let previous = self.roots.clone();
+            let literal = inputs
                 .iter()
-                .any(|root| path.starts_with(root))
-            {
-                continue;
-            }
-            let Ok(resolved) = path.canonicalize() else {
+                .copied()
+                .filter(|path| {
+                    self.roots
+                        .literal_roots
+                        .iter()
+                        .any(|root| path.starts_with(root))
+                })
+                .collect::<Vec<_>>();
+            if !self.preserve_physical_topology(literal, |root| root != Path::new("/rust")) {
                 return false;
-            };
-            for coordinate in [path, resolved.as_path()] {
-                if let Some((_, root, _)) = self.roots.mapped_root(coordinate) {
-                    if root.canonical == Path::new("/rust") {
-                        return false;
-                    }
-                    self.roots.preserve_literal(coordinate);
-                }
             }
-            if !self.literal_paths_visible(path, &resolved) {
-                return false;
+            if self.roots == previous {
+                return true;
             }
         }
-        true
     }
 
     /// The actual native command preserves source-observed values. A policy
@@ -2069,7 +2053,8 @@ mod tests {
         std::fs::write(workspace.join("Cargo.toml"), b"[workspace]")?;
         std::fs::write(lease.join("CACHEDIR.TAG"), b"")?;
         std::fs::write(workspace.join("lib.rs"), b"source")?;
-        std::fs::write(target.join("generated-value"), b"generated")?;
+        std::fs::write(rust.join("payload"), b"generated")?;
+        symlink("../../toolchain/payload", target.join("generated-value"))?;
         symlink("real", &generated)?;
         symlink(target.join("generated-value"), actual.join("value"))?;
         let name = OsString::from("OUT_DIR");
@@ -2124,6 +2109,7 @@ mod tests {
         let mut transformer = dist::PathTransformer::new();
         paths.add_to_transformer(&mut transformer);
         assert_eq!(transformer.as_dist_abs(&input).as_deref(), input.to_str());
+        assert_eq!(paths.to_canonical(&rust), rust);
         let mut inputs = crate::dist::pkg::CompilerInputs::new(transformer);
         inputs.file(&workspace.join("lib.rs"), None)?;
         inputs.file(&input, None)?;
@@ -2143,6 +2129,10 @@ mod tests {
         assert_eq!(
             std::fs::read_link(physical(&actual.join("value"))?)?,
             target.join("generated-value")
+        );
+        assert_eq!(
+            std::fs::read_link(physical(&target.join("generated-value"))?)?,
+            Path::new("../../toolchain/payload")
         );
         assert_eq!(
             std::fs::read(physical(&target.join("generated-value"))?)?,

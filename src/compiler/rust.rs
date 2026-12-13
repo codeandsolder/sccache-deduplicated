@@ -4606,44 +4606,56 @@ where
         // placements. Re-evaluate the independent consumers until the same
         // namespace satisfies all of them, before projecting Cargo metadata.
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let constrain_layout =
-            |paths: &mut CanonicalRustPaths| {
-                loop {
-                    let previous = paths.clone();
-                    if !paths.preserve_alias_namespaces(
-                        source_files
-                            .iter()
-                            .chain(&observed_dirs)
-                            .chain(&abs_externs)
-                            .chain(&abs_staticlibs)
-                            .chain(&archive_lookup_paths)
-                            .chain(&archive_members)
-                            .chain(&target_json_files)
-                            .chain(std::iter::once(&cwd))
-                            .chain(canonical_output_dir.iter())
-                            .chain(self.parsed_args.crate_link_paths.iter())
-                            .map(PathBuf::as_path),
-                    ) || !abs_staticlibs.iter().zip(&staticlib_hashes).all(
-                        |(archive, identity)| {
+        let constraint_inputs = source_files
+            .iter()
+            .chain(&observed_dirs)
+            .chain(&abs_externs)
+            .chain(&abs_staticlibs)
+            .chain(&archive_lookup_paths)
+            .chain(&archive_members)
+            .chain(&target_json_files)
+            .chain(std::iter::once(&cwd))
+            .chain(canonical_output_dir.iter())
+            .chain(
+                self.parsed_args
+                    .crate_link_paths
+                    .iter()
+                    .filter(|path| path.is_dir()),
+            )
+            .chain(&workspace_inputs.presence_paths)
+            .chain(&workspace_inputs.directories)
+            .chain(clippy_policy.iter().flat_map(|policy| &policy.directories))
+            .map(PathBuf::as_path)
+            .collect::<Vec<_>>();
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let constrain_layout = |paths: &mut CanonicalRustPaths| {
+            loop {
+                let previous = paths.clone();
+                if !paths.preserve_literal_input_paths(constraint_inputs.iter().copied())
+                    || !paths.preserve_alias_namespaces(constraint_inputs.iter().copied())
+                    || !abs_staticlibs
+                        .iter()
+                        .zip(&staticlib_hashes)
+                        .all(|(archive, identity)| {
                             constrain_thin_archive_layout(archive, identity, paths)
-                        },
-                    ) || clippy_policy
+                        })
+                    || clippy_policy
                         .as_ref()
                         .is_some_and(|policy| !policy.constrain_layout(paths))
-                        || dlltool_plan
-                            .as_ref()
-                            .is_some_and(|plan| !plan.constrain_layout(paths))
-                        || named_target
-                            .as_ref()
-                            .is_some_and(|spec| !spec.constrain_layout(paths, &cwd, &env_dep_names))
-                    {
-                        return false;
-                    }
-                    if *paths == previous {
-                        return true;
-                    }
+                    || dlltool_plan
+                        .as_ref()
+                        .is_some_and(|plan| !plan.constrain_layout(paths))
+                    || named_target
+                        .as_ref()
+                        .is_some_and(|spec| !spec.constrain_layout(paths, &cwd, &env_dep_names))
+                {
+                    return false;
                 }
-            };
+                if *paths == previous {
+                    return true;
+                }
+            }
+        };
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         if native_discovery
             && let Some(paths) = canonical_paths.as_mut()
@@ -4712,26 +4724,6 @@ where
             canonical_paths = None;
         }
 
-        #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        if native_discovery
-            && let Some(paths) = canonical_paths.as_mut()
-            && !paths.preserve_literal_input_paths(
-                source_files
-                    .iter()
-                    .chain(&observed_dirs)
-                    .chain(&abs_externs)
-                    .chain(&abs_staticlibs)
-                    .chain(&archive_lookup_paths)
-                    .chain(&archive_members)
-                    .chain(&target_json_files)
-                    .chain(std::iter::once(&cwd))
-                    .chain(canonical_output_dir.iter())
-                    .map(PathBuf::as_path),
-            )
-        {
-            canonical_paths = None;
-        }
-
         if let Some(canonical) = canonical_paths.as_ref()
             && let Some(path) = source_files
                 .iter()
@@ -4772,14 +4764,6 @@ where
                 &env_dep_names,
                 named_target.as_ref(),
             );
-            if canonical_paths.as_ref().is_some_and(|paths| {
-                named_target
-                    .as_ref()
-                    .is_some_and(|spec| !spec.canonical_visible(paths, &cwd, &env_dep_names))
-            }) {
-                debug!("Named Rust target search requires physical input layout");
-                canonical_paths = None;
-            }
         }
         let observes_relocated_environment = canonical_paths.as_ref().is_some_and(|canonical| {
             let mapped = canonical.env_to_canonical(&env_vars);
