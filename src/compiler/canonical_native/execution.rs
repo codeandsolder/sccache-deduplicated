@@ -21,6 +21,7 @@ pub(in crate::compiler) struct ExecutionProjection {
     verified_tree: Option<TreeId>,
     explicit_prefix_maps: bool,
     generated_file_maps: bool,
+    generated_maps: BTreeSet<String>,
     raw_inputs: BTreeSet<PathBuf>,
 }
 
@@ -33,6 +34,10 @@ impl ExecutionProjection {
             verified_tree: None,
             explicit_prefix_maps: paths.explicit_prefix_maps,
             generated_file_maps: !paths.debug_only,
+            generated_maps: paths
+                .compiler_options()
+                .filter_map(|arg| arg.into_string().ok())
+                .collect(),
             raw_inputs: BTreeSet::new(),
         }
     }
@@ -61,6 +66,7 @@ impl ExecutionProjection {
                     || bytes.starts_with(b"-ffile-prefix-map=")
             }),
             generated_file_maps: false,
+            generated_maps: BTreeSet::new(),
             raw_inputs,
         })
     }
@@ -230,7 +236,83 @@ impl ExecutionProjection {
         None
     }
 
-    fn arguments(&self, arguments: &[String]) -> Result<Vec<String>> {
+    /// A projected namespace can already realize every generated filename
+    /// mapping. Drop the redundant options only when the complete driver
+    /// command has no caller-owned map, competing substitution, forwarded
+    /// option grammar or observable command record. In particular an identity
+    /// map can shadow a nonidentity map, so individual maps are not removable
+    /// merely because their two operands happen to be equal.
+    fn generated_maps_are_redundant(&self, command: &NativeCommand) -> Result<bool> {
+        if self.generated_maps.is_empty()
+            || !matches!(
+                self.language,
+                crate::compiler::Language::C | crate::compiler::Language::Cxx
+            )
+            || command
+                .env_vars
+                .iter()
+                .any(|(name, value)| name == "CCC_OVERRIDE_OPTIONS" && !value.is_empty())
+        {
+            return Ok(false);
+        }
+        let mut found = false;
+        for argument in ArgsIter::new(
+            command.arguments.iter().map(OsString::from),
+            (gcc::ARGS, clang::ARGS),
+        )
+        .with_double_dashes()
+        {
+            let argument = argument?;
+            if matches!(argument, crate::compiler::args::Argument::Raw(_)) {
+                continue;
+            }
+            for token in argument.iter_os_strings() {
+                let Some(token) = token.to_str() else {
+                    return Ok(false);
+                };
+                if token.contains("prefix-map") {
+                    if !self.generated_maps.contains(token)
+                        || !self.prefix_option(token).is_some_and(|mapped| {
+                            mapped.split_once('=').is_some_and(|(_, operands)| {
+                                prefix_map_text(self.kind, operands)
+                                    .is_some_and(|(from, to)| from == to)
+                            })
+                        })
+                    {
+                        return Ok(false);
+                    }
+                    found = true;
+                } else if [
+                    "-Xclang",
+                    "-Xpreprocessor",
+                    "-Xassembler",
+                    "-Wp,",
+                    "-Wa,",
+                    "-frecord-",
+                    "-grecord-",
+                    "-gcodeview",
+                    "-flto",
+                    "-save-temps",
+                    "-fplugin",
+                    "-fpass-plugin",
+                    "-fprofile",
+                    "-specs",
+                    "--specs",
+                    "-wrapper",
+                    "@",
+                ]
+                .iter()
+                .any(|prefix| token.starts_with(prefix))
+                    || matches!(token, "-v" | "-###" | "--verbose" | "--coverage")
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    fn arguments(&self, arguments: &[String], elide_generated: bool) -> Result<Vec<String>> {
         let mut result = Vec::new();
         let mut identities = Vec::new();
         for argument in ArgsIter::new(
@@ -289,7 +371,9 @@ impl ExecutionProjection {
                     prefix_map_text(self.kind, operands).is_some_and(|(from, to)| from == to)
                 });
                 if identity {
-                    identities.push(mapped);
+                    if !elide_generated {
+                        identities.push(mapped);
+                    }
                 } else {
                     identities.sort_unstable();
                     result.append(&mut identities);
@@ -309,6 +393,7 @@ impl ExecutionProjection {
     pub(in crate::compiler) fn command(&self, command: &mut NativeCommand) -> Result<()> {
         // cc1 forwarding is a separate argument grammar; transform its
         // typed operands without treating arbitrary -D strings as paths.
+        let elide_generated = self.generated_maps_are_redundant(command)?;
         let mut result = Vec::new();
         let mut driver = Vec::new();
         let mut iter = command.arguments.iter().peekable();
@@ -317,17 +402,17 @@ impl ExecutionProjection {
                 driver.push(token.clone());
                 continue;
             }
-            result.extend(self.arguments(&std::mem::take(&mut driver))?);
+            result.extend(self.arguments(&std::mem::take(&mut driver), elide_generated)?);
             let mut forwarded = vec![iter.next().context("missing cc1 operand")?.clone()];
             while iter.peek().is_some_and(|next| *next == "-Xclang") {
                 iter.next();
                 forwarded.push(iter.next().context("missing cc1 operand")?.clone());
             }
-            for token in self.arguments(&forwarded)? {
+            for token in self.arguments(&forwarded, false)? {
                 result.extend(["-Xclang".to_owned(), token]);
             }
         }
-        result.extend(self.arguments(&driver)?);
+        result.extend(self.arguments(&driver, elide_generated)?);
         command.arguments = result;
         for (name, value) in &mut command.env_vars {
             if matches!(
@@ -698,7 +783,8 @@ mod tests {
             assert_eq!(source, "/__sccache/native/relative-tree/pkg/src/probe.c");
             assert_eq!(header, "/__sccache/native/relative-tree/include/dep.h");
             assert_eq!(worker, "/__sccache/native/relative-tree/pkg/build");
-            let args = projection.arguments(&[format!("-fdebug-prefix-map={physical}=/debug")])?;
+            let args =
+                projection.arguments(&[format!("-fdebug-prefix-map={physical}=/debug")], false)?;
             assert_eq!(args, [format!("-fdebug-prefix-map={worker}=/debug")]);
             commands.push((
                 worker,
@@ -748,7 +834,7 @@ mod tests {
             };
             let projection = ExecutionProjection::new(&paths);
             let original = format!("-ffile-prefix-map={source}={destination}");
-            let projected = projection.arguments(std::slice::from_ref(&original))?;
+            let projected = projection.arguments(std::slice::from_ref(&original), false)?;
             assert_eq!(
                 projected,
                 [format!("-ffile-prefix-map=/canonical={destination}")]
@@ -802,6 +888,7 @@ mod tests {
                     .iter()
                     .map(|arg| arg.to_string_lossy().into_owned())
                     .collect::<Vec<_>>(),
+                false,
             )?;
             let marker = b"# 1 \"/physical/target/out/probe/source.c\"\nconst char *name = __builtin_FILE();\n";
             assert!(projection.filename_contracts_match(
@@ -849,7 +936,7 @@ mod tests {
             "-fdebug-prefix-map=/physical/source=/canonical/source",
         ];
         let original = args.map(OsString::from);
-        let projected = projection.arguments(&args.map(str::to_owned))?;
+        let projected = projection.arguments(&args.map(str::to_owned), false)?;
         let ordinary = b"# 0 \"/physical/source/native.c\"\n# 1 \"/physical/build//\"\n# 1 \"/physical/source/native.c\"\nconst char *name = __builtin_FILE();\n";
         assert!(projection.filename_contracts_match(ordinary, &original, &projected, cwd));
         let mut explicit_line = ordinary.to_vec();
@@ -884,13 +971,16 @@ mod tests {
             let source = "-ffile-prefix-map=/short=/source".to_owned();
             let registry = "-ffile-prefix-map=/very/long/physical/root=/registry".to_owned();
             let substitution = "-ffile-prefix-map=/short=/other".to_owned();
-            let first = projection.arguments(&[source.clone(), registry.clone()])?;
+            let first = projection.arguments(&[source.clone(), registry.clone()], false)?;
             assert_eq!(
                 first,
-                projection.arguments(&[registry.clone(), source.clone()])?
+                projection.arguments(&[registry.clone(), source.clone()], false)?
             );
             assert_eq!(
-                projection.arguments(&[source.clone(), substitution.clone(), registry.clone()])?,
+                projection.arguments(
+                    &[source.clone(), substitution.clone(), registry.clone()],
+                    false
+                )?,
                 [
                     "-ffile-prefix-map=/source=/source",
                     "-ffile-prefix-map=/source=/other",
@@ -898,13 +988,95 @@ mod tests {
                 ]
             );
             assert_ne!(
-                projection.arguments(&[source.clone(), substitution.clone(), registry.clone()])?,
-                projection.arguments(&[substitution, source.clone(), registry])?
+                projection.arguments(
+                    &[source.clone(), substitution.clone(), registry.clone()],
+                    false
+                )?,
+                projection.arguments(&[substitution, source.clone(), registry], false)?
             );
             assert_eq!(
-                projection.arguments(&["--".into(), source.clone()])?,
+                projection.arguments(&["--".into(), source.clone()], false)?,
                 ["--".to_owned(), source]
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn projected_generated_maps_do_not_key_unused_namespace_aliases() -> Result<()> {
+        for kind in [CCompilerKind::Gcc, CCompilerKind::Clang] {
+            for debug_only in [false, true] {
+                let paths = NativeSourcePaths {
+                    kind,
+                    language: crate::compiler::Language::Cxx,
+                    maps: vec![
+                        PrefixMap {
+                            physical: "/physical".into(),
+                            canonical: "/canonical".into(),
+                        },
+                        PrefixMap {
+                            physical: "/physical-alias".into(),
+                            canonical: "/canonical".into(),
+                        },
+                    ],
+                    debug_only,
+                    explicit_prefix_maps: false,
+                };
+                let original = paths.compiler_options().collect::<Vec<_>>();
+                let projection = ExecutionProjection::new(&paths);
+                let mut command = NativeCommand {
+                    executable: "/usr/bin/c++".into(),
+                    argv0: None,
+                    arguments: ["-g", "-c", "/canonical/probe.cc", "-o", "/out/object.o"]
+                        .map(str::to_owned)
+                        .into_iter()
+                        .chain(
+                            original
+                                .iter()
+                                .map(|arg| arg.to_string_lossy().into_owned()),
+                        )
+                        .collect(),
+                    env_vars: Vec::new(),
+                    cwd: "/canonical".into(),
+                };
+                let original_command = command.arguments.clone();
+                projection.command(&mut command)?;
+                assert_eq!(
+                    command.arguments,
+                    ["-g", "-c", "/canonical/probe.cc", "-o", "/out/object.o"]
+                );
+                if !debug_only {
+                    assert!(projection.filename_contracts_match(
+                        b"# 1 \"/physical/probe.cc\"\nconst char *name = __builtin_FILE();\n",
+                        &original,
+                        &command.arguments,
+                        Path::new("/physical"),
+                    ));
+                }
+                // An identity map can suppress a competing user substitution.
+                // Recording and forwarded options must also retain the maps.
+                for flag in [
+                    "-ffile-prefix-map=/physical=/elsewhere",
+                    "-fmacro-prefix-map=/physical=/elsewhere",
+                    "-fdebug-prefix-map=/physical=/elsewhere",
+                    "-grecord-gcc-switches",
+                    "-frecord-command-line",
+                    "-Wp,-fmacro-prefix-map=/physical=/other",
+                    "-fcanon-prefix-map",
+                    "-v",
+                ] {
+                    command.arguments = original_command.clone();
+                    command.arguments.push(flag.into());
+                    projection.command(&mut command)?;
+                    assert!(
+                        command
+                            .arguments
+                            .iter()
+                            .any(|arg| arg.ends_with("=/canonical") && arg.contains("prefix-map")),
+                        "lost identity map with {flag}"
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -933,6 +1105,7 @@ mod tests {
                 .iter()
                 .map(|arg| arg.to_string_lossy().into_owned())
                 .collect::<Vec<_>>(),
+            false,
         )?;
         assert_eq!(
             projected,
