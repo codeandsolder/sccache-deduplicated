@@ -1800,28 +1800,58 @@ fn advisory_incremental_state_is_reclaimed_before_exact_results() -> Result<()> 
 }
 
 #[test]
-fn foreground_input_demand_protects_content_shared_with_an_unrelated_root() -> Result<()> {
+fn foreground_input_demand_protects_collateral_content_during_shared_reclamation() -> Result<()> {
     let directory = crate::store::immediate_allocation_tempdir()?;
     let store = NativeStore::open(directory.path())?;
+    let cold_shared = store.stage(&b"cold shared payload"[..])?;
+    let singleton = NativeStore::blob_retention_manifest(cold_shared.reference())?;
+    let singleton_id = store.publish_tree(&singleton, vec![cold_shared])?;
     let hot = store.stage(&b"frequently demanded bytes"[..])?;
     let hot_blob = hot.reference();
-    let mut hot_manifest = NativeStore::blob_retention_manifest(hot_blob)?;
-    hot_manifest.root.mode = 0o700;
-    let hot_id = store.publish_tree(&hot_manifest, vec![hot])?;
-    let lease = store.lookup_tree(hot_id)?.context("missing hot tree")?;
+    let mut ordinary = singleton;
+    ordinary.root.mode = 0o700;
+    ordinary.entries.insert(
+        TreePath::new(b"hot".to_vec())?,
+        TreeEntry::File {
+            blob: hot_blob,
+            metadata: TreeMetadata {
+                mode: 0o444,
+                modified: TreeTimestamp {
+                    seconds: 0,
+                    nanoseconds: 0,
+                },
+            },
+        },
+    );
+    let ordinary_id = store.publish_tree(&ordinary, vec![hot])?;
+    let lease = store
+        .lookup_tree(ordinary_id)?
+        .context("missing hot tree")?;
     for _ in 0..64 {
         store.record_input_demand([&lease])?;
     }
     drop(lease);
-    let cold = store.stage(&b"rarely requested artifact"[..])?;
-    let mut cold_manifest = NativeStore::blob_retention_manifest(cold.reference())?;
-    cold_manifest.root.mode = 0o700;
-    let cold_id = store.publish_tree(&cold_manifest, vec![cold])?;
-    // Direct tree popularity alone is not the reason to keep hot bytes.
-    assert_eq!(
-        store.plan_evictions(1)?.targets,
-        vec![EvictionTarget::Tree(cold_id)]
-    );
+    let alternative = publish(&store, "cold independent payload")?;
+    let plan = store.plan_evictions(2)?;
+    // Releasing the shared cold blob requires retiring its ordinary owner,
+    // which also owns frequently demanded bytes. Prefer cold independent
+    // content rather than rank the shared blob as though it lived alone.
+    assert_eq!(plan.targets[0].root(), result_usage(&store, alternative)?);
+    let mut limits = policy();
+    limits.max_resident_bytes =
+        Some(store.stats()?.allocated_bytes - measured(&store, b"cold independent payload")?);
+    limits.target_resident_bytes = limits.max_resident_bytes;
+    let report = store.reclaim(
+        limits,
+        || Ok(forecast(0)),
+        incoming_forecast(0),
+        || Ok(100_000),
+        |_| {},
+    )?;
+    assert_eq!(report.evicted_roots, 1);
+    assert!(store.lookup(alternative)?.is_none());
+    assert!(store.lookup_tree(singleton_id)?.is_some());
+    assert!(store.lookup_tree(ordinary_id)?.is_some());
     Ok(())
 }
 
