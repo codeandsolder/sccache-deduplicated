@@ -6277,6 +6277,7 @@ fn live_link_refinement_is_only_allowed_for_observed_runtime_layers() -> Result<
         environment: BTreeMap::new(),
         stdin: None,
         umask: 0o022,
+        address_space: crate::AddressSpaceLayout::Inherited,
     };
     let demand = DependencyDemand {
         sequence: 1,
