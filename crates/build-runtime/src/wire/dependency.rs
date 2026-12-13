@@ -797,6 +797,23 @@ pub enum DependencyDiscovery {
 }
 
 impl DependencyDiscovery {
+    /// Distinct verified receipts under one provisional action must own
+    /// independent, normally evictable CAS roots on both workers and the
+    /// scheduler. Re-observing identical receipt bytes is idempotent.
+    #[must_use]
+    pub fn fingerprint(
+        provisional: crate::ActionKey,
+        result: crate::ResultId,
+    ) -> crate::ActionFingerprint {
+        crate::ActionFingerprint {
+            schema: "native-dependency-discovery-receipt-v1".into(),
+            components: BTreeMap::from([
+                ("action".into(), ContentId(provisional.0)),
+                ("receipt".into(), ContentId(result.0)),
+            ]),
+        }
+    }
+
     /// Build the same discovery artifact at worker and scheduler from the
     /// authenticated final root and actual requests.
     /// # Errors

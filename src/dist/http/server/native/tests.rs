@@ -13,9 +13,9 @@ use super::*;
 use crate::dist::native::admission::Reservation;
 use crate::{
     build_runtime::{
-        Artifact, BlobRef, BuildPath, CommandSpec, ContentId, ExecutionRoot, ExecutionSpec,
-        OutputSpec, ResultManifest, SessionLimits, TreeManifest, TreeMetadata, TreeRecipe,
-        TreeTimestamp,
+        ActionMode, Artifact, BlobRef, BuildPath, CommandSpec, ContentId, ExecutionRoot,
+        ExecutionSpec, OutputSpec, ResultManifest, SessionLimits, TreeManifest, TreeMetadata,
+        TreeRecipe, TreeTimestamp,
         wire::{NativeAdmission, NativeStatus, ScheduleReply, WorkerAllocation},
     },
     dist::{JobAuthorizer as _, JobId, ServerId, native::NativeCacheClient},
@@ -2548,6 +2548,7 @@ fn cancellation_during_initial_admission_releases_ambiguous_owner_lease() -> Res
         let NativeAdmission::Hit {
             ticket: hit,
             manifest,
+            ..
         } = fixture
             .client
             .admit(None, &spec, ActionMode::Reuse, &BTreeMap::new())?
@@ -3211,6 +3212,7 @@ impl DirectUploadFixture<'_> {
         let NativeAdmission::Hit {
             ticket: hit,
             manifest,
+            ..
         } = client.admit(
             None,
             spec,
@@ -3806,6 +3808,7 @@ fn native_action_transfers_inputs_executes_and_retains_worker_result() -> Result
         let NativeAdmission::Hit {
             ticket: hit,
             manifest: cached,
+            ..
         } = client.admit(
             None,
             &spec,

@@ -1,0 +1,15 @@
+# Alternate dependency discovery receipts
+
+Native admission now carries a policy including rejected discovery receipt
+catalog generations. A discovery hit returns the corresponding generation;
+ordinary exact hits carry no generation. Clients and schedulers must agree
+on the new admission request and response shape. Drain in-flight jobs and
+transition scheduler, worker and client binaries together; rollback likewise
+requires a coordinated fleet transition.
+
+Discovery receipt manifests remain unchanged. Workers retain each verified
+receipt under a distinct action alias; the scheduler charges its secondary
+index to the existing result-catalog budget. Old single-receipt aliases are
+still eligible for validation and normal eviction. Existing exact action
+keys, CAS representation and result epoch remain unchanged. No storage
+migration or cache flush is required.

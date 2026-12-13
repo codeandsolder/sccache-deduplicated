@@ -759,51 +759,44 @@ impl NativeCacheClient {
         .await
     }
 
-    async fn publish_dependency_discovery(
+    async fn prepare_dependency_discovery(
         &self,
-        store: &NativeStore,
         ticket: Ticket,
         initial: &ActionRequest,
-        link: Option<&(
-            ActionRequest,
-            crate::build_runtime::wire::DependencyDiscovery,
-        )>,
+        discovery: Option<&crate::build_runtime::wire::DependencyDiscovery>,
         deadline: Instant,
         check: &LeaseCheck<'_>,
-    ) -> Result<(
-        crate::build_runtime::ActionFingerprint,
-        Option<crate::build_runtime::ResultLease>,
-    )> {
-        let Some((request, discovery)) = link else {
-            return Ok((initial.action_fingerprint()?, None));
+    ) -> Result<Option<PreparedDiscovery>> {
+        let Some(discovery) = discovery else {
+            return Ok(None);
         };
-        let store = store.clone();
         let discovery = discovery.clone();
-        let discovery_key = initial.action_fingerprint()?;
-        let (lease, receipt) = tokio::task::spawn_blocking(move || {
+        let provisional = initial.action_fingerprint()?.key()?;
+        let prepared = tokio::task::spawn_blocking(move || {
             let bytes = discovery.encode()?;
-            let manifest = discovery.manifest()?;
-            let staged = store.stage(bytes.as_slice())?;
-            let lease = store.publish_pinned(
-                &discovery_key,
-                &manifest,
-                vec![staged],
-                crate::build_runtime::ActionMode::Refresh,
-            )?;
-            Ok::<_, anyhow::Error>((lease, manifest))
+            let receipt = discovery.manifest()?;
+            let fingerprint = crate::build_runtime::wire::DependencyDiscovery::fingerprint(
+                provisional,
+                receipt.id()?,
+            );
+            Ok::<_, anyhow::Error>(PreparedDiscovery {
+                fingerprint,
+                receipt,
+                bytes,
+            })
         })
         .await??;
         super::retry_publication(deadline, || async {
             check()?;
             self.control_with_timeout_async::<_, ()>(
                 "dependency_begin",
-                &(ticket, &receipt),
+                &(ticket, &prepared.receipt),
                 self.timeout,
             )
             .await
         })
         .await?;
-        Ok((request.action_fingerprint()?, Some(lease)))
+        Ok(Some(prepared))
     }
 
     async fn publish_execution(
@@ -841,16 +834,19 @@ impl NativeCacheClient {
                 prepared.inputs.clear();
                 prepared.request.validate_result(&manifest)?;
                 let mut captured = captured;
-                let (fingerprint, discovery_lease) = self
-                    .publish_dependency_discovery(
-                        context.store,
+                let discovery = self
+                    .prepare_dependency_discovery(
                         ticket,
                         &prepared.request,
-                        link.as_ref(),
+                        link.as_ref().map(|(_, discovery)| discovery),
                         deadline,
                         check,
                     )
                     .await?;
+                let fingerprint = link
+                    .as_ref()
+                    .map_or(&prepared.request, |(request, _)| request)
+                    .action_fingerprint()?;
                 let retained = prepared
                     .grace
                     .publish(
@@ -861,6 +857,12 @@ impl NativeCacheClient {
                         check,
                     )
                     .await?;
+                let discovery_lease = if let Some(discovery) = discovery {
+                    let store = context.store.clone();
+                    Some(tokio::task::spawn_blocking(move || discovery.publish(&store)).await??)
+                } else {
+                    None
+                };
                 let publication_setup = publication_started.elapsed();
                 let result_bytes = manifest
                     .blobs()?
@@ -913,6 +915,26 @@ impl NativeCacheClient {
             }),
         )
         .await
+    }
+}
+
+/// An origin-approved completed receipt. Until the exact output is locally
+/// resident it owns only temporary metadata, not a durable CAS root.
+struct PreparedDiscovery {
+    fingerprint: crate::build_runtime::ActionFingerprint,
+    receipt: crate::build_runtime::ResultManifest,
+    bytes: Vec<u8>,
+}
+
+impl PreparedDiscovery {
+    fn publish(self, store: &NativeStore) -> Result<crate::build_runtime::ResultLease> {
+        let staged = store.stage(self.bytes.as_slice())?;
+        store.publish_pinned(
+            &self.fingerprint,
+            &self.receipt,
+            vec![staged],
+            crate::build_runtime::ActionMode::Refresh,
+        )
     }
 }
 

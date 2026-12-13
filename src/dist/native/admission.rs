@@ -3,8 +3,11 @@
 //! or an unknown response. A terminal reply hands ownership to the action Pin.
 use super::{NativeAdmission, NativeCacheClient, Ticket};
 use crate::build_runtime::{
-    ActionMode, ExecutionSpec, TreeId, TreeManifest,
-    wire::{RecomputeReserveReply, RecomputeReserveRequest, ReservationControl, TraceContext},
+    ExecutionSpec, TreeId, TreeManifest,
+    wire::{
+        AdmissionPolicy, RecomputeReserveReply, RecomputeReserveRequest, ReservationControl,
+        TraceContext,
+    },
 };
 use anyhow::{Context, Result, ensure};
 use std::{collections::BTreeMap, time::Duration};
@@ -36,11 +39,11 @@ impl<'a> Reservation<'a> {
         &self,
         trace: Option<TraceContext>,
         spec: &ExecutionSpec,
-        mode: ActionMode,
+        policy: &AdmissionPolicy,
         declared: &BTreeMap<TreeId, TreeManifest>,
     ) -> Result<NativeAdmission> {
         self.client
-            .admission_control("admit", &(self.ticket()?, trace, spec, mode, declared))
+            .admission_control("admit", &(self.ticket()?, trace, spec, policy, declared))
     }
 
     #[cfg(all(target_os = "linux", feature = "dist-client"))]

@@ -1,6 +1,6 @@
 //! Bounded, durable action-result metadata. No content pins or payloads.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io,
     path::{Path, PathBuf},
@@ -22,6 +22,7 @@ use crate::{
     analytics::{DuplicateMisses, DuplicatePublication, DuplicateReceipt},
 };
 
+mod discovery;
 mod incremental;
 pub use incremental::Retirement;
 
@@ -97,6 +98,7 @@ struct Receipt<M = ResultManifest> {
 pub(super) fn initialize(write: &WriteTransaction) -> Result<()> {
     write.open_table(MANIFESTS)?;
     write.open_table(AGE)?;
+    discovery::initialize(write)?;
     let mut state = write.open_table(STATE)?;
     for key in [BYTES, NEXT, LIMIT] {
         if state.get(key)?.is_none() {
@@ -109,6 +111,7 @@ pub(super) fn initialize(write: &WriteTransaction) -> Result<()> {
 pub(super) fn reset(write: &WriteTransaction) -> Result<()> {
     write.open_table(MANIFESTS)?.retain(|_, _| false)?;
     write.open_table(AGE)?.retain(|_, _| false)?;
+    discovery::reset(write)?;
     let mut state = write.open_table(STATE)?;
     state.insert(BYTES, 0)?;
     state.insert(NEXT, 0)?;
@@ -138,7 +141,9 @@ pub(super) fn forget(write: &WriteTransaction, action: ActionKey) -> Result<()> 
         return Ok(());
     };
     let receipt: Receipt = encoding().decode(value.value())?;
-    let removed = charge(value.value().len())?;
+    let removed = charge(value.value().len())?
+        .checked_add(discovery::forget(write, action, receipt.sequence)?)
+        .context("result history charge overflow")?;
     ensure!(
         write.open_table(AGE)?.remove(receipt.sequence)?.is_some(),
         "missing result history age index"
@@ -224,7 +229,7 @@ pub(super) fn remember_evicted<M: std::borrow::Borrow<ResultManifest>>(
     if limit == 0 {
         duplicate_results::forget(write, action)?;
     } else {
-        remember(write, action, manifest()?.borrow(), None, limit, None)?;
+        remember(write, action, manifest()?.borrow(), None, limit, None, None)?;
     }
     Ok(())
 }
@@ -236,6 +241,7 @@ pub(super) fn remember(
     producer: Option<PeerId>,
     limit: u64,
     recent: Option<&Mutex<RecentHits>>,
+    group: Option<ActionKey>,
 ) -> Result<bool> {
     if limit == 0 {
         return Ok(false);
@@ -251,7 +257,9 @@ pub(super) fn remember(
         manifest,
         producer,
     })?;
-    let added = charge(bytes.len())?;
+    let added = charge(bytes.len())?
+        .checked_add(group.map_or(0, |_| discovery::INDEX_CHARGE))
+        .context("result history charge overflow")?;
     if added > limit {
         drop(state);
         duplicate_results::forget(write, action)?;
@@ -277,6 +285,9 @@ pub(super) fn remember(
         .open_table(MANIFESTS)?
         .insert(&action.0, bytes.as_slice())?;
     write.open_table(AGE)?.insert(sequence, &action.0)?;
+    if let Some(group) = group {
+        discovery::insert(write, group, action, sequence)?;
+    }
     trim(write, limit, recent, Some(action))?;
     Ok(true)
 }
@@ -393,6 +404,14 @@ pub struct ResultCatalog {
     recent_hits: Mutex<RecentHits>,
 }
 
+enum Publication {
+    Exact {
+        expected: Option<ResultId>,
+        mode: ActionMode,
+    },
+    Discovery(ActionKey),
+}
+
 impl ResultCatalog {
     /// Open a metadata-only catalog with the same epoch semantics as worker
     /// stores. The caller chooses an owner-controlled state directory.
@@ -446,6 +465,40 @@ impl ResultCatalog {
             .transpose()
     }
 
+    /// Enumerate distinct retained discovery roots, newest publication first.
+    /// The original provisional key can also hold a receipt from before
+    /// alternate roots were introduced. It competes for the same budget.
+    pub(crate) fn discovery_candidates(
+        &self,
+        group: ActionKey,
+        rejected: &BTreeSet<u64>,
+    ) -> Result<Vec<ActionKey>> {
+        let read = self.db.begin_read()?;
+        let mut keys = discovery::candidates(&read, group, rejected)?;
+        let manifests = read.open_table(MANIFESTS)?;
+        if let Some(receipt) = lookup_receipt(&manifests, group)?
+            && !rejected.contains(&receipt.sequence)
+        {
+            keys.push(group);
+        }
+        Ok(keys)
+    }
+
+    /// The provisional action's single-flight permit is held by the caller.
+    /// Receipt metadata is charged and trimmed by the ordinary result
+    /// history transaction, and never pins worker payloads.
+    pub(crate) fn publish_discovery(
+        &self,
+        group: ActionKey,
+        manifest: &VerifiedOwnerManifest<ResultManifest>,
+        producer: PeerId,
+    ) -> Result<ResultId> {
+        crate::wire::DependencyDiscovery::reference(manifest.manifest())?;
+        let action = crate::wire::DependencyDiscovery::fingerprint(group, manifest.id()).key()?;
+        self.publish_receipt(action, manifest, producer, Publication::Discovery(group))
+            .map(|(id, _)| id)
+    }
+
     /// Mark a verified live owner hit, not a metadata-only lookup.
     pub(crate) fn record_hit(&self, action: ActionKey, generation: u64) {
         self.recent_hits
@@ -482,11 +535,28 @@ impl ResultCatalog {
         expected: Option<ResultId>,
         mode: ActionMode,
     ) -> Result<(ResultId, Option<DuplicatePublication>)> {
-        let action = fingerprint.key()?;
+        self.publish_receipt(
+            fingerprint.key()?,
+            manifest,
+            producer,
+            Publication::Exact { expected, mode },
+        )
+    }
+
+    fn publish_receipt(
+        &self,
+        action: ActionKey,
+        manifest: &VerifiedOwnerManifest<ResultManifest>,
+        producer: PeerId,
+        publication: Publication,
+    ) -> Result<(ResultId, Option<DuplicatePublication>)> {
         let result = manifest.id();
         let manifest = manifest.manifest();
-        let outputs = duplicate_results::OutputIdentity::new(manifest)?;
         let write = self.db.begin_write()?;
+        let (expected, group, mode) = match publication {
+            Publication::Exact { expected, mode } => (expected, None, mode),
+            Publication::Discovery(group) => (None, Some(group), ActionMode::Refresh),
+        };
         if let Some(previous) = lookup_receipt(&write.open_table(MANIFESTS)?, action)? {
             let previous = ResultReceipt::try_from(previous)?;
             ensure!(
@@ -498,21 +568,36 @@ impl ResultCatalog {
                     previous.manifest.manifest() == manifest,
                     "conflicting exact result manifest"
                 );
-                if previous.producer == producer {
+                if group.is_none() && previous.producer == producer {
                     return Ok((result, None));
                 }
             }
         }
-        // Counter/index and mapping are in the same transaction. Oversize
-        // metadata or a failed commit cannot erase a previous receipt.
-        let duplicate = duplicate_results::observe(
-            &write,
-            action,
-            outputs,
-            &result.0,
-            mode == ActionMode::Reuse,
-        )?;
-        let duplicate = duplicate
+        let duplicate = if let Some(group) = group {
+            // Each successful re-observation advances the catalog generation:
+            // a previously missing resolved result can now be resident.
+            // Replace an identical receipt stored under the original
+            // provisional alias rather than charging the same receipt twice.
+            if lookup_receipt(&write.open_table(MANIFESTS)?, group)?
+                .map(|receipt| receipt.manifest.id())
+                .transpose()?
+                == Some(result)
+            {
+                forget(&write, group)?;
+                duplicate_results::forget(&write, group)?;
+            }
+            None
+        } else {
+            // Counter/index and mapping are in the same transaction. Oversize
+            // metadata or a failed commit cannot erase a previous receipt.
+            let outputs = duplicate_results::OutputIdentity::new(manifest)?;
+            duplicate_results::observe(
+                &write,
+                action,
+                outputs,
+                &result.0,
+                mode == ActionMode::Reuse,
+            )?
             .map(|keys| -> Result<_> {
                 let manifests = write.open_table(MANIFESTS)?;
                 let receipt = |action: ActionKey| -> Result<DuplicateReceipt> {
@@ -539,7 +624,8 @@ impl ResultCatalog {
                     result_match,
                 })
             })
-            .transpose()?;
+            .transpose()?
+        };
         ensure!(
             remember(
                 &write,
@@ -547,7 +633,8 @@ impl ResultCatalog {
                 manifest,
                 Some(producer),
                 self.limit,
-                Some(&self.recent_hits)
+                Some(&self.recent_hits),
+                group,
             )?,
             "result receipt exceeds metadata catalog capacity"
         );
@@ -855,6 +942,90 @@ mod tests {
         let limit = catalog.stats()?.metadata_bytes;
         drop(catalog);
         ResultCatalog::open(path, 11, limit)
+    }
+
+    #[test]
+    fn discovery_receipts_share_catalog_budget_and_retire_their_indexes() -> Result<()> {
+        use crate::{owner_test_support::discovery as fixture, wire::DependencyDiscovery};
+        let dir = tempfile::tempdir()?;
+        let group = action("provisional").key()?;
+        let other_group = action("other").key()?;
+        let first = VerifiedOwnerManifest::new(fixture(b"first")?.manifest()?)?;
+        let second = VerifiedOwnerManifest::new(fixture(b"second")?.manifest()?)?;
+        let key = |group, manifest: &VerifiedOwnerManifest<ResultManifest>| {
+            DependencyDiscovery::fingerprint(group, manifest.id()).key()
+        };
+        let first_key = key(group, &first)?;
+        let second_key = key(group, &second)?;
+        let empty = BTreeSet::new();
+        let catalog = ResultCatalog::open(dir.path(), 11, 4096)?;
+        catalog.publish_discovery(group, &first, peer(1))?;
+        let first_charge = catalog.stats()?.metadata_bytes;
+        assert!(first_charge > discovery::INDEX_CHARGE);
+        catalog.publish_discovery(group, &second, peer(1))?;
+        let second_generation = catalog
+            .lookup(second_key)?
+            .context("missing receipt")?
+            .generation;
+        assert_eq!(
+            catalog.discovery_candidates(group, &empty)?,
+            vec![second_key, first_key]
+        );
+        assert_eq!(
+            catalog.discovery_candidates(group, &BTreeSet::from([second_generation]))?,
+            vec![first_key]
+        );
+        assert!(
+            catalog
+                .discovery_candidates(other_group, &empty)?
+                .is_empty()
+        );
+        let charge = catalog.stats()?.metadata_bytes;
+        assert_eq!(charge, 2 * first_charge);
+        catalog.publish_discovery(group, &second, peer(2))?;
+        assert_eq!(catalog.stats()?.metadata_bytes, charge);
+        assert_eq!(catalog.stats()?.entries, 2);
+        assert_eq!(
+            catalog.discovery_candidates(group, &BTreeSet::from([second_generation]))?,
+            vec![second_key, first_key]
+        );
+        drop(catalog);
+
+        // Reopening with a smaller budget must remove the stale secondary
+        // index in the same transaction as the result receipt.
+        let catalog = ResultCatalog::open(dir.path(), 11, first_charge)?;
+        assert_eq!(catalog.stats()?.metadata_bytes, first_charge);
+        assert_eq!(
+            catalog.discovery_candidates(group, &empty)?,
+            vec![second_key]
+        );
+        assert!(catalog.lookup(first_key)?.is_none());
+        let other_key = key(other_group, &first)?;
+        catalog.publish_discovery(other_group, &first, peer(1))?;
+        assert!(catalog.discovery_candidates(group, &empty)?.is_empty());
+        assert_eq!(
+            catalog.discovery_candidates(other_group, &empty)?,
+            vec![other_key]
+        );
+        assert!(catalog.lookup(second_key)?.is_none());
+        assert_eq!(catalog.stats()?.metadata_bytes, first_charge);
+        drop(catalog);
+
+        // Result epoch retirement must clear the group indexes too.
+        let catalog =
+            ResultCatalog::open_inner(dir.path(), 11, crate::RESULT_EPOCH + 1, first_charge)?;
+        assert!(
+            catalog
+                .discovery_candidates(other_group, &empty)?
+                .is_empty()
+        );
+        assert_eq!(catalog.stats()?.metadata_bytes, 0);
+        catalog.publish_discovery(group, &first, peer(1))?;
+        assert_eq!(
+            catalog.discovery_candidates(group, &empty)?,
+            vec![first_key]
+        );
+        Ok(())
     }
 
     #[test]

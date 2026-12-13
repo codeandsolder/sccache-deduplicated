@@ -28,9 +28,10 @@ use crate::build_runtime::{
     ActionMode, BlobRef, ContentId, ExecutionSpec, MaterializedTree, OpenedBlob, OutputKind,
     PreparedTree, ResultId, ResultManifest, TreeId, TreeManifest, TreePath,
     wire::{
-        BlobSourcePlan, ClientDeliveryObservation, EarlyArtifactReceipt, InputDemand, InputPoll,
-        NativeAdmission, NativeRunResult, NativeStatus, RecomputeQuote, RecomputeQuoteReply,
-        RecomputeQuoteRequest, RecomputeReserveRequest, ScheduleReply, Ticket, WorkerAllocation,
+        AdmissionPolicy, BlobSourcePlan, ClientDeliveryObservation, EarlyArtifactReceipt,
+        InputDemand, InputPoll, NativeAdmission, NativeRunResult, NativeStatus, RecomputeQuote,
+        RecomputeQuoteReply, RecomputeQuoteRequest, RecomputeReserveRequest, ScheduleReply, Ticket,
+        WorkerAllocation,
     },
 };
 
@@ -331,6 +332,9 @@ impl InputProvider for LocalInputs<'_> {
         &mut self,
         demand: &crate::build_runtime::wire::DependencyDemand,
     ) -> Result<crate::build_runtime::wire::DependencyResolution> {
+        if demand.sequence == 0 {
+            self.sources.reset_dependencies();
+        }
         let (resolution, trees) = self
             .dependency_resolver
             .as_mut()
@@ -1077,6 +1081,7 @@ impl NativeCacheClient {
         let policy = selection.build;
         validate_policy(policy)?;
         let mut mode = policy.mode;
+        let mut rejected_discoveries = BTreeSet::new();
         spec.validate()?;
         let initial = spec;
         let mut spec = initial.clone();
@@ -1092,12 +1097,36 @@ impl NativeCacheClient {
             self.check_action()?;
             let remaining = policy.timeout.saturating_sub(start.elapsed());
             ensure!(!remaining.is_zero(), "native admission timed out");
-            let admission = reservation.admit(trace, &spec, mode, &declared)?;
+            let discovers = spec.discovers_dependencies();
+            let replaying = initial.discovers_dependencies() && !discovers;
+            let query = AdmissionPolicy {
+                mode,
+                rejected_discoveries: if discovers {
+                    rejected_discoveries.clone()
+                } else {
+                    BTreeSet::new()
+                },
+            };
+            let admission = reservation.admit(trace, &spec, &query, &declared)?;
             let resumed = !matches!(admission, NativeAdmission::InFlight { .. })
                 && std::mem::replace(&mut waiting, ProducerWait::Idle) != ProducerWait::Idle;
             match admission {
-                NativeAdmission::Hit { ticket, manifest } => {
-                    if spec.discovers_dependencies() {
+                NativeAdmission::Hit {
+                    ticket,
+                    manifest,
+                    discovery_generation,
+                } => {
+                    ensure!(
+                        mode == ActionMode::Reuse,
+                        "forced execution returned a cache hit"
+                    );
+                    if discovers {
+                        let generation =
+                            discovery_generation.context("missing discovery generation")?;
+                        ensure!(
+                            rejected_discoveries.insert(generation),
+                            "scheduler repeated an excluded discovery generation"
+                        );
                         if !self.replay_dependency_discovery(
                             (&mut reservation, ticket, trace, resumed),
                             &mut spec,
@@ -1106,41 +1135,39 @@ impl NativeCacheClient {
                             policy.renewal_interval,
                         )? {
                             spec = initial.clone();
-                            mode = ActionMode::Refresh;
                         }
-                        input_trees = spec.input_trees();
-                        declared.clear();
-                        reservation = super::admission::Reservation::open(self, self.timeout)?;
-                        continue;
-                    }
-                    let pin = self.admission_pin(
-                        &mut reservation,
-                        ticket,
-                        trace,
-                        selected,
-                        resumed,
-                        inputs,
-                    )?;
-                    ensure!(
-                        mode == ActionMode::Reuse,
-                        "forced execution returned a cache hit"
-                    );
-                    if !selection.accepts(&manifest)? {
+                    } else {
+                        ensure!(
+                            discovery_generation.is_none(),
+                            "unexpected discovery generation"
+                        );
+                        let pin = self.admission_pin(
+                            &mut reservation,
+                            ticket,
+                            trace,
+                            selected,
+                            resumed,
+                            inputs,
+                        )?;
+                        if selection.accepts(&manifest)? {
+                            return Ok(Outcome::Ready {
+                                delivery: Box::new(Delivery {
+                                    pin,
+                                    publication: None,
+                                    plans: None,
+                                }),
+                                source: NativeBuildSource::Hit,
+                                manifest,
+                            });
+                        }
                         // Reject the receipt before any output staging or transfer.
                         drop(pin);
-                        mode = ActionMode::Refresh;
-                        reservation = super::admission::Reservation::open(self, self.timeout)?;
-                        continue;
+                        if replaying {
+                            spec = initial.clone();
+                        } else {
+                            mode = ActionMode::Refresh;
+                        }
                     }
-                    return Ok(Outcome::Ready {
-                        delivery: Box::new(Delivery {
-                            pin,
-                            publication: None,
-                            plans: None,
-                        }),
-                        source: NativeBuildSource::Hit,
-                        manifest,
-                    });
                 }
                 NativeAdmission::InFlight {
                     producer,
@@ -1148,25 +1175,35 @@ impl NativeCacheClient {
                 } => {
                     self.check_action()?;
                     report_waiting_producer(inputs, trace, &mut waiting, producer)?;
-                    // No speculative duplicate compilation.
+                    // No speculative duplicate compilation. A new successful
+                    // discovery publication has a new catalog generation,
+                    // even if its receipt bytes have not changed.
                     reservation.wait_for_producer(
                         generation,
                         policy.timeout.saturating_sub(start.elapsed()),
                     )?;
+                    continue;
                 }
                 NativeAdmission::MissingInputs { trees } => {
-                    self.check_action()?;
-                    if resumed {
-                        inputs.progress(NativeProgress::Phase(Phase::CacheLookup))?;
+                    if replaying {
+                        // This candidate has no live exact result. Do not
+                        // prepare inputs for a compilation we cannot authorize.
+                        spec = initial.clone();
+                    } else {
+                        self.check_action()?;
+                        if resumed {
+                            inputs.progress(NativeProgress::Phase(Phase::CacheLookup))?;
+                        }
+                        self.declare_missing_inputs(
+                            &mut declared,
+                            &input_trees,
+                            trees,
+                            inputs,
+                            start,
+                            policy.timeout,
+                        )?;
+                        continue;
                     }
-                    self.declare_missing_inputs(
-                        &mut declared,
-                        &input_trees,
-                        trees,
-                        inputs,
-                        start,
-                        policy.timeout,
-                    )?;
                 }
                 NativeAdmission::Compile { ticket } => {
                     let pin = self.admission_pin(
@@ -1177,34 +1214,33 @@ impl NativeCacheClient {
                         resumed,
                         inputs,
                     )?;
-                    if initial.discovers_dependencies() && !spec.discovers_dependencies() {
-                        // Discovery only predicts the closure. A miss can
-                        // change the linker's behavior (including retries).
-                        // Re-enter the actual continuation, not a direct
-                        // compiler invocation with yesterday's input set.
+                    if replaying {
+                        // Discovery only predicts the closure. An exact-result
+                        // miss must try remaining receipts before reserving
+                        // the original continuation, never compile directly
+                        // using an old receipt's inputs.
                         drop(pin);
                         spec = initial.clone();
-                        input_trees = spec.input_trees();
-                        declared.clear();
-                        mode = ActionMode::Refresh;
-                        reservation = super::admission::Reservation::open(self, self.timeout)?;
-                        continue;
-                    }
-                    if selection.expected.is_some() && mode == ActionMode::Reuse {
+                    } else if selection.expected.is_some() && mode == ActionMode::Reuse {
                         // The expected receipt has no live owner. Release the
                         // ordinary reuse reservation before mandatory refresh.
                         drop(pin);
                         mode = ActionMode::Refresh;
-                        reservation = super::admission::Reservation::open(self, self.timeout)?;
-                        continue;
+                    } else {
+                        let effective = NativeBuildPolicy {
+                            mode,
+                            ..policy.clone()
+                        };
+                        return self.run_admitted(pin, &spec, inputs, &effective, start);
                     }
-                    let effective = NativeBuildPolicy {
-                        mode,
-                        ..policy.clone()
-                    };
-                    return self.run_admitted(pin, &spec, inputs, &effective, start);
                 }
             }
+            // Every candidate starts from the original declaration, and a
+            // resolved candidate has its own exact-result reservation.
+            input_trees = spec.input_trees();
+            declared.clear();
+            drop(reservation);
+            reservation = super::admission::Reservation::open(self, self.timeout)?;
         }
     }
 

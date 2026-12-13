@@ -1,6 +1,6 @@
 //! Scheduler result admission and publication without scheduler CAS content.
 //! A receipt records semantic identity; only a live worker lease proves a hit.
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 
@@ -124,7 +124,7 @@ impl OwnerCompilePermit {
         })
         .await
         .context("timed out admitting resolved link")??;
-        self.publish(producer, discovery).await?;
+        self.publish_inner(producer, discovery, true).await?;
         Ok(final_lease)
     }
 
@@ -133,6 +133,15 @@ impl OwnerCompilePermit {
     /// # Errors
     /// Missing producer content, expiry, stale receipt or storage failure.
     pub async fn publish(self, producer: PeerId, manifest: ResultManifest) -> Result<RemoteResult> {
+        self.publish_inner(producer, manifest, false).await
+    }
+
+    async fn publish_inner(
+        self,
+        producer: PeerId,
+        manifest: ResultManifest,
+        discovery: bool,
+    ) -> Result<RemoteResult> {
         ensure!(
             self.recompute_target
                 .is_none_or(|target| target == producer),
@@ -147,13 +156,22 @@ impl OwnerCompilePermit {
             .context("producing worker does not own its declared result")?;
         ensure!(lease.valid(), OwnerLeaseError::Expired);
         tokio::task::spawn_blocking(move || {
-            let (id, duplicate) = results.catalog.publish(
-                &self.fingerprint,
-                &verified,
-                producer,
-                self.previous,
-                self.mode,
-            )?;
+            let (id, duplicate) = if discovery {
+                (
+                    results
+                        .catalog
+                        .publish_discovery(self.key(), &verified, producer)?,
+                    None,
+                )
+            } else {
+                results.catalog.publish(
+                    &self.fingerprint,
+                    &verified,
+                    producer,
+                    self.previous,
+                    self.mode,
+                )?
+            };
             ensure!(
                 id == lease.id(),
                 "published receipt differs from owner lease"
@@ -221,26 +239,49 @@ impl OwnerResults {
         fingerprint: ActionFingerprint,
         mode: ActionMode,
     ) -> Result<OwnerAdmission> {
+        Ok(self.admit_selected(trace, fingerprint, mode, None).await?.0)
+    }
+
+    /// The discovery group and its exact final results share ordinary
+    /// ownership checks and the provisional action's single flight.
+    pub(crate) async fn admit_selected(
+        &self,
+        trace: Option<TraceContext>,
+        fingerprint: ActionFingerprint,
+        mode: ActionMode,
+        rejected_discoveries: Option<&BTreeSet<u64>>,
+    ) -> Result<(OwnerAdmission, Option<u64>)> {
         let key = fingerprint.key()?;
         let reservation = self.flights.reserve(key, trace)?;
         let (previous, owner_miss) = if mode == ActionMode::Reuse {
-            match self.lookup(key).await? {
-                OwnerLookup::Hit(lease) => return Ok(OwnerAdmission::Hit(lease)),
+            let (lookup, generation) = if let Some(rejected) = rejected_discoveries {
+                self.lookup_discovery(key, rejected).await?
+            } else {
+                (self.lookup(key).await?, None)
+            };
+            match lookup {
+                OwnerLookup::Hit(lease) => return Ok((OwnerAdmission::Hit(lease), generation)),
                 OwnerLookup::MissingReceipt => (None, None),
                 OwnerLookup::Unavailable { previous, evidence } => (Some(previous), Some(evidence)),
             }
         } else {
             // A competing forced refresh need not read the catalog.
             if let FlightAdmission::InFlight(producer) = reservation {
-                return Ok(OwnerAdmission::InFlight(producer));
+                return Ok((OwnerAdmission::InFlight(producer), None));
             }
-            (self.previous(key).await?, None)
+            let previous = if rejected_discoveries.is_some() {
+                None
+            } else {
+                self.previous(key).await?
+            };
+            (previous, None)
         };
         // The watermark is taken before releasing the compile permit to
         // scheduling. Matches published later are not evidence of an
         // already-existing cache entry at admission.
         let admission_generation = if mode == ActionMode::Reuse
             && previous.is_none()
+            && rejected_discoveries.is_none()
             && trace.is_some()
             && self.duplicate_observer.is_some()
             && matches!(&reservation, FlightAdmission::Reserved(_))
@@ -250,7 +291,7 @@ impl OwnerResults {
         } else {
             None
         };
-        Ok(match reservation {
+        let admission = match reservation {
             FlightAdmission::InFlight(producer) => OwnerAdmission::InFlight(producer),
             FlightAdmission::Reserved(flight) => {
                 OwnerAdmission::Compile(Box::new(OwnerCompilePermit {
@@ -265,7 +306,8 @@ impl OwnerResults {
                     admission_generation,
                 }))
             }
-        })
+        };
+        Ok((admission, None))
     }
 
     /// Capture the durable generation underlying a live hit without reserving
@@ -362,6 +404,47 @@ impl OwnerResults {
         let Some(receipt) = self.receipt(action).await? else {
             return Ok(OwnerLookup::MissingReceipt);
         };
+        self.acquire_receipt(action, receipt).await
+    }
+
+    async fn lookup_discovery(
+        &self,
+        group: ActionKey,
+        rejected: &BTreeSet<u64>,
+    ) -> Result<(OwnerLookup, Option<u64>)> {
+        let candidates = {
+            let catalog = Arc::clone(&self.catalog);
+            let rejected = rejected.clone();
+            tokio::task::spawn_blocking(move || catalog.discovery_candidates(group, &rejected))
+                .await??
+        };
+        let mut miss = OwnerLookup::MissingReceipt;
+        for action in candidates {
+            let Some(receipt) = self.receipt(action).await? else {
+                continue;
+            };
+            let generation = receipt.generation;
+            if rejected.contains(&generation) {
+                continue;
+            }
+            match self.acquire_receipt(action, receipt).await? {
+                hit @ OwnerLookup::Hit(_) => return Ok((hit, Some(generation))),
+                unavailable @ OwnerLookup::Unavailable { .. }
+                    if matches!(miss, OwnerLookup::MissingReceipt) =>
+                {
+                    miss = unavailable;
+                }
+                _ => {}
+            }
+        }
+        Ok((miss, None))
+    }
+
+    async fn acquire_receipt(
+        &self,
+        action: ActionKey,
+        receipt: ResultReceipt,
+    ) -> Result<OwnerLookup> {
         let lease = match self
             .owners
             .discover(Some(receipt.producer), &receipt.manifest)
@@ -519,6 +602,172 @@ mod tests {
             ))
         );
         drop(permit);
+        Ok(())
+    }
+
+    async fn commit_discovery(
+        permit: OwnerCompilePermit,
+        store: &NativeStore,
+        producer: PeerId,
+        marker: &str,
+    ) -> Result<ResultManifest> {
+        let discovery = crate::owner_test_support::discovery(marker.as_bytes())?;
+        let receipt = discovery.manifest()?;
+        let fingerprint =
+            crate::wire::DependencyDiscovery::fingerprint(permit.key(), receipt.id()?);
+        store.publish(
+            &fingerprint,
+            &receipt,
+            vec![store.stage(discovery.encode()?.as_slice())?],
+            ActionMode::Refresh,
+        )?;
+        let resolved = action(marker);
+        let manifest = publish_worker(store, &resolved, marker.as_bytes())?;
+        let result = permit
+            .publish_discovery(
+                producer,
+                receipt.clone(),
+                resolved,
+                manifest.clone(),
+                Duration::from_secs(2),
+            )
+            .await?;
+        assert_eq!(result.manifest(), &manifest);
+        Ok(receipt)
+    }
+
+    async fn discovery_hit(
+        results: &OwnerResults,
+        provisional: &ActionFingerprint,
+        rejected: &BTreeSet<u64>,
+        expected: &ResultManifest,
+    ) -> Result<u64> {
+        let (OwnerAdmission::Hit(lease), Some(generation)) = results
+            .admit_selected(None, provisional.clone(), ActionMode::Reuse, Some(rejected))
+            .await?
+        else {
+            anyhow::bail!("expected live discovery candidate");
+        };
+        assert_eq!(lease.manifest(), expected);
+        Ok(generation)
+    }
+
+    #[tokio::test]
+    async fn alternate_discovery_receipts_remain_resident_and_share_the_provisional_flight()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = NativeStore::open(&dir.path().join("worker"))?;
+        let peer = PeerId::from_digest([1; 32]);
+        let fleet = Arc::new(Fleet::default());
+        fleet.add(peer, store.clone())?;
+        let results = OwnerResults::new(
+            ResultCatalog::open(&dir.path().join("scheduler"), 11, 64 * 1024)?,
+            fleet.clone(),
+            Duration::from_millis(10),
+            2,
+        )?;
+        let provisional = action("provisional");
+        let empty = BTreeSet::new();
+        let admit = |mode, rejected| {
+            results.admit_selected(None, provisional.clone(), mode, Some(rejected))
+        };
+        let (OwnerAdmission::Compile(first), None) = admit(ActionMode::Reuse, &empty).await? else {
+            anyhow::bail!("cold discovery must compile");
+        };
+        assert!(matches!(
+            admit(ActionMode::Reuse, &empty).await?.0,
+            OwnerAdmission::InFlight(_)
+        ));
+        let first = commit_discovery(*first, &store, peer, "first").await?;
+        let first_generation = discovery_hit(&results, &provisional, &empty, &first).await?;
+        let rejected = BTreeSet::from([first_generation]);
+        let (OwnerAdmission::Compile(second), None) = admit(ActionMode::Reuse, &rejected).await?
+        else {
+            anyhow::bail!("an excluded receipt must not block new discovery");
+        };
+        assert!(matches!(
+            admit(ActionMode::Reuse, &rejected).await?.0,
+            OwnerAdmission::InFlight(_)
+        ));
+        assert_eq!(
+            discovery_hit(&results, &provisional, &empty, &first).await?,
+            first_generation
+        );
+        let second = commit_discovery(*second, &store, peer, "second").await?;
+        assert_ne!(first, second);
+
+        // Both independently evictable worker roots remain, not just the
+        // latest alias, and both resolved output receipts are ordinary hits.
+        for (marker, receipt) in [("first", &first), ("second", &second)] {
+            let key =
+                crate::wire::DependencyDiscovery::fingerprint(provisional.key()?, receipt.id()?)
+                    .key()?;
+            assert!(store.lookup(key)?.is_some());
+            let OwnerLookup::Hit(lease) = results.lookup(action(marker).key()?).await? else {
+                anyhow::bail!("missing independently published exact result");
+            };
+            let Artifact::File { blob, .. } = &lease.manifest().outputs["obj"] else {
+                anyhow::bail!("expected final file");
+            };
+            assert_eq!(blob.id, crate::ContentId::of(marker.as_bytes()));
+        }
+        let second_generation = discovery_hit(&results, &provisional, &empty, &second).await?;
+        assert_eq!(
+            discovery_hit(
+                &results,
+                &provisional,
+                &BTreeSet::from([second_generation]),
+                &first
+            )
+            .await?,
+            first_generation
+        );
+        let rejected = BTreeSet::from([first_generation, second_generation]);
+        let (OwnerAdmission::Compile(abandoned), None) =
+            admit(ActionMode::Reuse, &rejected).await?
+        else {
+            anyhow::bail!("all candidates were rejected");
+        };
+        drop(abandoned);
+        assert_eq!(results.stats()?.entries, 4);
+
+        // Refresh is exclusive and never returns a discovery hit. A reuse
+        // waiter can still acquire historical results while it runs.
+        let (OwnerAdmission::Compile(refresh), None) = admit(ActionMode::Refresh, &empty).await?
+        else {
+            anyhow::bail!("explicit refresh must compile");
+        };
+        assert!(matches!(
+            admit(ActionMode::Refresh, &empty).await?.0,
+            OwnerAdmission::InFlight(_)
+        ));
+        assert_eq!(
+            discovery_hit(&results, &provisional, &empty, &second).await?,
+            second_generation
+        );
+        assert_eq!(
+            commit_discovery(*refresh, &store, peer, "second").await?,
+            second
+        );
+        let renewed_generation = discovery_hit(&results, &provisional, &rejected, &second).await?;
+        assert!(renewed_generation > second_generation);
+        assert_eq!(results.stats()?.entries, 4);
+
+        // A newer catalog receipt without a live owner cannot mask a
+        // resident older receipt. A disconnected worker needs no pin.
+        let other_store = NativeStore::open(&dir.path().join("other"))?;
+        let other_peer = PeerId::from_digest([2; 32]);
+        fleet.add(other_peer, other_store.clone())?;
+        let (OwnerAdmission::Compile(third), None) = admit(ActionMode::Refresh, &empty).await?
+        else {
+            anyhow::bail!("expected refresh on second owner");
+        };
+        commit_discovery(*third, &other_store, other_peer, "third").await?;
+        fleet.remove(other_peer);
+        assert_eq!(
+            discovery_hit(&results, &provisional, &empty, &second).await?,
+            renewed_generation
+        );
         Ok(())
     }
 

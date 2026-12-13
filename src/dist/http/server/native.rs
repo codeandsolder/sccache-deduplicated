@@ -23,14 +23,14 @@ use tokio_util::io::StreamReader;
 use super::{super::transport::BoundedReadError, role_error};
 use crate::{
     build_runtime::{
-        ActionMode, AdmissionOwnerEvidence, ArchiveLength, BlobEncoding, BlobRef, Direction,
-        ExecutionSpec, NativeInputRejected, NativeInputSource, NativeLeaseRejected,
-        NativeServiceBusy, NativeSessions, NativeStore, NativeUploadAlreadyStaged, NetworkMeter,
-        NetworkSnapshot, PackageCatalog, PackageIdentity, PackageImportLimits, PackagePreparation,
-        PackageSource, Peer, RecomputePreparation, SchedulePreparation, ScheduleReservation,
-        TreeId, TreeManifest, VerifiedPackage,
+        AdmissionOwnerEvidence, ArchiveLength, BlobEncoding, BlobRef, Direction, ExecutionSpec,
+        NativeInputRejected, NativeInputSource, NativeLeaseRejected, NativeServiceBusy,
+        NativeSessions, NativeStore, NativeUploadAlreadyStaged, NetworkMeter, NetworkSnapshot,
+        PackageCatalog, PackageIdentity, PackageImportLimits, PackagePreparation, PackageSource,
+        Peer, RecomputePreparation, SchedulePreparation, ScheduleReservation, TreeId, TreeManifest,
+        VerifiedPackage,
         wire::{
-            BlobRecipient, BlobSource, BlobSourcePlan, Publisher, RecomputeQuote,
+            AdmissionPolicy, BlobRecipient, BlobSource, BlobSourcePlan, Publisher, RecomputeQuote,
             RecomputeQuoteReply, RecomputeQuoteRequest, RecomputeReserveRequest, RecomputeWitness,
             ScheduleReply, Ticket, UploadHeader,
         },
@@ -1613,11 +1613,11 @@ async fn admit_response(
             .read_bounded(limit)
             .await
             .context("native admission body")?;
-        let (ticket, trace, input, mode, declared): (
+        let (ticket, trace, input, policy, declared): (
             Ticket,
             Option<crate::latency_trace::TraceContext>,
             ExecutionSpec,
-            ActionMode,
+            AdmissionPolicy,
             BTreeMap<TreeId, TreeManifest>,
         ) = decode_metadata(&data, limit)?;
         ensure!(
@@ -1639,7 +1639,7 @@ async fn admit_response(
                 owner,
                 trace,
                 input.action_request()?,
-                mode,
+                policy,
                 declared,
             )
             .await;

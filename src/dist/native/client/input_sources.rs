@@ -10,6 +10,7 @@ pub(super) struct InputSources {
     // Each prepared tree already owns its verified content index. Admission
     // only registers roots; look up the requested digest when needed.
     trees: BTreeMap<TreeId, Vec<PreparedTree>>,
+    initial: BTreeMap<TreeId, usize>,
 }
 
 impl InputSources {
@@ -22,7 +23,26 @@ impl InputSources {
             sources.trees.keys().copied().eq(expected.iter().copied()),
             "prepared native inputs differ from the action declaration"
         );
+        sources.initial = sources
+            .trees
+            .iter()
+            .map(|(&id, variants)| (id, variants.len()))
+            .collect();
         Ok(sources)
+    }
+
+    /// The origin resolver also resets its plan on sequence zero. Drop
+    /// snapshots from rejected receipt replays rather than accumulating
+    /// file descriptors and source variants over historical candidates.
+    pub(super) fn reset_dependencies(&mut self) {
+        self.trees.retain(|id, variants| {
+            if let Some(&count) = self.initial.get(id) {
+                variants.truncate(count);
+                true
+            } else {
+                false
+            }
+        });
     }
 
     pub(super) fn insert(&mut self, tree: PreparedTree) -> Result<()> {
@@ -182,6 +202,10 @@ mod tests {
         );
         assert_eq!(sources.local(blob).count(), 1);
         assert_eq!(calls.load(Ordering::Relaxed), 0);
+        sources.reset_dependencies();
+        assert!(sources.tree(other_id).is_err());
+        assert!(sources.tree(id).is_ok());
+        assert!(sources.tree(unrelated_id).is_ok());
         Ok(())
     }
 }

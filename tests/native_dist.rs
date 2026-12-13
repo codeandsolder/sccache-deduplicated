@@ -6373,6 +6373,14 @@ fn native_runtime_bfd_sysroot_configuration() -> Result<()> {
         prepare_bfd_config_fixture(fixture)?;
         let included = cwd.join("sysroot/etc/conf.d/10-selected.conf");
         fs::write(&included, b"/selected\n")?;
+        let selected_config = cwd.join("selected-config.saved");
+        let alternate_config = cwd.join("alternate-config.saved");
+        fs::write(&alternate_config, b"/alternate\n")?;
+        let switch = |save: &Path, restore: &Path| -> Result<()> {
+            fs::rename(&included, save)?;
+            fs::rename(restore, &included)?;
+            Ok(())
+        };
         let higher = cwd.join("sysroot/usr/etc/ld.so.conf");
         let sysroot = format!("--sysroot={}", cwd.join("sysroot").display());
         let args = [
@@ -6397,18 +6405,36 @@ fn native_runtime_bfd_sysroot_configuration() -> Result<()> {
         };
         let ((initial, origin), initial_bytes) = compile()?;
         assert_eq!(origin, "worker");
-        assert_eq!(compile()?, ((initial.clone(), "hit".into()), initial_bytes));
+        assert_eq!(
+            compile()?,
+            ((initial.clone(), "hit".into()), initial_bytes.clone())
+        );
 
         // The included file, not just the previously selected DSO, is an
         // input. Changing its search path must invalidate the cached result.
-        fs::write(&included, b"/alternate\n")?;
+        switch(&selected_config, &alternate_config)?;
         let ((alternate, origin), alternate_bytes) = compile()?;
         assert_ne!(initial, alternate);
         assert_eq!(origin, "worker");
         assert_eq!(
             compile()?,
-            ((alternate.clone(), "hit".into()), alternate_bytes)
+            ((alternate.clone(), "hit".into()), alternate_bytes.clone())
         );
+
+        // Reverting either search configuration must immediately reuse
+        // its previously verified result, without another worker attempt.
+        for _ in 0..2 {
+            switch(&alternate_config, &selected_config)?;
+            assert_eq!(
+                compile()?,
+                ((initial.clone(), "hit".into()), initial_bytes.clone())
+            );
+            switch(&selected_config, &alternate_config)?;
+            assert_eq!(
+                compile()?,
+                ((alternate.clone(), "hit".into()), alternate_bytes.clone())
+            );
+        }
 
         // A newly enumerated configuration file is observable even when
         // its contents do not add another search directory.
@@ -6438,12 +6464,16 @@ fn native_runtime_bfd_sysroot_configuration() -> Result<()> {
         assert!(String::from_utf8_lossy(&failure.stderr).contains("probe_child"));
         assert!(!cwd.join("program").exists());
         fs::remove_file(higher)?;
-        // An older closure may require discovery again. Its verified identity
-        // and executable must nevertheless be identical, and the next
-        // unchanged invocation must reuse the newly verified result.
-        let ((restored, _), restored_bytes) = compile()?;
-        assert_eq!(restored, enumerated);
-        assert_eq!(restored_bytes, enumerated_bytes);
+        // The failed attempt must not replace the verified older receipts.
+        assert_eq!(
+            compile()?,
+            ((enumerated.clone(), "hit".into()), enumerated_bytes.clone())
+        );
+        let extra = cwd.join("sysroot/etc/conf.d/20-extra.conf");
+        let saved_extra = cwd.join("extra-config.saved");
+        fs::rename(&extra, &saved_extra)?;
+        assert_eq!(compile()?, ((alternate, "hit".into()), alternate_bytes));
+        fs::rename(saved_extra, extra)?;
         assert_eq!(compile()?, ((enumerated, "hit".into()), enumerated_bytes));
         Ok(())
     })
