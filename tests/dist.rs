@@ -258,6 +258,37 @@ extern "C" void specific_target_cpp(int *dst, const int *a, const int *b) {
     );
 }
 
+// Native is whatever the requesting compiler considers its CPU. Compare the
+// complete object against its direct invocation rather than assuming a CPU's
+// ISA feature dependencies or compiler-specific feature state.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn direct_cpu_target_reference(
+    compiler: &std::path::Path,
+    flags: &[&str],
+    is_cxx: bool,
+    source: &std::path::Path,
+    output: &std::path::Path,
+) -> Result<Vec<u8>> {
+    let mut reference = std::process::Command::new(compiler);
+    reference.args(flags);
+    if is_cxx {
+        reference.arg("-std=c++20");
+    }
+    let result = reference
+        .arg("-c")
+        .arg(source)
+        .arg("-o")
+        .arg(output)
+        .output()?;
+    ensure!(
+        result.status.success(),
+        "{} direct reference compilation failed: {}",
+        compiler.display(),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    Ok(std::fs::read(output)?)
+}
+
 /// GCC/Clang C and C++ jobs targeting native and explicit v4 must match the
 /// initiating compiler's exact codegen even on a different worker CPU, and
 /// every repeat must hit cache.
@@ -315,48 +346,50 @@ fn dist_c_native_target_codegen_and_cache(fixture: &mut WarmDistFixture) -> Resu
                 );
                 Ok::<_, anyhow::Error>(std::fs::read(&output)?)
             };
+            let before = read_stats()?.stats;
             let first = compile_object()?;
-            ensure!(!first.is_empty(), "distributed compile produced no object");
-            // Native is whatever the *requesting compiler* considers its CPU.
-            // Different hosted runner CPUs, compiler versions, or ISA feature
-            // dependencies can affect whether -mno-avx2 disables __AVX2__.
-            // Comparing the complete object against the initiating compiler's
-            // actual direct invocation tests equivalence without guessing that
-            // feature state or weakening the requirement for exact codegen.
-            let reference_output = root.join(format!("reference-{case}-{index}.o"));
-            let mut reference = std::process::Command::new(&compiler_path);
-            reference.args(flags);
-            if is_cxx {
-                reference.arg("-std=c++20");
-            }
-            let reference_result = reference
-                .arg("-c")
-                .arg(root.join(source))
-                .arg("-o")
-                .arg(&reference_output)
-                .output()?;
-            ensure!(
-                reference_result.status.success(),
-                "{} direct {case} reference failed: {}",
-                compiler_path.display(),
-                String::from_utf8_lossy(&reference_result.stderr)
+            let cold = read_stats()?.stats;
+            let misses = cold.cache_misses.all() - before.cache_misses.all();
+            let hits = cold.cache_hits.all() - before.cache_hits.all();
+            assert!(misses > 0, "cold {compiler} {case} did not execute");
+            assert_eq!(cold.dist_errors, before.dist_errors);
+            assert_eq!(
+                cold.dist_compiles.values().sum::<usize>()
+                    - before.dist_compiles.values().sum::<usize>(),
+                usize::try_from(misses)?
             );
+            ensure!(!first.is_empty(), "distributed compile produced no object");
+            let reference_output = root.join(format!("reference-{case}-{index}.o"));
             assert_eq!(
                 first,
-                std::fs::read(reference_output)?,
+                direct_cpu_target_reference(
+                    &compiler_path,
+                    flags,
+                    is_cxx,
+                    &root.join(source),
+                    &reference_output
+                )?,
                 "{} {case} distributed codegen differs from requesting compiler",
                 compiler_path.display()
             );
             std::fs::remove_file(&output)?;
             assert_eq!(compile_object()?, first);
+            let warm = read_stats()?.stats;
+            assert_eq!(
+                warm.cache_misses.all(),
+                cold.cache_misses.all(),
+                "warm {compiler} {case} executed a worker"
+            );
+            assert_eq!(warm.dist_compiles, cold.dist_compiles);
+            assert_eq!(warm.cache_hits.all() - cold.cache_hits.all(), misses + hits);
+            assert_eq!(warm.dist_errors, cold.dist_errors);
         }
     }
     get_stats(|info| {
-        assert_eq!(8, info.stats.dist_compiles.values().sum::<usize>());
         assert_eq!(0, info.stats.dist_errors);
         assert_eq!(16, info.stats.compile_requests);
-        assert_eq!(8, info.stats.cache_hits.all());
-        assert_eq!(8, info.stats.cache_misses.all());
+        assert_eq!(16, info.stats.requests_executed);
+        assert_eq!(0, info.stats.compile_fails);
     });
     Ok(())
 }
