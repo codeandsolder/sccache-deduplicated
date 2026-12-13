@@ -123,6 +123,7 @@ pub struct SandboxPlan {
     root: PathBuf,
     root_access: MountAccess,
     mounts: BTreeMap<SandboxPath, Mount>,
+    projected_metadata: BTreeMap<(u64, u64), crate::TreeMetadata>,
 }
 
 impl SandboxPlan {
@@ -138,6 +139,7 @@ impl SandboxPlan {
             root,
             root_access,
             mounts: BTreeMap::new(),
+            projected_metadata: BTreeMap::new(),
         })
     }
 
@@ -158,6 +160,25 @@ impl SandboxPlan {
                 access,
             },
         )
+    }
+
+    /// Bind an immutable probe input with its admitted metadata.
+    pub(crate) fn bind_probe_file(
+        &mut self,
+        source: &Path,
+        destination: SandboxPath,
+        metadata: crate::TreeMetadata,
+    ) -> Result<()> {
+        use std::os::unix::fs::MetadataExt as _;
+        let physical = fs::metadata(source)?;
+        let key = (physical.dev(), physical.ino());
+        if let Some(previous) = self.projected_metadata.insert(key, metadata) {
+            ensure!(
+                previous == metadata,
+                "conflicting metadata for projected hardlink"
+            );
+        }
+        self.bind(source, destination, MountAccess::ReadOnly)
     }
 
     /// Add private scratch storage at a logical path.
@@ -258,8 +279,38 @@ impl SandboxPlan {
         control: &QueryControl<'_>,
     ) -> Result<Output> {
         let mut status = tempfile::tempfile()?;
-        let command = self.discovery_command(bubblewrap, invocation, status.try_clone()?)?;
-        let output = crate::process_capture::capture_command(command, None, control)?;
+        let output = if self.projected_metadata.is_empty() {
+            let command = self.discovery_command(bubblewrap, invocation, status.try_clone()?)?;
+            crate::process_capture::capture_command(command, None, control)?
+        } else {
+            #[cfg(all(
+                feature = "normalized-discovery",
+                target_env = "gnu",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            {
+                let filter = crate::discovery::projected_filter()?;
+                let command = self.command_with_proc(
+                    bubblewrap,
+                    invocation,
+                    status.try_clone()?,
+                    false,
+                    Some(filter),
+                )?;
+                crate::discovery::projected_query(
+                    command,
+                    &self.root,
+                    &self.projected_metadata,
+                    control,
+                )?
+            }
+            #[cfg(not(all(
+                feature = "normalized-discovery",
+                target_env = "gnu",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )))]
+            anyhow::bail!("projected metadata tracing is unavailable");
+        };
         status.rewind()?;
         verify_status(status, output.status).with_context(|| {
             format!(
@@ -323,13 +374,22 @@ impl SandboxPlan {
             ensure!(mount_proc, "unsupported discovery sandbox syscall ABI");
             None
         };
+        let filter_option = if namespace_filter.is_some() && observation_filter.is_some() {
+            "--add-seccomp-fd"
+        } else {
+            "--seccomp"
+        };
         if let Some(filter) = &namespace_filter {
-            command.arg("--seccomp").arg(filter.as_raw_fd().to_string());
+            command
+                .arg(filter_option)
+                .arg(filter.as_raw_fd().to_string());
         } else {
             command.arg("--disable-userns");
         }
         if let Some(filter) = &observation_filter {
-            command.arg("--seccomp").arg(filter.as_raw_fd().to_string());
+            command
+                .arg(filter_option)
+                .arg(filter.as_raw_fd().to_string());
         }
         // SAFETY: umask is an async-signal-safe syscall; the child alone
         // changes its creation mask before exec, never the worker process.
