@@ -628,7 +628,23 @@ fn managed_generation_selects_exact_cas_libraries_and_rejects_unregistered_roots
         .installation(&descriptor)?
         .context("missing live mount proof")?;
     let root = VerifiedRoot::new(mounted_root.clone(), descriptor, proof)?;
-    let mut previous_common = None;
+    let cross_id = root
+        .proof
+        .manifest
+        .libraries
+        .get(format!("lib/rustlib/{CROSS}").as_bytes())
+        .context("missing precomputed cross component")?
+        .tree
+        .context("missing cross library tree")?;
+    let host_id = root
+        .proof
+        .manifest
+        .libraries
+        .get(format!("lib/rustlib/{HOST}").as_bytes())
+        .context("missing precomputed host component")?
+        .tree
+        .context("missing host library tree")?;
+    let mut previous_common: Option<Vec<crate::build_runtime::TreeId>> = None;
     for target in [HOST, CROSS] {
         let packager =
             fixture_rust_toolchain(&mounted_root, HOST, target, mounted_root.join("bin/rustc"));
@@ -641,12 +657,20 @@ fn managed_generation_selects_exact_cas_libraries_and_rejects_unregistered_roots
         let ordinary = fresh(&fixture.packager(target))?;
         assert_eq!(compose(&selected, false)?, *ordinary.manifest());
         assert_eq!(compose(&selected, true)?, compose(&[ordinary], true)?);
-        if let Some(previous) = previous_common {
-            assert_eq!(selected[0].id(), previous);
-            assert_eq!(selected.len(), 2);
+        let ids = layer_ids(&selected);
+        assert!(
+            ids.contains(&host_id),
+            "host component tree not reused directly"
+        );
+        if let Some(previous) = &previous_common {
+            assert!(
+                ids.starts_with(previous),
+                "common component identities changed"
+            );
+            assert!(ids.contains(&cross_id));
         } else {
-            assert_eq!(selected.len(), 1);
-            previous_common = Some(selected[0].id());
+            assert!(!ids.contains(&cross_id));
+            previous_common = Some(ids);
         }
         let blob = selected[0]
             .referenced_blobs()
@@ -677,6 +701,22 @@ fn managed_generation_selects_exact_cas_libraries_and_rejects_unregistered_roots
             .prepare()?;
         assert_eq!(compose(&all, true)?, compose(&[complete], true)?);
     }
+    // Literal roots retain their actual coordinates using metadata
+    // relocation of the same selected component trees. The cross action
+    // also includes the host, so the ordinary oracle needs no ledger.
+    let mut literal =
+        fixture_rust_toolchain(&mounted_root, HOST, CROSS, mounted_root.join("bin/rustc"));
+    literal.canonical = false;
+    let selected = literal.managed_libraries(
+        RustToolchainScope::Compiler,
+        None,
+        &root,
+        MappedTree::prepare,
+    )?;
+    let ordinary = fresh(&literal)?;
+    assert_eq!(compose(&selected, true)?, compose(&[ordinary], true)?);
+    drop(selected);
+
     assert!(fs::write(mounted_root.join("lib/illegal-write"), b"no").is_err());
     assert!(matches!(store.evict_tree(generation)?, Eviction::Pinned));
 
@@ -688,6 +728,15 @@ fn managed_generation_selects_exact_cas_libraries_and_rejects_unregistered_roots
         &NativeStore::blob_retention_manifest(blob)?,
         vec![unrelated],
     )?;
+    let (other, other_broker) =
+        test_transport(ContentId::of(b"installation-proof"), probes.clone())?;
+    let other_proof = other
+        .installation(&std::fs::File::open(&mounted_root)?)?
+        .context("missing generation proof")?;
+    assert!((other_proof.libraries)(&[_unrelated.id()]).is_err());
+    drop(other_proof);
+    drop(other);
+    other_broker.join().expect("installation broker panicked")?;
     assert!(root.proof.provider.open(blob).is_err());
 
     // Drop the transport and its providers before joining the broker.

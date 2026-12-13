@@ -1,7 +1,9 @@
 //! Administrator-provisioned CAS installations. A root descriptor identifies
 //! a live mounted generation; neither an installation path nor a catalog
 //! attestation grants access to the generation's content.
-use crate::build_runtime::{BlobRef, InstallationMount, ReferenceBlobProvider, TreeManifest};
+use crate::build_runtime::{
+    BlobRef, InstallationMount, ReferenceBlobProvider, TreeId, TreeManifest, TreePath,
+};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -11,6 +13,10 @@ use std::{
     path::Path,
     sync::Arc,
 };
+
+mod libraries;
+use libraries::Groups;
+pub(crate) use libraries::LibraryGroup;
 
 pub(super) type Generation = (u64, u64);
 
@@ -24,11 +30,15 @@ pub(super) fn identity(file: &File) -> Result<Generation> {
 pub(crate) struct Manifest {
     pub tree: TreeManifest,
     pub targets: BTreeSet<String>,
+    pub libraries: BTreeMap<TreePath, LibraryGroup>,
 }
+
+pub(crate) type LibraryProvider = Arc<dyn Fn(&[TreeId]) -> Result<Vec<TreeManifest>> + Send + Sync>;
 
 pub(crate) struct Proof {
     pub manifest: Manifest,
     pub provider: ReferenceBlobProvider,
+    pub libraries: LibraryProvider,
 }
 
 pub(super) struct Mounted {
@@ -36,6 +46,7 @@ pub(super) struct Mounted {
     manifest: Manifest,
     encoded: File,
     blobs: BTreeMap<crate::build_runtime::ContentId, u64>,
+    groups: Groups,
 }
 
 impl Mounted {
@@ -51,10 +62,24 @@ impl Mounted {
         self.mount.lease().open_physical(blob.id)
     }
 
+    pub(super) fn library_files(&self, trees: &[TreeId]) -> Result<Vec<&File>> {
+        trees
+            .iter()
+            .map(|id| Ok(&self.groups.get(id)?.encoded))
+            .collect()
+    }
+
     fn proof(self: &Arc<Self>) -> Proof {
         let mount = Arc::clone(self);
+        let libraries = Arc::clone(self);
         Proof {
             manifest: self.manifest.clone(),
+            libraries: Arc::new(move |trees| {
+                trees
+                    .iter()
+                    .map(|id| Ok(libraries.groups.get(id)?.manifest.clone()))
+                    .collect()
+            }),
             provider: ReferenceBlobProvider::new(move |blob| {
                 let (file, encoding) = mount.open(blob)?;
                 Ok(Box::new(crate::build_runtime::BlobReader::open(
@@ -127,7 +152,12 @@ impl Installations {
     ) -> Result<()> {
         let tree = mount.lease().manifest().clone();
         let blobs = tree.blobs()?;
-        let manifest = Manifest { tree, targets };
+        let mut groups = Groups::new(&tree)?;
+        let manifest = Manifest {
+            tree,
+            targets,
+            libraries: std::mem::take(&mut groups.selections),
+        };
         let encoded = super::probe_artifact::encode(&manifest)?;
         let generation = identity(mount.root())?;
         ensure!(
@@ -138,7 +168,8 @@ impl Installations {
                         mount,
                         manifest,
                         encoded,
-                        blobs
+                        blobs,
+                        groups,
                     })
                 )
                 .is_none(),

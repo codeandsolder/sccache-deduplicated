@@ -40,6 +40,26 @@ pub(crate) use installed::{InstalledFiles, InventoryObservation, InventoryWitnes
 mod inputs;
 pub(crate) use inputs::{CompilerInputs, InputRole};
 
+// Rustup's installation transaction ledger records all installed components.
+// The ordinary compiler does not consult it. These files are not standard
+// library content, codegen inputs, or executable dependencies. If source code
+// explicitly reads one, input discovery packages that file separately.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(crate) fn rustlib_ignored_entry(name: &std::ffi::OsStr) -> bool {
+    name.as_encoded_bytes().starts_with(b"manifest-")
+        || matches!(
+            name.to_str(),
+            Some(
+                "src"
+                    | "etc"
+                    | "components"
+                    | "rust-installer-version"
+                    | "multirust-config.toml"
+                    | "multirust-channel-manifest.toml"
+            )
+        )
+}
+
 /// Native package and the execution search environment selected by its
 /// discovery. No caller path list is used as the compiler's runtime contract.
 #[cfg(target_os = "linux")]

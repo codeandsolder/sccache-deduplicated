@@ -304,8 +304,7 @@ impl RustToolchainPackager {
                     }
                     for entry in common.children(&rustlib)? {
                         let name = entry.file_name().context("missing rustlib entry name")?;
-                        if rustup_installation_ledger(name)
-                            || matches!(name.to_str(), Some("src" | "etc"))
+                        if pkg::rustlib_ignored_entry(name)
                             || (self.virtual_source_locations
                                 && scope == RustToolchainScope::Compiler
                                 && name == "rustc-src")
@@ -342,10 +341,17 @@ impl RustToolchainPackager {
         if target.selected() {
             target.builder.add_dir(&lexical_lib)?;
         }
-        let mut trees = vec![common.prepare(&mut prepare)?];
+        let mut trees = common.prepare(&mut prepare)?;
         if target.selected() {
-            trees.push(target.prepare(&mut prepare)?);
-            trees[0].validate_installation_overlap(&trees[1])?;
+            trees.extend(target.prepare(&mut prepare)?);
+        }
+        // Component projections can share synthesized parent directories
+        // and link-sensitive dependencies. Reconcile any overlapping file
+        // or hardlink provenance before the final namespace composition.
+        for (index, tree) in trees.iter().enumerate() {
+            for other in &trees[..index] {
+                tree.validate_installation_overlap(other)?;
+            }
         }
         root.validate()?;
         Ok(trees)
@@ -359,6 +365,7 @@ struct ManagedLibrarySelection<'a> {
     builder: pkg::ToolchainPackageBuilder,
     root: &'a crate::server::shared::installations::VerifiedRoot,
     files: BTreeSet<PathBuf>,
+    trees: BTreeSet<crate::build_runtime::TreeId>,
     special: usize,
 }
 
@@ -371,6 +378,7 @@ impl<'a> ManagedLibrarySelection<'a> {
             builder,
             root,
             files: BTreeSet::new(),
+            trees: BTreeSet::new(),
             special: 0,
         }
     }
@@ -443,6 +451,34 @@ impl<'a> ManagedLibrarySelection<'a> {
 
     fn select_root(&mut self, path: &Path) -> Result<()> {
         use crate::build_runtime::TreeEntry;
+        use std::os::unix::ffi::OsStrExt;
+        // The supervisor preprojects the ordinary file part of each
+        // component once. Only hardlink provenance and resolution-dependent
+        // entries need individual processing in the caller's namespace.
+        if let Ok(relative) = path.strip_prefix(self.root.path())
+            && let Some(group) = self
+                .root
+                .proof
+                .manifest
+                .libraries
+                .get(relative.as_os_str().as_bytes())
+        {
+            if let Some(tree) = group.tree {
+                self.trees.insert(tree);
+            }
+            for linked in &group.linked {
+                self.files
+                    .insert(self.root.path().join(OsStr::from_bytes(linked.as_bytes())));
+            }
+            for symlink in &group.symlinks {
+                let file = self.root.path().join(OsStr::from_bytes(symlink.as_bytes()));
+                if std::fs::metadata(&file)?.is_file() {
+                    self.builder.add_file(file)?;
+                    self.special += 1;
+                }
+            }
+            return Ok(());
+        }
         let entries = &self.root.proof.manifest.tree.entries;
         match self.entry(path) {
             Some(TreeEntry::File { .. }) => {
@@ -500,7 +536,7 @@ impl<'a> ManagedLibrarySelection<'a> {
     }
 
     fn selection_count(&self) -> usize {
-        self.files.len() + self.special
+        self.files.len() + self.trees.len() + self.special
     }
 
     fn selected(&self) -> bool {
@@ -510,7 +546,10 @@ impl<'a> ManagedLibrarySelection<'a> {
     fn prepare(
         self,
         prepare: &mut impl FnMut(MappedTree) -> Result<PreparedTree>,
-    ) -> Result<PreparedTree> {
+    ) -> Result<Vec<PreparedTree>> {
+        use crate::build_runtime::{TreeMetadata, TreePath, TreeRecipe};
+        let destination_root = self.builder.native_path(self.root.path())?;
+        let canonical_root = TreePath::new(b"rust".to_vec())?;
         let placements = self
             .files
             .iter()
@@ -527,6 +566,34 @@ impl<'a> ManagedLibrarySelection<'a> {
                 "verified installed file escaped its generation"
             );
         }
-        prepare(mapping)
+        let mut prepared = vec![prepare(mapping)?];
+        let ids = self.trees.into_iter().collect::<Vec<_>>();
+        let manifests = (self.root.proof.libraries)(&ids)?;
+        anyhow::ensure!(
+            manifests.len() == ids.len(),
+            "installation library count mismatch"
+        );
+        for (id, manifest) in ids.into_iter().zip(manifests) {
+            let tree = PreparedTree::from_references(manifest, &self.root.proof.provider)?;
+            anyhow::ensure!(tree.id() == id, "installation library identity mismatch");
+            if destination_root == canonical_root {
+                // Use the precomputed CAS tree itself, not another mapped
+                // inventory of its individual file identities.
+                prepared.push(tree);
+            } else {
+                // Literal compiler coordinates still preserve their exact
+                // spelling. Relocation operates on the verified component
+                // manifest, without rediscovering its physical files.
+                let mut recipe = TreeRecipe::union(TreeMetadata::COMPILER_DIRECTORY, [id]);
+                recipe.layers[0].source = Some(canonical_root.clone());
+                recipe.layers[0].destination = Some(destination_root.clone());
+                let manifest = recipe.compose_prepared(&[tree])?;
+                prepared.push(PreparedTree::from_references(
+                    manifest,
+                    &self.root.proof.provider,
+                )?);
+            }
+        }
+        Ok(prepared)
     }
 }

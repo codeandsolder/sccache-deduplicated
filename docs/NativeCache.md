@@ -2335,17 +2335,27 @@ if a configured generation cannot be leased or mounted. The node retains
 the constituent CAS leases for the lifetime of the read-only FUSE mount;
 use a root with an explicit release identity rather than changing the
 contents behind a running mount. The installation must be visible to the
-compiler's mount namespace. Select its compiler by that root, e.g.
-`native-rust --toolchain-root /opt/sccache/toolchains/example ...`.
+compiler's mount namespace. Select its compiler by that root, e.g. in a managed container:
+
+```sh
+sccache-runtime --host-toolchain --bind /opt/sccache/toolchains/example -- \
+  native-rust --toolchain-root /opt/sccache/toolchains/example build --locked
+```
+
+The underlying FUSE mount is intrinsically read-only even through a bind.
 
 The compiler obtains a proof only by transferring the actual root
 descriptor over the authenticated local memo channel. An unrelated FUSE
 root, an ordinary directory, or a root obscured by a nested mount is not
-admitted as this immutable generation. A sealed manifest supplies regular
-file identities without opening or hashing them. CAS blob access is
-restricted to the admitted generation on the same connection. Common host
-libraries and selected cross-target libraries are independent layers;
-explicit operands and runtime loader dependencies are discovered for the
-actual invocation. Symlinks and external targets retain ordinary resolver
-semantics. Custom and mutable installations use versioned inventory
+admitted as this immutable generation. The supervisor precomputes the
+canonical ordinary-file projections of each selectable library component
+once for the mount's lifetime. Sealed manifests supply their exact CAS tree
+identities; the caller selects only the required host, cross-target and
+extension layers, and imports their metadata without reconstructing a
+mapped file inventory. Literal compiler roots relocate those same metadata
+projections. Link-sensitive entries preserve actual caller inode
+provenance and symlink/external target resolution. CAS blob and projected
+tree access is restricted to the admitted generation on the same connection.
+Explicit operands and runtime loader dependencies are discovered for the
+actual invocation. Custom and mutable installations use versioned inventory
 witnesses rather than this proof.

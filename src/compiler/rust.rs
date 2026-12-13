@@ -6759,24 +6759,6 @@ impl RustRuntimeSearch {
     }
 }
 
-// Rustup's installation transaction ledger records all installed components.
-// The ordinary compiler does not consult it. These files are not standard
-// library content, codegen inputs, or executable dependencies. If source code
-// explicitly reads one, input discovery packages that file separately.
-#[cfg(all(feature = "dist-client", target_os = "linux"))]
-fn rustup_installation_ledger(name: &std::ffi::OsStr) -> bool {
-    name.starts_with("manifest-")
-        || matches!(
-            name.to_str(),
-            Some(
-                "components"
-                    | "rust-installer-version"
-                    | "multirust-config.toml"
-                    | "multirust-channel-manifest.toml"
-            )
-        )
-}
-
 // Keep the runtime and unknown rustlib extensions. Only remove directories
 // explicitly identified as standard libraries for other installed targets.
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -6796,8 +6778,7 @@ fn rustlib_entries_for_target(
         let name = entry.file_name();
         let name_str = name.to_str();
 
-        if rustup_installation_ledger(&name)
-            || matches!(name_str, Some("src" | "etc"))
+        if pkg::rustlib_ignored_entry(&name)
             || (virtual_source_locations && name_str == Some("rustc-src"))
         {
             continue;

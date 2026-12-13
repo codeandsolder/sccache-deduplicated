@@ -11,7 +11,7 @@ use crate::build_runtime::{
     BlobRef, ContentId, DescriptorDigestProvider, DescriptorMemo, DescriptorMiss, FileVersion,
     MAX_DESCRIPTOR_BATCH, SourceDigestCache,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
@@ -254,6 +254,10 @@ enum ProbeRequest {
         generation: super::installations::Generation,
         blob: BlobRef,
     },
+    InstallationLibraries {
+        generation: super::installations::Generation,
+        trees: Vec<crate::build_runtime::TreeId>,
+    },
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -379,6 +383,30 @@ pub(super) fn serve(
                         send_descriptors(&stream, &[&file])?;
                     }
                     Err(error) => reply::<u8>(&mut stream, Err(error))?,
+                }
+            }
+            MemoRequest::Probe(ProbeRequest::InstallationLibraries { generation, trees }) => {
+                let result = (|| {
+                    ensure!(
+                        installations.contains(&generation),
+                        "installation generation not admitted on this connection"
+                    );
+                    ensure!(
+                        !trees.is_empty() && trees.len() <= MAX_DESCRIPTOR_BATCH,
+                        "invalid installation library batch"
+                    );
+                    probes
+                        .installations
+                        .get(generation)
+                        .context("installation generation expired")?
+                        .library_files(&trees)
+                })();
+                match result {
+                    Ok(files) => {
+                        reply(&mut stream, Ok(()))?;
+                        send_descriptors(&stream, &files)?;
+                    }
+                    Err(error) => reply::<()>(&mut stream, Err(error))?,
                 }
             }
             MemoRequest::Probe(ProbeRequest::Begin(key)) => {
@@ -704,8 +732,45 @@ impl MemoTransport {
             .flatten();
         Ok(result.map(|(generation, manifest)| {
             let transport = self.clone();
+            let libraries = self.clone();
             Proof {
                 manifest,
+                libraries: Arc::new(move |trees| {
+                    let mut manifests = Vec::with_capacity(trees.len());
+                    for batch in trees.chunks(MAX_DESCRIPTOR_BATCH) {
+                        let decoded = libraries
+                            .exchange(
+                                &ProbeRequest::InstallationLibraries {
+                                    generation,
+                                    trees: batch.to_vec(),
+                                },
+                                |stream| {
+                                    let response: Reply<()> = read_sync_frame(stream)?;
+                                    response.map_err(anyhow::Error::msg)?;
+                                    let mut marker = [0];
+                                    let (bytes, files) = descriptor_wire::receive(
+                                        &*stream,
+                                        &mut marker,
+                                        Mode::Blocking,
+                                    )?;
+                                    ensure!(
+                                        bytes == 1
+                                            && usize::from(marker[0]) == batch.len()
+                                            && files.len() == batch.len(),
+                                        "invalid installation library descriptor batch"
+                                    );
+                                    files
+                                        .iter()
+                                        .map(probe_artifact::decode_sealed)
+                                        .collect::<Result<Vec<crate::build_runtime::TreeManifest>>>(
+                                        )
+                                },
+                            )?
+                            .context("installation library lease connection unavailable")?;
+                        manifests.extend(decoded);
+                    }
+                    Ok(manifests)
+                }),
                 provider: ReferenceBlobProvider::new(move |blob| {
                     let (file, encoding) = transport
                         .exchange(
