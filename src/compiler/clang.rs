@@ -141,7 +141,6 @@ impl CCompilerImpl for Clang {
 
 /// Parse both driver options and the cc1 options passed through -Xclang.
 /// Keep option operands typed; a filename may itself spell an option.
-#[cfg(all(feature = "dist-client", target_os = "linux"))]
 pub(super) fn frontend_options(
     args: &ParsedArguments,
 ) -> Option<Vec<super::args::Argument<gcc::ArgData>>> {
@@ -173,7 +172,7 @@ pub(super) fn frontend_options(
 }
 
 /// The preprocessor-only frontend does not load an AST. Its implicit
-/// include of ORIGINAL_FILE is not equivalent to the PCH reader's source
+/// include of `ORIGINAL_FILE` is not equivalent to the PCH reader's source
 /// resolution, in particular for a relocatable PCH and consumer sysroot.
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 pub(super) fn explicit_pch_reader_query(args: &ParsedArguments) -> bool {

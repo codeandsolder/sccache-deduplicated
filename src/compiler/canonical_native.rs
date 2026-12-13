@@ -103,26 +103,10 @@ struct PrefixMap {
 /// compiler contract: its reader uses the sysroot, and older writers do
 /// not realize that base. Do not equate the two policies.
 fn module_home_is_cwd(args: &ParsedArguments) -> bool {
-    use super::{args::ArgsIter, clang, gcc};
-    let mut forwarded = Vec::new();
-    for argument in ArgsIter::new(
-        args.common_args
+    super::clang::frontend_options(args).is_some_and(|options| {
+        options
             .iter()
-            .chain(&args.preprocessor_args)
-            .cloned(),
-        (gcc::ARGS, clang::ARGS),
-    )
-    .with_double_dashes()
-    {
-        let Ok(argument) = argument else {
-            return false;
-        };
-        if let Some(gcc::ArgData::XClang(value)) = argument.get_data() {
-            forwarded.push(value.clone());
-        }
-    }
-    ArgsIter::new(forwarded.into_iter(), (gcc::ARGS, clang::ARGS)).any(|argument| {
-        argument.is_ok_and(|argument| argument.flag_str() == Some("-fmodule-file-home-is-cwd"))
+            .any(|arg| arg.flag_str() == Some("-fmodule-file-home-is-cwd"))
     })
 }
 
