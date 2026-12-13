@@ -7001,10 +7001,11 @@ impl RustToolchainPackager {
         &self,
         command: &crate::build_runtime::CommandSpec,
     ) -> Result<Option<PathBuf>> {
-        if command
-            .arguments
-            .first()
-            .is_none_or(|arg| arg != crate::build_runtime::RUST_INCREMENTAL_ARGUMENT.as_bytes())
+        if !self.virtual_source_locations
+            && command
+                .arguments
+                .first()
+                .is_none_or(|arg| arg != crate::build_runtime::RUST_INCREMENTAL_ARGUMENT.as_bytes())
         {
             return Ok(None);
         }

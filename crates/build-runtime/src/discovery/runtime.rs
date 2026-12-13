@@ -922,7 +922,10 @@ pub(super) fn pending(receipt: &Receipt, pid: Pid, number: u64, raw: [u64; 6]) -
         None
     };
     let source_access = if let (Ok(Some(path)), CallKind::Lookup(kind)) = (&path, &kind) {
-        receipt.source_access(pid, path, kind)?
+        receipt.source_access(pid, path, kind)?.filter(|role| {
+            !descriptor_only
+                || *role != crate::runtime_receipt::source_protocol::SourceAccess::Startup
+        })
     } else {
         None
     };
@@ -1830,7 +1833,9 @@ impl Receipt {
         if let Some(opened) = opened {
             self.record(RuntimeObservation::DescriptorMetadata {
                 opened,
-                source_access: call.source_access,
+                source_access: call.source_access.filter(|role| {
+                    *role != crate::runtime_receipt::source_protocol::SourceAccess::Startup
+                }),
             })?;
         }
         Ok(())

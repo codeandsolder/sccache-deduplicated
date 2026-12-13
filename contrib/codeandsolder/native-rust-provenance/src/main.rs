@@ -19,7 +19,7 @@ use rustc_span::{
 };
 use source_protocol::{
     ANALYSIS_COMPLETE, ANALYZED_SOURCE, CAPABILITY, COMPILATION_COMPLETE, END_SOURCE_ACCESS,
-    SOURCE_PRCTL, SourceAccess,
+    SOURCE_PRCTL, STARTUP_BEGIN, STARTUP_END, SourceAccess,
 };
 use std::{
     collections::BTreeSet,
@@ -133,10 +133,34 @@ struct ProvenanceCallbacks {
     driver: rustc_driver::TimePassesCallbacks,
     loaded: LoadedSources,
     analyzed: bool,
+    startup: bool,
 }
 
 impl Callbacks for ProvenanceCallbacks {
     fn config(&mut self, config: &mut Config) {
+        // The pinned driver builds session options before invoking this
+        // callback. When neither source translation is enabled, discard the
+        // installation-dependent values before the session or extensions see
+        // them (they otherwise also enter the incremental option fingerprint).
+        let opts = &mut config.opts;
+        let opaque_loader = ["LD_PRELOAD", "LD_AUDIT"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+        if self.startup
+            && !opaque_loader
+            && !opts.unstable_opts.translate_remapped_path_to_local_path
+            && opts.unstable_opts.simulate_remapped_rust_src_base.is_none()
+            && opts.unstable_opts.codegen_backend.is_none()
+        {
+            opts.real_rust_source_base_dir = None;
+            opts.real_rustc_dev_source_base_dir = None;
+            marker(
+                STARTUP_END,
+                absolute(opts.sysroot.path()).as_os_str().as_bytes(),
+            );
+        } else if self.startup {
+            marker(STARTUP_END, &[]);
+        }
         self.driver.config(config);
         config.file_loader = Some(Box::new(ObservedLoader(self.loaded.clone())));
     }
@@ -187,10 +211,12 @@ fn main() -> ExitCode {
     rustc_driver::install_ctrlc_handler();
     let mut callbacks = ProvenanceCallbacks::default();
     let result = rustc_driver::catch_with_exit_code(|| {
-        rustc_driver::compiler_entrypoint(
-            &rustc_driver::args::raw_args(&early_dcx),
-            &mut callbacks,
-        );
+        let args = rustc_driver::args::raw_args(&early_dcx);
+        if let Ok(cwd) = std::env::current_dir() {
+            marker(STARTUP_BEGIN, cwd.as_os_str().as_bytes());
+            callbacks.startup = true;
+        }
+        rustc_driver::compiler_entrypoint(&args, &mut callbacks);
     });
     if result == ExitCode::SUCCESS && callbacks.analyzed {
         marker(COMPILATION_COMPLETE, &[]);

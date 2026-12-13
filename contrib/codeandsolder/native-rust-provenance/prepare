@@ -19,6 +19,6 @@ cargo +"$channel" build --locked --release --manifest-path "$here/Cargo.toml" --
 install -m 0755 "$scratch/release/sccache-rustc-provenance" "$stage"
 [[ $("$stage" -vV) == "$("$rustc" -vV)" ]]
 [[ $("$stage" --print sysroot) == "$root" ]]
-[[ $("$stage" --sccache-source-access-version) == sccache-rustc-source-access-v2 ]]
+[[ $("$stage" --sccache-source-access-version) == sccache-rustc-source-access-v3 ]]
 mv -T -- "$stage" "$destination"
 printf 'Native Rust provenance companion installed: %s\n' "$destination"

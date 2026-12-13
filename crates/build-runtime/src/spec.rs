@@ -406,7 +406,7 @@ impl ExecutionSpec {
         if self.runtime_dependencies != crate::wire::RuntimeDependencies::Static {
             components.insert(
                 "execution/runtime-receipt".into(),
-                ContentId::of(b"source-provenance-v2"),
+                ContentId::of(b"source-provenance-v3"),
             );
         }
         if let Some(driver) = &self.source_driver {

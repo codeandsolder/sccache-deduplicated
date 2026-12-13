@@ -882,9 +882,10 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
 
     fn observe(&mut self, observation: &RuntimeObservation) -> Result<()> {
         match observation {
-            RuntimeObservation::AnalyzedSource { .. } | RuntimeObservation::CompilationComplete => {
-                Ok(())
-            }
+            RuntimeObservation::SourceStartupBegin { .. }
+            | RuntimeObservation::SourceStartupEnd { .. }
+            | RuntimeObservation::AnalyzedSource { .. }
+            | RuntimeObservation::CompilationComplete => Ok(()),
             RuntimeObservation::AnalysisComplete => {
                 self.analysis_complete = true;
                 Ok(())
@@ -915,7 +916,9 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
                 kernel_entries,
             } => {
                 self.install_kernel_entries(kernel_entries)?;
-                let result = self.lookup_observation(path, kind, outcome, *source_access);
+                let role = source_access
+                    .filter(|role| *role != super::source_protocol::SourceAccess::Startup);
+                let result = self.lookup_observation(path, kind, outcome, role);
                 self.overlay.kernel_entries(&BTreeMap::new());
                 result
             }
@@ -1191,7 +1194,14 @@ pub fn reconcile<'a>(
     );
     let mut replay = Reconciliation::new(namespace, caller, &receipt.private_mounts, members)?;
     replay.analyzed_sources = receipt.analyzed_sources().unwrap_or_default();
-    replay.replay(&receipt.observations)?;
+    let probes = super::installation::qualified_probes(receipt);
+    replay.replay(
+        receipt
+            .observations
+            .iter()
+            .enumerate()
+            .filter_map(|(index, observation)| (!probes.contains(&index)).then_some(observation)),
+    )?;
     if replay.extended {
         return Ok(Validation::Retry);
     }
@@ -1555,6 +1565,151 @@ mod tests {
             link: None,
             opened: None,
         })
+    }
+
+    fn startup_probe(
+        path: &[u8],
+        kind: LookupKind,
+        outcome: LookupOutcome,
+    ) -> Result<RuntimeObservation> {
+        Ok(RuntimeObservation::Lookup {
+            path: operand(path)?,
+            kind,
+            outcome,
+            source_access: Some(super::super::source_protocol::SourceAccess::Startup),
+            kernel_entries: BTreeMap::new(),
+        })
+    }
+
+    fn installation_receipt(virtual_locations: bool, installed: bool) -> Result<RuntimeReceipt> {
+        let metadata = |follow| LookupKind::Metadata {
+            flags: if follow {
+                0
+            } else {
+                libc::AT_SYMLINK_NOFOLLOW as u64
+            },
+            mask: u64::MAX,
+        };
+        let success = LookupOutcome::Success {
+            resolved: None,
+            link: None,
+            opened: None,
+        };
+        let outcome = if installed {
+            success.clone()
+        } else {
+            LookupOutcome::Error(libc::ENOENT)
+        };
+        let mut observations = vec![
+            RuntimeObservation::SourceStartupBegin {
+                cwd: operand(b"/src")?,
+            },
+            startup_probe(
+                b"/rust/lib/rustlib/src/rust",
+                metadata(false),
+                LookupOutcome::Error(libc::ENOENT),
+            )?,
+            startup_probe(
+                b"/rust/lib/rustlib/src/rust/library/std/src/lib.rs",
+                metadata(true),
+                LookupOutcome::Error(libc::ENOENT),
+            )?,
+            startup_probe(
+                b"/rust/lib/rustlib/rustc-src/rust",
+                metadata(false),
+                outcome.clone(),
+            )?,
+        ];
+        if installed {
+            // The bootstrap symlink can be relative; rustc resolves its
+            // target from cwd for the sentinel test.
+            observations.push(startup_probe(
+                b"/rust/lib/rustlib/rustc-src/rust",
+                LookupKind::Readlink { capacity: 256 },
+                LookupOutcome::Success {
+                    resolved: None,
+                    opened: None,
+                    link: Some(b"rustc-source".to_vec()),
+                },
+            )?);
+            observations.push(startup_probe(
+                b"/src/rustc-source/compiler/rustc/src/main.rs",
+                metadata(true),
+                success,
+            )?);
+        } else {
+            observations.push(startup_probe(
+                b"/rust/lib/rustlib/rustc-src/rust/compiler/rustc/src/main.rs",
+                metadata(true),
+                outcome,
+            )?);
+        }
+        observations.push(RuntimeObservation::SourceStartupEnd {
+            virtual_sysroot: virtual_locations.then(|| operand(b"/rust")).transpose()?,
+        });
+        receipt(observations)
+    }
+
+    #[test]
+    fn virtual_installation_probes_do_not_discover_inputs_but_independent_accesses_do() -> Result<()>
+    {
+        let manifest = baseline()?;
+        let ns = ManifestNamespace::new(&manifest, BTreeMap::new())?;
+        let absent = installation_receipt(true, false)?;
+        let installed = installation_receipt(true, true)?;
+        let mut caller = Caller::default();
+        let verify = |caller: &mut Caller, receipt: &RuntimeReceipt| {
+            reconcile(&ns, caller, receipt, &BTreeSet::new(), &BTreeSet::new())
+        };
+        let initial = verify(&mut caller, &absent)?;
+        assert!(matches!(initial, Validation::Verified(_)));
+        assert!(caller.probed.is_empty());
+        // A different installation and different symlink target have no
+        // effect on a virtual-source compilation or its retained proof.
+        caller.nodes.insert(path(b"/rust")?, PathKind::Directory);
+        caller
+            .nodes
+            .insert(path(b"/src/rustc-source")?, PathKind::Directory);
+        assert_eq!(verify(&mut caller, &absent)?, initial);
+        assert_eq!(verify(&mut caller, &installed)?, initial);
+        assert!(caller.probed.is_empty());
+        // The same lookup made by extension code after configuration must
+        // establish real presence/absence, even if it is metadata-only.
+        let mut independent = absent.clone();
+        let sentinel = b"/rust/lib/rustlib/rustc-src/rust/compiler/rustc/src/main.rs";
+        independent.observations.push(RuntimeObservation::Lookup {
+            path: operand(sentinel)?,
+            kind: LookupKind::Metadata {
+                flags: 0,
+                mask: u64::MAX,
+            },
+            outcome: LookupOutcome::Error(libc::ENOENT),
+            source_access: None,
+            kernel_entries: BTreeMap::new(),
+        });
+        assert_eq!(verify(&mut caller, &independent)?, Validation::Retry);
+        independent.observations.pop();
+        independent.observations.push(open(
+            sentinel,
+            libc::O_RDONLY,
+            LookupOutcome::Error(libc::ENOENT),
+        )?);
+        assert_eq!(verify(&mut caller, &independent)?, Validation::Retry);
+        // Translation enabled, incomplete startup, and ambiguous duplicate
+        // sequences are not proof that the compiler can discard observations.
+        assert_eq!(
+            verify(&mut caller, &installation_receipt(false, false)?)?,
+            Validation::Retry
+        );
+        let mut incomplete = absent.clone();
+        incomplete.observations.pop();
+        assert_eq!(verify(&mut caller, &incomplete)?, Validation::Retry);
+        let mut ambiguous = absent.clone();
+        let repeated = absent.observations[2..6].to_vec();
+        ambiguous.observations.splice(6..6, repeated);
+        assert_eq!(verify(&mut caller, &ambiguous)?, Validation::Retry);
+        assert!(absent.validate_source_authority(false).is_err());
+        Ok(())
     }
 
     #[test]

@@ -7,6 +7,8 @@
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
+#[cfg(all(target_os = "linux", feature = "mapping"))]
+mod installation;
 pub(crate) mod kernel;
 pub mod namespace;
 pub mod overlay;
@@ -136,6 +138,13 @@ pub enum MutationKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RuntimeObservation {
+    /// Start of the admitted driver's pre-session argument/configuration phase.
+    SourceStartupBegin { cwd: ObservedPath },
+    /// The actual compiler options at the end of startup. A virtual sysroot
+    /// certifies that neither source-translation mode can consume the probes.
+    SourceStartupEnd {
+        virtual_sysroot: Option<ObservedPath>,
+    },
     /// Successfully loaded local source in the compiler's analysis inventory.
     AnalyzedSource { path: ObservedPath },
     /// The compiler finished emitting its analysis inventory.
@@ -240,6 +249,8 @@ impl RuntimeReceipt {
                     } | RuntimeObservation::AnalyzedSource { .. }
                         | RuntimeObservation::AnalysisComplete
                         | RuntimeObservation::CompilationComplete
+                        | RuntimeObservation::SourceStartupBegin { .. }
+                        | RuntimeObservation::SourceStartupEnd { .. }
                 )),
             "unqualified compiler source provenance"
         );
@@ -310,6 +321,55 @@ impl RuntimeReceipt {
         Ok(())
     }
 
+    fn validate_startup(&self) -> Result<()> {
+        use source_protocol::SourceAccess;
+        let mut started = false;
+        let mut ended = false;
+        for observation in &self.observations {
+            match observation {
+                RuntimeObservation::SourceStartupBegin { cwd } => {
+                    ensure!(!started, "duplicate compiler startup");
+                    cwd.validate()?;
+                    started = true;
+                }
+                RuntimeObservation::SourceStartupEnd { virtual_sysroot } => {
+                    ensure!(started && !ended, "unpaired compiler startup end");
+                    if let Some(path) = virtual_sysroot {
+                        path.validate()?;
+                    }
+                    ended = true;
+                }
+                RuntimeObservation::Lookup {
+                    source_access: Some(SourceAccess::Startup),
+                    ..
+                } => {
+                    ensure!(started && !ended, "startup lookup outside compiler startup");
+                }
+                RuntimeObservation::DescriptorMetadata {
+                    source_access: Some(SourceAccess::Startup),
+                    ..
+                } => {
+                    anyhow::bail!("descriptor metadata is not a startup probe");
+                }
+                RuntimeObservation::Lookup {
+                    source_access: Some(_),
+                    ..
+                }
+                | RuntimeObservation::DescriptorMetadata {
+                    source_access: Some(_),
+                    ..
+                }
+                | RuntimeObservation::AnalyzedSource { .. }
+                | RuntimeObservation::AnalysisComplete
+                | RuntimeObservation::CompilationComplete => {
+                    ensure!(!started || ended, "compiler analysis before startup ended");
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     fn validate_private_mounts(&self) -> Result<()> {
         for (path, manifest) in &self.private_mounts {
             ensure!(
@@ -333,6 +393,7 @@ impl RuntimeReceipt {
     pub fn validate(&self) -> Result<()> {
         self.validate_private_mounts()?;
         self.validate_analysis_inventory()?;
+        self.validate_startup()?;
         ensure!(
             self.incremental_guard.is_none()
                 || self
@@ -345,7 +406,9 @@ impl RuntimeReceipt {
         let mut descriptors = std::collections::BTreeSet::new();
         for observation in &self.observations {
             match observation {
-                RuntimeObservation::AnalyzedSource { .. }
+                RuntimeObservation::SourceStartupBegin { .. }
+                | RuntimeObservation::SourceStartupEnd { .. }
+                | RuntimeObservation::AnalyzedSource { .. }
                 | RuntimeObservation::AnalysisComplete
                 | RuntimeObservation::CompilationComplete => {}
                 RuntimeObservation::DescriptorMetadata { opened, .. } => ensure!(
@@ -440,6 +503,16 @@ fn validate_source_access(
     let Some(access) = access else {
         return Ok(());
     };
+    if access == source_protocol::SourceAccess::Startup {
+        ensure!(
+            matches!(
+                kind,
+                LookupKind::Metadata { .. } | LookupKind::Readlink { .. }
+            ),
+            "startup candidate must be a named metadata or readlink operation"
+        );
+        return Ok(());
+    }
     ensure!(
         matches!(
             kind,
