@@ -377,7 +377,10 @@ pub(super) fn link_companion_destinations(
                     })
                     .is_some()
         }) {
-            let stage = plan.destinations[tree_name]
+            let stage = plan
+                .destinations
+                .get(tree_name)
+                .context("missing generated tree staging destination")?
                 .parent()
                 .context("missing generated tree staging parent")?
                 .join(crate::build_runtime::wire::link_output_name(&logical));

@@ -1994,6 +1994,9 @@ impl CompilerPlan {
         cwd: &Path,
         live: bool,
     ) -> Result<()> {
+        if outputs.files.is_empty() {
+            return Ok(());
+        }
         for (path, (destination, required)) in
             runtime_dependencies::link_companion_destinations(self, outputs, cwd)?
         {
