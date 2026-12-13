@@ -948,13 +948,13 @@ impl RemoteTreeOffers {
         let admission = reservation.admission.lock().await;
         drop(self.current_reservation(ticket, &reservation)?);
         let active = reservation.active()?;
-        if let Some(entry) = active {
+        if let Some(entry) = active.as_ref() {
             ensure!(
                 entry.manifest.id() == verified.id(),
                 NativeLeaseRejected::Unauthorized
             );
             let missing = entry.refresh().await?;
-            drop(self.current_entry(ticket, &entry)?);
+            drop(self.current_entry(ticket, entry)?);
             let routed = RoutedTreeOffer {
                 ticket,
                 id: verified.id(),
@@ -962,11 +962,12 @@ impl RemoteTreeOffers {
                 worker: entry.remote.worker,
                 routes: entry.routes.clone(),
             };
-            drop(entry);
+            drop(active);
             drop(admission);
             drop(reservation);
             return Ok(routed);
         }
+        drop(active);
         let mut pending = PendingOffer {
             offers: self,
             ticket,
@@ -1185,9 +1186,7 @@ impl RemoteTreeOffers {
     /// Unauthorized ticket or registry failure.
     pub fn abandon(&self, ticket: Ticket, sender: PeerId) -> Result<()> {
         let removed = self.remove(ticket, sender)?;
-        if let Some(reservation) = removed {
-            drop(reservation.retire());
-        }
+        drop(removed.and_then(|reservation| reservation.retire()));
         Ok(())
     }
 
