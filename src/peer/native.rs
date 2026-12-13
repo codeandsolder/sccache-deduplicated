@@ -192,7 +192,7 @@ impl NativeWorker {
         })
     }
 
-    pub(super) async fn wait_for_local_maintenance(&self, previous: Option<SpaceReport>) {
+    pub(super) async fn wait_for_local_maintenance(&self, previous: Option<&SpaceReport>) {
         self.store.wait_for_space_maintenance(previous).await;
     }
 
@@ -205,7 +205,7 @@ impl NativeWorker {
         let started = sccache::latency_trace::unix_nanos();
         match self.store.maintain_space_observed(trace_eviction) {
             Ok(report) => {
-                if let Some(report) = report {
+                if let Some(report) = &report {
                     trace_reclamation(report, started);
                     if !report.minimum_satisfied {
                         debug!("native worker cache space pressure: {report:?}");
@@ -631,7 +631,7 @@ fn trace_eviction(event: sccache::build_runtime::EvictionObservation) {
 
 /// One bounded maintenance observation, separating estimates, metadata
 /// retirement, actual ledger reclamation and post-GC filesystem availability.
-fn trace_reclamation(report: SpaceReport, started: u64) {
+fn trace_reclamation(report: &SpaceReport, started: u64) {
     use sccache::latency_trace::{self, LatencySpan};
     if !latency_trace::enabled()
         || (report.reclamation.is_none()

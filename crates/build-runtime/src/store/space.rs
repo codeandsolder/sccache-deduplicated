@@ -248,7 +248,7 @@ fn timed<T>(elapsed: &mut Duration, operation: impl FnOnce() -> T) -> T {
 }
 
 /// Result of a bounded physical-space and resident-content maintenance pass.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpaceReport {
     pub available_bytes: u64,
     /// Verified allocation reserved for publication.
@@ -508,7 +508,7 @@ impl NativeStore {
     /// consuming the ready buffer can wake an otherwise idle pass immediately.
     /// If reclaiming is stalled (for example all roots are pinned), ignore
     /// further wakeups until the next regular observation.
-    pub async fn wait_for_space_maintenance(&self, previous: Option<SpaceReport>) {
+    pub async fn wait_for_space_maintenance(&self, previous: Option<&SpaceReport>) {
         let delay = previous.map_or(IDLE_MAINTENANCE, |report| report.next_pass_after);
         if previous.is_some_and(|report| report.target_satisfied) {
             let _ = tokio::time::timeout(delay, self.inner.space_wakeup.notified()).await;

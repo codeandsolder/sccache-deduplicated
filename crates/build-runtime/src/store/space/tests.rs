@@ -1236,7 +1236,8 @@ fn pressure_report_distinguishes_committed_groups_from_interrupted_plan() -> Res
     let mut limits = policy();
     limits.max_evictions_per_pass = 2;
     limits.max_resident_bytes = Some(store.stats()?.allocated_bytes);
-    limits.target_resident_bytes = Some(0);
+    limits.target_resident_bytes = Some(1);
+    limits.validate()?;
     let mut pin = None;
     let report = store.reclaim(
         limits,
@@ -1675,7 +1676,7 @@ async fn admission_consuming_the_ready_buffer_wakes_idle_maintenance() -> Result
     let _reservation = store.stage(&b"target"[..])?;
     tokio::time::timeout(
         Duration::from_millis(500),
-        store.wait_for_space_maintenance(Some(previous)),
+        store.wait_for_space_maintenance(Some(&previous)),
     )
     .await
     .context("reservation did not wake maintenance")?;
