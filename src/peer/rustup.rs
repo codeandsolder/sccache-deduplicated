@@ -201,28 +201,7 @@ impl Inventory {
             };
             validate_name(package)?;
             if package == "rustc" {
-                let version = &channel.pkg[package].version;
-                let release = version
-                    .split_whitespace()
-                    .next()
-                    .context("missing rustc release")?;
-                let verbose_version = format!(
-                    "rustc {version}\nbinary: rustc\nhost: {}\nrelease: {release}\n",
-                    component.target
-                );
-                ensure!(
-                    inventory
-                        .compilers
-                        .insert(
-                            TreePath::new(b"bin/rustc".to_vec())?,
-                            CompilerDriver::Rust {
-                                verbose_version,
-                                clippy_metadata: None
-                            },
-                        )
-                        .is_none(),
-                    "multiple rustc host installations"
-                );
+                inventory.add_rustc(&channel.pkg[package], &component.target)?;
             }
             let target = channel
                 .pkg
@@ -256,23 +235,48 @@ impl Inventory {
             !inventory.selected.is_empty(),
             "no installed Rust build components selected"
         );
+        inventory.add_clippy()?;
+        Ok(inventory)
+    }
+
+    fn add_rustc(&mut self, package: &DistributionPackage, host: &str) -> Result<()> {
+        let version = &package.version;
+        let release = version
+            .split_whitespace()
+            .next()
+            .context("missing rustc release")?;
+        let verbose_version = format!(
+            "rustc {version}\nbinary: rustc\nhost: {}\nrelease: {release}\n",
+            host
+        );
+        ensure!(
+            self.compilers
+                .insert(
+                    TreePath::new(b"bin/rustc".to_vec())?,
+                    CompilerDriver::Rust {
+                        verbose_version,
+                        clippy_metadata: None
+                    },
+                )
+                .is_none(),
+            "multiple rustc host installations"
+        );
+        Ok(())
+    }
+
+    fn add_clippy(&mut self) -> Result<()> {
         // Clippy is built against the same Rust release and uses rustc's
         // host and release metadata, not its own package version.
-        if inventory
-            .selected
-            .keys()
-            .any(|name| name.starts_with("clippy-"))
-        {
-            let driver = inventory
+        if self.selected.keys().any(|name| name.starts_with("clippy-")) {
+            let driver = self
                 .compilers
                 .get(&TreePath::new(b"bin/rustc".to_vec())?)
                 .context("Clippy installation missing rustc")?
                 .clone();
-            inventory
-                .compilers
+            self.compilers
                 .insert(TreePath::new(b"bin/clippy-driver".to_vec())?, driver);
         }
-        Ok(inventory)
+        Ok(())
     }
 
     fn resolve(
