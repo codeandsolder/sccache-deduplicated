@@ -396,6 +396,10 @@ pub struct ManifestStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionStatus {
     pub max_sessions: usize,
+    pub admission_in_use: usize,
+    pub action_in_use: usize,
+    pub required_delivery_in_use: usize,
+    pub advisory_delivery_in_use: usize,
     pub manifest_budget_bytes: usize,
     pub tickets: Option<TicketStatus>,
     pub manifests: Option<ManifestStatus>,

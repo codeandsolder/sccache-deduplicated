@@ -874,7 +874,9 @@ impl NativeCacheClient {
         action_check()?;
         // A worker can start staging before the scheduler finishes
         // committing its assignment. An explicit busy reply has not
-        // opened a tree lease; connection loss is not safe to replay.
+        // opened a tree lease. The scheduler retires any previous delivery
+        // for this serial staging action, independently of its async close;
+        // connection loss is not safe to replay.
         let request = OpenTreeRequest { action, tree: id };
         let remaining = deadline.saturating_duration_since(Instant::now());
         ensure!(
