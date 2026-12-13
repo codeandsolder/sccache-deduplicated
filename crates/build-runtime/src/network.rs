@@ -1,9 +1,9 @@
 //! Advisory, directional HTTP-body transfer measurements and shared-resource
 //! predictions. Logical CAS bytes and encoded transport bytes are not equivalent.
 
+use crate::{ObservedReader, ReadObserver};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{self, Read},
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
@@ -214,13 +214,6 @@ impl Counters {
     }
 }
 
-/// A streaming body observation. Lifetime and active-flow counters are released
-/// even when the transport aborts before the body has been consumed.
-pub struct MeteredReader<R> {
-    reader: R,
-    transfer: TransferMeter,
-}
-
 /// An active body observation independent of its transport.
 pub struct TransferMeter {
     counters: Arc<Counters>,
@@ -300,15 +293,12 @@ impl TransferMeter {
     }
 }
 
-impl<R: Read> Read for MeteredReader<R> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let count = self.reader.read(buffer)?;
-        self.transfer
-            .observe(u64::try_from(count).unwrap_or(u64::MAX));
-        if count == 0 && !buffer.is_empty() {
-            self.transfer.eof();
+impl ReadObserver for TransferMeter {
+    fn observed(&mut self, bytes: u64, eof: bool) {
+        self.observe(bytes);
+        if eof {
+            self.eof();
         }
-        Ok(count)
     }
 }
 
@@ -688,11 +678,11 @@ impl NetworkMeter {
         reader: R,
         logical_size: u64,
         exact_wire_size: Option<u64>,
-    ) -> MeteredReader<R> {
-        MeteredReader {
+    ) -> ObservedReader<R, TransferMeter> {
+        ObservedReader::new(
             reader,
-            transfer: self.transfer(direction, peer, logical_size, exact_wire_size),
-        }
+            self.transfer(direction, peer, logical_size, exact_wire_size),
+        )
     }
 
     /// Observe bytes supplied by a streaming transport.

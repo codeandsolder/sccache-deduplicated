@@ -108,11 +108,13 @@ pub use incremental::{
 };
 mod installation;
 mod network;
+mod observed_reader;
+pub use observed_reader::{ObservedReader, ReadObserver};
 pub mod test_runtime;
 pub use network::{
     ConcurrentCapacity, Direction, DirectionSnapshot, FlowCounters, FlowSample, FlowWindow,
-    MeteredReader, NetworkCheckpoint, NetworkMeter, NetworkPath, NetworkSnapshot, Peer,
-    PeerCapacity, SharedCapacity, TransferDemand, TransferMeter, transfer_seconds,
+    NetworkCheckpoint, NetworkMeter, NetworkPath, NetworkSnapshot, Peer, PeerCapacity,
+    SharedCapacity, TransferDemand, TransferMeter, transfer_seconds,
 };
 mod owner_ranking;
 mod package;

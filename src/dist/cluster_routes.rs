@@ -2,12 +2,12 @@
 //! independent of the currently preferred interface.
 pub(super) mod interface;
 
-use crate::build_runtime::wire::CachePathRate;
 use crate::build_runtime::wire::{MAX_PEER_TRANSFER_RATES, PeerTransferRate};
+use crate::build_runtime::{ObservedReader, ReadObserver, wire::CachePathRate};
 use sccache_peer_identity::{NetworkPath, PeerId, Role, RouteSet};
 use std::{
     collections::HashMap,
-    io::{self, Read},
+    io,
     net::{IpAddr, SocketAddr},
     sync::{
         Arc, Mutex, PoisonError,
@@ -992,8 +992,7 @@ pub(super) struct CompletedBody {
 }
 
 /// Measure completed wire bodies, never truncated or abandoned ones.
-pub struct MeasuredReader<R> {
-    reader: R,
+pub struct RouteMeasurement {
     book: Arc<RouteBook>,
     key: Key,
     length: Option<u64>,
@@ -1006,8 +1005,10 @@ pub struct MeasuredReader<R> {
     completed: Option<Arc<std::sync::OnceLock<CompletedBody>>>,
 }
 
-impl<R> MeasuredReader<R> {
-    pub fn new(
+pub type MeasuredReader<R> = ObservedReader<R, RouteMeasurement>;
+
+impl RouteMeasurement {
+    pub fn reader<R>(
         reader: R,
         book: Arc<RouteBook>,
         peer: PeerId,
@@ -1015,29 +1016,31 @@ impl<R> MeasuredReader<R> {
         address: Route,
         size: (Option<u64>, u64),
         connection: ConnectionPath,
-    ) -> Self {
+    ) -> MeasuredReader<R> {
         let (length, estimate) = size;
-        Self {
+        ObservedReader::new(
             reader,
-            book,
-            key: Key {
-                peer,
-                role,
-                address,
+            Self {
+                book,
+                key: Key {
+                    peer,
+                    role,
+                    address,
+                },
+                length,
+                bytes: 0,
+                start: Instant::now(),
+                finished: false,
+                connection,
+                interface: interface::activity(
+                    connection.local,
+                    Transfer::DownloadWire(length.unwrap_or(estimate)),
+                    connection.caller_path,
+                ),
+                #[cfg(all(target_os = "linux", feature = "native-store"))]
+                completed: None,
             },
-            length,
-            bytes: 0,
-            start: Instant::now(),
-            finished: false,
-            connection,
-            interface: interface::activity(
-                connection.local,
-                Transfer::DownloadWire(length.unwrap_or(estimate)),
-                connection.caller_path,
-            ),
-            #[cfg(all(target_os = "linux", feature = "native-store"))]
-            completed: None,
-        }
+        )
     }
 
     #[cfg(all(target_os = "linux", feature = "native-store"))]
@@ -1046,27 +1049,24 @@ impl<R> MeasuredReader<R> {
     }
 }
 
-impl<R> MeasuredReader<R> {
-    fn record_error(&self, error: &io::Error) {
+impl ReadObserver for RouteMeasurement {
+    fn failed(&mut self, error: &io::Error) {
         if error.kind() != io::ErrorKind::Interrupted {
             self.book
                 .observe(self.key.peer, self.key.role, self.key.address, None);
         }
     }
 
-    fn record_read(&mut self, count: usize, nonempty: bool) {
-        if count == 0 && nonempty && self.length.is_some_and(|length| self.bytes < length) {
+    fn observed(&mut self, count: u64, eof: bool) {
+        if eof && self.length.is_some_and(|length| self.bytes < length) {
             self.book
                 .observe(self.key.peer, self.key.role, self.key.address, None);
         }
-        self.bytes = self.bytes.saturating_add(count as u64);
+        self.bytes = self.bytes.saturating_add(count);
         if let Some(activity) = &mut self.interface {
-            activity.bytes(count as u64);
+            activity.bytes(count);
         }
-        if !self.finished
-            && (self.length == Some(self.bytes)
-                || (self.length.is_none() && count == 0 && nonempty))
-        {
+        if !self.finished && (self.length == Some(self.bytes) || (self.length.is_none() && eof)) {
             self.finished = true;
             if let Some(activity) = self.interface.take() {
                 let evidence = activity.evidence();
@@ -1088,49 +1088,6 @@ impl<R> MeasuredReader<R> {
                 self.start.elapsed(),
                 self.connection,
             );
-        }
-    }
-}
-
-impl<R: Read> Read for MeasuredReader<R> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        match self.reader.read(buffer) {
-            Ok(count) => {
-                self.record_read(count, !buffer.is_empty());
-                Ok(count)
-            }
-            Err(error) => {
-                self.record_error(&error);
-                Err(error)
-            }
-        }
-    }
-}
-
-#[cfg(any(
-    feature = "dist-server",
-    all(target_os = "linux", feature = "native-store")
-))]
-impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for MeasuredReader<R> {
-    fn poll_read(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buffer: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
-        use std::{pin::Pin, task::Poll};
-        let this = self.get_mut();
-        let before = buffer.filled().len();
-        let nonempty = buffer.remaining() > 0;
-        match Pin::new(&mut this.reader).poll_read(cx, buffer) {
-            Poll::Ready(Ok(())) => {
-                this.record_read(buffer.filled().len() - before, nonempty);
-                Poll::Ready(Ok(()))
-            }
-            Poll::Ready(Err(error)) => {
-                this.record_error(&error);
-                Poll::Ready(Err(error))
-            }
-            Poll::Pending => Poll::Pending,
         }
     }
 }
@@ -1410,11 +1367,12 @@ mod tests {
     #[cfg(all(target_os = "linux", feature = "native-store"))]
     #[test]
     fn chunked_body_completion_reports_encoded_bytes_only_after_eof() -> anyhow::Result<()> {
+        use std::io::Read as _;
         let peer = PeerId::from_digest([9; 32]);
         let address = Route::unbound("192.0.2.1:10501".parse()?);
         let book = Arc::new(RouteBook::default());
         let make = |length| {
-            MeasuredReader::new(
+            RouteMeasurement::reader(
                 io::Cursor::new([1_u8, 2, 3, 4]),
                 Arc::clone(&book),
                 peer,
@@ -1425,18 +1383,19 @@ mod tests {
             )
         };
         let mut reader = make(None);
-        let completion = reader.completion();
+        let completion = reader.observer_mut().completion();
         reader.read_exact(&mut [0; 4])?;
+        assert_eq!(reader.read(&mut [])?, 0);
         assert!(completion.get().is_none());
         assert_eq!(reader.read(&mut [0; 1])?, 0);
         assert_eq!(completion.get().map(|body| body.encoded_bytes), Some(4));
         let mut truncated = make(Some(5));
-        let completion = truncated.completion();
+        let completion = truncated.observer_mut().completion();
         let mut bytes = Vec::new();
         truncated.read_to_end(&mut bytes)?;
         assert!(completion.get().is_none());
         let mut abandoned = make(None);
-        let completion = abandoned.completion();
+        let completion = abandoned.observer_mut().completion();
         abandoned.read_exact(&mut [0; 1])?;
         drop(abandoned);
         assert!(completion.get().is_none());

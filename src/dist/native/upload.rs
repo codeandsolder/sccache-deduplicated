@@ -608,7 +608,7 @@ impl NativeCacheClient {
             let request = target.request(self, address)?.timeout(remaining);
             let started = Instant::now();
             let activity = |reader| {
-                crate::dist::cluster_routes::interface::TrackedReader::new(
+                crate::dist::cluster_routes::interface::InterfaceTransfer::reader(
                     reader,
                     local,
                     Transfer::UploadWire(length.estimate),
@@ -625,7 +625,7 @@ impl NativeCacheClient {
                 &mut reader
             };
             let tracked = activity(Cursor::new(header).chain(source));
-            let evidence = tracked.evidence();
+            let evidence = tracked.observer().evidence();
             let attempt = send(
                 request,
                 length,
