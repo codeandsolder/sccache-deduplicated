@@ -556,6 +556,40 @@ struct AllocationClaim {
     intent: Arc<AllocationIntent>,
 }
 
+impl AllocationClaim {
+    fn prepare_placement(
+        &self,
+        inputs: &ResolvedInputs,
+        prepared: Option<Arc<PlacementInputs>>,
+        #[cfg(test)] counts: &InputPreparationCounts,
+    ) -> Result<Arc<PlacementInputs>> {
+        if let Some(placement) = prepared {
+            return Ok(placement);
+        }
+        let placement = Arc::new(PlacementInputs::prepare(
+            inputs,
+            #[cfg(test)]
+            counts,
+        )?);
+        // Publish even when the HTTP caller has cancelled the blocking
+        // preparation future. Our claim excludes another preparation.
+        let mut state = NativeSessions::lock(&self.session)?;
+        ensure!(
+            state
+                .allocating
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &self.intent)),
+            NativeLeaseRejected::Expired
+        );
+        let Phase::Pending(action) = &mut state.phase else {
+            return Err(NativeLeaseRejected::Expired.into());
+        };
+        action.prepared_placement = Some(Arc::clone(&placement));
+        drop(state);
+        Ok(placement)
+    }
+}
+
 impl Drop for AllocationClaim {
     fn drop(&mut self) {
         if let Ok(mut state) = self.session.lock()
@@ -1493,33 +1527,12 @@ impl NativeSessions {
             session: Arc::clone(&session),
             intent,
         };
-        let placement = match prepared {
-            Some(placement) => placement,
-            None => {
-                let placement = Arc::new(PlacementInputs::prepare(
-                    &inputs,
-                    #[cfg(test)]
-                    &self.preparation_counts,
-                )?);
-                // Publish before returning the reservation, even when the HTTP
-                // caller has already cancelled its blocking preparation future.
-                // The claim prevents a second preparation until this completes.
-                let mut state = Self::lock(&session)?;
-                ensure!(
-                    state
-                        .allocating
-                        .as_ref()
-                        .is_some_and(|current| Arc::ptr_eq(current, &claim.intent)),
-                    NativeLeaseRejected::Expired
-                );
-                let Phase::Pending(action) = &mut state.phase else {
-                    return Err(NativeLeaseRejected::Expired.into());
-                };
-                action.prepared_placement = Some(Arc::clone(&placement));
-                drop(state);
-                placement
-            }
-        };
+        let placement = claim.prepare_placement(
+            &inputs,
+            prepared,
+            #[cfg(test)]
+            &self.preparation_counts,
+        )?;
         Ok(SchedulePreparation::Dispatch(ScheduleReservation {
             recompute,
             claim,

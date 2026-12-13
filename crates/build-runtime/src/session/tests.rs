@@ -737,6 +737,26 @@ async fn large_recompute_quote_transfers_verified_preparation_to_assignment() ->
         assert_eq!(counts.placement_entries.load(Relaxed), FILES as usize);
         drop(retry);
     }
+    let assigned = ScheduleReply::Assigned(WorkerAllocation {
+        peer: test_peer(2),
+        worker_name: None,
+        routes: sccache_peer_identity::RouteSet::new("127.0.0.1:10501".parse()?, []),
+        job: 42,
+        auth: "recompute proof".into(),
+    });
+    let SchedulePreparation::Dispatch(retry) =
+        service.prepare_schedule(child, &request, test_peer(3), selection.clone())?
+    else {
+        bail!("expected successful retry");
+    };
+    assert!(Arc::ptr_eq(&quoted, retry.placement_inputs()));
+    assert_eq!(retry.finish(assigned.clone())?, assigned);
+    assert_eq!(Arc::strong_count(&quoted), 1);
+    assert!(matches!(
+        service.prepare_schedule(child, &request, test_peer(3), selection)?,
+        SchedulePreparation::Replay(reply) if reply == assigned
+    ));
+    assert_eq!(snapshot(), expected_counts);
     service.close(child, Publisher::Client)?;
     drop(quoted);
     // Only the active quote or child may retain this over-budget manifest.
