@@ -82,7 +82,6 @@ struct LinkCompilation {
     generated_dirs: BTreeSet<PathBuf>,
     append_files: BTreeSet<PathBuf>,
     create_parent_files: BTreeSet<PathBuf>,
-    fresh: bool,
     links: bool,
     relative_root: Option<PathBuf>,
     independent_output: bool,
@@ -195,7 +194,6 @@ impl LinkCompilation {
             generated_dirs: outputs.generated_dirs,
             create_parent_files: outputs.create_parent_files,
             append_files,
-            fresh: outputs.fresh,
             links,
             relative_root,
             independent_output,
@@ -296,10 +294,6 @@ impl Compilation for LinkCompilation {
 
     fn native_relocatable_output(&self) -> bool {
         self.independent_output
-    }
-
-    fn native_requires_refresh(&self) -> bool {
-        self.fresh
     }
 
     fn native_append_files(&self) -> BTreeSet<PathBuf> {
