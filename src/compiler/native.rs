@@ -3384,11 +3384,6 @@ impl NativeLink {
         // Linking uses the exact action contract, including all link arguments,
         // external dependencies, and generated codegen content.
         plan.spec.compiler_result = None;
-        if let Some(driver) = plan.spec.source_driver.take() {
-            let path = Path::new(std::ffi::OsStr::from_bytes(driver.path.as_bytes()))
-                .with_file_name("rustc");
-            plan.spec.command.executable = BuildPath::new(path.as_os_str().as_bytes().to_vec())?;
-        }
         plan.spec.runtime_dependencies = runtime_dependencies::policy(true);
         // Link-only execution can invoke arbitrary external code; the
         // compiler-selected crate search projection applies to codegen only.
@@ -6030,6 +6025,219 @@ pub fn value() -> u32 { 42 }
     #[ignore = "requires nightly Rust and Linux Bubblewrap"]
     fn native_runtime_incremental_dual_role_input_mutation() -> Result<()> {
         verify_runtime_incremental_input_mutation(true)
+    }
+
+    /// Copy an independent installation into the test's writable scratch
+    /// namespace. Hardlinks would modify the shared toolchain's link counts
+    /// and change times during concurrent managed compiler snapshots.
+    /// Only optional source files vary between the two runs.
+    fn rust_source_installation_fixture(sysroot: &Path) -> Result<tempfile::TempDir> {
+        let root = tempfile::Builder::new()
+            .prefix("sccache-source-installation-")
+            .tempdir()?;
+        std::fs::create_dir(root.path().join("bin"))?;
+        for name in [
+            "rustc",
+            crate::build_runtime::runtime_receipt::SOURCE_COMPANION_NAME,
+        ] {
+            std::fs::copy(
+                sysroot.join("bin").join(name),
+                root.path().join("bin").join(name),
+            )?;
+        }
+        let lib = sysroot.join("lib");
+        for entry in walkdir::WalkDir::new(&lib)
+            .into_iter()
+            .filter_entry(|entry| {
+                !matches!(
+                    entry.path().strip_prefix(&lib).ok().and_then(Path::to_str),
+                    Some("rustlib/src" | "rustlib/rustc-src")
+                )
+            })
+        {
+            let entry = entry?;
+            let destination = root
+                .path()
+                .join("lib")
+                .join(entry.path().strip_prefix(&lib)?);
+            if entry.file_type().is_dir() {
+                std::fs::create_dir(&destination)?;
+            } else if entry.file_type().is_symlink() {
+                std::os::unix::fs::symlink(std::fs::read_link(entry.path())?, destination)?;
+            } else {
+                std::fs::copy(entry.path(), destination)?;
+            }
+        }
+        Ok(root)
+    }
+
+    fn source_installation_action(
+        fixture: &CompilerPlanFixture,
+        cwd: &Path,
+        rustc: &Path,
+        macro_call: Option<&str>,
+        translate: bool,
+    ) -> Result<(
+        crate::build_runtime::ActionFingerprint,
+        crate::build_runtime::ResultManifest,
+    )> {
+        let mut args = vec![
+            "--crate-name=input",
+            "--crate-type=rlib",
+            "--edition=2024",
+            "--emit=link,dep-info",
+            "--out-dir=build",
+            if translate {
+                "-Ztranslate-remapped-path-to-local-path=yes"
+            } else {
+                "-Ztranslate-remapped-path-to-local-path=no"
+            },
+            "input.rs",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect::<Vec<_>>();
+        let source = macro_call.map_or_else(
+            || "pub fn value() -> u64 { 42 }".into(),
+            |call| {
+                args.extend(["--extern", "probe=libprobe.so"].map(OsString::from));
+                format!("pub fn value() -> u64 {{ probe::{call}!() }}")
+            },
+        );
+        let environment = vec![
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("SCCACHE_EXPERIMENTAL_CANONICAL_RUST".into(), "1".into()),
+            (
+                "SCCACHE_CANONICAL_BUILD_ROOT".into(),
+                cwd.as_os_str().into(),
+            ),
+            (
+                "SCCACHE_CANONICAL_TARGET_ROOT".into(),
+                cwd.join("build").into_os_string(),
+            ),
+        ];
+        let (plan, _) =
+            incremental_fixture_plan(fixture, cwd, rustc, &args, &environment, &source, false)?;
+        if !translate {
+            let driver = plan
+                .spec
+                .source_driver
+                .as_ref()
+                .context("virtual-source action did not select the admitted driver")?;
+            ensure!(
+                driver.path.as_bytes().starts_with(b"/rust/bin/"),
+                "source-installation fixture did not relocate the compiler into the immutable toolchain: {:?}",
+                driver.path
+            );
+        }
+        let policy = ExecutionPolicy {
+            platform: plan.spec.platform,
+            bubblewrap: "/usr/bin/bwrap".into(),
+            scratch: cwd.to_owned(),
+            timeout: Duration::from_secs(120),
+            max_result_bytes: 64 << 20,
+            compiler_cgroup: None,
+        };
+        let (result, completed, _) = execute_observed_fixture(&plan, &fixture.store, &policy)?;
+        let manifest = result
+            .successful_result()
+            .context("missing source-installation artifact")?
+            .clone();
+        Ok((
+            completed.spec.action_request()?.action_fingerprint()?,
+            manifest,
+        ))
+    }
+
+    #[test]
+    #[ignore = "requires installed pinned Rust provenance companion and Linux Bubblewrap"]
+    fn native_rust_source_installation_probes_preserve_independent_macro_inputs() -> Result<()> {
+        let stock = fixture_rustc()?;
+        let sysroot = stock
+            .parent()
+            .and_then(Path::parent)
+            .context("compiler sysroot")?;
+        let installation = rust_source_installation_fixture(sysroot)?;
+        let rustc = installation.path().join("bin/rustc");
+        let cwd = tempfile::tempdir()?;
+        let cwd = cwd.path().canonicalize()?;
+        std::fs::create_dir(cwd.join("build"))?;
+        // A real native extension examines the same file, outside the
+        // driver's startup phase. It emits its observed value into code.
+        std::fs::write(
+            cwd.join("probe.rs"),
+            r#"
+extern crate proc_macro;
+use proc_macro::TokenStream;
+fn source() -> std::path::PathBuf {
+    std::env::current_exe().unwrap().parent().unwrap().parent().unwrap()
+        .join("lib/rustlib/rustc-src/rust/compiler/rustc/src/main.rs")
+}
+#[proc_macro]
+pub fn stat(_: TokenStream) -> TokenStream {
+    let len = std::fs::metadata(source()).map_or(0, |metadata| metadata.len());
+    format!("{len}u64").parse().unwrap()
+}
+#[proc_macro]
+pub fn read(_: TokenStream) -> TokenStream {
+    let byte = std::fs::read(source()).ok().and_then(|bytes| bytes.first().copied()).unwrap_or(0);
+    format!("{byte}u64").parse().unwrap()
+}
+"#,
+        )?;
+        let built = process::Command::new(&stock)
+            .current_dir(&cwd)
+            .args([
+                "--crate-name=probe",
+                "--crate-type=proc-macro",
+                "--edition=2024",
+                "probe.rs",
+            ])
+            .output()?;
+        ensure!(
+            built.status.success(),
+            "proc macro fixture: {}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let absent = CompilerPlanFixture::new()?;
+        let before = source_installation_action(&absent, &cwd, &rustc, None, false)?;
+        let before_stat = source_installation_action(&absent, &cwd, &rustc, Some("stat"), false)?;
+        let before_read = source_installation_action(&absent, &cwd, &rustc, Some("read"), false)?;
+        let before_explicit = source_installation_action(&absent, &cwd, &rustc, None, true)?;
+        // Change only the optional source installation. The regular
+        // compiler, companion, LLVM and target libraries are unchanged.
+        let sentinel = installation
+            .path()
+            .join("lib/rustlib/rustc-src/rust/compiler/rustc/src/main.rs");
+        std::fs::create_dir_all(sentinel.parent().context("compiler source parent")?)?;
+        std::fs::write(&sentinel, b"optional compiler sources")?;
+        let std_source = installation
+            .path()
+            .join("lib/rustlib/src/rust/library/std/src/lib.rs");
+        std::fs::create_dir_all(std_source.parent().context("std source parent")?)?;
+        std::fs::write(std_source, b"optional standard library sources")?;
+        // Fresh store, digest cache and execution: no result or replay from
+        // the absent installation may be used as the artifact oracle.
+        let present = CompilerPlanFixture::new()?;
+        let after = source_installation_action(&present, &cwd, &rustc, None, false)?;
+        assert_eq!(
+            before, after,
+            "unused optional sources changed the action key or artifact"
+        );
+        for (call, old) in [("stat", before_stat), ("read", before_read)] {
+            let new = source_installation_action(&present, &cwd, &rustc, Some(call), false)?;
+            assert_ne!(old.0, new.0, "proc macro {call} observation was lost");
+            assert_ne!(
+                old.1.outputs, new.1.outputs,
+                "proc macro {call} result did not change"
+            );
+        }
+        let after_explicit = source_installation_action(&present, &cwd, &rustc, None, true)?;
+        assert_ne!(
+            before_explicit.0, after_explicit.0,
+            "explicit source translation lost installation evidence"
+        );
+        Ok(())
     }
 
     #[test]

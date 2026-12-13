@@ -4203,7 +4203,7 @@ fn rustc_analysis_inventory_describes_actual_loaded_sources() -> Result<()> {
     let (mut spec, policy) = incremental_rustc_fixture(
         temp.path(),
         &store,
-        "sccache-rustc-provenance",
+        crate::runtime_receipt::SOURCE_COMPANION_NAME,
         &[
             "--crate-name=source_inventory",
             "--emit=link=/out/nested/object",
