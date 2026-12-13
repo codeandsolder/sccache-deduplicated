@@ -9,8 +9,8 @@ use super::{
 use std::collections::BTreeSet;
 
 use crate::{
-    PackageIdentity, PeerId, RemoteOwnerGroup, RemotePackage, ResultId, RetainedPackage,
-    VerifiedOwnerManifest,
+    OwnerLeaseError, PackageIdentity, PeerId, RemoteOwnerGroup, RemotePackage, ResultId,
+    RetainedPackage, VerifiedOwnerManifest,
 };
 
 #[derive(Default)]
@@ -443,23 +443,48 @@ impl NativeSessions {
         let Some((worker_group, next_bytes)) = prepared else {
             return Ok(());
         };
-        let acquired = if let Some(worker_group) = worker_group {
-            worker_group
-                .acquire(verified)
-                .await?
-                .context("retained content unavailable on its worker")?
+        // An expired producer is no longer an authorized source for this
+        // action. A newly discovered independent package lease, however,
+        // never belonged to the build group and can be reacquired.
+        if !candidate.lease().valid() {
+            return match candidate {
+                RetentionCandidate::Borrowed(_) => Err(NativeLeaseRejected::Expired.into()),
+                RetentionCandidate::Discovered(_) => Err(NativeServiceBusy.into()),
+            };
+        }
+        let existing_group = worker_group.is_some();
+        let acquisition = if let Some(worker_group) = worker_group {
+            worker_group.acquire(verified).await
         } else {
             match candidate {
-                RetentionCandidate::Borrowed(_) => self
-                    .results
-                    .owners()
-                    .acquire_on(worker, verified)
-                    .await?
-                    .context("retained content unavailable on its worker")?,
-                RetentionCandidate::Discovered(lease) => lease,
+                RetentionCandidate::Borrowed(_) => {
+                    self.results.owners().acquire_on(worker, verified).await
+                }
+                RetentionCandidate::Discovered(lease) => Ok(Some(lease)),
             }
         };
-        ensure!(acquired.valid(), NativeLeaseRejected::Expired);
+        // No scheduler retention metadata has been committed yet. Capacity
+        // pressure can be replayed without substituting a different result.
+        // Losing an existing owner group, unlike failing to open a new one,
+        // invalidates all of that build's previously retained objects.
+        let acquired = acquisition
+            .map_err(|error| match error.downcast_ref::<OwnerLeaseError>() {
+                Some(OwnerLeaseError::Expired) if existing_group => {
+                    error.context(NativeLeaseRejected::Expired)
+                }
+                Some(OwnerLeaseError::Capacity | OwnerLeaseError::Expired) => {
+                    error.context(NativeServiceBusy)
+                }
+                None => error,
+            })?
+            .context("retained content unavailable on its worker")?;
+        if !acquired.valid() {
+            return if existing_group {
+                Err(NativeLeaseRejected::Expired.into())
+            } else {
+                Err(NativeServiceBusy.into())
+            };
+        }
         self.with_retention_group(ticket, owner, |group| {
             insert(group, Arc::new(acquired), next_bytes);
             Ok(())
