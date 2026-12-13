@@ -471,6 +471,7 @@ struct Capture<'a> {
     coordinates: Coordinates<'a>,
     spec: &'a ExecutionSpec,
     private_outputs: &'a BTreeSet<BuildPath>,
+    observed_replacements: BTreeSet<BuildPath>,
     projected_dirs: &'a BTreeSet<BuildPath>,
     private_roots: &'a BTreeSet<BuildPath>,
     mapping: MappedTree,
@@ -545,6 +546,7 @@ impl<'a> Capture<'a> {
             coordinates: Coordinates(&plan.runtime_coordinates),
             spec: &plan.spec,
             private_outputs: &plan.runtime_private_outputs,
+            observed_replacements: BTreeSet::new(),
             projected_dirs: &plan.runtime_projected_dirs,
             private_roots: &plan.runtime_private_roots,
             mapping: MappedTree::new(TreeMetadata::COMPILER_DIRECTORY),
@@ -566,11 +568,24 @@ impl<'a> Capture<'a> {
     fn private(&self, path: &BuildPath) -> bool {
         self.private_outputs.contains(path)
             || worker_private_path(self.spec, self.private_roots, path)
-            || self
-                .spec
-                .outputs
-                .values()
-                .any(|output| output.path == *path && !output.kind.is_tree())
+            || self.spec.outputs.values().any(|output| {
+                output.path == *path
+                    && !output.kind.is_tree()
+                    && !self.observed_replacements.contains(path)
+            })
+    }
+
+    /// A declared generated regular file is an output by default. Only a
+    /// lookup that actually observes its prior state exposes caller bytes.
+    fn expose_replacement(&mut self, path: &BuildPath) -> bool {
+        if self.spec.outputs.values().any(|output| {
+            output.path == *path && output.kind == crate::build_runtime::OutputKind::FileWithParents
+        }) {
+            self.observed_replacements.insert(path.clone());
+            true
+        } else {
+            false
+        }
     }
 
     fn literal_conflict(&self, physical: PathBuf) -> anyhow::Error {
@@ -807,6 +822,16 @@ impl CallerNamespace for Capture<'_> {
             Ok(CallerEntry::Present(PathKind::File))
         } else {
             self.discover(path)
+        }
+    }
+
+    fn observed_member(&mut self, path: &BuildPath) -> Result<CallerEntry> {
+        if self.expose_replacement(path) {
+            // Do not feed a zero-length membership placeholder to the
+            // compiler's serialized AST reader.
+            self.discover(path)
+        } else {
+            self.member(path)
         }
     }
 
@@ -1083,6 +1108,7 @@ pub(super) fn restore_seed(
             continue;
         }
         let path = BuildPath::new([b"/", path.as_bytes()].concat())?;
+        capture.expose_replacement(&path);
         ensure!(
             matches!(capture.discover(&path)?, CallerEntry::Present(_)),
             "retained runtime input disappeared: {path:?}"
@@ -1094,7 +1120,7 @@ pub(super) fn restore_seed(
         }
         let path = BuildPath::new([b"/", path.as_bytes()].concat())?;
         ensure!(
-            matches!(capture.member(&path)?, CallerEntry::Present(_)),
+            matches!(capture.observed_member(&path)?, CallerEntry::Present(_)),
             "retained directory member disappeared: {path:?}"
         );
     }

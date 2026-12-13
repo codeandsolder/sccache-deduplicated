@@ -79,6 +79,16 @@ pub trait CallerNamespace {
         self.discover(path)
     }
 
+    /// Discover a name requested by an observation of the original
+    /// namespace, rather than a mutation destination. A compiler-selected
+    /// output can also be a read-before-write input.
+    ///
+    /// # Errors
+    /// The caller namespace cannot establish the observed name.
+    fn observed_member(&mut self, path: &BuildPath) -> Result<CallerEntry> {
+        self.member(path)
+    }
+
     /// Enumerate immediate caller names at a directory which was read.
     /// # Errors
     /// The directory snapshot cannot be established.
@@ -110,6 +120,9 @@ impl<T: CallerNamespace + ?Sized> CallerNamespace for &mut T {
     fn member(&mut self, path: &BuildPath) -> Result<CallerEntry> {
         (**self).member(path)
     }
+    fn observed_member(&mut self, path: &BuildPath) -> Result<CallerEntry> {
+        (**self).observed_member(path)
+    }
     fn children(&mut self, path: &BuildPath) -> Result<Vec<Vec<u8>>> {
         (**self).children(path)
     }
@@ -134,6 +147,24 @@ enum DiscoveryLevel {
 struct DiscoveredEntry {
     level: DiscoveryLevel,
     entry: CallerEntry,
+    observed: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LookupIntent {
+    Mutation,
+    Creation,
+    Observation,
+}
+
+impl LookupIntent {
+    const fn mutation(creation: bool) -> Self {
+        if creation {
+            Self::Creation
+        } else {
+            Self::Mutation
+        }
+    }
 }
 
 struct Reconciliation<'a, C> {
@@ -207,14 +238,24 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
         level: DiscoveryLevel,
         record_absence: bool,
     ) -> Result<CallerEntry> {
-        let entry = if let Some(cached) = self
-            .discovered
-            .get(path)
-            .filter(|cached| cached.level >= level)
-        {
+        self.discover_with_intent(path, level, record_absence, false)
+    }
+
+    fn discover_with_intent(
+        &mut self,
+        path: &BuildPath,
+        level: DiscoveryLevel,
+        record_absence: bool,
+        observed: bool,
+    ) -> Result<CallerEntry> {
+        let entry = if let Some(cached) = self.discovered.get(path).filter(|cached| {
+            cached.level >= level
+                && (!observed || cached.observed || cached.entry != CallerEntry::Private)
+        }) {
             cached.entry.clone()
         } else {
             let entry = match level {
+                DiscoveryLevel::Member if observed => self.caller.observed_member(path)?,
                 DiscoveryLevel::Member => self.caller.member(path)?,
                 DiscoveryLevel::Complete => self.caller.discover(path)?,
             };
@@ -226,6 +267,7 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
                 DiscoveredEntry {
                     level,
                     entry: entry.clone(),
+                    observed,
                 },
             );
             entry
@@ -263,6 +305,15 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
         policy: ResolutionPolicy<'_>,
         creation: bool,
     ) -> Result<NamespaceLookup<RuntimeNode>> {
+        self.lookup_with_intent(path, policy, LookupIntent::mutation(creation))
+    }
+
+    fn lookup_with_intent(
+        &mut self,
+        path: &ObservedPath,
+        policy: ResolutionPolicy<'_>,
+        intent: LookupIntent,
+    ) -> Result<NamespaceLookup<RuntimeNode>> {
         // Any actual lookup (including failed access, metadata or traversal
         // through a regular-file prefix) promotes a membership-only inode.
         // Never approve execution which could have observed placeholder bytes
@@ -292,7 +343,7 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
             // precondition, not a selected input. Recheck that precondition
             // on every receipt replay, but do not salt identity with a new
             // random name. Earlier ordinary negative probes remain keyed.
-            let created_origin = if creation && *final_component {
+            let created_origin = if intent == LookupIntent::Creation && *final_component {
                 match self.overlay.entry(missing)? {
                     PathState::CallerAbsent(origin) => Some(origin),
                     _ => None,
@@ -316,10 +367,11 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
                     }
                     PathState::PrivateAbsent => None,
                     PathState::CallerAbsent(origin) => {
-                        match self.discover(
+                        match self.discover_with_intent(
                             &origin,
                             DiscoveryLevel::Member,
                             created_origin.as_ref() != Some(&origin),
+                            intent == LookupIntent::Observation,
                         )? {
                             CallerEntry::Present(kind) => Some(kind),
                             CallerEntry::Absent | CallerEntry::Private => None,
@@ -382,7 +434,7 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
             for name in self.caller.children(origin)? {
                 let current = child(directory, &name)?;
                 if let PathState::CallerAbsent(path) = self.overlay.entry(&current)? {
-                    self.discover(&path, DiscoveryLevel::Member, false)?;
+                    self.discover_with_intent(&path, DiscoveryLevel::Member, false, true)?;
                 }
             }
         }
@@ -595,7 +647,15 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
         }
         let creation =
             matches!(kind, LookupKind::Open { flags, .. } if flags & libc::O_CREAT as u64 != 0);
-        let observed = self.lookup_with_creation(path, policy, creation)?;
+        let intent = if creation {
+            LookupIntent::Creation
+        } else if matches!(kind, LookupKind::Open { flags, .. } if flags & (libc::O_WRONLY | libc::O_TRUNC) as u64 != 0)
+        {
+            LookupIntent::Mutation
+        } else {
+            LookupIntent::Observation
+        };
+        let observed = self.lookup_with_intent(path, policy, intent)?;
         self.record_lookup_content(path, kind, outcome, source_access, &observed);
 
         match outcome {
