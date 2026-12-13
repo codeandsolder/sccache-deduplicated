@@ -6027,14 +6027,14 @@ pub fn value() -> u32 { 42 }
         verify_runtime_incremental_input_mutation(true)
     }
 
-    /// Copy an independent installation on the same filesystem. Hardlinks
-    /// would modify the shared toolchain's link counts and change times
-    /// during concurrent managed compiler snapshots. Only optional source
-    /// files vary between the two runs.
+    /// Copy an independent installation into the test's writable scratch
+    /// namespace. Hardlinks would modify the shared toolchain's link counts
+    /// and change times during concurrent managed compiler snapshots.
+    /// Only optional source files vary between the two runs.
     fn rust_source_installation_fixture(sysroot: &Path) -> Result<tempfile::TempDir> {
         let root = tempfile::Builder::new()
             .prefix("sccache-source-installation-")
-            .tempdir_in(sysroot.parent().context("toolchain parent")?)?;
+            .tempdir()?;
         std::fs::create_dir(root.path().join("bin"))?;
         for name in [
             "rustc",

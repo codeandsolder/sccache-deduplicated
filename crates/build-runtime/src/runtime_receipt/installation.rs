@@ -60,13 +60,10 @@ fn component(
     let mut consumed = 1;
     let mut candidate = root.to_owned();
     if matches!(outcome, LookupOutcome::Success { .. }) {
-        loop {
-            let Some((LookupKind::Readlink { capacity }, outcome)) = observations
-                .get(consumed)
-                .and_then(|entry| lookup(entry, root))
-            else {
-                break;
-            };
+        while let Some((LookupKind::Readlink { capacity }, outcome)) = observations
+            .get(consumed)
+            .and_then(|entry| lookup(entry, root))
+        {
             consumed += 1;
             match outcome {
                 LookupOutcome::Error(_) => break,
@@ -81,7 +78,7 @@ fn component(
                     candidate = cwd.join(target);
                     break;
                 }
-                _ => return None,
+                LookupOutcome::Success { .. } => return None,
             }
         }
         // A truncated link without its subsequent complete result is not
