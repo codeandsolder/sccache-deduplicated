@@ -88,6 +88,14 @@ fn get_clap_command() -> ClapCommand {
             .arg(flag_infer_long("jobs").value_parser(clap::value_parser!(std::num::NonZeroUsize))
                 .default_value("2")),
     );
+    #[cfg(target_os = "linux")]
+    let command = command.subcommand(
+        ClapCommand::new("native-compose-installation")
+            .about("Compose a managed toolchain from verified local package identities and declared compiler roles")
+            .arg(flag_infer_long("store").value_parser(clap::value_parser!(PathBuf)).required(true))
+            .arg(flag_infer_long("specification").value_parser(clap::value_parser!(PathBuf)).required(true))
+            .arg(flag_infer_long("output").value_parser(clap::value_parser!(PathBuf)).required(true)),
+    );
     let command = command.subcommand(
         ClapCommand::new("native-sync-rust")
             .about("Acquire original packages for an installed Rustup sysroot and emit its recipe and verified catalog")
@@ -454,7 +462,10 @@ pub fn parse_command(matches: &clap::ArgMatches) -> anyhow::Result<Command> {
         )) => parse_package(name, matches)?,
         #[cfg(target_os = "linux")]
         Some((
-            name @ ("native-sync-system" | "native-sync-rust" | "native-attest-installation"),
+            name @ ("native-sync-system"
+            | "native-sync-rust"
+            | "native-attest-installation"
+            | "native-compose-installation"),
             matches,
         )) => parse_installation(name, matches)?,
         Some(("native-audit", matches)) => parse_installation("native-audit", matches)?,
@@ -789,6 +800,21 @@ fn parse_installation(name: &str, matches: &clap::ArgMatches) -> anyhow::Result<
             jobs: *matches
                 .get_one::<std::num::NonZeroUsize>("jobs")
                 .context("missing acquisition concurrency")?,
+        },
+        #[cfg(target_os = "linux")]
+        "native-compose-installation" => Command::NativeComposeInstallation {
+            store: matches
+                .get_one::<PathBuf>("store")
+                .context("missing local CAS store")?
+                .clone(),
+            specification: matches
+                .get_one::<PathBuf>("specification")
+                .context("missing installation specification")?
+                .clone(),
+            output: matches
+                .get_one::<PathBuf>("output")
+                .context("missing installation recipe output")?
+                .clone(),
         },
         #[cfg(target_os = "linux")]
         "native-sync-rust" => Command::NativeSyncRust {

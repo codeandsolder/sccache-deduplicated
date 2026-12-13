@@ -36,6 +36,8 @@ mod rustup;
 mod system_packages;
 mod token_check;
 #[cfg(target_os = "linux")]
+mod toolchain_installation;
+#[cfg(target_os = "linux")]
 use native::NativeWorker;
 #[cfg(target_os = "linux")]
 use native_dispatch::NativeDispatcher;
@@ -320,6 +322,12 @@ unsafe fn run(command: Command) -> Result<i32> {
             cache_dir,
             jobs,
         } => sync_system_packages(&client_config, &paths, &cache_dir, jobs),
+        #[cfg(target_os = "linux")]
+        Command::NativeComposeInstallation {
+            store,
+            specification,
+            output,
+        } => toolchain_installation::compose(&store, &specification, &output).map(|()| 0),
         Command::NativeSyncRust {
             root,
             client_config,

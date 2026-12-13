@@ -1769,6 +1769,105 @@ compiler_version=__VERSION__
     bail!(stderr.into_owned())
 }
 
+#[cfg(all(
+    feature = "dist-client",
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn compiler_from_installation<T: CommandCreatorSync>(
+    executable: PathBuf,
+    root: PathBuf,
+    driver: crate::build_runtime::CompilerDriver,
+    digest: ContentId,
+) -> Result<Box<dyn Compiler<T>>> {
+    use crate::build_runtime::{CompilerDriver as D, CudaHost};
+    // All driver roles share the same manifest-backed construction, with no
+    // subprocess, wrapper qualification or executable digest read.
+    macro_rules! c {
+        ($driver:expr) => {
+            Box::new(CCompiler::with_identity($driver, executable, digest, false))
+        };
+    }
+    let compiler: Box<dyn Compiler<T>> = match driver {
+        D::Rust {
+            verbose_version,
+            clippy_metadata,
+        } => {
+            if crate::build_runtime::rust_response::is_native_clippy_driver(&executable) {
+                anyhow::ensure!(
+                    clippy_metadata.as_deref()
+                        == Some(sccache_rust_build::CLIPPY_METADATA_CAPABILITY),
+                    "native Clippy has no matching declared metadata ABI"
+                );
+            }
+            Box::new(Rust::from_installation(executable, root, verbose_version)?)
+        }
+        D::Gcc { version, cxx } => c!(Gcc {
+            gplusplus: cxx,
+            version: Some(version),
+            assembler_digest: None
+        }),
+        D::Clang {
+            version,
+            cxx,
+            apple,
+        } => c!(Clang {
+            clangplusplus: cxx,
+            is_appleclang: apple,
+            version: Some(version),
+            assembler_digest: None
+        }),
+        D::ClangCl {
+            version,
+            includes_prefix,
+        } => c!(Msvc {
+            includes_prefix,
+            is_clang: true,
+            version: Some(version)
+        }),
+        D::Msvc {
+            version,
+            includes_prefix,
+        } => c!(Msvc {
+            includes_prefix,
+            is_clang: false,
+            version: Some(version)
+        }),
+        D::Nvcc {
+            version,
+            host,
+            host_version,
+        } => c!(Nvcc {
+            host_compiler: match host {
+                CudaHost::Gcc => NvccHostCompiler::Gcc,
+                CudaHost::Msvc => NvccHostCompiler::Msvc,
+                CudaHost::Nvhpc => NvccHostCompiler::Nvhpc,
+            },
+            host_compiler_version: Some(host_version),
+            version: Some(version),
+        }),
+        D::CudaFrontend { version } => c!(CudaFE {
+            version: Some(version)
+        }),
+        D::CudaOptimizer { version } => c!(Cicc {
+            version: Some(version)
+        }),
+        D::CudaAssembler { version } => c!(Ptxas {
+            version: Some(version)
+        }),
+        D::Nvhpc { version, cxx } => c!(Nvhpc {
+            nvcplusplus: cxx,
+            version: Some(version)
+        }),
+        D::Diab { version } => c!(EmbeddedC::Diab {
+            version: Some(version)
+        }),
+        D::TaskingVx => c!(EmbeddedC::TaskingVx),
+    };
+    Ok(compiler)
+}
+
 /// If `executable` is a known compiler, return a `Box<Compiler>` containing information about it.
 pub async fn get_compiler_info<T>(
     creator: T,
@@ -1782,6 +1881,33 @@ pub async fn get_compiler_info<T>(
 where
     T: CommandCreatorSync,
 {
+    #[cfg(all(
+        feature = "dist-client",
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    if let Some(memo) = &discovery.native_probes {
+        let executable = cwd.join(executable);
+        let memo = Arc::clone(memo);
+        if let Some(managed) = super::preparation::blocking(pool, move || {
+            crate::server::shared::installations::compiler_descriptor(&executable, |root| {
+                memo.installation(root)
+            })
+        })
+        .await??
+        {
+            return Ok((
+                compiler_from_installation(
+                    managed.executable,
+                    managed.root,
+                    managed.driver,
+                    managed.digest,
+                )?,
+                None,
+            ));
+        }
+    }
     let pool = pool.clone();
     detect_compiler(creator, executable, cwd, args, env, &pool, discovery).await
 }
@@ -2704,6 +2830,132 @@ LLVM version: 6.0",
             .collect::<Result<Vec<_>>>()?;
         assert_eq!(results.len(), 2);
         assert_ne!(results[0].key, results[1].key);
+        Ok(())
+    }
+
+    #[cfg(all(
+        feature = "dist-client",
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single integration fixture exercises one mounted generation and multiple compiler roles"
+    )]
+    fn managed_compiler_descriptors_need_no_compiler_process() -> Result<()> {
+        use crate::build_runtime::{CompilerDriver as D, InstallationMount, NativeStore, TreePath};
+        use crate::server::shared::{
+            digests::test_transport, installations::Installations, probe_store::ProbeStore,
+        };
+        use std::{
+            collections::{BTreeMap, BTreeSet},
+            os::unix::fs::{PermissionsExt, symlink},
+        };
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let source = root.join("source");
+        fs::create_dir_all(source.join("bin"))?;
+        let rust_version = "rustc 1.102.0-nightly (abc 2026-12-02)\nhost: x86_64-unknown-linux-gnu\nrelease: 1.102.0-nightly\n";
+        // These files are intentionally not usable compilers. A version
+        // query, preprocessing probe or executable invocation cannot work.
+        let drivers = [
+            (
+                "rustc",
+                D::Rust {
+                    verbose_version: rust_version.into(),
+                    clippy_metadata: None,
+                },
+                CompilerKind::Rust,
+            ),
+            (
+                "gcc",
+                D::Gcc {
+                    version: "16.2.1".into(),
+                    cxx: false,
+                },
+                CompilerKind::C(CCompilerKind::Gcc),
+            ),
+            (
+                "clang",
+                D::Clang {
+                    version: "23.1.5".into(),
+                    cxx: false,
+                    apple: false,
+                },
+                CompilerKind::C(CCompilerKind::Clang),
+            ),
+            (
+                "ptxas",
+                D::CudaAssembler {
+                    version: "13.1".into(),
+                },
+                CompilerKind::C(CCompilerKind::Ptxas),
+            ),
+        ];
+        let mut descriptors = BTreeMap::new();
+        for (name, driver, _) in &drivers {
+            let path = source.join("bin").join(name);
+            fs::write(&path, name.as_bytes())?;
+            fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+            descriptors.insert(
+                TreePath::new(format!("bin/{name}").into_bytes())?,
+                driver.clone(),
+            );
+        }
+        symlink("gcc", source.join("bin/g++"))?;
+        descriptors.insert(
+            TreePath::new(b"bin/g++".to_vec())?,
+            D::Gcc {
+                version: "16.2.1".into(),
+                cxx: true,
+            },
+        );
+        let store = NativeStore::open(&root.join("store"))?;
+        let mounted = root.join("mounted");
+        fs::create_dir(&mounted)?;
+        let mount = InstallationMount::new(store.capture_tree(&source)?, &mounted, false)?;
+        let probes = Arc::new(ProbeStore::with_store(Some(store)).with_installations(
+            Installations::fixture_with_compilers(mount, BTreeSet::new(), descriptors)?,
+        ));
+        let (transport, broker) = test_transport(ContentId::of(b"compiler-role-table"), probes)?;
+        let discovery = CompilerDiscovery {
+            native_digests: Some(Arc::default()),
+            native_probes: Some(Arc::new(super::super::probe_memo::ProbeMemo::shared(
+                transport.clone(),
+            ))),
+        };
+        let runtime = single_threaded_runtime();
+        let creator = new_creator();
+        for cwd in [&root, &source] {
+            for (name, _, kind) in &drivers {
+                let (compiler, proxy) = runtime.block_on(get_compiler_info(
+                    creator.clone(),
+                    &mounted.join("bin").join(name),
+                    cwd,
+                    &[],
+                    &[],
+                    runtime.handle(),
+                    discovery.clone(),
+                ))?;
+                assert_eq!(&compiler.kind(), kind);
+                assert!(proxy.is_none());
+            }
+            let (_, proxy) = runtime.block_on(get_compiler_info(
+                creator.clone(),
+                &mounted.join("bin/g++"),
+                cwd,
+                &[],
+                &[],
+                runtime.handle(),
+                discovery.clone(),
+            ))?;
+            assert!(proxy.is_none());
+        }
+        drop(discovery);
+        drop(transport);
+        broker.join().expect("installation broker panicked")?;
         Ok(())
     }
 

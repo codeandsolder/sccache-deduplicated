@@ -35,6 +35,7 @@ pub struct Index {
     entries: BTreeMap<TreePath, TreeEntry>,
     linked: BTreeSet<TreePath>,
     pub targets: BTreeSet<String>,
+    pub compilers: BTreeMap<TreePath, crate::build_runtime::CompilerDriver>,
     pub libraries: BTreeMap<TreePath, LibraryGroup>,
 }
 
@@ -51,6 +52,7 @@ impl Index {
     fn new(
         tree: &TreeManifest,
         targets: BTreeSet<String>,
+        compilers: BTreeMap<TreePath, crate::build_runtime::CompilerDriver>,
         libraries: BTreeMap<TreePath, LibraryGroup>,
     ) -> Self {
         Self {
@@ -69,6 +71,7 @@ impl Index {
                 })
                 .collect(),
             targets,
+            compilers,
             libraries,
         }
     }
@@ -221,8 +224,36 @@ impl Installations {
             }
             let (_, file) = super::digests::open_trusted_catalog(&config.recipe)?;
             let recipe = crate::build_runtime::InstallationRecipe::read(file)?;
+            let mut trees = recipe.tree_recipe()?;
+            // Expose the very same immutable role table to callers such as
+            // the native Rust planner, which run outside the private broker.
+            // Keep the small overlay leased until the mount owns its pins.
+            let mut metadata = Vec::new();
+            crate::build_runtime::write_compiler_descriptors(&mut metadata, &recipe.compilers)?;
+            let staged = store.stage(metadata.as_slice())?;
+            let metadata_tree = TreeManifest {
+                root: TreeMetadata::COMPILER_DIRECTORY,
+                entries: BTreeMap::from([(
+                    TreePath::new(
+                        crate::build_runtime::COMPILER_METADATA_PATH
+                            .as_bytes()
+                            .to_vec(),
+                    )?,
+                    TreeEntry::File {
+                        blob: staged.reference(),
+                        metadata: TreeMetadata::compiler_file(0o644),
+                    },
+                )]),
+            };
+            let metadata_lease = store.publish_tree_pinned(&metadata_tree, vec![staged])?;
+            trees.layers.push(crate::build_runtime::TreeLayer {
+                kind: crate::build_runtime::TreeLayerKind::Immutable,
+                tree: metadata_lease.id(),
+                source: None,
+                destination: None,
+            });
             let lease = store
-                .lease_recipe(&recipe.tree_recipe()?)
+                .lease_recipe(&trees)
                 .context("installation component trees must be resident in the local CAS")?;
             let tree = lease.manifest().clone();
             // The configured mount is explicitly public. Its blob broker
@@ -244,7 +275,7 @@ impl Installations {
                 .filter_map(|name| name.strip_prefix("rust-std-").map(str::to_owned))
                 .collect();
             let mount = InstallationMount::new(lease, &config.root, true)?;
-            Self::insert(&mut generations, mount, targets)?;
+            Self::insert(&mut generations, mount, targets, recipe.compilers)?;
         }
         Ok(Self(generations))
     }
@@ -254,11 +285,17 @@ impl Installations {
         generations: &mut BTreeMap<Generation, Arc<Mounted>>,
         mount: InstallationMount,
         targets: BTreeSet<String>,
+        compilers: BTreeMap<TreePath, crate::build_runtime::CompilerDriver>,
     ) -> Result<()> {
         let tree = mount.lease().manifest();
         let blobs = tree.blobs()?;
         let mut groups = Groups::new(tree)?;
-        let index = Index::new(tree, targets, std::mem::take(&mut groups.selections));
+        let index = Index::new(
+            tree,
+            targets,
+            compilers,
+            std::mem::take(&mut groups.selections),
+        );
         let encoded = super::probe_artifact::encode(&index)?;
         let generation = identity(mount.root())?;
         ensure!(
@@ -281,8 +318,17 @@ impl Installations {
 
     #[cfg(test)]
     pub(crate) fn fixture(mount: InstallationMount, targets: BTreeSet<String>) -> Result<Self> {
+        Self::fixture_with_compilers(mount, targets, BTreeMap::new())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_with_compilers(
+        mount: InstallationMount,
+        targets: BTreeSet<String>,
+        compilers: crate::build_runtime::CompilerDescriptors,
+    ) -> Result<Self> {
         let mut generations = BTreeMap::new();
-        Self::insert(&mut generations, mount, targets)?;
+        Self::insert(&mut generations, mount, targets, compilers)?;
         Ok(Self(generations))
     }
 
@@ -313,6 +359,80 @@ pub fn unobscured(root: &Path) -> Result<bool> {
         }
     }
     Ok(true)
+}
+
+/// The release's compiler role and exact executable selected by the caller.
+pub struct ManagedCompiler {
+    pub executable: std::path::PathBuf,
+    pub root: std::path::PathBuf,
+    pub driver: crate::build_runtime::CompilerDriver,
+    pub digest: crate::build_runtime::ContentId,
+}
+
+/// Select the descriptor by the actual immutable mount and invoked path.
+pub fn compiler_descriptor(
+    executable: &Path,
+    mut admit: impl FnMut(&File) -> Result<Option<Proof>>,
+) -> Result<Option<ManagedCompiler>> {
+    use std::os::unix::ffi::OsStrExt;
+    let parent = executable.parent().context("compiler path has no parent")?;
+    // The usual system binary and ordinary Rustup directory are not
+    // managed mounts. Avoid canonicalization and broker calls in that case.
+    if rustix::fs::statfs(parent)?.f_type != libc::FUSE_SUPER_MAGIC {
+        return Ok(None);
+    }
+    let parent = parent.canonicalize()?;
+    let invoked = parent.join(
+        executable
+            .file_name()
+            .context("compiler path has no filename")?,
+    );
+    let physical = invoked.canonicalize()?;
+    for root in parent.ancestors() {
+        let file = File::open(root)?;
+        if rustix::fs::fstatfs(&file)?.f_type != libc::FUSE_SUPER_MAGIC {
+            break;
+        }
+        let Some(proof) = admit(&file)? else {
+            continue;
+        };
+        let verified = VerifiedRoot::new(root.to_owned(), file, proof)?;
+        let relative = invoked.strip_prefix(root)?;
+        let key = TreePath::new(relative.as_os_str().as_bytes().to_vec())?;
+        let driver = verified
+            .proof
+            .index
+            .compilers
+            .get(&key)
+            .context("compiler is not declared by its managed installation")?
+            .clone();
+        let physical = physical
+            .strip_prefix(root)
+            .context("compiler escapes managed installation")?;
+        let entry = verified
+            .entry(physical.as_os_str().as_bytes())?
+            .context("managed compiler executable missing")?;
+        let entry = match entry {
+            TreeEntry::Hardlink(target) => verified
+                .entry(target.as_bytes())?
+                .context("managed compiler hardlink target missing")?,
+            entry => entry,
+        };
+        let TreeEntry::File { blob, metadata } = entry else {
+            anyhow::bail!("managed compiler must resolve to a regular executable");
+        };
+        ensure!(
+            metadata.mode & 0o100 != 0,
+            "managed compiler is not executable"
+        );
+        return Ok(Some(ManagedCompiler {
+            executable: invoked,
+            root: root.to_owned(),
+            driver,
+            digest: blob.id,
+        }));
+    }
+    Ok(None)
 }
 
 /// Executor-local admission. This is a live root, not an assertion about

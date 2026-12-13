@@ -107,9 +107,34 @@ pub fn installation_tool(root: &Path, name: &str) -> Result<PathBuf> {
 
 /// Native Clippy is a companion of the exact selected Rust installation.
 /// Never select the stock driver or another toolchain as a fallback.
+fn installation_compilers(root: &Path) -> Result<Option<sccache_build::CompilerDescriptors>> {
+    match std::fs::File::open(root.join(sccache_build::COMPILER_METADATA_PATH)) {
+        Ok(file) => Ok(Some(sccache_build::read_compiler_descriptors(file)?)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn native_clippy(sysroot: &Path, cwd: &Path, version: &str) -> Result<PathBuf> {
     let driver = installation_tool(sysroot, "sccache-clippy-driver")
         .context("install the native Clippy companion for the selected Rust toolchain")?;
+    if let Some(compilers) = installation_compilers(sysroot)? {
+        use sccache_build::CompilerDriver;
+        let key = format!("bin/sccache-clippy-driver{}", std::env::consts::EXE_SUFFIX);
+        let Some(CompilerDriver::Rust {
+            verbose_version,
+            clippy_metadata,
+        }) = compilers.get(key.as_bytes())
+        else {
+            bail!("native Clippy not declared in installation metadata");
+        };
+        ensure!(
+            clippy_metadata.as_deref() == Some(crate::CLIPPY_METADATA_CAPABILITY)
+                && verbose_version == version,
+            "native Clippy compiler or metadata contract mismatch"
+        );
+        return Ok(driver);
+    }
     let probe = |argument: &str| output(Command::new(&driver).current_dir(cwd).arg(argument));
     ensure!(
         probe("--sccache-clippy-metadata-version")? == crate::CLIPPY_METADATA_CAPABILITY,
@@ -152,6 +177,16 @@ impl CompilerIdentity {
     pub fn from_root(cwd: &Path, root: &Path) -> Result<Self> {
         let root = cwd.join(root).canonicalize()?;
         let compiler = installation_tool(&root, "rustc")?;
+        if let Some(compilers) = installation_compilers(&root)? {
+            let key = format!("bin/rustc{}", std::env::consts::EXE_SUFFIX);
+            let Some(sccache_build::CompilerDriver::Rust {
+                verbose_version, ..
+            }) = compilers.get(key.as_bytes())
+            else {
+                bail!("rustc not declared in installation metadata");
+            };
+            return Self::from_version(cwd, compiler, Some(root), verbose_version.clone());
+        }
         let sysroot = compiler_sysroot(&compiler, cwd)?;
         ensure!(
             sysroot == root,
@@ -162,7 +197,31 @@ impl CompilerIdentity {
     }
 
     fn inspect(cwd: &Path, rustc: PathBuf, sysroot: Option<PathBuf>) -> Result<Self> {
+        // A caller can select the mounted binary directly instead of
+        // spelling --toolchain-root. Its immutable metadata is identical.
+        if let Some(root) = rustc.parent().and_then(Path::parent)
+            && let Some(compilers) = installation_compilers(root)?
+        {
+            let key = format!("bin/rustc{}", std::env::consts::EXE_SUFFIX);
+            let Some(sccache_build::CompilerDriver::Rust {
+                verbose_version, ..
+            }) = compilers.get(key.as_bytes())
+            else {
+                bail!("rustc not declared in installation metadata");
+            };
+            let root = root.canonicalize()?;
+            return Self::from_version(cwd, rustc, Some(root), verbose_version.clone());
+        }
         let version = output(Command::new(&rustc).current_dir(cwd).arg("-vV"))?;
+        Self::from_version(cwd, rustc, sysroot, version)
+    }
+
+    fn from_version(
+        cwd: &Path,
+        rustc: PathBuf,
+        sysroot: Option<PathBuf>,
+        version: String,
+    ) -> Result<Self> {
         let release = Version::parse(
             version
                 .lines()
@@ -953,6 +1012,45 @@ esac
         assert_eq!(
             fs::read_to_string(&probe_log)?,
             "--print=sysroot\n-vV\n--print cfg\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn immutable_installation_selects_compiler_and_clippy_without_discovery() -> Result<()> {
+        use sccache_build::{CompilerDriver, TreePath, write_compiler_descriptors};
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        fs::create_dir(root.join("bin"))?;
+        // Non-executable bytes ensure any subprocess query fails the test.
+        fs::write(root.join("bin/rustc"), b"rustc")?;
+        fs::write(root.join("bin/sccache-clippy-driver"), b"clippy")?;
+        let version = "rustc 1.102.0-nightly (abc 2026-12-02)\nhost: x86_64-unknown-linux-gnu\nrelease: 1.102.0-nightly\n";
+        let descriptors = BTreeMap::from([
+            (
+                TreePath::new(b"bin/rustc".to_vec())?,
+                CompilerDriver::Rust {
+                    verbose_version: version.into(),
+                    clippy_metadata: None,
+                },
+            ),
+            (
+                TreePath::new(b"bin/sccache-clippy-driver".to_vec())?,
+                CompilerDriver::Rust {
+                    verbose_version: version.into(),
+                    clippy_metadata: Some(crate::CLIPPY_METADATA_CAPABILITY.into()),
+                },
+            ),
+        ]);
+        write_compiler_descriptors(
+            fs::File::create(root.join(sccache_build::COMPILER_METADATA_PATH))?,
+            &descriptors,
+        )?;
+        let identity = CompilerIdentity::from_root(&root, &root)?;
+        assert_eq!(identity.release(), &Version::parse("1.102.0-nightly")?);
+        assert_eq!(
+            native_clippy(&root, &root, version)?,
+            root.join("bin/sccache-clippy-driver")
         );
         Ok(())
     }
