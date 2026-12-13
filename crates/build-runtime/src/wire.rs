@@ -606,12 +606,32 @@ impl EarlyArtifactReceipt {
     }
 }
 
+/// Admission controls are not part of the execution declaration or key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdmissionPolicy {
+    pub mode: crate::ActionMode,
+    /// Catalog generations already replayed by this origin for this action.
+    pub rejected_discoveries: BTreeSet<u64>,
+}
+
+impl From<crate::ActionMode> for AdmissionPolicy {
+    fn from(mode: crate::ActionMode) -> Self {
+        Self {
+            mode,
+            rejected_discoveries: BTreeSet::new(),
+        }
+    }
+}
+
 /// Result of requesting a native action.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NativeAdmission {
     Hit {
         ticket: Ticket,
         manifest: ResultManifest,
+        /// Present only for an unresolved discovery action. The origin may
+        /// reject this generation after checking its current namespace.
+        discovery_generation: Option<u64>,
     },
     InFlight {
         generation: Ticket,

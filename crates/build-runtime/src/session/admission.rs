@@ -9,10 +9,10 @@ use super::{
     RecomputePreparation, ResolvedInputs, SharedSession,
 };
 use crate::{
-    ActionKey, ActionMode, ContentId, OwnerAdmission, OwnerCompilePermit, TreeId, TreeManifest,
+    ActionKey, ContentId, OwnerAdmission, OwnerCompilePermit, TreeId, TreeManifest,
     wire::{
-        ActionRequest, DeliverySelection, NativeAdmission, Publisher, RecomputeConstraint,
-        RecomputeReserveReply, RecomputeReserveRequest, Ticket,
+        ActionRequest, AdmissionPolicy, DeliverySelection, NativeAdmission, Publisher,
+        RecomputeConstraint, RecomputeReserveReply, RecomputeReserveRequest, Ticket,
     },
 };
 use anyhow::{Result, bail, ensure};
@@ -226,13 +226,13 @@ impl NativeSessions {
         owner: crate::PeerId,
         trace: Option<crate::wire::TraceContext>,
         request: ActionRequest,
-        mode: ActionMode,
+        policy: AdmissionPolicy,
         declared: BTreeMap<TreeId, TreeManifest>,
     ) -> Result<AdmissionDecision> {
         let result = self
             .claim_admission(ticket, owner, None)?
             .run(async |claim| {
-                self.admit_inner(claim, trace, request, mode, declared)
+                self.admit_inner(claim, trace, request, policy, declared)
                     .await
             })
             .await;
@@ -265,12 +265,26 @@ impl NativeSessions {
         claim: &Claim,
         trace: Option<crate::wire::TraceContext>,
         request: ActionRequest,
-        mode: ActionMode,
+        policy: AdmissionPolicy,
         declared: BTreeMap<TreeId, TreeManifest>,
     ) -> Result<AdmissionDecision> {
         let fingerprint = request.action_fingerprint()?;
         let key = fingerprint.key()?;
-        let (reply, reason, owner) = match self.results.admit(trace, fingerprint, mode).await? {
+        let discovers = request.discovers_dependencies();
+        ensure!(
+            discovers || policy.rejected_discoveries.is_empty(),
+            "resolved admission cannot exclude discovery receipts"
+        );
+        let (admission, discovery_generation) = self
+            .results
+            .admit_selected(
+                trace,
+                fingerprint,
+                policy.mode,
+                discovers.then_some(&policy.rejected_discoveries),
+            )
+            .await?;
+        let (reply, reason, owner) = match admission {
             OwnerAdmission::InFlight(observation) => {
                 let reply = NativeAdmission::InFlight {
                     generation: observation.generation,
@@ -306,6 +320,7 @@ impl NativeSessions {
                     NativeAdmission::Hit {
                         ticket: claim.ticket,
                         manifest,
+                        discovery_generation,
                     },
                     AdmissionReason::Hit,
                     Some(owner),

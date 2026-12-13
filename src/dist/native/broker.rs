@@ -154,6 +154,10 @@ impl InputProvider for RemoteInputs<'_> {
         Ok(resolution)
     }
 
+    fn reset_dependencies(&mut self) {
+        self.link_outputs.clear();
+    }
+
     fn link_outputs(&self) -> Option<&LinkOutputs> {
         Some(&self.link_outputs)
     }

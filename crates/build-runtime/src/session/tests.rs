@@ -228,7 +228,7 @@ impl TestService {
         let ticket = self.sessions.open_admission(owner)?;
         let result = run(self
             .sessions
-            .admit(ticket, owner, trace, request, mode, declared))
+            .admit(ticket, owner, trace, request, mode.into(), declared))
         .map(AdmissionDecision::into_reply);
         if matches!(
             &result,
@@ -822,10 +822,14 @@ fn semantic_reuse_does_not_weaken_execution_verification() -> Result<()> {
     assert_eq!(service.commit(ticket, worker)?, output);
     let owner = test_peer(3);
     let hit = service.open_admission(owner)?;
-    let decision =
-        run(service
-            .sessions
-            .admit(hit, owner, None, second, ActionMode::Reuse, BTreeMap::new()))?;
+    let decision = run(service.sessions.admit(
+        hit,
+        owner,
+        None,
+        second,
+        ActionMode::Reuse.into(),
+        BTreeMap::new(),
+    ))?;
     assert_eq!(
         decision.owner(),
         Some(AdmissionOwnerEvidence::Hit {
@@ -838,6 +842,7 @@ fn semantic_reuse_does_not_weaken_execution_verification() -> Result<()> {
     let NativeAdmission::Hit {
         ticket: actual,
         manifest,
+        ..
     } = decision.into_reply()
     else {
         bail!("expected semantic hit")
@@ -957,6 +962,7 @@ fn worker_publication_and_client_download_are_bound_to_ticket() -> Result<()> {
     let NativeAdmission::Hit {
         ticket: second,
         manifest,
+        ..
     } = service.admit(
         None,
         request()?,
@@ -2244,7 +2250,9 @@ fn tree_result_contract_rejects_wrong_kinds_and_duplicate_logical_overflow() -> 
     service.publish_worker(ticket, &result, &[(blob, data.as_slice())])?;
     assert_eq!(service.commit(ticket, worker)?, result);
     service.close(ticket, Publisher::Client)?;
-    let NativeAdmission::Hit { ticket, manifest } = service.admit(
+    let NativeAdmission::Hit {
+        ticket, manifest, ..
+    } = service.admit(
         None,
         request,
         Publisher::Client,
@@ -2411,6 +2419,7 @@ fn refresh_keeps_previous_result_until_success_and_preserves_readers() -> Result
     let NativeAdmission::Hit {
         ticket: reader,
         manifest: current,
+        ..
     } = service.admit(
         None,
         request()?,
@@ -2444,6 +2453,7 @@ fn refresh_keeps_previous_result_until_success_and_preserves_readers() -> Result
     let NativeAdmission::Hit {
         ticket: latest,
         manifest: current,
+        ..
     } = service.admit(
         None,
         request()?,
@@ -2742,7 +2752,7 @@ async fn cancelled_reservation_rejects_late_admission_and_wrong_owner() -> Resul
             owner,
             None,
             request()?,
-            ActionMode::Reuse,
+            ActionMode::Reuse.into(),
             BTreeMap::new(),
         )
         .await
@@ -2776,7 +2786,7 @@ async fn ignored_admission_receipt_is_released_by_known_ticket() -> Result<()> {
             owner,
             None,
             request()?,
-            ActionMode::Reuse,
+            ActionMode::Reuse.into(),
             BTreeMap::new(),
         )
         .await?;
@@ -2792,7 +2802,7 @@ async fn ignored_admission_receipt_is_released_by_known_ticket() -> Result<()> {
             owner,
             None,
             request()?,
-            ActionMode::Reuse,
+            ActionMode::Reuse.into(),
             BTreeMap::new(),
         )
         .await?;
@@ -2828,7 +2838,7 @@ async fn unused_and_expired_admission_reservations_release_capacity() -> Result<
             owner,
             None,
             request()?,
-            ActionMode::Reuse,
+            ActionMode::Reuse.into(),
             BTreeMap::new(),
         )
         .await
@@ -2862,7 +2872,7 @@ async fn admission_waiters_cannot_starve_active_session_capacity() -> Result<()>
             owner,
             None,
             request.clone(),
-            ActionMode::Reuse,
+            ActionMode::Reuse.into(),
             BTreeMap::new(),
         )
         .await
@@ -2878,7 +2888,7 @@ async fn admission_waiters_cannot_starve_active_session_capacity() -> Result<()>
             owner,
             None,
             request,
-            ActionMode::Reuse,
+            ActionMode::Reuse.into(),
             BTreeMap::new(),
         )
         .await?;
@@ -3653,7 +3663,7 @@ async fn observe_producer(
             owner,
             None,
             request()?,
-            ActionMode::Reuse,
+            ActionMode::Reuse.into(),
             BTreeMap::new(),
         )
         .await?
@@ -3751,7 +3761,14 @@ async fn cancelled_admission_watch_cannot_succeed_after_producer_releases() -> R
     let waiter = service.open_admission(owner)?;
     let watch = observe_producer(&service, waiter, owner).await?;
     let mut waiting = Box::pin(service.wait_admission(owner, watch));
-    assert!(futures::poll!(&mut waiting).is_pending());
+    assert!(
+        std::future::poll_fn(|cx| std::task::Poll::Ready(std::future::Future::poll(
+            waiting.as_mut(),
+            cx
+        )))
+        .await
+        .is_pending()
+    );
     // Both branches become ready before the watch gets polled again.
     service.close(producer, Publisher::Client)?;
     service.cancel_admission(waiter, owner)?;
@@ -5304,8 +5321,10 @@ fn dependency_publication(observed: bool) -> Result<()> {
     let final_key = resolved.action_fingerprint()?;
     assert_ne!(initial_key.key()?, final_key.key()?);
     let discovery_blob = service.worker.stage(discovery.encode()?.as_slice())?;
+    let discovery_key =
+        DependencyDiscovery::fingerprint(initial_key.key()?, discovery_receipt.id()?);
     let _discovery_pin = service.worker.publish_pinned(
-        &initial_key,
+        &discovery_key,
         &discovery_receipt,
         vec![discovery_blob],
         ActionMode::Refresh,
@@ -5324,7 +5343,9 @@ fn dependency_publication(observed: bool) -> Result<()> {
     );
     assert_eq!(service.commit(ticket, worker)?, output);
     for (request, expected) in [(initial, discovery_receipt), (resolved, output)] {
-        let NativeAdmission::Hit { ticket, manifest } = service.admit(
+        let NativeAdmission::Hit {
+            ticket, manifest, ..
+        } = service.admit(
             None,
             request,
             Publisher::Client,
@@ -5450,7 +5471,7 @@ async fn abandoned_reservations_release_only_unclaimed_resources() -> Result<()>
             owner,
             None,
             request()?,
-            ActionMode::Reuse,
+            ActionMode::Reuse.into(),
             BTreeMap::new(),
         )
         .await?;

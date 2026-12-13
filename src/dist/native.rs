@@ -589,7 +589,7 @@ impl NativeCacheClient {
         declared: &BTreeMap<TreeId, TreeManifest>,
     ) -> Result<NativeAdmission> {
         let mut reservation = admission::Reservation::open(self, self.timeout)?;
-        let reply = reservation.admit(trace, spec, mode, declared)?;
+        let reply = reservation.admit(trace, spec, &mode.into(), declared)?;
         if let NativeAdmission::Hit { ticket, .. } | NativeAdmission::Compile { ticket } = &reply {
             reservation.transfer(*ticket)?;
         }
