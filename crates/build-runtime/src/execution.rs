@@ -489,18 +489,13 @@ impl GeneratedBaseline {
 
         // Named replacements have been validated above. Their separately
         // captured bytes are not part of this generated-directory delta.
-        actual
-            .entries
-            .retain(|path, _| !named.contains_key(path.as_bytes()));
         // Existing directories are included only when needed as parents of
         // generated entries. No unchanged regular files, links, or unrelated
         // input directories are copied into the result.
         let mut parents = BTreeSet::new();
-        for path in actual
-            .entries
-            .keys()
-            .filter(|path| !self.tree.entries.contains_key(*path))
-        {
+        for path in actual.entries.keys().filter(|path| {
+            !self.tree.entries.contains_key(*path) && !named.contains_key(path.as_bytes())
+        }) {
             check()?;
             for (index, _) in path
                 .as_bytes()
@@ -511,9 +506,10 @@ impl GeneratedBaseline {
                 parents.insert(TreePath::new(path.as_bytes()[..index].to_vec())?);
             }
         }
-        actual
-            .entries
-            .retain(|path, _| !self.tree.entries.contains_key(path) || parents.contains(path));
+        actual.entries.retain(|path, _| {
+            !named.contains_key(path.as_bytes())
+                && (!self.tree.entries.contains_key(path) || parents.contains(path))
+        });
         // This also rejects aliases to inputs outside the generated tree.
         actual.validate()?;
         Ok(actual)
@@ -2670,16 +2666,16 @@ impl Capture {
         let mut generated = if let Some(baseline) = &location.baseline {
             baseline.additions(tree, named, captured, check)?
         } else {
+            let mut tree = tree;
+            if kind == OutputKind::GeneratedTree && !named.is_empty() {
+                tree.entries
+                    .retain(|path, _| !named.contains_key(path.as_bytes()));
+                tree.validate()?;
+            }
             tree
         };
         // Validate immutable inputs before normalizing generated metadata.
         generated.normalize_generated_metadata();
-        if kind == OutputKind::GeneratedTree {
-            generated
-                .entries
-                .retain(|path, _| !named.contains_key(path.as_bytes()));
-            generated.validate()?;
-        }
         if kind == OutputKind::GeneratedFiles {
             generated.entries.retain(|path, entry| {
                 let bytes = path.as_bytes();
