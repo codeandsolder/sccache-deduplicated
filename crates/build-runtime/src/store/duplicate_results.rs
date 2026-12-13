@@ -359,13 +359,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn classifies_artifacts_and_diagnostics_across_existing_catalogs() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let peer = PeerId::from_digest([1; 32]);
-        let catalog = history::ResultCatalog::open(dir.path(), 17, 1 << 20)?;
-        let payload = payload_manifest()?;
-        let empty = ResultManifest {
+    fn empty_metadata_manifest() -> ResultManifest {
+        ResultManifest {
             exit_code: 0,
             outputs: BTreeMap::from([(
                 "metadata".into(),
@@ -376,11 +371,21 @@ mod tests {
             )]),
             stdout: None,
             stderr: None,
-        };
+        }
+    }
+
+    #[test]
+    fn classifies_artifacts_and_diagnostics_across_existing_catalogs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let peer = PeerId::from_digest([1; 32]);
+        let catalog = history::ResultCatalog::open(dir.path(), 17, 1 << 20)?;
+        let payload = payload_manifest()?;
+        let empty = empty_metadata_manifest();
         let diagnostics = ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::new(),
+            stdout: None,
             stderr: Some(blob(b"warning")),
-            ..empty.clone()
         };
         catalog.publish(
             &action("prior"),

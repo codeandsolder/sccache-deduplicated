@@ -17,6 +17,16 @@ mod linux {
         TreeManifest, TreeMetadata, TreePath, TreeTimestamp,
     };
 
+    const fn probe_metadata() -> TreeMetadata {
+        TreeMetadata {
+            mode: 0o755,
+            modified: TreeTimestamp {
+                seconds: 1_700_000_000,
+                nanoseconds: 1234,
+            },
+        }
+    }
+
     pub fn run() -> Result<()> {
         let mut args = std::env::args_os().skip(1);
         let parent = PathBuf::from(args.next().context("expected temporary directory parent")?);
@@ -29,13 +39,7 @@ mod linux {
         let store = NativeStore::open(&directory.path().join("store"))?;
         let staged = store.stage(File::open(&source)?)?;
         let blob = staged.reference();
-        let metadata = TreeMetadata {
-            mode: 0o755,
-            modified: TreeTimestamp {
-                seconds: 1_700_000_000,
-                nanoseconds: 1234,
-            },
-        };
+        let metadata = probe_metadata();
         let manifest = TreeManifest {
             root: metadata,
             entries: BTreeMap::from([
