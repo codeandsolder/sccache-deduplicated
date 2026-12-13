@@ -951,20 +951,33 @@ mod tests {
             let key = |spec: &ExecutionSpec| spec.action_request()?.action_fingerprint()?.key();
             assert_ne!(first.command, second.command);
             assert_ne!(first.command, absent.command);
-            assert_eq!(key(&first)?, key(&second)?);
-            assert_eq!(key(&first)?, key(&absent)?);
-            let mut changed = second.clone();
-            changed
-                .command
-                .environment
-                .insert(b"LANG".to_vec(), b"C".to_vec());
-            // With compiler semantic identity, a non-observed static action
-            // deliberately delegates environment identity to its frontend.
-            if semantic.is_none() {
-                assert_ne!(key(&first)?, key(&changed)?);
+            use crate::wire::RuntimeDependencies;
+            for runtime in [
+                RuntimeDependencies::Static,
+                RuntimeDependencies::Observe { max_attempts: 2 },
+                RuntimeDependencies::Verified {
+                    evidence: ContentId::of(b"selected files"),
+                },
+            ] {
+                first.runtime_dependencies = runtime;
+                second.runtime_dependencies = runtime;
+                absent.runtime_dependencies = runtime;
+                assert_eq!(key(&first)?, key(&second)?);
+                assert_eq!(key(&first)?, key(&absent)?);
+                let mut changed = second.clone();
+                changed
+                    .command
+                    .environment
+                    .insert(b"LANG".to_vec(), b"C".to_vec());
+                // Static semantic actions delegate environment identity
+                // to the compiler frontend; observed actions also bind context.
+                if semantic.is_none() || runtime != RuntimeDependencies::Static {
+                    assert_ne!(key(&first)?, key(&changed)?);
+                }
+                changed = second.clone();
+                changed.unkeyed_environment.clear();
+                assert_ne!(key(&second)?, key(&changed)?);
             }
-            changed.unkeyed_environment.clear();
-            assert_ne!(key(&second)?, key(&changed)?);
         }
         Ok(())
     }

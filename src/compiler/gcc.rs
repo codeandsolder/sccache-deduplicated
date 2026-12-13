@@ -1436,7 +1436,18 @@ pub(super) fn trace_source_preprocessing(
         }
     }
     let output = result.ok_or_else(|| anyhow!("missing source query result"))?;
-    let mut paths = observed;
+    finalize_source_paths(&mut observed, parsed_args, cwd)?;
+    Ok((output, observed, query))
+}
+
+/// Exclude caller outputs and retain the original input even for empty
+/// preprocessing streams. The same closure feeds source replay packaging.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+fn finalize_source_paths(
+    paths: &mut super::discovery::DiscoveryPaths,
+    parsed_args: &ParsedArguments,
+    cwd: &Path,
+) -> Result<()> {
     for output in parsed_args.outputs.values() {
         paths.files.remove(&cwd.join(&output.path));
     }
@@ -1446,7 +1457,7 @@ pub(super) fn trace_source_preprocessing(
             paths.files.insert(input);
         }
     }
-    Ok((output, paths, query))
+    Ok(())
 }
 
 pub async fn preprocess<F, T>(
