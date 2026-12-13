@@ -2656,11 +2656,16 @@ fn shared_source_proof_traces(
     for (index, (root, key)) in roots.into_iter().enumerate() {
         assert_eq!(key, keys[index / 2]);
         assert!(trace_attribute(root, "sccache.omitted_intervals").is_none());
-        let launches = spans
+        let launch_names = spans
             .iter()
             .filter(|span| span.trace_id == root.trace_id && is_c_preprocessing_launch(span))
-            .count();
+            .map(|span| span.name.as_str())
+            .collect::<Vec<_>>();
+        let launches = launch_names.len();
         let outcome = trace_attribute(root, "sccache.outcome");
+        eprintln!(
+            "Shared credential proof trace {index}: {key} {outcome:?}, launches {launch_names:?}"
+        );
         if index % 2 == 0 {
             assert!(matches!(outcome.as_deref(), Some("worker" | "hit")));
             assert!(
@@ -2671,7 +2676,7 @@ fn shared_source_proof_traces(
             assert_eq!(outcome.as_deref(), Some("hit"));
             assert_eq!(
                 launches, 0,
-                "scope-local proof did not survive the executor"
+                "scope-local proof did not survive executor {index}: {launch_names:?}"
             );
         }
     }
@@ -2782,24 +2787,34 @@ fn native_c_preprocessing_proofs_eliminate_warm_launches() -> Result<()> {
         .prefix(".native-c-proof-sources-")
         .tempdir_in(std::env::current_dir()?)?;
     let mut fixtures = Vec::new();
-    for (name, extension) in [
-        ("gcc", "c"),
-        ("g++", "cc"),
-        ("clang", "c"),
-        ("clang++", "cc"),
+    for (name, extension, caller_owned) in [
+        ("gcc", "c", false),
+        ("g++", "cc", false),
+        ("clang", "c", false),
+        ("clang++", "cc", false),
+        ("gcc", "c", true),
     ] {
-        let cwd = sources.path().join(name);
+        let cwd = sources
+            .path()
+            .join(if caller_owned { "gcc-caller" } else { name });
         for directory in ["first", "second", "out"] {
             fs::create_dir_all(cwd.join(directory))?;
         }
         let source = format!("probe.{extension}");
         fs::write(cwd.join(&source), b"#include <value.h>\n#warning source-proof-diagnostic\nint value(void) { return VALUE; }\n")?;
-        fs::write(cwd.join("second/value.h"), b"#define VALUE 17\n")?;
+        fs::write(
+            cwd.join("second/value.h"),
+            if caller_owned {
+                b"#define VALUE 37\n"
+            } else {
+                b"#define VALUE 17\n"
+            },
+        )?;
         fs::write(cwd.join("out/probe.d"), b"stale depfile")?;
-        fixtures.push((name, cwd, source));
+        fixtures.push((name, cwd, source, caller_owned));
     }
     std::thread::sleep(Duration::from_secs(4));
-    for (name, cwd, source) in fixtures {
+    for (name, cwd, source, caller_owned) in fixtures {
         let compiler = Path::new("/usr/bin").join(name);
         let pid = service
             .process
@@ -2826,7 +2841,14 @@ fn native_c_preprocessing_proofs_eliminate_warm_launches() -> Result<()> {
                     "-o",
                     "out/probe.o",
                 ])
-                .env("SCCACHE_CONF", &direct)
+                .env(
+                    "SCCACHE_CONF",
+                    if caller_owned {
+                        &service.caller_config
+                    } else {
+                        &direct
+                    },
+                )
                 .env("SOURCE_DATE_EPOCH", "1700000000")
                 .env("SCCACHE_LOG", "sccache::native_action=info")
                 .current_dir(&cwd)
@@ -2872,7 +2894,7 @@ fn native_c_preprocessing_proofs_eliminate_warm_launches() -> Result<()> {
         assert_eq!(replayed_dependencies, dependencies);
         assert_eq!(replayed_diagnostics, diagnostics);
         eprintln!(
-            "{name}: cold preprocessing launches {}, preparation {} ns; warm launches {}, preparation {} ns",
+            "{name} (caller_owned={caller_owned}): cold preprocessing launches {}, preparation {} ns; warm launches {}, preparation {} ns",
             cold_trace.1, cold_trace.2, warm_trace.1, warm_trace.2
         );
         // Invalidate only the physical proof, without changing compilation
@@ -2897,7 +2919,7 @@ fn native_c_preprocessing_proofs_eliminate_warm_launches() -> Result<()> {
         assert_eq!(rechecked_dependencies, dependencies);
         assert_eq!(rechecked_diagnostics, diagnostics);
         eprintln!(
-            "{name}: hit with proof: {} ns preparation, {:?} wall, {} daemon+child CPU ticks; hit after proof invalidation: {} ns preparation, {:?} wall, {} daemon+child CPU ticks",
+            "{name} (caller_owned={caller_owned}): hit with proof: {} ns preparation, {:?} wall, {} daemon+child CPU ticks; hit after proof invalidation: {} ns preparation, {:?} wall, {} daemon+child CPU ticks",
             warm_trace.2,
             warm_cost.0,
             warm_cost.1,

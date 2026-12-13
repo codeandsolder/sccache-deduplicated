@@ -43,6 +43,9 @@ pub enum Request {
     ),
     /// Execute a declared command using the authenticated caller's filesystem.
     DeclaredAction(DeclaredAction),
+    /// First request on a dedicated authenticated Unix compiler memo channel.
+    /// The ordinary framing ends after the readiness response.
+    CompilerMemo { namespace_protocol: u32 },
 }
 
 /// A server response.
@@ -88,6 +91,8 @@ pub enum Response {
     CompileOutput(CompileOutputChunk),
     /// An ordinary daemon supports caller-owned native action preparation.
     DeclaredActionClient,
+    CompilerMemoReady,
+    CompilerMemoUnavailable,
 }
 
 /// Maximum application payload in a transfer frame. The framing envelope
@@ -478,6 +483,7 @@ pub struct NamespaceHandshakeInfo {
     pub basedirs: Vec<Vec<u8>>,
     pub transfer_chunk_bytes: usize,
     pub native: Option<NativeNamespacePolicy>,
+    pub compiler_memos: bool,
 }
 
 /// Public execution limits and platform identity for a namespace caller.

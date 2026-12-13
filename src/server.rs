@@ -231,7 +231,7 @@ pub struct NativeClient {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     native: Option<Arc<crate::compiler::NativeCompilerClient>>,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    observation_store: Option<crate::build_runtime::NativeStore>,
+    memo_broker: Option<Arc<shared::digests::Broker>>,
 }
 
 impl NativeClient {
@@ -268,7 +268,7 @@ impl NativeClient {
     pub(crate) fn from_native(client: crate::compiler::NativeCompilerClient) -> Self {
         Self {
             native: Some(Arc::new(client)),
-            observation_store: None,
+            memo_broker: None,
         }
     }
 
@@ -373,7 +373,7 @@ fn bind_server(
         client,
         addr,
         #[cfg(feature = "dist-client")]
-        native_client.observation_store.clone(),
+        native_client.memo_broker.clone(),
     )?;
 
     match addr {
@@ -567,15 +567,19 @@ pub fn prepare_managed_submission(
     let client = NativeClient::configured_compiler(config)
         .context("node requires native compiler client")?;
     let client = client.with_node(peer, local_content)?;
+    let memo_broker = Arc::new(shared::digests::Broker::new(
+        config.dist.native_installation_catalogs.clone(),
+        Some(observation_store),
+    ));
     #[cfg(all(
         target_env = "gnu",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     let client = client.with_compiler_probes(Arc::new(
-        crate::compiler::probe_memo::ProbeMemo::local_with_store(observation_store.clone()),
+        crate::compiler::probe_memo::ProbeMemo::local_with_store(memo_broker.local_probes()),
     ));
     let mut native = NativeClient::from_native(client);
-    native.observation_store = Some(observation_store);
+    native.memo_broker = Some(memo_broker);
     prepare_submission(config, addr, runtime, Duration::ZERO, None, native)
 }
 
@@ -801,6 +805,14 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
                                 peer: Arc::new(peer),
                             },
                         )
+                        .await;
+                }
+                #[cfg(all(target_os = "linux", feature = "dist-client"))]
+                if let Some(broker) = service.native_client.memo_broker.clone()
+                    && A::unix_stream(&socket).is_some()
+                {
+                    return service
+                        .bind_ordinary_unix(socket, broker, A::unix_stream)
                         .await;
                 }
                 service.bind(socket).await
@@ -1156,6 +1168,10 @@ where
                     basedirs: self.session.basedirs().to_vec(),
                     transfer_chunk_bytes: transfers.chunk_bytes(),
                     native: transfers.handshake(),
+                    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+                    compiler_memos: self.native_client.memo_broker.is_some(),
+                    #[cfg(not(all(target_os = "linux", feature = "dist-client")))]
+                    compiler_memos: false,
                 };
                 Ok(Message::WithoutBody(Response::NamespaceHandshake(info)))
             }
@@ -1164,6 +1180,9 @@ where
                 Ok(Message::WithoutBody(Response::Transfer(
                     result.map_err(|error| format!("{error:#}")),
                 )))
+            }
+            Request::CompilerMemo { .. } => {
+                bail!("compiler memo requires a dedicated authenticated Unix connection")
             }
             Request::ObserveCompile(_)
             | Request::ObservePhase(_)
@@ -1235,6 +1254,91 @@ where
         )
     }
 
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    async fn bind_ordinary_unix<T>(
+        self,
+        mut socket: T,
+        broker: Arc<shared::digests::Broker>,
+        unix: fn(&T) -> Option<&tokio::net::UnixStream>,
+    ) -> Result<()>
+    where
+        T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        use tokio::io::AsyncWriteExt as _;
+
+        // Read exactly the first bounded frame. No buffered framing task
+        // exists yet, so an admitted memo channel can take over this same
+        // socket without racing a reader or losing ancillary descriptors.
+        let first = tokio::select! {
+            biased;
+            () = self.connection_shutdown.cancelled() => return Ok(()),
+            request = tokio::time::timeout(
+                self.connection_limits.idle_timeout(),
+                crate::ipc::read_async::<Request>(&mut socket),
+            ) => request.context("idle request framing deadline exceeded")??,
+        };
+        let Request::CompilerMemo { namespace_protocol } = first else {
+            return self
+                .bind_with_initial(socket, ConnectionRole::Ordinary, Some(first))
+                .await;
+        };
+        let _active = self.request_activity.begin();
+        let scope = if namespace_protocol == crate::protocol::NAMESPACE_PROTOCOL_VERSION {
+            shared::digests::Scope::ordinary(unix(&socket).context("missing Unix peer")?)
+        } else {
+            Err(anyhow!("incompatible compiler memo protocol"))
+        };
+        let scope = match scope {
+            Ok(scope) => scope,
+            Err(error) => {
+                debug!("compiler memo scope unavailable: {error:#}");
+                socket
+                    .write_all(&crate::ipc::frame(&Response::CompilerMemoUnavailable)?)
+                    .await?;
+                return Ok(());
+            }
+        };
+        use std::os::fd::AsFd as _;
+        let stream = std::os::unix::net::UnixStream::from(
+            unix(&socket)
+                .context("missing Unix peer")?
+                .as_fd()
+                .try_clone_to_owned()?,
+        );
+        socket
+            .write_all(&crate::ipc::frame(&Response::CompilerMemoReady)?)
+            .await?;
+        socket.flush().await?;
+        drop(socket);
+        stream.set_nonblocking(false)?;
+        self.serve_ordinary_memo(broker, stream, scope).await
+    }
+
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    async fn serve_ordinary_memo(
+        &self,
+        broker: Arc<shared::digests::Broker>,
+        stream: std::os::unix::net::UnixStream,
+        scope: shared::digests::Scope,
+    ) -> Result<()> {
+        // A blocking descriptor exchange belongs to this accepted connection.
+        // On cancellation/shutdown, close the socket to wake the broker;
+        // aborting a spawn_blocking task alone would leak its lifetime.
+        struct Disconnect(std::os::unix::net::UnixStream);
+        impl Drop for Disconnect {
+            fn drop(&mut self) {
+                let _ = self.0.shutdown(std::net::Shutdown::Both);
+            }
+        }
+        let _disconnect = Disconnect(stream.try_clone()?);
+        let work = tokio::task::spawn_blocking(move || broker.serve(stream, scope));
+        tokio::select! {
+            biased;
+            () = self.connection_shutdown.cancelled() => Ok(()),
+            result = work => result.context("ordinary compiler memo broker task failed")?,
+        }
+    }
+
     async fn bind<T>(self, socket: T) -> Result<()>
     where
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1243,6 +1347,18 @@ where
     }
 
     async fn bind_with_role<T>(self, socket: T, role: ConnectionRole) -> Result<()>
+    where
+        T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        self.bind_with_initial(socket, role, None).await
+    }
+
+    async fn bind_with_initial<T>(
+        self,
+        socket: T,
+        role: ConnectionRole,
+        initial: Option<Request>,
+    ) -> Result<()>
     where
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -1258,6 +1374,11 @@ where
         let mut sink = sink.sink_err_into::<Error>();
 
         let (reqs_tx, mut reqs_rx) = tokio::sync::mpsc::channel(1);
+        if let Some(request) = initial {
+            reqs_tx
+                .try_send(Message::WithoutBody(request))
+                .map_err(|_| anyhow!("initial request queue unavailable"))?;
+        }
 
         // Both halves own the framed socket. Observe the response task as
         // well as the reader: an errored or panicked writer must close the

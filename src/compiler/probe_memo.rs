@@ -287,7 +287,7 @@ impl Record {
 }
 
 enum Backend {
-    Local(ProbeStore),
+    Local(Arc<ProbeStore>),
     Shared(MemoTransport),
 }
 
@@ -301,16 +301,16 @@ pub struct ProbeMemo {
 impl Default for ProbeMemo {
     fn default() -> Self {
         Self {
-            backend: Backend::Local(ProbeStore::default()),
+            backend: Backend::Local(Arc::default()),
         }
     }
 }
 
 impl ProbeMemo {
     #[cfg(feature = "dist-server")]
-    pub(crate) fn local_with_store(store: crate::build_runtime::NativeStore) -> Self {
+    pub(crate) fn local_with_store(store: Arc<ProbeStore>) -> Self {
         Self {
-            backend: Backend::Local(ProbeStore::with_store(Some(store))),
+            backend: Backend::Local(store),
         }
     }
 

@@ -178,27 +178,52 @@ pub fn connect(
             Ok(Box::new(stream))
         }
         #[cfg(unix)]
+        local => Ok(Box::new(connect_unix(
+            &local_unix_address(local)?.ok_or(std::io::ErrorKind::InvalidInput)?,
+            timeout,
+        )?)),
+    }
+}
+
+#[cfg(unix)]
+fn local_unix_address(addr: &SocketAddr) -> std::io::Result<Option<socket2::SockAddr>> {
+    use std::os::unix::ffi::OsStrExt as _;
+    match addr {
         SocketAddr::Unix(path) => {
-            use std::os::unix::ffi::OsStrExt;
             if path.as_os_str().as_bytes().contains(&0) {
                 return Err(std::io::ErrorKind::InvalidInput.into());
             }
-            connect_unix(&socket2::SockAddr::unix(path)?, timeout)
+            socket2::SockAddr::unix(path).map(Some)
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         SocketAddr::UnixAbstract(name) => {
-            use std::os::unix::ffi::OsStringExt;
-            let path = std::ffi::OsString::from_vec([&[0], name.as_slice()].concat());
-            connect_unix(&socket2::SockAddr::unix(path)?, timeout)
+            use std::os::unix::ffi::OsStringExt as _;
+            socket2::SockAddr::unix(std::ffi::OsString::from_vec(
+                [&[0], name.as_slice()].concat(),
+            ))
+            .map(Some)
         }
+        SocketAddr::Net(_) => Ok(None),
     }
+}
+
+/// Connect a dedicated local descriptor channel through the same bounded
+/// Unix connection path as ordinary RPCs. TCP cannot carry descriptors.
+#[cfg(all(target_os = "linux", feature = "dist-client"))]
+pub(crate) fn connect_local_unix(
+    addr: &SocketAddr,
+    timeout: std::time::Duration,
+) -> std::io::Result<Option<std::os::unix::net::UnixStream>> {
+    local_unix_address(addr)?
+        .map(|address| connect_unix(&address, timeout))
+        .transpose()
 }
 
 #[cfg(unix)]
 fn connect_unix(
     address: &socket2::SockAddr,
     timeout: std::time::Duration,
-) -> std::io::Result<Box<dyn Connection>> {
+) -> std::io::Result<std::os::unix::net::UnixStream> {
     use std::{
         io,
         time::{Duration, Instant},
@@ -234,7 +259,7 @@ fn connect_unix(
             Err(error) => return Err(error),
         }
         socket.set_nonblocking(false)?;
-        return Ok(Box::new(std::os::unix::net::UnixStream::from(socket)));
+        return Ok(std::os::unix::net::UnixStream::from(socket));
     }
 }
 

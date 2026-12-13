@@ -130,7 +130,7 @@ fn open_trusted_catalog(path: &Path) -> Result<(CatalogVersion, File)> {
     Ok((CatalogVersion::new(canonical, &metadata), file))
 }
 
-pub(super) fn scope(peer: &peer::Peer) -> Result<ContentId> {
+fn scope(peer: &peer::PeerContext) -> Result<ContentId> {
     let mount = peer.mount.metadata()?;
     let root = peer.root.metadata()?;
     let pid = peer.pid_namespace.metadata()?;
@@ -149,6 +149,72 @@ pub(super) fn scope(peer: &peer::Peer) -> Result<ContentId> {
             pid.ino(),
         ),
     )?))
+}
+
+/// One bounded broker index and CAS retention backend for all authenticated
+/// preparation scopes on the managed daemon, including its own local memo.
+pub(in crate::server) struct Broker {
+    memo: DescriptorMemo,
+    catalogs: Catalogs,
+    probes: Arc<ProbeStore>,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::server) struct Scope {
+    files: ContentId,
+    probes: ContentId,
+}
+
+impl Scope {
+    pub(super) fn capture(peer: &peer::PeerContext) -> Result<Self> {
+        let files = scope(peer)?;
+        let probes = ContentId::of(
+            &sccache_binary_codec::encoding().encode(&(files, peer.credentials.umask))?,
+        );
+        Ok(Self { files, probes })
+    }
+
+    /// The ordinary daemon serves caller-owned preparation only for its
+    /// own effective UID. The kernel supplies namespace and group identity;
+    /// never accept caller-supplied scope data or an unauthenticated TCP peer.
+    pub(in crate::server) fn ordinary(socket: &tokio::net::UnixStream) -> Result<Self> {
+        let peer =
+            peer::PeerContext::capture(socket, |uid| uid == rustix::process::geteuid().as_raw())?;
+        Self::capture(&peer)
+    }
+}
+
+impl Broker {
+    pub(in crate::server) fn new(
+        catalogs: Vec<PathBuf>,
+        store: Option<crate::build_runtime::NativeStore>,
+    ) -> Self {
+        Self {
+            memo: DescriptorMemo::default(),
+            catalogs: Catalogs::new(catalogs),
+            probes: Arc::new(ProbeStore::with_store(store)),
+        }
+    }
+
+    #[cfg(all(
+        feature = "dist-server",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(in crate::server) fn local_probes(&self) -> Arc<ProbeStore> {
+        Arc::clone(&self.probes)
+    }
+
+    pub(in crate::server) fn serve(&self, stream: UnixStream, scope: Scope) -> Result<()> {
+        serve(
+            stream,
+            scope.files,
+            &self.memo,
+            || self.catalogs.snapshot(),
+            scope.probes,
+            &self.probes,
+        )
+    }
 }
 
 fn send_descriptors(stream: &UnixStream, files: &[&File]) -> Result<()> {
@@ -554,6 +620,31 @@ impl MemoTransport {
     pub(super) fn new(stream: UnixStream) -> Self {
         Self {
             stream: Arc::new(Mutex::new(Some(stream))),
+        }
+    }
+
+    /// Reuse the private executor's exact descriptor protocol on a separate
+    /// authenticated ordinary Unix connection. The handshake is framed;
+    /// after readiness, no ordinary RPCs or buffered reads touch the socket.
+    pub(crate) fn connect(addr: &crate::net::SocketAddr) -> Result<Option<Self>> {
+        use crate::protocol::{NAMESPACE_PROTOCOL_VERSION, Request, Response};
+        let timeout = sccache_timing::timeouts().ipc_inactivity();
+        let Some(mut stream) = crate::net::connect_local_unix(addr, timeout)? else {
+            return Ok(None);
+        };
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
+        stream.write_all(&frame(&Request::CompilerMemo {
+            namespace_protocol: NAMESPACE_PROTOCOL_VERSION,
+        })?)?;
+        match read_sync_frame::<Response>(&mut stream)? {
+            Response::CompilerMemoUnavailable => Ok(None),
+            Response::CompilerMemoReady => {
+                stream.set_read_timeout(None)?;
+                stream.set_write_timeout(None)?;
+                Ok(Some(Self::new(stream)))
+            }
+            other => anyhow::bail!("unexpected compiler memo handshake: {other:?}"),
         }
     }
 
