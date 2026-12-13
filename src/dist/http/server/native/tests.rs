@@ -3895,7 +3895,10 @@ fn execute_shell_fixture(
     artifact_grace: &crate::dist::native::ArtifactGrace,
     input_blobs: crate::dist::NativeInputBlobs,
 ) -> Result<crate::build_runtime::CapturedExecution> {
-    use crate::build_runtime::ExecutionPolicy;
+    use crate::{
+        build_runtime::{ExecutionPhase, ExecutionPolicy},
+        dist::native::WorkerExecutionEvent,
+    };
     let policy = ExecutionPolicy {
         platform: spec.platform,
         bubblewrap: "/usr/bin/bwrap".into(),
@@ -3937,10 +3940,24 @@ fn execute_shell_fixture(
     ))?;
     assert_eq!(execution_queue.active(), 1);
     drop(busy);
-    let completed = prepared.execute(worker_store, &policy, delivery, |_| {
+    let mut events = Vec::new();
+    let completed = prepared.execute(worker_store, &policy, delivery, |event| {
         assert_eq!(execution_queue.active(), 1);
+        events.push(event);
     });
     assert_eq!(execution_queue.active(), 0);
+    assert_eq!(events.first(), Some(&WorkerExecutionEvent::Admitted));
+    assert_eq!(
+        events.get(1),
+        Some(&WorkerExecutionEvent::Sandbox(ExecutionPhase::Preparation))
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|&&event| event == WorkerExecutionEvent::Admitted)
+            .count(),
+        1
+    );
     crate::http_client::io_runtime()?.block_on(completed.publish(worker_store, &policy, &transport))
 }
 

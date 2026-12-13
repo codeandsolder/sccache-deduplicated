@@ -25,7 +25,10 @@ use sccache::{
         NativeQueueSnapshot, ServerIncoming, ServerOutgoing, UpdateJobStateResult,
         WorkerCapabilities,
         execution_queue::ExecutionQueue,
-        native::{CompletedWorker, PreparedWorker, WorkerInputProgress, WorkerPreparation},
+        native::{
+            CompletedWorker, PreparedWorker, WorkerExecutionEvent, WorkerInputProgress,
+            WorkerPreparation,
+        },
     },
     latency_trace::{PhaseTrace, enabled},
 };
@@ -148,7 +151,7 @@ const fn trace_phase(phase: NativeJobPhase) -> &'static str {
         NativeJobPhase::Queued => "staging_queue",
         NativeJobPhase::Staging => "stage_inputs",
         NativeJobPhase::Ready => "compiler_queue",
-        NativeJobPhase::Executing => "prepare_sandbox",
+        NativeJobPhase::Executing => "execution_setup",
         NativeJobPhase::AwaitingPublication => "publication_queue",
         NativeJobPhase::Publishing => "publish_outputs",
         NativeJobPhase::Terminal => "terminal",
@@ -156,6 +159,38 @@ const fn trace_phase(phase: NativeJobPhase) -> &'static str {
 }
 
 impl Reservation {
+    /// Advance the reservation clock only at a lifecycle transition.
+    fn transition(&mut self, phase: NativeJobPhase, now: Instant) -> bool {
+        if self.phase == phase {
+            return false;
+        }
+        self.phase = phase;
+        self.phase_since = now;
+        self.changes.send_replace(phase);
+        if let Some(trace) = &mut self.trace {
+            trace.phase(trace_phase(phase));
+        }
+        if phase.inputs_ready() {
+            self.remaining = RemainingInputs::default();
+        }
+        true
+    }
+
+    fn execution_event(&mut self, event: WorkerExecutionEvent, now: Instant) -> bool {
+        let phase = match event {
+            WorkerExecutionEvent::Admitted => {
+                return self.transition(NativeJobPhase::Executing, now);
+            }
+            WorkerExecutionEvent::Sandbox(ExecutionPhase::Preparation) => "prepare_sandbox",
+            WorkerExecutionEvent::Sandbox(ExecutionPhase::Process) => "compiler_process",
+            WorkerExecutionEvent::Sandbox(ExecutionPhase::Capture) => "capture_outputs",
+        };
+        if let Some(trace) = &mut self.trace {
+            trace.phase(phase);
+        }
+        false
+    }
+
     fn progress(&self, now: Instant) -> NativeJobProgress {
         NativeJobProgress {
             phase: self.phase,
@@ -202,44 +237,23 @@ struct Shared {
 
 impl Shared {
     fn phase(&self, job: JobId, phase: NativeJobPhase) {
-        let mut reservations = self
-            .reservations
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(entry) = reservations.active.get_mut(&job) {
-            entry.phase = phase;
-            entry.changes.send_replace(phase);
-            entry.phase_since = Instant::now();
-            if let Some(trace) = &mut entry.trace {
-                trace.phase(trace_phase(phase));
-            }
-            if phase.inputs_ready() {
-                entry.remaining = RemainingInputs::default();
-            }
-            drop(reservations);
-            self.queue_changed.send_replace(());
-        }
+        self.update_phase(job, |entry| entry.transition(phase, Instant::now()));
     }
 
-    fn execution_phase(&self, job: JobId, phase: ExecutionPhase) {
-        let name = match phase {
-            ExecutionPhase::Preparation => {
-                self.phase(job, NativeJobPhase::Executing);
-                return;
-            }
-            ExecutionPhase::Process => "compiler_process",
-            ExecutionPhase::Capture => "capture_outputs",
-        };
-        let mut reservations = self
+    fn execution_phase(&self, job: JobId, event: WorkerExecutionEvent) {
+        self.update_phase(job, |entry| entry.execution_event(event, Instant::now()));
+    }
+
+    fn update_phase(&self, job: JobId, update: impl FnOnce(&mut Reservation) -> bool) {
+        let changed = self
             .reservations
             .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(trace) = reservations
+            .unwrap_or_else(PoisonError::into_inner)
             .active
             .get_mut(&job)
-            .and_then(|entry| entry.trace.as_mut())
-        {
-            trace.phase(name);
+            .is_some_and(update);
+        if changed {
+            self.queue_changed.send_replace(());
         }
     }
 
