@@ -6609,6 +6609,7 @@ fn runtime_cold_retry_requires_a_retained_incremental_session() -> Result<()> {
             decision: DependencyDecision::Verified {
                 evidence: ContentId::of(b"verified result"),
                 incremental_guard: proof,
+                seed: Box::default(),
             },
         };
         assert_eq!(
@@ -6804,6 +6805,7 @@ fn runtime_incremental_preflight_authorizes_only_matching_seed() -> Result<()> {
             DependencyDecision::Verified {
                 evidence: ContentId::of(b"verified result"),
                 incremental_guard: guard,
+                seed: Box::default(),
             },
         )?;
         service.fail(ticket, worker)?;
@@ -6814,11 +6816,17 @@ fn runtime_incremental_preflight_authorizes_only_matching_seed() -> Result<()> {
         );
         requests.push(final_demand.request);
         drop(service);
-        let discovery = DependencyDiscovery::from_execution(requests, &initial.root, None, |id| {
-            ensure!(id == initial.root.id, "unexpected manifest");
-            // No runtime extension layers in this fixture.
-            bail!("unexpected manifest request")
-        })?;
+        let discovery = DependencyDiscovery::from_execution(
+            requests,
+            &initial.root,
+            None,
+            Some(crate::wire::RuntimeSeed::default()),
+            |id| {
+                ensure!(id == initial.root.id, "unexpected manifest");
+                // No runtime extension layers in this fixture.
+                bail!("unexpected manifest request")
+            },
+        )?;
         let DependencyDiscovery::Runtime(published) = discovery else {
             bail!("expected runtime discovery");
         };
@@ -7095,18 +7103,23 @@ fn runtime_refinement_releases_removed_tree_authority() -> Result<()> {
     )?;
     let (request, decision) = link(b"selected")?;
     submit(request, decision, &refined, BTreeMap::new())?;
+    let seed = crate::wire::RuntimeSeed::from_root(&refined, |id| {
+        packages.get(&id).copied().context("missing test manifest")
+    })?;
     submit(
         observation(2)?,
         DependencyDecision::Verified {
             evidence,
             incremental_guard: evidence,
+            seed: Box::new(seed.clone()),
         },
         &refined,
         BTreeMap::new(),
     )?;
-    let discovery = DependencyDiscovery::from_execution(requests, &refined, None, |id| {
-        packages.get(&id).copied().context("missing test manifest")
-    })?;
+    let discovery =
+        DependencyDiscovery::from_execution(requests, &refined, None, Some(seed), |id| {
+            packages.get(&id).copied().context("missing test manifest")
+        })?;
     let DependencyDiscovery::Runtime(replay) = &discovery else {
         bail!("missing final runtime receipt")
     };
@@ -7697,18 +7710,27 @@ fn dependency_publication(observed: bool, add_tree: bool) -> Result<()> {
     assert!(service.begin(ticket, worker, output.clone()).is_err());
     assert_eq!(service.inputs_staged(ticket, worker)?, add_tree);
     let mut requests = vec![demand.request, answer_demand.request];
-    let evidence = if observed {
+    let seed = observed
+        .then(|| {
+            crate::wire::RuntimeSeed::from_root(&root, |id| {
+                ensure!(id == extension_id, "unexpected runtime seed input");
+                Ok(&extension)
+            })
+        })
+        .transpose()?;
+    let evidence = if let Some(seed) = &seed {
         Some(approve_runtime_attempt(
             &service,
             (ticket, worker, sender),
             &root,
             &link_outputs,
             &mut requests,
+            seed,
         )?)
     } else {
         None
     };
-    let discovery = DependencyDiscovery::from_execution(requests, &root, None, |id| {
+    let discovery = DependencyDiscovery::from_execution(requests, &root, None, seed, |id| {
         ensure!(id == extension_id, "unexpected runtime seed input");
         Ok(&extension)
     })?;
@@ -7782,6 +7804,7 @@ fn approve_runtime_attempt(
     root: &ExecutionRoot,
     link_outputs: &crate::wire::LinkOutputs,
     requests: &mut Vec<crate::wire::DependencyRequest>,
+    seed: &crate::wire::RuntimeSeed,
 ) -> Result<ContentId> {
     use crate::{
         runtime_receipt::{ObservedPath, RuntimeObservation, RuntimeReceipt},
@@ -7814,6 +7837,7 @@ fn approve_runtime_attempt(
             DependencyDecision::Verified {
                 evidence,
                 incremental_guard: evidence,
+                seed: Box::new(seed.clone()),
             },
         ),
     ] {
@@ -7841,6 +7865,7 @@ fn approve_runtime_attempt(
             DependencyDecision::Verified {
                 evidence,
                 incremental_guard: evidence,
+                seed: Box::new(seed.clone()),
             }
         } else {
             DependencyDecision::Retry

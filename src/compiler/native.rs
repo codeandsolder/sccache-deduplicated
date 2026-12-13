@@ -2843,6 +2843,7 @@ impl CompilerPlan {
             Ok(DependencyDecision::Verified {
                 evidence,
                 incremental_guard,
+                ..
             }) => Some(RevalidatedRuntime {
                 plan: candidate,
                 evidence,
@@ -4496,6 +4497,7 @@ mod tests {
                 })
                 .transpose()?;
             let mut retry = false;
+            let mut approved_seed = None;
             let result = execute_observed(
                 &current.spec,
                 store,
@@ -4533,7 +4535,9 @@ mod tests {
                             DependencyDecision::Verified {
                                 evidence,
                                 incremental_guard,
+                                seed,
                             } => {
+                                approved_seed = Some(*seed);
                                 next.spec.resolve_dependencies(Some(evidence))?;
                                 Ok(Some(incremental_guard))
                             }
@@ -4552,6 +4556,7 @@ mod tests {
                     requests,
                     &next.spec.root,
                     next.spec.action_request()?.working_producer.as_ref(),
+                    approved_seed,
                     |id| {
                         Ok(next
                             .inputs
@@ -5249,26 +5254,9 @@ mod tests {
     /// final approved root and observed attempts. Intermediate attempts are
     /// not executable against a fresh provisional namespace.
     fn cold_fixture_runtime_replay(
-        plan: &CompilerPlan,
-        receipts: Vec<crate::build_runtime::runtime_receipt::RuntimeReceipt>,
+        discovery: crate::build_runtime::wire::DependencyDiscovery,
     ) -> Result<Box<crate::build_runtime::wire::RuntimeReplay>> {
-        use crate::build_runtime::wire::{DependencyDiscovery, DependencyRequest};
-        let discovery = DependencyDiscovery::from_execution(
-            receipts
-                .into_iter()
-                .map(|receipt| DependencyRequest::Runtime(Box::new(receipt))),
-            &plan.spec.root,
-            plan.spec.action_request()?.working_producer.as_ref(),
-            |id| {
-                Ok(plan
-                    .inputs
-                    .iter()
-                    .find(|tree| tree.id() == id)
-                    .context("missing retained dependency layer")?
-                    .manifest())
-            },
-        )?;
-        let DependencyDiscovery::Runtime(replay) = discovery else {
+        let crate::build_runtime::wire::DependencyDiscovery::Runtime(replay) = discovery else {
             anyhow::bail!("missing runtime discovery");
         };
         Ok(replay)
@@ -5292,8 +5280,9 @@ mod tests {
                 max_result_bytes: 64 * 1024 * 1024,
                 compiler_cgroup: None,
             };
-            let (result, complete, receipts) = execute_observed_fixture(plan, store, &policy)?;
-            let replay = cold_fixture_runtime_replay(&complete, receipts)?;
+            let (result, complete, _, discovery) =
+                execute_observed_fixture_with_discovery(plan, store, &policy)?;
+            let replay = cold_fixture_runtime_replay(discovery)?;
             (result, complete, Some(replay))
         } else {
             (
@@ -5905,8 +5894,8 @@ void payload(void) {
             max_result_bytes: 64 * 1024 * 1024,
             compiler_cgroup: None,
         };
-        let (captured, verified, receipts) =
-            execute_observed_fixture(&initial, &fixture.store, &policy)?;
+        let (captured, verified, receipts, discovery) =
+            execute_observed_fixture_with_discovery(&initial, &fixture.store, &policy)?;
         assert!(
             receipts.len() >= 2,
             "substituted file should require a runtime extension"
@@ -5926,7 +5915,7 @@ void payload(void) {
                 .windows(b"original-asm-payload".len())
                 .any(|bytes| bytes == b"original-asm-payload")
         );
-        let record = cold_fixture_runtime_replay(&verified, receipts)?;
+        let record = cold_fixture_runtime_replay(discovery)?;
         verify_observed_prefixes(prepare()?, &verified, &record)?;
         let replay = |mut current: CompilerPlan| -> Result<CompilerPlan> {
             let DependencyDecision::Verified { evidence, .. } =
@@ -6194,14 +6183,36 @@ pub fn value() -> u32 { 42 }
         unseeded.runtime_bootstrap.clear();
         let (old, old_plan, old_receipts) =
             execute_observed_fixture(&unseeded, &fixture.store, &policy)?;
-        let (new, new_plan, new_receipts) =
-            execute_observed_fixture(&plan, &fixture.store, &policy)?;
+        let unused = fixture
+            .root
+            .path()
+            .canonicalize()?
+            .join("unobserved-runtime-input");
+        std::fs::write(&unused, b"speculative input")?;
+        let unused_path = TreePath::new(unused.as_os_str().as_encoded_bytes()[1..].to_vec())?;
+        let mut speculative = plan.clone();
+        runtime_dependencies::restore_seed(
+            &mut speculative,
+            None,
+            &crate::build_runtime::wire::RuntimeSeed {
+                content: BTreeSet::from([unused_path.clone()]),
+                ..Default::default()
+            },
+        )?;
+        let (new, new_plan, new_receipts, discovery) =
+            execute_observed_fixture_with_discovery(&speculative, &fixture.store, &policy)?;
         assert!(
-            old_receipts.len() >= 3,
+            old_receipts.len() > 1,
             "baseline did not reproduce loader retries"
         );
-        assert_eq!(new_receipts.len(), 1, "bootstrap did not eliminate retries");
-        let replay = cold_fixture_runtime_replay(&new_plan, new_receipts)?;
+        assert_eq!(
+            new_receipts.len(),
+            1,
+            "unused speculative input caused a compiler retry"
+        );
+        let replay = cold_fixture_runtime_replay(discovery)?;
+        assert!(!replay.seed.content.contains(&unused_path));
+        std::fs::remove_file(unused)?;
         verify_observed_prefixes(plan, &new_plan, &replay)?;
         assert_eq!(
             old.successful_result()
@@ -6847,9 +6858,9 @@ pub fn value() -> u32 { 42 }
             b"replacement-assembly",
         )?;
         let changed_selection = plan(&source.replace("payload.bin", "replacement.bin"))?;
-        let (reference, reference_plan, reference_receipts) =
-            execute_observed_fixture(&changed_selection, reference_store, policy)?;
-        let discovery = cold_fixture_runtime_replay(&reference_plan, reference_receipts)?;
+        let (reference, reference_plan, _, discovery) =
+            execute_observed_fixture_with_discovery(&changed_selection, reference_store, policy)?;
+        let discovery = cold_fixture_runtime_replay(discovery)?;
         let (result, complete, receipts) =
             execute_observed_fixture(&changed_selection, &fixture.store, policy)?;
         assert!(!result.incremental_seed_used());

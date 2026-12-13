@@ -3,16 +3,15 @@
 use super::{CompilerPlan, NativePreparation, RuntimeNamespace};
 use crate::{
     build_runtime::{
-        BuildPath, ContentId, ExecutionSpec, FileVersion, MappedMetadata, MappedTree,
-        PreparedComposition, PreparedTree, TreeEntry, TreeLayer, TreeLayerKind, TreeManifest,
-        TreeMetadata, TreePath,
+        BuildPath, ContentId, ExecutionSpec, FileVersion, MappedMetadata, MappedTree, PreparedTree,
+        TreeEntry, TreeLayerKind, TreeManifest, TreeMetadata, TreePath,
         runtime_receipt::{
             RuntimeReceipt,
             namespace::ManifestNamespace,
             overlay::PathKind,
             validation::{CallerEntry, CallerNamespace, Validation, absence_identity, reconcile},
         },
-        wire::{DependencyDecision, IncrementalProof, RuntimeDependencies},
+        wire::{DependencyDecision, IncrementalProof, RuntimeDependencies, RuntimeSeed},
     },
     dist::PathLayout,
 };
@@ -834,24 +833,14 @@ impl ObservableInodes {
     }
 }
 
-/// Refine only speculative runtime layers, never a frontend or linker
-/// input. A reduced root must execute again before any result is approved.
-fn refine(
-    plan: &mut CompilerPlan,
+/// Retain the observed caller inputs without replacing the namespace that
+/// already produced a valid result. Only the replay coordinates are reduced.
+fn selected_runtime_seed(
+    plan: &CompilerPlan,
     namespace: &RuntimeNamespace,
     content: BTreeSet<BuildPath>,
     topology: BTreeSet<BuildPath>,
-) -> Result<bool> {
-    if !plan
-        .spec
-        .root
-        .recipe
-        .layers
-        .iter()
-        .any(|layer| layer.kind.is_runtime())
-    {
-        return Ok(false);
-    }
+) -> Result<RuntimeSeed> {
     let relative = |paths: BTreeSet<BuildPath>| -> Result<BTreeSet<TreePath>> {
         paths
             .into_iter()
@@ -863,106 +852,19 @@ fn refine(
     content.extend(plan.runtime_link_required.iter().cloned());
     let topology = relative(topology)?;
     namespace.inodes.retain(&mut content, &topology);
-    let recipe = plan.spec.root.recipe.clone();
-    let mut layers = Vec::new();
-    let mut added = Vec::<PreparedTree>::new();
-    let mut marker = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
-    let mut downgraded = BTreeSet::new();
-    for layer in &recipe.layers {
-        if !layer.kind.is_runtime() || layer.kind.is_link_source() {
-            layers.push(layer.clone());
-            continue;
-        }
-        let tree = plan
-            .inputs
-            .iter()
-            .find(|tree| tree.id() == layer.tree)
-            .context("missing runtime layer")?;
-        let keep = |path: &TreePath, entry: &TreeEntry| {
-            content.contains(path)
-                || (topology.contains(path)
-                    && (layer.kind.is_membership() || !matches!(entry, TreeEntry::File { .. })))
-        };
-        let projected = tree.select_matching(keep)?;
-        // Only a discarded regular content entry can become a membership
-        // marker. An unchanged projection needs no marker traversal.
-        if projected
-            .as_ref()
-            .is_none_or(|projected| projected.id() != tree.id())
-        {
-            for (path, entry) in &tree.manifest().entries {
-                if !keep(path, entry)
-                    && topology.contains(path)
-                    && matches!(entry, TreeEntry::File { .. })
-                    && downgraded.insert(path.clone())
-                {
-                    marker.add_bytes(path.clone(), Vec::new(), TreeMetadata::MEMBERSHIP_FILE)?;
-                }
-            }
-        }
-        if let Some(projected) = projected {
-            layers.push(TreeLayer {
-                tree: projected.id(),
-                ..layer.clone()
-            });
-            if projected.id() != tree.id() {
-                added.push(projected);
-            }
-        }
-    }
-    if !downgraded.is_empty() {
-        let marker = marker.prepare()?;
-        layers.push(TreeLayer {
-            tree: marker.id(),
-            kind: TreeLayerKind::RuntimeMembership,
-            source: None,
-            destination: None,
-        });
-        added.push(marker);
-    }
-    commit_refinement(plan, recipe, layers, added)
-}
-
-fn commit_refinement(
-    plan: &mut CompilerPlan,
-    mut recipe: crate::build_runtime::TreeRecipe,
-    layers: Vec<TreeLayer>,
-    added: Vec<PreparedTree>,
-) -> Result<bool> {
-    if layers == recipe.layers
-        && plan
-            .current_namespace()
-            .is_some_and(|cached| cached.hardlinks_bound)
-    {
-        return Ok(false);
-    }
-    recipe.layers = layers;
-    recipe.hardlinks.clear();
-    recipe.capture_hardlinks(plan.inputs.iter().chain(&added))?;
-    if recipe == plan.spec.root.recipe {
-        if let Some(cached) = &mut plan.runtime_namespace {
-            cached.hardlinks_bound = true;
-        }
-        return Ok(false);
-    }
-    let mut packages = plan.inputs.clone();
-    packages.extend(added.iter().cloned());
-    let refined = PreparedComposition::new(recipe, &packages)?.finish_namespace()?;
-    if refined.root().id == plan.spec.root.id {
-        // An approval preserves the exact declaration of the executing
-        // attempt, including its membership roles. Do not install an
-        // alternate recipe merely because it has the same physical digest.
-        return Ok(false);
-    }
-    debug!(
-        "runtime closure refined from {:?} to {:?}",
-        plan.spec.root.id,
-        refined.root().id
-    );
-    plan.install_namespace(refined, true)?;
-    plan.inputs.extend(added);
-    plan.spec.validate()?;
-    Ok(true)
+    RuntimeSeed::selected(
+        &plan.spec.root,
+        |id| {
+            Ok(plan
+                .inputs
+                .iter()
+                .find(|tree| tree.id() == id)
+                .context("missing runtime layer")?
+                .manifest())
+        },
+        &content,
+        &topology,
+    )
 }
 
 /// Prepopulate known loader inputs in the ordinary runtime layer, not
@@ -1113,7 +1015,7 @@ struct RuntimeProjection<'a> {
 impl RuntimeProjection<'_> {
     fn identity(&self) -> Result<ContentId> {
         let mut digest = crate::util::CompilerKeyHasher::new();
-        digest.delimiter(b"native-observed-runtime-closure-v4");
+        digest.delimiter(b"native-observed-runtime-closure-v5");
         digest.update(self.negative.as_bytes());
         if let Some(layout) = self.mount_layout {
             digest.delimiter(b"observed-mount-layout");
@@ -1302,11 +1204,14 @@ fn projected_runtime_evidence<'a>(
     let observed_names = metadata.union(&topology).cloned().collect();
     inodes.retain(&mut content, &observed_names);
     let mut entries = BTreeMap::new();
-    // Keep admitted topology, even for an unobserved member. Inode
-    // assignment, link counts and directory ordering depend on namespace
-    // geometry, not on unrelated regular-file bytes. No additional caller
-    // directory is inventoried for this identity.
-    for (path, entry) in &root.entries {
+    // The receipt records the names visited during path resolution and
+    // all immediate members of enumerated directories. Hash those names,
+    // not every speculative input or every file in the installed environment.
+    // Inode equivalences of observed names have already been expanded.
+    for selected in content.union(&observed_names) {
+        let Some((path, entry)) = root.entries.get_key_value(selected) else {
+            continue;
+        };
         let entry = match entry {
             TreeEntry::File {
                 blob,
@@ -1342,6 +1247,7 @@ fn incremental_guard(
     plan: &CompilerPlan,
     root: &TreeManifest,
     full: ContentId,
+    seed: &RuntimeSeed,
 ) -> Result<ContentId> {
     let Some(family) = plan.spec.rust_incremental_family()? else {
         return Ok(full);
@@ -1357,7 +1263,8 @@ fn incremental_guard(
             .find(|tree| tree.id() == layer.tree)
             .context("missing runtime input layer")?;
         for path in tree.manifest().entries.keys() {
-            if let Some(entry) = root.entries.get(path)
+            if seed.content.contains(path)
+                && let Some(entry) = root.entries.get(path)
                 && !matches!(entry, TreeEntry::Directory(_))
             {
                 external.insert(path, entry);
@@ -1479,6 +1386,7 @@ impl ValidationScope {
         receipt: &RuntimeReceipt,
         evidence: ContentId,
         incremental_guard: ContentId,
+        seed: RuntimeSeed,
     ) -> DependencyDecision {
         if receipt
             .incremental_guard
@@ -1494,6 +1402,7 @@ impl ValidationScope {
             Self::Complete => DependencyDecision::Verified {
                 evidence,
                 incremental_guard,
+                seed: Box::new(seed),
             },
             Self::Early => DependencyDecision::EarlyArtifact { approved: true },
         }
@@ -1580,39 +1489,28 @@ impl ReplayEvidence {
     }
 }
 
-/// Refine the next attempt only after the current receipt is fully verified.
-fn refine_verified_attempt(
+/// Live linker representation changes can affect the actual bytes read by
+/// the frontend; unlike pruning unused replay inputs, they require execution.
+fn finish_verified_link_source(
     plan: &mut CompilerPlan,
-    namespace: &RuntimeNamespace,
-    mut used_content: BTreeSet<BuildPath>,
-    used_metadata: BTreeSet<BuildPath>,
-    used_topology: BTreeSet<BuildPath>,
-    retained_links: Option<BTreeSet<TreePath>>,
+    used_content: &BTreeSet<BuildPath>,
+    used_topology: &BTreeSet<BuildPath>,
+    retained_links: Option<&BTreeSet<TreePath>>,
 ) -> Result<bool> {
-    // Metadata observations require the actual file attributes on the
-    // next attempt, not a zero-size directory membership marker.
-    used_content.extend(used_metadata);
-    if let Some(prior) = &retained_links {
-        for path in prior {
-            used_content.insert(BuildPath::new([b"/", path.as_bytes()].concat())?);
-        }
+    if plan.live_link_source.is_none() {
+        return Ok(false);
     }
-    if plan.live_link_source.is_some() {
-        let mut actual = plan.runtime_link_required.clone();
-        if let Some(prior) = retained_links {
-            actual.extend(prior);
-        }
-        let observed = used_content
-            .iter()
-            .chain(&used_topology)
-            .filter(|path| path.as_bytes() != b"/")
-            .map(|path| TreePath::new(path.as_bytes()[1..].to_vec()))
-            .collect::<Result<BTreeSet<_>>>()?;
-        if plan.finish_live_link_source(&actual, &observed)? {
-            return Ok(true);
-        }
+    let mut actual = plan.runtime_link_required.clone();
+    if let Some(prior) = retained_links {
+        actual.extend(prior.iter().cloned());
     }
-    refine(plan, namespace, used_content, used_topology)
+    let observed = used_content
+        .iter()
+        .chain(used_topology)
+        .filter(|path| path.as_bytes() != b"/")
+        .map(|path| TreePath::new(path.as_bytes()[1..].to_vec()))
+        .collect::<Result<BTreeSet<_>>>()?;
+    plan.finish_live_link_source(&actual, &observed)
 }
 
 fn resolve_attempt(
@@ -1683,31 +1581,36 @@ fn resolve_attempt(
             mount_layout,
             scope == ValidationScope::Complete && plan.runtime_closure_audit.enabled(),
         )?;
-        let incremental_guard = incremental_guard(plan, evidence_root, proof.full)?;
         if retained.is_some_and(|prior| prior.evidence != proof.full) {
             debug!(
                 "warm dependency closure differs from the current preflight replay; retrying cold"
             );
             return Ok(scope.unverified(DependencyDecision::RetryCold));
         }
-        let used_content = std::mem::take(&mut capture.used_content);
-        let used_metadata = std::mem::take(&mut capture.used_metadata);
+        let mut used_content = std::mem::take(&mut capture.used_content);
+        // Replay metadata uses the original file attributes, not membership markers.
+        used_content.append(&mut capture.used_metadata);
         let used_topology = std::mem::take(&mut capture.used_topology);
         drop(capture);
         let retained_links = retained.map(|prior| prior.link_required.clone());
+        if let Some(prior) = &retained_links {
+            for path in prior {
+                used_content.insert(BuildPath::new([b"/", path.as_bytes()].concat())?);
+            }
+        }
         if scope == ValidationScope::Complete
-            && refine_verified_attempt(
+            && finish_verified_link_source(
                 plan,
-                &immutable,
-                used_content,
-                used_metadata,
-                used_topology,
-                retained_links,
+                &used_content,
+                &used_topology,
+                retained_links.as_ref(),
             )?
         {
             return Ok(DependencyDecision::Retry);
         }
-        let decision = scope.verified(receipt, proof.full, incremental_guard);
+        let seed = selected_runtime_seed(plan, &immutable, used_content, used_topology)?;
+        let incremental_guard = incremental_guard(plan, evidence_root, proof.full, &seed)?;
+        let decision = scope.verified(receipt, proof.full, incremental_guard, seed);
         plan.runtime_closure_audit.approve(proof.audit, &decision);
         return Ok(decision);
     }
@@ -1855,7 +1758,26 @@ mod tests {
             .insert(TreePath::new(b"attributes".to_vec())?, entry(b"old"));
         let additional = TreePath::new(b"new-name".to_vec())?;
         root.entries.insert(additional.clone(), entry(b""));
-        assert_ne!(before, key(&root, negative)?);
+        assert_eq!(before, key(&root, negative)?);
+        root.entries.remove(&additional);
+        root.entries.remove(&TreePath::new(b"unobserved".to_vec())?);
+        assert_eq!(before, key(&root, negative)?);
+        // A newly enumerated name is an observed topology input.
+        let mut enumerated = topology.clone();
+        enumerated.insert(BuildPath::new(b"/new-name".to_vec())?);
+        root.entries.insert(additional.clone(), entry(b""));
+        assert_ne!(
+            before,
+            projected_runtime_evidence(
+                &root,
+                &ObservableInodes::new(&root),
+                [&content, &metadata, &enumerated],
+                negative,
+                &[],
+                None,
+            )?
+            .identity()?
+        );
         root.entries.remove(&additional);
         assert_ne!(before, key(&root, ContentId::of(b"new absence"))?);
         root.entries.insert(
@@ -1888,7 +1810,7 @@ mod tests {
         };
         let selected = BTreeSet::from([absolute("selected")?]);
         let metadata = BTreeSet::from([absolute("metadata")?]);
-        let topology = BTreeSet::new();
+        let topology = BTreeSet::from([absolute("directory")?]);
         let absent = BTreeSet::from([absolute("missing")?]);
         let links = [ContentId::of(b"linker context")];
         let layout = ContentId::of(b"mount layout");

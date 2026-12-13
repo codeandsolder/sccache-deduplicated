@@ -189,12 +189,19 @@ impl DependencyState {
         request: &crate::wire::ActionRequest,
         inputs: &super::ResolvedInputs,
     ) -> Result<DependencyDiscovery> {
+        let seed = self.requests.last().and_then(|(_, resolution)| {
+            match &resolution.as_ref()?.resolution.decision {
+                DependencyDecision::Verified { seed, .. } => Some(seed.as_ref().clone()),
+                _ => None,
+            }
+        });
         DependencyDiscovery::from_execution(
             self.requests
                 .iter()
                 .map(|(demand, _)| demand.request.clone()),
             &request.root,
             request.working_producer.as_ref(),
+            seed,
             |id| {
                 Ok(inputs
                     .get(&id)
