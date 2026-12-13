@@ -165,7 +165,7 @@ impl Drop for RunningChild {
 
 // A seekable anonymous input avoids blocking on a full pipe before the
 // output-draining loop starts. The traced path supplies its private root.
-pub(super) fn prepare_stdin(
+pub fn prepare_stdin(
     command: &mut std::process::Command,
     bytes: Option<&[u8]>,
     private: Option<&std::path::Path>,
@@ -281,7 +281,7 @@ mod tests {
         assert!(error.to_string().contains("exceeded its budget"));
         let empty = capture_command(shell("/bin/cat"), None, &control)?;
         assert!(empty.status.success());
-        assert!(empty.stdout.is_empty());
+        assert_eq!(empty.stdout, [] as [u8; 0]);
         Ok(())
     }
 
