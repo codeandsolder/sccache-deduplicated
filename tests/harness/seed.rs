@@ -350,6 +350,11 @@ pub fn initialize(destination: &Path, space: SpacePolicy) -> Result<()> {
     let start = Instant::now();
     let build = fixture_directory()?;
     let seed = build.join(format!("fixture-toolchain-inputs-{CACHE_EPOCH}"));
+    // Independent destination setup does not need exclusive seed access.
+    let target_started = Instant::now();
+    let target = NativeStore::open_managed(CACHE_EPOCH, destination, destination, space)?;
+    let target_open = target_started.elapsed();
+    let lock_started = Instant::now();
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
@@ -357,6 +362,8 @@ pub fn initialize(destination: &Path, space: SpacePolicy) -> Result<()> {
         .truncate(false)
         .open(build.join(format!("fixture-toolchain-inputs-{CACHE_EPOCH}.lock")))?;
     lock.lock()?;
+    let lock_wait = lock_started.elapsed();
+    let source_started = Instant::now();
     let marker = seed.join("ready.json");
     let id = if marker.is_file() && seed.join("installation.catalog").is_file() {
         serde_json::from_reader(File::open(marker)?)?
@@ -367,14 +374,21 @@ pub fn initialize(destination: &Path, space: SpacePolicy) -> Result<()> {
     let lease = source
         .lookup_tree(id)?
         .context("missing verified toolchain seed")?;
-    let target = NativeStore::open_managed(CACHE_EPOCH, destination, destination, space)?;
+    let source_open = source_started.elapsed();
+    let import_started = Instant::now();
     target.seed_input_tree(&lease)?;
+    let seed_import = import_started.elapsed();
+    // The source database is exclusive too; close it before releasing the
+    // external lock so the next process can open it immediately.
+    drop(lease);
+    drop(source);
+    drop(lock);
     ensure!(
         target.stats()?.actions == 0,
         "new fixture must start with an empty action index"
     );
     eprintln!(
-        "initialized independent input store in {:.2?}",
+        "initialized independent input store in {:.2?} (target open {target_open:.2?}, seed lock wait {lock_wait:.2?}, source open/preparation {source_open:.2?}, seed import {seed_import:.2?})",
         start.elapsed()
     );
     Ok(())
