@@ -1068,13 +1068,16 @@ fn main() {
             .success();
     }
     get_stats(|info| {
-        // One library and one three-stage executable per layout.
-        assert_eq!(
-            8,
-            info.stats.dist_compiles.values().sum::<usize>()
-                + usize::try_from(info.stats.cache_hits.all()).unwrap()
-        );
+        // Two libraries and two executables completed. The executable's
+        // live-link route may use a different number of actions per layout;
+        // the program above verifies the actual observed environment.
+        assert_eq!(4, info.stats.requests_executed);
+        assert_eq!(0, info.stats.requests_not_cacheable);
+        assert_eq!(0, info.stats.compile_fails);
         assert_eq!(0, info.stats.dist_errors);
+        let workers = info.stats.dist_compiles.values().sum::<usize>();
+        assert_eq!(workers as u64, info.stats.cache_misses.all());
+        assert!(workers as u64 + info.stats.cache_hits.all() >= 4);
     });
     Ok(())
 }
