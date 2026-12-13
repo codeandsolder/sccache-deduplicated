@@ -80,6 +80,8 @@ fn limits() -> SessionLimits {
     }
 }
 
+type ObservedPlacementInputs = Arc<Mutex<Vec<std::sync::Weak<crate::dist::NativeInputBlobs>>>>;
+
 struct TestEndpoint {
     url: url::Url,
     scheduler: ServerId,
@@ -97,6 +99,7 @@ struct TestEndpoint {
     ingress: Arc<crate::build_runtime::TreeIngress>,
     reject_schedule: Arc<std::sync::atomic::AtomicBool>,
     pause_schedule: Arc<FixturePause>,
+    allocation_inputs: ObservedPlacementInputs,
     pause_owner: Arc<OwnerPause>,
     maintenance: Arc<MaintenanceGate>,
     maintenance_marker: std::path::PathBuf,
@@ -449,6 +452,7 @@ struct FixtureWorkerState {
     authorizer: Arc<super::super::JWTJobAuthorizer>,
     reject_schedule: Arc<std::sync::atomic::AtomicBool>,
     pause_schedule: Arc<FixturePause>,
+    allocation_inputs: ObservedPlacementInputs,
     pause_owner: Arc<OwnerPause>,
     prefetch_requests: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -577,6 +581,7 @@ fn fixture_worker_state(
             authorizer,
             reject_schedule: Arc::default(),
             pause_schedule: Arc::default(),
+            allocation_inputs: Arc::default(),
             pause_owner,
             prefetch_requests: Arc::default(),
         },
@@ -747,6 +752,7 @@ fn with_native_service_timeout(
             ingress: worker_state.ingress,
             reject_schedule: worker_state.reject_schedule,
             pause_schedule: worker_state.pause_schedule,
+            allocation_inputs: worker_state.allocation_inputs,
             pause_owner: worker_state.pause_owner,
             maintenance: Arc::clone(&maintenance),
             maintenance_marker,
@@ -843,6 +849,7 @@ fn fixture_native_router(
     let observations = Arc::clone(observations);
     let reject_schedule = Arc::clone(&worker_state.reject_schedule);
     let pause_schedule = Arc::clone(&worker_state.pause_schedule);
+    let allocation_inputs = Arc::clone(&worker_state.allocation_inputs);
     let schedule_sessions = Arc::clone(&sessions);
     let schedule_network = Arc::clone(&network);
     let quote_sessions = Arc::clone(&sessions);
@@ -877,11 +884,16 @@ fn fixture_native_router(
         move |request| {
             let reject = reject_schedule.load(std::sync::atomic::Ordering::Acquire);
             let pause = Arc::clone(&pause_schedule);
+            let inputs = Arc::clone(&allocation_inputs);
             schedule_response(
                 request,
                 Arc::clone(&schedule_sessions),
                 Arc::clone(&schedule_network),
-                Arc::new(move |_, _, _| {
+                Arc::new(move |assignment: crate::dist::NativeAssignment, _, _| {
+                    inputs
+                        .lock()
+                        .unwrap()
+                        .push(Arc::downgrade(&assignment.input_blobs));
                     let pause = Arc::clone(&pause);
                     async move {
                         pause.wait().await?;
@@ -2443,7 +2455,18 @@ fn expired_allocation_releases_dispatch_for_retry() -> Result<()> {
             .pause_schedule
             .enabled
             .store(false, Ordering::Release);
+        assert!(client.schedule(ticket, spec.clone()).is_ok());
+        // The real HTTP allocation timeout cancels the first dispatch.
+        // Weak references distinguish identity without retaining the blob union.
+        {
+            let observed = endpoint.allocation_inputs.lock().unwrap();
+            assert!(observed.len() >= 2);
+            assert!(observed.windows(2).all(|pair| pair[0].ptr_eq(&pair[1])));
+            assert!(observed.iter().all(|inputs| inputs.upgrade().is_none()));
+        }
+        let attempts = endpoint.allocation_inputs.lock().unwrap().len();
         assert!(client.schedule(ticket, spec).is_ok());
+        assert_eq!(endpoint.allocation_inputs.lock().unwrap().len(), attempts);
         client.close(ticket)?;
         Ok(())
     })
