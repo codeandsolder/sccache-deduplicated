@@ -1464,6 +1464,60 @@ fn native_coverage_enabled(arguments: &[Argument<ArgData>]) -> bool {
         .unwrap_or(false)
 }
 
+/// Keep imported compiler source locations virtual in the managed canonical
+/// namespace. Installing rust-src or rustc-dev must not change imported source
+/// names. The explicit caller source-location policy always takes precedence.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+fn normalize_virtual_source_locations(arguments: &mut Vec<Argument<ArgData>>, version: &str) {
+    // Qualified against the deployed modern rustc frontend. Older compilers
+    // retain their original options, including the unstable option ABI.
+    let qualified = version
+        .lines()
+        .find_map(|line| line.strip_prefix("release: "))
+        .and_then(|release| semver::Version::parse(release).ok())
+        .is_some_and(|version| (version.major, version.minor) >= (1, 102));
+    if !qualified
+        || native_coverage_enabled(arguments)
+        || arguments.iter().any(|arg| {
+            matches!(
+                arg.flag_str(),
+                Some("--sysroot" | "--remap-path-prefix" | "--remap-path-scope")
+            ) || matches!(arg.get_data(), Some(Unstable(option)) if [
+                    "translate-remapped-path-to-local-path",
+                    "simulate-remapped-rust-src-base",
+                    "remap-cwd-prefix",
+                    "codegen-backend",
+                ].iter().any(|name| option_is(&option.key, name)))
+        })
+    {
+        return;
+    }
+    arguments.insert(
+        0,
+        Argument::WithValue(
+            "-Z",
+            Unstable(ArgAssignment {
+                key: "translate-remapped-path-to-local-path".into(),
+                value: Some("no".into()),
+            }),
+            ArgDisposition::Separated,
+        ),
+    );
+}
+
+/// The package selection follows the effective compiler option, not the
+/// installation inventory. An explicit override is interpreted last-wins.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+fn virtual_source_locations(arguments: &[Argument<ArgData>]) -> bool {
+    arguments.iter().rev().find_map(|arg| match arg.get_data() {
+        Some(Unstable(option)) if option_is(&option.key, "translate-remapped-path-to-local-path") => {
+            Some(matches!(option.value.as_deref(), Some("no" | "off" | "false" | "n")))
+        }
+        _ => None,
+    }).unwrap_or(false)
+        && !arguments.iter().any(|arg| matches!(arg.get_data(), Some(Unstable(option)) if option_is(&option.key, "simulate-remapped-rust-src-base")))
+}
+
 fn explicit_cwd_remap(arguments: &[Argument<ArgData>]) -> Option<&str> {
     arguments.iter().rev().find_map(|arg| match arg.get_data() {
         Some(Unstable(ArgAssignment { key: opt, value })) if option_is(opt, "remap-cwd-prefix") => {
@@ -3843,6 +3897,20 @@ where
         {
             canonical_paths = None;
         }
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        if native_discovery
+            && !self.parsed_args.exact_outputs
+            && !is_clippy_driver(&self.executable)
+            && canonical_paths
+                .as_ref()
+                .is_some_and(CanonicalRustPaths::relocates_toolchain)
+            && native_unstable_permission(&self.version, &env_vars)
+                .allows(Some(&self.parsed_args.crate_name))
+        {
+            // Apply the same effective option in discovery, hashing and
+            // worker execution, not just in the result identity.
+            normalize_virtual_source_locations(&mut effective_arguments, &self.version);
+        }
         // Validate the original argument set during discovery before removing
         // caller-specific dependency emission and artifact notifications from
         // the actual native compiler action.
@@ -5741,6 +5809,8 @@ impl Compilation for RustCompilation {
     ) -> Result<NativePackaging> {
         self.validate_toolchain()?;
         let policy = self.result_policy;
+        let virtual_source_locations =
+            !is_clippy_driver(&self.executable) && virtual_source_locations(&self.arguments);
         let Self {
             inputs,
             generated_files,
@@ -5818,6 +5888,7 @@ impl Compilation for RustCompilation {
             runtime,
             sysroot,
             declared_inputs: toolchain_inputs,
+            virtual_source_locations,
             canonical,
             host,
             target,
@@ -6599,6 +6670,7 @@ pub(super) struct RustToolchainPackager {
     runtime: RustRuntimeSearch,
     sysroot: PathBuf,
     declared_inputs: Vec<PathBuf>,
+    virtual_source_locations: bool,
     dlltool_files: Vec<PathBuf>,
     canonical: bool,
     host: String,
@@ -6710,7 +6782,12 @@ fn rustup_installation_ledger(name: &std::ffi::OsStr) -> bool {
 // Keep the runtime and unknown rustlib extensions. Only remove directories
 // explicitly identified as standard libraries for other installed targets.
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
-fn rustlib_entries_for_target(rustlib: &Path, host: &str, target: &str) -> Result<Vec<PathBuf>> {
+fn rustlib_entries_for_target(
+    rustlib: &Path,
+    host: &str,
+    target: &str,
+    virtual_source_locations: bool,
+) -> Result<Vec<PathBuf>> {
     let mut selected = Vec::new();
     for entry in fs::read_dir(rustlib)? {
         let entry = entry?;
@@ -6718,7 +6795,10 @@ fn rustlib_entries_for_target(rustlib: &Path, host: &str, target: &str) -> Resul
         let name = entry.file_name();
         let name_str = name.to_str();
 
-        if rustup_installation_ledger(&name) || matches!(name_str, Some("src" | "etc")) {
+        if rustup_installation_ledger(&name)
+            || matches!(name_str, Some("src" | "etc"))
+            || (virtual_source_locations && name_str == Some("rustc-src"))
+        {
             continue;
         }
 
@@ -6735,6 +6815,51 @@ fn rustlib_entries_for_target(rustlib: &Path, host: &str, target: &str) -> Resul
     }
     selected.sort();
     Ok(selected)
+}
+
+#[cfg(all(test, feature = "dist-client", target_os = "linux"))]
+#[test]
+fn virtual_source_policy_preserves_explicit_compiler_controls() -> Result<()> {
+    let modern = "release: 1.102.0-nightly";
+    let parse = |args: &[&str]| -> Result<Vec<Argument<ArgData>>> {
+        Ok(ArgsIter::new(args.iter().map(OsString::from), ARGS)
+            .with_double_dashes()
+            .collect::<std::result::Result<Vec<_>, _>>()?)
+    };
+    let mut implicit = parse(&["--crate-name", "probe", "src/lib.rs"])?;
+    normalize_virtual_source_locations(&mut implicit, modern);
+    assert!(virtual_source_locations(&implicit));
+    let once = implicit.clone();
+    normalize_virtual_source_locations(&mut implicit, modern);
+    assert_eq!(implicit, once);
+    for flag in [
+        "-Ztranslate_remapped_path_to_local_path=yes",
+        "-Zsimulate-remapped-rust-src-base=/virtual",
+        "-Zremap-cwd-prefix=/virtual",
+        "-Zcodegen-backend=custom",
+        "--remap-path-prefix=/foo=/bar",
+        "--remap-path-scope=diagnostics",
+        "--sysroot=/explicit",
+        "-Cinstrument-coverage",
+    ] {
+        let mut arguments = parse(&[flag, "src/lib.rs"])?;
+        let original = arguments.clone();
+        normalize_virtual_source_locations(&mut arguments, modern);
+        assert_eq!(arguments, original, "explicit contract {flag}");
+    }
+    let mut old = parse(&["src/lib.rs"])?;
+    let original = old.clone();
+    normalize_virtual_source_locations(&mut old, "release: 1.101.0-nightly");
+    assert_eq!(old, original);
+    assert!(!virtual_source_locations(&parse(&[
+        "-Ztranslate-remapped-path-to-local-path=no",
+        "-Ztranslate-remapped-path-to-local-path=yes",
+    ])?));
+    assert!(virtual_source_locations(&parse(&[
+        "-Ztranslate-remapped-path-to-local-path=yes",
+        "-Ztranslate_remapped_path_to_local_path=false",
+    ])?));
+    Ok(())
 }
 
 #[cfg(all(test, feature = "dist-client", target_os = "linux"))]
@@ -6756,7 +6881,7 @@ fn test_rustlib_entries_keep_host_requested_target_and_unknown_extensions() -> R
         )?;
     }
     fs::write(rustlib.join("components"), b"rustc")?;
-    let selected = rustlib_entries_for_target(rustlib, host, target)?;
+    let selected = rustlib_entries_for_target(rustlib, host, target, false)?;
     let names: HashSet<_> = selected
         .iter()
         .filter_map(|path| path.file_name().and_then(std::ffi::OsStr::to_str))
@@ -6806,6 +6931,7 @@ fn fixture_rust_toolchain(
         },
         sysroot: sysroot.to_owned(),
         declared_inputs: Vec::new(),
+        virtual_source_locations: false,
         canonical: true,
         host: host.to_owned(),
         target: target.to_owned(),
@@ -6950,6 +7076,7 @@ impl RustToolchainPackager {
             runtime,
             sysroot,
             declared_inputs,
+            virtual_source_locations,
             canonical,
             host,
             target,
@@ -6999,7 +7126,15 @@ impl RustToolchainPackager {
             // identified standard-library components, not on whether the
             // installation happens to include host std.
             let entries = if path == rustlib && path.is_dir() {
-                rustlib_entries_for_target(&rustlib, &host, &target)?
+                // Compiler source trees are not runtime libraries when the
+                // compiler retains virtual locations. Opaque extensions may
+                // still inspect the installation; preserve their inventory.
+                rustlib_entries_for_target(
+                    &rustlib,
+                    &host,
+                    &target,
+                    virtual_source_locations && scope == RustToolchainScope::Compiler,
+                )?
             } else {
                 vec![path]
             };
@@ -7119,6 +7254,35 @@ fn test_native_rust_toolchain_ignores_only_installation_ledger() -> Result<()> {
     };
     let compiler = tree(RustToolchainScope::Compiler)?;
     let opaque = tree(RustToolchainScope::Opaque)?;
+    let virtual_tree = |scope, declared_inputs: Vec<PathBuf>| -> Result<_> {
+        let mut packager = fixture_rust_toolchain(sysroot, host, host, bins.join("rustc"));
+        packager.virtual_source_locations = true;
+        packager.declared_inputs = declared_inputs;
+        packager
+            .package_builder(scope, None)?
+            .into_native_toolchain()?
+            .mapping
+            .prepare()
+    };
+    let compiler_source = rustlib.join("rustc-src/rust/compiler/rustc/src/main.rs");
+    let absent = virtual_tree(RustToolchainScope::Compiler, Vec::new())?;
+    fs::create_dir_all(
+        compiler_source
+            .parent()
+            .context("compiler source directory")?,
+    )?;
+    fs::write(&compiler_source, b"optional installed source")?;
+    let present = virtual_tree(RustToolchainScope::Compiler, Vec::new())?;
+    assert_eq!(absent.id(), present.id());
+    assert_ne!(absent.id(), tree(RustToolchainScope::Compiler)?.id());
+    let declared = virtual_tree(RustToolchainScope::Compiler, vec![compiler_source.clone()])?;
+    assert_ne!(present.id(), declared.id());
+    assert_ne!(
+        opaque.id(),
+        virtual_tree(RustToolchainScope::Opaque, Vec::new())?.id()
+    );
+    fs::remove_dir_all(rustlib.join("rustc-src"))?;
+
     for path in [b"rust/bin/cargo".as_slice(), b"rust/bin/rustdoc".as_slice()] {
         assert!(!compiler.manifest().entries.contains_key(path));
         assert!(opaque.manifest().entries.contains_key(path));
