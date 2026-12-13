@@ -3895,15 +3895,10 @@ pub(super) async fn compile(
     let scratch_directories = compilation.native_scratch_directories();
     let caller_outputs = compilation.native_caller_outputs();
     let delivery = compilation.native_delivery_messages();
-    let (requested_mode, &key) = identity;
+    let (mode, &key) = identity;
     crate::server::activity::phase(crate::server::activity::Phase::PlanCompile);
     let mut transformer = dist::PathTransformer::new();
     let mut remote = compilation.generate_native_command(&mut transformer)?;
-    let mode = if compilation.native_requires_refresh() {
-        ActionMode::Refresh
-    } else {
-        requested_mode
-    };
     let native = invocation.clone();
     let directory = cwd.clone();
     let early_metadata = !delivery.1.is_empty();

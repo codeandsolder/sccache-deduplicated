@@ -234,6 +234,9 @@ pub(super) fn opaque_driver_extension(arguments: &[OsString]) -> bool {
     arguments.iter().any(|arg| {
         let bytes = arg.as_encoded_bytes();
         extension_option(bytes)
+            || bytes
+                .strip_prefix(b"-Xclang=")
+                .is_some_and(extension_option)
             || [b"-Wl,".as_slice(), b"-Wp,", b"-Wa,"].iter().any(|prefix| {
                 bytes
                     .strip_prefix(*prefix)
