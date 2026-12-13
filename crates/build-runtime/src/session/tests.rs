@@ -2922,7 +2922,11 @@ fn worker_owned_tree_offer_keeps_metadata_and_scopes_action_fetch() -> Result<()
         )]),
     };
     let sender = test_peer(2);
-    let offer = run(service.offer_remote_tree(sender, manifest.clone()))?;
+    let offer = run(service.offer_remote_tree(
+        service.reserve_remote_tree(sender)?,
+        sender,
+        manifest.clone(),
+    ))?;
     assert_eq!(offer.worker, test_peer(1));
     assert_eq!(offer.missing, vec![blob]);
     assert!(run(service.commit_remote_tree(offer.ticket, sender)).is_err());
@@ -2938,7 +2942,8 @@ fn worker_owned_tree_offer_keeps_metadata_and_scopes_action_fetch() -> Result<()
     let id = run(service.commit_remote_tree(offer.ticket, sender))?;
     assert!(service.worker.lookup_tree(id)?.is_some());
     assert_eq!(id, manifest.id()?);
-    let again = run(service.offer_remote_tree(sender, manifest))?;
+    let again =
+        run(service.offer_remote_tree(service.reserve_remote_tree(sender)?, sender, manifest))?;
     assert_eq!(again.missing, []);
     assert_eq!(run(service.commit_remote_tree(again.ticket, sender))?, id);
     assert!(run(service.renew_remote_tree(again.ticket, sender))?.valid_for > Duration::ZERO);

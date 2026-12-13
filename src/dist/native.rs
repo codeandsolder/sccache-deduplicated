@@ -14,8 +14,8 @@ use crate::build_runtime::{
     ActionMode, BlobEncoding, BlobRef, ContentId, ExecutionSpec, ResultManifest, TreeId,
     TreeManifest, copy_verified,
     wire::{
-        ActionLifecycle, InputDemand, InputPoll, NativeAdmission, NativeStatus, RoutedTreeOffer,
-        ScheduleReply, Ticket, TreeDeliveryTarget, TreeRead,
+        ActionLifecycle, InputDemand, InputPoll, NativeAdmission, NativeStatus, ReservationControl,
+        RoutedTreeOffer, ScheduleReply, Ticket, TreeDeliveryTarget, TreeRead,
     },
 };
 use crate::dist::JobId;
@@ -56,6 +56,54 @@ pub use package::{
     all(target_os = "linux", feature = "native-store")
 ))]
 pub use package::{PackageUpstreams, ResolvedPackageOrigin};
+
+// The reliable reservation owns lost open replies. Once claimed, this guard
+// owns every failure or cancellation of the large HTTP manifest exchange.
+struct TreeOfferGuard {
+    client: NativeCacheClient,
+    ticket: Ticket,
+    armed: bool,
+}
+
+impl TreeOfferGuard {
+    async fn cancel(&mut self) -> Result<()> {
+        cancel_tree_offer(&self.client, self.ticket).await?;
+        self.armed = false;
+        Ok(())
+    }
+}
+
+async fn cancel_tree_offer(client: &NativeCacheClient, ticket: Ticket) -> Result<()> {
+    let client = client.unscoped();
+    let timeout = client
+        .timeout
+        .min(sccache_timing::timeouts().native_cleanup());
+    let reply = retry_busy(timeout, || {
+        client.reservation_control(ReservationControl::CancelTreeOffer(ticket), timeout)
+    })
+    .await?;
+    ensure!(
+        reply.is_none(),
+        "tree offer cancellation returned a reservation"
+    );
+    Ok(())
+}
+
+impl Drop for TreeOfferGuard {
+    fn drop(&mut self) {
+        if self.armed
+            && let Ok(runtime) = crate::http_client::io_runtime()
+        {
+            let client = self.client.clone();
+            let ticket = self.ticket;
+            runtime.spawn(async move {
+                if let Err(error) = cancel_tree_offer(&client, ticket).await {
+                    debug!("explicit tree reservation cleanup failed: {error:#}");
+                }
+            });
+        }
+    }
+}
 
 struct TreeReadGuard {
     client: NativeCacheClient,
@@ -750,7 +798,41 @@ impl NativeCacheClient {
     /// # Errors
     /// Returns an error for a rejected tree or transfer failure.
     pub fn offer_tree(&self, manifest: &TreeManifest) -> Result<RoutedTreeOffer> {
-        self.admission_control("tree_offer", manifest)
+        let timeout = self.action_timeout(self.timeout)?;
+        crate::http_client::io_runtime()?.block_on(async {
+            let deadline = Instant::now() + timeout;
+            retry_busy(timeout, || async {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let ticket = self
+                    .reservation_control(ReservationControl::OpenTreeOffer, remaining)
+                    .await?
+                    .context("tree offer open returned no reservation")?;
+                let mut guard = TreeOfferGuard {
+                    client: self.clone(),
+                    ticket,
+                    armed: true,
+                };
+                let result = async {
+                    let offer: RoutedTreeOffer = self
+                        .control_with_timeout_async(
+                            "tree_offer",
+                            &(ticket, manifest),
+                            deadline.saturating_duration_since(Instant::now()),
+                        )
+                        .await?;
+                    ensure!(offer.ticket == ticket, "native tree offer ticket mismatch");
+                    Ok(offer)
+                }
+                .await;
+                if result.is_ok() {
+                    guard.armed = false;
+                } else if let Err(error) = guard.cancel().await {
+                    debug!("explicit tree reservation cleanup failed: {error:#}");
+                }
+                result
+            })
+            .await
+        })
     }
 
     /// Publish the offered tree, retaining the ticket's delivery pin.
@@ -945,25 +1027,31 @@ impl NativeCacheClient {
                 .sum::<u128>(),
             blobs.values().copied().map(u128::from).sum::<u128>()
         );
-        let renewals = renewal::Renewal::start_tree(self.clone(), offer.ticket, renewal_interval)?;
         let result = (|| {
-            ensure!(offer.id == id, "native tree offer identity mismatch");
-            crate::build_runtime::validate_blob_subset(&blobs, &offer.missing)
-                .context("invalid scheduler tree offer content")?;
-            for &blob in &offer.missing {
-                renewals.check()?;
-                upload(&offer, blob)?;
-            }
-            ensure!(
-                self.commit_tree(offer.ticket)? == id,
-                "native tree commit identity mismatch"
-            );
-            Ok(offer.ticket)
+            let renewals =
+                renewal::Renewal::start_tree(self.clone(), offer.ticket, renewal_interval)?;
+            let upload_result = (|| {
+                ensure!(offer.id == id, "native tree offer identity mismatch");
+                crate::build_runtime::validate_blob_subset(&blobs, &offer.missing)
+                    .context("invalid scheduler tree offer content")?;
+                for &blob in &offer.missing {
+                    renewals.check()?;
+                    upload(&offer, blob)?;
+                }
+                ensure!(
+                    self.commit_tree(offer.ticket)? == id,
+                    "native tree commit identity mismatch"
+                );
+                Ok(offer.ticket)
+            })();
+            let renewed = renewals.finish();
+            upload_result.and_then(|ticket| renewed.map(|()| ticket))
         })();
-        let renewed = renewals.finish();
-        let result = result.and_then(|ticket| renewed.map(|()| ticket));
-        if result.is_err() {
-            let _ = self.close_tree(offer.ticket);
+        if result.is_err()
+            && let Err(error) = crate::http_client::io_runtime()
+                .and_then(|runtime| runtime.block_on(cancel_tree_offer(self, offer.ticket)))
+        {
+            debug!("explicit tree cleanup failed: {error:#}");
         }
         result
     }

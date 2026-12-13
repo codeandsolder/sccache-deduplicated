@@ -453,7 +453,9 @@ fn benchmark_manifest_metadata() -> Result<()> {
         || {
             runtime.block_on(async {
                 for manifest in raw {
-                    let offer = sessions.offer_remote_tree(sender, manifest).await?;
+                    let offer = sessions
+                        .offer_remote_tree(sessions.reserve_remote_tree(sender)?, sender, manifest)
+                        .await?;
                     ensure!(
                         sessions.commit_remote_tree(offer.ticket, sender).await? == transport.tree
                     );
