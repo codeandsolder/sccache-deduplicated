@@ -877,7 +877,12 @@ fn refine(
     let mut marker = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
     let mut downgraded = BTreeSet::new();
     for layer in &recipe.layers {
-        if !layer.kind.is_runtime() {
+        if !layer.kind.is_runtime()
+            || plan
+                .live_link_source
+                .as_ref()
+                .is_some_and(|source| source.current == layer.tree)
+        {
             layers.push(layer.clone());
             continue;
         }

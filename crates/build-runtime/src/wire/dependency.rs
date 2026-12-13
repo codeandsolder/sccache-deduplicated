@@ -602,19 +602,30 @@ impl DependencyResolution {
         &self,
         previous: &ExecutionRoot,
         previous_outputs: &LinkOutputs,
+        observes: bool,
     ) -> Result<()> {
-        ensure!(
-            self.root.recipe.layers.starts_with(&previous.recipe.layers)
-                && self.root.recipe.hardlinks == previous.recipe.hardlinks,
-            "live linker cannot replace admitted layers or inode equivalences"
-        );
-        for layer in &self.root.recipe.layers[previous.recipe.layers.len()..] {
+        if observes {
+            // Observed execution restarts whenever its approved root changes.
+            // A linker may therefore refine speculative caller inputs before
+            // the next attempt, but cannot rewrite any immutable layer.
             ensure!(
-                !layer.kind.is_membership()
-                    && layer.source.is_none()
-                    && layer.destination.is_none(),
-                "late linker input is not a root extension"
+                self.preserves_immutable_inputs(previous),
+                "observed linker replaces a non-runtime input"
             );
+        } else {
+            ensure!(
+                self.root.recipe.layers.starts_with(&previous.recipe.layers)
+                    && self.root.recipe.hardlinks == previous.recipe.hardlinks,
+                "live linker cannot replace admitted layers or inode equivalences"
+            );
+            for layer in &self.root.recipe.layers[previous.recipe.layers.len()..] {
+                ensure!(
+                    !layer.kind.is_membership()
+                        && layer.source.is_none()
+                        && layer.destination.is_none(),
+                    "late linker input is not a root extension"
+                );
+            }
         }
         ensure!(
             previous_outputs.iter().all(|(name, old)| {
@@ -639,6 +650,7 @@ impl DependencyResolution {
         attempt_root: TreeId,
         previous_outputs: &LinkOutputs,
         attempt_outputs: &LinkOutputs,
+        observes: bool,
     ) -> Result<()> {
         self.root.recipe.validate()?;
         validate_link_outputs(&self.outputs)?;
@@ -676,7 +688,7 @@ impl DependencyResolution {
                 DependencyRequest::Link(_) | DependencyRequest::LinkResponse(_),
                 DependencyDecision::Link(command),
             ) => {
-                self.validate_link_extension(previous, previous_outputs)?;
+                self.validate_link_extension(previous, previous_outputs, observes)?;
                 command.validate()?;
                 ensure!(
                     command.stdin.is_none()

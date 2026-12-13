@@ -373,6 +373,7 @@ impl NativeSessions {
             link.attempt_root,
             &link.outputs,
             &link.attempt_outputs,
+            action.request.runtime_dependencies.observes(),
         )?;
         if link.resolve_in_place(&supply)? {
             state.changes.send_replace(());
@@ -399,11 +400,14 @@ impl NativeSessions {
             .collect();
         let previous_recipe = &action.request.root.recipe;
         let validate_root = |next: &crate::TreeManifest| {
-            if matches!(
+            let refinement = matches!(
                 supply.resolution.decision,
                 DependencyDecision::Preflight { .. } | DependencyDecision::Retry
-            ) && (!previous_recipe.hardlinks.is_empty()
-                || !request.root.recipe.hardlinks.is_empty())
+            ) || (request.runtime_dependencies.observes()
+                && matches!(supply.resolution.decision, DependencyDecision::Link(_)));
+            if refinement
+                && (!previous_recipe.hardlinks.is_empty()
+                    || !request.root.recipe.hardlinks.is_empty())
             {
                 let packages = action
                     .inputs

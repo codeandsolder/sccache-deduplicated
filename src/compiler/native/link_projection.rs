@@ -1,12 +1,17 @@
 //! Combine compiler-selected binary dependency roles with the exact captured
 //! final-link graph. Derive from exact prepared originals, never frontend inputs.
-use super::{BlobRef, ContentId, IntermediateReference, PreparedTree, Ticket, TreeEntry, TreePath};
+use super::{
+    BlobRef, ContentId, IntermediateReference, NativePreparation, PreparedTree, Ticket, TreeEntry,
+    TreeManifest, TreePath, link_inputs,
+};
 use crate::build_runtime::{
     OwnerProjection, ReferenceBlobProvider, ReferenceReplacement, wire::MAX_SOURCE_BATCH,
 };
-use anyhow::{Result, ensure};
+use crate::build_runtime::{TreeId, provenance::ArchiveInputProjection};
+use anyhow::{Context, Result, ensure};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Clone)]
 pub(super) struct ArchiveRoles {
     enabled: bool,
     selected: BTreeSet<TreePath>,
@@ -38,6 +43,10 @@ impl ArchiveRoles {
             self.enabled = false;
             return;
         };
+        let mut archives = archives.clone();
+        if let Some(tree) = trees.get(1) {
+            exclude_partial_inode_groups(tree.manifest(), &mut archives);
+        }
         self.selected.extend(archives.iter().cloned());
         for (index, tree) in trees.iter().enumerate() {
             for (path, entry) in &tree.manifest().entries {
@@ -51,44 +60,305 @@ impl ArchiveRoles {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn selected(
         &self,
         compiler: &BTreeSet<TreePath>,
         inputs: &[PreparedTree],
     ) -> BTreeSet<TreePath> {
+        let others = inputs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, tree)| (index != 1).then_some(tree))
+            .collect::<Vec<_>>();
+        self.selected_from(compiler, &inputs[1], &others)
+    }
+
+    fn selected_from(
+        &self,
+        compiler: &BTreeSet<TreePath>,
+        source: &PreparedTree,
+        others: &[&PreparedTree],
+    ) -> BTreeSet<TreePath> {
         if !self.enabled {
             return BTreeSet::new();
         }
-        let source = &inputs[1];
-        let mut selected = self
+        let selected = self
             .selected
             .intersection(compiler)
+            .filter(|path| !self.independent.contains(*path))
+            .cloned()
+            .collect();
+        eligible_source_paths(source, &selected, others)
+    }
+}
+
+/// Never split an inode class when moving or rewriting selected files.
+/// Paths not present in this particular tree are left to their own tree.
+fn exclude_partial_inode_groups(manifest: &TreeManifest, selected: &mut BTreeSet<TreePath>) {
+    let mut blocked = BTreeSet::new();
+    for (path, entry) in &manifest.entries {
+        if let TreeEntry::Hardlink(target) = entry
+            && (!selected.contains(path) || !selected.contains(target))
+        {
+            blocked.insert(target.clone());
+        }
+    }
+    selected.retain(|path| !blocked.contains(path) && !matches!(manifest.entries.get(path), Some(TreeEntry::Hardlink(target)) if blocked.contains(target)));
+}
+
+/// Only source-owned regular inode classes may be independently refined.
+/// A second placement or an independently captured hardlink wins over the
+/// frontend role, even when the file's contents happen to be identical.
+pub(super) fn eligible_source_paths(
+    source: &PreparedTree,
+    requested: &BTreeSet<TreePath>,
+    others: &[&PreparedTree],
+) -> BTreeSet<TreePath> {
+    let other_inodes = others
+        .iter()
+        .flat_map(|tree| tree.hardlink_sources().values())
+        .map(|version| version.inode_identity())
+        .collect::<BTreeSet<_>>();
+    let mut selected = requested
+        .iter()
+        .filter(|path| {
+            matches!(
+                source.manifest().entries.get(*path),
+                Some(TreeEntry::File { .. } | TreeEntry::Hardlink(_))
+            ) && others
+                .iter()
+                .all(|tree| !tree.manifest().entries.contains_key(*path))
+                && source
+                    .hardlink_sources()
+                    .get(*path)
+                    .is_none_or(|version| !other_inodes.contains(&version.inode_identity()))
+        })
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    exclude_partial_inode_groups(source.manifest(), &mut selected);
+    selected
+}
+
+/// One replaceable, root-relative layer of the original split-link source
+/// snapshot. No independently declared file is part of this layer. The
+/// exact source and its leases survive every projected attempt.
+#[derive(Clone)]
+pub(super) struct LiveSource {
+    source: PreparedTree,
+    pub(super) current: TreeId,
+    metadata: BTreeSet<TreePath>,
+    archives: BTreeSet<TreePath>,
+    roles: ArchiveRoles,
+    metadata_projection: bool,
+    required: BTreeSet<TreePath>,
+    attempted: BTreeSet<TreePath>,
+    replacements: BTreeMap<TreePath, ReferenceReplacement>,
+}
+
+impl LiveSource {
+    pub(super) fn new(
+        source: PreparedTree,
+        metadata: BTreeSet<TreePath>,
+        archives: BTreeSet<TreePath>,
+    ) -> Self {
+        Self {
+            current: source.id(),
+            source,
+            roles: ArchiveRoles::new(!archives.is_empty()),
+            metadata_projection: !metadata.is_empty(),
+            metadata,
+            archives,
+            required: BTreeSet::new(),
+            attempted: BTreeSet::new(),
+            replacements: BTreeMap::new(),
+        }
+    }
+
+    pub(super) const fn request(&self) -> link_inputs::ProjectionRequest {
+        link_inputs::ProjectionRequest {
+            metadata: self.metadata_projection,
+            archives: self.roles.enabled(),
+        }
+    }
+
+    /// Qualify actual linker roles before admitting the next attempt. An
+    /// opaque or independent consumer restores the exact original for the
+    /// remainder of this action. Never install a conflicting second input.
+    pub(super) fn observe(
+        &mut self,
+        captured: &mut link_inputs::CapturedInputs,
+        others: &[&PreparedTree],
+        native: Option<&NativePreparation>,
+    ) -> Result<(PreparedTree, BTreeMap<TreePath, ArchiveInputProjection>)> {
+        self.observe_with(
+            &mut captured.trees,
+            (
+                captured.metadata_projection,
+                captured.archive_projection.as_ref(),
+            ),
+            others,
+            |source, missing| derive_for_native(source, missing, native),
+        )
+    }
+
+    fn observe_with(
+        &mut self,
+        trees: &mut [PreparedTree],
+        (metadata, archives): (bool, Option<&BTreeSet<TreePath>>),
+        others: &[&PreparedTree],
+        derive: impl FnOnce(
+            &PreparedTree,
+            &BTreeSet<TreePath>,
+        ) -> Result<BTreeMap<TreePath, ReferenceReplacement>>,
+    ) -> Result<(PreparedTree, BTreeMap<TreePath, ArchiveInputProjection>)> {
+        self.metadata_projection &= metadata;
+        self.roles.observe(trees, archives);
+        self.required.extend(
+            trees
+                .iter()
+                .flat_map(|tree| tree.manifest().entries.keys().cloned()),
+        );
+        let mut selected = self
+            .roles
+            .selected_from(&self.archives, &self.source, others);
+        for tree in &*trees {
+            exclude_partial_inode_groups(tree.manifest(), &mut selected);
+        }
+        exclude_partial_inode_groups(self.source.manifest(), &mut selected);
+        let missing = selected
+            .difference(&self.attempted)
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        self.replacements.extend(derive(&self.source, &missing)?);
+        self.attempted.extend(missing);
+        let replacements = self
+            .replacements
+            .iter()
+            .filter(|(path, _)| selected.contains(*path))
+            .map(|(path, replacement)| (path.clone(), replacement.clone()))
+            .collect::<BTreeMap<_, _>>();
+        let provenance = replacements
+            .iter()
+            .map(|(path, replacement)| {
+                (
+                    path.clone(),
+                    ArchiveInputProjection {
+                        original: replacement.original,
+                        projected: replacement.projected,
+                    },
+                )
+            })
+            .collect();
+        // Captured packages refer to exact caller bytes; validate them before
+        // suppressing duplicate entries already supplied by the projected
+        // source. Unrelated paths and original bytes remain authoritative.
+        for tree in trees {
+            for (path, replacement) in &replacements {
+                if let Some(entry) = tree.manifest().entries.get(path) {
+                    let entry = match entry {
+                        TreeEntry::Hardlink(target) => tree
+                            .manifest()
+                            .entries
+                            .get(target)
+                            .context("missing captured hardlink target")?,
+                        entry => entry,
+                    };
+                    let original = self
+                        .source
+                        .manifest()
+                        .entries
+                        .get(path)
+                        .context("missing original projected input")?;
+                    let original = match original {
+                        TreeEntry::Hardlink(target) => {
+                            self.source
+                                .manifest()
+                                .entries
+                                .get(target)
+                                .context("missing original hardlink target")?
+                        }
+                        entry => entry,
+                    };
+                    ensure!(
+                        matches!((entry, original), (TreeEntry::File { blob, metadata }, TreeEntry::File { blob: original, metadata: original_metadata }) if *blob == replacement.original && blob == original && metadata.mode & 0o100 == original_metadata.mode & 0o100),
+                        "projected linker input changed after source capture: {path:?}"
+                    );
+                }
+            }
+            if replacements
+                .keys()
+                .any(|path| tree.manifest().entries.contains_key(path))
+            {
+                *tree = tree.select_paths(
+                    tree.manifest()
+                        .entries
+                        .keys()
+                        .filter(|path| !replacements.contains_key(*path))
+                        .cloned(),
+                )?;
+            }
+        }
+        let mut kept = self
+            .source
+            .manifest()
+            .entries
+            .keys()
             .filter(|path| {
-                !self.independent.contains(*path)
-                    && source.manifest().entries.contains_key(*path)
-                    && inputs.iter().enumerate().all(|(index, tree)| {
-                        index == 1 || !tree.manifest().entries.contains_key(*path)
-                    })
+                !self.metadata_projection
+                    || !self.metadata.contains(*path)
+                    || self.required.contains(*path)
             })
             .cloned()
             .collect::<BTreeSet<_>>();
-        // A regular-file class may also have an independent hardlink.
-        // Leave the entire class exact unless every alias has both proofs.
-        let mut blocked = BTreeSet::new();
-        for (path, entry) in &source.manifest().entries {
+        // Keep all aliases together if a metadata path is also an exact
+        // input elsewhere in its inode group.
+        for (path, entry) in &self.source.manifest().entries {
             if let TreeEntry::Hardlink(target) = entry
-                && (!selected.contains(path) || !selected.contains(target))
+                && (kept.contains(path) || kept.contains(target))
             {
-                blocked.insert(target.clone());
+                kept.insert(path.clone());
+                kept.insert(target.clone());
             }
         }
-        selected.retain(|path| match source.manifest().entries.get(path) {
-            Some(TreeEntry::File { .. }) => !blocked.contains(path),
-            Some(TreeEntry::Hardlink(target)) => !blocked.contains(target),
-            _ => false,
-        });
-        selected
+        // A canonical target can precede a later retained alias. Close the
+        // whole class rather than leaving earlier aliases out.
+        for (path, entry) in &self.source.manifest().entries {
+            if let TreeEntry::Hardlink(target) = entry
+                && kept.contains(target)
+            {
+                kept.insert(path.clone());
+            }
+        }
+        let tree = self
+            .source
+            .select_paths(kept)?
+            .replace_file_references(replacements)?;
+        Ok((tree, provenance))
     }
+}
+
+pub(super) fn derive_for_native(
+    source: &PreparedTree,
+    paths: &BTreeSet<TreePath>,
+    native: Option<&NativePreparation>,
+) -> Result<BTreeMap<TreePath, ReferenceReplacement>> {
+    derive(
+        source,
+        paths,
+        |session, originals| {
+            native.map_or_else(
+                || Ok(vec![OwnerProjection::Unavailable; originals.len()]),
+                |native| native.client.project_archive_batch(session, originals),
+            )
+        },
+        |reference| {
+            native
+                .ok_or_else(|| anyhow::anyhow!("missing native archive owner transport"))?
+                .client
+                .reference_provider(reference)
+        },
+    )
 }
 
 struct Pending {
@@ -323,6 +593,69 @@ mod tests {
         }
         roles.observe(&[], None);
         assert!(roles.selected(&compiler, &inputs).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn live_projection_keeps_exact_inputs_for_new_opaque_consumer() -> Result<()> {
+        let session = Ticket([7; 32]);
+        let source = tree(&["lib.rlib", "lib.rmeta"], Some(session))?;
+        let archive = path("lib.rlib")?;
+        let metadata = path("lib.rmeta")?;
+        let archives = BTreeSet::from([archive.clone()]);
+        let mut live = LiveSource::new(
+            source.clone(),
+            BTreeSet::from([metadata.clone()]),
+            archives.clone(),
+        );
+        let mut capture = [tree(&[], None)?, tree(&["lib.rlib", "libnative.a"], None)?];
+        let (projected, provenance) = live.observe_with(
+            &mut capture,
+            (true, Some(&archives)),
+            &[],
+            |source, paths| {
+                derive(
+                    source,
+                    paths,
+                    |owner, originals| {
+                        assert_eq!(owner, session);
+                        assert_eq!(originals, [blob(b"original")]);
+                        Ok(vec![OwnerProjection::Projected(blob(b"projected"))])
+                    },
+                    |_| Ok(retained(session, b"projected")),
+                )
+            },
+        )?;
+        assert_eq!(provenance[&archive].original, blob(b"original"));
+        assert_eq!(provenance[&archive].projected, blob(b"projected"));
+        assert!(
+            matches!(projected.manifest().entries[&archive], TreeEntry::File { blob: id, .. } if id == blob(b"projected"))
+        );
+        assert!(!projected.manifest().entries.contains_key(&metadata));
+        assert!(!capture[1].manifest().entries.contains_key(&archive));
+        assert!(
+            capture[1]
+                .manifest()
+                .entries
+                .contains_key(&path("libnative.a")?)
+        );
+        let mut capture = [tree(&[], None)?, tree(&["lib.rlib"], None)?];
+        let (again, _) =
+            live.observe_with(&mut capture, (true, Some(&archives)), &[], |_, missing| {
+                assert!(missing.is_empty());
+                Ok(BTreeMap::new())
+            })?;
+        assert_eq!(again.id(), projected.id());
+        let mut opaque = [tree(&[], None)?, tree(&["lib.rlib", "lib.rmeta"], None)?];
+        let (exact, provenance) =
+            live.observe_with(&mut opaque, (false, None), &[], |_, missing| {
+                assert!(missing.is_empty());
+                Ok(BTreeMap::new())
+            })?;
+        assert_eq!(exact.id(), source.id());
+        assert!(provenance.is_empty());
+        assert!(opaque[1].manifest().entries.contains_key(&archive));
+        assert!(opaque[1].manifest().entries.contains_key(&metadata));
         Ok(())
     }
 
