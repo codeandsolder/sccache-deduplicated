@@ -2124,7 +2124,7 @@ fn trace_config(
 
 struct TraceCollector {
     endpoint: String,
-    receiver: std::sync::mpsc::Receiver<opentelemetry_proto::tonic::trace::v1::Span>,
+    receiver: std::sync::mpsc::Receiver<Vec<opentelemetry_proto::tonic::trace::v1::Span>>,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -2147,6 +2147,7 @@ impl TraceCollector {
                     let Ok(request) = ExportTraceServiceRequest::decode(body) else {
                         return http::StatusCode::BAD_REQUEST;
                     };
+                    let mut spans = Vec::new();
                     for resource in request.resource_spans {
                         let revision = resource.resource.as_ref().and_then(|resource| {
                             resource.attributes.iter().find(|attr| attr.key == "service.version")
@@ -2159,11 +2160,13 @@ impl TraceCollector {
                         if revision != Some(sccache::BUILD_REVISION) {
                             return http::StatusCode::BAD_REQUEST;
                         }
-                        for span in resource.scope_spans.into_iter().flat_map(|scope| scope.spans) {
-                        if sender.send(span).is_err() {
-                            return http::StatusCode::SERVICE_UNAVAILABLE;
-                        }
-                        }
+                        spans.extend(resource.scope_spans.into_iter().flat_map(|scope| scope.spans));
+                    }
+                    // A complete compilation submission is exported together.
+                    // Do not expose its root while its child spans are still
+                    // in the same HTTP request.
+                    if sender.send(spans).is_err() {
+                        return http::StatusCode::SERVICE_UNAVAILABLE;
                     }
                     http::StatusCode::OK
                 }
@@ -2200,7 +2203,7 @@ impl TraceCollector {
         let start = Instant::now();
         let mut spans = Vec::new();
         while !ready(&spans) {
-            spans.push(
+            spans.extend(
                 self.receiver
                     .recv_timeout(Duration::from_secs(20).saturating_sub(start.elapsed()))
                     .with_context(|| {
@@ -3168,7 +3171,21 @@ fn verify_caller_owned_proof_variants(
                     && trace_attribute(root, "sccache.outcome").as_deref() == Some("failed")
             })
         })?;
-        assert_eq!(traces.iter().any(is_c_preprocessing_launch), attempt == 0);
+        let root = traces
+            .iter()
+            .find(|root| {
+                root.name == "compile"
+                    && root.parent_span_id.is_empty()
+                    && trace_attribute(root, "sccache.outcome").as_deref() == Some("failed")
+            })
+            .context("missing failed compilation trace")?;
+        assert_eq!(
+            traces
+                .iter()
+                .any(|span| span.trace_id == root.trace_id && is_c_preprocessing_launch(span)),
+            attempt == 0,
+            "failed preprocessing launch count"
+        );
         if let Some(previous) = failure.replace((output.status, output.stderr.clone())) {
             assert_eq!(previous, (output.status, output.stderr));
         }
