@@ -89,6 +89,158 @@ fn local_filesystem_policy_and_cross_format_ingest_preserve_logical_content() ->
     Ok(())
 }
 
+fn assert_staged_content(staged: &StagedBlob, expected: &[u8]) -> Result<()> {
+    assert_eq!(staged.reference().id, ContentId::of(expected));
+    let physical = staged.open_file()?;
+    assert_eq!(physical.metadata()?.mode() & 0o777, 0o400);
+    let mut decoded = Vec::new();
+    BlobReader::open(physical, staged.encoding)?.read_to_end(&mut decoded)?;
+    assert_eq!(decoded, expected);
+    Ok(())
+}
+
+#[test]
+fn physical_staging_can_mix_direct_and_buffered_ingestion_without_losing_bytes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = NativeStore::open(dir.path())?;
+    let mut data = b"staged-physical-content".repeat(40_000);
+    let half = data.len() / 2;
+    blake3::Hasher::new().finalize_xof().fill(&mut data[..half]);
+    let mut compressed = Vec::new();
+    let mut source = tempfile::tempfile()?;
+    let reference = blob_codec::encode(data.as_slice(), &mut source, None)?;
+    std::io::Seek::rewind(&mut source)?;
+    source.read_to_end(&mut compressed)?;
+    for (encoding, bytes) in [
+        (BlobEncoding::Raw, data.as_slice()),
+        (BlobEncoding::ZstdChunks, compressed.as_slice()),
+    ] {
+        let mut staging = store.prepare_physical(reference, encoding)?;
+        for (index, batch) in bytes.chunks(109_531).enumerate() {
+            if index % 2 == 0 {
+                staging.feed(batch)?;
+            } else {
+                staging.encode_pending(batch)?;
+                staging.flush_pending()?;
+            }
+        }
+        staging.finish_encoding()?;
+        // A verified codec cannot consume more input or finalize twice.
+        assert!(staging.feed(b"trailing").is_err());
+        assert!(staging.encode_pending(b"trailing").is_err());
+        // Direct finish must still persist the last buffered encoded frame.
+        let staged = staging.finish()?;
+        assert_staged_content(&staged, &data)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_physical_staging_cannot_be_repaired_or_published() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = NativeStore::open(dir.path())?;
+    let reference = BlobRef {
+        id: ContentId::of(b"valid"),
+        size: 5,
+    };
+    for buffered in [false, true] {
+        let mut staging = store.prepare_physical(reference, BlobEncoding::Raw)?;
+        // A malformed input exceeding the declared size must poison either path.
+        let error = if buffered {
+            staging.encode_pending(b"too long")
+        } else {
+            staging.feed(b"too long")
+        };
+        assert!(error.is_err());
+        assert!(staging.feed(b"valid").is_err());
+        assert!(staging.encode_pending(b"valid").is_err());
+        assert!(staging.finish_encoding().is_err());
+        assert!(staging.finish().is_err());
+
+        let mut staging = store.prepare_physical(reference, BlobEncoding::Raw)?;
+        staging.feed(b"wrong")?;
+        assert!(staging.finish_encoding().is_err());
+        assert!(staging.finish().is_err());
+    }
+    assert_eq!(fs::read_dir(dir.path().join("staging"))?.count(), 0);
+    assert_eq!(store.stats()?.blobs, 0);
+    Ok(())
+}
+
+#[test]
+fn destination_write_failure_invalidates_physical_staging() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = NativeStore::open(dir.path())?;
+    let data = vec![3; 512 * 1024];
+    let reference = BlobRef {
+        id: ContentId::of(&data),
+        size: u64::try_from(data.len())?,
+    };
+    for buffered in [false, true] {
+        let mut staging = store.prepare_physical(reference, BlobEncoding::Raw)?;
+        // A read-only descriptor deterministically fails physical writes
+        // without changing filesystem permissions or requiring disk pressure.
+        let writable = Arc::clone(&staging.file);
+        staging.file = Arc::new(File::open(&staging.path)?);
+        if buffered {
+            staging.encode_pending(&data)?;
+            assert!(staging.flush_pending().is_err());
+        } else {
+            assert!(staging.feed(&data).is_err());
+        }
+        staging.file = writable;
+        assert!(staging.finish_encoding().is_err());
+        assert!(staging.finish().is_err());
+    }
+    assert_eq!(fs::read_dir(dir.path().join("staging"))?.count(), 0);
+    Ok(())
+}
+
+#[cfg(feature = "async-io")]
+#[tokio::test]
+async fn physical_staging_requires_verification_before_async_sealing() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = NativeStore::open(dir.path())?;
+    let data = b"asynchronous physical content".repeat(20_000);
+    let reference = BlobRef {
+        id: ContentId::of(&data),
+        size: u64::try_from(data.len())?,
+    };
+    let mut staging = store.prepare_physical(reference, BlobEncoding::Raw)?;
+    staging.encode_pending(&data)?;
+    // Sealing cannot bypass digest verification even if all bytes arrived.
+    assert!(staging.finish_file_async().await.is_err());
+    let mut staging = store.prepare_physical(reference, BlobEncoding::Raw)?;
+    for batch in data.chunks(131_071) {
+        staging.encode_pending(batch)?;
+        staging = staging.flush_pending_async().await?;
+    }
+    staging.finish_encoding()?;
+    let staging = staging.finish_file_async().await?;
+    let staged = staging.finish()?;
+    assert_staged_content(&staged, &data)?;
+    Ok(())
+}
+
+#[cfg(feature = "async-io")]
+#[tokio::test]
+async fn asynchronous_destination_failure_discards_unpublishable_stage() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = NativeStore::open(dir.path())?;
+    let data = vec![3; 512 * 1024];
+    let reference = BlobRef {
+        id: ContentId::of(&data),
+        size: u64::try_from(data.len())?,
+    };
+    let mut staging = store.prepare_physical(reference, BlobEncoding::Raw)?;
+    staging.encode_pending(&data)?;
+    staging.file = Arc::new(File::open(&staging.path)?);
+    assert!(staging.flush_pending_async().await.is_err());
+    assert_eq!(fs::read_dir(dir.path().join("staging"))?.count(), 0);
+    assert_eq!(store.stats()?.blobs, 0);
+    Ok(())
+}
+
 #[test]
 fn heterogeneous_zfs_and_non_zfs_stores_exchange_all_physical_encodings() -> Result<()> {
     use crate::{TreeEntry, TreeManifest, TreeMetadata, TreePath, TreeTimestamp};

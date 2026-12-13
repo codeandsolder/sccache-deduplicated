@@ -5,7 +5,7 @@ use crate::build_runtime::{
     PhysicalStager, StagedBlob, TransferMeter, VerifiedPackage,
 };
 use anyhow::{Context, Result, ensure};
-use std::{future::Future, sync::OnceLock};
+use std::sync::OnceLock;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 /// Process-wide CPU executor. Queued tasks are bounded by admitted requests,
@@ -218,43 +218,12 @@ impl WireSource {
     }
 }
 
-pub(in crate::dist) trait BlobIngress: Send + Sized + 'static {
-    fn requires_codec_pool(&self) -> bool;
-    fn encode_pending(&mut self, bytes: &[u8]) -> Result<()>;
-    fn finish_encoding(&mut self) -> Result<()>;
-    fn flush_pending_async(self) -> impl Future<Output = Result<Self>> + Send;
-    fn finish_file_async(self) -> impl Future<Output = Result<Self>> + Send;
-}
-
-macro_rules! blob_ingress {
-    ($type:ty) => {
-        impl BlobIngress for $type {
-            fn requires_codec_pool(&self) -> bool {
-                <$type>::requires_codec_pool(self)
-            }
-            fn encode_pending(&mut self, bytes: &[u8]) -> Result<()> {
-                <$type>::encode_pending(self, bytes)
-            }
-            fn finish_encoding(&mut self) -> Result<()> {
-                <$type>::finish_encoding(self)
-            }
-            async fn flush_pending_async(self) -> Result<Self> {
-                <$type>::flush_pending_async(self).await
-            }
-            async fn finish_file_async(self) -> Result<Self> {
-                <$type>::finish_file_async(self).await
-            }
-        }
-    };
-}
-blob_ingress!(PhysicalStager);
-
-pub(in crate::dist) async fn receive_blob<T: BlobIngress>(
-    mut upload: T,
+pub(in crate::dist) async fn receive_blob(
+    mut upload: PhysicalStager,
     input: &mut (impl AsyncRead + Unpin + Send),
     mut meter: Option<TransferMeter>,
     read_error: impl Fn(std::io::Error) -> anyhow::Error + Send + Sync,
-) -> Result<T> {
+) -> Result<PhysicalStager> {
     // Batch at the CAS frame size rather than dispatch work for each TLS record.
     let mut buffer = vec![0; 256 * 1024];
     let codec_pool = upload.requires_codec_pool();
