@@ -2,7 +2,7 @@
 //! index. The same alias observation controls both selected extern bindings
 //! and exclusion from the generic source fingerprint.
 
-use super::{ArgData, ArgExtern, Argument, CanonicalRustPaths};
+use super::{ArgAssignment, ArgData, Argument, CanonicalRustPaths};
 use crate::build_runtime::ContentId;
 use crate::util::CompilerKeyHasher;
 use anyhow::{Context, Result, ensure};
@@ -56,7 +56,10 @@ pub(super) fn extern_operands<'a>(
         .collect::<HashMap<_, _>>();
     args.iter()
         .filter_map(|arg| match arg.get_data() {
-            Some(ArgData::Extern(ArgExtern { name, path })) => Some((name, path)),
+            Some(ArgData::Extern(ArgAssignment {
+                key: name,
+                value: path,
+            })) => Some((name, path)),
             _ => None,
         })
         .map(|(name, path)| {

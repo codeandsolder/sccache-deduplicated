@@ -43,7 +43,7 @@ pub(in crate::compiler) fn provenance_roles(spec: &ExecutionSpec) -> FrontendEvi
                     .any(|kind| !matches!(kind, "link" | "metadata" | "dep-info"));
             }
             Some(ArgData::Extern(extern_arg)) => {
-                if let Some(path) = &extern_arg.path
+                if let Some(path) = &extern_arg.value
                     && let Ok(path) = BuildPath::new(cwd.join(path).as_os_str().as_bytes().to_vec())
                 {
                     evidence.externs.insert(path);

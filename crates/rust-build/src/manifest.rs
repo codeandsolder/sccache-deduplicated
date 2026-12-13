@@ -1,8 +1,10 @@
 use crate::{
     TargetSelector,
-    workspace_io::{Reader, lexical_path, relative_path},
+    toml_fields::{optional_string as text, optional_table},
+    workspace_io::{Reader, relative_path},
 };
 use anyhow::{Context, Result, bail, ensure};
+use sccache_build::lexical_path;
 use semver::{Version, VersionReq};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -124,32 +126,11 @@ fn strings(value: Option<&Value>) -> Result<Vec<String>> {
     )
 }
 
-fn text<'a>(table: &'a Table, key: &str) -> Result<Option<&'a str>> {
-    table
-        .get(key)
-        .map(|v| {
-            v.as_str()
-                .with_context(|| format!("{key} must be a string"))
-        })
-        .transpose()
-}
-
 fn boolean(table: &Table, key: &str, default: bool) -> Result<bool> {
     table.get(key).map_or(Ok(default), |v| {
         v.as_bool()
             .with_context(|| format!("{key} must be boolean"))
     })
-}
-
-fn table<'a>(document: &'a Table, key: &str) -> Result<Option<&'a Table>> {
-    document
-        .get(key)
-        .map(|value| {
-            value
-                .as_table()
-                .with_context(|| format!("{key} must be a table"))
-        })
-        .transpose()
 }
 
 fn expand(
@@ -182,7 +163,8 @@ impl Workspace {
     }
 
     fn from_root(reader: &mut Reader, root: PathBuf, document: Table) -> Result<Self> {
-        let ws = table(&document, "workspace")?.context("missing [workspace]")?;
+        let ws = optional_table(document.get("workspace"), "workspace")?
+            .context("missing [workspace]")?;
         let mut members = Vec::new();
         let mut excluded = Vec::new();
         let mut defaults = Vec::new();
@@ -275,11 +257,11 @@ impl Workspace {
                 if path != self.root && candidate.contains_key("workspace") {
                     continue;
                 }
-                let explicit = table(&candidate, "package")?
+                let explicit = optional_table(candidate.get("package"), "package")?
                     .and_then(|p| p.get("workspace"))
                     .and_then(Value::as_str);
                 if let Some(explicit) = explicit
-                    && reader.canonicalize(&lexical_path(&path, Path::new(explicit)))? != self.root
+                    && reader.canonicalize(&lexical_path(&path.join(explicit)))? != self.root
                 {
                     continue;
                 }
@@ -371,7 +353,7 @@ impl WorkspaceLocation {
                 explicit: false,
             });
         }
-        let explicit = table(&local, "package")?
+        let explicit = optional_table(local.get("package"), "package")?
             .and_then(|p| p.get("workspace"))
             .and_then(Value::as_str);
         let root = if let Some(path) = explicit {
@@ -496,7 +478,7 @@ pub fn dependency(
             git_reference = Some((key.to_owned(), value.to_owned()));
         }
     }
-    let path = text(&spec, "path")?.map(|p| lexical_path(base, Path::new(p)));
+    let path = text(&spec, "path")?.map(|p| lexical_path(&base.join(p)));
     let git = text(&spec, "git")?.map(str::to_owned);
     let registry = text(&spec, "registry")?
         .or(text(&spec, "registry-index")?)
@@ -537,7 +519,7 @@ fn dependencies(
         ("build-dependencies", DependencyKind::Build),
         ("dev-dependencies", DependencyKind::Dev),
     ] {
-        if let Some(deps) = table(document, key)? {
+        if let Some(deps) = optional_table(document.get(key), key)? {
             for (alias, value) in deps {
                 out.push(dependency(alias, value, kind, platform, root, workspace)?);
             }
@@ -554,7 +536,7 @@ fn target(
     kind: TargetKind,
 ) -> Result<Target> {
     let name = text(spec, "name")?.unwrap_or(name).to_owned();
-    let source = text(spec, "path")?.map_or(path, |path| lexical_path(root, Path::new(path)));
+    let source = text(spec, "path")?.map_or(path, |path| lexical_path(&root.join(path)));
     // Published dependencies may omit auxiliary test/example sources.
     // Validate source existence when an action is actually requested.
     let declared_types = strings(spec.get("crate-type"))?;
@@ -603,7 +585,7 @@ fn target(
 }
 
 fn lint_arguments(document: &Table, workspace: Option<&Workspace>) -> Result<Vec<String>> {
-    let Some(local) = table(document, "lints")? else {
+    let Some(local) = optional_table(document.get("lints"), "lints")? else {
         return Ok(Vec::new());
     };
     let lints = if boolean(local, "workspace", false)? {
@@ -728,7 +710,7 @@ fn discover_target_kind(
             "duplicate {kind:?} target {name}"
         );
         let source = if let Some(path) = text(spec, "path")? {
-            lexical_path(root, Path::new(path))
+            lexical_path(&root.join(path))
         } else {
             let mut matching = candidates.iter().filter(|(candidate, _)| candidate == name);
             let (_, source) = matching
@@ -777,7 +759,7 @@ fn discover_targets(
     {
         targets.push(target(
             root,
-            table(document, "lib")?.unwrap_or(&empty),
+            optional_table(document.get("lib"), "lib")?.unwrap_or(&empty),
             &name.replace('-', "_"),
             root.join("src/lib.rs"),
             TargetKind::Library,
@@ -810,7 +792,7 @@ fn discover_targets(
     }
     let build = match package.get("build") {
         Some(Value::Boolean(false)) => None,
-        Some(Value::String(path)) => Some(lexical_path(root, Path::new(path))),
+        Some(Value::String(path)) => Some(lexical_path(&root.join(path))),
         Some(Value::Boolean(true)) => Some(root.join("build.rs")),
         None => reader
             .is_file(&root.join("build.rs"))?
@@ -836,7 +818,7 @@ fn inherited_package(
     document: &Table,
     workspace: Option<&Workspace>,
 ) -> Result<Table> {
-    let mut package = table(document, "package")?
+    let mut package = optional_table(document.get("package"), "package")?
         .context("missing [package]")?
         .clone();
     for (key, value) in &mut package {
@@ -866,7 +848,7 @@ fn inherited_package(
             };
             if let Some(inherited) = inherited {
                 *value = Value::String(
-                    relative_path(root, &lexical_path(&workspace.root, &inherited))
+                    relative_path(root, &lexical_path(&workspace.root.join(&inherited)))
                         .into_os_string()
                         .into_string()
                         .map_err(|_| anyhow::anyhow!("non-UTF8 inherited package path"))?,
@@ -993,7 +975,7 @@ impl Manifest {
         let fields = package_fields(reader, &root, &package)?;
         let mut deps = Vec::new();
         dependencies(&document, None, &root, workspace, &mut deps)?;
-        if let Some(platforms) = table(&document, "target")? {
+        if let Some(platforms) = optional_table(document.get("target"), "target")? {
             for (platform, value) in platforms {
                 dependencies(
                     value
@@ -1007,7 +989,7 @@ impl Manifest {
             }
         }
         let mut features = BTreeMap::new();
-        if let Some(values) = table(&document, "features")? {
+        if let Some(values) = optional_table(document.get("features"), "features")? {
             for (name, value) in values {
                 features.insert(name.clone(), strings(Some(value))?);
             }

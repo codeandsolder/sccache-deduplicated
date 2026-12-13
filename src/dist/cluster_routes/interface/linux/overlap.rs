@@ -1,57 +1,20 @@
 //! Learn shared effective service from aligned, uncontaminated endpoint windows.
 //! No wall-clock synchronization, probe payload, or inferred physical topology.
-use crate::build_runtime::wire::{EndpointFlow, EndpointOverlap};
+use crate::build_runtime::{
+    FlowCounters, FlowSample,
+    wire::{EndpointFlow, EndpointOverlap},
+};
 use std::{
     collections::BTreeMap,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 const MAX_FLOWS: usize = 256;
 const MAX_PAIRS: usize = 64;
-const MIN_RATE: u64 = 64 << 10;
-
-#[derive(Default)]
-pub(super) struct Counters {
-    active: AtomicU64,
-    epoch: AtomicU64,
-    bytes: AtomicU64,
-}
-
-impl Counters {
-    pub(super) fn start(&self) {
-        self.active.fetch_add(1, Ordering::Relaxed);
-    }
-    pub(super) fn bytes(&self, bytes: u64) {
-        self.bytes.fetch_add(bytes, Ordering::Relaxed);
-    }
-    pub(super) fn finish(&self) {
-        if self.active.fetch_sub(1, Ordering::Relaxed) == 1 {
-            self.epoch.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-    fn sample(&self) -> Sample {
-        Sample {
-            active: self.active.load(Ordering::Relaxed),
-            epoch: self.epoch.load(Ordering::Relaxed),
-            bytes: self.bytes.load(Ordering::Relaxed),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-struct Sample {
-    active: u64,
-    epoch: u64,
-    bytes: u64,
-}
-
 struct Record {
-    counters: Arc<Counters>,
-    previous: Sample,
+    counters: Arc<FlowCounters>,
+    previous: FlowSample,
     isolated: u64,
     isolated_at: Instant,
     seen: Instant,
@@ -61,7 +24,7 @@ impl Record {
     fn new(now: Instant) -> Self {
         Self {
             counters: Arc::default(),
-            previous: Sample::default(),
+            previous: FlowSample::default(),
             isolated: 0,
             isolated_at: now,
             seen: now,
@@ -70,13 +33,10 @@ impl Record {
 
     fn sample(&mut self, now: Instant, elapsed: Duration) -> Window {
         let current = self.counters.sample();
-        let bytes = current.bytes.wrapping_sub(self.previous.bytes);
-        let rate = super::per_second(bytes, elapsed).min(1_000_000_000_000);
-        let active = current.active != 0 || self.previous.active != 0 || bytes != 0;
-        let sustained = current.active != 0
-            && self.previous.active != 0
-            && current.epoch == self.previous.epoch
-            && rate >= MIN_RATE;
+        let window = current.window(self.previous, elapsed);
+        let active = window.active;
+        let sustained = window.sustained;
+        let rate = window.rate;
         self.previous = current;
         if active {
             self.seen = now;
@@ -117,7 +77,7 @@ pub(super) struct Learner {
 }
 
 impl Learner {
-    pub(super) fn start(&mut self, key: EndpointFlow, now: Instant) -> Option<Arc<Counters>> {
+    pub(super) fn start(&mut self, key: EndpointFlow, now: Instant) -> Option<Arc<FlowCounters>> {
         if self.flows.len() >= MAX_FLOWS && !self.flows.contains_key(&key) {
             return None;
         }
@@ -240,7 +200,7 @@ impl Learner {
         self.flows
             .iter()
             .filter_map(|(&key, record)| {
-                let count = record.counters.active.load(Ordering::Relaxed);
+                let count = record.counters.active_count();
                 (count != 0).then_some((key, count))
             })
             .collect()

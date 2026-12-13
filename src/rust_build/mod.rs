@@ -128,13 +128,11 @@ pub struct RustBuildArgs {
 
 impl RustBuildArgs {
     pub fn profile_name(&self) -> &str {
-        self.profile.as_deref().unwrap_or(if self.release {
-            "release"
-        } else if self.mode == Mode::Test {
-            "test"
-        } else {
-            "dev"
-        })
+        sccache_rust_build::effective_profile(
+            self.profile.as_deref(),
+            self.release,
+            self.mode == Mode::Test,
+        )
     }
 
     fn plan_options(&self) -> Result<PlanOptions> {
@@ -1049,6 +1047,25 @@ pub fn run_if_requested() -> Option<Result<i32>> {
 mod tests {
     use super::*;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    #[test]
+    fn profile_selection_agrees_with_build_planning() -> Result<()> {
+        for (command, switches, expected) in [
+            ("build", &[][..], "dev"),
+            ("test", &[][..], "test"),
+            ("test", &["--release"][..], "release"),
+            ("build", &["--profile", "custom"][..], "custom"),
+        ] {
+            let args = RustBuildArgs::try_parse_from(
+                ["sccache", command]
+                    .into_iter()
+                    .chain(switches.iter().copied()),
+            )?;
+            assert_eq!(args.profile_name(), expected);
+            assert_eq!(args.plan_options()?.profile_name(), expected);
+        }
+        Ok(())
+    }
 
     #[test]
     fn failed_handoff_capture_reclaims_only_its_owned_directory() -> Result<()> {

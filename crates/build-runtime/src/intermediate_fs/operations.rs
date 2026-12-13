@@ -74,6 +74,11 @@ fn attr_time(time: Option<TimeOrNow>) -> Result<Timespec> {
     })
 }
 impl IntermediateState {
+    fn release_handle(&self, handle: FileHandle) -> Result<()> {
+        lock(&self.namespace)?.release(handle);
+        Ok(())
+    }
+
     fn lookup_attr(&self, parent: INodeNo, name: &OsStr) -> Result<FileAttr> {
         let (ino, _, metadata) = self.child(parent, name)?;
         match super::Node::observed_attr(ino, &metadata) {
@@ -175,10 +180,13 @@ impl Filesystem for IntermediateFs {
         }
     }
     fn getattr(&self, _: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
-        match self.node(ino).and_then(|node| node.attr(ino)) {
-            Ok(attr) => reply.attr(&TTL, &attr),
-            Err(error) => reply.error(fs_error(&error)),
-        }
+        crate::fuse_session::reply_attr(
+            reply,
+            TTL,
+            self.node(ino)
+                .and_then(|node| node.attr(ino))
+                .map_err(|error| fs_error(&error)),
+        );
     }
     fn statx(
         &self,
@@ -189,11 +197,13 @@ impl Filesystem for IntermediateFs {
         _: StatxMask,
         reply: ReplyStatx,
     ) {
-        // Preserve the existing metadata contract, including unknown birth time.
-        match self.node(ino).and_then(|node| node.attr(ino)) {
-            Ok(attr) => reply.statx(&TTL, &attr.into()),
-            Err(error) => reply.error(fs_error(&error)),
-        }
+        crate::fuse_session::reply_statx(
+            reply,
+            TTL,
+            self.node(ino)
+                .and_then(|node| node.attr(ino))
+                .map_err(|error| fs_error(&error)),
+        );
     }
     fn setattr(
         &self,
@@ -523,13 +533,7 @@ impl Filesystem for IntermediateFs {
         _: bool,
         reply: ReplyEmpty,
     ) {
-        reply_empty(
-            reply,
-            (|| {
-                lock(&self.namespace)?.release(fh);
-                Ok(())
-            })(),
-        );
+        reply_empty(reply, self.release_handle(fh));
     }
     fn flush(&self, _: &Request, _: INodeNo, _: FileHandle, _: LockOwner, reply: ReplyEmpty) {
         reply.ok();
@@ -589,14 +593,7 @@ impl Filesystem for IntermediateFs {
             Err(error) => reply.error(fs_error(&error)),
         }
     }
-    fn readdir(
-        &self,
-        _: &Request,
-        _: INodeNo,
-        fh: FileHandle,
-        offset: u64,
-        mut reply: ReplyDirectory,
-    ) {
+    fn readdir(&self, _: &Request, _: INodeNo, fh: FileHandle, offset: u64, reply: ReplyDirectory) {
         let entries = match lock(&self.namespace).and_then(|ns| match ns.handles.get(&fh) {
             Some(Handle::Directory { entries, .. }) => Ok(Arc::clone(entries)),
             _ => Err(missing()),
@@ -607,25 +604,13 @@ impl Filesystem for IntermediateFs {
                 return;
             }
         };
-        for (index, (ino, kind, name)) in entries
-            .iter()
-            .enumerate()
-            .skip(usize::try_from(offset).unwrap_or(usize::MAX))
-        {
-            if reply.add(*ino, index as u64 + 1, *kind, name) {
-                break;
-            }
-        }
-        reply.ok();
+        crate::fuse_session::reply_directory(reply, offset, entries.len(), |index| {
+            let (ino, kind, name) = &entries[index];
+            Ok((*ino, *kind, name.as_os_str()))
+        });
     }
     fn releasedir(&self, _: &Request, _: INodeNo, fh: FileHandle, _: OpenFlags, reply: ReplyEmpty) {
-        reply_empty(
-            reply,
-            (|| {
-                lock(&self.namespace)?.release(fh);
-                Ok(())
-            })(),
-        );
+        reply_empty(reply, self.release_handle(fh));
     }
     fn fsyncdir(&self, _: &Request, ino: INodeNo, _: FileHandle, _: bool, reply: ReplyEmpty) {
         reply_empty(

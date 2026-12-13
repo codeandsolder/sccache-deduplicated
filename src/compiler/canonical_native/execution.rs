@@ -102,7 +102,8 @@ impl ExecutionProjection {
         output: &Path,
         logical_cwd: &str,
     ) -> Result<()> {
-        use super::super::canonical_paths::{lexical_path, physical_operand};
+        use super::super::canonical_paths::physical_operand;
+        use crate::build_runtime::lexical_path;
         ensure!(output.is_relative(), "output must be relative");
         let parent = output.parent().context("missing output parent")?;
         let physical =

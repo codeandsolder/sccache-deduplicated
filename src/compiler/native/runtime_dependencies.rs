@@ -3,8 +3,9 @@
 use super::{CompilerPlan, NativePreparation};
 use crate::{
     build_runtime::{
-        BuildPath, ContentId, ExecutionRoot, ExecutionSpec, MappedMetadata, MappedTree,
-        PreparedTree, TreeEntry, TreeLayer, TreeLayerKind, TreeManifest, TreeMetadata, TreePath,
+        BuildPath, ContentId, ExecutionRoot, ExecutionSpec, FileVersion, MappedMetadata,
+        MappedTree, PreparedTree, TreeEntry, TreeLayer, TreeLayerKind, TreeManifest, TreeMetadata,
+        TreePath,
         runtime_receipt::{
             RuntimeReceipt,
             namespace::ManifestNamespace,
@@ -19,7 +20,7 @@ use anyhow::{Context, Result, ensure};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
 
@@ -200,14 +201,14 @@ impl Coordinates<'_> {
                 // Relocated aliases of the same inode are harmless. Distinct
                 // physical trees must not silently shadow one another.
                 ensure!(
-                    *previous == version && *previous_kind == kind,
+                    **previous == version && *previous_kind == kind,
                     "ambiguous caller placement for {path:?}"
                 );
             } else {
                 found = Some(Candidate::Present {
                     physical,
                     kind,
-                    version,
+                    version: Box::new(version),
                 });
             }
         }
@@ -373,31 +374,8 @@ enum Candidate {
     Present {
         physical: PathBuf,
         kind: PathKind,
-        version: FileVersion,
+        version: Box<FileVersion>,
     },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileVersion {
-    device: u64,
-    inode: u64,
-    mode: u32,
-    size: u64,
-    modified: (i64, i64),
-    changed: (i64, i64),
-}
-
-impl From<&fs::Metadata> for FileVersion {
-    fn from(metadata: &fs::Metadata) -> Self {
-        Self {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            mode: metadata.mode(),
-            size: metadata.size(),
-            modified: (metadata.mtime(), metadata.mtime_nsec()),
-            changed: (metadata.ctime(), metadata.ctime_nsec()),
-        }
-    }
 }
 
 /// A caller namespace changed during optimistic capture. Discard the whole

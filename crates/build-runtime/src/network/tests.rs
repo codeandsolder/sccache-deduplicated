@@ -8,20 +8,43 @@ fn worker(port: u16) -> Peer {
 
 fn feed(meter: &mut DirectionMeter, now: Instant, rates: &[(Peer, u64)]) {
     for (&peer, record) in &meter.peers {
-        let mut activity = record.counters.activity.lock().unwrap();
+        let mut activity = record.counters.flow.activity.lock().unwrap();
         let rate = rates
             .iter()
             .find(|(id, _)| *id == peer)
             .map_or(0, |(_, rate)| *rate);
         if rate != 0 {
             activity.active = 1;
-            record.counters.bytes.fetch_add(rate, Ordering::Relaxed);
+            record.counters.flow.bytes(rate);
         } else if activity.active != 0 {
             activity.active = 0;
             activity.idle_epoch += 1;
         }
     }
     meter.sample(now, Duration::from_secs(1), |_| true);
+}
+
+#[test]
+fn idle_gap_between_samples_invalidates_sustained_rate() {
+    let flow = FlowCounters::default();
+    let elapsed = Duration::from_secs(1);
+    flow.start();
+    let previous = flow.sample();
+    flow.bytes(1 << 20);
+    flow.finish();
+    flow.start();
+    flow.bytes(1 << 20);
+    let interrupted = flow.sample();
+    let window = interrupted.window(previous, elapsed);
+    assert_eq!(window.bytes, 2 << 20);
+    assert!(window.active);
+    assert!(!window.sustained);
+    // Overlapping registrations keep the active interval continuous.
+    flow.start();
+    flow.finish();
+    flow.bytes(1 << 20);
+    assert!(flow.sample().window(interrupted, elapsed).sustained);
+    flow.finish();
 }
 
 #[test]
@@ -183,7 +206,7 @@ fn metering_counts_encoded_bytes_and_clears_aborted_remaining() -> io::Result<()
     let send = state.send.peers[&peer].counters.sample();
     let receive = state.receive.peers[&peer].counters.sample();
     drop(state);
-    assert_eq!(send.bytes, 2);
+    assert_eq!(send.flow.bytes, 2);
     assert_eq!(send.completed_logical, 0);
     assert_eq!(receive.completed_wire, 3);
     assert_eq!(receive.completed_logical, 3);
@@ -366,8 +389,8 @@ fn contaminated_meter_windows_do_not_learn_contention() {
     for second in 7..=11 {
         for peer in [a, b] {
             let counters = &meter.peers[&peer].counters;
-            counters.activity.lock().unwrap().active = 1;
-            counters.bytes.fetch_add(50_000_000, Ordering::Relaxed);
+            counters.flow.activity.lock().unwrap().active = 1;
+            counters.flow.bytes(50_000_000);
         }
         meter.sample(
             now + Duration::from_secs(second),

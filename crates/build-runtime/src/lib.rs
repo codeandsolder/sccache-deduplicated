@@ -93,6 +93,8 @@ pub use plan::{
 };
 mod blob_digest;
 mod identity;
+mod lexical_path;
+pub use lexical_path::lexical_path;
 mod result_identity {
     include!(concat!(env!("OUT_DIR"), "/result-identity.rs"));
 }
@@ -108,9 +110,9 @@ mod installation;
 mod network;
 pub mod test_runtime;
 pub use network::{
-    ConcurrentCapacity, Direction, DirectionSnapshot, MeteredReader, NetworkCheckpoint,
-    NetworkMeter, NetworkPath, NetworkSnapshot, Peer, PeerCapacity, SharedCapacity, TransferDemand,
-    TransferMeter, transfer_seconds,
+    ConcurrentCapacity, Direction, DirectionSnapshot, FlowCounters, FlowSample, FlowWindow,
+    MeteredReader, NetworkCheckpoint, NetworkMeter, NetworkPath, NetworkSnapshot, Peer,
+    PeerCapacity, SharedCapacity, TransferDemand, TransferMeter, transfer_seconds,
 };
 mod owner_ranking;
 mod package;
@@ -223,12 +225,12 @@ mod store;
 #[cfg(all(unix, feature = "store"))]
 pub use store::{
     BlobAcquisition, CacheAnalyticsSampler, CacheStats, ComponentAudit, Eviction,
-    EvictionObservation, EvictionTarget, GarbageCollected, NativeIndexAudit, NativeStore,
-    PackageArchiveLease, PackageDecoder, PackageImport, PackageImportLimits, PackagePolicy,
-    PackagePreparation, PackageSlot, PhysicalStager, Published, ResultCatalog, ResultLease,
-    ResultReceipt, SchemaInventory, SpaceReport, SpaceStatus, StageBudget, StageSpaceExhausted,
-    StageSpaceTooLarge, StagedBlob, TreeLease, UploadReservation, VerifiedPackage,
-    decode_package_process,
+    EvictionObservation, EvictionTarget, GarbageCollected, LeasedContent, NativeIndexAudit,
+    NativeStore, PackageArchiveLease, PackageDecoder, PackageImport, PackageImportLimits,
+    PackagePolicy, PackagePreparation, PackageSlot, PhysicalStager, Published, ResultCatalog,
+    ResultLease, ResultReceipt, SchemaInventory, SpaceReport, SpaceStatus, StageBudget,
+    StageSpaceExhausted, StageSpaceTooLarge, StagedBlob, TreeLease, UploadReservation,
+    VerifiedPackage, decode_package_process,
 };
 
 #[cfg(all(target_os = "linux", feature = "mapping"))]

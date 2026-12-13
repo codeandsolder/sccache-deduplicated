@@ -40,7 +40,7 @@ pub(super) fn requires_physical_layout(arguments: &[Argument<ArgData>]) -> bool 
     arguments.iter().any(|arg| match arg.get_data() {
         Some(ArgData::CodeGen(option)) => ["link-arg", "link-args", "llvm-args"]
             .iter()
-            .any(|name| option_is(&option.opt, name)),
+            .any(|name| option_is(&option.key, name)),
         Some(ArgData::Unstable(option)) => [
             "pre-link-arg",
             "pre-link-args",
@@ -57,7 +57,7 @@ pub(super) fn requires_physical_layout(arguments: &[Argument<ArgData>]) -> bool 
             "temps-dir",
         ]
         .iter()
-        .any(|name| option_is(&option.opt, name)),
+        .any(|name| option_is(&option.key, name)),
         _ => false,
     })
 }
@@ -118,7 +118,7 @@ pub(super) fn map_paths(
             *path = map(Role::File, path)?;
         }
         Argument::WithValue(_, ArgData::Extern(extern_arg), _) => {
-            if let Some(path) = &mut extern_arg.path {
+            if let Some(path) = &mut extern_arg.value {
                 *path = map(Role::File, path)?;
             }
         }
@@ -127,7 +127,7 @@ pub(super) fn map_paths(
         }
         Argument::WithValue(_, ArgData::CodeGen(option), _) => {
             if let Some(value) = &mut option.value
-                && codegen_file(&option.opt, value)
+                && codegen_file(&option.key, value)
             {
                 *value = map(Role::File, Path::new(value))?
                     .into_os_string()
@@ -147,7 +147,7 @@ pub(super) fn map_paths(
             }
         }
         Argument::WithValue(_, ArgData::Unstable(option), _)
-            if option_is(&option.opt, "ignore-directory-in-diagnostics-source-blocks") =>
+            if option_is(&option.key, "ignore-directory-in-diagnostics-source-blocks") =>
         {
             if let Some(value) = &mut option.value {
                 let path = Path::new(value);
@@ -219,7 +219,7 @@ pub(super) fn constrain_layout(
     cwd: &Path,
 ) -> bool {
     for argument in arguments {
-        if matches!(argument.get_data(), Some(ArgData::Unstable(option)) if option_is(&option.opt, "remap-cwd-prefix") && option.value.is_some())
+        if matches!(argument.get_data(), Some(ArgData::Unstable(option)) if option_is(&option.key, "remap-cwd-prefix") && option.value.is_some())
             && !paths.constrain_remap_prefix(cwd)
         {
             return false;
@@ -260,7 +260,7 @@ pub(super) fn prepare(
     cwd: &Path,
 ) -> Option<()> {
     for argument in arguments {
-        if matches!(argument.get_data(), Some(ArgData::Unstable(option)) if option_is(&option.opt, "remap-cwd-prefix") && option.value.is_some())
+        if matches!(argument.get_data(), Some(ArgData::Unstable(option)) if option_is(&option.key, "remap-cwd-prefix") && option.value.is_some())
             && !canonical.remap_prefix_is_relocatable(cwd)
         {
             return None;
@@ -278,7 +278,8 @@ fn prepare_path(
     canonical: &CanonicalRustPaths,
     cwd: &Path,
 ) -> Option<PathBuf> {
-    use super::super::canonical_paths::{lexical_path, physical_operand};
+    use super::super::canonical_paths::physical_operand;
+    use crate::build_runtime::lexical_path;
     if role == Role::Prefix {
         return canonical
             .remap_prefix_is_relocatable(path)
@@ -398,8 +399,8 @@ mod tests {
         );
         let mut profile = Argument::WithValue(
             "-C",
-            ArgData::CodeGen(super::super::ArgOption {
-                opt: "profile_use".into(),
+            ArgData::CodeGen(super::super::ArgAssignment {
+                key: "profile_use".into(),
                 value: Some("/work/profile".into()),
             }),
             ArgDisposition::Separated,

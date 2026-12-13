@@ -140,23 +140,6 @@ fn directory_entries(path: &Path) -> io::Result<Vec<OsString>> {
     Ok(entries)
 }
 
-/// Manifest paths are normalized before filesystem resolution, matching the
-/// declaration semantics even if a component preceding `..` is a symlink.
-pub fn lexical_path(base: &Path, path: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut result = PathBuf::new();
-    for component in base.join(path).components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                result.pop();
-            }
-            _ => result.push(component.as_os_str()),
-        }
-    }
-    result
-}
-
 fn glob_entries(root: &Path, pattern: &str) -> Result<Vec<PortablePath>> {
     let root = root.to_str().context("workspace root is not UTF-8")?;
     let pattern = format!("{}/{pattern}", glob::Pattern::escape(root));

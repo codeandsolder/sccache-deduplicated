@@ -1,7 +1,7 @@
 //! Registry identities are independent of their acquisition endpoints.
 //! The lockfile identifies the source; a configured scheduler upstream
 //! provides immutable, checksum-verified archives.
-use crate::LockedPackage;
+use crate::{LockedPackage, toml_fields::optional_string as string};
 use anyhow::{Context, Result, bail, ensure};
 use sccache_build::{PackageCompression, PackageIdentity, PackageOrigin};
 use std::{
@@ -180,16 +180,6 @@ impl Default for Registries {
             aliases: BTreeMap::from([("crates-io".into(), CRATES_IO.into())]),
         }
     }
-}
-
-fn string<'a>(table: &'a Table, key: &str) -> Result<Option<&'a str>> {
-    table
-        .get(key)
-        .map(|v| {
-            v.as_str()
-                .with_context(|| format!("{key} must be a string"))
-        })
-        .transpose()
 }
 
 impl Registries {

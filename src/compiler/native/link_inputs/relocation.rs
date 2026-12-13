@@ -15,9 +15,9 @@ use std::{
 };
 
 use super::{closure::LinkClosure, driver::DriverPlan};
+use crate::build_runtime::lexical_path;
 use crate::compiler::{
     args::{ArgsIter, Argument},
-    canonical_paths::lexical_path,
     clang,
     gcc::{self, ArgData},
     native::link_capture::CapturedInvocation,

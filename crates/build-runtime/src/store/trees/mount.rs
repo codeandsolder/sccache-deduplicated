@@ -285,10 +285,7 @@ impl Filesystem for VirtualFs {
     }
 
     fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
-        match self.attr(ino) {
-            Ok(attr) => reply.attr(&TTL, &attr),
-            Err(_) => reply.error(Errno::ENOENT),
-        }
+        crate::fuse_session::reply_attr(reply, TTL, self.attr(ino).map_err(|_| Errno::ENOENT));
     }
 
     fn statx(
@@ -300,11 +297,7 @@ impl Filesystem for VirtualFs {
         _mask: StatxMask,
         reply: ReplyStatx,
     ) {
-        // A manifest has a normalized modification timestamp, not a birth time.
-        match self.attr(ino) {
-            Ok(attr) => reply.statx(&TTL, &attr.into()),
-            Err(_) => reply.error(Errno::ENOENT),
-        }
+        crate::fuse_session::reply_statx(reply, TTL, self.attr(ino).map_err(|_| Errno::ENOENT));
     }
 
     fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
@@ -320,7 +313,7 @@ impl Filesystem for VirtualFs {
         ino: INodeNo,
         _fh: FileHandle,
         offset: u64,
-        mut reply: ReplyDirectory,
+        reply: ReplyDirectory,
     ) {
         let Some(node) = self.node(ino) else {
             reply.error(Errno::ENOENT);
@@ -330,39 +323,25 @@ impl Filesystem for VirtualFs {
             reply.error(Errno::ENOTDIR);
             return;
         };
-        // Avoid cloning every filename on each directory page.
-        let Ok(offset) = usize::try_from(offset) else {
-            reply.error(Errno::EOVERFLOW);
-            return;
-        };
-        if offset == 0 && reply.add(ino, 1, FileType::Directory, OsStr::new(".")) {
-            reply.ok();
-            return;
-        }
-        if offset <= 1 && reply.add(node.parent, 2, FileType::Directory, OsStr::new("..")) {
-            reply.ok();
-            return;
-        }
-        for (idx, (name, child)) in children.iter().enumerate().skip(offset.saturating_sub(2)) {
-            let child = *child;
-            let kind = match self.node(child).map(|node| &node.kind) {
-                Some(Kind::Directory(_)) => FileType::Directory,
-                Some(Kind::File(_)) => FileType::RegularFile,
-                Some(Kind::Symlink(_)) => FileType::Symlink,
-                None => {
-                    reply.error(Errno::EIO);
-                    return;
+        crate::fuse_session::reply_directory(
+            reply,
+            offset,
+            children.len().saturating_add(2),
+            |index| match index {
+                0 => Ok((ino, FileType::Directory, OsStr::new("."))),
+                1 => Ok((node.parent, FileType::Directory, OsStr::new(".."))),
+                _ => {
+                    let (name, child) = &children[index - 2];
+                    let kind = match self.node(*child).map(|node| &node.kind) {
+                        Some(Kind::Directory(_)) => FileType::Directory,
+                        Some(Kind::File(_)) => FileType::RegularFile,
+                        Some(Kind::Symlink(_)) => FileType::Symlink,
+                        None => return Err(Errno::EIO),
+                    };
+                    Ok((*child, kind, name.as_os_str()))
                 }
-            };
-            let Some(cookie) = idx.checked_add(3).and_then(|i| u64::try_from(i).ok()) else {
-                reply.error(Errno::EOVERFLOW);
-                return;
-            };
-            if reply.add(child, cookie, kind, name) {
-                break;
-            }
-        }
-        reply.ok();
+            },
+        );
     }
 
     fn open(

@@ -57,6 +57,18 @@ impl Default for PlanOptions {
     }
 }
 
+/// Resolve an explicit profile before the release and test defaults.
+#[must_use = "use the resolved profile name"]
+pub fn effective_profile(explicit: Option<&str>, release: bool, test: bool) -> &str {
+    explicit.unwrap_or(if release {
+        "release"
+    } else if test {
+        "test"
+    } else {
+        "dev"
+    })
+}
+
 impl PlanOptions {
     /// Test whether an independent build policy was selected.
     #[must_use = "use the selected build policy"]
@@ -67,15 +79,11 @@ impl PlanOptions {
     /// Return the effective named compilation profile.
     #[must_use = "use the resolved profile name"]
     pub fn profile_name(&self) -> &str {
-        self.profile.as_deref().unwrap_or_else(|| {
-            if self.has(PlanFlag::Release) {
-                "release"
-            } else if self.mode == BuildMode::Test {
-                "test"
-            } else {
-                "dev"
-            }
-        })
+        effective_profile(
+            self.profile.as_deref(),
+            self.has(PlanFlag::Release),
+            self.mode == BuildMode::Test,
+        )
     }
 
     /// Test whether the requested build mode and target selectors include a target.

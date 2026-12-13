@@ -39,6 +39,28 @@ pub const BASE64_URL_SAFE_ENGINE: base64::engine::GeneralPurpose =
 
 pub const HASH_BUFFER_SIZE: usize = 128 * 1024;
 
+/// Check the worker-name contract shared by registration and activity ingestion.
+///
+/// # Errors
+/// The name is empty, exceeds the wire limit, or contains unsupported characters.
+pub fn validate_worker_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        anyhow::bail!("distributed worker name must not be empty")
+    }
+    if name.len() > 253 {
+        anyhow::bail!("distributed worker name must be at most 253 bytes")
+    }
+    if !name
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+    {
+        anyhow::bail!(
+            "distributed worker name may contain only ASCII letters, digits, '.', '-' and '_'"
+        )
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 static PROCESS_UMASK: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
 
@@ -1724,6 +1746,16 @@ mod tests {
     use super::{CompilerKeyHasher, OsStrExt, TimeMacroFinder, resolve_compiler_avoiding_wrapper};
     use std::ffi::{OsStr, OsString};
     use std::path::Path;
+
+    #[test]
+    fn worker_names_reject_invalid_wire_identifiers() {
+        for valid in ["worker-a", "node_01.example", "A", &"x".repeat(253)] {
+            assert!(super::validate_worker_name(valid).is_ok());
+        }
+        for invalid in ["", "worker name", "worker/one", "ł", &"x".repeat(254)] {
+            assert!(super::validate_worker_name(invalid).is_err());
+        }
+    }
 
     #[tokio::test]
     async fn compiler_stdin_delivery_preserves_exit_diagnostics_and_reaps_child()

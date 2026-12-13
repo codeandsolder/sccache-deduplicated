@@ -210,7 +210,7 @@ pub(super) fn crate_type(value: &str) -> &str {
 }
 
 fn canonical_peer(value: &str) -> String {
-    if super::activity::valid_worker_name(value) {
+    if crate::util::validate_worker_name(value).is_ok() {
         value.to_owned()
     } else {
         OTHER.to_owned()

@@ -1182,6 +1182,65 @@ pub(super) enum LinkFileState {
     Shadowed,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputPresence {
+    Physical,
+    Generated,
+    Shadowed,
+    Missing,
+}
+
+impl InputPresence {
+    fn observe(
+        path: &Path,
+        file_state: &dyn Fn(&Path) -> Result<LinkFileState>,
+        physical: &dyn Fn(&Path) -> Result<PathBuf>,
+    ) -> Result<Self> {
+        match file_state(path)? {
+            LinkFileState::Generated => return Ok(Self::Generated),
+            LinkFileState::Shadowed => return Ok(Self::Shadowed),
+            LinkFileState::Caller => {}
+        }
+        match fs::metadata(physical(path)?) {
+            Ok(metadata) if metadata.is_file() => Ok(Self::Physical),
+            Ok(_) => Ok(Self::Missing),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(Self::Missing)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    const fn exists(self) -> bool {
+        matches!(self, Self::Physical | Self::Generated)
+    }
+}
+
+impl LinkClosure {
+    fn record_input(
+        &mut self,
+        path: &Path,
+        required: bool,
+        file_state: &dyn Fn(&Path) -> Result<LinkFileState>,
+        physical: &dyn Fn(&Path) -> Result<PathBuf>,
+    ) -> Result<InputPresence> {
+        let presence = InputPresence::observe(path, file_state, physical)?;
+        match presence {
+            InputPresence::Physical => {
+                self.files.insert(path.to_owned());
+            }
+            InputPresence::Missing => ensure!(!required, "missing linker input {}", path.display()),
+            InputPresence::Generated | InputPresence::Shadowed => {}
+        }
+        Ok(presence)
+    }
+}
+
 // Preserve the recursive linker's depth-first ordering without putting an
 // untrusted number of archives, scripts or search continuations on the Rust
 // call stack. Search candidates are frozen when that search begins.
@@ -1691,23 +1750,7 @@ impl Resolver<'_> {
     }
 
     fn exists(&self, path: &Path) -> Result<bool> {
-        match (self.file_state)(path)? {
-            LinkFileState::Generated => return Ok(true),
-            LinkFileState::Shadowed => return Ok(false),
-            LinkFileState::Caller => {}
-        }
-        match fs::metadata((self.physical)(path)?) {
-            Ok(metadata) => Ok(metadata.is_file()),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                Ok(false)
-            }
-            Err(error) => Err(error.into()),
-        }
+        Ok(InputPresence::observe(path, self.file_state, self.physical)?.exists())
     }
 
     fn find(&self, path: &Path, script: Option<&Path>) -> Result<Option<PathBuf>> {
@@ -2132,19 +2175,12 @@ impl Resolver<'_> {
     }
 
     fn record(&mut self, path: &Path) -> Result<bool> {
-        if (self.file_state)(path)? != LinkFileState::Caller {
-            return Ok(false);
-        }
-        if !self.exists(path)? {
-            ensure!(
-                self.configuration.missing == MissingInputPolicy::Observed,
-                "missing linker input {}",
-                path.display()
-            );
-            return Ok(false);
-        }
-        self.closure.files.insert(path.to_owned());
-        Ok(true)
+        Ok(self.closure.record_input(
+            path,
+            self.configuration.missing != MissingInputPolicy::Observed,
+            self.file_state,
+            self.physical,
+        )? == InputPresence::Physical)
     }
 
     fn record_opaque(&mut self, path: &Path) -> Result<()> {

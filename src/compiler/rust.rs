@@ -18,8 +18,8 @@ use super::rust_query::RustQuery;
 use crate::build_runtime::ContentId;
 use crate::compiler::FileObjectSource;
 use crate::compiler::args::{
-    ArgDisposition, ArgInfo, ArgParseError, ArgParseResult, ArgToStringResult, ArgsIter, Argument,
-    FromArg, IntoArg, NormalizedDisposition, PathTransformerFn, split_os_string_arg,
+    ArgAssignment, ArgDisposition, ArgInfo, ArgParseError, ArgParseResult, ArgToStringResult,
+    ArgsIter, Argument, FromArg, IntoArg, NormalizedDisposition, PathTransformerFn,
 };
 use crate::compiler::canonical_paths::CanonicalRustPaths;
 use crate::compiler::{
@@ -993,7 +993,9 @@ impl ParsedArguments {
                 .iter()
                 .filter(|argument| match argument.get_data() {
                     Some(Target(_) | Sysroot(_)) => true,
-                    Some(Unstable(ArgOption { opt, .. })) => option_is(opt, "unstable-options"),
+                    Some(Unstable(ArgAssignment { key: opt, .. })) => {
+                        option_is(opt, "unstable-options")
+                    }
                     _ => false,
                 })
                 .flat_map(|argument| argument.iter_os_strings()),
@@ -1453,7 +1455,9 @@ fn native_coverage_enabled(arguments: &[Argument<ArgData>]) -> bool {
         .iter()
         .rev()
         .find_map(|arg| match arg.get_data() {
-            Some(CodeGen(ArgOption { opt, value })) if option_is(opt, "instrument-coverage") => {
+            Some(CodeGen(ArgAssignment { key: opt, value }))
+                if option_is(opt, "instrument-coverage") =>
+            {
                 Some(super::rust_key_arguments::coverage_enabled(
                     value.as_deref(),
                 ))
@@ -1465,7 +1469,7 @@ fn native_coverage_enabled(arguments: &[Argument<ArgData>]) -> bool {
 
 fn explicit_cwd_remap(arguments: &[Argument<ArgData>]) -> Option<&str> {
     arguments.iter().rev().find_map(|arg| match arg.get_data() {
-        Some(Unstable(ArgOption { opt, value })) if option_is(opt, "remap-cwd-prefix") => {
+        Some(Unstable(ArgAssignment { key: opt, value })) if option_is(opt, "remap-cwd-prefix") => {
             value.as_deref()
         }
         _ => None,
@@ -1649,10 +1653,10 @@ enum NativeCpuField {
 }
 
 impl NativeCpuField {
-    fn option(self, data: &ArgData) -> Option<&ArgOption> {
+    fn option(self, data: &ArgData) -> Option<&ArgAssignment<String>> {
         match (self, data) {
-            (Self::Target, CodeGen(option)) if option_is(&option.opt, "target-cpu") => Some(option),
-            (Self::Tune, Unstable(option)) if option_is(&option.opt, "tune-cpu") => Some(option),
+            (Self::Target, CodeGen(option)) if option_is(&option.key, "target-cpu") => Some(option),
+            (Self::Tune, Unstable(option)) if option_is(&option.key, "tune-cpu") => Some(option),
             _ => None,
         }
     }
@@ -1798,7 +1802,7 @@ fn rewrite_native_target_cpu(
     let first_user_target_feature = arguments.iter().position(|arg| {
         matches!(
             arg.get_data(),
-            Some(CodeGen(ArgOption { opt, .. })) if option_is(opt, "target-feature")
+            Some(CodeGen(ArgAssignment { key: opt, .. })) if option_is(opt, "target-feature")
         )
     });
     let last_rewritten_cpu = NativeCpuField::Target.rewrite(arguments, baseline_cpu);
@@ -1814,8 +1818,8 @@ fn rewrite_native_target_cpu(
             insert_at,
             Argument::WithValue(
                 "-C",
-                CodeGen(ArgOption {
-                    opt: "target-feature".to_owned(),
+                CodeGen(ArgAssignment {
+                    key: "target-feature".to_owned(),
                     value: Some(feature_delta.to_owned()),
                 }),
                 ArgDisposition::Separated,
@@ -1861,7 +1865,7 @@ fn normalize_native_delivery_arguments(arguments: &mut Vec<Argument<ArgData>>) -
             *value = flags.join(",");
             !value.is_empty()
         }
-        Argument::WithValue(_, Unstable(ArgOption { opt, .. }), _) => {
+        Argument::WithValue(_, Unstable(ArgAssignment { key: opt, .. }), _) => {
             !option_is(opt, "dep-info-omit-d-target")
         }
         _ => true,
@@ -1917,7 +1921,7 @@ fn execution_parallelism_argument(argument: &Argument<ArgData>) -> bool {
                 .and_then(|value| value.parse::<usize>().ok())
                 .is_some()
         }
-        Some(Unstable(ArgOption { opt, value })) if option_is(opt, "threads") => value
+        Some(Unstable(ArgAssignment { key: opt, value })) if option_is(opt, "threads") => value
             .as_deref()
             .and_then(|value| value.parse::<usize>().ok())
             .is_some(),
@@ -1930,7 +1934,7 @@ fn omit_dep_info_target(arguments: &[Argument<ArgData>]) -> bool {
         .iter()
         .rev()
         .find_map(|argument| match argument.get_data() {
-            Some(Unstable(ArgOption { opt, value }))
+            Some(Unstable(ArgAssignment { key: opt, value }))
                 if option_is(opt, "dep-info-omit-d-target") =>
             {
                 Some(!matches!(
@@ -2508,16 +2512,6 @@ impl RustupProxy {
     }
 }
 
-macro_rules! make_os_string {
-    ($( $v:expr ),*) => {{
-        let mut s = OsString::new();
-        $(
-            s.push($v);
-        )*
-        s
-    }};
-}
-
 #[derive(Clone, Debug, PartialEq)]
 struct ArgCrateTypes {
     rlib: bool,
@@ -2580,122 +2574,40 @@ impl IntoArg for ArgCrateTypes {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct ArgLinkLibrary {
-    kind: Option<String>,
-    name: String,
-}
-impl FromArg for ArgLinkLibrary {
-    fn process(arg: OsString) -> ArgParseResult<Self> {
-        let (kind, name) = match split_os_string_arg(arg, "=")? {
-            (kind, Some(name)) => (Some(kind), name),
-            (name, None) => (None, name),
-        };
-        Ok(Self { kind, name })
-    }
-}
-impl IntoArg for ArgLinkLibrary {
-    fn into_arg_os_string(self) -> OsString {
-        let Self { kind, name } = self;
-        if let Some(kind) = kind {
-            make_os_string!(kind, "=", name)
-        } else {
-            make_os_string!(name)
-        }
-    }
-    fn into_arg_string(self, _transformer: PathTransformerFn<'_>) -> ArgToStringResult {
-        let Self { kind, name } = self;
-        if let Some(kind) = kind {
-            Ok(format!("{kind}={name}"))
-        } else {
-            Ok(name)
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
 struct ArgLinkPath {
     kind: String,
     path: PathBuf,
 }
+
 impl FromArg for ArgLinkPath {
     fn process(arg: OsString) -> ArgParseResult<Self> {
-        let (kind, path) = match split_os_string_arg(arg, "=")? {
-            (kind, Some(path)) => (kind, path),
-            // If no kind is specified, the path is used to search for all kinds
-            (path, None) => ("all".to_owned(), path),
-        };
-        Ok(Self {
-            kind,
-            path: path.into(),
+        let ArgAssignment { key, value } = ArgAssignment::<PathBuf>::process(arg)?;
+        Ok(match value {
+            Some(path) => Self { kind: key, path },
+            // Without a kind rustc searches all library kinds.
+            None => Self {
+                kind: "all".to_owned(),
+                path: PathBuf::from(key),
+            },
         })
     }
 }
+
 impl IntoArg for ArgLinkPath {
     fn into_arg_os_string(self) -> OsString {
-        let Self { kind, path } = self;
-        make_os_string!(kind, "=", path)
+        ArgAssignment {
+            key: self.kind,
+            value: Some(self.path),
+        }
+        .into_arg_os_string()
     }
-    fn into_arg_string(self, transformer: PathTransformerFn<'_>) -> ArgToStringResult {
-        let Self { kind, path } = self;
-        Ok(format!("{kind}={}", path.into_arg_string(transformer)?))
-    }
-}
 
-#[derive(Clone, Debug, PartialEq)]
-struct ArgOption {
-    opt: String,
-    value: Option<String>,
-}
-impl FromArg for ArgOption {
-    fn process(arg: OsString) -> ArgParseResult<Self> {
-        let (opt, value) = split_os_string_arg(arg, "=")?;
-        Ok(Self { opt, value })
-    }
-}
-impl IntoArg for ArgOption {
-    fn into_arg_os_string(self) -> OsString {
-        let Self { opt, value } = self;
-        if let Some(value) = value {
-            make_os_string!(opt, "=", value)
-        } else {
-            make_os_string!(opt)
-        }
-    }
-    fn into_arg_string(self, _transformer: PathTransformerFn<'_>) -> ArgToStringResult {
-        self.into_arg_os_string()
-            .into_string()
-            .map_err(super::args::ArgToStringError::InvalidUnicode)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct ArgExtern {
-    name: String,
-    path: Option<PathBuf>,
-}
-impl FromArg for ArgExtern {
-    fn process(arg: OsString) -> ArgParseResult<Self> {
-        let (name, path) = split_os_string_arg(arg, "=")?;
-        Ok(Self {
-            name,
-            path: path.map(PathBuf::from),
-        })
-    }
-}
-impl IntoArg for ArgExtern {
-    fn into_arg_os_string(self) -> OsString {
-        let Self { name, path } = self;
-        match path {
-            Some(path) => make_os_string!(name, "=", path),
-            None => name.into(),
-        }
-    }
     fn into_arg_string(self, transformer: PathTransformerFn<'_>) -> ArgToStringResult {
-        let Self { name, path } = self;
-        match path {
-            Some(path) => Ok(format!("{name}={}", path.into_arg_string(transformer)?)),
-            None => Ok(name),
+        ArgAssignment {
+            key: self.kind,
+            value: Some(self.path),
         }
+        .into_arg_string(transformer)
     }
 }
 
@@ -2739,19 +2651,19 @@ ArgData! {
     ClippyMetadata(PathBuf),
     NotCompilationFlag,
     NotCompilation(OsString),
-    LinkLibrary(ArgLinkLibrary),
+    LinkLibrary(ArgAssignment<String>),
     LinkPath(ArgLinkPath),
     Emit(String),
-    Extern(ArgExtern),
+    Extern(ArgAssignment<PathBuf>),
     Color(String),
     Json(String),
     CrateName(String),
     CrateType(ArgCrateTypes),
     OutDir(PathBuf),
-    CodeGen(ArgOption),
+    CodeGen(ArgAssignment<String>),
     PassThrough(OsString),
     Target(ArgTarget),
-    Unstable(ArgOption),
+    Unstable(ArgAssignment<String>),
 }
 
 use self::ArgData::{
@@ -2772,7 +2684,12 @@ static ARGS: &[ArgInfo<ArgData>] = &[
     take_arg!("--cap-lints", OsString, CanBeSeparated(b'='), PassThrough),
     take_arg!("--cfg", OsString, CanBeSeparated(b'='), PassThrough),
     take_arg!("--check-cfg", OsString, CanBeSeparated(b'='), PassThrough),
-    take_arg!("--codegen", ArgOption, CanBeSeparated(b'='), CodeGen),
+    take_arg!(
+        "--codegen",
+        ArgAssignment<String>,
+        CanBeSeparated(b'='),
+        CodeGen
+    ),
     take_arg!("--color", String, CanBeSeparated(b'='), Color),
     take_arg!("--crate-name", String, CanBeSeparated(b'='), CrateName),
     take_arg!(
@@ -2797,7 +2714,12 @@ static ARGS: &[ArgInfo<ArgData>] = &[
         PassThrough
     ),
     take_arg!("--explain", OsString, CanBeSeparated(b'='), NotCompilation),
-    take_arg!("--extern", ArgExtern, CanBeSeparated(b'='), Extern),
+    take_arg!(
+        "--extern",
+        ArgAssignment<PathBuf>,
+        CanBeSeparated(b'='),
+        Extern
+    ),
     take_arg!("--forbid", OsString, CanBeSeparated(b'='), PassThrough),
     take_arg!("--force-warn", OsString, CanBeSeparated(b'='), PassThrough),
     flag!("--help", NotCompilationFlag),
@@ -2843,17 +2765,17 @@ static ARGS: &[ArgInfo<ArgData>] = &[
     flag!("--version", NotCompilationFlag),
     take_arg!("--warn", OsString, CanBeSeparated(b'='), PassThrough),
     take_arg!("-A", OsString, CanBeSeparated, PassThrough),
-    take_arg!("-C", ArgOption, CanBeSeparated, CodeGen),
+    take_arg!("-C", ArgAssignment<String>, CanBeSeparated, CodeGen),
     take_arg!("-D", OsString, CanBeSeparated, PassThrough),
     take_arg!("-F", OsString, CanBeSeparated, PassThrough),
     take_arg!("-L", ArgLinkPath, CanBeSeparated, LinkPath),
     flag!("-V", NotCompilationFlag),
     flag!("-Vv", NotCompilationFlag),
     take_arg!("-W", OsString, CanBeSeparated, PassThrough),
-    take_arg!("-Z", ArgOption, CanBeSeparated, Unstable),
+    take_arg!("-Z", ArgAssignment<String>, CanBeSeparated, Unstable),
     flag!("-h", NotCompilationFlag),
     take_arg!("-j", OsString, CanBeSeparated, PassThrough),
-    take_arg!("-l", ArgLinkLibrary, CanBeSeparated, LinkLibrary),
+    take_arg!("-l", ArgAssignment<String>, CanBeSeparated, LinkLibrary),
     take_arg!("-o", PathBuf, CanBeSeparated, OutputFile),
     flag!("-vV", NotCompilationFlag),
 ];
@@ -2954,9 +2876,10 @@ fn parse_arguments(
             Some(NotCompilationFlag | NotCompilation(_)) => {
                 return CompilerArguments::NotCompilation;
             }
-            Some(LinkLibrary(ArgLinkLibrary { kind, name })) => {
-                native_libraries.push(kind.as_deref(), name);
-            }
+            Some(LinkLibrary(ArgAssignment { key, value })) => match value {
+                Some(name) => native_libraries.push(Some(key), name),
+                None => native_libraries.push(None, key),
+            },
             Some(LinkPath(ArgLinkPath { kind, path })) => {
                 // "crate" is not typically necessary as cargo will normally
                 // emit explicit --extern arguments
@@ -2990,11 +2913,11 @@ fn parse_arguments(
             Some(CrateName(value)) => crate_name = Some(value.clone()),
             Some(OutDir(value)) => output_dir = Some(value.clone()),
             Some(OutputFile(value)) => output_file = Some(value.clone()),
-            Some(Extern(ArgExtern {
-                path: Some(path), ..
+            Some(Extern(ArgAssignment {
+                value: Some(path), ..
             })) => externs.push(path.clone()),
-            Some(Extern(ArgExtern { path: None, .. })) => {}
-            Some(CodeGen(ArgOption { opt, value })) => {
+            Some(Extern(ArgAssignment { value: None, .. })) => {}
+            Some(CodeGen(ArgAssignment { key: opt, value })) => {
                 match (opt.replace('_', "-").as_str(), value) {
                     ("extra-filename", Some(value)) => extra_filename = Some(value.to_owned()),
                     ("extra-filename", None) => cannot_cache!("extra-filename"),
@@ -3014,7 +2937,7 @@ fn parse_arguments(
                     (_, _) => (),
                 }
             }
-            Some(Unstable(ArgOption { opt, value })) => match value.as_deref() {
+            Some(Unstable(ArgAssignment { key: opt, value })) => match value.as_deref() {
                 value if option_is(opt, "packed-bundled-libs") => {
                     native_libraries.packed = !matches!(value, Some("n" | "no" | "off" | "false"));
                 }
@@ -3278,7 +3201,7 @@ fn parse_arguments(
 fn native_link_only_argument(argument: &Argument<ArgData>) -> bool {
     matches!(
         argument.get_data(),
-        Some(CodeGen(ArgOption { opt, .. }))
+        Some(CodeGen(ArgAssignment { key: opt, .. }))
             if matches!(opt.as_str(), "link-arg" | "link-args" | "link_arg" | "link_args")
     )
 }
@@ -3308,8 +3231,8 @@ pub(super) fn native_link_discovery(args: &[OsString]) -> Result<NativeLinkDisco
             Some(Target(target)) => discovery.target = Some(target.clone().into_arg_os_string()),
             Some(Sysroot(path)) => discovery.sysroot = Some(path.clone()),
             Some(CrateName(name)) => discovery.crate_name = Some(name.clone()),
-            Some(CodeGen(ArgOption {
-                opt,
+            Some(CodeGen(ArgAssignment {
+                key: opt,
                 value: Some(value),
             })) => match opt.as_str() {
                 "linker" => discovery.linker = Some(value.into()),
@@ -3438,7 +3361,7 @@ pub(super) fn native_link_stage_input(
             }
             _ => match argument.get_data() {
                 Some(Unstable(option))
-                    if option_is(&option.opt, "no-link") || option_is(&option.opt, "link-only") =>
+                    if option_is(&option.key, "no-link") || option_is(&option.key, "link-only") =>
                 {
                     bail!("Rust invocation already specifies a link stage");
                 }
@@ -3635,7 +3558,7 @@ where
         crate::server::activity::compiler_details(&self.version, &self.host, &target);
         let named_target = if explicit_target.is_none() && target != self.host {
             let unstable_options = effective_arguments.iter().any(|arg| {
-                matches!(arg.get_data(), Some(Unstable(ArgOption { opt, .. })) if opt == "unstable-options")
+                matches!(arg.get_data(), Some(Unstable(ArgAssignment { key: opt, .. })) if opt == "unstable-options")
             });
             super::rust_target::TargetQuery {
                 creator,
@@ -3674,7 +3597,7 @@ where
                     .iter()
                     .rev()
                     .find_map(|argument| match argument.get_data() {
-                        Some(CodeGen(ArgOption { opt, value })) if opt == "dlltool" => {
+                        Some(CodeGen(ArgAssignment { key: opt, value })) if opt == "dlltool" => {
                             value.as_deref()
                         }
                         _ => None,
@@ -4017,7 +3940,7 @@ where
         // Arbitrary codegen backends can inspect explicit operands after
         // the dependency probe. Keep the opaque extension contract for them.
         let custom_backend = effective_arguments.iter().any(|arg| {
-            matches!(arg.get_data(), Some(Unstable(ArgOption { opt, .. })) if option_is(opt, "codegen-backend"))
+            matches!(arg.get_data(), Some(Unstable(ArgAssignment { key: opt, .. })) if option_is(opt, "codegen-backend"))
         });
         let known_opaque = has_dynamic_extern || custom_backend;
         let needs_native_libraries = self.parsed_args.emit.contains("link")
@@ -5425,10 +5348,10 @@ where
             for argument in &self.parsed_args.arguments {
                 let value = match argument.get_data() {
                     Some(
-                        CodeGen(ArgOption {
+                        CodeGen(ArgAssignment {
                             value: Some(value), ..
                         })
-                        | Unstable(ArgOption {
+                        | Unstable(ArgAssignment {
                             value: Some(value), ..
                         }),
                     ) => Some(PathBuf::from(value)),
@@ -7307,8 +7230,8 @@ mod test {
     fn test_rewrite_native_target_cpu() {
         let mut args = vec![Argument::WithValue(
             "-C",
-            CodeGen(ArgOption {
-                opt: "target-cpu".into(),
+            CodeGen(ArgAssignment {
+                key: "target-cpu".into(),
                 value: Some("native".into()),
             }),
             ArgDisposition::Separated,
@@ -7334,8 +7257,8 @@ mod test {
         let target_feature = |value: &str| {
             Argument::WithValue(
                 "-C",
-                CodeGen(ArgOption {
-                    opt: "target-feature".into(),
+                CodeGen(ArgAssignment {
+                    key: "target-feature".into(),
                     value: Some(value.into()),
                 }),
                 ArgDisposition::Separated,
@@ -7344,8 +7267,8 @@ mod test {
         let target_cpu_native = || {
             Argument::WithValue(
                 "-C",
-                CodeGen(ArgOption {
-                    opt: "target-cpu".into(),
+                CodeGen(ArgAssignment {
+                    key: "target-cpu".into(),
                     value: Some("native".into()),
                 }),
                 ArgDisposition::Separated,
@@ -7360,7 +7283,9 @@ mod test {
             let features = args
                 .iter()
                 .filter_map(|arg| match arg.get_data() {
-                    Some(CodeGen(ArgOption { opt, value })) if option_is(opt, "target-feature") => {
+                    Some(CodeGen(ArgAssignment { key: opt, value }))
+                        if option_is(opt, "target-feature") =>
+                    {
                         value.clone()
                     }
                     _ => None,
@@ -7374,8 +7299,8 @@ mod test {
     fn test_native_tune_requested() {
         let args = vec![Argument::WithValue(
             "-Z",
-            Unstable(ArgOption {
-                opt: "tune-cpu".into(),
+            Unstable(ArgAssignment {
+                key: "tune-cpu".into(),
                 value: Some("native".into()),
             }),
             ArgDisposition::Separated,
@@ -7389,8 +7314,8 @@ mod test {
         let codegen = |value: &str| {
             Argument::WithValue(
                 "-C",
-                CodeGen(ArgOption {
-                    opt: "target-cpu".into(),
+                CodeGen(ArgAssignment {
+                    key: "target-cpu".into(),
                     value: Some(value.into()),
                 }),
                 ArgDisposition::Separated,
@@ -7402,8 +7327,8 @@ mod test {
         let tune = |value: &str| {
             Argument::WithValue(
                 "-Z",
-                Unstable(ArgOption {
-                    opt: "tune-cpu".into(),
+                Unstable(ArgAssignment {
+                    key: "tune-cpu".into(),
                     value: Some(value.into()),
                 }),
                 ArgDisposition::Separated,
@@ -8164,7 +8089,7 @@ LLVM version: 15.0.2
             assert_eq!(incremental.incremental, IncrementalMode::WorkerPrivate);
             assert!(incremental.arguments.iter().all(|arg| !matches!(
                 arg.get_data(),
-                Some(CodeGen(ArgOption { opt, .. })) if opt == "incremental"
+                Some(CodeGen(ArgAssignment { key: opt, .. })) if opt == "incremental"
             )));
         } else {
             assert!(matches!(parsed, CompilerArguments::CannotCache(..)));
@@ -8196,7 +8121,9 @@ LLVM version: 15.0.2
         let features = args
             .iter()
             .filter_map(|arg| match arg.get_data() {
-                Some(CodeGen(ArgOption { opt, value })) if option_is(opt, "target-feature") => {
+                Some(CodeGen(ArgAssignment { key: opt, value }))
+                    if option_is(opt, "target-feature") =>
+                {
                     value.as_deref()
                 }
                 _ => None,
@@ -9792,9 +9719,9 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                     Argument::Raw("b".into()),
                     Argument::WithValue(
                         "--extern",
-                        ArgData::Extern(ArgExtern {
-                            name: "bar".into(),
-                            path: Some("bar.rlib".into()),
+                        ArgData::Extern(ArgAssignment {
+                            key: "bar".into(),
+                            value: Some("bar.rlib".into()),
                         }),
                         ArgDisposition::Separated,
                     ),
@@ -11725,9 +11652,9 @@ version='2.0.0'
                 .map(|(name, path)| {
                     Argument::WithValue(
                         "--extern",
-                        ArgData::Extern(ArgExtern {
-                            name: name.into(),
-                            path: Some(path.clone()),
+                        ArgData::Extern(ArgAssignment {
+                            key: name.into(),
+                            value: Some(path.clone()),
                         }),
                         ArgDisposition::Separated,
                     )
@@ -11759,7 +11686,7 @@ version='2.0.0'
         let mut renamed_paths = paths;
         renamed_paths[2] = cwd.join("unused-new.rlib");
         if let Argument::WithValue(_, ArgData::Extern(extern_arg), _) = &mut unused_renamed[2] {
-            extern_arg.path = Some(renamed_paths[2].clone());
+            extern_arg.value = Some(renamed_paths[2].clone());
         }
         assert_eq!(baseline, key(&observed, &renamed_paths, &unused_renamed)?);
         Ok(())
@@ -11803,9 +11730,9 @@ version='2.0.0'
             let dependency = target.join("debug/deps/libdep.rlib");
             let args = [Argument::WithValue(
                 "--extern",
-                ArgData::Extern(ArgExtern {
-                    name: "dep".into(),
-                    path: Some(dependency.clone()),
+                ArgData::Extern(ArgAssignment {
+                    key: "dep".into(),
+                    value: Some(dependency.clone()),
                 }),
                 ArgDisposition::Separated,
             )];
@@ -11827,8 +11754,8 @@ version='2.0.0'
 
     #[test]
     fn rust_pathless_externs_preserve_search_operands() -> Result<()> {
-        let extern_arg = ArgExtern::process("proc_macro".into())?;
-        assert_eq!(extern_arg.path, None);
+        let extern_arg = ArgAssignment::<PathBuf>::process("proc_macro".into())?;
+        assert_eq!(extern_arg.value, None);
         assert_eq!(extern_arg.clone().into_arg_os_string(), "proc_macro");
         let mut transform = |_: &Path| panic!("pathless extern has no path to transform");
         assert_eq!(
@@ -11862,9 +11789,9 @@ version='2.0.0'
         .map(|(name, path)| {
             Argument::WithValue(
                 "--extern",
-                ArgData::Extern(ArgExtern {
-                    name: name.into(),
-                    path: Some(path.into()),
+                ArgData::Extern(ArgAssignment {
+                    key: name.into(),
+                    value: Some(path.into()),
                 }),
                 ArgDisposition::Separated,
             )
@@ -11893,9 +11820,9 @@ version='2.0.0'
         assert_eq!(bindings, without_sibling);
         let pathless = [Argument::WithValue(
             "--extern",
-            ArgData::Extern(ArgExtern {
-                name: "unused".into(),
-                path: None,
+            ArgData::Extern(ArgAssignment {
+                key: "unused".into(),
+                value: None,
             }),
             ArgDisposition::Separated,
         )];
@@ -12577,8 +12504,8 @@ version='2.0.0'
         );
         args.push(Argument::WithValue(
             "-C",
-            CodeGen(ArgOption {
-                opt: "instrument_coverage".into(),
+            CodeGen(ArgAssignment {
+                key: "instrument_coverage".into(),
                 value: Some("off".into()),
             }),
             ArgDisposition::Separated,
@@ -12652,8 +12579,8 @@ version='2.0.0'
         let mut args = parsed.arguments;
         args.push(Argument::WithValue(
             "-Z",
-            Unstable(ArgOption {
-                opt: "remap_cwd_prefix".into(),
+            Unstable(ArgAssignment {
+                key: "remap_cwd_prefix".into(),
                 value: Some("/explicit".into()),
             }),
             ArgDisposition::Separated,
