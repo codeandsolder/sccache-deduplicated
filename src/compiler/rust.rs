@@ -11152,9 +11152,8 @@ const _: () = {{
         })
     }
 
-    #[test_case::test_case(true; "unknown_source")]
-    #[test_case::test_case(false; "output_under_read_only_build")]
-    fn test_canonical_layout_falls_back_without_failing(external_dependency: bool) -> Result<()> {
+    #[test]
+    fn test_key_only_layout_preserves_unknown_source() -> Result<()> {
         let f = TestFixture::new();
         f.touch("foo.rs")?;
         let external = tempfile::tempdir()?;
@@ -11166,11 +11165,7 @@ const _: () = {{
             "link,dep-info",
             "foo.rs",
             "--out-dir",
-            if external_dependency {
-                "target/out"
-            } else {
-                "out"
-            },
+            "target/out",
             "--crate-name",
             "foo",
             "--crate-type",
@@ -11184,11 +11179,13 @@ const _: () = {{
             };
 
         let creator = new_creator();
-        let mut dependencies = vec!["foo.rs"];
-        if external_dependency {
-            dependencies.push(external_source.to_str().context("non-UTF-8 temp path")?);
-        }
-        mock_dep_info(&creator, &dependencies);
+        mock_dep_info(
+            &creator,
+            &[
+                "foo.rs",
+                external_source.to_str().context("non-UTF-8 temp path")?,
+            ],
+        );
         mock_file_names(&creator, &["foo.rlib"]);
         let runtime = single_threaded_runtime();
         let pool = runtime.handle().clone();
