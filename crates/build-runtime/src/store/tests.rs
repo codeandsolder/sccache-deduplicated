@@ -559,6 +559,71 @@ async fn mixed_result_and_tree_publications_share_one_durable_transaction() -> R
 }
 
 #[tokio::test]
+async fn resident_and_rejected_publications_release_caller_resources() -> Result<()> {
+    use tokio::{sync::oneshot, time::timeout};
+    let dir = tempfile::tempdir()?;
+    let store = NativeStore::open(dir.path())?;
+    let staged = store.stage(b"resident".as_slice())?;
+    let blob = staged.reference();
+    let manifest = result(blob);
+    let tree = NativeStore::blob_retention_manifest(blob)?;
+    let fingerprint = action("resident");
+    store.publish(&fingerprint, &manifest, vec![staged], ActionMode::Reuse)?;
+    store.publish_tree(&tree, Vec::new())?;
+    let missing = BlobRef {
+        id: ContentId::of(b"missing"),
+        size: 7,
+    };
+    let invalid_tree = NativeStore::blob_retention_manifest(missing)?;
+    let [
+        (result_retained, result_release),
+        (tree_retained, tree_release),
+        (bad_result_retained, bad_result_release),
+        (bad_tree_retained, bad_tree_release),
+    ] = std::array::from_fn(|_| oneshot::channel::<()>());
+    let (result_lease, tree_lease, bad_result, bad_tree) = tokio::join!(
+        store.publish_pinned_async(
+            fingerprint,
+            manifest.clone(),
+            Vec::new(),
+            ActionMode::Reuse,
+            result_retained
+        ),
+        store.publish_tree_pinned_async(tree.clone(), Vec::new(), tree_retained),
+        store.publish_pinned_async(
+            action("invalid"),
+            result(missing),
+            Vec::new(),
+            ActionMode::Reuse,
+            bad_result_retained
+        ),
+        store.publish_tree_pinned_async(invalid_tree.clone(), Vec::new(), bad_tree_retained),
+    );
+    let (result_lease, tree_lease) = (result_lease?, tree_lease?);
+    assert_eq!(result_lease.manifest(), &manifest);
+    assert_eq!(tree_lease.manifest(), &tree);
+    assert!(bad_result.is_err());
+    assert!(bad_tree.is_err());
+    assert!(store.lookup(action("invalid").key()?)?.is_none());
+    assert!(store.lookup_tree(invalid_tree.id()?)?.is_none());
+    for release in [
+        result_release,
+        tree_release,
+        bad_result_release,
+        bad_tree_release,
+    ] {
+        assert!(
+            timeout(std::time::Duration::from_secs(5), release)
+                .await?
+                .is_err()
+        );
+    }
+    assert_eq!(store.stats()?.actions, 1);
+    assert_eq!(store.stats()?.trees, 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn resident_roots_reject_modified_staging_in_every_publication_path() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = NativeStore::open(dir.path())?;

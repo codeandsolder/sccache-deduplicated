@@ -48,21 +48,80 @@ struct QueueState {
     running: bool,
 }
 
-enum Request {
-    Tree {
-        manifest: TreeManifest,
-        staged: Vec<StagedBlob>,
-        completion: Completion<TreeLease>,
-    },
-    Result {
-        action: ActionKey,
-        fingerprint: ActionFingerprint,
-        manifest: ResultManifest,
-        staged: Vec<StagedBlob>,
-        mode: ActionMode,
-        completion: Completion<ResultLease>,
-    },
+// A publication retains its typed reply and admission resources through
+// every stage. Only its payload changes as it moves toward durable commit.
+struct Work<T, L> {
+    payload: T,
+    completion: Completion<L>,
 }
+
+enum Progress<T, L> {
+    Continue(T),
+    Complete(L),
+}
+
+impl<T, L> Work<T, L> {
+    const fn new(payload: T, completion: Completion<L>) -> Self {
+        Self {
+            payload,
+            completion,
+        }
+    }
+
+    fn advance<U>(self, next: impl FnOnce(T) -> Result<Progress<U, L>>) -> Option<Work<U, L>> {
+        match next(self.payload) {
+            Ok(Progress::Continue(payload)) => Some(Work::new(payload, self.completion)),
+            Ok(Progress::Complete(lease)) => {
+                self.completion.send(Ok(lease));
+                None
+            }
+            Err(error) => {
+                self.completion.send(Err(error));
+                None
+            }
+        }
+    }
+
+    fn finish(self, lease: impl FnOnce(T) -> Result<L>) {
+        self.completion.send(lease(self.payload));
+    }
+}
+
+enum PublicationJob<T, R> {
+    Tree(Work<T, TreeLease>),
+    Result(Work<R, ResultLease>),
+}
+
+impl<T, R> PublicationJob<T, R> {
+    fn fail(self, error: anyhow::Error) {
+        match self {
+            Self::Tree(work) => work.completion.send(Err(error)),
+            Self::Result(work) => work.completion.send(Err(error)),
+        }
+    }
+}
+
+struct TreeRequest {
+    manifest: TreeManifest,
+    staged: Vec<StagedBlob>,
+}
+
+struct ResultRequest {
+    action: ActionKey,
+    fingerprint: ActionFingerprint,
+    manifest: ResultManifest,
+    staged: Vec<StagedBlob>,
+    mode: ActionMode,
+}
+
+struct ValidatedResult {
+    result: Box<PreparedResult<'static>>,
+    plan: ResultPlan,
+}
+
+type Request = PublicationJob<TreeRequest, ResultRequest>;
+type Prepared = PublicationJob<PreparedTree<'static>, PreparedResult<'static>>;
+type Validated = PublicationJob<PreparedTree<'static>, ValidatedResult>;
 
 struct Completion<T> {
     reply: oneshot::Sender<Result<T>>,
@@ -80,129 +139,94 @@ impl<T> Completion<T> {
 impl Request {
     fn cost(&self) -> usize {
         match self {
-            Self::Tree { manifest, .. } => manifest.entries.len().max(1),
-            Self::Result { manifest, .. } => {
-                manifest.outputs.values().fold(2_usize, |count, artifact| {
-                    let entries = match artifact {
-                        Artifact::File { .. } | Artifact::AppendFile { .. } => 1,
-                        Artifact::Tree(tree)
-                        | Artifact::GeneratedTree(tree)
-                        | Artifact::GeneratedFiles(tree) => tree.entries.len().max(1),
-                    };
-                    count.saturating_add(entries)
-                })
+            Self::Tree(work) => work.payload.manifest.entries.len().max(1),
+            Self::Result(work) => {
+                work.payload
+                    .manifest
+                    .outputs
+                    .values()
+                    .fold(2_usize, |count, artifact| {
+                        let entries = match artifact {
+                            Artifact::File { .. } | Artifact::AppendFile { .. } => 1,
+                            Artifact::Tree(tree)
+                            | Artifact::GeneratedTree(tree)
+                            | Artifact::GeneratedFiles(tree) => tree.entries.len().max(1),
+                        };
+                        count.saturating_add(entries)
+                    })
             }
         }
     }
 
     const fn action(&self) -> Option<ActionKey> {
         match self {
-            Self::Tree { .. } => None,
-            Self::Result { action, .. } => Some(*action),
+            Self::Tree(_) => None,
+            Self::Result(work) => Some(work.payload.action),
         }
     }
 
     fn prepare(self, store: &NativeStore) -> Option<Prepared> {
         match self {
-            Self::Tree {
-                manifest,
-                staged,
-                completion,
-            } => match PreparedTree::new(store, Cow::Owned(manifest), staged) {
-                Ok(tree) => Some(Prepared::Tree(tree, completion)),
-                Err(error) => {
-                    completion.send(Err(error));
-                    None
-                }
-            },
-            Self::Result {
-                fingerprint,
-                manifest,
-                staged,
-                mode,
-                completion,
-                ..
-            } => {
-                match PreparedResult::new(
-                    store,
-                    Cow::Owned(fingerprint),
-                    Cow::Owned(manifest),
-                    staged,
-                    mode,
-                ) {
-                    Ok(result) => Some(Prepared::Result(result, completion)),
-                    Err(error) => {
-                        completion.send(Err(error));
-                        None
-                    }
-                }
-            }
+            Self::Tree(work) => work
+                .advance(|request| {
+                    PreparedTree::new(store, Cow::Owned(request.manifest), request.staged)
+                        .map(Progress::Continue)
+                })
+                .map(Prepared::Tree),
+            Self::Result(work) => work
+                .advance(|request| {
+                    PreparedResult::new(
+                        store,
+                        Cow::Owned(request.fingerprint),
+                        Cow::Owned(request.manifest),
+                        request.staged,
+                        request.mode,
+                    )
+                    .map(Progress::Continue)
+                })
+                .map(Prepared::Result),
         }
     }
-
-    fn fail(self, error: anyhow::Error) {
-        match self {
-            Self::Tree { completion, .. } => completion.send(Err(error)),
-            Self::Result { completion, .. } => completion.send(Err(error)),
-        }
-    }
-}
-
-enum Prepared {
-    Tree(PreparedTree<'static>, Completion<TreeLease>),
-    Result(PreparedResult<'static>, Completion<ResultLease>),
 }
 
 impl Prepared {
     fn preflight(self, store: &NativeStore, read: &ReadTransaction) -> Option<Validated> {
         match self {
-            Self::Tree(tree, completion) => match tree.preflight(store, read) {
-                Ok(true) => {
-                    completion.send(tree.lease(store));
-                    None
-                }
-                Ok(false) => Some(Validated::Tree(tree, completion)),
-                Err(error) => {
-                    completion.send(Err(error));
-                    None
-                }
-            },
-            Self::Result(result, completion) => match result.preflight(store, read) {
-                Ok(plan) if plan.unchanged => {
-                    completion.send(result.lease(store));
-                    None
-                }
-                Ok(plan) => Some(Validated::Result(Box::new(result), plan, completion)),
-                Err(error) => {
-                    completion.send(Err(error));
-                    None
-                }
-            },
+            Self::Tree(work) => work
+                .advance(|tree| {
+                    if tree.preflight(store, read)? {
+                        Ok(Progress::Complete(tree.lease(store)?))
+                    } else {
+                        Ok(Progress::Continue(tree))
+                    }
+                })
+                .map(Validated::Tree),
+            Self::Result(work) => work
+                .advance(|result| {
+                    let plan = result.preflight(store, read)?;
+                    if plan.unchanged {
+                        Ok(Progress::Complete(result.lease(store)?))
+                    } else {
+                        Ok(Progress::Continue(ValidatedResult {
+                            result: Box::new(result),
+                            plan,
+                        }))
+                    }
+                })
+                .map(Validated::Result),
         }
     }
-
-    fn fail(self, error: anyhow::Error) {
-        match self {
-            Self::Tree(_, completion) => completion.send(Err(error)),
-            Self::Result(_, completion) => completion.send(Err(error)),
-        }
-    }
-}
-
-enum Validated {
-    Tree(PreparedTree<'static>, Completion<TreeLease>),
-    Result(
-        Box<PreparedResult<'static>>,
-        ResultPlan,
-        Completion<ResultLease>,
-    ),
 }
 
 impl Validated {
     fn revalidate(&self, store: &NativeStore, write: &WriteTransaction) -> Result<()> {
         match self {
-            Self::Tree(..) => Ok(()),
-            Self::Result(result, plan, _) => result.revalidate_replacement(store, write, plan),
+            Self::Tree(_) => Ok(()),
+            Self::Result(work) => {
+                work.payload
+                    .result
+                    .revalidate_replacement(store, write, &work.payload.plan)
+            }
         }
     }
 
@@ -213,22 +237,19 @@ impl Validated {
         publication: &mut Publication,
     ) -> Result<()> {
         match self {
-            Self::Tree(tree, _) => tree.attach(store, write, publication),
-            Self::Result(result, plan, _) => result.attach(store, write, publication, plan),
+            Self::Tree(work) => work.payload.attach(store, write, publication),
+            Self::Result(work) => {
+                work.payload
+                    .result
+                    .attach(store, write, publication, &work.payload.plan)
+            }
         }
     }
 
     fn complete(self, store: &NativeStore) {
         match self {
-            Self::Tree(tree, completion) => completion.send(tree.lease(store)),
-            Self::Result(result, _, completion) => completion.send(result.lease(store)),
-        }
-    }
-
-    fn fail(self, error: anyhow::Error) {
-        match self {
-            Self::Tree(_, completion) => completion.send(Err(error)),
-            Self::Result(_, _, completion) => completion.send(Err(error)),
+            Self::Tree(work) => work.finish(|tree| tree.lease(store)),
+            Self::Result(work) => work.finish(|validated| validated.result.lease(store)),
         }
     }
 }
@@ -246,11 +267,10 @@ impl NativeStore {
         retained: R,
     ) -> Result<TreeLease> {
         let (completion, receive) = self.publication_completion(retained).await?;
-        self.enqueue_publication(Request::Tree {
-            manifest,
-            staged,
+        self.enqueue_publication(Request::Tree(Work::new(
+            TreeRequest { manifest, staged },
             completion,
-        });
+        )));
         receive
             .await
             .context("native tree publication task stopped")?
@@ -271,14 +291,16 @@ impl NativeStore {
     ) -> Result<ResultLease> {
         let action = fingerprint.key()?;
         let (completion, receive) = self.publication_completion(retained).await?;
-        self.enqueue_publication(Request::Result {
-            action,
-            fingerprint,
-            manifest,
-            staged,
-            mode,
+        self.enqueue_publication(Request::Result(Work::new(
+            ResultRequest {
+                action,
+                fingerprint,
+                manifest,
+                staged,
+                mode,
+            },
             completion,
-        });
+        )));
         receive
             .await
             .context("native result publication task stopped")?
