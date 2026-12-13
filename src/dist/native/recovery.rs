@@ -97,6 +97,7 @@ impl Recovery {
             };
             self.publish(&updated)?;
             *current = updated;
+            drop(current);
             info!("Native build ownership lost; replay required");
         }
         Ok(())
