@@ -1648,15 +1648,14 @@ fn finish_driver_mapping(
         });
     match candidate {
         Ok((candidate, verified)) => {
-            let (arguments, original_environment) = compound.map_or_else(
-                || (None, environment.clone()),
-                |projected| {
-                    (
-                        Some(projected.arguments),
-                        std::mem::replace(environment, projected.environment),
-                    )
-                },
-            );
+            let (arguments, original_environment) = if let Some(projected) = compound {
+                (
+                    Some(projected.arguments),
+                    std::mem::replace(environment, projected.environment),
+                )
+            } else {
+                (None, environment.clone())
+            };
             let replay = DirectDriverReplay {
                 inputs: physical,
                 arguments: capture.arguments.clone(),
