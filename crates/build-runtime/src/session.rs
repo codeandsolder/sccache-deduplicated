@@ -2663,14 +2663,14 @@ impl NativeSessions {
         else {
             bail!("backfill requires a worker");
         };
+        if missing.is_empty() {
+            return Ok(());
+        }
         if action.demands.is_none() {
             action.demands = Some(self.backfills.action(action_ticket, changes)?);
         }
-        action
-            .demands
-            .as_ref()
-            .context("missing input demand owner")?
-            .register(requester, tree, missing, &action.unavailable)?;
+        self.backfills
+            .register(action_ticket, requester, tree, missing, &action.unavailable)?;
         state.changes.send_replace(());
         drop(state);
         Ok(())
@@ -2700,8 +2700,8 @@ impl NativeSessions {
         let Phase::Pending(pending) = &mut state.phase else {
             return Ok(());
         };
-        if let Some(demands) = &pending.demands {
-            demands.received(id)?;
+        if pending.demands.is_some() {
+            self.backfills.received(action, id)?;
         }
         drop(state);
         Ok(())
@@ -2767,12 +2767,11 @@ impl NativeSessions {
             }
             return Ok(InputSelection::Complete);
         }
-        action
-            .demands
-            .as_ref()
-            .map_or(Ok(InputSelection::Waiting), |demands| {
-                demands.select(self.limits.idle_timeout)
-            })
+        if action.demands.is_some() {
+            self.backfills.select(ticket, self.limits.idle_timeout)
+        } else {
+            Ok(InputSelection::Waiting)
+        }
     }
 
     /// Poll a sender-bound offer on the exact worker needing this input.
@@ -2799,7 +2798,7 @@ impl NativeSessions {
             }
         };
         let mut current = offer.lock().await;
-        if !flight.current(ticket, &offer)? {
+        if !self.backfills.current(&flight, ticket, &offer)? {
             return Ok(InputPoll::Waiting);
         }
         if current
@@ -2829,7 +2828,7 @@ impl NativeSessions {
             // that lease before allocating a distinct replacement, and avoid
             // provisioning an offer for a claim that has already been lost.
             *current = None;
-            if !flight.current(ticket, &offer)? {
+            if !self.backfills.current(&flight, ticket, &offer)? {
                 return Ok(InputPoll::Waiting);
             }
             let manifest = NativeStore::blob_retention_manifest(demand.blob)?;
@@ -2841,7 +2840,7 @@ impl NativeSessions {
                 )
                 .initial()
         };
-        if !flight.current(ticket, &offer)? {
+        if !self.backfills.current(&flight, ticket, &offer)? {
             return Ok(InputPoll::Waiting);
         }
         Ok(InputPoll::Demand {
@@ -2862,9 +2861,9 @@ impl NativeSessions {
         let session = self.get(ticket)?;
         let state = Self::lock(&session)?;
         if let Phase::Pending(action) = &state.phase
-            && let Some(demands) = &action.demands
+            && action.demands.is_some()
         {
-            return demands.deadline();
+            return self.backfills.deadline(ticket);
         }
         Ok(None)
     }
@@ -2932,9 +2931,12 @@ impl NativeSessions {
         let Phase::Pending(pending) = &state.phase else {
             return Ok(None);
         };
-        pending.demands.as_ref().map_or(Ok(None), |demands| {
-            demands.claim(demand, self.limits.idle_timeout)
-        })
+        if pending.demands.is_some() {
+            self.backfills
+                .claim(ticket, demand, self.limits.idle_timeout)
+        } else {
+            Ok(None)
+        }
     }
 
     /// Keep a sender-bound worker transfer alive while its origin streams bytes.
@@ -3000,9 +3002,7 @@ impl NativeSessions {
                 && !action.unavailable.contains(&(id, blob.id)))
             .then_some(id)
         });
-        if let Some(demands) = &action.demands
-            && demands.decline(demand, alternate)?
-        {
+        if action.demands.is_some() && self.backfills.decline(ticket, demand, alternate)? {
             action.unavailable.insert((declined, blob.id));
             state.changes.send_replace(());
         }

@@ -3451,9 +3451,8 @@ fn delegate_input_on(
 
 fn await_shared_input_handoff(
     service: &NativeSessions,
-    (a, sender_a): (Ticket, crate::PeerId),
     (b, sender_b): (Ticket, crate::PeerId),
-    input: InputDemand,
+    release: impl FnOnce() -> Result<()> + Send,
 ) -> Result<InputPoll> {
     run(async {
         let waiting = service.wait_input(b, sender_b);
@@ -3462,7 +3461,7 @@ fn await_shared_input_handoff(
             result = &mut waiting => bail!("claimed input unexpectedly available: {result:?}"),
             () = tokio::task::yield_now() => {}
         }
-        service.input_unavailable(a, sender_a, input)?;
+        release()?;
         tokio::time::timeout(Duration::from_secs(2), waiting).await?
     })
 }
@@ -3581,7 +3580,9 @@ fn routed_origin_inputs_share_a_receiving_worker_and_replay_staged_bytes() -> Re
         )
         .is_err()
     );
-    let next = await_shared_input_handoff(&service, (a, sender_a), (b, sender_b), input)?;
+    let next = await_shared_input_handoff(&service, (b, sender_b), || {
+        service.input_unavailable(a, sender_a, input)
+    })?;
     let InputPoll::Demand { input, offer } = next else {
         bail!("missing second origin")
     };
@@ -3650,13 +3651,41 @@ fn admit_backfill(
     Ok((ticket, worker))
 }
 
-fn cold_backfill_measurement(count: usize) -> Result<()> {
+fn transfer_cold_input(
+    service: &TestService,
+    origin: &BackfillOrigin,
+    input: InputDemand,
+    offer: &crate::wire::RoutedTreeOffer,
+    bytes: &[u8],
+    receivers: &[BackfillOrigin],
+) -> Result<()> {
+    assert_eq!(offer.missing, [input.blob]);
+    upload_encoded(
+        &service.ingress,
+        offer.ticket,
+        origin.sender,
+        input.blob,
+        bytes,
+    )?;
+    run(service.complete_input(origin.ticket, origin.sender, input, offer.ticket))?;
+    let pin = service
+        .worker
+        .lookup_tree(NativeStore::blob_retention_manifest(input.blob)?.id()?)?
+        .context("cold content not pinned")?;
+    for receiver in receivers {
+        service.input_received(receiver.read, receiver.worker, input.blob)?;
+    }
+    drop(pin);
+    Ok(())
+}
+
+fn cold_backfill_measurement(count: usize, origin_count: usize) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let service = service_with_limits(
         dir.path(),
         1024 * 1024,
         SessionLimits {
-            max_tree_blobs: count,
+            max_tree_blobs: count.max(1),
             ..test_session_limits()
         },
     )?;
@@ -3680,79 +3709,52 @@ fn cold_backfill_measurement(count: usize) -> Result<()> {
             size: size_of::<usize>() as u64,
         })
         .collect::<Vec<_>>();
-    let sender = test_peer(2);
-    let (ticket, worker) = admit_backfill(&service, sender, test_peer(1), 1, &[tree])?;
-    let read = service.open_tree(id, worker, ticket)?.ticket;
     let start = Instant::now();
-    service.request_inputs(read, worker, missing)?;
+    let origins = (0..origin_count)
+        .map(|i| {
+            register_backfill(
+                &service,
+                test_peer(u8::try_from(i + 2)?),
+                test_peer(1),
+                u64::try_from(i + 1)?,
+                std::slice::from_ref(&tree),
+                (id, missing.clone()),
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
     let mut observed = BTreeSet::new();
     let mut selection_elapsed = Duration::ZERO;
-    for _ in 0..count {
-        let start = Instant::now();
-        let InputPoll::Demand { input, offer } = run(async {
-            tokio::time::timeout(Duration::from_secs(10), service.wait_input(ticket, sender))
-                .await?
-        })?
-        else {
-            bail!("missing cold input offer");
-        };
-        selection_elapsed += start.elapsed();
-        assert_eq!(input.tree, id);
-        assert!(observed.insert(input.blob.id), "duplicate cold demand");
-        assert_eq!(offer.missing, [input.blob]);
-        upload_encoded(
-            &service.ingress,
-            offer.ticket,
-            sender,
-            input.blob,
-            contents[&input.blob.id],
-        )?;
-        run(service.complete_input(ticket, sender, input, offer.ticket))?;
-        let pin = service
-            .worker
-            .lookup_tree(NativeStore::blob_retention_manifest(input.blob)?.id()?)?
-            .context("cold content not pinned")?;
-        service.input_received(read, worker, input.blob)?;
-        drop(pin);
+    while observed.len() < count {
+        // Keep several distinct claims alive at once. In particular a
+        // competing origin must skip an already owned shared flight.
+        let mut batch = Vec::new();
+        for origin in origins.iter().take(count - observed.len()) {
+            let start = Instant::now();
+            let (input, offer) = origin.wait(&service)?;
+            selection_elapsed += start.elapsed();
+            assert_eq!(input.tree, id);
+            assert!(observed.insert(input.blob.id), "duplicate cold demand");
+            batch.push((origin, input, offer));
+        }
+        for (origin, input, offer) in batch {
+            transfer_cold_input(
+                &service,
+                origin,
+                input,
+                &offer,
+                contents[&input.blob.id],
+                &origins,
+            )?;
+        }
     }
     assert_eq!(observed.len(), count);
-    assert!(service.inputs_staged(ticket, worker)?);
-    assert_eq!(
-        run(service.wait_input(ticket, sender))?,
-        InputPoll::Complete
-    );
+    for origin in &origins {
+        origin.finish(&service)?;
+    }
     let stats = service.backfills.counts()?;
-    assert_eq!(
-        stats.active_flights, 0,
-        "staging must reclaim flight metadata"
-    );
-    // Resource bounds are independent of the number of unserved blobs.
-    assert!(
-        stats.inspections <= 2 * count,
-        "{} inspections for {count} blobs",
-        stats.inspections
-    );
-    assert!(
-        stats.index_updates <= 5 * count,
-        "{} index updates for {count} blobs",
-        stats.index_updates
-    );
-    assert!(
-        stats.locks <= 10 * count + 10,
-        "{} registry acquisitions for {count} blobs",
-        stats.locks
-    );
-    assert!(
-        stats.subscriptions <= count + 2,
-        "{} subscriptions for {count} blobs",
-        stats.subscriptions
-    );
-    assert_eq!(
-        stats.wait_cycles, 0,
-        "independently ready inputs must not wait"
-    );
+    assert_backfill_scaling(&stats, count, origin_count);
     eprintln!(
-        "cold input backfill: {count} blobs, {} inspections, {} index updates, {} registry acquisitions, {} subscriptions, selection {:?}, offer observation {selection_elapsed:?}, full transfer {:?}",
+        "cold input backfill: {count} blobs, {origin_count} origins, {} inspections, {} index updates, {} registry acquisitions, {} subscriptions, selection {:?}, offer observation {selection_elapsed:?}, full transfer {:?}",
         stats.inspections,
         stats.index_updates,
         stats.locks,
@@ -3760,15 +3762,48 @@ fn cold_backfill_measurement(count: usize) -> Result<()> {
         stats.selection,
         start.elapsed()
     );
-    service.fail(ticket, worker)?;
     Ok(())
+}
+
+fn assert_backfill_scaling(stats: &backfill::BackfillCounts, count: usize, origin_count: usize) {
+    assert_eq!(
+        stats.active_flights, 0,
+        "staging must reclaim flight metadata"
+    );
+    // Resource bounds are independent of the number of unserved blobs.
+    let memberships = count * origin_count;
+    assert!(
+        stats.inspections <= 2 * memberships,
+        "{} inspections for {memberships} demands",
+        stats.inspections
+    );
+    assert!(
+        stats.index_updates <= 5 * memberships,
+        "{} index updates for {memberships} demands",
+        stats.index_updates
+    );
+    assert!(
+        stats.locks <= 10 * memberships + 10,
+        "{} registry acquisitions for {memberships} demands",
+        stats.locks
+    );
+    assert!(
+        stats.subscriptions <= count + origin_count,
+        "{} subscriptions for {count} blobs",
+        stats.subscriptions
+    );
+    assert_eq!(
+        stats.wait_cycles, 0,
+        "independently ready inputs must not wait"
+    );
 }
 
 #[test]
 fn cold_backfill_scheduler_work_scales_with_transferred_blobs() -> Result<()> {
-    cold_backfill_measurement(32)?;
-    cold_backfill_measurement(128)?;
-    cold_backfill_measurement(512)
+    for count in [0, 1, 32, 128, 512] {
+        cold_backfill_measurement(count, 1)?;
+    }
+    cold_backfill_measurement(512, 2)
 }
 
 #[test]
@@ -3797,101 +3832,159 @@ fn backfill_alternate_sources_cancellation_and_receivers_are_independent() -> Re
         .insert(other, Arc::clone(&other_ingress));
 
     let trees = [first, alternate];
-    let (a, worker_a) = admit_backfill(&service, sender_a, test_peer(1), 1, &trees)?;
-    let (b, worker_b) = admit_backfill(&service, sender_b, test_peer(1), 2, &trees)?;
-    let (c, worker_c) = admit_backfill(&service, sender_c, other, 3, &trees)?;
-    let ta = service.open_tree(first_id, worker_a, a)?.ticket;
-    let tb = service.open_tree(first_id, worker_b, b)?.ticket;
-    let tc = service.open_tree(first_id, worker_c, c)?.ticket;
-    service.request_inputs(ta, worker_a, vec![blob])?;
-    service.request_inputs(tb, worker_b, vec![blob])?;
-    service.request_inputs(tc, worker_c, vec![blob])?;
-    let InputPoll::Demand {
-        input,
-        offer: original,
-    } = run(service.wait_input(a, sender_a))?
-    else {
-        bail!("missing initial offer");
+    let register = |sender, receiver, job| {
+        register_backfill(
+            &service,
+            sender,
+            receiver,
+            job,
+            &trees,
+            (first_id, vec![blob]),
+        )
     };
+    let a = register(sender_a, test_peer(1), 1)?;
+    let b = register(sender_b, test_peer(1), 2)?;
+    let c = register(sender_c, other, 3)?;
+    let (input, original) = a.wait(&service)?;
     assert_eq!(input.tree, first_id);
-    assert_eq!(run(service.poll_input(b, sender_b))?, InputPoll::Waiting);
-    let InputPoll::Demand {
-        input: other_input,
-        offer: other_offer,
-    } = run(service.wait_input(c, sender_c))?
-    else {
-        bail!("second receiver blocked on unrelated worker");
-    };
+    assert_eq!(
+        run(service.poll_input(b.ticket, b.sender))?,
+        InputPoll::Waiting
+    );
+    let (other_input, other_offer) = c.wait(&service)?;
     assert_eq!(other_input.blob, blob);
     assert_eq!(other_offer.worker, other);
 
-    service.input_unavailable(a, sender_a, input)?;
-    let InputPoll::Demand {
-        input: alternate_input,
-        offer: replacement,
-    } = run(service.wait_input(a, sender_a))?
-    else {
-        bail!("missing alternate source");
-    };
+    service.input_unavailable(a.ticket, a.sender, input)?;
+    let (alternate_input, replacement) = a.wait(&service)?;
     assert_eq!(alternate_input.tree, alternate_id);
     assert_ne!(replacement.ticket, original.ticket);
-    service.input_unavailable(a, sender_a, input)?;
-    let InputPoll::Demand { offer: replay, .. } = run(service.poll_input(a, sender_a))? else {
-        bail!("replayed decline released alternate claim");
-    };
+    service.input_unavailable(a.ticket, a.sender, input)?;
+    let (replay_input, replay) = a.poll(&service)?;
+    assert_eq!(replay_input, alternate_input);
     assert_eq!(replay.ticket, replacement.ticket);
 
-    let handoff = run(async {
-        let pending = service.wait_input(b, sender_b);
-        tokio::pin!(pending);
-        tokio::select! {
-            result = &mut pending => bail!("claimed input unexpectedly available: {result:?}"),
-            () = tokio::task::yield_now() => {}
-        }
-        service.fail(a, worker_a)?;
-        tokio::time::timeout(Duration::from_secs(2), pending).await?
-    })?;
-    let InputPoll::Demand {
-        input: next,
-        offer: next_offer,
-    } = handoff
-    else {
-        bail!("cancelled origin failed to release shared claim");
-    };
+    let (next, next_offer) = require_input_offer(await_shared_input_handoff(
+        &service,
+        (b.ticket, b.sender),
+        || service.fail(a.ticket, a.worker),
+    )?)?;
     assert_eq!(next.tree, first_id);
     assert_ne!(next_offer.ticket, replacement.ticket);
-    assert!(run(service.complete_input(a, sender_a, alternate_input, replacement.ticket)).is_ok());
-    upload_encoded(&service.ingress, next_offer.ticket, sender_b, blob, bytes)?;
-    run(service.complete_input(b, sender_b, next, next_offer.ticket))?;
-    let pin = service
-        .worker
-        .lookup_tree(NativeStore::blob_retention_manifest(blob)?.id()?)?
-        .context("missing receiver content")?;
-    service.input_received(tb, worker_b, blob)?;
-    drop(pin);
-    assert!(service.inputs_staged(b, worker_b)?);
-    assert_eq!(run(service.wait_input(b, sender_b))?, InputPoll::Complete);
+    run(service.complete_input(a.ticket, a.sender, alternate_input, replacement.ticket))?;
+    transfer_cold_input(
+        &service,
+        &b,
+        next,
+        &next_offer,
+        bytes,
+        std::slice::from_ref(&b),
+    )?;
+    b.finish(&service)?;
 
-    let InputPoll::Demand {
-        offer: other_replay,
-        ..
-    } = run(service.poll_input(c, sender_c))?
-    else {
-        bail!("first receiver receipt retired second receiver");
-    };
+    let (other_replay_input, other_replay) = c.poll(&service)?;
+    assert_eq!(other_replay_input, other_input);
     assert_eq!(other_replay.ticket, other_offer.ticket);
-    upload_encoded(&other_ingress, other_offer.ticket, sender_c, blob, bytes)?;
-    run(service.complete_input(c, sender_c, other_input, other_offer.ticket))?;
+    upload_encoded(&other_ingress, other_offer.ticket, c.sender, blob, bytes)?;
+    run(service.complete_input(c.ticket, c.sender, other_input, other_offer.ticket))?;
     let pin = other_store
         .lookup_tree(NativeStore::blob_retention_manifest(blob)?.id()?)?
         .context("missing other receiver content")?;
-    service.input_received(tc, worker_c, blob)?;
+    service.input_received(c.read, c.worker, blob)?;
     drop(pin);
-    assert!(service.inputs_staged(c, worker_c)?);
+    c.finish(&service)?;
     assert_eq!(service.backfills.counts()?.active_flights, 0);
-    service.fail(b, worker_b)?;
-    service.fail(c, worker_c)?;
     Ok(())
+}
+
+struct BackfillOrigin {
+    ticket: Ticket,
+    worker: Publisher,
+    sender: crate::PeerId,
+    read: Ticket,
+}
+
+impl BackfillOrigin {
+    fn wait(
+        &self,
+        service: &TestService,
+    ) -> Result<(InputDemand, Box<crate::wire::RoutedTreeOffer>)> {
+        require_input_offer(run(async {
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                service.wait_input(self.ticket, self.sender),
+            )
+            .await?
+        })?)
+    }
+
+    fn poll(
+        &self,
+        service: &TestService,
+    ) -> Result<(InputDemand, Box<crate::wire::RoutedTreeOffer>)> {
+        require_input_offer(run(service.poll_input(self.ticket, self.sender))?)
+    }
+
+    fn finish(&self, service: &TestService) -> Result<()> {
+        assert!(service.inputs_staged(self.ticket, self.worker)?);
+        assert_eq!(
+            run(service.wait_input(self.ticket, self.sender))?,
+            InputPoll::Complete
+        );
+        service.fail(self.ticket, self.worker)
+    }
+}
+
+fn require_input_offer(
+    poll: InputPoll,
+) -> Result<(InputDemand, Box<crate::wire::RoutedTreeOffer>)> {
+    let InputPoll::Demand { input, offer } = poll else {
+        bail!("expected an available input offer, got {poll:?}");
+    };
+    Ok((input, offer))
+}
+
+fn register_backfill(
+    service: &TestService,
+    sender: crate::PeerId,
+    receiver: crate::PeerId,
+    job: u64,
+    trees: &[TreeManifest],
+    (tree, missing): (TreeId, Vec<BlobRef>),
+) -> Result<BackfillOrigin> {
+    let (ticket, worker) = admit_backfill(service, sender, receiver, job, trees)?;
+    let read = service.open_tree(tree, worker, ticket)?.ticket;
+    service.request_inputs(read, worker, missing)?;
+    Ok(BackfillOrigin {
+        ticket,
+        worker,
+        sender,
+        read,
+    })
+}
+
+fn paired_backfill(
+    service: &TestService,
+    bytes: &[u8],
+) -> Result<(BlobRef, BackfillOrigin, BackfillOrigin)> {
+    let blob = BlobRef {
+        id: ContentId::of(bytes),
+        size: bytes.len() as u64,
+    };
+    let tree = input_tree(&[("source", bytes)])?;
+    let id = tree.id()?;
+    let trees = [tree];
+    let register = |sender, job| {
+        register_backfill(
+            service,
+            test_peer(sender),
+            test_peer(1),
+            job,
+            &trees,
+            (id, vec![blob]),
+        )
+    };
+    Ok((blob, register(2, 1)?, register(3, 2)?))
 }
 
 #[test]
@@ -3906,55 +3999,37 @@ fn backfill_wait_hands_off_expired_claim_without_periodic_reap() -> Result<()> {
             ..test_session_limits()
         },
     )?;
-    let bytes = b"expiry";
-    let blob = BlobRef {
-        id: ContentId::of(bytes),
-        size: bytes.len() as u64,
-    };
-    let tree = input_tree(&[("source", bytes)])?;
-    let id = tree.id()?;
-    let sender_a = test_peer(2);
-    let sender_b = test_peer(3);
-    let (a, worker_a) = admit_backfill(
-        &service,
-        sender_a,
-        test_peer(1),
-        1,
-        std::slice::from_ref(&tree),
-    )?;
-    let (b, worker_b) = admit_backfill(&service, sender_b, test_peer(1), 2, &[tree])?;
-    let ta = service.open_tree(id, worker_a, a)?.ticket;
-    let tb = service.open_tree(id, worker_b, b)?.ticket;
-    service.request_inputs(ta, worker_a, vec![blob])?;
-    service.request_inputs(tb, worker_b, vec![blob])?;
-    let InputPoll::Demand { input, offer } = run(service.wait_input(a, sender_a))? else {
-        bail!("missing initial claim");
-    };
+    let (_, first, second) = paired_backfill(&service, b"expiry")?;
+    let (input, offer) = first.wait(&service)?;
     let result = run(async {
         tokio::time::sleep(lifetime / 2).await;
         // Keep the action alive, not its abandoned content claim.
-        service.renew(a, worker_a)?;
-        tokio::time::timeout(lifetime, service.wait_input(b, sender_b)).await?
+        service.renew(first.ticket, first.worker)?;
+        tokio::time::timeout(lifetime, service.wait_input(second.ticket, second.sender)).await?
     })?;
-    let InputPoll::Demand {
-        input: transferred,
-        offer: replacement,
-    } = result
-    else {
-        bail!("expired claim did not hand off");
-    };
+    let (transferred, replacement) = require_input_offer(result)?;
     assert_eq!(transferred, input);
     assert_ne!(replacement.ticket, offer.ticket);
-    let error = run(service.complete_input(a, sender_a, input, offer.ticket))
+    let error = run(service.complete_input(first.ticket, first.sender, input, offer.ticket))
         .expect_err("expired claim accepted delayed commit");
     assert_eq!(
         error.downcast_ref::<NativeLeaseRejected>(),
         Some(&NativeLeaseRejected::Expired)
     );
-    service.fail(a, worker_a)?;
-    service.fail(b, worker_b)?;
+    service.fail(first.ticket, first.worker)?;
+    service.fail(second.ticket, second.worker)?;
     assert_eq!(service.backfills.counts()?.active_flights, 0);
     Ok(())
+}
+
+fn pin_received_input(
+    service: &TestService,
+    root: &std::path::Path,
+    bytes: &[u8],
+) -> Result<crate::TreeLease> {
+    std::fs::create_dir(root)?;
+    std::fs::write(root.join("source"), bytes)?;
+    service.worker.capture_tree(root)
 }
 
 #[test]
@@ -3962,32 +4037,10 @@ fn backfill_delayed_offer_cannot_revive_concurrently_received_content() -> Resul
     let dir = tempfile::tempdir()?;
     let service = service(dir.path())?;
     let bytes = b"receiver acquired content while waiting for origin";
-    let blob = BlobRef {
-        id: ContentId::of(bytes),
-        size: bytes.len() as u64,
-    };
-    let tree = input_tree(&[("source", bytes)])?;
-    let id = tree.id()?;
-    let sender_a = test_peer(2);
-    let sender_b = test_peer(3);
-    let (a, worker_a) = admit_backfill(
-        &service,
-        sender_a,
-        test_peer(1),
-        1,
-        std::slice::from_ref(&tree),
-    )?;
-    let (b, worker_b) = admit_backfill(&service, sender_b, test_peer(1), 2, &[tree])?;
-    let ta = service.open_tree(id, worker_a, a)?.ticket;
-    let tb = service.open_tree(id, worker_b, b)?.ticket;
-    service.request_inputs(ta, worker_a, vec![blob])?;
-    service.request_inputs(tb, worker_b, vec![blob])?;
+    let (blob, first, second) = paired_backfill(&service, bytes)?;
 
     // A different receiver-side acquisition has populated the content.
-    let root = dir.path().join("received");
-    std::fs::create_dir(&root)?;
-    std::fs::write(root.join("source"), bytes)?;
-    let pin = service.worker.capture_tree(&root)?;
+    let pin = pin_received_input(&service, &dir.path().join("received"), bytes)?;
     let pause = Arc::new(InputOfferPause::default());
     *service
         .transport
@@ -3995,7 +4048,7 @@ fn backfill_delayed_offer_cannot_revive_concurrently_received_content() -> Resul
         .lock()
         .map_err(|_| anyhow!("test routes poisoned"))? = Some(Arc::clone(&pause));
     run(async {
-        let response = service.poll_input(a, sender_a);
+        let response = service.poll_input(first.ticket, first.sender);
         tokio::pin!(response);
         tokio::select! {
             result = &mut response => bail!("input offer was not delayed: {result:?}"),
@@ -4004,8 +4057,8 @@ fn backfill_delayed_offer_cannot_revive_concurrently_received_content() -> Resul
         // Both receiver actions can independently pin the same bytes while
         // the scheduler's earlier worker RPC has not yet returned.
         std::thread::scope(|scope| {
-            let first = scope.spawn(|| service.input_received(ta, worker_a, blob));
-            service.input_received(tb, worker_b, blob)?;
+            let first = scope.spawn(|| service.input_received(first.read, first.worker, blob));
+            service.input_received(second.read, second.worker, blob)?;
             first
                 .join()
                 .map_err(|_| anyhow!("receipt worker panicked"))?
@@ -4015,19 +4068,78 @@ fn backfill_delayed_offer_cannot_revive_concurrently_received_content() -> Resul
             tokio::time::timeout(Duration::from_secs(2), response).await??,
             InputPoll::Waiting
         );
-        assert_eq!(service.poll_input(a, sender_a).await?, InputPoll::Waiting);
-        assert_eq!(service.poll_input(b, sender_b).await?, InputPoll::Waiting);
+        assert_eq!(
+            service.poll_input(first.ticket, first.sender).await?,
+            InputPoll::Waiting
+        );
+        assert_eq!(
+            service.poll_input(second.ticket, second.sender).await?,
+            InputPoll::Waiting
+        );
         Ok::<_, anyhow::Error>(())
     })?;
-    service.input_received(ta, worker_a, blob)?;
-    service.inputs_staged(a, worker_a)?;
-    service.inputs_staged(b, worker_b)?;
-    assert_eq!(run(service.wait_input(a, sender_a))?, InputPoll::Complete);
-    assert_eq!(run(service.wait_input(b, sender_b))?, InputPoll::Complete);
+    service.input_received(first.read, first.worker, blob)?;
+    first.finish(&service)?;
+    second.finish(&service)?;
     assert_eq!(service.backfills.counts()?.active_flights, 0);
     drop(pin);
-    service.fail(a, worker_a)?;
-    service.fail(b, worker_b)?;
+    Ok(())
+}
+
+#[test]
+fn backfill_receipt_before_claim_suppresses_other_origin() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let bytes = b"receiver already has the requested content";
+    let (blob, first, second) = paired_backfill(&service, bytes)?;
+    let pin = pin_received_input(&service, &dir.path().join("received"), bytes)?;
+    service.input_received(first.read, first.worker, blob)?;
+    for origin in [first, second] {
+        assert_eq!(
+            run(service.poll_input(origin.ticket, origin.sender))?,
+            InputPoll::Waiting
+        );
+        service.input_received(origin.read, origin.worker, blob)?;
+        origin.finish(&service)?;
+    }
+    assert_eq!(service.backfills.counts()?.active_flights, 0);
+    drop(pin);
+    Ok(())
+}
+
+#[test]
+fn backfill_keeps_current_claim_when_an_earlier_demand_arrives() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let tree = input_tree(&[("a", b"first content"), ("b", b"second content")])?;
+    let id = tree.id()?;
+    let blobs = tree
+        .blobs()?
+        .into_iter()
+        .map(|(id, size)| BlobRef { id, size })
+        .collect::<Vec<_>>();
+    let [earlier, later] = blobs.as_slice() else {
+        bail!("fixture requires two blobs");
+    };
+    let origin = register_backfill(
+        &service,
+        test_peer(2),
+        test_peer(1),
+        1,
+        &[tree],
+        (id, vec![*later]),
+    )?;
+    let (input, offer) = origin.wait(&service)?;
+    assert_eq!(input.blob, *later);
+    service.request_inputs(origin.read, origin.worker, vec![*earlier])?;
+    let (replay, replay_offer) = origin.poll(&service)?;
+    assert_eq!(replay, input);
+    assert_eq!(replay_offer.ticket, offer.ticket);
+    service.input_unavailable(origin.ticket, origin.sender, input)?;
+    let (next, _) = origin.poll(&service)?;
+    assert_eq!(next.blob, *earlier);
+    service.fail(origin.ticket, origin.worker)?;
+    assert_eq!(service.backfills.counts()?.active_flights, 0);
     Ok(())
 }
 
