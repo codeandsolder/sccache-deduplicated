@@ -460,6 +460,17 @@ impl Fleet {
         })
     }
 
+    fn restart_worker(&mut self, root: &Path) -> Result<()> {
+        let mut old_worker = self.worker.take().context("missing worker")?;
+        old_worker.child.kill()?;
+        old_worker.child.wait()?;
+        drop(old_worker);
+        let config: server::Config = serde_json::from_slice(&fs::read(root.join("server.json"))?)?;
+        let listener = TcpListener::bind(self.worker_address)?;
+        self.worker = Some(Process::start(root, "server", &config, &[listener])?);
+        Ok(())
+    }
+
     fn restart_scheduler(&mut self, root: &Path, expected_nodes: usize) -> Result<()> {
         self.scheduler.child.kill()?;
         self.scheduler.child.wait()?;
@@ -1746,13 +1757,7 @@ fn worker_only_restart_revokes_old_job_and_preserves_committed_result() -> Resul
 
     let (ticket, allocation) = assign_sleeping_action(&client, &inputs[1])?;
     wait_for(|| Ok((fleet.status()?.in_progress > 0).then_some(())))?;
-    let mut old_worker = fleet.worker.take().context("missing worker")?;
-    old_worker.child.kill()?;
-    old_worker.child.wait()?;
-    drop(old_worker);
-    let config: server::Config = serde_json::from_slice(&fs::read(root.join("server.json"))?)?;
-    let listener = TcpListener::bind(fleet.worker_address)?;
-    fleet.worker = Some(Process::start(root, "server", &config, &[listener])?);
+    fleet.restart_worker(root)?;
     wait_for(|| {
         fleet
             .worker
@@ -1774,7 +1779,81 @@ fn worker_only_restart_revokes_old_job_and_preserves_committed_result() -> Resul
     assert_eq!(hit.source, NativeBuildSource::Hit);
     assert_eq!(hit.manifest, first.manifest);
     assert_eq!(fs::read(&destinations["object"])?, fs::read(reference)?);
+    verify_worker_restart_replays_managed_attempt(root, &mut fleet)?;
     fleet.finish()?;
+    Ok(())
+}
+
+fn verify_worker_restart_replays_managed_attempt(root: &Path, fleet: &mut Fleet) -> Result<()> {
+    let mut service = LocalService::start(root, fleet)?;
+    let scheduler_state = root.join("scheduler-state");
+    let before = wait_for(|| {
+        Ok(fs::read_to_string(&scheduler_state)
+            .ok()
+            .filter(|state| state.starts_with("ready ")))
+    })?;
+    let scheduler_pid = fleet.scheduler.child.id();
+    let attempt_root = root.join("managed-worker-restart");
+    fs::create_dir(&attempt_root)?;
+    let (_, mut manifest) = declared_command_manifest(&attempt_root)?;
+    manifest["arguments"] = serde_json::json!([
+        "-c",
+        "set -eu; /usr/bin/sleep 5; printf complete > /out/generated; /usr/bin/touch -d @12345 /out/generated /out"
+    ]);
+    manifest["stdin"] = serde_json::Value::Null;
+    let declaration = attempt_root.join("action.json");
+    fs::write(&declaration, serde_json::to_vec(&manifest)?)?;
+    let state = attempt_root.join("update-state");
+    fs::write(&state, "ready unchanged\n")?;
+    let script = attempt_root.join("attempt.sh");
+    fs::write(
+        &script,
+        "set -eu\nprintf 'attempt\\n' >> build-attempts\nexec \"$1\" --native-action \"$2\"\n",
+    )?;
+    let supervisor =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("contrib/codeandsolder/sccache-resume");
+    let log = attempt_root.join("attempt.log");
+    let output = File::create(&log)?;
+    let mut attempt = Process {
+        child: service
+            .command(supervisor)
+            .arg("interrupt")
+            .arg(&state)
+            .arg("--scheduler-state")
+            .arg(&scheduler_state)
+            .args(["--", "/bin/sh"])
+            .arg(&script)
+            .arg(executable::sccache())
+            .arg(&declaration)
+            .current_dir(&attempt_root)
+            .stdout(output.try_clone()?)
+            .stderr(output)
+            .spawn()?,
+        log,
+    };
+    wait_for(|| {
+        attempt.check()?;
+        Ok((fleet.status()?.in_progress > 0).then_some(()))
+    })?;
+    fleet.restart_worker(root)?;
+    wait_for(|| {
+        Ok(fs::read_to_string(&scheduler_state)
+            .ok()
+            .filter(|state| state.starts_with("ready ") && *state != before))
+    })?;
+    let status = attempt.child.wait()?;
+    ensure!(
+        status.success(),
+        "managed attempt did not resume: {}",
+        fs::read_to_string(&attempt.log)?
+    );
+    assert_eq!(fleet.scheduler.child.id(), scheduler_pid);
+    assert_eq!(
+        fs::read_to_string(attempt_root.join("build-attempts"))?,
+        "attempt\nattempt\n"
+    );
+    assert_eq!(fs::read(attempt_root.join("first/generated"))?, b"complete");
+    service.stop()?;
     Ok(())
 }
 
