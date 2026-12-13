@@ -171,28 +171,37 @@ pub(super) fn frontend_options(
     Some(direct)
 }
 
+/// Recognize a typed explicit AST input, not a raw filename or macro
+/// replacement that happens to resemble an option.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) fn explicit_ast_input(arg: &super::args::Argument<gcc::ArgData>) -> bool {
+    arg.flag_str() == Some("-include-pch")
+        || matches!(arg.get_data(), Some(ExtraHashFileClangModuleFile(_)))
+}
+
 /// The preprocessor-only frontend does not load an AST. Its implicit
 /// include of `ORIGINAL_FILE` is not equivalent to the PCH reader's source
-/// resolution, in particular for a relocatable PCH and consumer sysroot.
+/// resolution. Named-module imports likewise need the actual AST reader
+/// to discover their selected inputs. Keep AST producers on their distinct
+/// preprocessing and serialization qualification path.
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
-pub(super) fn explicit_pch_reader_query(args: &ParsedArguments) -> bool {
+pub(super) fn explicit_ast_reader_query(args: &ParsedArguments) -> bool {
     if args.compilation_flag != "-c"
-        // Parsed long option operands are normalized to separated form.
-        // Avoid allocating an option inventory for ordinary compilations.
-        || !args.preprocessor_args.iter().any(|arg| arg == "-include-pch")
         || !matches!(
             args.language,
             Language::C | Language::Cxx | Language::ObjectiveC | Language::ObjectiveCxx
         )
+        // Avoid allocating an option inventory for ordinary compilations.
+        || !args.preprocessor_args.iter().chain(&args.common_args).any(|arg| {
+            arg == "-include-pch" || arg.as_encoded_bytes().starts_with(b"-fmodule-file=")
+        })
     {
         return false;
     }
     let Some(options) = frontend_options(args) else {
         return false;
     };
-    options
-        .iter()
-        .any(|arg| arg.flag_str() == Some("-include-pch"))
+    options.iter().any(explicit_ast_input)
         && !options.iter().any(|arg| {
             matches!(
                 arg.flag_str(),

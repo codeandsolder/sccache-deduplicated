@@ -1164,7 +1164,7 @@ pub(super) fn trace_source_preprocessing(
 ) -> Result<(process::Output, super::discovery::DiscoveryPaths)> {
     use crate::server::activity::{IntervalKind, TraceInterval};
     let _interval = TraceInterval::new(IntervalKind::CPreprocessor);
-    let action = if kind == CCompilerKind::Clang && clang::explicit_pch_reader_query(parsed_args) {
+    let action = if kind == CCompilerKind::Clang && clang::explicit_ast_reader_query(parsed_args) {
         // Observe the actual AST reader and its validated inputs without
         // generating code or a serialized artifact on the caller. The
         // exact native action key includes this complete source snapshot.

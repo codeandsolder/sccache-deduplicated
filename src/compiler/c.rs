@@ -2341,7 +2341,7 @@ where
             let absolute_identity = opaque
                 || opaque_executable
                 || (kind == CCompilerKind::Clang
-                    && super::clang::explicit_pch_reader_query(&parsed_args));
+                    && super::clang::explicit_ast_reader_query(&parsed_args));
             // The ordinary source compiler consumes the reproducible
             // clock during preprocessing. Qualify equivalent epochs by
             // asking that compiler, then execute with the same canonical
