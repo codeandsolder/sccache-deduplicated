@@ -8,9 +8,9 @@ use helpers::{CRATE_DIR, SccacheTest, cargo_clean};
 use predicates::{boolean::PredicateBooleanExt, str::PredicateStrExt};
 use serial_test::serial;
 
-// Keep the cold/warm contract at five successful native actions, not
+// Keep the cold/warm contract at four successful native actions, not
 // merely a nonzero hit count. Two libraries compile once, and the executable
-// has three stages. Verbose action reports identify a drifting stage.
+// has codegen and live link stages. Verbose action reports identify a drifting stage.
 #[test]
 #[serial]
 fn test_cache_hit_rate() -> Result<()> {
@@ -53,13 +53,13 @@ fn test_cache_hit_rate() -> Result<()> {
     let data: serde_json::Value = serde_json::from_slice(&result.get_output().stdout)?;
     assert_eq!(
         data["stats"]["cache_hits"]["counts"]["Rust"],
-        5,
+        4,
         "{}",
         report()
     );
     assert_eq!(
         data["stats"]["cache_misses"]["counts"]["Rust"],
-        5,
+        4,
         "{}",
         report()
     );
