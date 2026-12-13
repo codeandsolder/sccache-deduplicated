@@ -11,7 +11,11 @@ use crate::{
         clang,
         discovery::DiscoveryPaths,
         gcc,
-        native::{NativePreparation, link_capture::CapturedInvocation, link_inputs::relocation},
+        native::{
+            NativePreparation,
+            link_capture::CapturedInvocation,
+            link_inputs::{closure::LinkClosure, relocation},
+        },
     },
     dist::pkg::NativeToolchain,
 };
@@ -278,6 +282,7 @@ impl SourceObservation {
         capture: &CapturedInvocation,
         environment: &BTreeMap<OsString, OsString>,
         root: &Path,
+        closure: &LinkClosure,
     ) -> Result<ProjectedSource> {
         let projection = ExecutionProjection::for_compound(
             self.kind,
@@ -288,13 +293,10 @@ impl SourceObservation {
         )
         .context("invalid compound coordinate")?;
         let cwd = Path::new(relocation::LOGICAL_ROOT).join(capture.cwd.strip_prefix(root)?);
-        let command = projected_command(
-            &projection,
-            executable,
-            &cwd,
-            &capture.arguments,
-            environment,
-        )?;
+        let link_arguments =
+            relocation::project_driver_link_operands(&capture.arguments, root, closure)?;
+        let command =
+            projected_command(&projection, executable, &cwd, &link_arguments, environment)?;
         let root_bytes = root.as_os_str().as_encoded_bytes();
         ensure!(
             !command
@@ -316,7 +318,8 @@ impl SourceObservation {
                 ),
                 "compound frontend filename contract differs"
             );
-            let query = projected_command(&projection, executable, &cwd, query, environment)?;
+            let query = relocation::project_driver_link_operands(query, root, closure)?;
+            let query = projected_command(&projection, executable, &cwd, &query, environment)?;
             queries.push((
                 query.arguments.into_iter().map(OsString::from).collect(),
                 projection.expected_preprocessing(original),

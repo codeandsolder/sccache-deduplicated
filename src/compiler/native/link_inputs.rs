@@ -1162,7 +1162,7 @@ impl LinkInputs {
         let Some(source) = source else {
             return (Some(root), None);
         };
-        match source.project(&driver.executable, capture, environment, &root) {
+        match source.project(&driver.executable, capture, environment, &root, closure) {
             Ok(projected) => (Some(root), Some(projected)),
             Err(error) => {
                 debug!("compound source coordinates rejected: {error:#}");

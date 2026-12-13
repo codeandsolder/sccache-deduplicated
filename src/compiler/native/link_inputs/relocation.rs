@@ -50,6 +50,17 @@ pub(super) fn relative_driver_arguments(
     arguments: &[OsString],
     cwd: &Path,
 ) -> anyhow::Result<Vec<OsString>> {
+    rewrite_driver_arguments(arguments, &|path| relative_operand(cwd, path), &|_| true)
+}
+
+/// The same linker grammar supports both relative lowering and an absolute
+/// execution projection. The latter must not rewrite frontend raw inputs:
+/// those have their own compiler-observed filename contract.
+fn rewrite_driver_arguments(
+    arguments: &[OsString],
+    rewrite: &dyn Fn(&OsStr) -> OsString,
+    raw_input: &dyn Fn(&OsStr) -> bool,
+) -> anyhow::Result<Vec<OsString>> {
     let mut parsed = ArgsIter::new(arguments.iter().cloned(), (gcc::ARGS, clang::ARGS))
         .with_double_dashes()
         .collect::<Result<Vec<_>, _>>()?;
@@ -57,12 +68,12 @@ pub(super) fn relative_driver_arguments(
     let mut spans = Vec::new();
     for (index, arg) in parsed.iter_mut().enumerate() {
         match arg {
-            Argument::Raw(path) => *path = relative_operand(cwd, path),
+            Argument::Raw(path) if raw_input(path) => *path = rewrite(path),
             Argument::WithValue(_, ArgData::Output(path), _) => {
-                *path = relative_operand(cwd, path.as_os_str()).into();
+                *path = rewrite(path.as_os_str()).into();
             }
             Argument::WithValue("-L" | "-T", ArgData::PassThrough(path), _) => {
-                *path = relative_operand(cwd, path);
+                *path = rewrite(path);
             }
             Argument::WithValue(flag @ ("-Wl" | "-Xlinker"), ArgData::PassThrough(value), _) => {
                 let begin = forwarded.len();
@@ -81,7 +92,7 @@ pub(super) fn relative_driver_arguments(
             _ => {}
         }
     }
-    let forwarded = super::closure::relative_arguments(forwarded, cwd)?;
+    let forwarded = super::closure::rewrite_arguments(forwarded, rewrite)?;
     for (index, span) in spans {
         if let Argument::WithValue(flag, ArgData::PassThrough(value), _) = &mut parsed[index] {
             *value = if *flag == "-Wl" {
@@ -100,6 +111,25 @@ pub(super) fn relative_driver_arguments(
         }
     }
     Ok(parsed.iter().flat_map(Argument::iter_os_strings).collect())
+}
+
+/// Absolute spelling is retained in the logical namespace. In contrast
+/// to relative lowering, this does not change the driver's filename policy.
+fn projected_operand(root: &Path, operand: &OsStr) -> OsString {
+    Path::new(operand).strip_prefix(root).map_or_else(
+        |_| operand.to_owned(),
+        |suffix| Path::new(LOGICAL_ROOT).join(suffix).into_os_string(),
+    )
+}
+
+pub(super) fn project_driver_link_operands(
+    arguments: &[OsString],
+    root: &Path,
+    closure: &LinkClosure,
+) -> anyhow::Result<Vec<OsString>> {
+    rewrite_driver_arguments(arguments, &|path| projected_operand(root, path), &|path| {
+        closure.paths.command_absolute.contains(Path::new(path))
+    })
 }
 
 /// A single, explicitly named ELF output has no caller-side filename
@@ -441,8 +471,14 @@ fn observed_path_roles(
         ) = arg.get_data()
         {
             if path.is_absolute() {
+                if source.is_some() && matches!(arg.get_data(), Some(ArgData::Output(_))) {
+                    relatives.insert(path.clone());
+                }
                 if source.is_none()
-                    || !matches!(arg.get_data(), Some(ArgData::PreprocessorArgumentPath(_)))
+                    || !matches!(
+                        arg.get_data(),
+                        Some(ArgData::PreprocessorArgumentPath(_) | ArgData::Output(_))
+                    )
                 {
                     absolute.insert(path.clone());
                 }
@@ -570,6 +606,18 @@ pub(super) fn discover(
         debug!("link relocation rejected: relative path geometry {relatives:?}");
         None
     })?;
+    let mut absolute = absolute;
+    // A caller-selected absolute command operand can move only in a
+    // compound namespace, where the driver's typed arguments are projected.
+    // A symlink spelling outside that namespace must still remain literal.
+    absolute.extend(
+        closure
+            .paths
+            .command_absolute
+            .iter()
+            .filter(|path| source.is_none() || !path.starts_with(&root))
+            .cloned(),
+    );
     if source.is_some()
         && (!crate::compiler::canonical_native::project_coordinate(&root)
             || root.components().count() <= 2)
@@ -582,8 +630,15 @@ pub(super) fn discover(
     // A literal path can also occur in a non-path option or environment
     // string, such as a runpath. Do not silently rewrite those bytes.
     let root_bytes = root.as_os_str().as_encoded_bytes();
-    if driver
-        .arguments
+    let linker_arguments = if source.is_some() {
+        super::closure::rewrite_arguments(driver.arguments.clone(), &|path| {
+            projected_operand(&root, path)
+        })
+        .ok()?
+    } else {
+        driver.arguments.clone()
+    };
+    if linker_arguments
         .iter()
         .chain(
             capture

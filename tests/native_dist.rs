@@ -6614,10 +6614,24 @@ fn verify_compound_lto_projection(
         },
     )?;
     fs::copy(roots[0].join("build/dep.o"), roots[1].join("build/dep.o"))?;
-    let link = |root: &Path, refresh: bool| {
-        let mut args = vec!["-g", "-O2"];
-        args.extend_from_slice(flags);
-        args.extend(["-I../include", "../src/main.c", "dep.o", "-o", "program"]);
+    let link = |root: &Path, absolute: bool, refresh: bool| {
+        let path = |relative: &str, from_root: &str| {
+            if absolute {
+                root.join(from_root).display().to_string()
+            } else {
+                relative.to_owned()
+            }
+        };
+        let mut args = vec!["-g".to_owned(), "-O2".into()];
+        args.extend(flags.iter().map(|flag| (*flag).to_owned()));
+        args.extend([
+            format!("-I{}", path("../include", "include")),
+            path("../src/main.c", "src/main.c"),
+            path("dep.o", "build/dep.o"),
+            "-o".into(),
+            path("program", "build/program"),
+        ]);
+        let args = args.iter().map(String::as_str).collect::<Vec<_>>();
         fixture.run_configured(&compiler, &args, None, |command| {
             command.current_dir(root.join("build"));
             if refresh {
@@ -6625,24 +6639,91 @@ fn verify_compound_lto_projection(
             }
         })
     };
-    let (key, origin) = action_report(&link(&roots[0], false)?)?;
-    assert_eq!(origin, "worker");
-    let baseline = fs::read(roots[0].join("build/program"))?;
-    let program = roots[1].join("build/program");
-    for refresh in [false, true] {
-        assert_eq!(
-            action_report(&link(&roots[1], refresh)?)?,
-            (key.clone(), if refresh { "worker" } else { "hit" }.into())
-        );
-        assert_eq!(fs::read(&program)?, baseline);
-        assert_eq!(Command::new(&program).status()?.code(), Some(42));
+    for absolute in [false, true] {
+        let (key, origin) = action_report(&link(&roots[0], absolute, false)?)?;
+        assert_eq!(origin, "worker");
+        let baseline = fs::read(roots[0].join("build/program"))?;
+        let program = roots[1].join("build/program");
+        for refresh in [false, true] {
+            assert_eq!(
+                action_report(&link(&roots[1], absolute, refresh)?)?,
+                (key.clone(), if refresh { "worker" } else { "hit" }.into())
+            );
+            assert_eq!(fs::read(&program)?, baseline);
+            assert_eq!(Command::new(&program).status()?.code(), Some(42));
+        }
     }
     fs::write(roots[1].join("include/value.h"), "#define VALUE 14\n")?;
-    let (changed, origin) = action_report(&link(&roots[1], false)?)?;
-    assert_ne!(changed, key);
+    let (_, origin) = action_report(&link(&roots[1], true, false)?)?;
     assert_eq!(origin, "worker");
-    assert_ne!(fs::read(&program)?, baseline);
+    let program = roots[1].join("build/program");
     assert_eq!(Command::new(&program).status()?.code(), Some(43));
+    verify_compound_filename_contract(fixture, &compiler, flags, &roots)?;
+    Ok(())
+}
+
+/// Absolute source spelling and explicit macro mappings are runtime
+/// semantics, not ordinary debug metadata. Qualify both policies.
+fn verify_compound_filename_contract(
+    fixture: &DirectCompilerFixture<'_>,
+    compiler: &Path,
+    flags: &[&str],
+    roots: &[PathBuf; 2],
+) -> Result<()> {
+    for root in roots {
+        fs::write(
+            root.join("src/names.c"),
+            concat!(
+                "#include <stdio.h>\n",
+                "int main(void) { puts(__FILE__); puts(__builtin_FILE()); return 0; }\n",
+            ),
+        )?;
+    }
+    let link = |root: &Path, mapped: bool, refresh: bool| -> Result<_> {
+        let mut args = vec!["-g".to_owned(), "-O2".into()];
+        args.extend(flags.iter().map(|flag| (*flag).to_owned()));
+        if mapped {
+            args.push(format!("-ffile-prefix-map={}=/canonical", root.display()));
+        }
+        args.extend([
+            root.join("src/names.c").display().to_string(),
+            "-o".into(),
+            "names".into(),
+        ]);
+        let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+        let output = fixture.run_configured(compiler, &args, None, |command| {
+            command.current_dir(root.join("build"));
+            if refresh {
+                command.env("SCCACHE_RECACHE", "1");
+            }
+        })?;
+        let program = root.join("build/names");
+        let result = Command::new(&program).output()?;
+        assert!(result.status.success());
+        let name = if mapped {
+            "/canonical/src/names.c".to_owned()
+        } else {
+            root.join("src/names.c").display().to_string()
+        };
+        assert_eq!(result.stdout, format!("{name}\n{name}\n").as_bytes());
+        Ok((action_report(&output)?, fs::read(program)?))
+    };
+    let ((first, origin), _) = link(&roots[0], false, false)?;
+    assert_eq!(origin, "worker");
+    let ((second, origin), _) = link(&roots[1], false, false)?;
+    assert_eq!(origin, "worker");
+    assert_ne!(first, second);
+
+    let ((key, origin), bytes) = link(&roots[0], true, false)?;
+    assert_eq!(origin, "worker");
+    for refresh in [false, true] {
+        let (report, actual) = link(&roots[1], true, refresh)?;
+        assert_eq!(
+            report,
+            (key.clone(), if refresh { "worker" } else { "hit" }.into())
+        );
+        assert_eq!(actual, bytes);
+    }
     Ok(())
 }
 
