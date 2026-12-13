@@ -1,0 +1,92 @@
+name: Independent CI cache comparison
+on:
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: Exact main-history baseline SHA
+        type: string
+        required: true
+      candidate:
+        description: Exact main-history candidate SHA
+        type: string
+        required: true
+  pull_request:
+    paths:
+      - .github/workflows/ci-cache-comparison.yml
+      - .github/workflows/ci-cache-comparison-job.yml
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  revisions:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      baseline: ${{ steps.refs.outputs.baseline }}
+      candidate: ${{ steps.refs.outputs.candidate }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Choose an exact, adjacent main change on one compiler
+        id: refs
+        shell: bash
+        env:
+          REQUESTED_BASE: ${{ inputs.baseline }}
+          REQUESTED_CANDIDATE: ${{ inputs.candidate }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            candidate=$(git log -1 --format=%H "$PR_BASE" -- src crates tools Cargo.toml)
+            baseline=$(git rev-parse "$candidate^1")
+          else
+            candidate=$REQUESTED_CANDIDATE
+            baseline=$REQUESTED_BASE
+          fi
+          for sha in "$baseline" "$candidate"; do
+            [[ "$sha" =~ ^[a-f0-9]{40}$ ]]
+            git merge-base --is-ancestor "$sha" origin/main
+          done
+          [[ "$baseline" != "$candidate" ]]
+          git merge-base --is-ancestor "$baseline" "$candidate"
+          cmp <(git show "$baseline:rust-toolchain.toml") <(git show "$candidate:rust-toolchain.toml")
+          printf 'baseline=%s\ncandidate=%s\n' "$baseline" "$candidate" >> "$GITHUB_OUTPUT"
+          git diff --stat "$baseline" "$candidate" -- src crates tools Cargo.toml Cargo.lock
+
+  prime:
+    needs: revisions
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        mode: [compiler-cache, cargo-artifacts, cargo-incremental]
+    uses: ./.github/workflows/ci-cache-comparison-job.yml
+    with:
+      phase: prime
+      mode: ${{ matrix.mode }}
+      ref: ${{ needs.revisions.outputs.baseline }}
+
+  measure:
+    needs: [revisions, prime]
+    # The benchmark is diagnostic, not a release gate. Retain the cold control
+    # and other successful comparisons if one experimental producer fails.
+    if: ${{ !cancelled() && needs.revisions.result == 'success' }}
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        mode: [cold, compiler-cache, cargo-artifacts, cargo-incremental]
+    uses: ./.github/workflows/ci-cache-comparison-job.yml
+    with:
+      phase: measure
+      mode: ${{ matrix.mode }}
+      ref: ${{ needs.revisions.outputs.candidate }}

@@ -1,0 +1,153 @@
+name: Independent cache comparison lane
+on:
+  workflow_call:
+    inputs:
+      phase:
+        required: true
+        type: string
+      mode:
+        required: true
+        type: string
+      ref:
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    env:
+      RUSTFLAGS: "-C target-cpu=x86-64-v2"
+      # Upstream Mozilla sccache is independent of the subject under test.
+      # For this arm only, incremental workspace crates use rustc's own state.
+      SCCACHE_ALLOW_INCREMENTAL: ${{ inputs.mode == 'cargo-incremental' && '1' || '' }}
+    steps:
+      - name: Validate experiment coordinates
+        shell: bash
+        env:
+          PHASE: ${{ inputs.phase }}
+          MODE: ${{ inputs.mode }}
+          SOURCE: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          case "$PHASE/$MODE" in
+            prime/compiler-cache|prime/cargo-artifacts|prime/cargo-incremental|measure/cold|measure/compiler-cache|measure/cargo-artifacts|measure/cargo-incremental) ;;
+            *) exit 2 ;;
+          esac
+          [[ "$SOURCE" =~ ^[a-f0-9]{40}$ ]]
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: ./.github/actions/rust-toolchain
+        id: rust
+      - name: Configure identical runner-local build coordinates
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/cargo-target"
+          {
+            echo "CARGO_TARGET_DIR=$RUNNER_TEMP/cargo-target"
+            echo "CARGO_BUILD_BUILD_DIR=$RUNNER_TEMP/cargo-target"
+            echo "SCCACHE_SERVER_UDS=$RUNNER_TEMP/ci-compiler-sccache.sock"
+          } >> "$GITHUB_ENV"
+          rustc -vV
+          lscpu
+      - name: Restore exact baseline archive on a fresh runner
+        if: inputs.phase == 'measure' && inputs.mode != 'cold'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: cache-comparison-${{ inputs.mode }}
+          path: ${{ runner.temp }}/baseline-snapshot
+      - name: Extract baseline compiler or Cargo state
+        if: inputs.phase == 'measure' && inputs.mode != 'cold'
+        shell: bash
+        env:
+          MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/baseline-snapshot/cache.tar.zst"
+          stat -c 'Restored compressed bytes: %s' "$archive"
+          command time -v tar -C "$RUNNER_TEMP" --zstd -xf "$archive"
+          case "$MODE" in
+            compiler-cache) test -d "$RUNNER_TEMP/sccache" ;;
+            *) test -d "$CARGO_TARGET_DIR" ;;
+          esac
+          rm "$archive"
+      - name: Setup independent upstream compiler cache
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@8d8bad406644418fa0043e6a95bb04adaf844f17 # ci-release
+        with:
+          rust-toolchain: ${{ steps.rust.outputs.name }}
+          transfer-cache: false
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: Prepare identical native prerequisites
+        shell: bash
+        run: bash scripts/ci-prepare-linux-tests.sh --routine
+      - name: Fetch locked source dependencies separately
+        shell: bash
+        run: command time -v cargo fetch --locked
+      - name: Measure exact routine test inventory compilation
+        shell: bash
+        env:
+          CARGO_INCREMENTAL: ${{ inputs.mode == 'cargo-incremental' && '1' || '0' }}
+          CARGO_BUILD_WARNINGS: deny
+          MODE: ${{ inputs.mode }}
+          PHASE: ${{ inputs.phase }}
+        run: |
+          set -euo pipefail
+          # Content freshness is important across fresh checkouts. The exact
+          # same nightly is required by the revision selector. Build scripts
+          # still use ordinary Cargo invalidation; never forge file mtimes.
+          cargo_flags=()
+          case "$MODE" in
+            cargo-artifacts|cargo-incremental) cargo_flags+=(-Z checksum-freshness) ;;
+          esac
+          command time -v -o "$RUNNER_TEMP/compile-time.txt" cargo nextest list "${cargo_flags[@]}" \
+            --locked --workspace --target x86_64-unknown-linux-gnu \
+            --no-default-features \
+            --features sccache/dist-tests,sccache/gpu-cas,sccache/direct-metrics,sccache/scheduler-dashboard,sccache-dashboard/ssr \
+            --lib --bins --test native_dist --list-type binaries-only --message-format json \
+            > "$RUNNER_TEMP/inventory.json"
+          {
+            echo "### $PHASE / $MODE"
+            printf 'Revision: %s\n' "$(git rev-parse HEAD)"
+            printf 'Incremental: %s\n' "$CARGO_INCREMENTAL"
+            printf 'Cargo freshness flags: %s\n' "${cargo_flags[*]}"
+            du -sh "$CARGO_TARGET_DIR" "$RUNNER_TEMP/sccache"
+            cat "$RUNNER_TEMP/compile-time.txt"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Exercise candidate binaries without recompiling
+        if: inputs.phase == 'measure'
+        shell: bash
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: |
+          cargo nextest run --binaries-metadata "$RUNNER_TEMP/inventory.json" \
+            --profile ci-isolated --run-ignored all --no-fail-fast --no-tests=fail \
+            -E 'test(=native_runtime_loader_bootstrap_executes_once) | test(=native_driver_wrapper_contracts)'
+      - name: Finalize mandatory upstream compiler cache
+        if: always()
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@8d8bad406644418fa0043e6a95bb04adaf844f17 # ci-release
+      - name: Preserve only the selected baseline state
+        if: inputs.phase == 'prime'
+        shell: bash
+        env:
+          MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          case "$MODE" in compiler-cache) directory=sccache ;; *) directory=cargo-target ;; esac
+          command time -v tar -C "$RUNNER_TEMP" -I 'zstd -1 -T0' -cf "$RUNNER_TEMP/cache.tar.zst" "$directory"
+          stat -c 'Compressed snapshot bytes: %s' "$RUNNER_TEMP/cache.tar.zst" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.phase == 'prime'
+        with:
+          name: cache-comparison-${{ inputs.mode }}
+          path: ${{ runner.temp }}/cache.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
