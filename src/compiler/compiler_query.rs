@@ -16,7 +16,21 @@ use crate::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Reuse {
     Verified,
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    VerifiedTokenlessSyntax,
     CaptureOnly,
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+impl Reuse {
+    const fn interval(self) -> Option<crate::server::activity::IntervalKind> {
+        match self {
+            Self::VerifiedTokenlessSyntax => {
+                Some(crate::server::activity::IntervalKind::CTokenlessPreprocessor)
+            }
+            _ => None,
+        }
+    }
 }
 
 // The argument owner travels with the actual invocation, not the async
@@ -117,7 +131,8 @@ pub(super) fn run_sync(
                 arguments,
                 stdin.map(super::probe_memo::ProbeInput::Stdin),
             )
-            .host_sensitive(reuse == Reuse::CaptureOnly);
+            .host_sensitive(reuse == Reuse::CaptureOnly)
+            .interval(reuse.interval());
             return memo.run_sync(&invocation);
         }
     }
@@ -127,11 +142,9 @@ pub(super) fn run_sync(
         .env_clear()
         .envs(environment)
         .args(arguments);
-    #[cfg(not(all(
-        target_env = "gnu",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )))]
-    let _ = reuse;
+    let _interval = reuse
+        .interval()
+        .map(crate::server::activity::TraceInterval::new);
     capture_bounded(command, cwd, stdin.as_deref())
 }
 

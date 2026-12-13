@@ -46,6 +46,7 @@ pub(super) struct Invocation {
     arguments: Vec<OsString>,
     input: Option<ProbeInput>,
     host_sensitive: bool,
+    interval: Option<crate::server::activity::IntervalKind>,
 }
 
 impl Invocation {
@@ -80,12 +81,21 @@ impl Invocation {
             arguments,
             input,
             host_sensitive: false,
+            interval: None,
         }
     }
 
     /// Hardware queries observe CPU state outside the filesystem witness.
     pub(super) const fn host_sensitive(mut self, host_sensitive: bool) -> Self {
         self.host_sensitive = host_sensitive;
+        self
+    }
+
+    pub(super) const fn interval(
+        mut self,
+        interval: Option<crate::server::activity::IntervalKind>,
+    ) -> Self {
+        self.interval = interval;
         self
     }
 
@@ -184,6 +194,9 @@ impl Invocation {
             Some(ProbeInput::Stdin(source)) => Some(source.as_slice()),
             None => None,
         };
+        let _interval = self
+            .interval
+            .map(crate::server::activity::TraceInterval::new);
         let (output, observed) = crate::build_runtime::discovery::query(
             command,
             private.path(),
