@@ -1,5 +1,5 @@
 # Build once from a signed archive snapshot and distribute the resulting content ID.
-ARG BASE=debian@sha256:62bd423aeee912639ca8ee681c2b762cb3e25137e0a92b20be455898a9f034ad
+ARG BASE=debian@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2
 FROM ${BASE}
 
 # Use the bootstrap archive keyring and signed snapshot metadata from the
