@@ -3752,6 +3752,8 @@ fn cold_backfill_measurement(count: usize, origin_count: usize) -> Result<()> {
         origin.finish(&service)?;
     }
     let stats = service.backfills.counts()?;
+    let elapsed = start.elapsed();
+    drop(service);
     assert_backfill_scaling(&stats, count, origin_count);
     eprintln!(
         "cold input backfill: {count} blobs, {origin_count} origins, {} inspections, {} index updates, {} registry acquisitions, {} subscriptions, selection {:?}, offer observation {selection_elapsed:?}, full transfer {:?}",
@@ -3760,7 +3762,7 @@ fn cold_backfill_measurement(count: usize, origin_count: usize) -> Result<()> {
         stats.locks,
         stats.subscriptions,
         stats.selection,
-        start.elapsed()
+        elapsed
     );
     Ok(())
 }
@@ -3894,6 +3896,7 @@ fn backfill_alternate_sources_cancellation_and_receivers_are_independent() -> Re
     drop(pin);
     c.finish(&service)?;
     assert_eq!(service.backfills.counts()?.active_flights, 0);
+    drop(service);
     Ok(())
 }
 
@@ -4019,6 +4022,7 @@ fn backfill_wait_hands_off_expired_claim_without_periodic_reap() -> Result<()> {
     service.fail(first.ticket, first.worker)?;
     service.fail(second.ticket, second.worker)?;
     assert_eq!(service.backfills.counts()?.active_flights, 0);
+    drop(service);
     Ok(())
 }
 
@@ -4083,6 +4087,7 @@ fn backfill_delayed_offer_cannot_revive_concurrently_received_content() -> Resul
     second.finish(&service)?;
     assert_eq!(service.backfills.counts()?.active_flights, 0);
     drop(pin);
+    drop(service);
     Ok(())
 }
 
@@ -4104,6 +4109,7 @@ fn backfill_receipt_before_claim_suppresses_other_origin() -> Result<()> {
     }
     assert_eq!(service.backfills.counts()?.active_flights, 0);
     drop(pin);
+    drop(service);
     Ok(())
 }
 
@@ -4140,6 +4146,7 @@ fn backfill_keeps_current_claim_when_an_earlier_demand_arrives() -> Result<()> {
     assert_eq!(next.blob, *earlier);
     service.fail(origin.ticket, origin.worker)?;
     assert_eq!(service.backfills.counts()?.active_flights, 0);
+    drop(service);
     Ok(())
 }
 
