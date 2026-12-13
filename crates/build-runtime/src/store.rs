@@ -2007,6 +2007,10 @@ impl NativeStore {
         write.open_table(BLOB_BIRTH)?;
         regret::initialize(&write, space::now_ms())?;
         write.open_table(BLOB_LAYOUTS)?;
+        // Old timestamp attestations have no clock domain; retain all CAS bytes.
+        write.delete_table(TableDefinition::<&[u8; 32], &[u8]>::new(
+            "blob_verified_versions_v1",
+        ))?;
         write.open_table(integrity::ATTESTATIONS)?;
         write.open_multimap_table(RESULT_ACTIONS)?;
         write.open_multimap_table(BLOB_ROOTS)?;

@@ -17,6 +17,7 @@ struct LocalFile {
 /// (directory membership, symlinks, and negative lookups).
 #[derive(Serialize, Deserialize)]
 pub struct InstalledTreeRecord {
+    clock: crate::MetadataClock,
     manifest: TreeManifest,
     files: BTreeMap<ContentId, Vec<LocalFile>>,
     hardlinks: BTreeMap<TreePath, FileVersion>,
@@ -26,6 +27,7 @@ impl InstalledTreeRecord {
     /// Capture only a fully local, mature, already verified tree.
     #[must_use = "only a complete mature record can authorize reuse"]
     pub fn from_prepared(tree: &PreparedTree) -> Option<Self> {
+        let clock = crate::MetadataClock::capture()?;
         let files = tree
             .content
             .0
@@ -41,7 +43,11 @@ impl InstalledTreeRecord {
                     .chain(&locators.alternatives)
                     .map(|file| {
                         Some(LocalFile {
-                            path: file.installation_path()?.as_os_str().as_bytes().to_vec(),
+                            path: file
+                                .installation_path(clock)?
+                                .as_os_str()
+                                .as_bytes()
+                                .to_vec(),
                             version: FileVersion::from(&file.stat),
                         })
                     })
@@ -50,6 +56,7 @@ impl InstalledTreeRecord {
             })
             .collect::<Option<BTreeMap<_, _>>>()?;
         Some(Self {
+            clock,
             manifest: (*tree.manifest).clone(),
             files,
             hardlinks: (*tree.hardlink_sources).clone(),
@@ -63,6 +70,9 @@ impl InstalledTreeRecord {
     /// # Errors
     /// Invalid manifest or inconsistent content closure in the retained record.
     pub fn restore(self) -> Result<Option<PreparedTree>> {
+        if !self.clock.is_current() {
+            return Ok(None);
+        }
         let (id, blobs) = self.manifest.identity_and_blobs()?;
         ensure!(
             self.files.keys().eq(blobs.keys()),
@@ -81,8 +91,11 @@ impl InstalledTreeRecord {
                 let Some(stat) = current_file(&path, file.version, blob.size) else {
                     return Ok(None);
                 };
-                sources.add_file(blob, PreparedFile::path(path, None, stat, true))?;
+                sources.add_file(blob, PreparedFile::path(path, None, stat, Some(self.clock)))?;
             }
+        }
+        if !self.clock.is_current() {
+            return Ok(None);
         }
         Ok(Some(PreparedTree {
             id,
@@ -121,10 +134,13 @@ impl PreparedTree {
         else {
             return false;
         };
+        let Some(clock) = crate::MetadataClock::capture() else {
+            return false;
+        };
         std::iter::once(&locators.primary)
             .chain(&locators.alternatives)
             .any(|locator| {
-                locator.installation_path() == Some(path)
+                locator.installation_path(clock) == Some(path)
                     && current_file(path, FileVersion::from(&locator.stat), blob.size).is_some()
             })
     }

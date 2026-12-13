@@ -231,6 +231,7 @@ fn matching_attested_version_must_still_be_mature_at_lookup() -> Result<()> {
     let fresh_record = AttestedFile {
         version: FileVersion::from(&fresh),
         blob,
+        clock: MetadataClock::capture().context("clock monitor")?,
     };
     assert_eq!(fresh_record.lookup(&fresh), None);
     let mut mature = fresh;
@@ -239,6 +240,7 @@ fn matching_attested_version_must_still_be_mature_at_lookup() -> Result<()> {
     let record = AttestedFile {
         version: FileVersion::from(&mature),
         blob,
+        clock: MetadataClock::capture().context("clock monitor")?,
     };
     assert_eq!(record.lookup(&mature), Some(blob));
     Ok(())

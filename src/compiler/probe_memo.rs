@@ -523,29 +523,36 @@ impl ProbeMemo {
             let update = match update {
                 RecordUpdate::Keep => Update::Keep,
                 RecordUpdate::Discard => Update::Discard,
-                RecordUpdate::Publish(record) => match crate::ipc::encode(&record) {
-                    Ok(bytes) if bytes.len() <= MAX_ENTRY_BYTES => Update::Publish(bytes),
-                    _ => {
-                        let external = rand::random();
-                        let retained = self.artifact(external, |offer| {
-                            if matches!(offer, Offer::Unavailable) {
-                                return Ok((false, ArtifactUpdate::Discard));
-                            }
-                            match probe_artifact::encode(&record) {
-                                Ok(file) => Ok((true, ArtifactUpdate::Publish(file))),
-                                Err(error) => {
-                                    debug!("could not encode compiler query: {error:#}");
-                                    Ok((false, ArtifactUpdate::Discard))
+                RecordUpdate::Publish(record) => {
+                    let publish = if matches!(&*record, Record::Immutable(_)) {
+                        Update::PublishImmutable
+                    } else {
+                        Update::Publish
+                    };
+                    match crate::ipc::encode(&record) {
+                        Ok(bytes) if bytes.len() <= MAX_ENTRY_BYTES => publish(bytes),
+                        _ => {
+                            let external = rand::random();
+                            let retained = self.artifact(external, |offer| {
+                                if matches!(offer, Offer::Unavailable) {
+                                    return Ok((false, ArtifactUpdate::Discard));
                                 }
+                                match probe_artifact::encode(&record) {
+                                    Ok(file) => Ok((true, ArtifactUpdate::Publish(file))),
+                                    Err(error) => {
+                                        debug!("could not encode compiler query: {error:#}");
+                                        Ok((false, ArtifactUpdate::Discard))
+                                    }
+                                }
+                            })?;
+                            if retained {
+                                publish(crate::ipc::encode(&Record::External(external))?)
+                            } else {
+                                Update::Discard
                             }
-                        })?;
-                        if retained {
-                            Update::Publish(crate::ipc::encode(&Record::External(external))?)
-                        } else {
-                            Update::Discard
                         }
                     }
-                },
+                }
             };
             Ok((result, update))
         })
