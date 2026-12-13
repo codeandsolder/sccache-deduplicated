@@ -4019,6 +4019,22 @@ mod tests {
                         next.spec.action_request()?.action_fingerprint()?
                     );
                     assert_eq!(replayed.spec.outputs, next.spec.outputs);
+                    // A replay hit may subsequently become an exact-result
+                    // miss. Exercise the same verified seed and live linker
+                    // observations again, without a new planning action.
+                    let mut seeded = plan.clone();
+                    assert!(seeded.preflight_cold_replay(Some(native), replay));
+                    let DependencyDecision::Verified { evidence, .. } =
+                        seeded.replay_runtime(Some(native), replay)?
+                    else {
+                        anyhow::bail!("seeded live link could not be revalidated");
+                    };
+                    seeded.spec.resolve_dependencies(Some(evidence))?;
+                    assert_eq!(
+                        seeded.spec.action_request()?.action_fingerprint()?,
+                        next.spec.action_request()?.action_fingerprint()?
+                    );
+                    assert_eq!(seeded.spec.outputs, next.spec.outputs);
                 }
                 result.qualify_incremental(&discovery)?;
                 return Ok((result, next, receipts));
@@ -5363,6 +5379,7 @@ void payload(void) {
             initial.spec.root.id,
             &BTreeMap::new(),
             &BTreeMap::new(),
+            initial.spec.runtime_dependencies.observes(),
         )?;
         let mut seeded = initial.clone();
         seeded.spec.root = preflight.root;
