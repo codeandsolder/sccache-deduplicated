@@ -338,6 +338,7 @@ impl ActionRequest {
     /// Apply the authenticated additional linker output contract to the
     /// scheduler's compact declaration, using the same output components
     /// as the worker's full execution specification.
+    #[cfg(any(test, all(unix, feature = "store")))]
     pub(crate) fn replace_link_outputs(
         &mut self,
         previous: &LinkOutputs,

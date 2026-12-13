@@ -554,12 +554,12 @@ pub enum DependencyDecision {
 pub type LinkOutputs = BTreeMap<String, OutputSpec>;
 
 /// Stable name for an independently captured linker companion.
-#[must_use]
+#[must_use = "the name binds the companion to its exact logical path"]
 pub fn link_output_name(path: &BuildPath) -> String {
     format!("link-companion-{}", ContentId::of(path.as_bytes()).to_hex())
 }
 
-pub(crate) fn validate_link_outputs(outputs: &LinkOutputs) -> Result<()> {
+pub fn validate_link_outputs(outputs: &LinkOutputs) -> Result<()> {
     for (name, output) in outputs {
         output.path.validate()?;
         ensure!(
@@ -594,6 +594,35 @@ impl DependencyResolution {
                 .layers
                 .iter()
                 .filter(|layer| !layer.kind.is_runtime()))
+    }
+
+    fn validate_link_extension(
+        &self,
+        previous: &ExecutionRoot,
+        previous_outputs: &LinkOutputs,
+    ) -> Result<()> {
+        ensure!(
+            self.root.recipe.layers.starts_with(&previous.recipe.layers)
+                && self.root.recipe.hardlinks == previous.recipe.hardlinks,
+            "live linker cannot replace admitted layers or inode equivalences"
+        );
+        for layer in &self.root.recipe.layers[previous.recipe.layers.len()..] {
+            ensure!(
+                !layer.kind.is_membership()
+                    && layer.source.is_none()
+                    && layer.destination.is_none(),
+                "late linker input is not a root extension"
+            );
+        }
+        ensure!(
+            previous_outputs.iter().all(|(name, old)| {
+                self.outputs
+                    .get(name)
+                    .is_some_and(|new| new.path == old.path && (!old.required || new.required))
+            }),
+            "live linker cannot remove or weaken an active output"
+        );
+        Ok(())
     }
 
     /// Validate a live extension or a whole-attempt runtime refinement.
@@ -644,27 +673,7 @@ impl DependencyResolution {
                 DependencyRequest::Link(_) | DependencyRequest::LinkResponse(_),
                 DependencyDecision::Link(command),
             ) => {
-                ensure!(
-                    self.root.recipe.layers.starts_with(&previous.recipe.layers)
-                        && self.root.recipe.hardlinks == previous.recipe.hardlinks,
-                    "live linker cannot replace admitted layers or inode equivalences"
-                );
-                for layer in &self.root.recipe.layers[previous.recipe.layers.len()..] {
-                    ensure!(
-                        !layer.kind.is_membership()
-                            && layer.source.is_none()
-                            && layer.destination.is_none(),
-                        "late linker input is not a root extension"
-                    );
-                }
-                ensure!(
-                    previous_outputs.iter().all(|(name, old)| {
-                        self.outputs.get(name).is_some_and(|new| {
-                            new.path == old.path && (!old.required || new.required)
-                        })
-                    }),
-                    "live linker cannot remove or weaken an active output"
-                );
+                self.validate_link_extension(previous, previous_outputs)?;
                 command.validate()?;
                 ensure!(
                     command.stdin.is_none()
