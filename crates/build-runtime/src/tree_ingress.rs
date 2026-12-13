@@ -982,6 +982,30 @@ mod tests {
         manifest(&parts)
     }
 
+    fn concurrent_resident_offers(
+        service: &TreeIngress,
+        owner: PeerId,
+        declarations: Vec<(Ticket, TreeManifest)>,
+        id: TreeId,
+    ) -> Result<()> {
+        std::thread::scope(|scope| {
+            let offers = declarations
+                .into_iter()
+                .map(|(ticket, declaration)| {
+                    scope.spawn(move || service.offer(ticket, owner, declaration))
+                })
+                .collect::<Vec<_>>();
+            for offer in offers {
+                let offer = offer
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("concurrent offer panicked"))??;
+                assert_eq!(offer.id, id);
+                assert!(offer.missing.is_empty());
+            }
+            Ok(())
+        })
+    }
+
     #[tokio::test]
     async fn verified_ingress_reuses_declaration_and_shared_pins_until_durable_reopen() -> Result<()>
     {
@@ -1041,22 +1065,11 @@ mod tests {
         drop(proof);
         store.take_reservation_work();
         let tickets = (0..8).map(|_| Ticket(rand::random())).collect::<Vec<_>>();
-        std::thread::scope(|scope| -> Result<()> {
-            let offers = tickets
-                .iter()
-                .map(|&ticket| {
-                    let tree = tree.clone();
-                    let service = &service;
-                    scope.spawn(move || service.offer(ticket, owner, tree))
-                })
-                .collect::<Vec<_>>();
-            for offer in offers {
-                let offer = offer.join().expect("concurrent offer")?;
-                assert_eq!(offer.id, id);
-                assert!(offer.missing.is_empty());
-            }
-            Ok(())
-        })?;
+        let declarations = tickets
+            .iter()
+            .map(|&ticket| (ticket, tree.clone()))
+            .collect();
+        concurrent_resident_offers(&service, owner, declarations, id)?;
         assert_eq!(store.take_tree_work(), expected(tickets.len()));
         // Live lease: no disk manifest decode, presence probe, or new root pin.
         assert_eq!(store.take_reservation_work(), Work::default());
@@ -1078,9 +1091,21 @@ mod tests {
         }
         assert_eq!(service.registry()?.bytes, 0);
         drop((service, store));
+        verify_cold_reopened_tree(dir.path(), ticket, owner, &tree, id, payloads.len()).await
+    }
+
+    async fn verify_cold_reopened_tree(
+        dir: &std::path::Path,
+        ticket: Ticket,
+        owner: PeerId,
+        tree: &TreeManifest,
+        id: TreeId,
+        distinct_blobs: usize,
+    ) -> Result<()> {
+        use crate::store::reservation_observation::{TreeWork, Work};
         // A cold reopened store must independently check the durable record
         // and every physical member, but needs no second manifest digest.
-        let store = NativeStore::open(dir.path())?;
+        let store = NativeStore::open(dir)?;
         let service = large_ingress_service(&store, 8)?;
         let offer = service.offer(ticket, owner, tree.clone())?;
         assert_eq!(offer.id, id);
@@ -1090,13 +1115,16 @@ mod tests {
             TreeWork {
                 decodes: 1,
                 decoded_entries: tree.entries.len(),
-                ..expected(1)
+                verifications: 1,
+                verified_entries: tree.entries.len(),
+                closure_entries: distinct_blobs,
+                charges: 1,
             }
         );
         assert_eq!(
             store.take_reservation_work(),
             Work {
-                probes: payloads.len(),
+                probes: distinct_blobs,
                 tree_pins: 1,
                 ..Work::default()
             }
@@ -1110,7 +1138,7 @@ mod tests {
         ));
         assert_eq!(
             store.collect_garbage(32)?.blobs,
-            u64::try_from(payloads.len())?
+            u64::try_from(distinct_blobs)?
         );
         Ok(())
     }
@@ -1312,25 +1340,7 @@ mod tests {
             .map(|_| (Ticket(rand::random()), tree.clone()))
             .collect::<Vec<_>>();
         let started = Instant::now();
-        std::thread::scope(|scope| -> Result<()> {
-            let offers = declarations
-                .into_iter()
-                .map(|(ticket, declaration)| {
-                    let service = &service;
-                    scope.spawn(move || service.offer(ticket, owner, declaration))
-                })
-                .collect::<Vec<_>>();
-            for offer in offers {
-                assert!(
-                    offer
-                        .join()
-                        .expect("concurrent ingress")?
-                        .missing
-                        .is_empty()
-                );
-            }
-            Ok(())
-        })?;
+        concurrent_resident_offers(&service, owner, declarations, id)?;
         eprintln!(
             "8 concurrent warm offers={:?}, work={:?}, reservations={:?}",
             started.elapsed(),

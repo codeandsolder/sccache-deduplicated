@@ -475,7 +475,6 @@ fn benchmark_worker_tree_ingress() -> Result<()> {
     use sccache_build::{BlobEncoding, NativeStore, TreeIngress, TreeIngressLimits, wire::Ticket};
 
     const DISTINCT: u32 = 256;
-    const CONCURRENT: u8 = 8;
     let payloads = (0..DISTINCT)
         .map(|i| {
             let bytes = i.to_le_bytes().repeat(1024);
@@ -558,6 +557,26 @@ fn benchmark_worker_tree_ingress() -> Result<()> {
         ensure!(runtime.block_on(service.commit(warm_ticket))? == id);
         Ok(())
     })?;
+    measure_concurrent_worker_ingress(&service, owner, &manifest, id, metadata)?;
+    let lease = store.lookup_tree(id)?.context("durable input missing")?;
+    ensure!(lease.manifest() == &manifest);
+    for (blob, bytes) in &payloads {
+        let mut actual = Vec::new();
+        std::io::Read::read_to_end(&mut lease.open_blob(blob.id)?, &mut actual)?;
+        ensure!(&actual == bytes);
+    }
+    Ok(())
+}
+
+fn measure_concurrent_worker_ingress(
+    service: &sccache_build::TreeIngress,
+    owner: PeerId,
+    manifest: &TreeManifest,
+    id: TreeId,
+    metadata: u64,
+) -> Result<()> {
+    use sccache_build::wire::Ticket;
+    const CONCURRENT: u8 = 8;
     let declarations = (2..2 + CONCURRENT)
         .map(|i| (Ticket([i; 32]), manifest.clone()))
         .collect::<Vec<_>>();
@@ -570,7 +589,6 @@ fn benchmark_worker_tree_ingress() -> Result<()> {
                 let tasks = declarations
                     .into_iter()
                     .map(|(ticket, declaration)| {
-                        let service = &service;
                         scope.spawn(move || {
                             let offer = service.offer(ticket, owner, declaration)?;
                             ensure!(offer.id == id && offer.missing.is_empty());
@@ -585,13 +603,5 @@ fn benchmark_worker_tree_ingress() -> Result<()> {
                 Ok(())
             })
         },
-    )?;
-    let lease = store.lookup_tree(id)?.context("durable input missing")?;
-    ensure!(lease.manifest() == &manifest);
-    for (blob, bytes) in &payloads {
-        let mut actual = Vec::new();
-        std::io::Read::read_to_end(&mut lease.open_blob(blob.id)?, &mut actual)?;
-        ensure!(&actual == bytes);
-    }
-    Ok(())
+    )
 }
