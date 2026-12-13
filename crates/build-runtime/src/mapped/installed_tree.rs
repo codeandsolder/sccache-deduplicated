@@ -74,17 +74,9 @@ impl InstalledTreeRecord {
             for file in files {
                 let path = PathBuf::from(std::ffi::OsStr::from_bytes(&file.path));
                 ensure!(path.is_absolute(), "relative installed source locator");
-                let Ok(stat) = lstat(&path) else {
+                let Some(stat) = current_file(&path, file.version, blob.size) else {
                     return Ok(None);
                 };
-                if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
-                    || !file.version.is_mature()
-                    || FileVersion::from(&stat) != file.version
-                    || u64::try_from(stat.st_size)? != blob.size
-                    || accessat(CWD, &path, Access::READ_OK, AtFlags::EACCESS).is_err()
-                {
-                    return Ok(None);
-                }
                 sources.add_file(blob, PreparedFile::path(path, None, stat, true))?;
             }
         }
@@ -97,7 +89,41 @@ impl InstalledTreeRecord {
     }
 }
 
+// A locator admitted from a mature observation must still be readable and
+// identify the same regular inode in the caller's current namespace.
+fn current_file(path: &Path, version: FileVersion, size: u64) -> Option<Stat> {
+    let stat = lstat(path).ok()?;
+    (FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
+        && version.is_mature()
+        && FileVersion::from(&stat) == version
+        && u64::try_from(stat.st_size).ok()? == size
+        && accessat(CWD, path, Access::READ_OK, AtFlags::EACCESS).is_ok())
+    .then_some(stat)
+}
+
 impl PreparedTree {
+    /// Whether a freshly selected duplicate file still has the exact mature
+    /// local provenance admitted for this placement.
+    pub fn has_current_local_file(&self, destination: &TreePath, path: &Path) -> bool {
+        let Some(TreeEntry::File { blob, .. }) = self.manifest.entries.get(destination) else {
+            return false;
+        };
+        let Some(PreparedSource::File(locators)) = self
+            .content
+            .0
+            .get(&blob.id)
+            .and_then(|source| source.local.as_ref())
+        else {
+            return false;
+        };
+        std::iter::once(&locators.primary)
+            .chain(&locators.alternatives)
+            .any(|locator| {
+                locator.installation_path() == Some(path)
+                    && current_file(path, FileVersion::from(&locator.stat), blob.size).is_some()
+            })
+    }
+
     /// Union independently selected toolchain inventories. Overlapping
     /// placements must identify the same inode metadata and content.
     /// Keep all verified local locators and reference providers.
@@ -112,10 +138,13 @@ impl PreparedTree {
                 Entry::Vacant(slot) => {
                     slot.insert(entry.clone());
                 }
-                Entry::Occupied(slot) => ensure!(
-                    slot.get() == entry,
-                    "conflicting toolchain inventory at {path:?}"
-                ),
+                Entry::Occupied(slot) => {
+                    ensure!(
+                        slot.get() == entry
+                            && self.hardlink_sources.get(path) == other.hardlink_sources.get(path),
+                        "conflicting toolchain inventory at {path:?}"
+                    );
+                }
             }
         }
         let mut hardlinks = (*self.hardlink_sources).clone();

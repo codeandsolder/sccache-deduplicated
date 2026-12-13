@@ -424,26 +424,20 @@ mod toolchain_imp {
         pub(crate) fn installed_files(&self) -> super::InstalledFiles {
             use std::os::unix::ffi::OsStrExt;
             let mut destinations = BTreeMap::new();
-            let mut spellings = BTreeSet::new();
             for (destination, file) in &self.file_set {
                 destinations.insert(
                     destination.as_os_str().as_bytes().to_vec(),
                     file.source.resolved.as_os_str().as_bytes().to_vec(),
                 );
-                for path in std::iter::once(&file.source.resolved).chain(&file.source.aliases) {
-                    spellings.insert(path.as_os_str().as_bytes().to_vec());
-                }
             }
-            super::InstalledFiles {
-                destinations,
-                spellings,
-            }
+            super::InstalledFiles { destinations }
         }
 
         /// Reuse the exact installed file, not just another file with equal
         /// bytes. Keep any freshly discovered loader aliases and topology.
         pub(crate) fn reuse_installed_files(
             &mut self,
+            tree: &crate::build_runtime::PreparedTree,
             installed: &super::InstalledFiles,
         ) -> Result<()> {
             use std::os::unix::ffi::OsStrExt;
@@ -467,7 +461,15 @@ mod toolchain_imp {
                             == *destination,
                         "toolchain root mapping changed after discovery"
                     );
-                    reused.push(destination.clone());
+                    // Fresh runtime discovery may have raced a toolchain
+                    // change. Only remove the duplicate capture when it is
+                    // still the admitted mature inode, not just the same path.
+                    let path = crate::build_runtime::TreePath::new(
+                        destination.as_os_str().as_bytes().to_vec(),
+                    )?;
+                    if tree.has_current_local_file(&path, &file.source.resolved) {
+                        reused.push(destination.clone());
+                    }
                 }
             }
             for path in reused {

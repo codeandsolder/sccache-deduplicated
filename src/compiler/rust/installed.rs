@@ -4,7 +4,7 @@
 //! caller namespace; all other loader and explicit dependencies stay fresh.
 use super::*;
 use crate::{
-    build_runtime::{InstalledTreeRecord, PreparedTree},
+    build_runtime::{InstalledTreeRecord, MappedTree, PreparedTree},
     compiler::{native::NativePreparation, probe_memo::ProbeMemo},
     server::{
         activity::{IntervalKind, TraceInterval},
@@ -18,20 +18,33 @@ struct Record {
     witness: pkg::InventoryWitness,
     tree: InstalledTreeRecord,
     files: pkg::InstalledFiles,
+    other_targets: BTreeSet<String>,
+}
+
+struct Layer {
+    tree: PreparedTree,
+    files: pkg::InstalledFiles,
+    other_targets: BTreeSet<String>,
 }
 
 impl RustToolchainPackager {
-    fn installed_key(&self, scope: RustToolchainScope) -> Result<[u8; 32]> {
+    fn installed_key(
+        &self,
+        scope: RustToolchainScope,
+        alias: Option<&Path>,
+        target_layer: Option<&str>,
+    ) -> Result<[u8; 32]> {
         let resolved = self.sysroot.canonicalize()?;
         Ok(sccache_binary_codec::encoding().digest(
-            b"sccache-selected-rust-installation-v1\0",
+            b"sccache-selected-rust-installation-v3\0",
             &(
                 self.sysroot.as_os_str().as_encoded_bytes(),
                 resolved.as_os_str().as_encoded_bytes(),
                 self.canonical,
+                alias.map(|path| path.as_os_str().as_encoded_bytes()),
                 &self.host,
-                &self.target,
                 self.virtual_source_locations && scope == RustToolchainScope::Compiler,
+                target_layer,
             ),
         )?)
     }
@@ -39,9 +52,10 @@ impl RustToolchainPackager {
     pub(super) fn installed_libraries(
         &self,
         scope: RustToolchainScope,
+        alias: Option<&Path>,
         native: &NativePreparation,
     ) -> Result<(PreparedTree, pkg::InstalledFiles)> {
-        self.memo_libraries(scope, &native.installed_tree_memo(), |mapping| {
+        self.memo_libraries(scope, alias, &native.installed_tree_memo(), |mapping| {
             native.prepare_toolchain_mapping(mapping)
         })
     }
@@ -49,11 +63,32 @@ impl RustToolchainPackager {
     fn memo_libraries(
         &self,
         scope: RustToolchainScope,
+        alias: Option<&Path>,
         memo: &ProbeMemo,
-        prepare: impl FnOnce(crate::build_runtime::MappedTree) -> Result<PreparedTree>,
+        mut prepare: impl FnMut(MappedTree) -> Result<PreparedTree>,
     ) -> Result<(PreparedTree, pkg::InstalledFiles)> {
         let _memo = TraceInterval::new(IntervalKind::InstalledToolchainMemo);
-        let key = self.installed_key(scope)?;
+        // All actions share the host libraries and target-independent
+        // extensions. Only an independently identified cross std component
+        // needs its own inventory. Unknown target-like directories are common.
+        let mut common = self.memo_layer(scope, alias, memo, None, &mut prepare)?;
+        if common.other_targets.contains(&self.target) {
+            let target = self.memo_layer(scope, alias, memo, Some(&self.target), &mut prepare)?;
+            common.files.merge(target.files)?;
+            common.tree = common.tree.union(target.tree)?;
+        }
+        Ok((common.tree, common.files))
+    }
+
+    fn memo_layer(
+        &self,
+        scope: RustToolchainScope,
+        alias: Option<&Path>,
+        memo: &ProbeMemo,
+        target_layer: Option<&str>,
+        prepare: &mut impl FnMut(MappedTree) -> Result<PreparedTree>,
+    ) -> Result<Layer> {
+        let key = self.installed_key(scope, alias, target_layer)?;
         memo.installed_tree(key, |previous| {
             crate::compiler::preparation::checkpoint()?;
             if let Some(previous) = previous {
@@ -63,24 +98,39 @@ impl RustToolchainPackager {
                     && let Ok(Some(tree)) = record.tree.restore()
                     && record.witness.current()
                 {
-                    trace!("verified installed Rust tree memo hit");
-                    return Ok(((tree, record.files), Update::Keep));
+                    return Ok((
+                        Layer {
+                            tree,
+                            files: record.files,
+                            other_targets: record.other_targets,
+                        },
+                        Update::Keep,
+                    ));
                 }
             }
             let mut witness = pkg::InventoryWitness::default();
-            let (mapping, files) = {
+            let (mapping, files, other_targets) = {
                 let _inventory = TraceInterval::new(IntervalKind::InstalledToolchainInventory);
-                let mut builder = self.base_builder();
-                self.add_libraries(scope, &mut builder, |path, kind| {
-                    if let Some(kind) = kind {
+                let mut builder = self.base_builder(alias);
+                let other_targets = if let Some(target) = target_layer {
+                    let path = self.sysroot.join(LIBS_DIR).join("rustlib").join(target);
+                    witness.observe(&path);
+                    builder.add_dir_contents_observed(&path, |path, kind| {
                         witness.walk_entry(path, kind);
-                    } else {
-                        witness.observe(path);
-                    }
-                })?;
+                    })?;
+                    BTreeSet::new()
+                } else {
+                    self.add_libraries(scope, &self.host, &mut builder, |path, kind| {
+                        if let Some(kind) = kind {
+                            witness.walk_entry(path, kind);
+                        } else {
+                            witness.observe(path);
+                        }
+                    })?
+                };
                 builder.witness_inventory(&mut witness);
                 let files = builder.installed_files();
-                (builder.into_native_mapping()?, files)
+                (builder.into_native_mapping()?, files, other_targets)
             };
             let tree = {
                 let _digest = TraceInterval::new(IntervalKind::ToolchainDigestCapture);
@@ -93,6 +143,7 @@ impl RustToolchainPackager {
                             witness,
                             tree: record,
                             files: files.clone(),
+                            other_targets: other_targets.clone(),
                         })
                         .ok()?;
                         (bytes.len() <= MAX_ENTRY_BYTES).then_some(Update::Publish(bytes))
@@ -101,7 +152,14 @@ impl RustToolchainPackager {
             } else {
                 Update::Discard
             };
-            Ok(((tree, files), update))
+            Ok((
+                Layer {
+                    tree,
+                    files,
+                    other_targets,
+                },
+                update,
+            ))
         })
     }
 }

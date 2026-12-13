@@ -1381,8 +1381,15 @@ installation changes. Catalog format v3 rejects older attestations because
 their digest acquisition could have crossed the maturity boundary. Missing, stale, changed and uncovered files use ordinary content
 hashing. Treat the catalog as trusted local installation metadata and store
 it in root-owned, non-writable directories for shared mode. The command
-publishes it atomically. The compiler still discovers exact
-libraries, executable paths, symlinks, target files and host dependencies.
+publishes it atomically. The compiler still selects exact libraries, executable paths, symlinks,
+target files and host dependencies. Rust installation inventory memos reuse
+the verified common host library tree and independently selected cross-target
+trees across actions in the same authenticated namespace. They validate
+directory membership, symlinks, negative selection lookups and mature local
+file versions before reuse, avoiding repeated file enumeration, hashing
+and descriptor transport on a hit. Runtime loader selection and explicitly
+declared inputs remain invocation-specific. A read-only bind or a matching
+installation catalog does not establish immutable installation provenance.
 No action identity or sandbox tree identity changes solely because a catalog
 is present. Preseeding the scheduler with original package bytes lets the
 same content-addressed tree negotiation avoid uploads of already-known

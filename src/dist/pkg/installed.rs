@@ -125,16 +125,27 @@ impl InventoryWitness {
 }
 
 /// Exact file placements already supplied by an installed inventory.
-/// Keep lexical aliases as well as resolved paths; a new alias may require
-/// a different tree entry even if its final bytes are already available.
+/// A freshly selected alias is still discovered in the runtime layer.
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct InstalledFiles {
     pub(super) destinations: BTreeMap<Vec<u8>, Vec<u8>>,
-    pub(super) spellings: BTreeSet<Vec<u8>>,
 }
 
 impl InstalledFiles {
-    pub(crate) fn contains(&self, path: &Path) -> bool {
-        self.spellings.contains(path.as_os_str().as_bytes())
+    pub(crate) fn merge(&mut self, other: Self) -> anyhow::Result<()> {
+        for (destination, source) in other.destinations {
+            match self.destinations.entry(destination) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(source);
+                }
+                std::collections::btree_map::Entry::Occupied(slot) => {
+                    anyhow::ensure!(
+                        slot.get() == &source,
+                        "conflicting installed file placements"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 }
