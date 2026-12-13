@@ -39,6 +39,8 @@ pub(super) struct PeerDownloadStats {
     last_header_failure: Option<crate::dist::cluster_routes::Route>,
     headers: Duration,
     body: Duration,
+    route_selection: Duration,
+    route_bookkeeping: Duration,
     server_samples: u64,
     server: crate::dist::http::transport::PeerServiceTiming,
     #[cfg(feature = "dist-client")]
@@ -239,6 +241,14 @@ impl BlobDeliveryStats {
                 nanos(self.peer.headers).to_string(),
             ),
             ("sccache.result.body_ns", nanos(self.peer.body).to_string()),
+            (
+                "sccache.result.route_selection_ns",
+                nanos(self.peer.route_selection).to_string(),
+            ),
+            (
+                "sccache.result.route_bookkeeping_ns",
+                nanos(self.peer.route_bookkeeping).to_string(),
+            ),
             (
                 "sccache.result.server_timing_samples",
                 self.peer.server_samples.to_string(),
@@ -634,21 +644,20 @@ impl NativeCacheClient {
         &self,
         plan: &BlobSourcePlan,
         deadline: Instant,
-        stats: Option<&mut PeerDownloadStats>,
+        mut stats: Option<&mut PeerDownloadStats>,
         consume: F,
     ) -> Result<Option<T>>
     where
         F: FnMut(MeasuredReader<AsyncResponseReader>, BlobEncoding) -> Fut,
         Fut: Future<Output = Result<T>>,
     {
-        self.action_wait(self.try_peer_routes(
-            plan,
-            self.direct_candidates(plan),
-            deadline,
-            stats,
-            consume,
-        ))
-        .await
+        let started = Instant::now();
+        let candidates = self.direct_candidates(plan);
+        if let Some(stats) = &mut stats {
+            stats.route_selection += started.elapsed();
+        }
+        self.action_wait(self.try_peer_routes(plan, candidates, deadline, stats, consume))
+            .await
     }
 
     async fn try_peer_routes<T, F, Fut>(
@@ -731,6 +740,7 @@ impl NativeCacheClient {
                     match consumed {
                         Ok(value) => {
                             self.check_action()?;
+                            let started = Instant::now();
                             self.note_verified_delivery(
                                 plan,
                                 source.peer,
@@ -738,6 +748,9 @@ impl NativeCacheClient {
                                 completion.get(),
                                 elapsed,
                             );
+                            if let Some(stats) = stats.as_deref_mut() {
+                                stats.route_bookkeeping += started.elapsed();
+                            }
                             return Ok(Some(value));
                         }
                         Err(error) if error.is::<BlobDestinationError>() => return Err(error),
