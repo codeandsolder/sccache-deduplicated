@@ -4567,6 +4567,26 @@ where
             canonical_paths = None;
         }
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        if native_discovery
+            && let Some(paths) = canonical_paths.as_mut()
+            && !paths.preserve_alias_namespaces(
+                source_files
+                    .iter()
+                    .chain(&observed_dirs)
+                    .chain(&abs_externs)
+                    .chain(&abs_staticlibs)
+                    .chain(&archive_lookup_paths)
+                    .chain(&archive_members)
+                    .chain(&target_json_files)
+                    .chain(std::iter::once(&cwd))
+                    .chain(canonical_output_dir.iter())
+                    .chain(self.parsed_args.crate_link_paths.iter())
+                    .map(PathBuf::as_path),
+            )
+        {
+            canonical_paths = None;
+        }
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let workspace_projection = if !workspace_inputs.is_empty()
             && let Some(paths) = canonical_paths.as_mut()
         {
@@ -4642,17 +4662,6 @@ where
                     .map(PathBuf::as_path),
             )
         {
-            canonical_paths = None;
-        }
-
-        // Directory-only observations (stat/opendir) can traverse an alias
-        // into a relocated toolchain without opening any file through it.
-        // Keep the entire action in the exact native namespace in that case.
-        if canonical_paths.as_ref().is_some_and(|paths| {
-            observed_dirs
-                .iter()
-                .any(|path| paths.has_unmapped_relocated_alias(path))
-        }) {
             canonical_paths = None;
         }
 
@@ -5761,7 +5770,9 @@ impl Compilation for RustCompilation {
             generated_files,
             path_transformer,
         };
-        let canonical = canonical_paths.is_some();
+        let canonical = canonical_paths
+            .as_ref()
+            .is_some_and(CanonicalRustPaths::relocates_toolchain);
         let toolchain_packager = RustToolchainPackager {
             #[cfg(all(
                 target_os = "linux",

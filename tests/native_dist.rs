@@ -7555,10 +7555,14 @@ fn native_rust_external_literal_dependency_contract(
     use std::os::unix::fs::symlink;
     let external = fixture.root.join("external-data");
     fs::create_dir(&external)?;
-    let data = external.join("data.txt");
+    let cargo_home = fixture.root.join("shared-cargo-home");
+    fs::create_dir(&cargo_home)?;
+    let data = cargo_home.join("data.txt");
     let alias = external.join("alias.txt");
     fs::write(&data, b"external-first")?;
-    symlink("data.txt", &alias)?;
+    // The literal alias crosses a relocated Cargo root. Its topology must
+    // survive without making the independent source and target roots physical.
+    symlink("../shared-cargo-home/data.txt", &alias)?;
     let source = format!(
         "pub fn value() -> &'static str {{ include_str!({:?}) }}",
         alias.to_str().context("external path")?
@@ -7589,6 +7593,7 @@ fn native_rust_external_literal_dependency_contract(
                     .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
                     .env("SCCACHE_CANONICAL_BUILD_ROOT", &workspace)
                     .env("CARGO_TARGET_DIR", &lease)
+                    .env("CARGO_HOME", &cargo_home)
                     .env_remove("CARGO_BUILD_BUILD_DIR");
                 if refresh {
                     command.env("SCCACHE_RECACHE", "1");

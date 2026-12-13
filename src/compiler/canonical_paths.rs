@@ -651,6 +651,89 @@ impl CanonicalRustPaths {
         paths.is_empty() || self.preserve_observed_namespace(&paths)
     }
 
+    /// Keep exact input topology while preserving independent relocation
+    /// roots. Removing a nested root can expose a relocated ancestor; all
+    /// materialized coordinates must be independent of those roots too.
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    pub(super) fn preserve_literal_namespaces<'a>(
+        &mut self,
+        inputs: impl IntoIterator<Item = &'a Path>,
+    ) -> bool {
+        let Ok(coordinates) = inputs
+            .into_iter()
+            .map(dist::pkg::literal_input_coordinates)
+            .collect::<crate::errors::Result<Vec<_>>>()
+        else {
+            return false;
+        };
+        let coordinates = coordinates.into_iter().flatten().collect::<Vec<_>>();
+        loop {
+            let remove = coordinates
+                .iter()
+                .filter_map(|path| self.roots.mapped_root(path))
+                .map(|(_, root, _)| root.canonical.clone())
+                .collect::<HashSet<_>>();
+            if remove.is_empty() {
+                return coordinates.iter().all(|coordinate| {
+                    !coordinate.starts_with("/tmp/home")
+                        && !self
+                            .roots
+                            .iter()
+                            .any(|root| coordinate.starts_with(&root.canonical))
+                });
+            }
+            self.roots.retain(|root| !remove.contains(&root.canonical));
+        }
+    }
+
+    /// The physical input planner retains the actual symlink and parent
+    /// traversal topology for literal inputs. Preserve the affected roots,
+    /// not the entire action, when that topology crosses relocated roots.
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    pub(super) fn preserve_alias_namespaces<'a>(
+        &mut self,
+        inputs: impl IntoIterator<Item = &'a Path>,
+    ) -> bool {
+        let aliases = inputs
+            .into_iter()
+            .filter_map(|path| {
+                let resolved = path.canonicalize().ok()?;
+                (resolved != path).then_some((path, resolved))
+            })
+            .collect::<Vec<_>>();
+        loop {
+            let before = self.roots.declared.len();
+            let literal = aliases
+                .iter()
+                .filter_map(|(path, resolved)| {
+                    // Explicit literal subtrees retain finer-grained placement
+                    // through preserve_literal_input_paths.
+                    (!self
+                        .roots
+                        .literal_roots
+                        .iter()
+                        .any(|root| path.starts_with(root))
+                        && (self.to_canonical(path) == *path
+                            || !self.observed_root_is_known(path, Some(resolved), false)))
+                    .then_some(*path)
+                })
+                .collect::<Vec<_>>();
+            if !self.preserve_literal_namespaces(literal) {
+                return false;
+            }
+            if self.roots.declared.len() == before {
+                return true;
+            }
+        }
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    pub(super) fn relocates_toolchain(&self) -> bool {
+        self.roots
+            .iter()
+            .any(|root| root.canonical == Path::new("/rust"))
+    }
+
     /// Keep the resolved targets of actual reads through a literal subtree
     /// at their physical coordinates. In particular a generated file may be
     /// a symlink into an otherwise independently relocated input root.
@@ -854,18 +937,6 @@ impl CanonicalRustPaths {
         })
     }
 
-    /// An unmapped lexical path traversing into a relocated root cannot be
-    /// captured independently of the toolchain's relocated tree. Its actual
-    /// symlink target must remain available at its physical name, not be
-    /// silently redirected to a different namespace. The native physical
-    /// planner can represent both paths without changing their topology.
-    pub(super) fn has_unmapped_relocated_alias(&self, path: &Path) -> bool {
-        self.to_canonical(path) == path
-            && path
-                .canonicalize()
-                .is_ok_and(|resolved| self.to_canonical(&resolved) != resolved)
-    }
-
     /// System inputs remain in the physical namespace alongside relocated
     /// compiler roots. In particular, tracing a procedural macro observes the
     /// dynamic loader's libraries, which must not invalidate lease relocation.
@@ -994,14 +1065,20 @@ impl CanonicalRustPaths {
             RustEnvironmentPath::Cargo => {
                 // Cargo may invoke procedural macros that call Cargo again. A
                 // site wrapper may not exist on the worker; use packaged Cargo.
-                if self.rust_root.join("bin/cargo.real").is_file() {
-                    OsString::from("/rust/bin/cargo.real")
+                let executable = if self.rust_root.join("bin/cargo.real").is_file() {
+                    "bin/cargo.real"
                 } else {
-                    OsString::from("/rust/bin/cargo")
-                }
+                    "bin/cargo"
+                };
+                self.to_canonical(&self.rust_root.join(executable))
+                    .into_os_string()
             }
-            RustEnvironmentPath::Rustc => OsString::from("/rust/bin/rustc"),
-            RustEnvironmentPath::Rustdoc => OsString::from("/rust/bin/rustdoc"),
+            RustEnvironmentPath::Rustc => self
+                .to_canonical(&self.rust_root.join("bin/rustc"))
+                .into_os_string(),
+            RustEnvironmentPath::Rustdoc => self
+                .to_canonical(&self.rust_root.join("bin/rustdoc"))
+                .into_os_string(),
             RustEnvironmentPath::Ordinary => self.os_to_canonical(value),
             RustEnvironmentPath::Other => self.normalize_os_value(value),
         }
@@ -2111,7 +2188,7 @@ mod tests {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     #[test]
-    fn unmapped_toolchain_alias_requires_physical_native_topology() -> anyhow::Result<()> {
+    fn unmapped_toolchain_alias_preserves_other_relocation_roots() -> anyhow::Result<()> {
         use crate::build_runtime::{TreeMetadata, TreeRecipe};
         use crate::dist::pkg::{CompilerInputs, ToolchainPackageBuilder};
         let temp = tempfile::tempdir()?;
@@ -2128,17 +2205,14 @@ mod tests {
         let env = vec![("SCCACHE_EXPERIMENTAL_CANONICAL_RUST".into(), "1".into())];
         let mut roots = CanonicalRustPaths::from_env(&env, &workspace, &rust)
             .ok_or_else(|| anyhow::anyhow!("missing canonical roots"))?;
-        assert!(roots.has_unmapped_relocated_alias(&alias));
-        assert!(roots.has_unmapped_relocated_alias(&alias.join("lib")));
         assert!(!roots.native_input_is_visible(&alias.join("lib/compiler.so")));
         assert!(roots.native_input_is_visible(&rust.join("lib/compiler.so")));
-        assert!(!roots.has_unmapped_relocated_alias(&workspace));
         // Recreate the disagreement between independent package and source
         // snapshots, and prove that the selected physical layout composes.
         let compose =
             |mapping: Option<&CanonicalRustPaths>, register_alias: bool| -> anyhow::Result<_> {
                 let mut toolchain = ToolchainPackageBuilder::new();
-                if mapping.is_some() {
+                if mapping.is_some_and(CanonicalRustPaths::relocates_toolchain) {
                     toolchain.add_root_mapping(rust.clone(), PathBuf::from("/rust"));
                     if register_alias {
                         toolchain.add_root_mapping(alias.clone(), PathBuf::from("/rust"));
@@ -2167,12 +2241,25 @@ mod tests {
                 )
             };
         assert!(compose(Some(&roots), false).is_err());
-        compose(None, false)?.validate()?;
+        let mut literal = roots.clone();
+        literal.allow_literal_inputs();
+        assert!(literal.preserve_alias_namespaces([alias.join("lib").as_path()]));
+        assert!(literal.native_input_is_visible(&alias.join("lib/compiler.so")));
+        assert_eq!(literal.to_canonical(&rust), rust);
+        assert_eq!(literal.to_canonical(&workspace), Path::new("/build"));
+        assert_eq!(
+            literal.to_canonical(&workspace.join("target/debug/deps")),
+            Path::new("/target/debug/deps")
+        );
+        assert_eq!(
+            literal.env_value_to_canonical(OsStr::new("RUSTC"), OsStr::new("rustc")),
+            rust.join("bin/rustc").into_os_string()
+        );
+        compose(Some(&literal), false)?.validate()?;
 
         // The compiler's verified invocation alias must be registered before
         // any root is chosen. No physical-layout escape for its output lease.
         roots.register_compiler_alias(&alias.join("bin/rustc"));
-        assert!(!roots.has_unmapped_relocated_alias(&alias));
         assert!(roots.native_input_is_visible(&alias.join("lib/compiler.so")));
         assert_eq!(
             roots.to_canonical(&alias.join("lib/compiler.so")),
