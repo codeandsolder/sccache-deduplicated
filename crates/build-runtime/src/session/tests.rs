@@ -78,6 +78,14 @@ struct TestWorker {
     store: NativeStore,
     other_workers: Mutex<BTreeMap<crate::PeerId, Arc<crate::TreeIngress>>>,
     stalled_retirement: Mutex<Option<crate::PeerId>>,
+    paused_owner: Mutex<Option<Arc<OwnerAcquirePause>>>,
+}
+
+#[derive(Default)]
+struct OwnerAcquirePause {
+    acquired: tokio::sync::Notify,
+    released: tokio::sync::Notify,
+    group: Mutex<Option<Ticket>>,
 }
 
 impl crate::OwnerLeaseTransport for TestWorker {
@@ -91,7 +99,35 @@ impl crate::OwnerLeaseTransport for TestWorker {
     ) -> crate::OwnerLeaseFuture<'_> {
         Box::pin(async move {
             ensure!(worker == self.peer, "unknown test worker");
-            self.leases.handle(request)
+            use crate::wire::{OwnerLeaseReply, OwnerLeaseRequest};
+            let pause = self.paused_owner.lock().unwrap().clone();
+            let acquire = match &request {
+                OwnerLeaseRequest::Acquire {
+                    group,
+                    create: true,
+                    ..
+                } => Some(*group),
+                _ => None,
+            };
+            let release = match &request {
+                OwnerLeaseRequest::Release { group } => Some(*group),
+                _ => None,
+            };
+            let reply = self.leases.handle(request)?;
+            if let Some(pause) = pause {
+                if let Some(group) = acquire
+                    && matches!(reply, OwnerLeaseReply::Acquired(_))
+                {
+                    *pause.group.lock().unwrap() = Some(group);
+                    pause.acquired.notify_one();
+                    // The real CAS group is live, but its response is lost.
+                    std::future::pending::<()>().await;
+                }
+                if release.is_some() && release == *pause.group.lock().unwrap() {
+                    pause.released.notify_one();
+                }
+            }
+            Ok(reply)
         })
     }
 }
@@ -324,6 +360,7 @@ fn service_with_owner_budget(dir: &std::path::Path, budget: usize) -> Result<Tes
         store: worker.clone(),
         other_workers: Mutex::default(),
         stalled_retirement: Mutex::default(),
+        paused_owner: Mutex::default(),
     });
     let sessions = test_sessions(&catalog_directory, &transport)?;
     Ok(TestService {
@@ -5572,5 +5609,153 @@ fn retention_capacity_and_origin_index_recover_after_abandoned_opens() -> Result
     );
     assert_eq!(service.retained.indexed_count()?, 0);
     drop(service);
+    Ok(())
+}
+
+#[test]
+fn tree_delivery_children_follow_parent_lifecycle() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let request = request()?;
+    let id = *request.input_trees.iter().next().context("missing input")?;
+    let sender = test_peer(3);
+    let count =
+        || -> Result<usize> { Ok(service.telemetry()?.tickets.context("busy telemetry")?.tree) };
+    for terminal in 0..5 {
+        let NativeAdmission::Compile { ticket } = service.admit(
+            None,
+            request.clone(),
+            Publisher::Client,
+            ActionMode::Reuse,
+            BTreeMap::new(),
+        )?
+        else {
+            bail!("expected native compilation")
+        };
+        let worker = delegate_input(&service, ticket, &request, sender, 42 + terminal)?;
+        let target = TreeDeliveryTarget::Required(id);
+        let orphan = service.reserve_tree_delivery(ticket, worker, target)?;
+        assert_eq!(count()?, 1);
+        // A reliable reservation reply never reached its caller.
+        service.abandon_tree_delivery(orphan, worker)?;
+        assert_eq!(count()?, 0);
+        let child = service.reserve_tree_delivery(ticket, worker, target)?;
+        let read = service.sessions.open_tree(child, worker)?;
+        // A lost metadata response must not create another child.
+        assert_eq!(service.sessions.open_tree(child, worker)?, read);
+        let wrong = Publisher::Worker {
+            peer: test_peer(1),
+            job: 900,
+        };
+        assert!(service.sessions.open_tree(child, wrong).is_err());
+        assert!(service.close_tree_delivery(child, wrong).is_err());
+        assert!(run(service.sessions.open_incremental(child, worker)).is_err());
+        assert_eq!(count()?, 1);
+        match terminal {
+            0 => service.close(ticket, Publisher::Client)?,
+            1 => service.fail(ticket, worker)?,
+            2 => {
+                NativeSessions::lock(&service.sessions.get(ticket)?)?.expires = Instant::now();
+                service.reap()?;
+            }
+            3 => {
+                let Publisher::Worker { peer, job } = worker else {
+                    unreachable!()
+                };
+                service.revoke_worker_job(peer, crate::wire::ReceiptClaim { ticket, job })?;
+            }
+            _ => {
+                service.inputs_staged(ticket, worker)?;
+                assert!(
+                    service
+                        .reserve_tree_delivery(ticket, worker, target)
+                        .is_err()
+                );
+                service.fail(ticket, worker)?;
+            }
+        }
+        assert_eq!(count()?, 0);
+        assert!(service.sessions.open_tree(child, worker).is_err());
+        service.close_tree_delivery(child, worker)?;
+        assert!(
+            service
+                .reserve_tree_delivery(ticket, worker, target)
+                .is_err()
+        );
+        if matches!(terminal, 1 | 4) {
+            service.close(ticket, Publisher::Client)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn parent_cancel_releases_seed_owner_during_lost_acquire_reply() -> Result<()> {
+    use crate::wire::{OwnerLeaseReply, OwnerLeaseRequest};
+    let directory = tempfile::tempdir()?;
+    let service = service(directory.path())?;
+    let identity = crate::IncrementalIdentity {
+        family: ContentId::of(b"cancelled crate"),
+        disambiguator: ContentId::of(b"compatible rustc"),
+    };
+    let root = directory.path().join("snapshot");
+    std::fs::create_dir(&root)?;
+    std::fs::write(root.join("query-cache"), b"verified seed")?;
+    let tree = service.worker.capture_tree(&root)?;
+    service
+        .worker
+        .remember_incremental(identity, service.worker.begin_incremental()?, tree)?;
+    let worker = Publisher::Worker {
+        peer: test_peer(2),
+        job: 42,
+    };
+    let mut request = request()?;
+    request.incremental = Some(identity);
+    let NativeAdmission::Compile { ticket } =
+        service.admit(None, request, worker, ActionMode::Reuse, BTreeMap::new())?
+    else {
+        bail!("expected compilation")
+    };
+    service.inputs_staged(ticket, worker)?;
+    let child = service.reserve_tree_delivery(ticket, worker, TreeDeliveryTarget::Incremental)?;
+    let pause = Arc::new(OwnerAcquirePause::default());
+    *service.transport.paused_owner.lock().unwrap() = Some(pause.clone());
+    let sessions = service.sessions.clone();
+    let opening = tokio::spawn(async move { sessions.open_incremental(child, worker).await });
+    tokio::time::timeout(Duration::from_secs(5), pause.acquired.notified()).await?;
+    let group = pause.group.lock().unwrap().context("missing owner group")?;
+    assert!(matches!(
+        service
+            .transport
+            .leases
+            .handle(OwnerLeaseRequest::Renew { group })?,
+        OwnerLeaseReply::Renewed(_)
+    ));
+    service.fail(ticket, worker)?;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), opening)
+            .await??
+            .is_err()
+    );
+    tokio::time::timeout(Duration::from_secs(5), pause.released.notified()).await?;
+    assert_eq!(
+        service
+            .transport
+            .leases
+            .handle(OwnerLeaseRequest::Renew { group })?,
+        OwnerLeaseReply::Expired
+    );
+    assert_eq!(
+        service.telemetry()?.tickets.context("busy telemetry")?.tree,
+        0
+    );
+    assert!(
+        service
+            .sessions
+            .open_incremental(child, worker)
+            .await
+            .is_err()
+    );
     Ok(())
 }

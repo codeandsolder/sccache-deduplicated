@@ -1383,7 +1383,9 @@ mod tests {
             .control_with_timeout_async::<_, u8>("route_test", &(), Duration::from_secs(5))
             .await?;
         let control = super::super::action::ActionControl::new(Duration::from_secs(60))?;
-        let client = client.for_action(control.clone());
+        let client = client
+            .for_worker(crate::dist::JobId(42))
+            .for_action(control.clone());
         let ticket = crate::build_runtime::wire::Ticket([7; 32]);
         let guard = super::super::TreeReadGuard {
             client,
@@ -1394,7 +1396,7 @@ mod tests {
         let body = tokio::time::timeout(Duration::from_secs(5), seen.recv())
             .await?
             .context("cancelled tree ticket was not closed")?;
-        assert_eq!(body.job, None);
+        assert_eq!(body.job, Some(42));
         assert!(
             matches!(body.operation, ActionLifecycle::CloseTreeDelivery(closed) if closed == ticket)
         );
