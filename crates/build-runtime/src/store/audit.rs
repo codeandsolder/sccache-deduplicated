@@ -11,7 +11,9 @@ use redb::{ReadOnlyDatabase, ReadableDatabase, ReadableTable};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    ACTIONS, ActionRecord, NativeStore, RESULTS, STORE_CODEC_EPOCH, STORE_EPOCH, encoding,
+    ACTIONS, ActionRecord, NativeStore, RESULTS, ReclamationPlan, STORE_CODEC_EPOCH, STORE_EPOCH,
+    encoding, read_usage_records,
+    space::{DemandKind, UsageRoot},
 };
 use crate::{ActionKey, ResultId};
 
@@ -89,6 +91,23 @@ pub struct SchemaInventory {
     pub components: BTreeMap<String, u64>,
 }
 
+/// A read-only evaluation of the production reclaim planner. In-memory
+/// pins, uncheckpointed observations and later index updates are absent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReclamationPreview {
+    pub evaluated_at_unix_ms: u64,
+    pub root_limit: usize,
+    pub live_allocated_bytes: u64,
+    pub pending_allocated_bytes: u64,
+    pub persisted_root_observations: usize,
+    /// None means the snapshot predates this observation table, not zero use.
+    pub persisted_input_observations: Option<usize>,
+    pub persisted_delivery_observations: Option<usize>,
+    /// This plan assumes no live pins; allocations are predictions, not
+    /// filesystem free-space guarantees or authorization to evict.
+    pub plan_without_live_pins: ReclamationPlan,
+}
+
 /// Inspect an existing index without creating a store, running recovery or
 /// changing any cache entries.
 ///
@@ -115,6 +134,48 @@ impl NativeIndexAudit {
             );
         }
         Ok(Self { db })
+    }
+
+    /// Predict one bounded pressure pass using persisted observations and
+    /// the actual production ranking, without taking any eviction claims.
+    /// # Errors
+    /// Invalid root limit, unsupported or inconsistent index, or I/O error.
+    pub fn preview_reclamation(&self, root_limit: usize) -> Result<ReclamationPreview> {
+        ensure!(root_limit != 0, "select a positive reclaim root limit");
+        let read = self.db.begin_read()?;
+        let totals = super::allocation::totals(&read)?;
+        let mut kinds = Vec::new();
+        for kind in DemandKind::ALL {
+            match read.open_table(kind.table()) {
+                Ok(_) => kinds.push(kind),
+                Err(redb::TableError::TableDoesNotExist(_)) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let usage = read_usage_records(&read, &kinds)?;
+        let observed = super::space::now_ms();
+        let count = |kind| {
+            kinds.contains(&kind).then(|| {
+                usage
+                    .keys()
+                    .filter(|root| matches!(root, UsageRoot::Blob(_, k) if *k == kind))
+                    .count()
+            })
+        };
+        let input = count(DemandKind::Input);
+        let delivery = count(DemandKind::Delivery);
+        let roots = usage.len() - input.unwrap_or(0) - delivery.unwrap_or(0);
+        let plan = super::space::preview_reclamation(read, usage, root_limit, observed)?;
+        Ok(ReclamationPreview {
+            evaluated_at_unix_ms: observed,
+            root_limit,
+            live_allocated_bytes: totals.live,
+            pending_allocated_bytes: totals.pending,
+            persisted_root_observations: roots,
+            persisted_input_observations: input,
+            persisted_delivery_observations: delivery,
+            plan_without_live_pins: plan,
+        })
     }
 
     /// Enumerate schemas and component coverage in one consistent read.

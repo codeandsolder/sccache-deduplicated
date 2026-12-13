@@ -341,7 +341,14 @@ unsafe fn run(command: Command) -> Result<i32> {
             schema,
             without,
             action_key,
-        } => audit_index(&index, schema.as_deref(), &without, action_key.as_deref()),
+            reclaim_roots,
+        } => audit_index(
+            &index,
+            schema.as_deref(),
+            &without,
+            action_key.as_deref(),
+            reclaim_roots,
+        ),
         Command::ClusterInit { directory } => cluster_init(&directory),
         Command::ClusterId { directory } => cluster_id(&directory),
         Command::EnrollmentDirectory(directory) => print_enrollment_directory(&directory),
@@ -684,9 +691,15 @@ fn audit_index(
     schema: Option<&str>,
     without: &[String],
     action_key: Option<&str>,
+    reclaim_roots: Option<u64>,
 ) -> Result<i32> {
     let audit = sccache::build_runtime::NativeIndexAudit::open(index)?;
-    if let Some(key) = action_key {
+    if let Some(limit) = reclaim_roots {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&audit.preview_reclamation(usize::try_from(limit)?)?)?
+        );
+    } else if let Some(key) = action_key {
         let digest = blake3::Hash::from_hex(key)?;
         let result = audit.action_result(sccache::build_runtime::ActionKey(*digest.as_bytes()))?;
         println!(

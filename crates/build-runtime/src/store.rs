@@ -1660,6 +1660,35 @@ impl Inner {
     }
 }
 
+// Read the same durable observations for worker recovery and offline audit.
+// The live store always requires every current table; the audit explicitly
+// enumerates the tables present in its snapshot.
+fn read_usage_records(
+    read: &ReadTransaction,
+    kinds: &[space::DemandKind],
+) -> Result<BTreeMap<space::UsageRoot, space::UsageRecord>> {
+    let mut usage = BTreeMap::new();
+    for entry in read.open_table(USAGE)?.iter()? {
+        let (key, value) = entry?;
+        let root = space::UsageRoot::from_key(*key.value())?;
+        let record: space::UsageRecord = encoding().decode(value.value())?;
+        usage.insert(root, record);
+    }
+    let live = read.open_table(BLOBS)?;
+    for &kind in kinds {
+        for entry in read.open_table(kind.table())?.iter()? {
+            let (id, value) = entry?;
+            if live.get(id.value())?.is_some() {
+                let (mut record, generation): (space::UsageRecord, u64) =
+                    encoding().decode(value.value())?;
+                record.demand_generation = generation;
+                usage.insert(space::UsageRoot::Blob(ContentId(*id.value()), kind), record);
+            }
+        }
+    }
+    Ok(usage)
+}
+
 fn prune_blob_observations<V: redb::Value + 'static>(
     write: &redb::WriteTransaction,
     live: &impl ReadableTable<&'static [u8; 32], u64>,
@@ -1825,30 +1854,11 @@ impl NativeStore {
     }
 
     fn load_usage(db: &Database) -> Result<Pins> {
-        let mut pins = Pins::default();
         let read = db.begin_read()?;
-        for entry in read.open_table(USAGE)?.iter()? {
-            let (key, value) = entry?;
-            let root = space::UsageRoot::from_key(*key.value())?;
-            let record: space::UsageRecord = encoding().decode(value.value())?;
-            pins.usage.insert(root, record);
-        }
-        // Exclusive startup recovery collects all pending-only content.
-        // Do not load its demand records into the live in-memory index.
-        let live = read.open_table(BLOBS)?;
-        for kind in space::DemandKind::ALL {
-            for entry in read.open_table(kind.table())?.iter()? {
-                let (id, value) = entry?;
-                if live.get(id.value())?.is_some() {
-                    let (mut record, generation): (space::UsageRecord, u64) =
-                        encoding().decode(value.value())?;
-                    record.demand_generation = generation;
-                    pins.usage
-                        .insert(space::UsageRoot::Blob(ContentId(*id.value()), kind), record);
-                }
-            }
-        }
-        Ok(pins)
+        Ok(Pins {
+            usage: read_usage_records(&read, &space::DemandKind::ALL)?,
+            ..Pins::default()
+        })
     }
 
     fn owned_directory(path: &Path) -> Result<PathBuf> {
@@ -3695,12 +3705,13 @@ mod space;
 use crate::SpacePolicy;
 pub use space::StagingReservation;
 pub use space::{
-    CacheAnalyticsSampler, EvictionObservation, EvictionTarget, ReclamationPlan, SpaceReport,
-    SpaceStatus, StageBudget, StageSpaceExhausted, StageSpaceTooLarge,
+    CacheAnalyticsSampler, EvictionObservation, EvictionTarget, ReclamationDemand, ReclamationPlan,
+    SpaceMaintenanceTiming, SpaceReport, SpaceStatus, StageBudget, StageSpaceExhausted,
+    StageSpaceTooLarge,
 };
 mod audit;
 mod seed;
-pub use audit::{ComponentAudit, NativeIndexAudit, SchemaInventory};
+pub use audit::{ComponentAudit, NativeIndexAudit, ReclamationPreview, SchemaInventory};
 mod packages;
 pub use packages::{
     PackageArchiveLease, PackageDecoder, PackageImportLimits, PackagePolicy, PackageSlot,

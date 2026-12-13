@@ -1,7 +1,7 @@
 //! Plan reclamation from one immutable reverse-reference snapshot. A set of
 //! roots can release content even when no individual member could release it.
 use std::{
-    cmp::Reverse,
+    cmp::{Ordering, Reverse},
     collections::{BTreeMap, BTreeSet, HashMap},
 };
 
@@ -15,21 +15,101 @@ use super::{
 use crate::{
     ActionKey, BlobRef, ContentId, ResultId, TreeId,
     store::{
-        BLOB_ROOTS, BLOBS, NativeStore, PACKAGES, RESULT_ACTIONS, RESULTS, TREES, encoding,
-        packages::PackageRecord,
+        BLOB_ROOTS, BLOBS, DEMAND_GENERATION_KEY, NativeStore, PACKAGES, RESULT_ACTIONS, RESULTS,
+        STORE_EPOCH, TREES, encoding, packages::PackageRecord,
     },
 };
 
 /// Estimated reclamation from a bounded root batch. Shared content is charged
 /// exactly once, and only if all of its owners are in the batch.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct ReclamationPlan {
     pub selected_roots: usize,
+    /// Atomic retirement batches, including bounded partial-owner selections.
     pub selected_groups: usize,
     pub predicted_allocated_bytes: u64,
     pub predicted_shared_allocated_bytes: u64,
+    /// Observation generation, absent for snapshots predating demand tracking.
+    pub demand_generation: Option<u64>,
+    /// Content with recorded demand among the exact predicted reclaimed union.
+    pub predicted_demand_allocated_bytes: ReclamationDemand,
     pub pinned_allocated_bytes: u64,
     pub oversized_group_allocated_bytes: u64,
+}
+
+/// Allocation with recorded foreground-input or authorized-source demand.
+/// Input and delivery can overlap; either counts the distinct union once.
+/// All fields count allocated bytes. No observation is not evidence that
+/// a blob is useless.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct ReclamationDemand {
+    pub input: u64,
+    pub delivery: u64,
+    pub either: u64,
+    pub current_generation: u64,
+}
+
+impl ReclamationDemand {
+    fn record(
+        &mut self,
+        allocated: u64,
+        observations: &[Option<UsageRecord>; 2],
+        generation: Option<u64>,
+    ) {
+        if observations[0].is_some() {
+            self.input = self.input.saturating_add(allocated);
+        }
+        if observations[1].is_some() {
+            self.delivery = self.delivery.saturating_add(allocated);
+        }
+        if observations.iter().any(Option::is_some) {
+            self.either = self.either.saturating_add(allocated);
+        }
+        if generation.is_some_and(|generation| {
+            observations
+                .iter()
+                .flatten()
+                .any(|record| record.demand_generation == generation)
+        }) {
+            self.current_generation = self.current_generation.saturating_add(allocated);
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.input = self.input.saturating_add(other.input);
+        self.delivery = self.delivery.saturating_add(other.delivery);
+        self.either = self.either.saturating_add(other.either);
+        self.current_generation = self
+            .current_generation
+            .saturating_add(other.current_generation);
+    }
+}
+
+#[derive(Default)]
+struct GroupAllocation {
+    total: u64,
+    demand: ReclamationDemand,
+}
+
+type IndexedEntry<'a, V> = redb::Result<(redb::AccessGuard<'a, &'static [u8; 32]>, V)>;
+
+// All three index tables use the same lexicographic digest order. Walk them
+// together instead of performing two additional B-tree searches per blob.
+// The allocation table also contains pending deletions, which are skipped.
+// A missing live key is still an index inconsistency, not zero allocation.
+fn next_at<'a, V>(
+    entries: &mut impl Iterator<Item = IndexedEntry<'a, V>>,
+    id: &[u8; 32],
+) -> Result<Option<V>> {
+    for entry in entries {
+        let (key, value) = entry?;
+        match key.value().cmp(id) {
+            Ordering::Less => (),
+            Ordering::Equal => return Ok(Some(value)),
+            Ordering::Greater => return Ok(None),
+        }
+    }
+    Ok(None)
 }
 
 pub(super) struct EvictionPlan {
@@ -171,6 +251,20 @@ impl OwnerIndex {
         }
         Ok(index)
     }
+    fn observe_blob_owners(&mut self, owners: &[usize], blob: BlobRef) -> Result<()> {
+        // Derive the canonical retention identity rather than decoding
+        // potentially huge manifests on every pressure pass.
+        let retention = NativeStore::blob_retention_manifest(blob)?.id()?;
+        for &root in owners {
+            let root = &mut self.roots[root];
+            root.logical = root.logical.saturating_add(blob.size);
+            if root.target == EvictionTarget::Tree(retention) && root.kind == RootKind::Ordinary {
+                root.kind = RootKind::Singleton;
+            }
+        }
+        Ok(())
+    }
+
     fn collect_groups(
         &mut self,
         read: &ReadTransaction,
@@ -179,22 +273,25 @@ impl OwnerIndex {
         limit: usize,
         observed: u64,
         report: &mut ReclamationPlan,
-    ) -> Result<HashMap<Vec<usize>, u64>> {
+    ) -> Result<HashMap<Vec<usize>, GroupAllocation>> {
         let blobs = read.open_table(BLOBS)?;
         let owners = read.open_multimap_table(BLOB_ROOTS)?;
         let allocations = crate::store::allocation::allocated(read)?;
-        let mut groups = HashMap::<Vec<usize>, u64>::new();
+        let mut allocation_entries = allocations.iter()?;
+        let mut owner_entries = owners.iter()?;
+        let mut groups = HashMap::<Vec<usize>, GroupAllocation>::new();
         let mut current = Vec::new();
         for entry in blobs.iter()? {
             let (id, logical) = entry?;
             let id = ContentId(*id.value());
             let logical = logical.value();
-            let allocated = allocations
-                .get(&id.0)?
+            let allocated = next_at(&mut allocation_entries, &id.0)?
                 .context("missing indexed allocation")?
                 .value();
             current.clear();
-            for owner in owners.get(&id.0)? {
+            for owner in next_at(&mut owner_entries, &id.0)?
+                .context("indexed eviction blob has no reverse reference")?
+            {
                 current.push(self.index(owner?.value())?);
             }
             current.sort_unstable();
@@ -203,18 +300,7 @@ impl OwnerIndex {
                 !current.is_empty(),
                 "indexed eviction blob has no reverse reference"
             );
-            // Derive the canonical retention identity rather than decoding
-            // every potentially huge tree manifest on every pressure pass.
-            let retention =
-                NativeStore::blob_retention_manifest(BlobRef { id, size: logical })?.id()?;
-            for &root in &current {
-                let root = &mut self.roots[root];
-                root.logical = root.logical.saturating_add(logical);
-                if root.target == EvictionTarget::Tree(retention) && root.kind == RootKind::Ordinary
-                {
-                    root.kind = RootKind::Singleton;
-                }
-            }
+            self.observe_blob_owners(&current, BlobRef { id, size: logical })?;
             if pinned_blobs.contains(&id) || current.iter().any(|&root| self.roots[root].pinned) {
                 report.pinned_allocated_bytes =
                     report.pinned_allocated_bytes.saturating_add(allocated);
@@ -236,20 +322,23 @@ impl OwnerIndex {
             // Charge the loss of collateral content as well as that of the
             // candidate's defining group. Dividing by owner count avoids
             // counting one hot blob several times when its owners co-evict.
-            let demand_share = (u128::from(demand.0) << 32) / current.len() as u128;
+            let demand_share = (u128::from(demand.utility) << 32) / current.len() as u128;
             for &root in &current {
                 let info = &mut self.roots[root];
                 info.fair_share = info.fair_share.saturating_add(share);
                 info.demand_share = info.demand_share.saturating_add(demand_share);
-                info.demand_last_used = info.demand_last_used.max(demand.1);
+                info.demand_last_used = info.demand_last_used.max(demand.last_used);
             }
             if current.len() > limit {
                 report.oversized_group_allocated_bytes = report
                     .oversized_group_allocated_bytes
                     .saturating_add(allocated);
             } else if allocated != 0 {
-                let total = groups.entry(current.clone()).or_default();
-                *total = total.saturating_add(allocated);
+                let group = groups.entry(current.clone()).or_default();
+                group.total = group.total.saturating_add(allocated);
+                group
+                    .demand
+                    .record(allocated, &demand.observations, report.demand_generation);
             }
         }
 
@@ -258,7 +347,7 @@ impl OwnerIndex {
 
     fn select(
         &self,
-        groups: HashMap<Vec<usize>, u64>,
+        groups: HashMap<Vec<usize>, GroupAllocation>,
         limit: usize,
         observed: u64,
         mut report: ReclamationPlan,
@@ -271,7 +360,7 @@ impl OwnerIndex {
             .iter()
             .map(|(group, weight)| {
                 (
-                    score(&self.roots, group, *weight, observed),
+                    score(&self.roots, group, weight.total, observed),
                     group.as_slice(),
                 )
             })
@@ -286,7 +375,6 @@ impl OwnerIndex {
             if needed == 0 || needed > limit - targets.len() {
                 continue;
             }
-            report.selected_groups += 1;
             for &root in group {
                 if !selected[root] {
                     selected[root] = true;
@@ -328,22 +416,31 @@ impl OwnerIndex {
         // another selection. Do not claim fractional or pinned allocation.
         for (group, weight) in groups {
             if group.iter().all(|&id| selected[id]) {
-                report.predicted_allocated_bytes =
-                    report.predicted_allocated_bytes.saturating_add(weight);
+                report.predicted_allocated_bytes = report
+                    .predicted_allocated_bytes
+                    .saturating_add(weight.total);
+                report.predicted_demand_allocated_bytes.merge(weight.demand);
                 if group.len() > 1 {
                     report.predicted_shared_allocated_bytes = report
                         .predicted_shared_allocated_bytes
-                        .saturating_add(weight);
+                        .saturating_add(weight.total);
                 }
             }
         }
         report.selected_roots = targets.len();
+        report.selected_groups = batch_ends.len();
         EvictionPlan {
             targets,
             batch_ends,
             report,
         }
     }
+}
+
+struct ContentDemand {
+    utility: u64,
+    last_used: u64,
+    observations: [Option<UsageRecord>; 2],
 }
 
 // A blob may be staged locally and served to another peer. Use the stronger
@@ -356,12 +453,12 @@ fn content_demand(
     prior: Option<UsageRecord>,
     logical: u64,
     observed: u64,
-) -> (u64, u64) {
-    let records = DemandKind::ALL.map(|kind| usage.get(&UsageRoot::Blob(id, kind)).copied());
-    let records = if records.iter().all(Option::is_none) {
+) -> ContentDemand {
+    let observations = DemandKind::ALL.map(|kind| usage.get(&UsageRoot::Blob(id, kind)).copied());
+    let records = if observations.iter().all(Option::is_none) {
         [prior, None]
     } else {
-        records
+        observations
     };
     let mut utility = 0;
     let mut last_used = 0;
@@ -371,7 +468,11 @@ fn content_demand(
         }
         last_used = last_used.max(record.last_used_ms);
     }
-    (utility, last_used)
+    ContentDemand {
+        utility,
+        last_used,
+        observations,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -404,34 +505,80 @@ fn score(roots: &[RootInfo], group: &[usize], allocated: u64, observed: u64) -> 
     }
 }
 
+#[derive(Default)]
+struct PlanningState {
+    usage: BTreeMap<UsageRoot, UsageRecord>,
+    pinned_actions: BTreeSet<ActionKey>,
+    pinned_trees: BTreeSet<TreeId>,
+    pinned_blobs: BTreeSet<ContentId>,
+}
+
+fn plan_snapshot(
+    read: ReadTransaction,
+    state: &PlanningState,
+    limit: usize,
+    observed: u64,
+) -> Result<EvictionPlan> {
+    let mut report = ReclamationPlan {
+        demand_generation: read
+            .open_table(STORE_EPOCH)?
+            .get(DEMAND_GENERATION_KEY)?
+            .map(|value| value.value()),
+        ..Default::default()
+    };
+    if limit == 0 {
+        return Ok(EvictionPlan {
+            targets: Vec::new(),
+            batch_ends: Vec::new(),
+            report,
+        });
+    }
+    let mut index = OwnerIndex::load(
+        &read,
+        &state.usage,
+        &state.pinned_actions,
+        &state.pinned_trees,
+    )?;
+    let groups = index.collect_groups(
+        &read,
+        &state.usage,
+        &state.pinned_blobs,
+        limit,
+        observed,
+        &mut report,
+    )?;
+    drop(read);
+    Ok(index.select(groups, limit, observed, report))
+}
+
+pub(in crate::store) fn preview_reclamation(
+    read: ReadTransaction,
+    usage: BTreeMap<UsageRoot, UsageRecord>,
+    limit: usize,
+    observed: u64,
+) -> Result<ReclamationPlan> {
+    let state = PlanningState {
+        usage,
+        ..Default::default()
+    };
+    Ok(plan_snapshot(read, &state, limit, observed)?.report)
+}
+
 impl NativeStore {
     pub(super) fn plan_evictions(&self, limit: usize) -> Result<EvictionPlan> {
-        let mut report = ReclamationPlan::default();
-        if limit == 0 {
-            return Ok(EvictionPlan {
-                targets: Vec::new(),
-                batch_ends: Vec::new(),
-                report,
-            });
-        }
         let read = self.inner.db.begin_read()?;
         // Never hold the hot pin lock or the mutation lock across the graph
         // scan. Eviction revalidates the live pins and immutable IDs.
-        let (usage, pinned_actions, pinned_trees, pinned_blobs) = {
+        let state = {
             let pins = self.inner.lock_pins()?;
-            (
-                pins.usage.clone(),
-                pins.actions.keys().copied().collect::<BTreeSet<_>>(),
-                pins.trees.keys().copied().collect::<BTreeSet<_>>(),
-                pins.blobs.keys().copied().collect::<BTreeSet<_>>(),
-            )
+            PlanningState {
+                usage: pins.usage.clone(),
+                pinned_actions: pins.actions.keys().copied().collect(),
+                pinned_trees: pins.trees.keys().copied().collect(),
+                pinned_blobs: pins.blobs.keys().copied().collect(),
+            }
         };
-        let observed = now_ms();
-        let mut index = OwnerIndex::load(&read, &usage, &pinned_actions, &pinned_trees)?;
-        let groups =
-            index.collect_groups(&read, &usage, &pinned_blobs, limit, observed, &mut report)?;
-        drop(read);
-        Ok(index.select(groups, limit, observed, report))
+        plan_snapshot(read, &state, limit, now_ms())
     }
 
     // One owner-set selection, one commit. If any member acquired a lease

@@ -626,9 +626,13 @@ When trace collection is enabled, workers export:
   source-delivery cohorts (including unknown demand), and the distinct union
   of old retained allocation observed by either population in this generation.
 - `native_cas_reclamation`: one maintenance observation when work or pressure
-  occurred, with planned roots/groups and unique predicted allocation,
-  committed evictions and compacted singleton roots, collected blob counts and
+  occurred or a healthy pass took at least 100 ms, with planned roots/groups and unique predicted allocation,
+  committed root/batch counts (including bounded partial-owner batches), invalidated-plan status, compacted singleton roots,
+  monotonic phase timings (preparation, planning, root retirement, garbage
+  collection, compaction, and total), collected blob counts and
   allocation removed after successful unlink/sync, failed collection attempts,
+  and predicted allocation with observed input/delivery demand, including its
+  distinct union and current-generation union (not proof of future reuse),
   and post-pass resident/available bytes. Predictions are advisory, not
   observed deletion; ledger allocation removed is not physical pool free space.
   Existing `native_tree_evicted` and `native_result_evicted` spans describe
@@ -978,6 +982,26 @@ own: inputs that have never varied provide no evidence. The report includes
 diagnostics and output metadata in the result identity. The audit deliberately
 uses a read-only offline index rather than adding an expensive enumeration
 endpoint to the scheduler's compilation listener.
+
+### Previewing physical CAS reclamation
+
+The same read-only audit can evaluate a bounded pressure pass on a closed
+index or a consistent offline snapshot:
+
+```sh
+sccache --peer native-audit --index /path/to/index.redb --reclaim-roots 128
+```
+
+The preview uses the production shared-owner planner and recorded inode
+allocations. It reports the live and pending allocation, the number of
+persisted observations, and the predicted uniquely reclaimable allocation
+for the selected root budget, including the predicted discarded allocation
+with recorded input demand, source delivery demand, their distinct union and
+current-generation demand. A missing demand-observation table is
+reported as null, not as evidence of no use. The preview has no access to
+live pins or uncheckpointed observations; it is an unpinned snapshot
+prediction, not a command to evict, nor a guarantee of filesystem space
+returned. It does not open a writable store or touch CAS payloads.
 
 ### Provisioning original Rust distribution packages
 

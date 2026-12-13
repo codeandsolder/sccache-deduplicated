@@ -8,7 +8,7 @@ use std::{
         Arc, OnceLock, TryLockError,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
@@ -228,8 +228,27 @@ fn pressure_delay(deficit: u64, buffer: u64) -> Duration {
     Duration::from_millis(millis)
 }
 
+/// Monotonic elapsed times for the actual work in a maintenance pass.
+/// Total also includes policy observation, locking, and trace callbacks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpaceMaintenanceTiming {
+    pub total: Duration,
+    pub preparation: Duration,
+    pub planning: Duration,
+    pub retirement: Duration,
+    pub garbage_collection: Duration,
+    pub compaction: Duration,
+}
+
+fn timed<T>(elapsed: &mut Duration, operation: impl FnOnce() -> T) -> T {
+    let started = Instant::now();
+    let result = operation();
+    *elapsed = elapsed.saturating_add(started.elapsed());
+    result
+}
+
 /// Result of a bounded physical-space and resident-content maintenance pass.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpaceReport {
     pub available_bytes: u64,
     /// Verified allocation reserved for publication.
@@ -241,6 +260,11 @@ pub struct SpaceReport {
     /// Allocated live and pending-GC content; excludes staging forecasts.
     pub resident_bytes: u64,
     pub evicted_roots: usize,
+    /// Atomic retirement batches committed during this pass, including partial-owner selections.
+    pub evicted_groups: usize,
+    /// A planned group was no longer claimable; remaining groups were not applied.
+    pub plan_invalidated: bool,
+    pub timing: SpaceMaintenanceTiming,
     /// Advisory batch estimate; concurrent pins/publications can change actual reclaim.
     pub reclamation: Option<ReclamationPlan>,
     /// Redundant singleton metadata removed without unreferencing any blob.
@@ -484,7 +508,7 @@ impl NativeStore {
     /// consuming the ready buffer can wake an otherwise idle pass immediately.
     /// If reclaiming is stalled (for example all roots are pinned), ignore
     /// further wakeups until the next regular observation.
-    pub async fn wait_for_space_maintenance(&self, previous: Option<SpaceReport>) {
+    pub async fn wait_for_space_maintenance(&self, previous: Option<&SpaceReport>) {
         let delay = previous.map_or(IDLE_MAINTENANCE, |report| report.next_pass_after);
         if previous.is_some_and(|report| report.target_satisfied) {
             let _ = tokio::time::timeout(delay, self.inner.space_wakeup.notified()).await;
@@ -519,6 +543,7 @@ impl NativeStore {
                 return Err(anyhow!("native maintenance lock poisoned"));
             }
         };
+        let started = Instant::now();
         self.reconcile_allocations(4096)?;
         self.inner.checkpoint_integrity(true)?;
         #[cfg(target_os = "linux")]
@@ -542,6 +567,7 @@ impl NativeStore {
             drop(state);
             incoming
         };
+        let preparation = started.elapsed();
         let mut report = self.reclaim(
             policy,
             || {
@@ -557,10 +583,13 @@ impl NativeStore {
             || self.available_bytes(),
             observe_eviction,
         )?;
+        report.timing.preparation = preparation;
         if report.target_satisfied && report.evicted_roots == 0 {
-            report.compacted_retention_roots =
-                self.compact_retention(policy.max_evictions_per_pass)?;
+            report.compacted_retention_roots = timed(&mut report.timing.compaction, || {
+                self.compact_retention(policy.max_evictions_per_pass)
+            })?;
         }
+        report.timing.total = started.elapsed();
         Ok(Some(report))
     }
 
@@ -572,82 +601,71 @@ impl NativeStore {
         mut available: impl FnMut() -> Result<u64>,
         mut observe_eviction: impl FnMut(EvictionObservation),
     ) -> Result<SpaceReport> {
-        // A forecast consumes filesystem headroom only. A verified,
-        // admitted publication consumes resident headroom only: its staging
-        // files already occupy filesystem blocks.
-        let staging_limit = self.staging_limit(policy)?;
-        let resident_target = policy.target_resident_bytes.map_or(u64::MAX, |target| {
-            target.min(policy.resident_limit().saturating_sub(incoming.resident))
-        });
-        let available_target = policy
-            .target_available_bytes
-            .max(policy.min_available_bytes.saturating_add(incoming.forecast));
-        let mut collected = self.collect_garbage(policy.gc_batch)?;
+        let targets = ReclaimTargets::new(self, policy, incoming)?;
+        let mut timing = SpaceMaintenanceTiming::default();
+        let mut collected = timed(&mut timing.garbage_collection, || {
+            self.collect_garbage(policy.gc_batch)
+        })?;
         let mut progress = collected.blobs != 0;
         let mut observe = || -> Result<(u64, u64, SpaceCharges)> {
             let charges = reservations()?;
             Ok((available()?, self.resident_bytes()?, charges))
         };
-        let needs_reclaim = |free: u64, resident: u64, charges: SpaceCharges| -> Result<bool> {
-            Ok(
-                (charges.forecast <= staging_limit.saturating_sub(incoming.forecast)
-                    && free.saturating_sub(charges.forecast) < available_target)
-                    || (charges.admitted
-                        <= policy.resident_limit().saturating_sub(incoming.resident)
-                        && self.confirmed_resident(resident)?.saturating_add(
-                            if self.inner.allocation_policy.deferred() {
-                                0
-                            } else {
-                                charges.admitted
-                            },
-                        ) > resident_target),
-            )
-        };
         let (mut free, mut resident, mut charges) = observe()?;
         let mut evicted_roots = 0;
+        let mut evicted_groups = 0;
+        let mut plan_invalidated = false;
         let mut reclamation = None;
-        if needs_reclaim(free, resident, charges)? {
-            #[cfg(target_os = "linux")]
-            self.drop_idle_views(None)?;
-            let plan = self.plan_evictions(policy.max_evictions_per_pass)?;
+        if targets.needs_reclaim(self, free, resident, charges)? {
+            let plan = timed(&mut timing.planning, || {
+                #[cfg(target_os = "linux")]
+                self.drop_idle_views(None)?;
+                self.plan_evictions(policy.max_evictions_per_pass)
+            })?;
             reclamation = Some(plan.report);
             let previous_free = free;
             (free, resident, charges) = observe()?;
             progress |= free > previous_free;
             let mut start = 0;
             for end in plan.batch_ends {
-                if !needs_reclaim(free, resident, charges)? {
+                if !targets.needs_reclaim(self, free, resident, charges)? {
                     break;
                 }
-                let observations = self.evict_batch(&plan.targets[start..end])?;
+                let observations = timed(&mut timing.retirement, || {
+                    self.evict_batch(&plan.targets[start..end])
+                })?;
                 if observations.is_empty() {
                     // A concurrent lease may have blocked an earlier group.
                     // Later selections can depend on that group, so replan.
+                    plan_invalidated = true;
                     break;
                 }
                 start = end;
                 evicted_roots += observations.len();
+                evicted_groups += 1;
                 for event in observations {
                     observe_eviction(event);
                 }
                 progress = true;
-                collected.merge(self.collect_garbage(policy.gc_batch)?);
+                collected.merge(timed(&mut timing.garbage_collection, || {
+                    self.collect_garbage(policy.gc_batch)
+                })?);
                 (free, resident, charges) = observe()?;
             }
         }
         let net_available = free.saturating_sub(charges.forecast);
         let projected_resident = resident.saturating_add(charges.admitted);
-        let physical_deficit = available_target.saturating_sub(net_available);
-        let resident_deficit = projected_resident.saturating_sub(resident_target);
+        let physical_deficit = targets.available.saturating_sub(net_available);
+        let resident_deficit = projected_resident.saturating_sub(targets.resident);
         let target_satisfied = physical_deficit == 0 && resident_deficit == 0;
         let next_pass_after = if progress {
             pressure_delay(
                 physical_deficit,
-                available_target.saturating_sub(policy.min_available_bytes),
+                targets.available.saturating_sub(policy.min_available_bytes),
             )
             .min(pressure_delay(
                 resident_deficit,
-                policy.resident_limit().saturating_sub(resident_target),
+                policy.resident_limit().saturating_sub(targets.resident),
             ))
         } else {
             IDLE_MAINTENANCE
@@ -659,6 +677,9 @@ impl NativeStore {
             staged_bytes: charges.staged,
             resident_bytes: resident,
             evicted_roots,
+            evicted_groups,
+            plan_invalidated,
+            timing,
             reclamation,
             compacted_retention_roots: 0,
             collected_blobs: collected.blobs,
@@ -678,8 +699,61 @@ impl NativeStore {
     }
 }
 
+/// Admission-aware pressure targets shared by every observation in a pass.
+struct ReclaimTargets {
+    policy: SpacePolicy,
+    incoming: SpaceDemand,
+    staging_limit: u64,
+    available: u64,
+    resident: u64,
+}
+
+impl ReclaimTargets {
+    fn new(store: &NativeStore, policy: SpacePolicy, incoming: SpaceDemand) -> Result<Self> {
+        // Forecasts consume filesystem headroom; verified admitted files
+        // already occupy filesystem blocks and consume resident headroom.
+        Ok(Self {
+            policy,
+            incoming,
+            staging_limit: store.staging_limit(policy)?,
+            available: policy
+                .target_available_bytes
+                .max(policy.min_available_bytes.saturating_add(incoming.forecast)),
+            resident: policy.target_resident_bytes.map_or(u64::MAX, |target| {
+                target.min(policy.resident_limit().saturating_sub(incoming.resident))
+            }),
+        })
+    }
+
+    fn needs_reclaim(
+        &self,
+        store: &NativeStore,
+        free: u64,
+        resident: u64,
+        charges: SpaceCharges,
+    ) -> Result<bool> {
+        Ok(
+            (charges.forecast <= self.staging_limit.saturating_sub(self.incoming.forecast)
+                && free.saturating_sub(charges.forecast) < self.available)
+                || (charges.admitted
+                    <= self
+                        .policy
+                        .resident_limit()
+                        .saturating_sub(self.incoming.resident)
+                    && store.confirmed_resident(resident)?.saturating_add(
+                        if store.inner.allocation_policy.deferred() {
+                            0
+                        } else {
+                            charges.admitted
+                        },
+                    ) > self.resident),
+        )
+    }
+}
+
 mod eviction;
-pub use eviction::ReclamationPlan;
+pub(super) use eviction::preview_reclamation;
+pub use eviction::{ReclamationDemand, ReclamationPlan};
 mod retention;
 pub(super) use retention::RetentionSweep;
 
