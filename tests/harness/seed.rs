@@ -371,16 +371,12 @@ pub fn initialize(destination: &Path, space: SpacePolicy) -> Result<()> {
         prepare(&seed)?
     };
     let source = NativeStore::open(&seed.join("store"))?;
-    let lease = source
-        .lookup_tree(id)?
-        .context("missing verified toolchain seed")?;
     let source_open = source_started.elapsed();
     let import_started = Instant::now();
-    target.seed_input_tree(&lease)?;
+    target.seed_input_tree(&source, id)?;
     let seed_import = import_started.elapsed();
     // The source database is exclusive too; close it before releasing the
     // external lock so the next process can open it immediately.
-    drop(lease);
     drop(source);
     drop(lock);
     ensure!(

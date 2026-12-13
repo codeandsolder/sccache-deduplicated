@@ -1208,25 +1208,30 @@ impl Inner {
         BlobEncoding::try_from(value)
     }
 
+    // Exclude symlinks and avoid blocking on unexpected special files.
+    fn open_blob_inode(&self, id: ContentId, encoding: BlobEncoding) -> Result<Option<File>> {
+        use rustix::fs::{Mode, OFlags};
+        match rustix::fs::open(
+            self.physical_blob_path(id, encoding),
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            Mode::empty(),
+        ) {
+            Ok(fd) => Ok(Some(File::from(fd))),
+            Err(rustix::io::Errno::NOENT | rustix::io::Errno::LOOP) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     // Validate the same opened inode that will be returned to the caller.
-    // NOFOLLOW excludes symlinks, and NONBLOCK prevents an unexpected FIFO
-    // from pinning a cache thread. The index snapshot describes its encoding.
     fn open_checked_reader(
         &self,
         layouts: &impl ReadableTable<&'static [u8; 32], u8>,
         id: ContentId,
         size: u64,
     ) -> Result<Option<(BlobReader, BlobEncoding)>> {
-        use rustix::fs::{Mode, OFlags};
         let encoding = Self::indexed_encoding(layouts, id)?;
-        let file = match rustix::fs::open(
-            self.physical_blob_path(id, encoding),
-            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
-            Mode::empty(),
-        ) {
-            Ok(fd) => File::from(fd),
-            Err(rustix::io::Errno::NOENT | rustix::io::Errno::LOOP) => return Ok(None),
-            Err(error) => return Err(error.into()),
+        let Some(file) = self.open_blob_inode(id, encoding)? else {
+            return Ok(None);
         };
         let metadata = file.metadata()?;
         let reader = self.verify_opened_inode(file, metadata, encoding, BlobRef { id, size })?;

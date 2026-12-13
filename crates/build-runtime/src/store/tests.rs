@@ -1749,7 +1749,7 @@ fn mature_attestations_survive_restart_and_shared_inode_mutations_invalidate_bot
     let blob = staged.reference();
     let tree = NativeStore::blob_retention_manifest(blob)?;
     let lease = source.publish_tree_pinned(&tree, vec![staged])?;
-    assert_eq!(seed.seed_input_tree(&lease)?, lease.id());
+    assert_eq!(seed.seed_input_tree(&source, lease.id())?, lease.id());
     let id = lease.id();
     let first = source.inner.encoded_blob_path(blob.id);
     let second = seed.inner.encoded_blob_path(blob.id);
@@ -3660,7 +3660,10 @@ fn local_input_seed_shares_only_immutable_content_and_evicts_independently() -> 
         ActionMode::Reuse,
     )?;
     for destination in [&first, &second] {
-        assert_eq!(destination.seed_input_tree(&lease)?, lease.id());
+        assert_eq!(
+            destination.seed_input_tree(&source, lease.id())?,
+            lease.id()
+        );
         let stats = destination.stats()?;
         assert_eq!(stats.actions, 0);
         assert_eq!(stats.results, 0);
@@ -3682,7 +3685,7 @@ fn local_input_seed_shares_only_immutable_content_and_evicts_independently() -> 
         let mut actual = Vec::new();
         cloned.open_blob(blob.id)?.read_to_end(&mut actual)?;
         assert_eq!(actual, b"immutable compiler input");
-        assert!(destination.seed_input_tree(&lease).is_err());
+        assert!(destination.seed_input_tree(&source, lease.id()).is_err());
     }
     assert!(matches!(
         first.evict_tree(lease.id())?,
@@ -3699,6 +3702,68 @@ fn local_input_seed_shares_only_immutable_content_and_evicts_independently() -> 
     assert_eq!(reopened.stats()?.trees, 0);
     assert!(source.lookup_tree(lease.id())?.is_some());
     assert!(second.lookup_tree(lease.id())?.is_some());
+    Ok(())
+}
+
+#[test]
+fn local_input_seed_rejects_corruption_and_imports_both_physical_encodings() -> Result<()> {
+    for encoding in [BlobEncoding::Raw, BlobEncoding::ZstdChunks] {
+        let directory = tempfile::tempdir()?;
+        let source = NativeStore::open(&directory.path().join("source"))?;
+        let destination = NativeStore::open(&directory.path().join("destination"))?;
+        let stage = |bytes: &[u8]| match encoding {
+            BlobEncoding::Raw => stage_raw(&source, bytes),
+            BlobEncoding::ZstdChunks => source.stage(bytes),
+        };
+        let expected = b"immutable input";
+        let original = stage(expected)?;
+        let alternate = stage(b"corrupted input")?;
+        let blob = original.reference();
+        let physical = fs::read(&original.path)?;
+        let replacement = fs::read(&alternate.path)?;
+        drop(alternate);
+        let id = source
+            .publish_tree_pinned(&NativeStore::blob_retention_manifest(blob)?, vec![original])?
+            .id();
+        let path = source.inner.physical_blob_path(blob.id, encoding);
+        rewrite_resident_payload(&path, &replacement)?;
+
+        // The destination may pin the indexed declaration without reading
+        // the source payload. It must still reject valid framing with the
+        // wrong logical identity and roll back every attempted attachment.
+        assert!(destination.seed_input_tree(&source, id).is_err());
+        let stats = destination.stats()?;
+        assert_eq!(stats.trees, 0);
+        assert_eq!(stats.blobs, 0);
+        assert_eq!(stats.allocated_bytes, 0);
+        assert!(!destination.inner.encoded_blob_path(blob.id).exists());
+
+        rewrite_resident_payload(&path, &physical)?;
+        assert_eq!(destination.seed_input_tree(&source, id)?, id);
+        let received = destination
+            .lookup_tree(id)?
+            .context("missing repaired seed")?;
+        let mut bytes = Vec::new();
+        received.open_blob(blob.id)?.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, expected);
+        assert_eq!(
+            destination.inner.blob_encoding(blob.id)?,
+            NativeStore::physical_encoding()
+        );
+        assert_eq!(
+            source
+                .inner
+                .physical_blob_path(blob.id, encoding)
+                .metadata()?
+                .ino()
+                == destination
+                    .inner
+                    .encoded_blob_path(blob.id)
+                    .metadata()?
+                    .ino(),
+            encoding == NativeStore::physical_encoding(),
+        );
+    }
     Ok(())
 }
 
@@ -3722,7 +3787,7 @@ fn managed_local_seed_charges_resident_allocation_and_rejects_over_budget() -> R
     };
     let small = dir.path().join("small");
     let small = NativeStore::open_managed(1, &small, &small, policy(allocated - 1))?;
-    assert!(small.seed_input_tree(&lease).is_err());
+    assert!(small.seed_input_tree(&source, lease.id()).is_err());
     assert_eq!(small.stats()?.blobs, 0);
     assert_eq!(small.stats()?.allocated_bytes, 0);
     let enough = dir.path().join("enough");
@@ -3732,7 +3797,7 @@ fn managed_local_seed_charges_resident_allocation_and_rejects_over_budget() -> R
     let orphan = enough.inner.encoded_blob_path(blob.id);
     fs::create_dir_all(orphan.parent().context("missing blob directory")?)?;
     fs::write(&orphan, b"stale unindexed content")?;
-    assert_eq!(enough.seed_input_tree(&lease)?, lease.id());
+    assert_eq!(enough.seed_input_tree(&source, lease.id())?, lease.id());
     assert_eq!(enough.stats()?.allocated_bytes, allocated);
     let received = enough.lookup_tree(lease.id())?.context("seed missing")?;
     assert_eq!(
