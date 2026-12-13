@@ -584,7 +584,51 @@ pub struct DependencyResolution {
     pub decision: DependencyDecision,
 }
 
+/// Change to the verified input contract, independently of the decision and outputs.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DependencyInputTransition {
+    /// The complete root declaration and active input set are unchanged.
+    Unchanged,
+    /// The root declaration or the active input set changed.
+    Changed {
+        /// All active inputs, including the original unmounted inputs.
+        active: BTreeSet<TreeId>,
+        /// Exactly the trees that require a new staging transition.
+        added: BTreeSet<TreeId>,
+    },
+}
+
 impl DependencyResolution {
+    /// Derive the active inputs from the original action and the resolved root.
+    #[must_use = "the active input contract must be used"]
+    pub fn active_inputs(&self, initial: &BTreeSet<TreeId>) -> BTreeSet<TreeId> {
+        initial
+            .iter()
+            .copied()
+            .chain(self.root.recipe.layers.iter().map(|layer| layer.tree))
+            .collect()
+    }
+
+    /// Classify a validated continuation against its previously staged inputs.
+    /// A matching root digest alone does not establish an unchanged recipe.
+    #[must_use = "the staging transition must be applied"]
+    pub fn input_transition(
+        &self,
+        previous: &ExecutionRoot,
+        initial: &BTreeSet<TreeId>,
+        active: &BTreeSet<TreeId>,
+    ) -> DependencyInputTransition {
+        let next = self.active_inputs(initial);
+        if &self.root == previous && &next == active {
+            DependencyInputTransition::Unchanged
+        } else {
+            DependencyInputTransition::Changed {
+                added: next.difference(active).copied().collect(),
+                active: next,
+            }
+        }
+    }
+
     fn preserves_immutable_inputs(&self, previous: &ExecutionRoot) -> bool {
         self.root
             .recipe

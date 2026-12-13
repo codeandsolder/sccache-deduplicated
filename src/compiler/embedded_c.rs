@@ -144,6 +144,7 @@ fn parse(
         unhashed_args: Vec::new(),
         extra_dist_files: Vec::new(),
         extra_hash_files: Vec::new(),
+        named_module_files: Vec::new(),
         uses_external_assembler: false,
         msvc_show_includes: false,
         msvc_explicit_language: false,
