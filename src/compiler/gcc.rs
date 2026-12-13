@@ -1215,7 +1215,7 @@ pub(super) fn trace_source_preprocessing(
         phase: proof.0,
         depfile,
     }
-    .run(proof.1)?;
+    .run(if action == "-E" { proof.1 } else { None })?;
     for output in parsed_args.outputs.values() {
         paths.files.remove(&cwd.join(&output.path));
     }

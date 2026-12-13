@@ -2614,7 +2614,15 @@ fn c_preparation_trace(collector: &TraceCollector) -> Result<(String, usize, u64
     })?;
     let root = spans
         .iter()
-        .find(|span| span.name == "compile" && span.parent_span_id.is_empty())
+        .find(|root| {
+            root.name == "compile"
+                && root.parent_span_id.is_empty()
+                && spans.iter().any(|span| {
+                    span.trace_id == root.trace_id
+                        && trace_attribute(span, "sccache.key.kind").as_deref()
+                            == Some("c-input-details-v4")
+                })
+        })
         .context("missing client compilation trace")?;
     assert!(
         trace_attribute(root, "sccache.omitted_intervals").is_none(),
@@ -2641,6 +2649,16 @@ fn c_preparation_trace(collector: &TraceCollector) -> Result<(String, usize, u64
                 .saturating_sub(span.start_time_unix_nano)
         })
         .sum();
+    let mut intervals = BTreeMap::<&str, u64>::new();
+    for span in spans.iter().filter(|span| {
+        span.trace_id == root.trace_id
+            && trace_attribute(span, "sccache.span_kind").as_deref() == Some("interval")
+    }) {
+        *intervals.entry(span.name.as_str()).or_default() += span
+            .end_time_unix_nano
+            .saturating_sub(span.start_time_unix_nano);
+    }
+    eprintln!("C preparation intervals (ns): {intervals:?}");
     Ok((
         trace_attribute(root, "sccache.outcome").context("missing compile outcome")?,
         launches,
