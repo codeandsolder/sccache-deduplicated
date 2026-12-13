@@ -7162,23 +7162,23 @@ impl RustToolchainPackager {
         scope: RustToolchainScope,
         target: &str,
         builder: &mut pkg::ToolchainPackageBuilder,
-        mut observe: impl FnMut(&Path, Option<std::fs::FileType>),
+        mut observe: impl FnMut(&Path, pkg::InventoryObservation),
     ) -> Result<BTreeSet<String>> {
         let libs_path = self.sysroot.join(LIBS_DIR);
         let rustlib = libs_path.join("rustlib");
         let mut other_targets = BTreeSet::new();
-        observe(&libs_path, Some(fs::metadata(&libs_path)?.file_type()));
+        observe(&libs_path, pkg::InventoryObservation::Directory);
         for entry in fs::read_dir(&libs_path)? {
             let path = entry?.path();
-            observe(&path, None);
+            observe(&path, pkg::InventoryObservation::Lookup);
             let entries = if path == rustlib && path.is_dir() {
-                observe(&rustlib, Some(fs::metadata(&rustlib)?.file_type()));
+                observe(&rustlib, pkg::InventoryObservation::Directory);
                 let (entries, excluded) = rustlib_entries_for_target(
                     &rustlib,
                     &self.host,
                     target,
                     self.virtual_source_locations && scope == RustToolchainScope::Compiler,
-                    |path| observe(path, None),
+                    |path| observe(path, pkg::InventoryObservation::Lookup),
                 )?;
                 other_targets = excluded;
                 entries
@@ -7187,8 +7187,7 @@ impl RustToolchainPackager {
             };
             for path in entries {
                 if path.is_dir() {
-                    builder
-                        .add_dir_contents_observed(&path, |path, kind| observe(path, Some(kind)))?;
+                    builder.add_dir_contents_observed(&path, &mut observe)?;
                 } else if path.is_file() {
                     builder.add_file(path)?;
                 }

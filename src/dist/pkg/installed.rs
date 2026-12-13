@@ -14,6 +14,30 @@ use std::{
     path::Path,
 };
 
+/// Filesystem selection observations independent of the walker's metadata API.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InventoryObservation {
+    Lookup,
+    Directory,
+    File,
+    Symlink,
+    Other,
+}
+
+impl From<walkdir::FileType> for InventoryObservation {
+    fn from(kind: walkdir::FileType) -> Self {
+        if kind.is_dir() {
+            Self::Directory
+        } else if kind.is_file() {
+            Self::File
+        } else if kind.is_symlink() {
+            Self::Symlink
+        } else {
+            Self::Other
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Stamp {
     Present(FileVersion),
@@ -104,11 +128,13 @@ impl InventoryWitness {
     /// The walker includes every visited directory, even empty ones, and
     /// ignored non-regular entries. A selected ordinary file is verified by
     /// the prepared tree's exact source locator instead.
-    pub(crate) fn walk_entry(&mut self, path: &Path, kind: std::fs::FileType) {
-        if kind.is_dir() {
-            self.observe_directory(path);
-        } else if !kind.is_file() {
-            self.observe(path);
+    pub(crate) fn observe_entry(&mut self, path: &Path, kind: InventoryObservation) {
+        match kind {
+            InventoryObservation::Directory => self.observe_directory(path),
+            InventoryObservation::File => {}
+            InventoryObservation::Lookup
+            | InventoryObservation::Symlink
+            | InventoryObservation::Other => self.observe(path),
         }
     }
 

@@ -199,16 +199,12 @@ impl RustToolchainPackager {
                 let path = self.sysroot.join(LIBS_DIR).join("rustlib").join(target);
                 witness.observe(&path);
                 builder.add_dir_contents_observed(&path, |path, kind| {
-                    witness.walk_entry(path, kind);
+                    witness.observe_entry(path, kind)
                 })?;
                 BTreeSet::new()
             } else {
                 self.add_libraries(scope, &self.host, &mut builder, |path, kind| {
-                    if let Some(kind) = kind {
-                        witness.walk_entry(path, kind);
-                    } else {
-                        witness.observe(path);
-                    }
+                    witness.observe_entry(path, kind);
                 })?
             };
             builder.witness_inventory(&mut witness);
@@ -487,7 +483,9 @@ impl<'a> ManagedLibrarySelection<'a> {
                 if path.is_dir() {
                     let mut selected = 0;
                     self.builder.add_dir_contents_observed(path, |path, kind| {
-                        if kind.is_file() || (kind.is_symlink() && path.is_file()) {
+                        if kind == pkg::InventoryObservation::File
+                            || (kind == pkg::InventoryObservation::Symlink && path.is_file())
+                        {
                             selected += 1;
                         }
                     })?;

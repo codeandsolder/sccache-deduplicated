@@ -35,7 +35,7 @@ mod installed;
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-pub(crate) use installed::{InstalledFiles, InventoryWitness};
+pub(crate) use installed::{InstalledFiles, InventoryObservation, InventoryWitness};
 
 mod inputs;
 pub(crate) use inputs::{CompilerInputs, InputRole};
@@ -390,7 +390,7 @@ mod toolchain_imp {
         pub(crate) fn add_dir_contents_observed(
             &mut self,
             dir_path: &Path,
-            mut observe: impl FnMut(&Path, std::fs::FileType),
+            mut observe: impl FnMut(&Path, super::InventoryObservation),
         ) -> Result<()> {
             // Although by not following symlinks we could break a custom
             // constructed toolchain with links everywhere, this is just a
@@ -398,7 +398,7 @@ mod toolchain_imp {
             for entry in WalkDir::new(dir_path).follow_links(false) {
                 let entry = entry?;
                 let file_type = entry.file_type();
-                observe(entry.path(), file_type);
+                observe(entry.path(), file_type.into());
                 if file_type.is_dir() {
                     continue;
                 }
