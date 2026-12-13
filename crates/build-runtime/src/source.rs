@@ -82,6 +82,7 @@ pub fn hash_file(file: &File, stat: &Stat, check: &mut crate::Checkpoint<'_>) ->
     let blob =
         crate::blob_digest::hash_exact(crate::checkpoint::CheckedReader::new(reader, check), size)?;
     unchanged(stat, &fstat(file)?)?;
+    log::trace!(target: "native_digest_read", "source bytes={} blob={}", blob.size, blake3::Hash::from_bytes(blob.id.0).to_hex());
     Ok(blob)
 }
 
