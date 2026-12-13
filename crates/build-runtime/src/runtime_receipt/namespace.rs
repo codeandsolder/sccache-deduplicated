@@ -13,7 +13,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 
 use super::ObservedPath;
-use crate::{BuildPath, ExecutionSpec, TreeEntry, TreeManifest, TreeMetadata};
+use crate::{BuildPath, ExecutionSpec, TreeEntry, TreeManifest, TreeMetadata, TreePath};
 
 /// The admitted immutable object reached by a lookup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,6 +139,7 @@ impl ResolutionPolicy<'_> {
 #[derive(Clone)]
 pub struct ManifestNamespace<'a> {
     root: Cow<'a, TreeManifest>,
+    root_files: BTreeMap<TreePath, TreeEntry>,
     mounts: BTreeMap<BuildPath, Cow<'a, TreeManifest>>,
     mount_points: BTreeSet<BuildPath>,
 }
@@ -190,12 +191,33 @@ impl<'a> ManifestNamespace<'a> {
         }
         Ok(Self {
             root: Cow::Borrowed(root),
+            root_files: BTreeMap::new(),
             mounts: mounts
                 .into_iter()
                 .map(|(path, tree)| (path, Cow::Borrowed(tree)))
                 .collect(),
             mount_points,
         })
+    }
+
+    /// Use a verified prepared root and an independently generated flat
+    /// overlay. Response files do not become caller inputs or change root
+    /// identity, but their names and bytes participate in physical lookups.
+    ///
+    /// # Errors
+    /// Invalid mount point, conflicting overlay or inconsistent content length.
+    #[cfg(all(target_os = "linux", feature = "mapping"))]
+    pub fn new_prepared(
+        root: &'a crate::PreparedNamespace,
+        mounts: BTreeMap<BuildPath, &'a TreeManifest>,
+        root_files: Option<TreeManifest>,
+    ) -> Result<Self> {
+        let mut namespace = Self::new(root.manifest(), mounts)?;
+        if let Some(files) = root_files {
+            root.validate_root_files(&files)?;
+            namespace.root_files = files.entries;
+        }
+        Ok(namespace)
     }
 
     /// Compute the worker's writable bind destinations, from exactly the
@@ -241,7 +263,10 @@ impl<'a> ManifestNamespace<'a> {
                 !suffix.is_empty() && suffix != b"/",
                 "file output cannot replace a mount root"
             );
-            if let Some(entry) = tree.entries.get(&suffix[1..]) {
+            let overlay = (offset == 0)
+                .then(|| self.root_files.get(&suffix[1..]))
+                .flatten();
+            if let Some(entry) = overlay.or_else(|| tree.entries.get(&suffix[1..])) {
                 ensure!(
                     spec.compiler_result.is_none()
                         && output.kind == crate::OutputKind::File
@@ -338,6 +363,7 @@ impl<'a> ManifestNamespace<'a> {
     pub(super) fn into_owned(self) -> ManifestNamespace<'static> {
         ManifestNamespace {
             root: Cow::Owned(self.root.into_owned()),
+            root_files: self.root_files,
             mounts: self
                 .mounts
                 .into_iter()
@@ -359,6 +385,10 @@ impl<'a> ManifestNamespace<'a> {
         let root = self.root.to_mut();
         ensure!(root.root == next.root, "late root metadata changed");
         for (path, entry) in &next.entries {
+            ensure!(
+                !self.root_files.contains_key(path),
+                "late root shadows generated file"
+            );
             if let Some(previous) = root.entries.get(path) {
                 ensure!(
                     previous == entry,
@@ -406,6 +436,11 @@ impl<'a> ManifestNamespace<'a> {
         path: &BuildPath,
     ) -> Result<Option<(ManifestObject<'_>, BuildPath)>> {
         let (tree, offset) = self.location(path);
+        if offset == 0
+            && let Some(entry) = self.root_files.get(&path.as_bytes()[1..])
+        {
+            return Ok(Some((ManifestObject::Entry(entry), path.clone())));
+        }
         Self::object_identity_in_tree(tree, path, offset)
     }
 
@@ -522,6 +557,14 @@ impl<'a> ManifestNamespace<'a> {
             children.push((name.to_vec(), object));
             cursor = key.as_bytes().to_vec();
             inclusive = false;
+        }
+        if directory.as_bytes() == b"/" && !self.root_files.is_empty() {
+            children.extend(
+                self.root_files
+                    .iter()
+                    .map(|(path, entry)| (path.as_bytes().to_vec(), ManifestObject::Entry(entry))),
+            );
+            children.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
         }
         Ok(children)
     }
@@ -759,6 +802,62 @@ mod tests {
             target: target.to_vec(),
             modified: TreeTimestamp::COMPILER,
         }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "mapping"))]
+    #[test]
+    fn prepared_overlay_matches_materialized_namespace() -> Result<()> {
+        use crate::{PreparedComposition, PreparedTree, ReferenceBlobProvider, TreeRecipe};
+        let root = tree(&[(b"input", file()), (b"link", link(b"response"))])?;
+        let input = PreparedTree::from_references(
+            root.clone(),
+            &ReferenceBlobProvider::new(|_| anyhow::bail!("unexpected content read")),
+        )?;
+        let recipe = TreeRecipe::union(root.root, [input.id()]);
+        let snapshot = PreparedComposition::new(recipe, &[input])?.finish_namespace()?;
+        let response = tree(&[(b"response", file())])?;
+        let mut merged = root;
+        merged.entries.extend(response.entries.clone());
+        let expected = ManifestNamespace::new(&merged, BTreeMap::new())?;
+        let overlay = ManifestNamespace::new_prepared(&snapshot, BTreeMap::new(), Some(response))?;
+        let root_path = BuildPath::new(b"/".to_vec())?;
+        assert_eq!(
+            overlay.children(&root_path)?,
+            expected.children(&root_path)?
+        );
+        for name in [
+            b"/input".as_slice(),
+            b"/response",
+            b"/link",
+            b"/missing",
+            b"/response/child",
+        ] {
+            let path = BuildPath::new(name.to_vec())?;
+            assert_eq!(
+                overlay.object_identity_at(&path)?,
+                expected.object_identity_at(&path)?
+            );
+        }
+        assert!(
+            !snapshot
+                .manifest()
+                .entries
+                .contains_key(&TreePath::new(b"response".to_vec())?)
+        );
+        let shadow = tree(&[(b"input", file())])?;
+        assert!(ManifestNamespace::new_prepared(&snapshot, BTreeMap::new(), Some(shadow)).is_err());
+        let different_length = TreeEntry::File {
+            blob: BlobRef {
+                id: ContentId::of(b"payload"),
+                size: 8,
+            },
+            metadata: TreeMetadata::compiler_file(0o644),
+        };
+        let conflict = tree(&[(b"response", different_length)])?;
+        assert!(
+            ManifestNamespace::new_prepared(&snapshot, BTreeMap::new(), Some(conflict)).is_err()
+        );
+        Ok(())
     }
 
     #[test]

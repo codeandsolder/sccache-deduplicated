@@ -7,8 +7,8 @@ use crate::build_runtime::{
     LinkExecution, LinkExit, LinkReply, LiveLinker, TreeId, TreeLease, execute_with_linker,
     wire::{
         ActionRequest, DependencyDecision, DependencyDemand, DependencyDiscovery,
-        DependencyRequest, DependencyResolution, LinkContinuation, LinkOutputs, LinkRequest,
-        LinkResponse, RuntimeDependencies,
+        DependencyInputTransition, DependencyRequest, DependencyResolution, LinkContinuation,
+        LinkOutputs, LinkRequest, LinkResponse, RuntimeDependencies,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -27,6 +27,7 @@ pub(super) struct DependencyExecution<'a> {
     attempt_root: TreeId,
     outputs: LinkOutputs,
     attempt_outputs: LinkOutputs,
+    initial_inputs: BTreeSet<TreeId>,
     leases: Vec<Arc<TreeLease>>,
     requests: Vec<DependencyRequest>,
     reuse_incremental: bool,
@@ -54,6 +55,7 @@ impl<'a> DependencyExecution<'a> {
             attempt_root: context.spec.root.id,
             outputs: LinkOutputs::new(),
             attempt_outputs: LinkOutputs::new(),
+            initial_inputs: context.spec.input_trees(),
             leases: inputs.to_vec(),
             requests: Vec::new(),
             reuse_incremental: true,
@@ -108,11 +110,18 @@ impl<'a> DependencyExecution<'a> {
         if self.outputs != resolution.outputs {
             self.context.spec.with_link_outputs(&resolution.outputs)?;
         }
-        if !matches!(
-            resolution.decision,
-            DependencyDecision::LinkSnapshot(_) | DependencyDecision::EarlyArtifact { .. }
-        ) {
-            self.stage_extension(&resolution.root).await?;
+        let verified = matches!(resolution.decision, DependencyDecision::Verified { .. });
+        if verified {
+            log::debug!(target: "native_runtime_observation", "worker verified continuation begin");
+        }
+        let existing = self.leases.iter().map(|lease| lease.id()).collect();
+        if let DependencyInputTransition::Changed { active, added } =
+            resolution.input_transition(&self.root, &self.initial_inputs, &existing)
+        {
+            self.stage_extension(&active, &added).await?;
+        }
+        if verified {
+            log::debug!(target: "native_runtime_observation", "worker verified continuation end");
         }
         Ok(resolution)
     }
@@ -141,21 +150,13 @@ impl<'a> DependencyExecution<'a> {
             .await
     }
 
-    async fn stage_extension(&mut self, root: &ExecutionRoot) -> Result<()> {
-        let existing = self
-            .leases
-            .iter()
-            .map(|lease| lease.id())
-            .collect::<BTreeSet<_>>();
-        let active = self
-            .context
-            .spec
-            .input_trees()
-            .into_iter()
-            .chain(root.recipe.layers.iter().map(|layer| layer.tree))
-            .collect::<BTreeSet<_>>();
+    async fn stage_extension(
+        &mut self,
+        active: &BTreeSet<TreeId>,
+        added: &BTreeSet<TreeId>,
+    ) -> Result<()> {
         let first_new = self.leases.len();
-        for &id in active.difference(&existing) {
+        for &id in added {
             let cached = self.context.store.lookup_shared_tree(id)?;
             let (lease, hit) = self
                 .client
@@ -171,15 +172,17 @@ impl<'a> DependencyExecution<'a> {
             trace_tree_access(id, &lease, hit)?;
             self.leases.push(lease);
         }
-        self.client
-            .announce_worker_inputs(self.context.ticket, self.deadline, self.check)
-            .await?;
-        super::record_worker_input_demand(
-            self.context.store,
-            &self.leases[first_new..],
-            self.delivery.transport,
-        )
-        .await;
+        if !added.is_empty() {
+            self.client
+                .announce_worker_inputs(self.context.ticket, self.deadline, self.check)
+                .await?;
+            super::record_worker_input_demand(
+                self.context.store,
+                &self.leases[first_new..],
+                self.delivery.transport,
+            )
+            .await;
+        }
         // An executing attempt owns its own leases. After refinement, no
         // obsolete speculative tree remains pinned by continuation state.
         self.leases.retain(|lease| active.contains(&lease.id()));

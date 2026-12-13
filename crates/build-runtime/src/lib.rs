@@ -154,7 +154,7 @@ pub use space_policy::SpacePolicy;
 pub mod rust_response;
 mod spec;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
-pub use recipe::{PreparedComposition, PreparedPathLookup};
+pub use recipe::{PreparedComposition, PreparedNamespace, PreparedPathLookup};
 pub use recipe::{TreeLayer, TreeLayerKind, TreeRecipe};
 pub use spec::{
     BuildPath, CommandInput, CommandSpec, CompilerResultIdentity, ExecutionRoot, ExecutionSpec,

@@ -1132,6 +1132,7 @@ pub fn parse_arguments(
         unhashed_args,
         extra_dist_files: vec![],
         extra_hash_files,
+        named_module_files: Vec::new(),
         uses_external_assembler: false,
         msvc_show_includes: show_includes,
         msvc_explicit_language: explicit_language.is_some(),
