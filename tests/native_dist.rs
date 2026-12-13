@@ -3616,7 +3616,15 @@ fn native_worker_assignments(root: &Path) -> Result<BTreeSet<u64>> {
         })
 }
 
-fn action_reports(output: &std::process::Output) -> Result<Vec<(String, String)>> {
+#[derive(Debug)]
+struct ActionReport {
+    key: String,
+    source: String,
+    stage: String,
+    successful: bool,
+}
+
+fn parsed_action_reports(output: &std::process::Output) -> Result<Vec<ActionReport>> {
     let log = String::from_utf8_lossy(&output.stderr);
     ensure!(output.status.success(), "compiler failed: {log}");
     let reports = log
@@ -3626,17 +3634,58 @@ fn action_reports(output: &std::process::Output) -> Result<Vec<(String, String)>
             let mut fields = report.split_whitespace();
             let key = fields.next().context("missing key")?.to_owned();
             let source = fields.next().context("missing source")?.to_owned();
-            Ok((key, source))
+            ensure!(
+                matches!(source.as_str(), "hit" | "worker"),
+                "invalid source: {report}"
+            );
+            let mode = fields.next().context("missing mode")?;
+            ensure!(
+                matches!(mode, "reuse" | "refresh"),
+                "invalid mode: {report}"
+            );
+            let stage = fields.next().context("missing stage")?.to_owned();
+            let status = fields.next().context("missing status")?;
+            ensure!(
+                matches!(status, "success" | "failed" | "failure"),
+                "invalid status: {report}"
+            );
+            Ok(ActionReport {
+                key,
+                source,
+                stage,
+                successful: status == "success",
+            })
         })
         .collect::<Result<Vec<_>>>()?;
-    ensure!(!reports.is_empty(), "missing native action report");
+    ensure!(!reports.is_empty(), "missing native action report: {log}");
     Ok(reports)
 }
 
+fn action_reports(output: &std::process::Output) -> Result<Vec<(String, String)>> {
+    Ok(parsed_action_reports(output)?
+        .into_iter()
+        .map(|report| (report.key, report.source))
+        .collect())
+}
+
+/// A single logical compiler stage may require an exact-coordinate replay.
+/// Report the delivered action identity but classify the entire invocation as
+/// worker-executed if any attempt ran. A terminal hit cannot hide a prior miss.
+/// Split codegen/link invocations must use the ordered multi-stage API instead.
 fn action_report(output: &std::process::Output) -> Result<(String, String)> {
-    let [report] = <[_; 1]>::try_from(action_reports(output)?)
-        .map_err(|_| anyhow::anyhow!("multiple native action reports"))?;
-    Ok(report)
+    let reports = parsed_action_reports(output)?;
+    let terminal = reports.last().context("missing terminal action report")?;
+    ensure!(terminal.successful, "terminal action failed: {reports:?}");
+    ensure!(
+        reports.iter().all(|report| report.stage == terminal.stage),
+        "multiple logical compiler stages: {reports:?}"
+    );
+    let source = if reports.iter().any(|report| report.source == "worker") {
+        "worker"
+    } else {
+        "hit"
+    };
+    Ok((terminal.key.clone(), source.into()))
 }
 
 fn run_environment_audit(

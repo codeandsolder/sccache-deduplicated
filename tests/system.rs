@@ -471,7 +471,7 @@ fn test_split_dwarf_object_generate_output_dir_changes(compiler: Compiler, tempd
     } = compiler;
     trace!("test -g -gsplit-dwarf with different output");
     zero_stats();
-    write_source(tempdir, SRC, "int test(){}");
+    write_source(tempdir, SRC, "int test(void) { return 0; }");
     for name in ["test1.o", "test1.dwo", "test2.o", "test2.dwo"] {
         let path = tempdir.join(name);
         if path.exists() {
@@ -3030,6 +3030,36 @@ fn verify_clang_recorded_coordinates(fixture: &mut WarmDistFixture) -> anyhow::R
     Ok(())
 }
 
+/// Capture actual native action accounting, not an assumed one action per
+/// compiler command. A coordinate projection and its exact replay are both
+/// real work. A warm replay must execute no worker and recover every stage.
+fn native_action_counts() -> (u64, u64) {
+    let mut counts = (0, 0);
+    get_stats(|info| {
+        assert_eq!(0, info.stats.dist_errors);
+        counts = (info.stats.cache_misses.all(), info.stats.cache_hits.all());
+        assert_eq!(
+            counts.0,
+            info.stats.dist_compiles.values().sum::<usize>() as u64
+        );
+    });
+    counts
+}
+
+fn assert_native_cold() -> u64 {
+    let (misses, hits) = native_action_counts();
+    assert!(misses > 0, "cold or changed invocation did not execute");
+    misses + hits
+}
+
+fn assert_native_warm(stages: u64) {
+    assert_eq!(
+        (0, stages),
+        native_action_counts(),
+        "warm invocation executed a worker or lost a stage"
+    );
+}
+
 fn verify_c_frontend_option_aliases(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
     let case = fixture.case()?;
     let cwd = case.root.path();
@@ -3080,11 +3110,11 @@ fn verify_c_frontend_option_aliases(fixture: &mut WarmDistFixture) -> anyhow::Re
             };
             zero_stats();
             let original = compile(first, false)?;
+            let stages = assert_native_cold();
+            fs::remove_file(cwd.join("aliases.o"))?;
+            zero_stats();
             assert_eq!(original, compile(second, false)?);
-            get_stats(|info| {
-                assert_eq!(1, info.stats.cache_misses.all());
-                assert_eq!(1, info.stats.cache_hits.all());
-            });
+            assert_native_warm(stages);
             assert_eq!(original, compile(second, true)?);
         }
     }
@@ -3095,6 +3125,7 @@ fn verify_native_relocated_diagnostics(fixture: &mut WarmDistFixture) -> anyhow:
     let case = fixture.case()?;
     let compiler = which("gcc")?;
     let mut previous = None;
+    let mut stages = 0;
     for (name, client_side, expected_worker) in [
         ("warning-first", false, true),
         ("warning-first", false, false),
@@ -3107,6 +3138,9 @@ fn verify_native_relocated_diagnostics(fixture: &mut WarmDistFixture) -> anyhow:
         fs::create_dir_all(&cwd)?;
         let input = cwd.join("warning.c");
         fs::write(&input, "int f(void) { int unused = 0; return 7; }\n")?;
+        if !expected_worker {
+            fs::remove_file(cwd.join("warning.o"))?;
+        }
         zero_stats();
         let mut command = sccache_command();
         command
@@ -3141,11 +3175,11 @@ fn verify_native_relocated_diagnostics(fixture: &mut WarmDistFixture) -> anyhow:
         } else {
             assert_eq!(previous.as_ref(), Some(&(object, output.stderr)));
         }
-        get_stats(move |info| {
-            assert_eq!(u64::from(expected_worker), info.stats.cache_misses.all());
-            assert_eq!(u64::from(!expected_worker), info.stats.cache_hits.all());
-            assert_eq!(0, info.stats.dist_errors);
-        });
+        if expected_worker {
+            stages = assert_native_cold();
+        } else {
+            assert_native_warm(stages);
+        }
     }
     Ok(())
 }
@@ -3358,6 +3392,7 @@ fn verify_native_ir_diagnostics(fixture: &mut WarmDistFixture) -> anyhow::Result
     for compiler in ["gcc", "clang"] {
         let compiler = which(compiler)?;
         let mut previous = None;
+        let mut stages = 0;
         for (name, client_side, expected_worker) in [
             ("ir-warning-a", false, true),
             ("ir-warning-a", false, false),
@@ -3387,6 +3422,9 @@ fn verify_native_ir_diagnostics(fixture: &mut WarmDistFixture) -> anyhow::Result
                 }
                 command
             };
+            if !expected_worker {
+                fs::remove_file(cwd.join("warning.o"))?;
+            }
             zero_stats();
             let output = command(false).output()?;
             assert!(
@@ -3407,19 +3445,21 @@ fn verify_native_ir_diagnostics(fixture: &mut WarmDistFixture) -> anyhow::Result
             } else {
                 assert_eq!(previous.as_ref(), Some(&(object, output.stderr)));
             }
-            get_stats(move |info| {
-                assert_eq!(u64::from(expected_worker), info.stats.cache_misses.all());
-                assert_eq!(u64::from(!expected_worker), info.stats.cache_hits.all());
-                assert_eq!(0, info.stats.dist_errors);
-            });
-            let output = command(true).output()?;
-            assert!(!output.status.success());
-            let diagnostics = String::from_utf8_lossy(&output.stderr);
-            assert!(
-                diagnostics.contains(input.to_str().unwrap()),
-                "{diagnostics}"
-            );
-            assert!(!diagnostics.contains("/__sccache/"), "{diagnostics}");
+            if expected_worker {
+                stages = assert_native_cold();
+            } else {
+                assert_native_warm(stages);
+            }
+            if !expected_worker {
+                let output = command(true).output()?;
+                assert!(!output.status.success());
+                let diagnostics = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    diagnostics.contains(input.to_str().unwrap()),
+                    "{diagnostics}"
+                );
+                assert!(!diagnostics.contains("/__sccache/"), "{diagnostics}");
+            }
         }
     }
     Ok(())
@@ -3780,16 +3820,17 @@ fn verify_coff_input_closure(fixture: &mut WarmDistFixture) -> anyhow::Result<()
         .success();
     zero_stats();
     coff_closure_link(&compiler, cwd).assert().success();
+    let stages = assert_native_cold();
     let original = fs::read(cwd.join("unit.exe"))?;
+    let original_pdb = fs::read(cwd.join("unit.pdb"))?;
     verify_pe_pdb(&original, &cwd.join("unit.pdb"), Path::new("unit.pdb"))?;
     fs::remove_file(cwd.join("unit.exe"))?;
     fs::remove_file(cwd.join("unit.pdb"))?;
+    zero_stats();
     coff_closure_link(&compiler, cwd).assert().success();
     assert_eq!(original, fs::read(cwd.join("unit.exe"))?);
-    get_stats(|info| {
-        assert_eq!(1, info.stats.cache_misses.all());
-        assert_eq!(1, info.stats.cache_hits.all());
-    });
+    assert_eq!(original_pdb, fs::read(cwd.join("unit.pdb"))?);
+    assert_native_warm(stages);
     fs::write(cwd.join("tail.c"), "int tail(void) { return 9; }")?;
     compile_coff_fixture(&compiler, cwd, "tail.c", "objects/tail.obj");
     Command::new(&ar)
@@ -3800,9 +3841,18 @@ fn verify_coff_input_closure(fixture: &mut WarmDistFixture) -> anyhow::Result<()
     zero_stats();
     coff_closure_link(&compiler, cwd).assert().success();
     let changed = fs::read(cwd.join("unit.exe"))?;
+    let changed_pdb = fs::read(cwd.join("unit.pdb"))?;
     assert_ne!(original, changed);
     verify_pe_pdb(&changed, &cwd.join("unit.pdb"), Path::new("unit.pdb"))?;
-    get_stats(|info| assert_eq!(1, info.stats.cache_misses.all()));
+    let stages = assert_native_cold();
+    fs::remove_file(cwd.join("unit.exe"))?;
+    fs::remove_file(cwd.join("unit.pdb"))?;
+    zero_stats();
+    coff_closure_link(&compiler, cwd).assert().success();
+    assert_eq!(changed, fs::read(cwd.join("unit.exe"))?);
+    assert_eq!(changed_pdb, fs::read(cwd.join("unit.pdb"))?);
+    verify_pe_pdb(&changed, &cwd.join("unit.pdb"), Path::new("unit.pdb"))?;
+    assert_native_warm(stages);
     fs::remove_file(cwd.join("libraries/tail.lib"))?;
     coff_closure_link(&compiler, cwd)
         .assert()
