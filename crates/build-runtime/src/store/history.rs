@@ -10,12 +10,14 @@ use std::{
 use anyhow::{Context, Result, ensure};
 
 use redb::{
-    Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition, TableHandle,
+    Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
     WriteTransaction,
 };
 use serde::{Deserialize, Serialize};
 
-use super::{ACTIONS, ActionRecord, NativeStore, RESULTS, duplicate_results, encoding};
+use super::{
+    ACTIONS, ActionRecord, NativeStore, RESULTS, ResultRecordTable, duplicate_results, encoding,
+};
 use crate::{
     ActionFingerprint, ActionKey, ActionMode, PeerId, ResultCatalogStats, ResultId, ResultManifest,
     VerifiedOwnerManifest,
@@ -30,10 +32,8 @@ mod verified;
 pub use incremental::Retirement;
 use verified::VerifiedReceipts;
 
-const MANIFESTS: TableDefinition<'static, &[u8; 32], &[u8]> =
-    TableDefinition::new("evicted_result_manifests_v2");
-const WORKER_MANIFESTS: TableDefinition<'static, &[u8; 32], &[u8]> =
-    TableDefinition::new("evicted_result_manifests_v1");
+const MANIFESTS: ResultRecordTable = TableDefinition::new("evicted_result_manifests_v3");
+const WORKER_MANIFESTS: ResultRecordTable = TableDefinition::new("worker_result_history_v2");
 const AGE: TableDefinition<'static, u64, &[u8; 32]> = TableDefinition::new("evicted_result_age_v1");
 const STATE: TableDefinition<'static, u8, u64> = TableDefinition::new("evicted_result_state_v1");
 const BYTES: u8 = 0;
@@ -168,7 +168,7 @@ pub(super) enum HistoryKind {
 }
 
 impl HistoryKind {
-    const fn table(self) -> TableDefinition<'static, &'static [u8; 32], &'static [u8]> {
+    const fn table(self) -> ResultRecordTable {
         match self {
             Self::Worker => WORKER_MANIFESTS,
             Self::Catalog => MANIFESTS,
@@ -199,49 +199,6 @@ pub(super) fn initialize(write: &WriteTransaction, kind: HistoryKind) -> Result<
         if state.get(key)?.is_none() {
             state.insert(key, 0)?;
         }
-    }
-    // One transactional rewrite preserves retained generations and duplicate
-    // telemetry across the storage layout change. No legacy read path remains.
-    if matches!(kind, HistoryKind::Catalog)
-        && write
-            .list_tables()?
-            .any(|table| table.name() == WORKER_MANIFESTS.name())
-    {
-        let old = write.open_table(WORKER_MANIFESTS)?;
-        let mut new = write.open_table(MANIFESTS)?;
-        ensure!(new.is_empty()?, "conflicting receipt schemas");
-        let mut total = 0_u64;
-        let mut old_total = 0_u64;
-        for entry in old.iter()? {
-            let (action, bytes) = entry?;
-            old_total = old_total
-                .checked_add(charge(bytes.value().len())?)
-                .context("legacy receipt charge overflow")?;
-            let receipt: WorkerReceipt = encoding().decode(bytes.value())?;
-            receipt.manifest.blobs()?;
-            let header = ReceiptHeader {
-                sequence: receipt.sequence,
-                result: receipt.manifest.id()?,
-                producer: receipt.producer.context("missing result producer")?,
-            };
-            let encoded = header.encode(&receipt.manifest)?;
-            total = total
-                .checked_add(charge(encoded.len())?)
-                .context("receipt charge overflow")?;
-            new.insert(action.value(), encoded.as_slice())?;
-        }
-        ensure!(
-            state
-                .get(BYTES)?
-                .context("missing result history size")?
-                .value()
-                == old_total,
-            "legacy receipt charge mismatch"
-        );
-        drop(new);
-        drop(old);
-        write.delete_table(WORKER_MANIFESTS)?;
-        state.insert(BYTES, total)?;
     }
     Ok(())
 }
@@ -943,6 +900,7 @@ mod tests {
 
     fn result(data: &[u8]) -> ResultManifest {
         ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::from([(
                 "obj".into(),
                 Artifact::File {
@@ -1162,57 +1120,6 @@ mod tests {
         drop(catalog);
         let catalog = ResultCatalog::open(dir.path(), 17, 1 << 20)?;
         assert!(catalog.lookup(group).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn receipt_layout_migration_preserves_generation_and_metadata_budget() -> Result<()> {
-        #[derive(serde::Serialize)]
-        struct OldReceipt<'a> {
-            sequence: u64,
-            manifest: &'a ResultManifest,
-            producer: Option<PeerId>,
-        }
-        let dir = tempfile::tempdir()?;
-        let action = action("legacy");
-        let key = action.key()?;
-        let catalog = ResultCatalog::open(dir.path(), 17, 1 << 20)?;
-        let manifest = VerifiedOwnerManifest::new(result(b"legacy result"))?;
-        catalog.publish(&action, &manifest, peer(1), None, ActionMode::Reuse)?;
-        let generation = catalog.lookup(key)?.context("missing receipt")?.generation;
-        let write = catalog.db.begin_write()?;
-        let bytes = encoding().encode(&OldReceipt {
-            sequence: generation,
-            manifest: manifest.manifest(),
-            producer: Some(peer(1)),
-        })?;
-        write.delete_table(MANIFESTS)?;
-        write
-            .open_table(WORKER_MANIFESTS)?
-            .insert(&key.0, bytes.as_slice())?;
-        write
-            .open_table(STATE)?
-            .insert(BYTES, charge(bytes.len())?)?;
-        write.commit()?;
-        drop(catalog);
-        let catalog = ResultCatalog::open(dir.path(), 17, 1 << 20)?;
-        let receipt = catalog.lookup(key)?.context("missing migrated receipt")?;
-        assert_eq!(receipt.result(), manifest.id());
-        assert_eq!(receipt.generation, generation);
-        assert_eq!(receipt.producer, peer(1));
-        assert_eq!(
-            catalog.stats()?.metadata_bytes,
-            charge(
-                ReceiptHeader {
-                    sequence: generation,
-                    result: manifest.id(),
-                    producer: peer(1)
-                }
-                .encode(manifest.manifest())?
-                .len()
-            )?
-        );
-        assert_eq!(catalog.generation_watermark()?, generation + 1);
         Ok(())
     }
 

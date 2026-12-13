@@ -1643,9 +1643,9 @@ pub enum PublicationState {
     Failed,
 }
 
-/// Successful output bytes are available under the result lease. Failed
-/// compilations retain replayable diagnostics until acknowledgement or expiry,
-/// without creating a cache hit.
+/// Published terminal outcomes are available under the result lease.
+/// Non-cacheable failures retain transient diagnostics until acknowledgement
+/// or expiry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NativeRunResult {
     Pending(NativeJobPhase),
@@ -1791,6 +1791,7 @@ mod owner_object_tests {
             )]),
         });
         let result = Arc::new(ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::from([("obj".into(), crate::Artifact::File { blob, mode: None })]),
             stdout: None,
             stderr: None,
@@ -1870,6 +1871,7 @@ mod owner_object_tests {
     #[test]
     fn shared_owner_objects_preserve_wire_value_encoding() -> Result<()> {
         let result = Arc::new(ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::new(),
             stdout: None,
             stderr: None,

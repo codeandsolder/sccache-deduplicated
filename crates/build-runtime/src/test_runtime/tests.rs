@@ -67,6 +67,7 @@ pub(super) fn scope(workflow: &[u8]) -> ActionFingerprint {
 
 pub(super) fn manifest() -> ResultManifest {
     ResultManifest {
+        exit_code: 0,
         outputs: BTreeMap::from([(
             "profile".into(),
             Artifact::File {

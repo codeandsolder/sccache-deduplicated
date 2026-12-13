@@ -594,6 +594,7 @@ fn request() -> Result<ActionRequest> {
 
 fn manifest(bytes: &[u8]) -> ResultManifest {
     ResultManifest {
+        exit_code: 0,
         outputs: BTreeMap::from([(
             "obj".into(),
             Artifact::File {
@@ -1456,6 +1457,7 @@ fn verified_hit_still_enforces_logical_materialization_limit() -> Result<()> {
     let staged = service.worker.stage(data.as_slice())?;
     let blob = staged.reference();
     let output = ResultManifest {
+        exit_code: 0,
         outputs: BTreeMap::from([("obj".into(), Artifact::File { blob, mode: None })]),
         stdout: Some(blob),
         stderr: None,
@@ -3180,6 +3182,7 @@ fn tree_result_contract_rejects_wrong_kinds_and_duplicate_logical_overflow() -> 
         ]),
     };
     let mut result = ResultManifest {
+        exit_code: 0,
         outputs: BTreeMap::from([("obj".into(), Artifact::Tree(tree))]),
         stdout: None,
         stderr: None,

@@ -822,7 +822,7 @@ impl NativeCacheClient {
             link,
         } = measured;
         check()?;
-        let Some(manifest) = captured.successful_result().cloned() else {
+        let Some(manifest) = captured.cacheable_result().cloned() else {
             self.lifecycle_until(super::ActionLifecycle::Fail(ticket), self.timeout)
                 .await?;
             return Ok(captured);

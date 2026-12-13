@@ -62,6 +62,7 @@ impl ScriptCompletion {
             resolve(input, path)
         })?;
         let manifest = ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::from([(
                 crate::ScriptOutputs::GENERATED.into(),
                 Artifact::Tree(tree),

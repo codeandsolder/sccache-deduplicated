@@ -137,6 +137,7 @@ mod tests {
 
     fn manifest(blob: BlobRef) -> ResultManifest {
         ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::from([("result".into(), Artifact::File { blob, mode: None })]),
             stdout: None,
             stderr: None,
@@ -263,6 +264,7 @@ mod tests {
         let pressure = now + Duration::from_secs(23);
         outputs.record(&result, pressure, Duration::from_secs(12), pressure)?;
         let mut large = ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::new(),
             stdout: None,
             stderr: None,

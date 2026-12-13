@@ -70,6 +70,7 @@ fn spec(tree: &TreeManifest, identity: &[u8]) -> Result<ExecutionSpec> {
 
 fn result(bytes: &[u8]) -> Result<ResultManifest> {
     Ok(ResultManifest {
+        exit_code: 0,
         outputs: BTreeMap::from([(
             "artifact".into(),
             Artifact::File {
@@ -343,6 +344,7 @@ fn append_deltas_and_diagnostics_are_not_artifact_producers() -> Result<()> {
         .context("missing output")?
         .kind = OutputKind::AppendFile;
     let output = ResultManifest {
+        exit_code: 0,
         outputs: BTreeMap::from([(
             "artifact".into(),
             Artifact::AppendFile {
@@ -456,6 +458,7 @@ fn codegen_role_requires_the_actual_admitted_output_tree() -> Result<()> {
         .context("missing output")?
         .kind = OutputKind::GeneratedTree;
     let result = ResultManifest {
+        exit_code: 0,
         outputs: BTreeMap::from([(
             "artifact".into(),
             Artifact::GeneratedTree(generated.clone()),
@@ -539,6 +542,7 @@ fn opaque_working_set_traces_producer_across_physical_variants() -> Result<()> {
         .context("missing output")?
         .kind = OutputKind::GeneratedTree;
     let generated_result = ResultManifest {
+        exit_code: 0,
         outputs: BTreeMap::from([("artifact".into(), Artifact::GeneratedTree(generated))]),
         stdout: None,
         stderr: None,
