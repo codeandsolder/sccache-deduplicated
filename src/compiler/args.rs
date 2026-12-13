@@ -449,12 +449,53 @@ impl IntoArg for () {
     }
 }
 
-pub fn split_os_string_arg(val: OsString, split: &str) -> ArgParseResult<(String, Option<String>)> {
-    let val = val.into_string().map_err(ArgParseError::InvalidUnicode)?;
-    let mut split_it = val.splitn(2, split);
-    let s1 = split_it.next().unwrap_or_default();
-    let maybe_s2 = split_it.next();
-    Ok((s1.to_owned(), maybe_s2.map(std::borrow::ToOwned::to_owned)))
+/// A bare operand or a first-equals-delimited assignment. The enclosing
+/// flag determines the meaning of the key and whether the value is a path.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArgAssignment<T> {
+    pub key: String,
+    pub value: Option<T>,
+}
+
+impl<T: From<String>> FromArg for ArgAssignment<T> {
+    fn process(arg: OsString) -> ArgParseResult<Self> {
+        let arg = String::process(arg)?;
+        Ok(if let Some((key, value)) = arg.split_once('=') {
+            Self {
+                key: key.to_owned(),
+                value: Some(T::from(value.to_owned())),
+            }
+        } else {
+            Self {
+                key: arg,
+                value: None,
+            }
+        })
+    }
+}
+
+impl<T: IntoArg> IntoArg for ArgAssignment<T> {
+    fn is_empty_arg_value(&self) -> bool {
+        self.key.is_empty() && self.value.is_none()
+    }
+
+    fn into_arg_os_string(self) -> OsString {
+        let mut key = OsString::from(self.key);
+        if let Some(value) = self.value {
+            key.push("=");
+            key.push(value.into_arg_os_string());
+        }
+        key
+    }
+
+    fn into_arg_string(self, transformer: PathTransformerFn<'_>) -> ArgToStringResult {
+        let mut key = self.key;
+        if let Some(value) = self.value {
+            key.push('=');
+            key.push_str(&value.into_arg_string(transformer)?);
+        }
+        Ok(key)
+    }
 }
 
 /// The description of how an argument may be parsed
@@ -726,24 +767,24 @@ macro_rules! flag {
 ///     take_arg!("-foo", `OsString`, Concatenated, Variant)
 ///     take_arg!("-foo", `OsString`, Concatenated(b'='), Variant)
 macro_rules! take_arg {
-    ($s:expr, $vtype:ident, Separated, $variant:expr) => {
+    ($s:expr, $vtype:ty, Separated, $variant:expr) => {
         ArgInfo::TakeArg(
             $s,
-            |arg: OsString| $vtype::process(arg).map($variant),
+            |arg: OsString| <$vtype>::process(arg).map($variant),
             ArgDisposition::Separated,
         )
     };
-    ($s:expr, $vtype:ident, $d:ident, $variant:expr) => {
+    ($s:expr, $vtype:ty, $d:ident, $variant:expr) => {
         ArgInfo::TakeArg(
             $s,
-            |arg: OsString| $vtype::process(arg).map($variant),
+            |arg: OsString| <$vtype>::process(arg).map($variant),
             ArgDisposition::$d(None),
         )
     };
-    ($s:expr, $vtype:ident, $d:ident($x:expr), $variant:expr) => {
+    ($s:expr, $vtype:ty, $d:ident($x:expr), $variant:expr) => {
         ArgInfo::TakeArg(
             $s,
-            |arg: OsString| $vtype::process(arg).map($variant),
+            |arg: OsString| <$vtype>::process(arg).map($variant),
             ArgDisposition::$d(Some($x)),
         )
     };
@@ -1195,6 +1236,26 @@ pub(super) mod tests {
 
         let arg = arg!(WithValue("-foo", Foo("bar"), Separated));
         assert_eq!(arg.iter_os_strings().collect_vec(), ovec!["-foo", "bar"]);
+    }
+
+    #[test]
+    fn assignment_operands_preserve_missing_empty_and_embedded_equals() -> anyhow::Result<()> {
+        for spelling in ["", "bare", "bare=", "=value", "key=one=two"] {
+            let assignment = ArgAssignment::<String>::process(spelling.into())?;
+            assert_eq!(assignment.is_empty_arg_value(), spelling.is_empty());
+            assert_eq!(assignment.clone().into_arg_os_string(), spelling);
+            assert_eq!(assignment.into_arg_string(&mut |_| None)?, spelling);
+        }
+        let path = ArgAssignment::<PathBuf>::process("crate=lib=a.rlib".into())?;
+        assert_eq!(path.clone().into_arg_os_string(), "crate=lib=a.rlib");
+        assert_eq!(
+            path.into_arg_string(&mut |path| {
+                assert_eq!(path, Path::new("lib=a.rlib"));
+                Some("/mapped/lib=a.rlib".to_owned())
+            })?,
+            "crate=/mapped/lib=a.rlib"
+        );
+        Ok(())
     }
 
     #[test]
