@@ -940,7 +940,7 @@ async fn verify_recompute_expiry_and_generation(
         RecomputeReserveReply::Unavailable
     );
     assert_eq!(service.status(hit)?, NativeStatus::Ready(result));
-    let fresh_hit = recompute_hit(service, &request)?;
+    let fresh_hit = recompute_hit(service, request)?;
     let fresh = accepted_quote(service, fresh_hit, request, &replacement, BTreeMap::new()).await?;
     assert_eq!(
         service
@@ -958,7 +958,7 @@ async fn verify_recompute_expiry_and_generation(
         RecomputeReserveReply::Reserved(competitor)
     );
     service.cancel_admission(competitor, test_peer(3))?;
-    let fresh_hit = recompute_hit(service, &request)?;
+    let fresh_hit = recompute_hit(service, request)?;
     let closing =
         accepted_quote(service, fresh_hit, request, &replacement, BTreeMap::new()).await?;
     service.close(fresh_hit, Publisher::Client)?;
