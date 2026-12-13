@@ -10,7 +10,7 @@ use std::{
 use crate::build_runtime::DiscoveryMode;
 use anyhow::{Context, Result, ensure};
 
-#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct DiscoveryPaths {
     pub files: BTreeSet<PathBuf>,
     pub opened_files: BTreeSet<PathBuf>,
@@ -18,27 +18,7 @@ pub(super) struct DiscoveryPaths {
     pub executed_files: BTreeSet<PathBuf>,
     pub interpreter_files: BTreeSet<PathBuf>,
     pub first_followup_exec: Option<PathBuf>,
-    // A validated proof is a qualification of these observations, not part
-    // of their semantic identity (e.g. comparing alternate compiler clocks).
-    #[cfg(all(
-        target_env = "gnu",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    #[serde(skip)]
-    pub(super) proof: Option<std::sync::Arc<crate::build_runtime::discovery::ProbeWitness>>,
 }
-
-impl PartialEq for DiscoveryPaths {
-    fn eq(&self, other: &Self) -> bool {
-        self.files == other.files
-            && self.opened_files == other.opened_files
-            && self.directories == other.directories
-            && self.executed_files == other.executed_files
-            && self.interpreter_files == other.interpreter_files
-            && self.first_followup_exec == other.first_followup_exec
-    }
-}
-impl Eq for DiscoveryPaths {}
 
 /// The worker mounts its own /dev/null after the immutable input root. Its
 /// contents are always empty, and its original path is part of the command.
@@ -115,20 +95,12 @@ impl DiscoveryPaths {
             executed_files: observed.executed_files,
             interpreter_files: observed.interpreter_files,
             first_followup_exec: observed.exec_boundary.map(|boundary| boundary.invoked),
-            proof: None,
         }
     }
 
     /// Combine actual frontend observations from complementary metadata
     /// queries. Neither query alone describes the complete AST producer.
     pub(super) fn extend(&mut self, other: Self) {
-        #[cfg(all(
-            target_env = "gnu",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
-        {
-            self.proof = None;
-        }
         self.files.extend(other.files);
         self.opened_files.extend(other.opened_files);
         self.directories.extend(other.directories);

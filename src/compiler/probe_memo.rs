@@ -460,26 +460,6 @@ impl ProbeMemo {
         self.hits.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Reuse a positive qualification only within the same scoped memo.
-    /// The caller validates the exact immutable input and physical witness
-    /// on both sides of the actual qualification.
-    pub(super) fn qualify_projection<T>(
-        &self,
-        key: [u8; 32],
-        work: impl FnOnce(bool) -> Result<(T, bool)>,
-    ) -> Result<T> {
-        self.transact(ProbeKey(key), |candidate| {
-            let present = candidate == Some(&[1]);
-            let (result, retain) = work(present)?;
-            let update = match (present, retain) {
-                (true, true) => Update::Keep,
-                (false, true) => Update::Publish(vec![1]),
-                (_, false) => Update::Discard,
-            };
-            Ok((result, update))
-        })
-    }
-
     fn transact<T>(
         &self,
         key: ProbeKey,

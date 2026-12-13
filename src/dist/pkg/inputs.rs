@@ -219,7 +219,6 @@ impl CompilerInputs {
             link_metadata,
             link_archives,
             source_prefix_maps: None,
-            verified_tree: None,
             compiler_projected_dirs: self.compiler_projected_dirs,
         })
     }

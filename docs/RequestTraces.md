@@ -143,15 +143,15 @@ benchmark records should be imported into production.
 
 ### C/C++ preparation intervals
 
-The `c_preprocessor`,
-`c_preprocessor_tokenless` and `c_preprocessor_projected` intervals denote
-actual frontend query launches, not proof lookups. A fully witnessed warm
-result hit can have none of these. The `c_source_proof`,
-`c_source_proof_decode`, `c_source_proof_validate` and
-`c_projection_proof` intervals describe proof work; they can overlap one
-another and other preparation intervals. Compare the enclosing
-`hash_inputs` phase for wall-clock preparation, and process CPU accounting
-for CPU cost rather than summing overlapping elapsed spans.
+The `c_preprocessor` and `c_preprocessor_tokenless` intervals denote actual
+frontend query launches. A warm preprocessing observation hit can have neither.
+The `c_preprocessing_memo`, `c_preprocessing_memo_decode` and
+`c_preprocessing_memo_validate` intervals describe memo access, decoding, and
+validation of observed filesystem input identities and lookup results. No
+projected preprocessing query or independent source tree qualification is
+performed. Compare the enclosing `hash_inputs` phase for wall-clock preparation,
+and process CPU accounting for CPU cost rather than summing overlapping elapsed
+spans.
 
 ### C/C++ option evidence
 

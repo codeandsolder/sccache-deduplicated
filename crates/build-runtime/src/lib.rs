@@ -321,10 +321,10 @@ mod source;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 pub use mapped::{
     DescriptorDigestProvider, DescriptorMemo, DescriptorMiss, DiscoveryFileIdentity,
-    FileDigestEvidence, InstallationCatalog, InstallationReport, InstalledTreeRecord,
-    InvocationDigests, MappedMetadata, MappedTree, OpenedBlob, PinnedInput, PreparedScriptResult,
-    PreparedTree, ReferenceBlobProvider, ReferenceReplacement, ReferenceResolver,
-    SourceDigestCache, hash_descriptor,
+    InstallationCatalog, InstallationReport, InstalledTreeRecord, InvocationDigests,
+    MappedMetadata, MappedTree, OpenedBlob, PinnedInput, PreparedScriptResult, PreparedTree,
+    ReferenceBlobProvider, ReferenceReplacement, ReferenceResolver, SourceDigestCache,
+    hash_descriptor,
 };
 
 #[cfg(all(target_os = "linux", feature = "mapping"))]
