@@ -1527,7 +1527,6 @@ struct PreparedToolchain {
     runtime_bootstrap: BTreeSet<PathBuf>,
     additional_identity: Option<ContentId>,
     coordinates: dist::PathLayout,
-    source_driver: Option<crate::build_runtime::SourceDriver>,
 }
 
 fn prepare_toolchain(
@@ -1545,7 +1544,6 @@ fn prepare_toolchain(
         package,
         preprocessed_c,
         additional_code,
-        source_driver,
         installed,
     } = packager.discover(opaque, command, native)?;
     if let Some(search) = package.search {
@@ -1604,15 +1602,15 @@ fn prepare_toolchain(
     for tree in &installed {
         tree.validate_installation_overlap(&prepared)?;
     }
-    let manifests = std::iter::once(&prepared)
-        .chain(&installed)
-        .map(PreparedTree::manifest)
-        .collect::<Vec<_>>();
     #[cfg(all(
         target_env = "gnu",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     if let Some(driver) = native.and_then(|native| native.selected_driver.as_ref()) {
+        let manifests = std::iter::once(&prepared)
+            .chain(&installed)
+            .map(PreparedTree::manifest)
+            .collect::<Vec<_>>();
         driver.verify_toolchain(&manifests, command.executable.as_bytes())?;
     }
     debug!(
@@ -1620,38 +1618,13 @@ fn prepare_toolchain(
         start.elapsed().as_secs_f64()
     );
     let additional_identity = additional_stage_identity(prepared.manifest(), &additional_code)?;
-    let source_driver = bind_source_driver(&manifests, command, source_driver)?;
     Ok(PreparedToolchain {
         tree: prepared,
         installed,
         additional_identity,
         coordinates: package.coordinates,
         runtime_bootstrap: package.runtime_bootstrap,
-        source_driver,
     })
-}
-
-fn bind_source_driver(
-    manifests: &[&TreeManifest],
-    command: &mut CommandSpec,
-    source_driver: Option<BuildPath>,
-) -> Result<Option<crate::build_runtime::SourceDriver>> {
-    source_driver
-        .map(|path| -> Result<_> {
-            let entry = manifests
-                .iter()
-                .find_map(|manifest| manifest.entries.get(&path.as_bytes()[1..]))
-                .context("missing packaged source driver")?;
-            let TreeEntry::File { blob, .. } = entry else {
-                anyhow::bail!("source driver must be an admitted regular file");
-            };
-            command.executable = path.clone();
-            Ok(crate::build_runtime::SourceDriver {
-                path,
-                content: blob.id,
-            })
-        })
-        .transpose()
 }
 
 /// Bind supplementary compiler code to the exact prepared tree, not a
@@ -3078,7 +3051,7 @@ impl CompilerPlan {
             late_link: None,
             runtime_dependencies: runtime_dependencies::policy(observes_runtime),
             rust_argument_offset,
-            source_driver: toolchain.source_driver,
+
             early_outputs: std::collections::BTreeSet::new(),
             compiler_result,
             working_inputs: BTreeSet::new(),
@@ -3447,11 +3420,6 @@ impl NativeLink {
         // external dependencies, and generated codegen content.
         plan.spec.compiler_result = None;
         plan.spec.working_producer = Some(producer);
-        if let Some(driver) = plan.spec.source_driver.take() {
-            let path = Path::new(std::ffi::OsStr::from_bytes(driver.path.as_bytes()))
-                .with_file_name("rustc");
-            plan.spec.command.executable = BuildPath::new(path.as_os_str().as_bytes().to_vec())?;
-        }
         plan.spec.runtime_dependencies = runtime_dependencies::policy(true);
         // Link-only execution can invoke arbitrary external code; the
         // compiler-selected crate search projection applies to codegen only.
@@ -6159,221 +6127,8 @@ pub fn value() -> u32 { 42 }
         verify_runtime_incremental_input_mutation(true)
     }
 
-    /// Copy an independent installation into the test's writable scratch
-    /// namespace. Hardlinks would modify the shared toolchain's link counts
-    /// and change times during concurrent managed compiler snapshots.
-    /// Only optional source files vary between the two runs.
-    fn rust_source_installation_fixture(sysroot: &Path) -> Result<tempfile::TempDir> {
-        let root = tempfile::Builder::new()
-            .prefix("sccache-source-installation-")
-            .tempdir()?;
-        std::fs::create_dir(root.path().join("bin"))?;
-        for name in [
-            "rustc",
-            crate::build_runtime::runtime_receipt::SOURCE_COMPANION_NAME,
-        ] {
-            std::fs::copy(
-                sysroot.join("bin").join(name),
-                root.path().join("bin").join(name),
-            )?;
-        }
-        let lib = sysroot.join("lib");
-        for entry in walkdir::WalkDir::new(&lib)
-            .into_iter()
-            .filter_entry(|entry| {
-                !matches!(
-                    entry.path().strip_prefix(&lib).ok().and_then(Path::to_str),
-                    Some("rustlib/src" | "rustlib/rustc-src")
-                )
-            })
-        {
-            let entry = entry?;
-            let destination = root
-                .path()
-                .join("lib")
-                .join(entry.path().strip_prefix(&lib)?);
-            if entry.file_type().is_dir() {
-                std::fs::create_dir(&destination)?;
-            } else if entry.file_type().is_symlink() {
-                std::os::unix::fs::symlink(std::fs::read_link(entry.path())?, destination)?;
-            } else {
-                std::fs::copy(entry.path(), destination)?;
-            }
-        }
-        Ok(root)
-    }
-
-    fn source_installation_action(
-        fixture: &CompilerPlanFixture,
-        cwd: &Path,
-        rustc: &Path,
-        macro_call: Option<&str>,
-        translate: bool,
-    ) -> Result<(
-        crate::build_runtime::ActionFingerprint,
-        crate::build_runtime::ResultManifest,
-    )> {
-        let mut args = vec![
-            "--crate-name=input",
-            "--crate-type=rlib",
-            "--edition=2024",
-            "--emit=link,dep-info",
-            "--out-dir=build",
-            if translate {
-                "-Ztranslate-remapped-path-to-local-path=yes"
-            } else {
-                "-Ztranslate-remapped-path-to-local-path=no"
-            },
-            "input.rs",
-        ]
-        .into_iter()
-        .map(OsString::from)
-        .collect::<Vec<_>>();
-        let source = macro_call.map_or_else(
-            || "pub fn value() -> u64 { 42 }".into(),
-            |call| {
-                args.extend(["--extern", "probe=libprobe.so"].map(OsString::from));
-                format!("pub fn value() -> u64 {{ probe::{call}!() }}")
-            },
-        );
-        let environment = vec![
-            ("PATH".into(), "/usr/bin:/bin".into()),
-            ("SCCACHE_EXPERIMENTAL_CANONICAL_RUST".into(), "1".into()),
-            (
-                "SCCACHE_CANONICAL_BUILD_ROOT".into(),
-                cwd.as_os_str().into(),
-            ),
-            (
-                "SCCACHE_CANONICAL_TARGET_ROOT".into(),
-                cwd.join("build").into_os_string(),
-            ),
-        ];
-        let (plan, _) =
-            incremental_fixture_plan(fixture, cwd, rustc, &args, &environment, &source, false)?;
-        if !translate {
-            let driver = plan
-                .spec
-                .source_driver
-                .as_ref()
-                .context("virtual-source action did not select the admitted driver")?;
-            ensure!(
-                driver.path.as_bytes().starts_with(b"/rust/bin/"),
-                "source-installation fixture did not relocate the compiler into the immutable toolchain: {:?}",
-                driver.path
-            );
-        }
-        let policy = ExecutionPolicy {
-            platform: plan.spec.platform,
-            bubblewrap: "/usr/bin/bwrap".into(),
-            scratch: cwd.to_owned(),
-            timeout: Duration::from_secs(120),
-            max_result_bytes: 64 << 20,
-            compiler_cgroup: None,
-        };
-        let (result, completed, _) = execute_observed_fixture(&plan, &fixture.store, &policy)?;
-        let manifest = result
-            .successful_result()
-            .context("missing source-installation artifact")?
-            .clone();
-        Ok((
-            completed.spec.action_request()?.action_fingerprint()?,
-            manifest,
-        ))
-    }
-
     #[test]
-    #[ignore = "requires installed pinned Rust provenance companion and Linux Bubblewrap"]
-    fn native_rust_source_installation_probes_preserve_independent_macro_inputs() -> Result<()> {
-        let stock = fixture_rustc()?;
-        let sysroot = stock
-            .parent()
-            .and_then(Path::parent)
-            .context("compiler sysroot")?;
-        let installation = rust_source_installation_fixture(sysroot)?;
-        let rustc = installation.path().join("bin/rustc");
-        let cwd = tempfile::tempdir()?;
-        let cwd = cwd.path().canonicalize()?;
-        std::fs::create_dir(cwd.join("build"))?;
-        // A real native extension examines the same file, outside the
-        // driver's startup phase. It emits its observed value into code.
-        std::fs::write(
-            cwd.join("probe.rs"),
-            r#"
-extern crate proc_macro;
-use proc_macro::TokenStream;
-fn source() -> std::path::PathBuf {
-    std::env::current_exe().unwrap().parent().unwrap().parent().unwrap()
-        .join("lib/rustlib/rustc-src/rust/compiler/rustc/src/main.rs")
-}
-#[proc_macro]
-pub fn stat(_: TokenStream) -> TokenStream {
-    let len = std::fs::metadata(source()).map_or(0, |metadata| metadata.len());
-    format!("{len}u64").parse().unwrap()
-}
-#[proc_macro]
-pub fn read(_: TokenStream) -> TokenStream {
-    let byte = std::fs::read(source()).ok().and_then(|bytes| bytes.first().copied()).unwrap_or(0);
-    format!("{byte}u64").parse().unwrap()
-}
-"#,
-        )?;
-        let built = process::Command::new(&stock)
-            .current_dir(&cwd)
-            .args([
-                "--crate-name=probe",
-                "--crate-type=proc-macro",
-                "--edition=2024",
-                "probe.rs",
-            ])
-            .output()?;
-        ensure!(
-            built.status.success(),
-            "proc macro fixture: {}",
-            String::from_utf8_lossy(&built.stderr)
-        );
-        let absent = CompilerPlanFixture::new()?;
-        let before = source_installation_action(&absent, &cwd, &rustc, None, false)?;
-        let before_stat = source_installation_action(&absent, &cwd, &rustc, Some("stat"), false)?;
-        let before_read = source_installation_action(&absent, &cwd, &rustc, Some("read"), false)?;
-        let before_explicit = source_installation_action(&absent, &cwd, &rustc, None, true)?;
-        // Change only the optional source installation. The regular
-        // compiler, companion, LLVM and target libraries are unchanged.
-        let sentinel = installation
-            .path()
-            .join("lib/rustlib/rustc-src/rust/compiler/rustc/src/main.rs");
-        std::fs::create_dir_all(sentinel.parent().context("compiler source parent")?)?;
-        std::fs::write(&sentinel, b"optional compiler sources")?;
-        let std_source = installation
-            .path()
-            .join("lib/rustlib/src/rust/library/std/src/lib.rs");
-        std::fs::create_dir_all(std_source.parent().context("std source parent")?)?;
-        std::fs::write(std_source, b"optional standard library sources")?;
-        // Fresh store, digest cache and execution: no result or replay from
-        // the absent installation may be used as the artifact oracle.
-        let present = CompilerPlanFixture::new()?;
-        let after = source_installation_action(&present, &cwd, &rustc, None, false)?;
-        assert_eq!(
-            before, after,
-            "unused optional sources changed the action key or artifact"
-        );
-        for (call, old) in [("stat", before_stat), ("read", before_read)] {
-            let new = source_installation_action(&present, &cwd, &rustc, Some(call), false)?;
-            assert_ne!(old.0, new.0, "proc macro {call} observation was lost");
-            assert_ne!(
-                old.1.outputs, new.1.outputs,
-                "proc macro {call} result did not change"
-            );
-        }
-        let after_explicit = source_installation_action(&present, &cwd, &rustc, None, true)?;
-        assert_ne!(
-            before_explicit.0, after_explicit.0,
-            "explicit source translation lost installation evidence"
-        );
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "requires installed pinned Rust provenance companion and Linux Bubblewrap"]
+    #[ignore = "requires nightly Rust and Linux Bubblewrap"]
     fn native_observed_rust_cross_edit_reuses_verified_work_products() -> Result<()> {
         let rustc = fixture_rustc()?;
         let fixture = CompilerPlanFixture::new()?;
@@ -6407,10 +6162,6 @@ pub mod stable;
                 source,
                 false,
             )?;
-            ensure!(
-                plan.spec.source_driver.is_some(),
-                "production planning did not select installed provenance companion"
-            );
             Ok(plan)
         };
         let first = plan(42)?;
@@ -6925,9 +6676,15 @@ pub fn value() -> u32 { 42 }
                 mount,
             );
             assert_unverified_preflight_isolation(&second, &invalid)?;
-            let (result, complete) = execute_guard_mismatch_cold(fixture, &second, &proof, policy)?;
+            let (result, complete) = if dual_role {
+                let (result, complete, _) =
+                    execute_observed_fixture(&second, &fixture.store, policy)?;
+                (result, complete)
+            } else {
+                execute_guard_mismatch_cold(fixture, &second, &proof, policy)?
+            };
             check_incremental_assembly_payload(&result, b"changed-incremental-assembly")?;
-            if index == 0 {
+            if !dual_role && index == 0 {
                 // Both copies of an identical verified receipt must give the
                 // same cold seed. A failed distinct alternative cannot erase it.
                 assert_cold_replay_preference(
@@ -7043,10 +6800,6 @@ pub fn value() -> u32 { 42 }
         .map(OsString::from)
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "exercise the complete incremental producer and link lifecycle"
-    )]
     fn verify_native_incremental(split_link: bool) -> Result<()> {
         let rustc = fixture_rustc()?;
         let fixture = CompilerPlanFixture::new()?;
@@ -7083,20 +6836,10 @@ pub fn value() -> u32 { 42 }
                 Vec::new(),
             ))?
             .context("missing retained incremental successor")?;
-        // A stock compiler cannot attest the analyzed source graph. It
-        // must reuse an unchanged verified session but reject it after a
-        // source edit; a provenance-aware compiler may reuse work products
-        // across the edit after its external closure is independently proven.
-        let source_provenance = first.spec.source_driver.is_some();
-        if !source_provenance {
-            let unchanged = execute_fixture_plan(&first, &fixture.store, &cwd)?;
-            assert!(
-                unchanged.incremental_seed_used(),
-                "unchanged stock compiler session was not restored"
-            );
-            if !split_link {
-                assert_eq!(unchanged.successful_result(), baseline.successful_result());
-            }
+        let unchanged = execute_fixture_plan(&first, &fixture.store, &cwd)?;
+        assert!(unchanged.incremental_seed_used());
+        if !split_link {
+            assert_eq!(unchanged.successful_result(), baseline.successful_result());
         }
         let (second, warm_link) = plan(43)?;
         assert_ne!(
@@ -7109,10 +6852,9 @@ pub fn value() -> u32 { 42 }
         );
         assert!(first.spec.rust_incremental_family()?.is_some());
         let (warm, warm_key) = execute_fixture_plan_with_key(&second, &fixture.store, &cwd)?;
-        assert_eq!(
+        assert!(
             warm.incremental_seed_used(),
-            source_provenance,
-            "a changed source may reuse retained work products only with compiler provenance"
+            "a source edit discarded native incremental state"
         );
         let cold_store = NativeStore::open(&fixture.root.path().join("cold-reference-store"))?;
         let (cold, cold_key) = execute_fixture_plan_with_key(&second, &cold_store, &cwd)?;

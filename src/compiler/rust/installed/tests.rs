@@ -231,7 +231,6 @@ fn installed_rust_tree_matches_complete_inventory_for_target_and_explicit_aliase
             let runtime = packager
                 .runtime_builder(
                     RustToolchainScope::Compiler,
-                    None,
                     packager.installation_alias().as_deref(),
                     Some((&installed, &files)),
                 )?
@@ -245,7 +244,7 @@ fn installed_rust_tree_matches_complete_inventory_for_target_and_explicit_aliase
             layers.push(runtime);
             let split = compose(&layers, false)?;
             let complete = make()
-                .package_builder(RustToolchainScope::Compiler, None)?
+                .package_builder(RustToolchainScope::Compiler)?
                 .into_native_toolchain()?
                 .mapping
                 .prepare()?;
@@ -365,7 +364,6 @@ fn installed_rust_tree_rechecks_freshly_selected_overlap() -> Result<()> {
     let runtime = packager
         .runtime_builder(
             RustToolchainScope::Compiler,
-            None,
             None,
             Some((&installed, &files)),
         )?
@@ -640,7 +638,7 @@ fn benchmark_mutable(
             );
         }
         let runtime = packager
-            .runtime_builder(scope, None, alias.as_deref(), Some((&installed, &files)))?
+            .runtime_builder(scope, alias.as_deref(), Some((&installed, &files)))?
             .into_native_toolchain()?
             .mapping
             .prepare_with_cache(&digests, None)?;
@@ -657,7 +655,7 @@ fn benchmark_mutable(
     let start = Instant::now();
     for _ in 0..5 {
         let baseline = packager()
-            .package_builder(scope, None)?
+            .package_builder(scope)?
             .into_native_toolchain()?
             .mapping
             .prepare_with_cache(&cache(), None)?;
@@ -716,7 +714,7 @@ fn benchmark_managed(
         })?;
         managed_library_descriptors += descriptor_count.load(Ordering::Relaxed) - before;
         managed_library += start.elapsed();
-        let builder = packager.runtime_builder(scope, None, None, None)?;
+        let builder = packager.runtime_builder(scope, None, None)?;
         root.prefetch(builder.reference_sources())?;
         let runtime = builder
             .into_native_toolchain_with(|file, mapping, destination| {
@@ -944,7 +942,7 @@ fn assert_managed_selection(
         assert_eq!(bytes, b"aaaa");
         // External dependency selection still runs through ordinary discovery.
         let runtime = packager
-            .runtime_builder(RustToolchainScope::Compiler, None, None, None)?
+            .runtime_builder(RustToolchainScope::Compiler, None, None)?
             .into_native_toolchain_with(|file, mapping, destination| {
                 root.add_reference(file, mapping, destination)
             })?
@@ -957,7 +955,7 @@ fn assert_managed_selection(
         all.push(runtime);
         let complete = fixture
             .packager(target)
-            .package_builder(RustToolchainScope::Compiler, None)?
+            .package_builder(RustToolchainScope::Compiler)?
             .into_native_toolchain()?
             .mapping
             .prepare()?;

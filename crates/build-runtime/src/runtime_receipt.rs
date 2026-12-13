@@ -7,15 +7,9 @@
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
-#[cfg(all(target_os = "linux", feature = "mapping"))]
-mod installation;
 pub(crate) mod kernel;
 pub mod namespace;
 pub mod overlay;
-pub mod source_protocol;
-
-/// Installation filename for the exact admitted compiler companion ABI.
-pub const SOURCE_COMPANION_NAME: &str = "sccache-rustc-provenance-v3";
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 pub mod validation;
 
@@ -32,25 +26,6 @@ impl ObservedPath {
             "invalid observed absolute path"
         );
         Ok(())
-    }
-}
-
-impl Serialize for source_protocol::SourceAccess {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        serializer.serialize_u64(*self as u64)
-    }
-}
-
-impl<'de> Deserialize<'de> for source_protocol::SourceAccess {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        let value = u64::deserialize(deserializer)?;
-        Self::decode(value)
-            .ok_or_else(|| serde::de::Error::custom("invalid compiler source access"))
     }
 }
 
@@ -141,33 +116,11 @@ pub enum MutationKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RuntimeObservation {
-    /// Start of the admitted driver's pre-session argument/configuration phase.
-    SourceStartupBegin { cwd: ObservedPath },
-    /// The actual compiler options at the end of startup. A virtual sysroot
-    /// certifies that neither source-translation mode can consume the probes.
-    SourceStartupEnd {
-        virtual_sysroot: Option<ObservedPath>,
-    },
-    /// Successfully loaded local source in the compiler's analysis inventory.
-    AnalyzedSource { path: ObservedPath },
-    /// The compiler finished emitting its analysis inventory.
-    AnalysisComplete,
-    /// The compiler returned success after completing code generation/linking.
-    CompilationComplete,
-    /// Metadata observed through an existing inode, independent of its
-    /// current pathname or the scope in which it was originally opened.
-    DescriptorMetadata {
-        opened: u64,
-        source_access: Option<source_protocol::SourceAccess>,
-    },
     /// A file created without a pathname by a kernel file constructor.
     AnonymousFile { opened: u64 },
     Lookup {
         path: ObservedPath,
         kind: LookupKind,
-        /// Qualified compiler loader scope for this exact operand. This is
-        /// not permission to disregard independent opaque accesses.
-        source_access: Option<source_protocol::SourceAccess>,
         outcome: LookupOutcome,
         kernel_entries: std::collections::BTreeMap<crate::BuildPath, overlay::PathKind>,
     },
@@ -233,146 +186,6 @@ impl RuntimeReceipt {
         })
     }
 
-    /// The declaration must explicitly authorize the compiler that
-    /// generated source provenance. Untagged receipts are always valid.
-    ///
-    /// # Errors
-    /// The receipt carries source roles without an admitted source driver.
-    pub fn validate_source_authority(&self, authorized: bool) -> Result<()> {
-        ensure!(
-            authorized
-                || !self.observations.iter().any(|entry| matches!(
-                    entry,
-                    RuntimeObservation::Lookup {
-                        source_access: Some(_),
-                        ..
-                    } | RuntimeObservation::DescriptorMetadata {
-                        source_access: Some(_),
-                        ..
-                    } | RuntimeObservation::AnalyzedSource { .. }
-                        | RuntimeObservation::AnalysisComplete
-                        | RuntimeObservation::CompilationComplete
-                        | RuntimeObservation::SourceStartupBegin { .. }
-                        | RuntimeObservation::SourceStartupEnd { .. }
-                )),
-            "unqualified compiler source provenance"
-        );
-        Ok(())
-    }
-
-    /// Completed source inventory, if the admitted compiler finished both
-    /// analysis and compilation. An early receipt may carry an unfinished
-    /// inventory, but it must never authorize incremental work products.
-    #[must_use = "an absent inventory is not proof of compiler ownership"]
-    pub fn analyzed_sources(&self) -> Option<std::collections::BTreeSet<&ObservedPath>> {
-        self.observations
-            .iter()
-            .any(|entry| matches!(entry, RuntimeObservation::CompilationComplete))
-            .then(|| {
-                self.observations
-                    .iter()
-                    .filter_map(|entry| match entry {
-                        RuntimeObservation::AnalyzedSource { path } => Some(path),
-                        _ => None,
-                    })
-                    .collect()
-            })
-    }
-
-    fn validate_analysis_inventory(&self) -> Result<()> {
-        use std::collections::BTreeSet;
-        let mut loaded = BTreeSet::new();
-        let mut analyzed = BTreeSet::new();
-        let mut analysis_complete = false;
-        let mut compilation_complete = false;
-        for entry in &self.observations {
-            match entry {
-                RuntimeObservation::Lookup {
-                    path,
-                    kind: LookupKind::Open { .. },
-                    source_access:
-                        Some(
-                            source_protocol::SourceAccess::Text
-                            | source_protocol::SourceAccess::Binary,
-                        ),
-                    outcome: LookupOutcome::Success { .. },
-                    ..
-                } => {
-                    loaded.insert(path);
-                }
-                RuntimeObservation::AnalyzedSource { path } => {
-                    path.validate()?;
-                    ensure!(
-                        !analysis_complete && loaded.contains(path) && analyzed.insert(path),
-                        "invalid analyzed source"
-                    );
-                }
-                RuntimeObservation::AnalysisComplete => {
-                    ensure!(!analysis_complete, "duplicate analysis completion");
-                    analysis_complete = true;
-                }
-                RuntimeObservation::CompilationComplete => {
-                    ensure!(
-                        analysis_complete && !compilation_complete,
-                        "invalid compilation completion"
-                    );
-                    compilation_complete = true;
-                }
-                _ => {}
-            }
-        }
-        Ok(())
-    }
-
-    fn validate_startup(&self) -> Result<()> {
-        use source_protocol::SourceAccess;
-        let mut started = false;
-        let mut ended = false;
-        for observation in &self.observations {
-            match observation {
-                RuntimeObservation::SourceStartupBegin { cwd } => {
-                    ensure!(!started, "duplicate compiler startup");
-                    cwd.validate()?;
-                    started = true;
-                }
-                RuntimeObservation::SourceStartupEnd { virtual_sysroot } => {
-                    ensure!(started && !ended, "unpaired compiler startup end");
-                    if let Some(path) = virtual_sysroot {
-                        path.validate()?;
-                    }
-                    ended = true;
-                }
-                RuntimeObservation::Lookup {
-                    source_access: Some(SourceAccess::Startup),
-                    ..
-                } => {
-                    ensure!(started && !ended, "startup lookup outside compiler startup");
-                }
-                RuntimeObservation::DescriptorMetadata {
-                    source_access: Some(SourceAccess::Startup),
-                    ..
-                } => {
-                    anyhow::bail!("descriptor metadata is not a startup probe");
-                }
-                RuntimeObservation::Lookup {
-                    source_access: Some(_),
-                    ..
-                }
-                | RuntimeObservation::DescriptorMetadata {
-                    source_access: Some(_),
-                    ..
-                }
-                | RuntimeObservation::AnalyzedSource { .. }
-                | RuntimeObservation::AnalysisComplete
-                | RuntimeObservation::CompilationComplete => {
-                    ensure!(!started || ended, "compiler analysis before startup ended");
-                }
-                _ => {}
-            }
-        }
-        Ok(())
-    }
-
     fn validate_private_mounts(&self) -> Result<()> {
         ensure!(
             self.incremental_guard.is_none()
@@ -403,21 +216,10 @@ impl RuntimeReceipt {
     /// lookup results or malformed mutation operands.
     pub fn validate(&self) -> Result<()> {
         self.validate_private_mounts()?;
-        self.validate_analysis_inventory()?;
-        self.validate_startup()?;
         let mut executed = false;
         let mut descriptors = std::collections::BTreeSet::new();
         for observation in &self.observations {
             match observation {
-                RuntimeObservation::SourceStartupBegin { .. }
-                | RuntimeObservation::SourceStartupEnd { .. }
-                | RuntimeObservation::AnalyzedSource { .. }
-                | RuntimeObservation::AnalysisComplete
-                | RuntimeObservation::CompilationComplete => {}
-                RuntimeObservation::DescriptorMetadata { opened, .. } => ensure!(
-                    descriptors.contains(opened),
-                    "metadata refers to an unobserved descriptor"
-                ),
                 RuntimeObservation::AnonymousFile { opened } => ensure!(
                     descriptors.insert(*opened),
                     "duplicate observed open identity"
@@ -442,12 +244,10 @@ impl RuntimeReceipt {
                 }
                 RuntimeObservation::Lookup {
                     kind,
-                    source_access,
                     outcome,
                     kernel_entries,
                     ..
                 } => {
-                    validate_source_access(*source_access, kind)?;
                     validate_kernel_entries(kernel_entries, &descriptors)?;
                     outcome.validate_lookup(kind)?;
                     if let LookupOutcome::Success {
@@ -497,44 +297,6 @@ impl RuntimeReceipt {
         ensure!(executed, "runtime receipt contains no execution");
         Ok(())
     }
-}
-
-fn validate_source_access(
-    access: Option<source_protocol::SourceAccess>,
-    kind: &LookupKind,
-) -> Result<()> {
-    let Some(access) = access else {
-        return Ok(());
-    };
-    if access == source_protocol::SourceAccess::Startup {
-        ensure!(
-            matches!(
-                kind,
-                LookupKind::Metadata { .. } | LookupKind::Readlink { .. }
-            ),
-            "startup candidate must be a named metadata or readlink operation"
-        );
-        return Ok(());
-    }
-    ensure!(
-        matches!(
-            kind,
-            LookupKind::Open { .. } | LookupKind::Metadata { .. } | LookupKind::Access { .. }
-        ),
-        "source access must describe a loader lookup"
-    );
-    if let LookupKind::Open { flags, .. } = kind {
-        ensure!(
-            access != source_protocol::SourceAccess::Exists,
-            "existence probe cannot claim file content"
-        );
-        // Linux native open flags (both supported ABIs).
-        ensure!(
-            flags & 0x0040_0243 == 0,
-            "source loader cannot claim a writable open"
-        );
-    }
-    Ok(())
 }
 
 fn validate_directory_page(

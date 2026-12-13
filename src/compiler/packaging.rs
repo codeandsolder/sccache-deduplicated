@@ -68,7 +68,6 @@ pub(super) struct SelectedToolchain {
     pub(super) package: NativeToolchain,
     pub(super) preprocessed_c: bool,
     pub(super) additional_code: Vec<std::path::PathBuf>,
-    pub(super) source_driver: Option<crate::build_runtime::BuildPath>,
     pub(super) installed: Vec<crate::build_runtime::PreparedTree>,
 }
 
@@ -212,7 +211,7 @@ impl DeferredToolchain {
         command: &crate::build_runtime::CommandSpec,
         native: Option<&super::native::NativePreparation>,
     ) -> Result<SelectedToolchain> {
-        let (package, preprocessed_c, additional_code, source_driver, installed) = match self {
+        let (package, preprocessed_c, additional_code, installed) = match self {
             Self::C(toolchain, policy) => {
                 let preprocessed = matches!(
                     policy,
@@ -249,39 +248,23 @@ impl DeferredToolchain {
                     !preprocessed || package.search.is_some(),
                     "C toolchain did not establish its execution environment"
                 );
-                (package, preprocessed, additional_code, None, Vec::new())
+                (package, preprocessed, additional_code, Vec::new())
             }
-            Self::Rust(toolchain, policy) => {
+            Self::Rust(toolchain, _) => {
                 let scope = if opaque {
                     RustToolchainScope::Opaque
                 } else {
                     RustToolchainScope::Compiler
                 };
-                let driver = if policy.observes_runtime() {
-                    toolchain.source_driver(command)?
-                } else {
-                    None
-                };
-                let (package, installed) =
-                    toolchain.prepare_package(scope, driver.as_deref(), native)?;
-                let source_driver = driver
-                    .map(|physical| -> Result<_> {
-                        use std::os::unix::ffi::OsStrExt;
-                        let logical = package.coordinates.runtime_logical_path(&physical);
-                        crate::build_runtime::BuildPath::new(
-                            logical.as_os_str().as_bytes().to_vec(),
-                        )
-                    })
-                    .transpose()?;
-                (package, false, Vec::new(), source_driver, installed)
+                let (package, installed) = toolchain.prepare_package(scope, native)?;
+                (package, false, Vec::new(), installed)
             }
-            Self::DirectDriver(toolchain) => (toolchain, false, Vec::new(), None, Vec::new()),
+            Self::DirectDriver(toolchain) => (toolchain, false, Vec::new(), Vec::new()),
         };
         Ok(SelectedToolchain {
             package,
             preprocessed_c,
             additional_code,
-            source_driver,
             installed,
         })
     }

@@ -830,10 +830,30 @@ pub struct DependencyWatch {
     pub sequence: u32,
 }
 
-/// Input observation ends as soon as the executor has pinned every input.
+/// Observe transfers and dependency requests for one action. Acknowledging
+/// initial staging keeps subsequent watches blocked until real new work.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct InputWatch {
+    pub ticket: Ticket,
+    pub initial_staging_seen: bool,
+}
+
+impl InputWatch {
+    #[must_use = "the watch tracks the staging milestone across polls"]
+    pub const fn new(ticket: Ticket) -> Self {
+        Self {
+            ticket,
+            initial_staging_seen: false,
+        }
+    }
+}
+
+/// Input observation continues through execution when live dependencies are
+/// required, independently of the initial staging milestone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InputPoll {
     Waiting,
+    InitialStagingComplete,
     Dependency(Box<DependencyDemand>),
     Demand {
         input: InputDemand,

@@ -774,11 +774,11 @@ fn register_input_watch(
                     peer.role == Role::Node,
                     "input observation requires node identity"
                 );
-                let ticket = codec().with_limit(128).decode(&body)?;
+                let watch = codec().with_limit(128).decode(&body)?;
                 let sessions = sessions
                     .upgrade()
                     .context("native cache is shutting down")?;
-                let result = sessions.wait_input(ticket, peer.id).await.map_err(|error| {
+                let result = sessions.wait_input(watch, peer.id).await.map_err(|error| {
                     if crate::dist::native::retryable_transport_error(&error) {
                         std::io::Error::new(std::io::ErrorKind::WouldBlock, error).into()
                     } else {
