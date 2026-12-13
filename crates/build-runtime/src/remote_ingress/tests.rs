@@ -46,7 +46,7 @@ impl TreeIngressTransport for Transport {
     fn package_catalog(
         &self,
         _worker: PeerId,
-        _missing: Arc<[BlobRef]>,
+        _query: Arc<PackageCatalogQuery>,
     ) -> PackageCatalogFuture<'_> {
         Box::pin(async { anyhow::bail!("unexpected package query") })
     }

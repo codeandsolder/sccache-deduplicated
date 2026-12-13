@@ -3214,6 +3214,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "blake3",
+ "bytes",
  "compio-buf",
  "compio-driver",
  "compio-runtime",

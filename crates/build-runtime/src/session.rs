@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::remote_ingress::RemoteInputOffer;
+use crate::remote_ingress::{PackageCatalogQuery, RemoteInputOffer};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
@@ -17,8 +17,8 @@ use crate::{
     wire::{
         ActionRequest, ArchiveSelection, ClientDeliveryObservation, DeliverySelection, InputDemand,
         InputPoll, MAX_PACKAGE_OWNER_ASSOCIATIONS, MAX_PACKAGE_PINS, NativeAdmission, NativeStatus,
-        PackageDiscovery, Publisher, RecomputeConstraint, RecomputeWitness, ScheduleReply, Ticket,
-        TreeRead, WorkerAllocation,
+        PackageDiscovery, Publisher, RecomputeConstraint, RecomputeQuote, RecomputeWitness,
+        ScheduleReply, Ticket, TreeRead, WorkerAllocation,
     },
 };
 
@@ -89,14 +89,24 @@ impl AdmissionDecision {
 /// the hit, so quote its complete selected fraction rather than only misses.
 pub struct PreparedRecompute {
     pub witness: RecomputeWitness,
-    pub blobs: BTreeMap<ContentId, u64>,
-    pub trees: Vec<Arc<BTreeMap<ContentId, u64>>>,
+    pub placement: Arc<PlacementInputs>,
     pub remote_fraction: u64,
     inputs: ResolvedInputs,
+    request: ActionRequest,
+    selection: DeliverySelection,
+    ticket: Ticket,
+    requester: crate::PeerId,
+}
+
+struct StoredRecomputeQuote {
+    token: Ticket,
+    quote: RecomputeQuote,
+    expires: Instant,
+    prepared: Box<PreparedRecompute>,
 }
 
 pub enum RecomputePreparation {
-    Ready(PreparedRecompute),
+    Ready(Box<PreparedRecompute>),
     MissingInputs { trees: BTreeSet<TreeId> },
     Unavailable,
 }
@@ -164,17 +174,52 @@ type TreeBlobClosure = Arc<BTreeMap<ContentId, u64>>;
 
 type InputManifest = VerifiedOwnerManifest<TreeManifest>;
 
-struct PlacementInputs {
-    blobs: BTreeMap<ContentId, u64>,
-    trees: Vec<TreeBlobClosure>,
+#[cfg(test)]
+#[derive(Default)]
+struct InputPreparationCounts {
+    root_compositions: std::sync::atomic::AtomicUsize,
+    root_identities: std::sync::atomic::AtomicUsize,
+    placement_closures: std::sync::atomic::AtomicUsize,
+    placement_entries: std::sync::atomic::AtomicUsize,
+}
+
+/// Immutable placement metadata for exactly one verified input tree set.
+///
+/// A scheduling attempt borrows this preparation; worker availability,
+/// package coverage and forecasts are deliberately not part of it.
+pub struct PlacementInputs {
+    blobs: Arc<BTreeMap<ContentId, u64>>,
+    trees: Arc<[TreeBlobClosure]>,
+    query: Arc<PackageCatalogQuery>,
 }
 
 impl PlacementInputs {
-    fn prepare(inputs: &ResolvedInputs) -> Result<Self> {
+    #[must_use = "the verified union is shared by placement attempts"]
+    pub const fn blobs(&self) -> &Arc<BTreeMap<ContentId, u64>> {
+        &self.blobs
+    }
+
+    #[must_use = "the verified tree closures are shared by placement attempts"]
+    pub const fn trees(&self) -> &Arc<[TreeBlobClosure]> {
+        &self.trees
+    }
+
+    fn prepare(
+        inputs: &ResolvedInputs,
+        #[cfg(test)] counts: &InputPreparationCounts,
+    ) -> Result<Self> {
+        #[cfg(test)]
+        counts
+            .placement_closures
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut blobs = BTreeMap::new();
         let mut trees = Vec::with_capacity(inputs.len());
         for tree in inputs.values() {
             for (&id, &size) in tree.blobs() {
+                #[cfg(test)]
+                counts
+                    .placement_entries
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 ensure!(
                     blobs
                         .insert(id, size)
@@ -184,7 +229,17 @@ impl PlacementInputs {
             }
             trees.push(tree.shared_blobs());
         }
-        Ok(Self { blobs, trees })
+        let query = Arc::new(PackageCatalogQuery::new(
+            blobs
+                .iter()
+                .map(|(&id, &size)| BlobRef { id, size })
+                .collect(),
+        ));
+        Ok(Self {
+            blobs: Arc::new(blobs),
+            trees: trees.into(),
+            query,
+        })
     }
 }
 
@@ -282,7 +337,7 @@ struct PendingAction {
     request: ActionRequest,
     permit: OwnerCompilePermit,
     inputs: ResolvedInputs,
-    prepared_placement: Option<PlacementInputs>,
+    prepared_placement: Option<Arc<PlacementInputs>>,
     inputs_staged: bool,
     demands: BTreeMap<ContentId, (TreeId, Arc<Backfill>)>,
     unavailable: BTreeSet<(TreeId, ContentId)>,
@@ -519,6 +574,7 @@ struct Session {
     admission_claimed: bool,
     admission_wait: Option<crate::FlightObservation>,
     recompute_identity: Option<ContentId>,
+    recompute_quote: Option<Box<StoredRecomputeQuote>>,
     replica_offered: bool,
     worker_lost: bool,
     allocating: Option<Arc<AllocationIntent>>,
@@ -559,6 +615,40 @@ struct AllocationClaim {
     intent: Arc<AllocationIntent>,
 }
 
+impl AllocationClaim {
+    fn prepare_placement(
+        &self,
+        inputs: &ResolvedInputs,
+        prepared: Option<Arc<PlacementInputs>>,
+        #[cfg(test)] counts: &InputPreparationCounts,
+    ) -> Result<Arc<PlacementInputs>> {
+        if let Some(placement) = prepared {
+            return Ok(placement);
+        }
+        let placement = Arc::new(PlacementInputs::prepare(
+            inputs,
+            #[cfg(test)]
+            counts,
+        )?);
+        // Publish even when the HTTP caller has cancelled the blocking
+        // preparation future. Our claim excludes another preparation.
+        let mut state = NativeSessions::lock(&self.session)?;
+        ensure!(
+            state
+                .allocating
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &self.intent)),
+            NativeLeaseRejected::Expired
+        );
+        let Phase::Pending(action) = &mut state.phase else {
+            return Err(NativeLeaseRejected::Expired.into());
+        };
+        action.prepared_placement = Some(Arc::clone(&placement));
+        drop(state);
+        Ok(placement)
+    }
+}
+
 impl Drop for AllocationClaim {
     fn drop(&mut self) {
         if let Ok(mut state) = self.session.lock()
@@ -584,8 +674,7 @@ pub enum SchedulePreparation {
 pub struct ScheduleReservation {
     recompute: Option<RecomputeConstraint>,
     claim: AllocationClaim,
-    blobs: BTreeMap<ContentId, u64>,
-    trees: Vec<TreeBlobClosure>,
+    placement: Arc<PlacementInputs>,
     allocation_started: Instant,
     idle_timeout: Duration,
 }
@@ -598,14 +687,11 @@ impl ScheduleReservation {
         self.recompute
     }
 
-    /// Move the exact union into worker transport and share the immutable
-    /// per-tree closures with the scheduler's placement state.
+    /// Share the verified union, per-tree closures and package query across
+    /// allocation attempts without transferring ownership out of the action.
     #[must_use = "placement must use the admitted input closure"]
-    pub fn placement_inputs(&mut self) -> (BTreeMap<ContentId, u64>, Vec<TreeBlobClosure>) {
-        (
-            std::mem::take(&mut self.blobs),
-            std::mem::take(&mut self.trees),
-        )
+    pub const fn placement_inputs(&self) -> &Arc<PlacementInputs> {
+        &self.placement
     }
 
     /// Install the delegated publisher after the worker acknowledges.
@@ -640,6 +726,11 @@ impl ScheduleReservation {
                 peer: allocation.peer,
                 job: allocation.job,
             };
+            // Successful assignment ends the preparation's useful lifetime:
+            // all later schedule calls replay the allocation without placement.
+            if let Phase::Pending(action) = &mut state.phase {
+                action.prepared_placement = None;
+            }
         }
         state.allocating = None;
         state.expires = Instant::now() + self.idle_timeout;
@@ -685,6 +776,8 @@ pub struct NativeSessions {
     backfills: Mutex<HashMap<(crate::PeerId, ContentId), Weak<Backfill>>>,
     manifests: Mutex<ManifestCatalog>,
     live_traces: live::LiveTraces,
+    #[cfg(test)]
+    preparation_counts: InputPreparationCounts,
 }
 
 /// A definitive lease rejection, distinct from a busy or unavailable service.
@@ -818,6 +911,8 @@ impl NativeSessions {
             backfills: Mutex::new(HashMap::new()),
             manifests: Mutex::new(ManifestCatalog::default()),
             live_traces: live::LiveTraces::default(),
+            #[cfg(test)]
+            preparation_counts: InputPreparationCounts::default(),
         })
     }
 
@@ -960,6 +1055,7 @@ impl NativeSessions {
                 admission_claimed: false,
                 admission_wait: None,
                 recompute_identity: None,
+                recompute_quote: None,
                 replica_offered: false,
                 worker_lost: false,
                 allocating: None,
@@ -1101,6 +1197,7 @@ impl NativeSessions {
     /// Returns an error if the session map is poisoned.
     pub fn reap(&self) -> Result<usize> {
         let now = Instant::now();
+        let mut expired_quotes = Vec::new();
         let (count, expired, deliveries) = {
             let mut map = self.sessions()?;
             let before = map.len();
@@ -1109,6 +1206,13 @@ impl NativeSessions {
             // Never wait on another session's I/O while holding the global map.
             map.retain(|_, shared| match shared.try_lock() {
                 Ok(mut state) => {
+                    if state
+                        .recompute_quote
+                        .as_ref()
+                        .is_some_and(|quote| quote.expires <= now || state.expires <= now)
+                    {
+                        expired_quotes.extend(state.recompute_quote.take());
+                    }
                     if state.expires <= now
                         && state.allocating.is_none()
                         && !matches!(state.phase, Phase::Publishing(_))
@@ -1129,6 +1233,7 @@ impl NativeSessions {
                 Err(std::sync::TryLockError::WouldBlock) => true,
                 Err(std::sync::TryLockError::Poisoned(error)) => {
                     let mut state = error.into_inner();
+                    expired_quotes.extend(state.recompute_quote.take());
                     deliveries.extend(state.deliveries.take());
                     expired.push((
                         state.capacity.take(),
@@ -1144,6 +1249,7 @@ impl NativeSessions {
         // Old session Arcs cannot prolong the retired resource reservations.
         let children = self.revoke_deliveries(deliveries)?;
         drop(expired);
+        drop(expired_quotes);
         self.reap_backfills(now)?;
         Ok(count + children + self.retained.reap(now)? + self.tree_offers.reap()?)
     }
@@ -1327,7 +1433,15 @@ impl NativeSessions {
         if continuation {
             log::debug!(target: "native_runtime_observation", "scheduler continuation root composition");
         }
+        #[cfg(test)]
+        self.preparation_counts
+            .root_compositions
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let composed = request.root.recipe.compose_verified(&packages)?;
+        #[cfg(test)]
+        self.preparation_counts
+            .root_identities
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if continuation {
             log::debug!(target: "native_runtime_observation", "scheduler continuation root identity and blob closure");
         }
@@ -1348,8 +1462,9 @@ impl NativeSessions {
     pub async fn prepare_recompute_quote(
         self: &Arc<Self>,
         ticket: Ticket,
+        requester: crate::PeerId,
         request: ActionRequest,
-        selected: BTreeSet<String>,
+        selection: DeliverySelection,
         missing: BTreeMap<ContentId, u64>,
         declared: BTreeMap<TreeId, TreeManifest>,
     ) -> Result<RecomputePreparation> {
@@ -1357,6 +1472,10 @@ impl NativeSessions {
         let lease = {
             let session = self.get(ticket)?;
             let mut state = Self::lock(&session)?;
+            ensure!(
+                state.admission_owner == Some(requester),
+                NativeLeaseRejected::Unauthorized
+            );
             self.authorize_reader(&mut state, Publisher::Client)?;
             ensure!(
                 state.hit_action == Some(key),
@@ -1370,17 +1489,18 @@ impl NativeSessions {
             lease
         };
         ensure!(
-            selected
+            selection
+                .outputs
                 .iter()
                 .all(|name| request.required_outputs.contains_key(name)
                     || request.optional_outputs.contains_key(name)),
             "undeclared selected output"
         );
-        let selection = lease.manifest().selected_blobs(&selected)?;
+        let selected_blobs = lease.manifest().selected_blobs(&selection.outputs)?;
         ensure!(
             missing
                 .iter()
-                .all(|(id, size)| selection.get(id) == Some(size)),
+                .all(|(id, size)| selected_blobs.get(id) == Some(size)),
             "recomputation missing closure exceeds selected result"
         );
         if missing.is_empty() {
@@ -1389,7 +1509,7 @@ impl NativeSessions {
         let Some(witness) = self.results.recompute_witness(key, &lease).await? else {
             return Ok(RecomputePreparation::Unavailable);
         };
-        let selected_bytes = selection.values().copied().sum::<u64>();
+        let selected_bytes = selected_blobs.values().copied().sum::<u64>();
         let result_bytes = lease.blobs().values().copied().sum::<u64>();
         // Lease closures were already checked against max_result_bytes.
         let remote_fraction = if result_bytes == 0 {
@@ -1403,16 +1523,69 @@ impl NativeSessions {
                 Ok(inputs) => inputs,
                 Err(trees) => return Ok(RecomputePreparation::MissingInputs { trees }),
             };
-            let PlacementInputs { blobs, trees } = PlacementInputs::prepare(&inputs)?;
-            Ok(RecomputePreparation::Ready(PreparedRecompute {
+            let placement = Arc::new(PlacementInputs::prepare(
+                &inputs,
+                #[cfg(test)]
+                &sessions.preparation_counts,
+            )?);
+            Ok(RecomputePreparation::Ready(Box::new(PreparedRecompute {
                 witness,
-                blobs,
-                trees,
+                placement,
                 remote_fraction,
                 inputs,
-            }))
+                request,
+                selection,
+                ticket,
+                requester,
+            })))
         })
         .await?
+    }
+
+    /// Install at most one short-lived comparison on its authenticated hit.
+    /// No compile permit is held by a quote. A newer quote supersedes it.
+    ///
+    /// # Errors
+    /// The original hit disappeared, its owner changed, or the prediction
+    /// does not describe the verified comparison.
+    pub fn retain_recompute_quote(
+        &self,
+        prepared: Box<PreparedRecompute>,
+        quote: RecomputeQuote,
+    ) -> Result<Ticket> {
+        ensure!(
+            quote.witness == prepared.witness && quote.worker != quote.witness.producer(),
+            "prediction differs from verified comparison"
+        );
+        let session = self.get(prepared.ticket)?;
+        let mut state = Self::lock(&session)?;
+        ensure!(
+            state.admission_owner == Some(prepared.requester),
+            NativeLeaseRejected::Unauthorized
+        );
+        self.authorize_reader(&mut state, Publisher::Client)?;
+        ensure!(
+            matches!(state.phase, Phase::Ready(Ready::Result(_)))
+                && state.hit_action == Some(prepared.witness.action),
+            NativeLeaseRejected::Expired
+        );
+        let token = Ticket(rand::random());
+        let expires = Instant::now()
+            + self
+                .limits
+                .idle_timeout
+                .min(sccache_timing::timeouts().scheduler_placement_freshness());
+        let previous = state
+            .recompute_quote
+            .replace(Box::new(StoredRecomputeQuote {
+                token,
+                quote,
+                expires,
+                prepared,
+            }));
+        drop(state);
+        drop(previous);
+        Ok(token)
     }
 
     /// Allocate one scheduler job for a pending action, or replay the
@@ -1485,7 +1658,7 @@ impl NativeSessions {
             "recompute allocation differs from comparison"
         );
         let inputs = Arc::clone(&action.inputs);
-        let prepared = action.prepared_placement.take();
+        let prepared = action.prepared_placement.clone();
         let intent = Arc::new(AllocationIntent {
             declaration,
             requester,
@@ -1497,15 +1670,16 @@ impl NativeSessions {
             session: Arc::clone(&session),
             intent,
         };
-        let PlacementInputs { blobs, trees } = match prepared {
-            Some(placement) => placement,
-            None => PlacementInputs::prepare(&inputs)?,
-        };
+        let placement = claim.prepare_placement(
+            &inputs,
+            prepared,
+            #[cfg(test)]
+            &self.preparation_counts,
+        )?;
         Ok(SchedulePreparation::Dispatch(ScheduleReservation {
             recompute,
             claim,
-            blobs,
-            trees,
+            placement,
             allocation_started: Instant::now(),
             idle_timeout: self.limits.idle_timeout,
         }))
@@ -1910,22 +2084,22 @@ impl NativeSessions {
     async fn collect_package_catalog(
         &self,
         requester: Option<crate::PeerId>,
-        missing: &[BlobRef],
+        declared: &BTreeMap<ContentId, u64>,
+        query: Arc<PackageCatalogQuery>,
         budget: Duration,
     ) -> (PackageCatalog, BTreeMap<ContentId, BTreeSet<crate::PeerId>>) {
-        let declared: BTreeMap<_, _> = missing.iter().map(|blob| (blob.id, blob.size)).collect();
         let mut catalog = PackageCatalog::default();
         let mut owners: BTreeMap<ContentId, BTreeSet<crate::PeerId>> = BTreeMap::new();
         let mut associations = 0_usize;
         for (worker, incoming) in self
             .tree_offers
-            .package_catalogs(requester, Arc::from(missing), budget)
+            .package_catalogs(requester, query, budget)
             .await
         {
             let archives: Vec<_> = incoming.archives().collect();
             // An invalid advisory report must not partially mutate the
             // combined catalog or grant authority to transfer an archive.
-            if let Err(error) = catalog.merge(incoming, &declared) {
+            if let Err(error) = catalog.merge(incoming, declared) {
                 log::warn!("invalid worker package catalog: {error:#}");
                 continue;
             }
@@ -1943,14 +2117,17 @@ impl NativeSessions {
 
     /// Advisory package coverage from worker indexes. No body I/O or
     /// storage ownership on the scheduler.
-    pub async fn placement_package_catalog(&self, missing: &[BlobRef]) -> PackageCatalog {
-        self.collect_package_catalog(
-            None,
-            missing,
-            sccache_timing::timeouts().scheduler_package_placement(),
-        )
-        .await
-        .0
+    pub async fn placement_package_catalog(&self, placement: &PlacementInputs) -> PackageCatalog {
+        let (mut catalog, _) = self
+            .collect_package_catalog(
+                None,
+                &placement.blobs,
+                Arc::clone(&placement.query),
+                sccache_timing::timeouts().scheduler_package_placement(),
+            )
+            .await;
+        catalog.restrict_to_trees(placement.trees.iter().map(AsRef::as_ref));
+        catalog
     }
 
     /// Discover verified package coverage without selecting or pinning a source.
@@ -1973,10 +2150,12 @@ impl NativeSessions {
                 .context("invalid package request content")?;
             drop(state);
         }
+        let declared = missing.iter().map(|blob| (blob.id, blob.size)).collect();
         let (catalog, mut owners) = self
             .collect_package_catalog(
                 Some(peer),
-                missing,
+                &declared,
+                Arc::new(PackageCatalogQuery::new(missing.to_vec())),
                 sccache_timing::timeouts().scheduler_package_discovery(),
             )
             .await;
@@ -3017,7 +3196,7 @@ impl NativeSessions {
         authorize: impl FnOnce(&mut Session) -> Result<bool>,
     ) -> Result<bool> {
         let session = self.get(ticket)?;
-        let previous = {
+        let (previous, quote) = {
             let mut state = Self::lock(&session)?;
             if !authorize(&mut state)? {
                 return Ok(false);
@@ -3032,11 +3211,12 @@ impl NativeSessions {
             state.capacity.take();
             let previous = std::mem::replace(&mut state.phase, Phase::Failed);
             state.changes.send_replace(());
-            previous
+            (previous, state.recompute_quote.take())
         };
         let removed = self.sessions()?.remove(&ticket);
         drop(removed);
         drop(previous);
+        drop(quote);
         Ok(true)
     }
 

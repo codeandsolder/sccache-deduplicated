@@ -514,6 +514,17 @@ recomputation deadline. Source and replica ranking likewise use advisory
 snapshots and recheck the selected peer before returning a capability or
 destination.
 
+Optional recomputation of a live cache hit retains the verified input
+preparation on that hit, for at most the scheduler placement freshness
+window (and never longer than the session idle lifetime). A quote is
+authenticated to its requester, original hit, exact declaration and output
+selection, receipt generation, and predicted worker. A newer quote replaces
+the previous one; acceptance consumes it on a distinct admission ticket.
+Only an exact replay of that child's reservation is idempotent. Reservation
+checks the current receipt and single-flight availability, and assignment
+reprices the alternate against current worker and network state. Expired,
+superseded, or unavailable quotes leave the original result retrieval intact.
+
 #### Maintenance drain
 
 If `maintenance_drain_file` is configured, creating that file requests a

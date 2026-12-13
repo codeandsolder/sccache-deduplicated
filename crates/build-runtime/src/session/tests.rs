@@ -122,11 +122,11 @@ impl crate::TreeIngressTransport for TestWorker {
     fn package_catalog(
         &self,
         worker: crate::PeerId,
-        missing: Arc<[BlobRef]>,
+        query: Arc<crate::PackageCatalogQuery>,
     ) -> crate::PackageCatalogFuture<'_> {
         Box::pin(async move {
             ensure!(worker == self.peer, "unknown worker");
-            self.store.package_catalog(&missing)
+            self.store.package_catalog(query.blobs())
         })
     }
 
@@ -300,13 +300,13 @@ fn service(dir: &std::path::Path) -> Result<TestService> {
 }
 
 fn service_with_owner_budget(dir: &std::path::Path, budget: usize) -> Result<TestService> {
-    service_with_limits(dir, budget, 8)
+    service_with_limits(dir, budget, test_session_limits())
 }
 
 fn service_with_limits(
     dir: &std::path::Path,
     budget: usize,
-    max_sessions: usize,
+    limits: SessionLimits,
 ) -> Result<TestService> {
     let catalog_directory = dir.join("catalog");
     let directory = tempfile::tempdir()?;
@@ -322,7 +322,7 @@ fn service_with_limits(
         stalled_retirement: Mutex::default(),
         result_acquisitions: std::sync::atomic::AtomicUsize::default(),
     });
-    let sessions = test_sessions_with_limit(&catalog_directory, &transport, max_sessions)?;
+    let sessions = test_sessions_with_limits(&catalog_directory, &transport, limits)?;
     Ok(TestService {
         sessions,
         worker,
@@ -332,18 +332,31 @@ fn service_with_limits(
     })
 }
 
+fn test_session_limits() -> SessionLimits {
+    SessionLimits {
+        idle_timeout: Duration::from_secs(10),
+        max_sessions: 8,
+        max_result_bytes: 1024,
+        max_result_blobs: 8,
+        max_tree_bytes: 1024 * 1024,
+        max_tree_blobs: 100,
+        max_manifest_cache_bytes: 1024 * 1024,
+        peer_discovery_timeout: Duration::from_secs(1),
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn test_sessions(
     catalog_directory: &std::path::Path,
     transport: &Arc<TestWorker>,
 ) -> Result<Arc<NativeSessions>> {
-    test_sessions_with_limit(catalog_directory, transport, 8)
+    test_sessions_with_limits(catalog_directory, transport, test_session_limits())
 }
 
-fn test_sessions_with_limit(
+fn test_sessions_with_limits(
     catalog_directory: &std::path::Path,
     transport: &Arc<TestWorker>,
-    max_sessions: usize,
+    limits: SessionLimits,
 ) -> Result<Arc<NativeSessions>> {
     let results = OwnerResults::new(
         crate::ResultCatalog::open(catalog_directory, 11, 1024 * 1024)?,
@@ -351,20 +364,7 @@ fn test_sessions_with_limit(
         Duration::ZERO,
         2,
     )?;
-    let sessions = Arc::new(NativeSessions::new(
-        results,
-        transport.clone(),
-        SessionLimits {
-            idle_timeout: Duration::from_secs(10),
-            max_sessions,
-            max_result_bytes: 1024,
-            max_result_blobs: 8,
-            max_tree_bytes: 1024 * 1024,
-            max_tree_blobs: 100,
-            max_manifest_cache_bytes: 1024 * 1024,
-            peer_discovery_timeout: Duration::from_secs(1),
-        },
-    )?);
+    let sessions = Arc::new(NativeSessions::new(results, transport.clone(), limits)?);
     sessions.input_manifest(empty_root().id()?, Some(empty_root()))?;
     Ok(sessions)
 }
@@ -516,6 +516,477 @@ fn manifest(bytes: &[u8]) -> ResultManifest {
         stdout: None,
         stderr: None,
     }
+}
+
+fn publish_recompute_fixture(
+    service: &TestService,
+    request: &ActionRequest,
+    declared: BTreeMap<TreeId, TreeManifest>,
+    mode: ActionMode,
+    bytes: &[u8],
+) -> Result<ResultManifest> {
+    let worker = Publisher::Worker {
+        peer: test_peer(1),
+        job: 42,
+    };
+    let NativeAdmission::Compile { ticket } =
+        service.admit(None, request.clone(), worker, mode, declared)?
+    else {
+        bail!("expected compilation")
+    };
+    let result = manifest(bytes);
+    let blob = result.outputs["obj"].test_file_blob();
+    service.begin(ticket, worker, result.clone())?;
+    service.publish_worker(ticket, &result, &[(blob, bytes)])?;
+    assert_eq!(service.commit(ticket, worker)?, result);
+    service.close(ticket, Publisher::Client)?;
+    Ok(result)
+}
+
+fn recompute_hit(service: &TestService, request: &ActionRequest) -> Result<Ticket> {
+    let NativeAdmission::Hit { ticket, .. } = service.admit(
+        None,
+        request.clone(),
+        Publisher::Client,
+        ActionMode::Reuse,
+        BTreeMap::new(),
+    )?
+    else {
+        bail!("expected live hit")
+    };
+    Ok(ticket)
+}
+
+async fn accepted_quote(
+    service: &TestService,
+    hit: Ticket,
+    request: &ActionRequest,
+    result: &ResultManifest,
+    declared: BTreeMap<TreeId, TreeManifest>,
+) -> Result<crate::wire::RecomputeReserveRequest> {
+    let selection = selection();
+    let missing = result.selected_blobs(&selection.outputs)?;
+    let RecomputePreparation::Ready(prepared) = service
+        .prepare_recompute_quote(
+            hit,
+            test_peer(3),
+            request.clone(),
+            selection,
+            missing,
+            declared,
+        )
+        .await?
+    else {
+        bail!("expected verified quote preparation")
+    };
+    let quote = RecomputeQuote {
+        witness: prepared.witness,
+        worker: test_peer(2),
+        completion: Duration::from_millis(100),
+        cost: Duration::from_millis(200),
+    };
+    let token = service.retain_recompute_quote(prepared, quote)?;
+    Ok(crate::wire::RecomputeReserveRequest {
+        hit,
+        token,
+        quote,
+        max_cost: Duration::from_secs(5),
+        trace: None,
+    })
+}
+
+fn large_recompute_inputs(files: u32) -> Result<(ActionRequest, BTreeMap<TreeId, TreeManifest>)> {
+    let mut root = empty_root();
+    for index in 0..files {
+        root.entries.insert(
+            crate::TreePath::new(format!("compiler-header-{index:05}.h").into_bytes())?,
+            crate::TreeEntry::File {
+                blob: BlobRef {
+                    id: ContentId::of(&index.to_le_bytes()),
+                    size: 4096,
+                },
+                metadata: TreeMetadata {
+                    mode: 0o644,
+                    modified: root.root.modified,
+                },
+            },
+        );
+    }
+    let id = root.id()?;
+    let mut request = request()?;
+    request.root = ExecutionRoot {
+        id,
+        recipe: TreeRecipe::union(root.root, [id]),
+    };
+    request.input_trees = BTreeSet::from([id]);
+    let declared = BTreeMap::from([(id, root)]);
+    Ok((request, declared))
+}
+
+#[tokio::test]
+async fn large_recompute_quote_transfers_verified_preparation_to_assignment() -> Result<()> {
+    use crate::wire::RecomputeReserveReply;
+    use std::sync::atomic::Ordering::Relaxed;
+    const FILES: u32 = 8192;
+    let dir = tempfile::tempdir()?;
+    let service = service_with_limits(
+        dir.path(),
+        1024 * 1024,
+        SessionLimits {
+            max_tree_blobs: FILES as usize,
+            max_tree_bytes: 64 * 1024 * 1024,
+            max_manifest_cache_bytes: 1,
+            ..test_session_limits()
+        },
+    )?;
+    let (request, declared) = large_recompute_inputs(FILES)?;
+    let id = request.root.id;
+    let result = publish_recompute_fixture(
+        &service,
+        &request,
+        declared.clone(),
+        ActionMode::Reuse,
+        b"object",
+    )?;
+    let hit = recompute_hit(&service, &request)?;
+    let counts = &service.preparation_counts;
+    let snapshot = || {
+        [
+            counts.root_compositions.load(Relaxed),
+            counts.root_identities.load(Relaxed),
+            counts.placement_closures.load(Relaxed),
+        ]
+    };
+    let before = snapshot();
+    let selection = selection();
+    let missing = result.selected_blobs(&selection.outputs)?;
+    assert!(matches!(
+        service.prepare_recompute_quote(hit, test_peer(3), request.clone(), selection.clone(), missing, BTreeMap::new()).await?,
+        RecomputePreparation::MissingInputs { trees } if trees == BTreeSet::from([id])
+    ));
+    assert_eq!(snapshot(), before);
+    let manifest_bytes = sccache_binary_codec::encoding().encoded_size(&declared)?;
+    let expected_blobs = declared[&id].identity_and_blobs()?.1;
+    let reservation = accepted_quote(&service, hit, &request, &result, declared).await?;
+    let quoted = {
+        let session = service.get(hit)?;
+        let state = NativeSessions::lock(&session)?;
+        Arc::clone(
+            &state
+                .recompute_quote
+                .as_ref()
+                .context("missing quote")?
+                .prepared
+                .placement,
+        )
+    };
+    let expected_counts = [before[0] + 1, before[1] + 1, before[2] + 1];
+    assert_eq!(snapshot(), expected_counts);
+    let child = service.open_admission(test_peer(3))?;
+    let reservation_bytes =
+        sccache_binary_codec::encoding().encoded_size(&(child, &reservation))?;
+    assert!(manifest_bytes > 512 * 1024);
+    assert!(reservation_bytes < 1024);
+    assert_eq!(
+        service
+            .reserve_recompute(child, reservation.clone(), test_peer(3))
+            .await?,
+        RecomputeReserveReply::Reserved(child)
+    );
+    assert_eq!(snapshot(), expected_counts);
+    assert_eq!(
+        service
+            .reserve_recompute(child, reservation, test_peer(3))
+            .await?,
+        RecomputeReserveReply::Reserved(child)
+    );
+    eprintln!(
+        "recompute: {FILES} input files; {manifest_bytes} manifest bytes eliminated from reservation; {reservation_bytes} total reservation bytes; one root composition, one root identity, one placement closure"
+    );
+    verify_recompute_assignment(
+        &service,
+        &request,
+        child,
+        &quoted,
+        &expected_blobs,
+        expected_counts,
+    )?;
+    service.close(child, Publisher::Client)?;
+    drop(quoted);
+    // Only the active quote or child may retain this over-budget manifest.
+    assert!(service.input_manifest(id, None)?.is_none());
+    assert_eq!(service.status(hit)?, NativeStatus::Ready(result));
+    service.close(hit, Publisher::Client)?;
+    drop(service);
+    Ok(())
+}
+
+fn verify_recompute_assignment(
+    service: &TestService,
+    request: &ActionRequest,
+    child: Ticket,
+    quoted: &Arc<PlacementInputs>,
+    expected_blobs: &BTreeMap<ContentId, u64>,
+    expected_counts: [usize; 3],
+) -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let selection = selection();
+    let counts = &service.preparation_counts;
+    let snapshot = || {
+        [
+            counts.root_compositions.load(Relaxed),
+            counts.root_identities.load(Relaxed),
+            counts.placement_closures.load(Relaxed),
+        ]
+    };
+    let mut changed_request = request.clone();
+    changed_request
+        .fingerprint
+        .components
+        .insert("changed".into(), ContentId::of(b"changed"));
+    assert!(
+        service
+            .prepare_schedule(child, &changed_request, test_peer(3), selection.clone())
+            .is_err()
+    );
+    let changed_selection = DeliverySelection {
+        profile: ContentId::of(b"changed outputs"),
+        outputs: BTreeSet::new(),
+    };
+    assert!(
+        service
+            .prepare_schedule(child, request, test_peer(3), changed_selection)
+            .is_err()
+    );
+    let SchedulePreparation::Dispatch(dispatch) =
+        service.prepare_schedule(child, request, test_peer(3), selection.clone())?
+    else {
+        bail!("expected assignment")
+    };
+    assert_eq!(
+        dispatch
+            .recompute_constraint()
+            .context("missing recomputation constraint")?
+            .worker,
+        test_peer(2)
+    );
+    let placement = dispatch.placement_inputs();
+    assert!(Arc::ptr_eq(quoted, placement));
+    assert_eq!(placement.blobs.as_ref(), expected_blobs);
+    assert_eq!(placement.trees.len(), 1);
+    assert_eq!(placement.trees[0].as_ref(), expected_blobs);
+    assert_eq!(snapshot(), expected_counts);
+    let refusal = ScheduleReply::Unavailable {
+        message: "dynamic reprice refused".into(),
+    };
+    assert_eq!(dispatch.finish(refusal.clone())?, refusal);
+    for _ in 0..3 {
+        let SchedulePreparation::Dispatch(retry) =
+            service.prepare_schedule(child, request, test_peer(3), selection.clone())?
+        else {
+            bail!("expected retry");
+        };
+        assert!(Arc::ptr_eq(quoted, retry.placement_inputs()));
+        assert_eq!(snapshot(), expected_counts);
+        assert_eq!(counts.placement_entries.load(Relaxed), expected_blobs.len());
+        drop(retry);
+    }
+    let assigned = ScheduleReply::Assigned(WorkerAllocation {
+        peer: test_peer(2),
+        worker_name: None,
+        routes: sccache_peer_identity::RouteSet::new("127.0.0.1:10501".parse()?, []),
+        job: 42,
+        auth: "recompute proof".into(),
+    });
+    let SchedulePreparation::Dispatch(retry) =
+        service.prepare_schedule(child, request, test_peer(3), selection.clone())?
+    else {
+        bail!("expected successful retry");
+    };
+    assert!(Arc::ptr_eq(quoted, retry.placement_inputs()));
+    assert_eq!(retry.finish(assigned.clone())?, assigned);
+    assert_eq!(Arc::strong_count(quoted), 1);
+    assert!(matches!(
+        service.prepare_schedule(child, request, test_peer(3), selection)?,
+        SchedulePreparation::Replay(reply) if reply == assigned
+    ));
+    assert_eq!(snapshot(), expected_counts);
+    Ok(())
+}
+
+#[tokio::test]
+async fn recompute_quotes_are_single_use_owned_and_generation_conditional() -> Result<()> {
+    use crate::wire::RecomputeReserveReply;
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let request = request()?;
+    let result = publish_recompute_fixture(
+        &service,
+        &request,
+        BTreeMap::new(),
+        ActionMode::Reuse,
+        b"object",
+    )?;
+    let hit = recompute_hit(&service, &request)?;
+    let other_hit = recompute_hit(&service, &request)?;
+    let original = accepted_quote(&service, hit, &request, &result, BTreeMap::new()).await?;
+    let reservation = accepted_quote(&service, hit, &request, &result, BTreeMap::new()).await?;
+    let child = service.open_admission(test_peer(3))?;
+    assert_eq!(
+        service
+            .reserve_recompute(child, original, test_peer(3))
+            .await?,
+        RecomputeReserveReply::Unavailable
+    );
+    let other_child = service.open_admission(test_peer(4))?;
+    assert_eq!(
+        service
+            .reserve_recompute(other_child, reservation.clone(), test_peer(4))
+            .await
+            .unwrap_err()
+            .downcast_ref::<NativeLeaseRejected>(),
+        Some(&NativeLeaseRejected::Unauthorized)
+    );
+    service.cancel_admission(other_child, test_peer(4))?;
+    let mut changed = reservation.clone();
+    changed.hit = other_hit;
+    assert_eq!(
+        service
+            .reserve_recompute(child, changed, test_peer(3))
+            .await?,
+        RecomputeReserveReply::Unavailable
+    );
+    let mut changed = reservation.clone();
+    changed.quote.worker = test_peer(5);
+    assert_eq!(
+        service
+            .reserve_recompute(child, changed, test_peer(3))
+            .await?,
+        RecomputeReserveReply::Unavailable
+    );
+    let mut changed = reservation.clone();
+    changed.max_cost = changed.quote.cost;
+    assert_eq!(
+        service
+            .reserve_recompute(child, changed, test_peer(3))
+            .await?,
+        RecomputeReserveReply::Unavailable
+    );
+    let competitor = service.open_admission(test_peer(3))?;
+    let (left, right) = tokio::join!(
+        service.reserve_recompute(child, reservation.clone(), test_peer(3)),
+        service.reserve_recompute(competitor, reservation.clone(), test_peer(3)),
+    );
+    let (child, competitor) = match (left?, right?) {
+        (RecomputeReserveReply::Reserved(winner), RecomputeReserveReply::Unavailable)
+            if winner == child =>
+        {
+            (child, competitor)
+        }
+        (RecomputeReserveReply::Unavailable, RecomputeReserveReply::Reserved(winner))
+            if winner == competitor =>
+        {
+            (competitor, child)
+        }
+        replies => bail!("expected exactly one reservation, got {replies:?}"),
+    };
+    let competing_quote =
+        accepted_quote(&service, other_hit, &request, &result, BTreeMap::new()).await?;
+    assert_eq!(
+        service
+            .reserve_recompute(competitor, competing_quote, test_peer(3))
+            .await?,
+        RecomputeReserveReply::Unavailable
+    );
+    service.cancel_admission(child, test_peer(3))?;
+    assert_eq!(
+        service
+            .reserve_recompute(competitor, reservation, test_peer(3))
+            .await?,
+        RecomputeReserveReply::Unavailable
+    );
+    verify_recompute_expiry_and_generation(&service, &request, result, hit, other_hit, competitor)
+        .await?;
+    drop(service);
+    Ok(())
+}
+
+async fn verify_recompute_expiry_and_generation(
+    service: &TestService,
+    request: &ActionRequest,
+    result: ResultManifest,
+    hit: Ticket,
+    other_hit: Ticket,
+    competitor: Ticket,
+) -> Result<()> {
+    use crate::wire::RecomputeReserveReply;
+    let expired = accepted_quote(service, hit, request, &result, BTreeMap::new()).await?;
+    {
+        let session = service.get(hit)?;
+        NativeSessions::lock(&session)?
+            .recompute_quote
+            .as_mut()
+            .context("missing quote")?
+            .expires = Instant::now();
+    }
+    assert_eq!(
+        service
+            .reserve_recompute(competitor, expired, test_peer(3))
+            .await?,
+        RecomputeReserveReply::Unavailable
+    );
+    service.reap()?;
+    assert_eq!(service.status(hit)?, NativeStatus::Ready(result.clone()));
+    let stale = accepted_quote(service, hit, request, &result, BTreeMap::new()).await?;
+    let replacement = publish_recompute_fixture(
+        service,
+        request,
+        BTreeMap::new(),
+        ActionMode::Refresh,
+        b"replacement",
+    )?;
+    assert_eq!(
+        service
+            .reserve_recompute(competitor, stale, test_peer(3))
+            .await?,
+        RecomputeReserveReply::Unavailable
+    );
+    assert_eq!(service.status(hit)?, NativeStatus::Ready(result));
+    let fresh_hit = recompute_hit(service, request)?;
+    let fresh = accepted_quote(service, fresh_hit, request, &replacement, BTreeMap::new()).await?;
+    assert_eq!(
+        service
+            .reserve_recompute(competitor, fresh.clone(), test_peer(3))
+            .await?,
+        RecomputeReserveReply::Reserved(competitor)
+    );
+    service.close(fresh_hit, Publisher::Client)?;
+    // A published child owns its own preparation. Losing the original
+    // delivery ticket must not invalidate an exact reservation replay.
+    assert_eq!(
+        service
+            .reserve_recompute(competitor, fresh, test_peer(3))
+            .await?,
+        RecomputeReserveReply::Reserved(competitor)
+    );
+    service.cancel_admission(competitor, test_peer(3))?;
+    let fresh_hit = recompute_hit(service, request)?;
+    let closing =
+        accepted_quote(service, fresh_hit, request, &replacement, BTreeMap::new()).await?;
+    service.close(fresh_hit, Publisher::Client)?;
+    let child = service.open_admission(test_peer(3))?;
+    assert_eq!(
+        service
+            .reserve_recompute(child, closing, test_peer(3))
+            .await
+            .unwrap_err()
+            .downcast_ref::<NativeLeaseRejected>(),
+        Some(&NativeLeaseRejected::Expired)
+    );
+    service.cancel_admission(child, test_peer(3))?;
+    service.close(hit, Publisher::Client)?;
+    service.close(other_hit, Publisher::Client)?;
+    Ok(())
 }
 
 #[test]
@@ -1112,66 +1583,317 @@ impl NativeSessions {
         requester: crate::PeerId,
         selection: DeliverySelection,
         allocate: impl FnOnce(
-            BTreeMap<ContentId, u64>,
-            Vec<Arc<BTreeMap<ContentId, u64>>>,
+            &BTreeMap<ContentId, u64>,
+            &[Arc<BTreeMap<ContentId, u64>>],
         ) -> Result<ScheduleReply>,
     ) -> Result<ScheduleReply> {
         let prepared = self.prepare_schedule(ticket, request, requester, selection)?;
         match prepared {
             SchedulePreparation::Replay(reply) => Ok(reply),
-            SchedulePreparation::Dispatch(mut reservation) => {
-                let (blobs, trees) = reservation.placement_inputs();
-                let reply = allocate(blobs, trees)?;
+            SchedulePreparation::Dispatch(reservation) => {
+                let placement = reservation.placement_inputs();
+                let reply = allocate(&placement.blobs, &placement.trees)?;
                 reservation.finish(reply)
             }
         }
     }
 }
 
-#[test]
-fn placement_retries_preserve_overlapping_input_tree_closures() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let service = service(dir.path())?;
-    let first = input_tree(&[("a", b"shared"), ("b", b"other")])?;
-    let second = input_tree(&[("c", b"shared")])?;
+type PlacementFixture = (
+    ExecutionRoot,
+    BTreeMap<TreeId, TreeManifest>,
+    BTreeMap<ContentId, u64>,
+);
+
+fn placement_fixture() -> Result<PlacementFixture> {
+    // Two actual large manifests: 8,192 references, 6,144 distinct blobs.
+    // Equal content at different paths must contribute only one extent.
+    let tree = |prefix: &str, range: std::ops::Range<u32>| -> Result<TreeManifest> {
+        let parts: Vec<_> = range
+            .map(|index| (format!("{prefix}-{index}"), index.to_le_bytes()))
+            .collect();
+        input_tree(
+            &parts
+                .iter()
+                .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+                .collect::<Vec<_>>(),
+        )
+    };
+    let first = tree("a", 0..4096)?;
+    let second = tree("b", 2048..6144)?;
     let first_id = first.id()?;
     let second_id = second.id()?;
     let recipe = TreeRecipe::union(first.root, [first_id, second_id]);
     let root = recipe.compose(&BTreeMap::from([(first_id, &first), (second_id, &second)]))?;
+    let expected = (0_u32..6144)
+        .map(|index| (ContentId::of(&index.to_le_bytes()), 4))
+        .collect();
+    Ok((
+        ExecutionRoot {
+            id: root.id()?,
+            recipe,
+        },
+        BTreeMap::from([(first_id, first), (second_id, second)]),
+        expected,
+    ))
+}
+
+fn preparation_counts(service: &NativeSessions) -> (usize, usize) {
+    use std::sync::atomic::Ordering;
+    (
+        service
+            .preparation_counts
+            .placement_closures
+            .load(Ordering::Relaxed),
+        service
+            .preparation_counts
+            .placement_entries
+            .load(Ordering::Relaxed),
+    )
+}
+
+#[test]
+fn placement_retries_preserve_overlapping_input_tree_closures() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let service = service_with_limits(
+        dir.path(),
+        1024 * 1024,
+        SessionLimits {
+            max_tree_blobs: 10_000,
+            ..test_session_limits()
+        },
+    )?;
+    let (root, declared, expected) = placement_fixture()?;
     let mut request = request()?;
-    request.root = ExecutionRoot {
-        id: root.id()?,
-        recipe,
-    };
-    request.input_trees = BTreeSet::from([first_id, second_id]);
+    request.root = root;
+    request.input_trees = declared.keys().copied().collect();
     let NativeAdmission::Compile { ticket } = service.admit(
         None,
         request.clone(),
         Publisher::Client,
         ActionMode::Reuse,
-        BTreeMap::from([(first_id, first), (second_id, second)]),
+        declared,
     )?
     else {
         bail!("expected compilation");
     };
-    let expected = BTreeMap::from([(ContentId::of(b"shared"), 6), (ContentId::of(b"other"), 5)]);
-    for _ in 0..2 {
-        let SchedulePreparation::Dispatch(mut reservation) =
-            service.prepare_schedule(ticket, &request, test_peer(9), selection())?
-        else {
-            bail!("expected placement reservation");
+    assert_eq!(preparation_counts(&service), (0, 0));
+    let SchedulePreparation::Dispatch(reservation) =
+        service.prepare_schedule(ticket, &request, test_peer(9), selection())?
+    else {
+        bail!("expected placement reservation");
+    };
+    let placement = Arc::clone(reservation.placement_inputs());
+    assert_eq!(placement.blobs.as_ref(), &expected);
+    assert_eq!(placement.trees.len(), 2);
+    assert!(placement.trees.iter().all(|tree| tree.len() == 4096));
+    let encoded = placement.query.encoded()?;
+    assert_eq!(
+        sccache_binary_codec::decode::<Vec<BlobRef>>(&encoded, encoded.len() as u64)?,
+        expected
+            .iter()
+            .map(|(&id, &size)| BlobRef { id, size })
+            .collect::<Vec<_>>(),
+    );
+    // A concurrent request cannot allocate or build a second closure while
+    // the first attempt owns the dispatch intent.
+    std::thread::scope(|scope| {
+        let service = &service;
+        let request = &request;
+        scope
+            .spawn(move || {
+                assert!(matches!(
+                    service.prepare_schedule(ticket, request, test_peer(9), selection()),
+                    Err(error) if error.is::<NativeServiceBusy>()
+                ));
+            })
+            .join()
+            .map_err(|_| anyhow!("concurrent allocation panicked"))?;
+        Ok::<(), anyhow::Error>(())
+    })?;
+    drop(reservation); // cancelled transport future
+    verify_placement_retry_failures(&service, &request, ticket, &placement, &encoded)?;
+    let allocation = WorkerAllocation {
+        peer: test_peer(1),
+        worker_name: None,
+        routes: sccache_peer_identity::RouteSet::new("127.0.0.1:10501".parse()?, []),
+        job: 42,
+        auth: "proof".into(),
+    };
+    let assigned = ScheduleReply::Assigned(allocation);
+    let SchedulePreparation::Dispatch(reservation) =
+        service.prepare_schedule(ticket, &request, test_peer(9), selection())?
+    else {
+        bail!("expected successful retry");
+    };
+    assert!(Arc::ptr_eq(&placement, reservation.placement_inputs()));
+    assert_eq!(reservation.finish(assigned.clone())?, assigned);
+    // The successful dispatch no longer needs the large flattened union.
+    assert_eq!(Arc::strong_count(&placement), 1);
+    let publisher = Publisher::Worker {
+        peer: test_peer(1),
+        job: 42,
+    };
+    let output = manifest(b"object");
+    let blob = output.outputs["obj"].test_file_blob();
+    service.begin(ticket, publisher, output.clone())?;
+    service.publish_worker(ticket, &output, &[(blob, b"object")])?;
+    service.commit(ticket, publisher)?;
+    assert!(matches!(
+        service.prepare_schedule(ticket, &request, test_peer(9), selection())?,
+        SchedulePreparation::Replay(reply) if reply == assigned
+    ));
+    assert_eq!(preparation_counts(&service), (1, 8192));
+    service.close(ticket, Publisher::Client)?;
+    drop(service);
+    Ok(())
+}
+
+fn verify_placement_retry_failures(
+    service: &TestService,
+    request: &ActionRequest,
+    ticket: Ticket,
+    placement: &Arc<PlacementInputs>,
+    encoded: &bytes::Bytes,
+) -> Result<()> {
+    for attempt in 0..2 {
+        let selection = if attempt == 0 {
+            DeliverySelection {
+                outputs: BTreeSet::new(),
+                ..selection()
+            }
+        } else {
+            selection()
         };
-        let (blobs, trees) = reservation.placement_inputs();
-        assert_eq!(blobs, expected);
-        assert_eq!(trees.len(), 2);
-        assert!(trees.iter().any(|tree| tree.as_ref() == &expected));
-        assert!(
-            trees
-                .iter()
-                .any(|tree| tree.as_ref() == &BTreeMap::from([(ContentId::of(b"shared"), 6)]))
+        let SchedulePreparation::Dispatch(reservation) =
+            service.prepare_schedule(ticket, request, test_peer(9), selection)?
+        else {
+            bail!("expected retry reservation");
+        };
+        assert!(Arc::ptr_eq(placement, reservation.placement_inputs()));
+        assert_eq!(
+            reservation.placement_inputs().query.encoded()?.as_ptr(),
+            encoded.as_ptr()
         );
-        drop(reservation);
+        assert_eq!(preparation_counts(service), (1, 8192));
+        if attempt == 0 {
+            drop(reservation);
+        } else {
+            let reply = ScheduleReply::Unavailable {
+                message: "no capacity".into(),
+            };
+            assert_eq!(reservation.finish(reply.clone())?, reply);
+        }
     }
+    for error in [
+        anyhow::Error::from(NativeServiceBusy),
+        anyhow!("transport failed"),
+    ] {
+        let result = service.schedule(
+            ticket,
+            request,
+            test_peer(9),
+            selection(),
+            |blobs, trees| {
+                assert!(std::ptr::eq(blobs, placement.blobs.as_ref()));
+                assert!(std::ptr::eq(trees, placement.trees.as_ref()));
+                Err(error)
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(preparation_counts(service), (1, 8192));
+    }
+    let mut changed = request.clone();
+    changed.root.id = TreeId([0; 32]);
+    assert!(
+        service
+            .prepare_schedule(ticket, &changed, test_peer(9), selection())
+            .is_err()
+    );
+    let wrong = DeliverySelection {
+        outputs: BTreeSet::from(["unknown".into()]),
+        ..selection()
+    };
+    assert!(
+        service
+            .prepare_schedule(ticket, request, test_peer(9), wrong)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn placement_new_input_declaration_builds_a_new_union() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let service = service_with_limits(
+        dir.path(),
+        1024 * 1024,
+        SessionLimits {
+            max_tree_blobs: 10_000,
+            ..test_session_limits()
+        },
+    )?;
+    let (root, declared, expected) = placement_fixture()?;
+    let mut request = request()?;
+    request.root = root;
+    request.input_trees = declared.keys().copied().collect();
+    let NativeAdmission::Compile { ticket } = service.admit(
+        None,
+        request.clone(),
+        Publisher::Client,
+        ActionMode::Reuse,
+        declared.clone(),
+    )?
+    else {
+        bail!("expected compilation");
+    };
+    let SchedulePreparation::Dispatch(reservation) =
+        service.prepare_schedule(ticket, &request, test_peer(9), selection())?
+    else {
+        bail!("expected placement");
+    };
+    let original = Arc::clone(reservation.placement_inputs());
+    service.close(ticket, Publisher::Client)?;
+    assert!(
+        reservation
+            .finish(ScheduleReply::Unavailable {
+                message: "cancelled".into()
+            })
+            .is_err()
+    );
+
+    let (id, tree) = declared.into_iter().next().context("missing input")?;
+    request.root = ExecutionRoot {
+        id,
+        recipe: TreeRecipe::union(tree.root, [id]),
+    };
+    request.input_trees = BTreeSet::from([id]);
+    let NativeAdmission::Compile { ticket } = service.admit(
+        None,
+        request.clone(),
+        Publisher::Client,
+        ActionMode::Reuse,
+        BTreeMap::from([(id, tree)]),
+    )?
+    else {
+        bail!("expected replacement compilation");
+    };
+    let SchedulePreparation::Dispatch(reservation) =
+        service.prepare_schedule(ticket, &request, test_peer(9), selection())?
+    else {
+        bail!("expected replacement placement");
+    };
+    let placement = reservation.placement_inputs();
+    assert!(!Arc::ptr_eq(&original, placement));
+    assert_eq!(placement.blobs.len(), 4096);
+    assert!(
+        placement
+            .blobs
+            .iter()
+            .all(|(id, size)| expected.get(id) == Some(size))
+    );
+    assert_eq!(preparation_counts(&service), (2, 12288));
+    drop(reservation);
     service.close(ticket, Publisher::Client)?;
     drop(service);
     Ok(())
@@ -1871,20 +2593,19 @@ fn verify_package_plan_authorization(
     Ok(())
 }
 
-#[test]
-fn package_discovery_pins_only_the_receiver_selected_exact_archive_owner() -> Result<()> {
+fn import_fixture_package(
+    store: &NativeStore,
+    bytes: &[u8],
+) -> Result<(crate::VerifiedPackage, BlobRef)> {
     use crate::{ArchiveLength, PackageCompression, PackageDecoder, PackagePolicy};
     use sha2::{Digest, Sha256};
 
-    let directory = tempfile::tempdir()?;
-    let service = service(directory.path())?;
-    let bytes = b"package payload".repeat(4096);
     let mut tar = tar::Builder::new(Vec::new());
     let mut header = tar::Header::new_gnu();
     header.set_mode(0o644);
     header.set_size(u64::try_from(bytes.len())?);
     header.set_cksum();
-    tar.append_data(&mut header, "release/payload", bytes.as_slice())?;
+    tar.append_data(&mut header, "release/payload", bytes)?;
     let archive_bytes = tar.into_inner()?;
     let identity = PackageIdentity {
         sha256: Sha256::digest(&archive_bytes).into(),
@@ -1894,13 +2615,81 @@ fn package_discovery_pins_only_the_receiver_selected_exact_archive_owner() -> Re
         retain_original: true,
         ..PackagePolicy::normalized_archive(100, 1 << 20, 1 << 20, 1 << 20)?
     };
-    let package = service.worker.import_package(
+    let package = store.import_package(
         identity,
         ArchiveLength::Exact(u64::try_from(archive_bytes.len())?),
         policy,
         archive_bytes.as_slice(),
         PackageDecoder::InProcess,
     )?;
+    let archive = BlobRef {
+        id: ContentId::of(&archive_bytes),
+        size: u64::try_from(archive_bytes.len())?,
+    };
+    Ok((package, archive))
+}
+
+#[test]
+fn placement_package_discovery_is_fresh_across_retries() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let service = service(directory.path())?;
+    let bytes = b"package payload".repeat(4096);
+    let tree = input_tree(&[("payload", &bytes)])?;
+    let id = tree.id()?;
+    let mut request = request()?;
+    request.root = ExecutionRoot {
+        id,
+        recipe: TreeRecipe::union(tree.root, [id]),
+    };
+    request.input_trees = BTreeSet::from([id]);
+    let NativeAdmission::Compile { ticket } = service.admit(
+        None,
+        request.clone(),
+        Publisher::Client,
+        ActionMode::Reuse,
+        BTreeMap::from([(id, tree)]),
+    )?
+    else {
+        bail!("expected compilation");
+    };
+    let SchedulePreparation::Dispatch(first) =
+        service.prepare_schedule(ticket, &request, test_peer(9), selection())?
+    else {
+        bail!("expected first placement");
+    };
+    let preparation = Arc::clone(first.placement_inputs());
+    assert_eq!(
+        run(service.placement_package_catalog(&preparation))
+            .archives()
+            .count(),
+        0
+    );
+    drop(first);
+    let (_package, archive) = import_fixture_package(&service.worker, &bytes)?;
+    let SchedulePreparation::Dispatch(retry) =
+        service.prepare_schedule(ticket, &request, test_peer(9), selection())?
+    else {
+        bail!("expected retry");
+    };
+    assert!(Arc::ptr_eq(&preparation, retry.placement_inputs()));
+    assert!(
+        run(service.placement_package_catalog(retry.placement_inputs()))
+            .archives()
+            .any(|offer| offer.blob == archive)
+    );
+    assert_eq!(preparation_counts(&service), (1, 1));
+    drop(retry);
+    service.close(ticket, Publisher::Client)?;
+    drop(service);
+    Ok(())
+}
+
+#[test]
+fn package_discovery_pins_only_the_receiver_selected_exact_archive_owner() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let service = service(directory.path())?;
+    let bytes = b"package payload".repeat(4096);
+    let (package, archive) = import_fixture_package(&service.worker, &bytes)?;
     let manifest = package.tree().manifest().clone();
     let id = manifest.id()?;
     let missing: Vec<_> = manifest
@@ -1938,10 +2727,6 @@ fn package_discovery_pins_only_the_receiver_selected_exact_archive_owner() -> Re
         }))
     })?;
     let ticket = service.open_tree(id, receiver, parent)?.ticket;
-    let archive = BlobRef {
-        id: ContentId::of(&archive_bytes),
-        size: u64::try_from(archive_bytes.len())?,
-    };
     let selected = ArchiveSelection {
         blob: archive,
         owner: test_peer(1),
@@ -2955,7 +3740,14 @@ fn saturated_cold_actions_stage_and_publish_without_releasing_parent_slots() -> 
     for with_hit in [false, true] {
         let directory = tempfile::tempdir()?;
         let limit = if with_hit { 3 } else { 2 };
-        let service = service_with_limits(directory.path(), 1024 * 1024, limit)?;
+        let service = service_with_limits(
+            directory.path(),
+            1024 * 1024,
+            SessionLimits {
+                max_sessions: limit,
+                ..test_session_limits()
+            },
+        )?;
         let origin = test_peer(3);
         let hit = if with_hit {
             Some(admit_saturated_hit(&service, origin)?)
@@ -3204,7 +3996,14 @@ fn stage_saturated_input(
 #[test]
 fn parent_termination_releases_required_delivery_even_with_live_child_reference() -> Result<()> {
     let directory = tempfile::tempdir()?;
-    let service = service_with_limits(directory.path(), 1024 * 1024, 1)?;
+    let service = service_with_limits(
+        directory.path(),
+        1024 * 1024,
+        SessionLimits {
+            max_sessions: 1,
+            ..test_session_limits()
+        },
+    )?;
     let origin = test_peer(3);
     let tree = input_tree(&[("source", b"cold")])?;
     let id = tree.id()?;
@@ -3280,7 +4079,14 @@ fn parent_termination_releases_required_delivery_even_with_live_child_reference(
 fn advisory_delivery_is_independent_of_required_staging_and_reclaimed_on_worker_loss() -> Result<()>
 {
     let directory = tempfile::tempdir()?;
-    let service = service_with_limits(directory.path(), 1024 * 1024, 2)?;
+    let service = service_with_limits(
+        directory.path(),
+        1024 * 1024,
+        SessionLimits {
+            max_sessions: 2,
+            ..test_session_limits()
+        },
+    )?;
     let origin = test_peer(3);
     let identity = crate::IncrementalIdentity {
         family: ContentId::of(b"seed family"),

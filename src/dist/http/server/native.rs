@@ -385,7 +385,7 @@ pub(super) async fn package_response(
 }
 
 pub(super) type QuotePlanner = dyn Fn(
-        crate::dist::NativeAssignment,
+        &crate::dist::NativeAssignment,
         NetworkSnapshot,
         Arc<PackageCatalog>,
         RecomputeWitness,
@@ -425,7 +425,7 @@ pub(super) fn spawn<Fut>(
         + Sync
         + 'static,
         impl Fn(
-            crate::dist::NativeAssignment,
+            &crate::dist::NativeAssignment,
             NetworkSnapshot,
             Arc<PackageCatalog>,
             RecomputeWitness,
@@ -885,7 +885,7 @@ where
                     reserve_recompute_response(
                         request,
                         Arc::clone(&recompute_sessions),
-                        metadata_limit,
+                        metadata_limit.min(SMALL_CONTROL_BODY_LIMIT),
                     )
                 },
             ),
@@ -1850,7 +1850,6 @@ async fn reserve_recompute_response(
             .context("native recompute reservation body")?;
         let (ticket, reservation): (Ticket, RecomputeReserveRequest) =
             decode_metadata(&data, limit)?;
-        sessions.check_action_origin(reservation.comparison.ticket, requester)?;
         encode(
             &sessions
                 .reserve_recompute(ticket, reservation, requester)
@@ -1898,8 +1897,9 @@ async fn quote_response(
         let prepared = sessions
             .prepare_recompute_quote(
                 ticket,
+                requester,
                 spec.action_request()?,
-                selection.outputs,
+                selection,
                 missing,
                 declared,
             )
@@ -1913,14 +1913,10 @@ async fn quote_response(
                 return encode(&RecomputeQuoteReply::Unavailable, limit);
             }
         };
-        let blobs: Vec<_> = prepared
-            .blobs
-            .iter()
-            .map(|(&id, &size)| BlobRef { id, size })
-            .collect();
-        let mut packages = sessions.placement_package_catalog(&blobs).await;
-        packages.restrict_to_trees(prepared.trees.iter().map(AsRef::as_ref));
-        let reply = tokio::task::spawn_blocking(move || {
+        let packages = sessions
+            .placement_package_catalog(&prepared.placement)
+            .await;
+        let (reply, prepared) = tokio::task::spawn_blocking(move || {
             let mut snapshot = network.snapshot();
             snapshot.interfaces = crate::dist::cluster::interface_report();
             let assignment = crate::dist::NativeAssignment {
@@ -1928,26 +1924,32 @@ async fn quote_response(
                 trace: None,
                 ticket,
                 spec,
-                input_blobs: prepared.blobs,
-                input_closure: crate::dist::NativeInputClosure::from_trees(prepared.trees),
+                input_blobs: Arc::clone(prepared.placement.blobs()),
+                input_closure: crate::dist::NativeInputClosure::from_trees(Arc::clone(
+                    prepared.placement.trees(),
+                )),
                 estimated_result_bytes: None,
                 receiver: Some((requester, receiver)),
                 delivery_profile: Some(profile),
                 recompute: None,
             };
-            quote(
-                assignment,
+            let reply = quote(
+                &assignment,
                 snapshot,
                 Arc::new(packages),
                 prepared.witness,
                 prepared.remote_fraction,
-            )
+            )?;
+            Ok::<_, anyhow::Error>((reply, prepared))
         })
         .await??;
-        encode(
-            &reply.map_or(RecomputeQuoteReply::Unavailable, RecomputeQuoteReply::Quote),
-            limit,
-        )
+        let reply = if let Some(quote) = reply {
+            let token = sessions.retain_recompute_quote(prepared, quote)?;
+            RecomputeQuoteReply::Quote { token, quote }
+        } else {
+            RecomputeQuoteReply::Unavailable
+        };
+        encode(&reply, limit)
     }
     .await;
     native_response("quote_recompute", result)
@@ -2003,15 +2005,11 @@ where
             })
             .await??;
             match prepared {
-                Ok((reservation, assignment, snapshot, trees)) => {
-                    let blobs: Vec<_> = assignment
-                        .input_blobs
-                        .iter()
-                        .map(|(&id, &size)| BlobRef { id, size })
-                        .collect();
-                    let mut packages = placement_sessions.placement_package_catalog(&blobs).await;
+                Ok((reservation, assignment, snapshot)) => {
+                    let packages = placement_sessions
+                        .placement_package_catalog(reservation.placement_inputs())
+                        .await;
                     drop(placement_sessions);
-                    packages.restrict_to_trees(trees.iter().map(AsRef::as_ref));
                     let reply = allocate(assignment, snapshot, Arc::new(packages)).await;
                     tokio::task::spawn_blocking(move || reservation.finish(reply?)).await?
                 }
@@ -2038,7 +2036,6 @@ type PreparedSchedule = (
     ScheduleReservation,
     crate::dist::NativeAssignment,
     NetworkSnapshot,
-    Vec<Arc<BTreeMap<crate::build_runtime::ContentId, u64>>>,
 );
 
 fn prepare_schedule(
@@ -2058,7 +2055,7 @@ fn prepare_schedule(
     let request = spec.action_request()?;
     let selection = crate::build_runtime::wire::DeliverySelection::new(&spec, selected)?;
     let profile = selection.profile;
-    let mut reservation = {
+    let reservation = {
         let prepared = sessions.prepare_schedule(ticket, &request, requester, selection)?;
         match prepared {
             SchedulePreparation::Replay(reply) => return Ok(Err(reply)),
@@ -2066,7 +2063,7 @@ fn prepare_schedule(
         }
     };
     let recompute = reservation.recompute_constraint();
-    let (inputs, trees) = reservation.placement_inputs();
+    let placement = Arc::clone(reservation.placement_inputs());
     let mut snapshot = network.snapshot();
     snapshot.interfaces = crate::dist::cluster::interface_report();
     Ok(Ok((
@@ -2076,15 +2073,16 @@ fn prepare_schedule(
             trace,
             ticket,
             spec,
-            input_blobs: inputs,
-            input_closure: crate::dist::NativeInputClosure::from_trees(trees.clone()),
+            input_blobs: Arc::clone(placement.blobs()),
+            input_closure: crate::dist::NativeInputClosure::from_trees(Arc::clone(
+                placement.trees(),
+            )),
             estimated_result_bytes: None,
             receiver: Some((requester, receiver)),
             delivery_profile: Some(profile),
             recompute,
         },
         snapshot,
-        trees,
     )))
 }
 

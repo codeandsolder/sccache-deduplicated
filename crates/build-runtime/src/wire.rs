@@ -688,8 +688,14 @@ pub struct RecomputeQuote {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RecomputeQuoteReply {
-    Quote(RecomputeQuote),
-    MissingInputs { trees: BTreeSet<TreeId> },
+    Quote {
+        /// Single-use preparation capability belonging to the original hit.
+        token: Ticket,
+        quote: RecomputeQuote,
+    },
+    MissingInputs {
+        trees: BTreeSet<TreeId>,
+    },
     Unavailable,
 }
 
@@ -697,7 +703,8 @@ pub enum RecomputeQuoteReply {
 /// forecast cost to strictly less than its estimated delivery cost.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecomputeReserveRequest {
-    pub comparison: RecomputeQuoteRequest,
+    pub hit: Ticket,
+    pub token: Ticket,
     pub quote: RecomputeQuote,
     pub max_cost: std::time::Duration,
     pub trace: Option<TraceContext>,
@@ -706,7 +713,6 @@ pub struct RecomputeReserveRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RecomputeReserveReply {
     Reserved(Ticket),
-    MissingInputs { trees: BTreeSet<TreeId> },
     Unavailable,
 }
 
