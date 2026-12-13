@@ -6378,6 +6378,7 @@ fn runtime_refinement_releases_removed_tree_authority() -> Result<()> {
             existing_paths: BTreeMap::new(),
         };
         let command = CommandSpec {
+            address_space: crate::AddressSpaceLayout::Inherited,
             argv0: None,
             executable: BuildPath::new(b"/cc".to_vec())?,
             arguments: request.arguments.clone(),
@@ -6948,6 +6949,7 @@ fn dependency_publication(observed: bool, add_tree: bool) -> Result<()> {
         root: root.clone(),
         outputs: link_outputs.clone(),
         decision: DependencyDecision::Link(Box::new(CommandSpec {
+            address_space: crate::AddressSpaceLayout::Inherited,
             argv0: None,
             executable: BuildPath::new(b"/cc".to_vec())?,
             arguments: request.arguments,

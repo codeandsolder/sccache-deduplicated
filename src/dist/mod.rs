@@ -808,6 +808,8 @@ pub struct SchedulerStatusResult {
     pub in_progress: usize,
     pub max_jobs: usize,
     pub available_jobs: usize,
+    pub nonrandomized_address_space_platforms:
+        std::collections::BTreeSet<crate::build_runtime::ContentId>,
 }
 
 /// Authenticated process identity and minimum compute registration state.
@@ -1076,8 +1078,25 @@ pub enum NativeLifecycleEvent<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerCapabilities {
     pub native_platform: Option<crate::build_runtime::ContentId>,
+    pub nonrandomized_address_space: bool,
     /// A native store is required for every admitted worker, including storage-only peers.
     pub native_placement: NativePlacement,
+}
+
+#[cfg(feature = "dist-server")]
+impl WorkerCapabilities {
+    /// An execution capability is a property of the actual worker, not
+    /// something the submitting compiler or an input tree can promise.
+    #[must_use = "the scheduler must select a worker able to realize the command"]
+    pub fn supports_command(
+        &self,
+        platform: crate::build_runtime::ContentId,
+        address_space: crate::build_runtime::AddressSpaceLayout,
+    ) -> bool {
+        self.native_platform == Some(platform)
+            && (address_space == crate::build_runtime::AddressSpaceLayout::Inherited
+                || self.nonrandomized_address_space)
+    }
 }
 
 #[cfg(feature = "dist-server")]

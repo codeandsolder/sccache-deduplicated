@@ -1461,6 +1461,7 @@ fn generate_native_command(context: CCompileContext<'_>) -> Result<crate::compil
         );
 
         Some(crate::compiler::NativeCommand {
+            address_space: crate::build_runtime::AddressSpaceLayout::Inherited,
             argv0: None,
             executable: path_transformer.as_dist(executable)?,
             arguments,

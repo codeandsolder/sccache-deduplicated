@@ -157,8 +157,8 @@ mod spec;
 pub use recipe::{PreparedComposition, PreparedNamespace, PreparedPathLookup};
 pub use recipe::{TreeLayer, TreeLayerKind, TreeRecipe};
 pub use spec::{
-    BuildPath, CommandInput, CommandSpec, CompilerResultIdentity, ExecutionRoot, ExecutionSpec,
-    OutputSpec, SourceDriver,
+    AddressSpaceLayout, BuildPath, CommandInput, CommandSpec, CompilerResultIdentity,
+    ExecutionRoot, ExecutionSpec, OutputSpec, SourceDriver,
 };
 mod tree;
 pub mod wire;

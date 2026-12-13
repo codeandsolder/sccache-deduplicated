@@ -383,6 +383,22 @@ pub(super) fn split_dwarf_identity(args: &ParsedArguments) -> Option<ContentId> 
     Some(digest.finish())
 }
 
+/// GCC's memory-image PCH serializer benefits from a nonrandomized
+/// process layout even if its source coordinates cannot be relocated.
+pub(super) fn gcc_pch_layout_eligible(kind: CCompilerKind, args: &ParsedArguments) -> bool {
+    kind == CCompilerKind::Gcc
+        && args.language.is_c_like_header()
+        && !args.profile_generate
+        && !super::canonical_native::observes_invocation(args)
+        && args.outputs.keys().all(|name| matches!(*name, "obj" | "d"))
+        && !args.common_args.iter().any(|arg| {
+            matches!(
+                arg.as_encoded_bytes(),
+                b"-fno-random-seed" | b"-frandom-seed" | b"-frandom-seed=0"
+            )
+        })
+}
+
 fn random_seed_option(argument: &OsStr) -> bool {
     let bytes = argument.as_encoded_bytes();
     bytes.starts_with(b"-frandom-seed=") || matches!(bytes, b"-frandom-seed" | b"-fno-random-seed")
@@ -412,17 +428,18 @@ pub(super) fn implicit_gcc_seed(input: SeedInput<'_>) -> Option<OsString> {
         preprocessed,
     } = input;
     if kind != CCompilerKind::Gcc
-        || !matches!(
-            args.language,
-            Language::C
-                | Language::Cxx
-                | Language::ObjectiveC
-                | Language::ObjectiveCxx
-                | Language::CPreprocessed
-                | Language::CxxPreprocessed
-                | Language::ObjectiveCPreprocessed
-                | Language::ObjectiveCxxPreprocessed
-        )
+        || !(args.language.is_c_like_header()
+            || matches!(
+                args.language,
+                Language::C
+                    | Language::Cxx
+                    | Language::ObjectiveC
+                    | Language::ObjectiveCxx
+                    | Language::CPreprocessed
+                    | Language::CxxPreprocessed
+                    | Language::ObjectiveCPreprocessed
+                    | Language::ObjectiveCxxPreprocessed
+            ))
         || super::canonical_native::observes_invocation(args)
         || args
             .common_args

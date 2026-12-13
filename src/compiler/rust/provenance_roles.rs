@@ -98,6 +98,7 @@ mod tests {
             },
             mounts: BTreeMap::new(),
             command: CommandSpec {
+                address_space: crate::build_runtime::AddressSpaceLayout::Inherited,
                 argv0: None,
                 executable: BuildPath::new(b"/rust/bin/rustc".to_vec())?,
                 cwd: BuildPath::new(b"/build".to_vec())?,

@@ -1504,6 +1504,7 @@ where
             arguments.extend(["--".into(), input]);
         }
         Some(crate::compiler::NativeCommand {
+            address_space: crate::build_runtime::AddressSpaceLayout::Inherited,
             argv0: super::invocation_argv0(executable.as_os_str()),
             executable: path_transformer.as_dist(executable)?,
             arguments,

@@ -1061,6 +1061,7 @@ mod tests {
             Box::new(TestJobAuthorizer),
             dist::WorkerCapabilities {
                 native_platform: Some(sccache::build_runtime::ContentId::of(b"test")),
+                nonrandomized_address_space: false,
                 native_placement: fixture_compute_placement(),
             },
         )?;
@@ -1192,6 +1193,7 @@ mod tests {
             Box::new(TestJobAuthorizer),
             dist::WorkerCapabilities {
                 native_platform: Some(sccache::build_runtime::ContentId::of(b"test")),
+                nonrandomized_address_space: false,
                 native_placement: placement,
             },
         )?;

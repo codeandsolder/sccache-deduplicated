@@ -257,11 +257,11 @@ printf '%s' '{"linker-flavor":"gnu-lld","os":"linux","arch":"x86_64"}'
 }
 
 #[derive(Clone)]
-pub(super) struct CompoundReplay {
+pub(super) struct DirectDriverReplay {
     pub inputs: MappedTree,
     pub arguments: Vec<OsString>,
     pub environment: BTreeMap<OsString, OsString>,
-    pub verified: (TreeId, TreeId),
+    pub verified: Option<(TreeId, TreeId)>,
 }
 
 pub(super) struct DirectDriverPlan {
@@ -272,7 +272,7 @@ pub(super) struct DirectDriverPlan {
     pub links: bool,
     pub relative_root: Option<PathBuf>,
     pub independent_output_arguments: Option<Vec<OsString>>,
-    pub compound_replay: Option<CompoundReplay>,
+    pub coordinate_replay: Option<DirectDriverReplay>,
     projected_arguments: Option<Vec<OsString>>,
     metadata_projection: bool,
     archive_projection: Option<BTreeSet<TreePath>>,
@@ -315,6 +315,7 @@ impl CapturedInputs {
     ) -> Result<crate::build_runtime::CommandSpec> {
         use std::os::unix::ffi::OsStrExt;
         Ok(crate::build_runtime::CommandSpec {
+            address_space: crate::build_runtime::AddressSpaceLayout::Inherited,
             argv0: None,
             executable: self.executable.clone(),
             arguments: capture
@@ -904,7 +905,7 @@ impl LinkInputs {
             debug!("relative link candidate selected different input closure");
             return Ok(None);
         }
-        let plan = self.prepare_mappings(
+        let mut plan = self.prepare_mappings(
             candidate_driver,
             candidate,
             &BTreeSet::new(),
@@ -912,6 +913,9 @@ impl LinkInputs {
             Some(native),
             ProjectionRequest::default(),
         )?;
+        if let Some(replay) = &mut plan.coordinate_replay {
+            replay.arguments.clone_from(&capture.arguments);
+        }
         Ok(plan.relative_root.is_some().then_some(plan))
     }
 
@@ -1516,8 +1520,6 @@ impl LinkInputs {
         let mut inputs = self.package_builder();
         if compound.is_some() {
             inputs.add_dir(&capture.cwd)?;
-        } else if let Some(root) = &relative_root {
-            inputs.add_root_mapping(root.clone(), PathBuf::from(relocation::LOGICAL_ROOT));
         }
         let archive_sources = self.projected_archive_sources(
             &driver,
@@ -1538,7 +1540,7 @@ impl LinkInputs {
             .as_ref()
             .map(|sources| inputs.selected_native_files(sources))
             .transpose()?;
-        let (inputs, compound_replay, projected_arguments) = finish_compound_mapping(
+        let (inputs, coordinate_replay, projected_arguments) = finish_driver_mapping(
             inputs,
             compound,
             &mut relative_root,
@@ -1550,7 +1552,7 @@ impl LinkInputs {
         Ok(DirectDriverPlan {
             tools,
             inputs,
-            compound_replay,
+            coordinate_replay,
             projected_arguments,
             outputs: combined_driver_outputs(
                 driver.compilation.auxiliary,
@@ -1613,7 +1615,7 @@ fn observe_compound_source(
     }
 }
 
-fn finish_compound_mapping(
+fn finish_driver_mapping(
     inputs: pkg::ToolchainPackageBuilder,
     compound: Option<compile::ProjectedSource>,
     relative_root: &mut Option<PathBuf>,
@@ -1621,9 +1623,12 @@ fn finish_compound_mapping(
     tools: &pkg::NativeToolchain,
     capture: &super::link_capture::CapturedInvocation,
     environment: &mut BTreeMap<OsString, OsString>,
-) -> Result<(MappedTree, Option<CompoundReplay>, Option<Vec<OsString>>)> {
-    let (Some(projected), Some(root), Some(native)) = (compound, relative_root.as_ref(), native)
-    else {
+) -> Result<(
+    MappedTree,
+    Option<DirectDriverReplay>,
+    Option<Vec<OsString>>,
+)> {
+    let Some(root) = relative_root.as_ref() else {
         return Ok((inputs.into_native_mapping()?, None, None));
     };
     let physical = inputs.clone().into_native_mapping()?;
@@ -1631,22 +1636,37 @@ fn finish_compound_mapping(
         .with_root_mapping(root.clone(), PathBuf::from(relocation::LOGICAL_ROOT))
         .and_then(pkg::ToolchainPackageBuilder::into_native_mapping)
         .and_then(|candidate| {
-            projected
-                .verify(&candidate, tools, native)
-                .map(|verified| (candidate, verified))
+            let verified = if let Some(projected) = &compound {
+                Some(projected.verify(
+                    &candidate,
+                    tools,
+                    native.context("missing source proof context")?,
+                )?)
+            } else {
+                None
+            };
+            Ok((candidate, verified))
         });
     match candidate {
         Ok((candidate, verified)) => {
-            let replay = CompoundReplay {
+            let (arguments, original_environment) = if let Some(projected) = compound {
+                (
+                    Some(projected.arguments),
+                    std::mem::replace(environment, projected.environment),
+                )
+            } else {
+                (None, environment.clone())
+            };
+            let replay = DirectDriverReplay {
                 inputs: physical,
                 arguments: capture.arguments.clone(),
-                environment: std::mem::replace(environment, projected.environment),
+                environment: original_environment,
                 verified,
             };
-            Ok((candidate, Some(replay), Some(projected.arguments)))
+            Ok((candidate, Some(replay), arguments))
         }
         Err(error) => {
-            debug!("compound source proof rejected: {error:#}");
+            debug!("driver coordinate proof rejected: {error:#}");
             *relative_root = None;
             Ok((physical, None, None))
         }
