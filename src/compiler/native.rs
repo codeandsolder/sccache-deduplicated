@@ -4301,6 +4301,34 @@ mod tests {
         )
     }
 
+    /// Build the same cold replay record used for cache lookup, from the
+    /// final approved root and observed attempts. Intermediate attempts are
+    /// not executable against a fresh provisional namespace.
+    fn cold_fixture_runtime_replay(
+        plan: &CompilerPlan,
+        receipts: Vec<crate::build_runtime::runtime_receipt::RuntimeReceipt>,
+    ) -> Result<Box<crate::build_runtime::wire::RuntimeReplay>> {
+        use crate::build_runtime::wire::{DependencyDiscovery, DependencyRequest};
+        let discovery = DependencyDiscovery::from_execution(
+            receipts
+                .into_iter()
+                .map(|receipt| DependencyRequest::Runtime(Box::new(receipt))),
+            &plan.spec.root,
+            |id| {
+                Ok(plan
+                    .inputs
+                    .iter()
+                    .find(|tree| tree.id() == id)
+                    .context("missing retained dependency layer")?
+                    .manifest())
+            },
+        )?;
+        let DependencyDiscovery::Runtime(replay) = discovery else {
+            anyhow::bail!("missing runtime discovery");
+        };
+        Ok(replay)
+    }
+
     fn execute_cxx_cargo_plan(
         plan: &CompilerPlan,
         store: &NativeStore,
@@ -4310,7 +4338,6 @@ mod tests {
         crate::build_runtime::ActionFingerprint,
         Option<Box<crate::build_runtime::wire::RuntimeReplay>>,
     )> {
-        use crate::build_runtime::wire::{DependencyDiscovery, DependencyRequest};
         let (result, complete, replay) = if plan.spec.runtime_dependencies.observes() {
             let policy = ExecutionPolicy {
                 platform: plan.spec.platform,
@@ -4321,23 +4348,7 @@ mod tests {
                 compiler_cgroup: None,
             };
             let (result, complete, receipts) = execute_observed_fixture(plan, store, &policy)?;
-            let discovery = DependencyDiscovery::from_execution(
-                receipts
-                    .into_iter()
-                    .map(|receipt| DependencyRequest::Runtime(Box::new(receipt))),
-                &complete.spec.root,
-                |id| {
-                    Ok(complete
-                        .inputs
-                        .iter()
-                        .find(|tree| tree.id() == id)
-                        .context("missing retained C++ dependency layer")?
-                        .manifest())
-                },
-            )?;
-            let DependencyDiscovery::Runtime(replay) = discovery else {
-                anyhow::bail!("missing runtime discovery");
-            };
+            let replay = cold_fixture_runtime_replay(&complete, receipts)?;
             (result, complete, Some(replay))
         } else {
             (
@@ -4932,14 +4943,14 @@ void payload(void) {
                 .windows(b"original-asm-payload".len())
                 .any(|bytes| bytes == b"original-asm-payload")
         );
+        let record = cold_fixture_runtime_replay(&verified, receipts)?;
         let replay = |mut current: CompilerPlan| -> Result<CompilerPlan> {
-            for receipt in &receipts {
-                if let DependencyDecision::Verified { evidence, .. } =
-                    runtime_dependencies::resolve(&mut current, None, receipt)?
-                {
-                    current.spec.resolve_dependencies(Some(evidence))?;
-                }
-            }
+            let DependencyDecision::Verified { evidence, .. } =
+                current.replay_runtime(None, &record)?
+            else {
+                anyhow::bail!("final assembler receipt could not be replayed");
+            };
+            current.spec.resolve_dependencies(Some(evidence))?;
             Ok(current)
         };
         let key = verified.spec.action_request()?.action_fingerprint()?;
