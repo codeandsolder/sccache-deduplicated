@@ -2080,6 +2080,7 @@ impl CompilerPlan {
         &self,
         invocation: &link_capture::CapturedInvocation,
         scope: &link_capture::LinkProbeScope,
+        replay: Option<&crate::build_runtime::wire::RuntimeSeed>,
     ) -> Result<BTreeSet<PathBuf>> {
         let mut recipe = self.spec.root.recipe.clone();
         recipe.layers.retain(|layer| {
@@ -2113,7 +2114,25 @@ impl CompilerPlan {
             let admitted = if let Some(admitted) = scope.explicit_mount_contains(&path) {
                 admitted
             } else {
-                immutable.contains(&TreePath::new(path.as_bytes()[1..].to_vec())?)?
+                let relative = TreePath::new(path.as_bytes()[1..].to_vec())?;
+                // The replay starts from provisional admission, not the
+                // final attempt. A pathname retained in its approved caller
+                // seed was already admitted when the worker observed it.
+                // Requalify it through the current origin linker closure
+                // instead of treating its recorded snapshot as generated.
+                // Private generated trees never acquire caller authority
+                // from a historical seed.
+                let retained = replay.is_some_and(|seed| {
+                    (seed.content.contains(&relative) || seed.membership.contains(&relative))
+                        && !self.spec.working_inputs.iter().any(|root| {
+                            relative == *root
+                                || relative
+                                    .as_bytes()
+                                    .strip_prefix(root.as_bytes())
+                                    .is_some_and(|suffix| suffix.starts_with(b"/"))
+                        })
+                });
+                retained || immutable.contains(&relative)?
             };
             if !admitted {
                 generated.extend([operand.clone(), resolved.clone()]);
@@ -2482,7 +2501,7 @@ impl CompilerPlan {
         pending: &mut Option<PendingLiveLink>,
     ) -> Result<crate::build_runtime::wire::DependencyDecision> {
         use crate::build_runtime::wire::DependencyDecision;
-        match self.resolve_live_link(native, &request, Arc::clone(&scope)) {
+        match self.resolve_live_link(native, &request, Arc::clone(&scope), None) {
             Ok(command) => Ok(DependencyDecision::Link(Box::new(command))),
             Err(error) => {
                 let Some(need) = error.downcast_ref::<link_capture::NeedLinkProbe>() else {
@@ -2508,6 +2527,7 @@ impl CompilerPlan {
         native: &NativePreparation,
         request: &crate::build_runtime::wire::LinkRequest,
         scope: Arc<link_capture::LinkProbeScope>,
+        replay: Option<&crate::build_runtime::wire::RuntimeSeed>,
     ) -> Result<CommandSpec> {
         let inputs = Arc::clone(
             self.live_link_inputs
@@ -2515,7 +2535,7 @@ impl CompilerPlan {
                 .context("missing live linker inputs")?,
         );
         let mut capture = link_capture::CapturedInvocation::from_request(request)?;
-        let generated = self.generated_paths(&capture, &scope)?;
+        let generated = self.generated_paths(&capture, &scope, replay)?;
         capture.configure_live_scope(generated.clone(), scope)?;
         let mut prepared = inputs.prepare_captured(
             &capture,
@@ -2692,6 +2712,7 @@ impl CompilerPlan {
                 native.context("missing linker preparation for replay")?,
                 request,
                 Arc::new(link_capture::LinkProbeScope::new(self)?),
+                Some(&replay.seed),
             )?;
         }
         runtime_dependencies::restore_seed(self, native, &replay.seed)?;
