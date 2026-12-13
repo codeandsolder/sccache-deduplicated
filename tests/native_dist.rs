@@ -6911,15 +6911,33 @@ fn native_staged_gcc_module_coordinates() -> Result<()> {
 }
 
 fn native_gcc_module_coordinates(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
-    let compiler = Path::new("/usr/bin/g++");
-    let help = Command::new(compiler).arg("--help=c++").output()?;
+    let help = Command::new("/usr/bin/g++").arg("--help=c++").output()?;
     let structured = memchr::memmem::find(&help.stdout, b"-fdeps-format=").is_some();
     for custom_mapper in [false, true] {
         let root = fixture
             .cwd
             .join(if custom_mapper { "mapped" } else { "builtin" });
         let roots = [root.join("first"), root.join("other/deep/second")];
-        for root in &roots {
+        let chain = GccModuleChain {
+            custom_mapper,
+            structured,
+        };
+        chain.setup(&roots)?;
+        let keys = chain.verify_reuse(fixture, &roots)?;
+        chain.verify_dependencies(&roots[1])?;
+        chain.verify_mutation(fixture, &roots, &keys)?;
+    }
+    native_gcc_module_literal_coordinates(fixture)
+}
+
+struct GccModuleChain {
+    custom_mapper: bool,
+    structured: bool,
+}
+
+impl GccModuleChain {
+    fn setup(&self, roots: &[PathBuf; 2]) -> Result<()> {
+        for root in roots {
             fs::create_dir_all(root.join("src"))?;
             fs::create_dir_all(root.join("build"))?;
             fs::write(root.join("src/value.h"), "#define VALUE 42\n")?;
@@ -6939,161 +6957,180 @@ fn native_gcc_module_coordinates(fixture: &DirectCompilerFixture<'_>) -> Result<
                 root.join("src/main.cpp"),
                 "import math;\nextern \"C\" int puts(const char *);\nint main(){puts(name());puts(builtin_name());return result();}\n",
             )?;
-            if custom_mapper {
+            if self.custom_mapper {
                 fs::write(
                     root.join("mapper"),
                     "$root ../cache dir\nbase base.gcm\nmath:part part file.gcm\nmath main.gcm\nunused missing.gcm\n",
                 )?;
             }
         }
-        let cmi = |root: &Path, unit: &str| {
-            root.join(match (custom_mapper, unit) {
-                (true, "base") => "cache dir/base.gcm",
-                (true, "part") => "cache dir/part file.gcm",
-                (true, _) => "cache dir/main.gcm",
-                (false, "base") => "build/gcm.cache/base.gcm",
-                (false, "part") => "build/gcm.cache/math-part.gcm",
-                (false, _) => "build/gcm.cache/math.gcm",
-            })
-        };
-        let compile = |root: &Path, unit: &str, refresh: bool| -> Result<_> {
-            let input = format!("../src/{unit}.cpp");
-            let object = format!("{unit}.o");
-            let dependency = format!("{unit}.d");
-            let json = format!("-fdeps-file={unit}.json");
-            let target = format!("-fdeps-target={unit}.o");
-            let mut args = vec![
-                "-std=c++20",
-                "-fmodules-ts",
-                "-O2",
-                "-g",
-                "-c",
-                &input,
-                "-o",
-                &object,
-                "-MD",
-                "-MF",
-                &dependency,
-            ];
-            if custom_mapper && unit != "main" {
-                args.push("-fmodule-mapper=../mapper");
+        Ok(())
+    }
+
+    fn cmi(&self, root: &Path, unit: &str) -> PathBuf {
+        root.join(match (self.custom_mapper, unit) {
+            (true, "base") => "cache dir/base.gcm",
+            (true, "part") => "cache dir/part file.gcm",
+            (true, _) => "cache dir/main.gcm",
+            (false, "base") => "build/gcm.cache/base.gcm",
+            (false, "part") => "build/gcm.cache/math-part.gcm",
+            (false, _) => "build/gcm.cache/math.gcm",
+        })
+    }
+
+    fn compile(
+        &self,
+        fixture: &DirectCompilerFixture<'_>,
+        root: &Path,
+        unit: &str,
+        refresh: bool,
+    ) -> Result<std::process::Output> {
+        let input = format!("../src/{unit}.cpp");
+        let object = format!("{unit}.o");
+        let dependency = format!("{unit}.d");
+        let json = format!("-fdeps-file={unit}.json");
+        let target = format!("-fdeps-target={unit}.o");
+        let mut args = vec![
+            "-std=c++20",
+            "-fmodules-ts",
+            "-O2",
+            "-g",
+            "-c",
+            &input,
+            "-o",
+            &object,
+            "-MD",
+            "-MF",
+            &dependency,
+        ];
+        if self.custom_mapper && unit != "main" {
+            args.push("-fmodule-mapper=../mapper");
+        }
+        if self.structured && unit == "math" {
+            args.extend(["-fdeps-format=p1689r5", &json, &target]);
+        }
+        fixture.run_raw(Path::new("/usr/bin/g++"), &args, None, |command| {
+            command.current_dir(root.join("build"));
+            if self.custom_mapper && unit == "main" {
+                command.env("CXX_MODULE_MAPPER", "../mapper");
             }
-            if structured && unit == "math" {
-                args.extend(["-fdeps-format=p1689r5", &json, &target]);
+            if refresh {
+                command.env("SCCACHE_RECACHE", "1");
             }
-            fixture.run_configured(compiler, &args, None, |command| {
-                command.current_dir(root.join("build"));
-                if custom_mapper && unit == "main" {
-                    command.env("CXX_MODULE_MAPPER", "../mapper");
-                }
-                if refresh {
-                    command.env("SCCACHE_RECACHE", "1");
-                }
-            })
-        };
-        let artifacts = |root: &Path, unit: &str| -> Vec<PathBuf> {
-            let mut files = vec![
-                root.join("build").join(format!("{unit}.o")),
-                root.join("build").join(format!("{unit}.d")),
-            ];
-            if unit != "main" {
-                files.push(cmi(root, unit));
-            }
-            if structured && unit == "math" {
-                files.push(root.join("build/math.json"));
-            }
-            files
-        };
+        })
+    }
+
+    fn artifacts(&self, root: &Path, unit: &str) -> Vec<PathBuf> {
+        let mut files = vec![
+            root.join("build").join(format!("{unit}.o")),
+            root.join("build").join(format!("{unit}.d")),
+        ];
+        if unit != "main" {
+            files.push(self.cmi(root, unit));
+        }
+        if self.structured && unit == "math" {
+            files.push(root.join("build/math.json"));
+        }
+        files
+    }
+
+    fn verify_reuse(
+        &self,
+        fixture: &DirectCompilerFixture<'_>,
+        roots: &[PathBuf; 2],
+    ) -> Result<BTreeMap<&'static str, String>> {
         let mut keys = BTreeMap::new();
         for unit in ["base", "part", "math", "main"] {
-            let (key, origin) = action_report(&compile(&roots[0], unit, false)?)?;
+            let (key, origin) = action_report(&self.compile(fixture, &roots[0], unit, false)?)?;
             assert_eq!(origin, "worker");
-            let bytes = artifacts(&roots[0], unit)
+            let bytes = self
+                .artifacts(&roots[0], unit)
                 .iter()
                 .map(fs::read)
                 .collect::<std::io::Result<Vec<_>>>()?;
             for refresh in [false, true] {
                 fixture.verify_action(
-                    &compile(&roots[1], unit, refresh)?,
+                    &self.compile(fixture, &roots[1], unit, refresh)?,
                     (&key, if refresh { "worker" } else { "hit" }),
                 )?;
-                for (file, expected) in artifacts(&roots[1], unit).iter().zip(&bytes) {
+                for (file, expected) in self.artifacts(&roots[1], unit).iter().zip(&bytes) {
                     assert_eq!(&fs::read(file)?, expected, "{}", file.display());
                 }
             }
             keys.insert(unit, key);
         }
-        let deps = fs::read_to_string(roots[1].join("build/part.d"))?;
+        Ok(keys)
+    }
+
+    fn verify_dependencies(&self, root: &Path) -> Result<()> {
+        let deps = fs::read_to_string(root.join("build/part.d"))?;
         assert!(
             deps.contains("../src/part.cpp") && deps.contains("base.gcm"),
             "{deps}"
         );
-        assert!(fs::read_to_string(roots[1].join("build/base.d"))?.contains("../src/value.h"));
-        if custom_mapper {
+        assert!(fs::read_to_string(root.join("build/base.d"))?.contains("../src/value.h"));
+        if self.custom_mapper {
             assert!(deps.contains("../cache\\ dir/part\\ file.gcm"), "{deps}");
         } else {
             assert!(deps.contains("gcm.cache/math-part.gcm"), "{deps}");
         }
-        if structured {
+        if self.structured {
             let json: serde_json::Value =
-                serde_json::from_slice(&fs::read(roots[1].join("build/math.json"))?)?;
+                serde_json::from_slice(&fs::read(root.join("build/math.json"))?)?;
             assert_eq!(json["rules"][0]["provides"][0]["logical-name"], "math");
         }
 
-        let link = |expected| -> Result<()> {
-            let cwd = roots[1].join("build");
-            fixture.run_configured(
-                compiler,
-                &["base.o", "part.o", "math.o", "main.o", "-o", "program"],
-                None,
-                |command| {
-                    command.current_dir(&cwd);
-                },
-            )?;
-            let result = Command::new(cwd.join("program")).output()?;
-            assert_eq!(result.status.code(), Some(expected));
-            assert_eq!(result.stdout, b"../src/part.cpp\n../src/part.cpp\n");
-            Ok(())
-        };
-        link(42)?;
+        Ok(())
+    }
+
+    fn link(fixture: &DirectCompilerFixture<'_>, root: &Path, expected: i32) -> Result<()> {
+        let cwd = root.join("build");
+        fixture.run_configured(
+            Path::new("/usr/bin/g++"),
+            &["base.o", "part.o", "math.o", "main.o", "-o", "program"],
+            None,
+            |command| {
+                command.current_dir(&cwd);
+            },
+        )?;
+        let result = Command::new(cwd.join("program")).output()?;
+        assert_eq!(result.status.code(), Some(expected));
+        assert_eq!(result.stdout, b"../src/part.cpp\n../src/part.cpp\n");
+        Ok(())
+    }
+
+    fn verify_mutation(
+        &self,
+        fixture: &DirectCompilerFixture<'_>,
+        roots: &[PathBuf; 2],
+        keys: &BTreeMap<&str, String>,
+    ) -> Result<()> {
+        Self::link(fixture, &roots[1], 42)?;
         fs::remove_dir_all(&roots[0])?;
         fs::write(roots[1].join("src/value.h"), "#define VALUE 43\n")?;
         for unit in ["base", "part", "math", "main"] {
             assert_ne!(
-                action_report(&compile(&roots[1], unit, false)?)?.0,
+                action_report(&self.compile(fixture, &roots[1], unit, false)?)?.0,
                 keys[unit]
             );
         }
-        link(43)?;
+        Self::link(fixture, &roots[1], 43)?;
         fs::remove_file(roots[1].join("src/base.cpp"))?;
         fs::remove_file(roots[1].join("src/part.cpp"))?;
         fs::remove_file(roots[1].join("src/math.cpp"))?;
-        let (key, origin) = action_report(&compile(&roots[1], "main", false)?)?;
+        let (key, origin) = action_report(&self.compile(fixture, &roots[1], "main", false)?)?;
         assert_eq!(origin, "hit");
         assert_ne!(key, keys["main"]);
 
         // The partition is embedded in the facade, but the distinct base
         // module remains an external transitive import. Its absence must
         // invalidate a previously successful consumer action.
-        fs::remove_file(cmi(&roots[1], "base"))?;
-        let mut args = vec![
-            "-std=c++20",
-            "-fmodules-ts",
-            "-c",
-            "../src/main.cpp",
-            "-o",
-            "main.o",
-        ];
-        if custom_mapper {
-            args.push("-fmodule-mapper=../mapper");
-        }
-        let result = fixture.run_raw(compiler, &args, None, |command| {
-            command.current_dir(roots[1].join("build"));
-        })?;
+        fs::remove_file(self.cmi(&roots[1], "base"))?;
+        let result = self.compile(fixture, &roots[1], "main", false)?;
         assert!(!result.status.success());
         assert!(String::from_utf8_lossy(&result.stderr).contains("base"));
+        Ok(())
     }
-    native_gcc_module_literal_coordinates(fixture)
 }
 
 fn native_gcc_module_literal_coordinates(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
