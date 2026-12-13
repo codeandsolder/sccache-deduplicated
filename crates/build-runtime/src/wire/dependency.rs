@@ -1158,6 +1158,7 @@ impl DependencyDiscovery {
     pub fn manifest(&self) -> Result<ResultManifest> {
         let bytes = self.encode()?;
         Ok(ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::from([(
                 DEPENDENCY_DISCOVERY_OUTPUT.into(),
                 Artifact::File {

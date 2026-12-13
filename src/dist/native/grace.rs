@@ -179,8 +179,8 @@ impl ArtifactGrace {
         check: &super::LeaseCheck<'_>,
     ) -> Result<RetainedOutput> {
         let manifest = captured
-            .successful_result()
-            .context("failed execution cannot be retained")?
+            .cacheable_result()
+            .context("non-cacheable execution cannot be retained")?
             .clone();
         let staging_store = store.clone();
         let (manifest, existing) = tokio::task::spawn_blocking(move || {
@@ -227,6 +227,7 @@ mod tests {
             size: u64::try_from(bytes.len())?,
         };
         let manifest = ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::from([("obj".into(), Artifact::File { blob, mode: None })]),
             stdout: None,
             stderr: None,

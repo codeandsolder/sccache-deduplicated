@@ -874,6 +874,7 @@ mod tests {
         let worker = worker(store.clone(), Duration::from_secs(60), Duration::ZERO)?;
         let transport: Arc<dyn OwnerLeaseTransport> = worker.clone();
         let missing = ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::from([(
                 "obj".into(),
                 Artifact::File {

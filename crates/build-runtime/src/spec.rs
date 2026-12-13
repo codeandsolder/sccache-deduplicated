@@ -1316,6 +1316,7 @@ mod tests {
     fn result_fixture() -> Result<ResultManifest> {
         let object = result_blob(b"obj")?;
         Ok(ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::from([
                 ("object".into(), result_file(object)),
                 (
@@ -1478,6 +1479,7 @@ mod tests {
             );
         }
         let result = ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::from([
                 ("object".into(), result_file(blob)),
                 (

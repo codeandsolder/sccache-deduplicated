@@ -600,6 +600,7 @@ mod tests {
             Some(IntermediateReference { session, blob })
         );
         let manifest = ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::from([("metadata".into(), receipt.artifact())]),
             stdout: None,
             stderr: None,
@@ -610,6 +611,7 @@ mod tests {
         pinned.verify()?;
         assert_eq!(fs::read(&path)?, b"leased output");
         let changed = ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::new(),
             ..manifest
         };
@@ -665,6 +667,7 @@ mod tests {
             );
         }
         let manifest = ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::from([(
                 "generated".into(),
                 Artifact::GeneratedFiles(TreeManifest {

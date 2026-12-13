@@ -1676,6 +1676,7 @@ fn failed_result_destination_does_not_retry_other_verified_owners() -> Result<()
             size: bytes.len() as u64,
         };
         let output = ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::from([(
                 "obj".into(),
                 Artifact::File {
@@ -2051,6 +2052,7 @@ fn authenticated_peer_content_reports_service_timing_without_changing_bytes() ->
             size: bytes.len() as u64,
         };
         let manifest = ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::from([(
                 "obj".into(),
                 Artifact::File {
@@ -2125,6 +2127,7 @@ fn worker_owned_publication_and_verified_client_hit_over_http() -> Result<()> {
             size: u64::try_from(bytes.len())?,
         };
         let output = ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::from([(
                 "obj".into(),
                 Artifact::File {
@@ -2170,6 +2173,7 @@ fn retained_archive_projection_delivers_verified_logical_blob_over_http() -> Res
         };
         let (ticket, _) = fixture.admit()?;
         let manifest = ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::from([(
                 "obj".into(),
                 Artifact::File {
@@ -2602,6 +2606,7 @@ fn cancellation_during_initial_admission_releases_ambiguous_owner_lease() -> Res
             size: bytes.len() as u64,
         };
         let output = ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::from([(
                 "obj".into(),
                 Artifact::File {
@@ -2678,6 +2683,7 @@ fn cancellation_during_peer_delivery_preserves_destination() -> Result<()> {
             size: bytes.len() as u64,
         };
         let output = ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::from([(
                 "obj".into(),
                 Artifact::File {
@@ -2776,6 +2782,7 @@ fn result_delivery_overlaps_independent_authenticated_peer_requests() -> Result<
             )
         });
         let output = ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::from([(
                 "obj".into(),
                 Artifact::File {
@@ -3477,6 +3484,7 @@ fn publish_append_fixture(
         size: bytes.len() as u64,
     };
     let result = ResultManifest {
+        exit_code: 0,
         outputs: BTreeMap::from([(
             "obj".into(),
             Artifact::AppendFile {
@@ -3621,6 +3629,7 @@ fn incomplete_worker_closure_cannot_commit_and_retained_results_are_direct() -> 
         blake3::Hasher::new().finalize_xof().fill(&mut bytes);
         let (object, stdout, stderr) = (blob(&bytes), blob(b"stdout"), blob(b"stderr"));
         let manifest = ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::from([(
                 "obj".into(),
                 Artifact::File {
@@ -4602,6 +4611,7 @@ fn publish_replica_fixture(
     payloads: &[(BlobRef, &[u8]); 2],
 ) -> Result<()> {
     let output = ResultManifest {
+        exit_code: 0,
         outputs: BTreeMap::from([(
             "obj".into(),
             Artifact::File {

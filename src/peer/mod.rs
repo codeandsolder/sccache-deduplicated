@@ -4129,6 +4129,7 @@ mod scheduler_tests {
             ..Default::default()
         };
         let manifest = ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::new(),
             stdout: None,
             stderr: None,
@@ -4219,6 +4220,7 @@ mod scheduler_tests {
             size: 512 << 20,
         };
         let manifest = ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::from([("obj".into(), Artifact::File { blob, mode: None })]),
             stdout: None,
             stderr: None,

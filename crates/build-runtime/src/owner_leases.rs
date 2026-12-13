@@ -871,6 +871,7 @@ mod tests {
                 }
             } else {
                 let manifest = ResultManifest {
+                    exit_code: 0,
                     outputs: BTreeMap::from([("tree".into(), crate::Artifact::Tree(manifest))]),
                     stdout: None,
                     stderr: None,
