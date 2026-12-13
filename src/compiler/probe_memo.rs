@@ -261,7 +261,7 @@ enum Record {
 enum RecordUpdate {
     Keep,
     Discard,
-    Publish(Record),
+    Publish(Box<Record>),
 }
 
 impl Record {
@@ -291,7 +291,7 @@ impl Record {
             _ if output.status.success() => Self::CaptureSince(SystemTime::now()),
             _ => return Ok(RecordUpdate::Discard),
         };
-        Ok(RecordUpdate::Publish(record))
+        Ok(RecordUpdate::Publish(Box::new(record)))
     }
 }
 
@@ -446,7 +446,7 @@ impl ProbeMemo {
                 let (output, _) = invocation.execute(DiscoveryMode::CaptureOnly, control)?;
                 control.check()?;
                 let update = if output.status.code().is_some() {
-                    RecordUpdate::Publish(Record::Immutable(CapturedOutput::new(&output)))
+                    RecordUpdate::Publish(Box::new(Record::Immutable(CapturedOutput::new(&output))))
                 } else {
                     RecordUpdate::Discard
                 };
@@ -929,7 +929,7 @@ int main(int argc, char **argv) {
         else {
             anyhow::bail!("missing capture policy");
         };
-        assert!(matches!(record, Record::CaptureSince(_)));
+        assert!(matches!(*record, Record::CaptureSince(_)));
         let failed = Output {
             status: std::process::ExitStatus::from_raw(1 << 8),
             ..output
