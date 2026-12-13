@@ -4888,6 +4888,36 @@ fn cargo_leased_intermediates_recreate_target(service: &LocalService, root: &Pat
     Ok(())
 }
 
+/// Run the actual producer/consumer graph without the unrelated mixed-graph tests.
+#[test]
+#[ignore = "requires Linux FUSE, stock Cargo and an isolated distributed test fleet"]
+fn cargo_fresh_producer_chain_reuses_verified_outputs() -> Result<()> {
+    for parent in [Path::new("/tmp"), Path::new("/dev/shm")] {
+        if !parent.is_dir() {
+            continue;
+        }
+        let temp = tempfile::Builder::new()
+            .prefix("native-fresh-chain-")
+            .tempdir_in(parent)?;
+        let root = temp.path().canonicalize()?;
+        let fleet = Fleet::start_warm(&root, 120)?;
+        let provenance = root.join("provenance");
+        let mut service =
+            cargo_fixture_service(&root, &fleet, Some(provenance), ConnectionLimits::default())?;
+        fs::write(root.join("direct.toml"), "client_side_mode = false\n")?;
+        let start = Instant::now();
+        cargo_leased_intermediates_recreate_target(&service, &root)?;
+        eprintln!(
+            "{}: cold and warm producer/consumer builds took {:?}",
+            parent.display(),
+            start.elapsed()
+        );
+        service.stop()?;
+        fleet.finish()?;
+    }
+    Ok(())
+}
+
 /// Retained results must survive both an idle owner connection and the
 /// completion of an independent concurrent Cargo invocation.
 #[test]
