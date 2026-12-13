@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, ensure};
 
 use crate::{
-    ContentId, NativeStore, PackagePolicy, UploadReservation,
+    ContentId, NativeStore, PackagePolicy, PackageReceipt, UploadReservation,
     store::TreePin,
     wire::{LeaseRenewal, OwnerLeaseReply, OwnerLeaseRequest, OwnerObject, OwnerObjectId, Ticket},
 };
@@ -26,19 +26,12 @@ mod projection;
 
 enum ObjectPins {
     Blobs(UploadReservation),
-    Package { _pin: TreePin },
-}
-
-impl ObjectPins {
-    fn compact(&mut self, covered: Option<&BTreeMap<ContentId, u64>>) -> Result<()> {
-        if let Self::Blobs(pins) = self {
-            if let Some(covered) = covered {
-                pins.discard_covered_pins(covered)?;
-            }
-            pins.compact_owner_pins()?;
-        }
-        Ok(())
-    }
+    // The entire closure is already retained by other objects in this group.
+    Covered,
+    Package {
+        receipt: PackageReceipt,
+        _pin: TreePin,
+    },
 }
 
 struct Group {
@@ -57,7 +50,7 @@ impl Group {
             .values()
             .filter_map(|pins| match pins {
                 ObjectPins::Blobs(pins) => Some(pins.owner_pin_capacity()),
-                ObjectPins::Package { .. } => None,
+                ObjectPins::Covered | ObjectPins::Package { .. } => None,
             })
             .fold((0, 0), |(len, capacity), (next_len, next_capacity)| {
                 (len + next_len, capacity + next_capacity)
@@ -124,6 +117,9 @@ pub struct OwnerLeases {
     package_policy: Option<PackagePolicy>,
     replica_retention: bool,
     state: Mutex<State>,
+    // Bounded single-flight stripes: only acquisitions of the same ticket
+    // must serialize. Release/reap can still remove a group during CAS I/O.
+    acquisition_gates: [Mutex<()>; 256],
     #[cfg(feature = "archive")]
     projection_memo: projection::ProjectionMemo,
 }
@@ -145,6 +141,7 @@ impl OwnerLeases {
             package_policy: None,
             replica_retention: false,
             state: Mutex::default(),
+            acquisition_gates: std::array::from_fn(|_| Mutex::new(())),
             #[cfg(feature = "archive")]
             projection_memo: projection::ProjectionMemo::new(max_metadata_bytes / 4),
         })
@@ -232,33 +229,6 @@ impl OwnerLeases {
         }
     }
 
-    fn can_acquire(
-        &self,
-        ticket: Ticket,
-        create: bool,
-        id: OwnerObjectId,
-        blobs: &BTreeMap<ContentId, u64>,
-    ) -> Result<bool> {
-        let state = self.lock()?;
-        if let Some(group) = state.groups.get(&ticket) {
-            if group.expires <= Instant::now() {
-                return Ok(false);
-            }
-            if group.objects.contains_key(&id) {
-                ensure!(
-                    blobs
-                        .iter()
-                        .all(|(id, size)| group.blobs.get(id) == Some(size)),
-                    "inconsistent owner lease replay"
-                );
-            }
-        } else if !create {
-            return Ok(false);
-        }
-        drop(state);
-        Ok(true)
-    }
-
     /// Establish physical availability outside the lease registry lock.
     fn pin_object(
         &self,
@@ -269,30 +239,24 @@ impl OwnerLeases {
             let Some(policy) = self.package_policy else {
                 return Ok(None);
             };
-            let Some(package) = self.store.lookup_package(
-                expected.receipt.source.identity,
-                PackagePolicy {
-                    retain_original: false,
-                    ..policy
-                },
-            )?
+            let Some(pin) = self
+                .store
+                .pin_owner_package(expected.receipt, policy, blobs)?
             else {
                 return Ok(None);
             };
-            if package.receipt() != expected.receipt {
-                return Ok(None);
-            }
             Ok(Some(ObjectPins::Package {
-                _pin: package.into_owner_pin()?,
+                receipt: expected.receipt,
+                _pin: pin,
             }))
+        } else if blobs.is_empty() {
+            Ok(Some(ObjectPins::Covered))
         } else {
-            let pins = self.store.reserve_blobs(blobs)?;
+            let mut pins = self.store.reserve_blobs(blobs)?;
             if !pins.missing().is_empty() {
                 return Ok(None);
             }
-            if self.replica_retention {
-                self.store.touch_replica_retention(blobs)?;
-            }
+            pins.compact_owner_pins()?;
             Ok(Some(ObjectPins::Blobs(pins)))
         }
     }
@@ -304,12 +268,77 @@ impl OwnerLeases {
         object: &OwnerObject,
     ) -> Result<OwnerLeaseReply> {
         let (id, blobs) = object.verified()?;
-        if !self.can_acquire(ticket, create, id, &blobs)? {
-            return Ok(OwnerLeaseReply::Expired);
-        }
-        let Some(mut pins) = self.pin_object(object, &blobs)? else {
-            return Ok(OwnerLeaseReply::Unavailable);
+        let _gate = self.acquisition_gates[usize::from(ticket.0[0])]
+            .lock()
+            .map_err(|_| anyhow!("owner acquisition gate poisoned"))?;
+        let (existing, replay, difference) = {
+            let state = self.lock()?;
+            if let Some(group) = state.groups.get(&ticket) {
+                if group.expires <= Instant::now() {
+                    return Ok(OwnerLeaseReply::Expired);
+                }
+                let replay = group.objects.get(&id);
+                // Result and tree identities bind the entire manifest. A
+                // package identity binds only the upstream archive, so its
+                // independently verified receipt must also match.
+                if let Some(pins) = replay {
+                    ensure!(
+                        blobs
+                            .iter()
+                            .all(|(id, size)| group.blobs.get(id) == Some(size)),
+                        "inconsistent owner lease replay"
+                    );
+                    if let ObjectPins::Package { receipt, .. } = pins {
+                        let OwnerObject::Package(expected) = object else {
+                            unreachable!("package pin has a typed package identity");
+                        };
+                        if *receipt != expected.receipt {
+                            return Ok(OwnerLeaseReply::Unavailable);
+                        }
+                    }
+                    (true, true, None)
+                } else {
+                    let mut difference = BTreeMap::new();
+                    for (&id, &size) in &blobs {
+                        if let Some(&old) = group.blobs.get(&id) {
+                            ensure!(old == size, "inconsistent retained blob size");
+                        } else {
+                            difference.insert(id, size);
+                        }
+                    }
+                    (true, false, Some(difference))
+                }
+            } else {
+                if !create {
+                    return Ok(OwnerLeaseReply::Expired);
+                }
+                (false, false, None)
+            }
         };
+        // A live group is append-only. The acquisition gate prevents a
+        // concurrent acquisition from changing or recreating it; release
+        // and expiry may destroy it, which the commit below detects.
+        // No CAS access relies on the skipped content before that commit.
+        let pins = if replay {
+            None
+        } else {
+            self.pin_object(object, difference.as_ref().unwrap_or(&blobs))?
+        };
+        if replay || pins.is_some() {
+            match object {
+                OwnerObject::Package(expected) if replay => {
+                    // Initial verified package lookup credits its tree.
+                    self.store
+                        .record_owner_usage(OwnerObjectId::Tree(expected.receipt.tree))?;
+                }
+                OwnerObject::Package(_) => {}
+                _ if self.replica_retention => {
+                    // Credit the complete replica closure, not just its delta.
+                    self.store.touch_replica_retention(&blobs)?;
+                }
+                _ => {}
+            }
+        }
         let mut state = self.lock()?;
         let State {
             groups,
@@ -317,10 +346,26 @@ impl OwnerLeases {
             bytes,
             ..
         } = &mut *state;
+        // A missing formerly live group must not be recreated even for
+        // create=true: its skipped pins may have been released and collected.
+        if existing
+            && !groups
+                .get(&ticket)
+                .is_some_and(|group| group.expires > Instant::now())
+        {
+            return Ok(OwnerLeaseReply::Expired);
+        }
+        if replay {
+            let group = groups
+                .get_mut(&ticket)
+                .context("missing replay owner group")?;
+            State::touch(expirations, ticket, group, self.deadline()?);
+            return Ok(OwnerLeaseReply::Acquired(self.renewal()));
+        }
+        if pins.is_none() {
+            return Ok(OwnerLeaseReply::Unavailable);
+        }
         if let std::collections::btree_map::Entry::Vacant(slot) = groups.entry(ticket) {
-            if !create {
-                return Ok(OwnerLeaseReply::Expired);
-            }
             let charge = blobs
                 .len()
                 .checked_mul(BLOB_BYTES)
@@ -330,10 +375,9 @@ impl OwnerLeases {
                 return Ok(OwnerLeaseReply::Capacity);
             }
             let expires = self.deadline()?;
-            pins.compact(None)?;
             slot.insert(Group {
                 expires,
-                objects: BTreeMap::from([(id, pins)]),
+                objects: BTreeMap::from([(id, pins.context("missing owner reservation")?)]),
                 blobs,
                 bytes: charge,
                 #[cfg(feature = "archive")]
@@ -344,28 +388,11 @@ impl OwnerLeases {
             drop(state);
             return Ok(self.acquired(id));
         }
-        let Some(group) = groups
+        let group = groups
             .get_mut(&ticket)
-            .filter(|group| group.expires > Instant::now())
-        else {
-            return Ok(OwnerLeaseReply::Expired);
-        };
-        if group.objects.contains_key(&id) {
-            State::touch(expirations, ticket, group, self.deadline()?);
-            drop(state);
-            drop(pins);
-            return Ok(OwnerLeaseReply::Acquired(self.renewal()));
-        }
-        ensure!(
-            blobs
-                .iter()
-                .all(|(id, size)| group.blobs.get(id).is_none_or(|old| old == size)),
-            "inconsistent retained blob size"
-        );
-        let new_blobs = blobs
-            .keys()
-            .filter(|id| !group.blobs.contains_key(id))
-            .count();
+            .context("missing existing owner group")?;
+        let difference = difference.context("missing existing owner difference")?;
+        let new_blobs = difference.len();
         let charge = new_blobs
             .checked_mul(BLOB_BYTES)
             .and_then(|bytes| bytes.checked_add(OBJECT_BYTES))
@@ -374,8 +401,8 @@ impl OwnerLeases {
             return Ok(OwnerLeaseReply::Capacity);
         }
         let deadline = self.deadline()?;
-        pins.compact(Some(&group.blobs))?;
-        group.blobs.extend(blobs);
+        let pins = pins.context("missing owner reservation")?;
+        group.blobs.extend(difference);
         group.objects.insert(id, pins);
         group.bytes += charge;
         *bytes += charge;
@@ -398,11 +425,11 @@ impl OwnerLeases {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::owner_test_support::publish;
     use crate::{
         ActionFingerprint, Eviction, ResultManifest, TreeEntry, TreeId, TreeManifest, TreeMetadata,
         TreePath, TreeTimestamp,
     };
+    use crate::{owner_test_support::publish, store::reservation_observation::Work};
     use std::{io::Read, sync::Arc};
 
     fn acquire(
@@ -485,10 +512,23 @@ mod tests {
         let leases = OwnerLeases::new(store.clone(), Duration::from_secs(60), limit)?;
         let group = Ticket(rand::random());
         for (index, manifest) in [&original, &alias, &original].into_iter().enumerate() {
+            store.take_reservation_work();
             assert!(matches!(
                 acquire(&leases, group, index == 0, manifest)?,
                 OwnerLeaseReply::Acquired(_)
             ));
+            assert_eq!(
+                store.take_reservation_work(),
+                if index == 0 {
+                    Work {
+                        calls: 1,
+                        probes: 1,
+                        pins: 1,
+                    }
+                } else {
+                    Work::default()
+                }
+            );
         }
         assert_eq!(
             acquire(&leases, group, false, &distinct)?,
@@ -715,7 +755,7 @@ mod tests {
         };
         let mut common = BTreeMap::new();
         let mut staged = Vec::new();
-        for index in 0..64_u32 {
+        for index in 0..512_u32 {
             let blob = store.stage(&index.to_le_bytes()[..])?;
             common.insert(
                 TreePath::new(format!("common-{index}").into_bytes())?,
@@ -731,12 +771,14 @@ mod tests {
             entries: common.clone(),
         };
         let base_id = store.publish_tree(&base, staged)?;
-        let limit = GROUP_BYTES + 12 * OBJECT_BYTES + (64 + 12) * BLOB_BYTES;
+        let limit = GROUP_BYTES + 12 * OBJECT_BYTES + (512 + 12) * BLOB_BYTES;
         let leases = OwnerLeases::new(store.clone(), Duration::from_secs(60), limit)?;
         let group = Ticket(rand::random());
         let mut tree_ids = Vec::new();
+        let mut acquisition_time = Duration::ZERO;
+        let mut replay_time = Duration::ZERO;
         let mut expected_blobs = BTreeMap::new();
-        for index in 0..64_u32 {
+        for index in 0..512_u32 {
             let data = index.to_le_bytes();
             expected_blobs.insert(ContentId::of(&data), data.to_vec());
         }
@@ -755,25 +797,63 @@ mod tests {
             let manifest = TreeManifest { root, entries };
             let id = store.publish_tree(&manifest, vec![blob])?;
             tree_ids.push(id);
+            let object = if index % 2 == 0 {
+                OwnerObject::Tree {
+                    id,
+                    manifest: Arc::new(manifest),
+                }
+            } else {
+                let manifest = ResultManifest {
+                    outputs: BTreeMap::from([("tree".into(), crate::Artifact::Tree(manifest))]),
+                    stdout: None,
+                    stderr: None,
+                };
+                OwnerObject::Result {
+                    id: manifest.id()?,
+                    manifest: Arc::new(manifest),
+                }
+            };
+            let request = OwnerLeaseRequest::Acquire {
+                group,
+                create: index == 0,
+                object,
+            };
+            store.take_reservation_work();
+            let start = Instant::now();
             assert!(matches!(
-                leases.handle(OwnerLeaseRequest::Acquire {
-                    group,
-                    create: index == 0,
-                    object: OwnerObject::Tree {
-                        id,
-                        manifest: Arc::new(manifest)
-                    }
-                })?,
+                leases.handle(request.clone())?,
                 OwnerLeaseReply::Acquired(_)
             ));
+            acquisition_time += start.elapsed();
+            let newly_pinned = if index == 0 { 513 } else { 1 };
+            assert_eq!(
+                store.take_reservation_work(),
+                Work {
+                    calls: 1,
+                    probes: newly_pinned,
+                    pins: newly_pinned,
+                }
+            );
+            let start = Instant::now();
+            for _ in 0..8 {
+                assert!(matches!(
+                    leases.handle(request.clone())?,
+                    OwnerLeaseReply::Acquired(_)
+                ));
+            }
+            replay_time += start.elapsed();
+            assert_eq!(store.take_reservation_work(), Work::default());
             let state = leases.lock()?;
-            let expected = 65 + usize::try_from(index)?;
+            let expected = 513 + usize::try_from(index)?;
             assert_eq!(
                 state.groups[&group].blob_pin_capacity(),
                 (expected, expected)
             );
         }
         assert_eq!(leases.lock()?.bytes, limit);
+        eprintln!(
+            "mixed 513-blob closure workload: 12 acquisitions in {acquisition_time:?}, 96 replays in {replay_time:?}; 524 pins/probes, 12 reservations, zero replay CAS work, {limit} metadata bytes"
+        );
         assert!(matches!(
             store.evict_tree(base_id)?,
             Eviction::Removed { .. }
@@ -781,7 +861,7 @@ mod tests {
         for id in tree_ids {
             assert!(matches!(store.evict_tree(id)?, Eviction::Removed { .. }));
         }
-        store.collect_garbage(256)?;
+        store.collect_garbage(1024)?;
         for (&id, expected) in &expected_blobs {
             let blob = crate::BlobRef {
                 id,
@@ -795,13 +875,323 @@ mod tests {
             assert_eq!(&bytes, expected);
         }
         leases.handle(OwnerLeaseRequest::Release { group })?;
-        store.collect_garbage(256)?;
+        store.collect_garbage(1024)?;
         for (id, expected) in expected_blobs {
             let blob = crate::BlobRef {
                 id,
                 size: u64::try_from(expected.len())?,
             };
             assert!(store.open_available_blob(blob)?.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn missing_delta_and_conflicting_length_do_not_change_live_ownership() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = NativeStore::open(dir.path())?;
+        let (_, original) = publish(&store, "one", b"first")?;
+        let leases = OwnerLeases::new(store.clone(), Duration::from_secs(60), 4096)?;
+        let group = Ticket(rand::random());
+        acquire(&leases, group, true, &original)?;
+        let mut overlapping = original.clone();
+        let blob = original.outputs["obj"].test_file_blob();
+        let missing = crate::BlobRef {
+            id: ContentId::of(b"missing"),
+            size: 7,
+        };
+        overlapping.outputs.insert(
+            "missing".into(),
+            crate::Artifact::File {
+                blob: missing,
+                mode: None,
+            },
+        );
+        store.take_reservation_work();
+        assert_eq!(
+            acquire(&leases, group, false, &overlapping)?,
+            OwnerLeaseReply::Unavailable
+        );
+        assert_eq!(
+            store.take_reservation_work(),
+            Work {
+                calls: 1,
+                probes: 0,
+                pins: 0
+            }
+        );
+        overlapping.outputs.remove("missing");
+        overlapping.outputs.insert(
+            "obj".into(),
+            crate::Artifact::File {
+                blob: crate::BlobRef {
+                    size: blob.size + 1,
+                    ..blob
+                },
+                mode: None,
+            },
+        );
+        assert!(acquire(&leases, group, false, &overlapping).is_err());
+        assert_eq!(store.take_reservation_work(), Work::default());
+        let state = leases.lock()?;
+        assert_eq!(state.bytes, GROUP_BYTES + OBJECT_BYTES + BLOB_BYTES);
+        assert_eq!(state.groups[&group].blob_pin_capacity(), (1, 1));
+        assert_eq!(state.groups[&group].objects.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn replica_reuse_credits_the_full_closure_even_on_replay() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = NativeStore::open(dir.path())?;
+        let (_, original) = publish(&store, "one", b"first")?;
+        let (_, mut new) = publish(&store, "two", b"second")?;
+        let delta_tree = NativeStore::replica_retention_manifest(&new.blobs()?)?;
+        new.outputs
+            .insert("shared".into(), original.outputs["obj"].clone());
+        let original_tree = NativeStore::replica_retention_manifest(&original.blobs()?)?;
+        let full_tree = NativeStore::replica_retention_manifest(&new.blobs()?)?;
+        let original_id = store.publish_tree(&original_tree, Vec::new())?;
+        let full_id = store.publish_tree(&full_tree, Vec::new())?;
+        let delta_id = store.publish_tree(&delta_tree, Vec::new())?;
+        let original_hits = store.tree_usage_hits(original_id)?;
+        let full_hits = store.tree_usage_hits(full_id)?;
+        let delta_hits = store.tree_usage_hits(delta_id)?;
+        let leases = OwnerLeases::new(store.clone(), Duration::from_secs(60), 4096)?
+            .with_replica_retention(true);
+        let group = Ticket(rand::random());
+        store.take_reservation_work();
+        for (index, manifest) in [&original, &original, &new, &new].into_iter().enumerate() {
+            assert!(matches!(
+                acquire(&leases, group, index == 0, manifest)?,
+                OwnerLeaseReply::Acquired(_)
+            ));
+        }
+        assert_eq!(
+            store.take_reservation_work(),
+            Work {
+                calls: 2,
+                probes: 2,
+                pins: 2
+            }
+        );
+        assert_eq!(store.tree_usage_hits(original_id)?, original_hits + 2);
+        assert_eq!(store.tree_usage_hits(full_id)?, full_hits + 2);
+        assert_eq!(store.tree_usage_hits(delta_id)?, delta_hits);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_acquisitions_reserve_each_new_blob_once() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = NativeStore::open(dir.path())?;
+        let (_, original) = publish(&store, "one", b"first")?;
+        let (_, new) = publish(&store, "two", b"second")?;
+        let leases = OwnerLeases::new(store.clone(), Duration::from_secs(60), 4096)?;
+        let group = Ticket(rand::random());
+        acquire(&leases, group, true, &original)?;
+        store.take_reservation_work();
+        let mut manifests = vec![new.clone(); 8];
+        for index in 0..8 {
+            let mut alias = new.clone();
+            let artifact = alias.outputs.remove("obj").context("missing output")?;
+            alias.outputs.insert(format!("alias-{index}"), artifact);
+            manifests.push(alias);
+        }
+        std::thread::scope(|scope| -> Result<()> {
+            let workers: Vec<_> = manifests
+                .iter()
+                .map(|manifest| scope.spawn(|| acquire(&leases, group, false, manifest)))
+                .collect();
+            for worker in workers {
+                assert!(matches!(
+                    worker.join().expect("acquisition panicked")?,
+                    OwnerLeaseReply::Acquired(_)
+                ));
+            }
+            Ok(())
+        })?;
+        assert_eq!(
+            store.take_reservation_work(),
+            Work {
+                calls: 1,
+                probes: 1,
+                pins: 1
+            }
+        );
+        assert_eq!(
+            leases.lock()?.bytes,
+            GROUP_BYTES + 10 * OBJECT_BYTES + 2 * BLOB_BYTES
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn release_or_reap_during_delta_reservation_cannot_resurrect_group() -> Result<()> {
+        for reap in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let store = NativeStore::open(dir.path())?;
+            let (action, original) = publish(&store, "one", b"first")?;
+            let (other_action, mut new) = publish(&store, "two", b"second")?;
+            let original_blob = original.outputs["obj"].test_file_blob();
+            let new_blob = new.outputs["obj"].test_file_blob();
+            new.outputs
+                .insert("shared".into(), original.outputs["obj"].clone());
+            let leases = OwnerLeases::new(store.clone(), Duration::from_secs(60), 4096)?;
+            let group = Ticket(rand::random());
+            acquire(&leases, group, true, &original)?;
+            store.evict(action.key()?)?;
+            let (entered, resume) = store.pause_next_reservation()?;
+            std::thread::scope(|scope| -> Result<()> {
+                let worker = scope.spawn(|| acquire(&leases, group, true, &new));
+                entered.recv_timeout(Duration::from_secs(30))?;
+                if reap {
+                    let expired = leases
+                        .lock()?
+                        .expire(Instant::now() + Duration::from_secs(61));
+                    drop(expired);
+                } else {
+                    assert_eq!(
+                        leases.handle(OwnerLeaseRequest::Release { group })?,
+                        OwnerLeaseReply::Released
+                    );
+                }
+                store.collect_garbage(32)?;
+                assert!(store.open_available_physical(original_blob)?.is_none());
+                resume.send(())?;
+                assert_eq!(
+                    worker.join().expect("acquisition panicked")?,
+                    OwnerLeaseReply::Expired
+                );
+                Ok(())
+            })?;
+            assert!(leases.lock()?.groups.is_empty());
+            assert_eq!(leases.lock()?.bytes, 0);
+            store.evict(other_action.key()?)?;
+            store.collect_garbage(32)?;
+            assert!(store.open_available_physical(new_blob)?.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn package_and_blob_owners_share_content_but_preserve_package_root_pin() -> Result<()> {
+        use crate::{ArchiveLength, PackageCompression, PackageDecoder, PackageIdentity};
+        use sha2::{Digest, Sha256};
+        for package_first in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let store = NativeStore::open(dir.path())?;
+            let payload = b"package payload";
+            let (action, result) = publish(&store, "package-alias", payload)?;
+            let blob = result.outputs["obj"].test_file_blob();
+            let modified = TreeTimestamp {
+                seconds: 1,
+                nanoseconds: 0,
+            };
+            let policy = PackagePolicy {
+                retain_original: false,
+                directory: TreeMetadata {
+                    mode: 0o755,
+                    modified,
+                },
+                modified,
+                max_entries: 1024,
+                max_expanded_bytes: 1 << 20,
+                max_tar_bytes: 2 << 20,
+                max_metadata_bytes: 1 << 20,
+            };
+            let mut builder = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_mode(0o644);
+            header.set_size(u64::try_from(payload.len())?);
+            header.set_cksum();
+            builder.append_data(&mut header, "component/file", &payload[..])?;
+            let archive = builder.into_inner()?;
+            let identity = PackageIdentity {
+                sha256: Sha256::digest(&archive).into(),
+                compression: PackageCompression::Tar,
+            };
+            let package = store.import_package(
+                identity,
+                ArchiveLength::Exact(u64::try_from(archive.len())?),
+                policy,
+                &archive[..],
+                PackageDecoder::InProcess,
+            )?;
+            let retained = package.retained_package();
+            let tree = retained.receipt.tree;
+            assert_eq!(
+                retained.manifest.blobs()?,
+                BTreeMap::from([(blob.id, blob.size)])
+            );
+            drop(package);
+            let leases = OwnerLeases::new(
+                store.clone(),
+                Duration::from_secs(60),
+                GROUP_BYTES + 2 * OBJECT_BYTES + BLOB_BYTES,
+            )?
+            .with_package_policy(Some(policy));
+            let group = Ticket(rand::random());
+            let package = OwnerObject::Package(Arc::new(retained));
+            let result = OwnerObject::Result {
+                id: result.id()?,
+                manifest: Arc::new(result),
+            };
+            let order = if package_first {
+                [&package, &result]
+            } else {
+                [&result, &package]
+            };
+            for (index, object) in order.into_iter().enumerate() {
+                store.take_reservation_work();
+                assert!(matches!(
+                    leases.handle(OwnerLeaseRequest::Acquire {
+                        group,
+                        create: index == 0,
+                        object: object.clone(),
+                    })?,
+                    OwnerLeaseReply::Acquired(_)
+                ));
+                let expected = match object {
+                    OwnerObject::Package(_) if index == 0 => Work {
+                        calls: 0,
+                        probes: 1,
+                        pins: 0,
+                    },
+                    OwnerObject::Package(_) => Work::default(),
+                    _ if index == 0 => Work {
+                        calls: 1,
+                        probes: 1,
+                        pins: 1,
+                    },
+                    _ => Work::default(),
+                };
+                assert_eq!(store.take_reservation_work(), expected);
+            }
+            let hits = store.tree_usage_hits(tree)?;
+            assert!(matches!(
+                leases.handle(OwnerLeaseRequest::Acquire {
+                    group,
+                    create: false,
+                    object: package,
+                })?,
+                OwnerLeaseReply::Acquired(_)
+            ));
+            assert_eq!(store.tree_usage_hits(tree)?, hits + 1);
+            assert_eq!(store.take_reservation_work(), Work::default());
+            assert_eq!(
+                leases.lock()?.bytes,
+                GROUP_BYTES + 2 * OBJECT_BYTES + BLOB_BYTES
+            );
+            assert_eq!(store.evict_tree(tree)?, Eviction::Pinned);
+            store.evict(action.key()?)?;
+            store.collect_garbage(32)?;
+            assert!(store.open_available_physical(blob)?.is_some());
+            leases.handle(OwnerLeaseRequest::Release { group })?;
+            assert!(matches!(store.evict_tree(tree)?, Eviction::Removed { .. }));
+            store.collect_garbage(32)?;
+            assert!(store.open_available_physical(blob)?.is_none());
         }
         Ok(())
     }
@@ -871,6 +1261,30 @@ mod tests {
             })?,
             OwnerLeaseReply::Acquired(_)
         ));
+        store.take_reservation_work();
+        assert!(matches!(
+            leases.handle(OwnerLeaseRequest::Acquire {
+                group,
+                create: false,
+                object: object.clone(),
+            })?,
+            OwnerLeaseReply::Acquired(_)
+        ));
+        assert_eq!(store.take_reservation_work(), Work::default());
+        let OwnerObject::Package(package) = &object else {
+            unreachable!();
+        };
+        let mut conflicting = (**package).clone();
+        conflicting.receipt.source.size += 1;
+        assert_eq!(
+            leases.handle(OwnerLeaseRequest::Acquire {
+                group,
+                create: false,
+                object: OwnerObject::Package(Arc::new(conflicting)),
+            })?,
+            OwnerLeaseReply::Unavailable
+        );
+        assert_eq!(store.take_reservation_work(), Work::default());
         assert_eq!(
             leases.handle(OwnerLeaseRequest::Acquire {
                 group: Ticket(rand::random()),

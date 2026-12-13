@@ -197,13 +197,6 @@ pub struct VerifiedPackage {
 }
 
 impl VerifiedPackage {
-    // The verified indexed root protects the package mapping and its
-    // content, including the original archive. No manifest is needed for
-    // a retention-only owner lease.
-    pub(crate) fn into_owner_pin(self) -> Result<super::TreePin> {
-        self.tree.into_indexed_pin()
-    }
-
     #[must_use = "the source identifies the verified upstream archive"]
     pub const fn source(&self) -> PackageSource {
         self.source
@@ -409,6 +402,30 @@ impl NativeStore {
             source: record.source,
             tree,
         }))
+    }
+
+    // Owner groups already verified and retain their covered content.
+    // Still require exact indexed provenance and a typed tree pin: sharing
+    // file blobs alone does not establish possession of an upstream package.
+    pub(crate) fn pin_owner_package(
+        &self,
+        receipt: PackageReceipt,
+        policy: PackagePolicy,
+        required: &BTreeMap<ContentId, u64>,
+    ) -> Result<Option<TreePin>> {
+        let key = package_key(receipt.source.identity, policy)?;
+        let found = self.lookup_indexed_package(
+            key,
+            |record| {
+                ensure!(
+                    record.source.identity == receipt.source.identity,
+                    "inconsistent package identity"
+                );
+                Ok(record.source == receipt.source && record.tree == receipt.tree)
+            },
+            |id, encoded, pins| self.pin_owner_tree_record(id, encoded, pins, required),
+        )?;
+        Ok(found.map(|(_, pin)| pin))
     }
 
     fn lookup_indexed_package<T>(

@@ -378,6 +378,16 @@ impl NativeStore {
         self.record_indexed_usage(root)
     }
 
+    #[cfg(test)]
+    pub(crate) fn tree_usage_hits(&self, id: crate::TreeId) -> Result<u64> {
+        Ok(self
+            .inner
+            .lock_pins()?
+            .usage
+            .get(&UsageRoot::Tree(id))
+            .map_or(0, |record| record.hits))
+    }
+
     pub(super) fn record_indexed_usage(&self, root: UsageRoot) -> Result<()> {
         let mut pins = self.inner.lock_pins()?;
         // A known score belongs to a committed root; retirement removes
