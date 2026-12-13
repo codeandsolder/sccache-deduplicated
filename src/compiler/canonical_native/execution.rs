@@ -705,83 +705,170 @@ impl ExecutionProjection {
             Ok(())
         };
         let verified = super::super::preparation::with_discovery_control(|control| {
+            let qualify = || -> Result<TreeId> {
+                verify(mapping.clone(), control)?;
+                let after = capture()?.id();
+                ensure!(
+                    before.id() == after,
+                    "projected source tree changed during verification"
+                );
+                Ok(after)
+            };
             #[cfg(all(
                 target_env = "gnu",
                 any(target_arch = "x86_64", target_arch = "aarch64")
             ))]
             if query == gcc::SourceQuery::Preprocessor
-                && let Some(witness) = &paths.proof
-                && let Some(memo) = super::super::preparation::probe_memo()
-                && witness.validate_in(physical_cwd, control)?
+                && let Some(result) = ProjectedProof::reuse(
+                    paths,
+                    &mapping,
+                    preparation,
+                    physical_cwd,
+                    command,
+                    expected,
+                    before.id(),
+                    control,
+                    &qualify,
+                )?
             {
-                use crate::build_runtime::ContentId;
-                let qualify = (|| -> Result<_> {
-                    let versions = mapping.discovery_versions()?;
-                    let tree = preparation.prepare_mapping(mapping.clone())?.id();
-                    let launcher = projected_launcher_identity(preparation, physical_cwd)?;
-                    let key = sccache_binary_codec::encoding().digest(
-                        b"c-projected-preprocessing-proof-v4",
-                        &(
-                            before.id(),
-                            tree,
-                            &versions,
-                            launcher,
-                            &command.executable,
-                            &command.argv0,
-                            &command.arguments,
-                            &command.cwd,
-                            &command.env_vars,
-                            ContentId::of(expected),
-                        ),
-                    )?;
-                    Ok((key, tree, versions, launcher))
-                })();
-                match qualify {
-                    Ok((key, tree, versions, launcher)) => {
-                        return memo.qualify_projection(key, |candidate| {
-                            let current = || -> Result<()> {
-                                ensure!(witness.validate_in(physical_cwd, control)?, "physical witness changed");
-                                ensure!(mapping.discovery_versions()? == versions, "mapped input versions changed");
-                                ensure!(projected_launcher_identity(preparation, physical_cwd)? == launcher, "sandbox launcher changed");
-                                ensure!(preparation.prepare_mapping(mapping.clone())?.id() == tree, "mapped input tree changed");
-                                Ok(())
-                            };
-                            let reusable = || match current() {
-                                Ok(()) => true,
-                                Err(error) => {
-                                    log::debug!("projected proof revalidation failed: {error:#}");
-                                    false
-                                }
-                            };
-                            if candidate && reusable() {
-                                control.check()?;
-                                log::debug!("projected proof reused {}", ContentId(key).to_hex());
-                                return Ok((before.id(), true));
-                            }
-                            verify(mapping.clone(), control)?;
-                            let after = capture()?.id();
-                            ensure!(
-                                before.id() == after,
-                                "projected source tree changed during verification"
-                            );
-                            let retain = reusable();
-                            log::debug!("projected proof qualified {} (previous={candidate}, retained={retain})", ContentId(key).to_hex());
-                            Ok((after, retain))
-                        });
-                    }
-                    Err(error) => log::debug!("projected proof unavailable: {error:#}"),
-                }
+                return Ok(result);
             }
-            verify(mapping, control)?;
-            let after = capture()?.id();
-            ensure!(
-                before.id() == after,
-                "projected source tree changed during verification"
-            );
-            Ok(after)
+            qualify()
         })?;
         self.verified_tree = Some(verified);
         Ok(self)
+    }
+}
+
+#[cfg(all(
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+struct ProjectedProof<'a> {
+    mapping: &'a crate::build_runtime::MappedTree,
+    preparation: &'a super::super::native::NativePreparation,
+    physical_cwd: &'a Path,
+    witness: &'a crate::build_runtime::discovery::ProbeWitness,
+}
+
+#[cfg(all(
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[derive(PartialEq, Eq, serde::Serialize)]
+struct ProjectedIdentity {
+    tree: TreeId,
+    versions: BTreeMap<crate::build_runtime::TreePath, crate::build_runtime::FileVersion>,
+    launcher: crate::build_runtime::ContentId,
+}
+
+#[cfg(all(
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+impl ProjectedProof<'_> {
+    fn identity(&self) -> Result<ProjectedIdentity> {
+        Ok(ProjectedIdentity {
+            versions: self.mapping.discovery_versions()?,
+            tree: self.preparation.prepare_mapping(self.mapping.clone())?.id(),
+            launcher: projected_launcher_identity(self.preparation, self.physical_cwd)?,
+        })
+    }
+
+    fn current(
+        &self,
+        identity: &ProjectedIdentity,
+        control: &crate::build_runtime::QueryControl<'_>,
+    ) -> bool {
+        let validate = || -> Result<()> {
+            ensure!(
+                self.witness.validate_in(self.physical_cwd, control)?,
+                "physical witness changed"
+            );
+            ensure!(
+                &self.identity()? == identity,
+                "projected input or launcher identity changed"
+            );
+            Ok(())
+        };
+        match validate() {
+            Ok(()) => true,
+            Err(error) => {
+                log::debug!("projected proof revalidation failed: {error:#}");
+                false
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "query certificate binds the exact tree, invocation, expected stream and query lifetime"
+    )]
+    fn reuse(
+        paths: &super::super::discovery::DiscoveryPaths,
+        mapping: &crate::build_runtime::MappedTree,
+        preparation: &super::super::native::NativePreparation,
+        physical_cwd: &Path,
+        command: &NativeCommand,
+        expected: &[u8],
+        before: TreeId,
+        control: &crate::build_runtime::QueryControl<'_>,
+        qualify: &impl Fn() -> Result<TreeId>,
+    ) -> Result<Option<TreeId>> {
+        use crate::build_runtime::ContentId;
+        let Some(witness) = &paths.proof else {
+            log::debug!("projected proof unavailable: no physical source certificate");
+            return Ok(None);
+        };
+        let Some(memo) = super::super::preparation::probe_memo() else {
+            log::debug!("projected proof unavailable: no scoped memo");
+            return Ok(None);
+        };
+        if !witness.validate_in(physical_cwd, control)? {
+            log::debug!("projected proof unavailable: physical source certificate became stale");
+            return Ok(None);
+        }
+        let proof = ProjectedProof {
+            mapping,
+            preparation,
+            physical_cwd,
+            witness,
+        };
+        let identity = match proof.identity() {
+            Ok(identity) => identity,
+            Err(error) => {
+                log::debug!("projected proof unavailable: {error:#}");
+                return Ok(None);
+            }
+        };
+        let key = sccache_binary_codec::encoding().digest(
+            b"c-projected-preprocessing-proof-v5",
+            &(
+                before,
+                &identity,
+                &command.executable,
+                &command.argv0,
+                &command.arguments,
+                &command.cwd,
+                &command.env_vars,
+                ContentId::of(expected),
+            ),
+        )?;
+        let verified = memo.qualify_projection(key, |candidate| {
+            if candidate && proof.current(&identity, control) {
+                control.check()?;
+                log::debug!("projected proof reused {}", ContentId(key).to_hex());
+                return Ok((before, true));
+            }
+            let after = qualify()?;
+            let retain = proof.current(&identity, control);
+            log::debug!(
+                "projected proof qualified {} (previous={candidate}, retained={retain})",
+                ContentId(key).to_hex()
+            );
+            Ok((after, retain))
+        })?;
+        Ok(Some(verified))
     }
 }
 

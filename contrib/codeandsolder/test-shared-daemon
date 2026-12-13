@@ -93,7 +93,7 @@ soft_limit=$((inherited_fd > 1024 ? 1024 : inherited_fd - 1))
     eval 'exec '"$inherited_fd"'>"$root/root-private/inherited-fd"'
     ulimit -Sn "$soft_limit"
     exec env -i PATH=/usr/bin:/bin HOME="$root/root-private" \
-        SCCACHE_LOG=info,sccache::server::shared=debug,sccache::compiler::native=debug,sccache::compiler::canonical_native::execution=debug \
+        SCCACHE_LOG=info,sccache::server::shared=debug,sccache::compiler::native=debug,sccache::compiler::canonical_native::execution=debug,sccache_build::discovery::witness=debug \
         "$root/sccache" --peer node --config "$root/node.toml"
 ) >"$root/server.log" 2>&1 &
 server_pid=$!
@@ -573,5 +573,5 @@ rg -q 'shared toolchain memo: reused [1-9][0-9]* files' "$root/server.log"
 client --stop-server
 wait "$server_pid"
 server_pid=
-rg -F 'projected proof ' "$root/server.log" || true
+rg 'projected proof |compiler filesystem witness changed'  "$root/server.log" || true
 echo "shared daemon credential, native execution, cache and namespace regression passed"
