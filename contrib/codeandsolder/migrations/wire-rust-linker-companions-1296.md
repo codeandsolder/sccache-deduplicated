@@ -10,4 +10,4 @@ contract. Persistent CAS and result catalog encoding are unchanged.
 Drain active actions and update the fleet together to wire 35 and namespace
 33; rollback requires the same coordinated drain.
 
-Schema-change: f248f808df804c48eaea2fd18dfc161bab6d09be2c85ead5c59b726749ca58a4
+Schema-change: ca0e5ab7ab175e00135ed6656c97eb5c1e59518079a06527f0cf9e33288124ac

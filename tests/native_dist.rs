@@ -7175,6 +7175,7 @@ fn native_rust_linker_companion_contract(fixture: &DirectCompilerFixture<'_>) ->
         let cwd = fixture.cwd.join(mode);
         fs::create_dir_all(cwd.join("outputs"))?;
         fs::create_dir_all(cwd.join("companions"))?;
+        std::os::unix::fs::symlink("companions", cwd.join("companion-alias"))?;
         fs::write(cwd.join("companions/unrelated"), b"keep this file")?;
         fs::write(cwd.join("libaux_fixture.a"), &archive_bytes)?;
         fs::write(
@@ -7191,7 +7192,7 @@ fn main() { println!("linker companion {}", unsafe { aux_value() }); }"#,
             "-lstatic=aux_fixture",
             "-Clinker=/usr/bin/clang",
             "-Clink-arg=-fuse-ld=lld",
-            "-Clink-arg=-Wl,-Map=companions/program.map",
+            "-Clink-arg=-Wl,-Map=companion-alias/program.map",
             "-Clink-arg=-Wl,--reproduce=companions/program.tar",
             "-Clink-arg=-Wl,--why-extract=outputs/extract.txt",
             "-o",
@@ -7283,16 +7284,23 @@ fn verify_reproduced_native_archive(
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC, Clang, LLD, managed nightly and native distributed test fleet"]
 fn native_rust_linker_companions() -> Result<()> {
-    direct_compiler_stages(&[(
-        "Rust linker-selected companion delivery and replay",
-        native_rust_linker_companion_contract,
-    )])
+    direct_compiler_stages(&[
+        (
+            "Rust ELF linker-selected companion delivery and replay",
+            native_rust_linker_companion_contract,
+        ),
+        (
+            "Rust COFF linker-selected companion delivery and replay",
+            native_rust_uefi_coff_link_and_replay,
+        ),
+    ])
 }
 
 /// Rust's UEFI target uses the COFF flavor of rust-lld even on a Linux host.
 fn native_rust_uefi_coff_link_and_replay(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
     let cwd = fixture.cwd;
     fs::create_dir(cwd.join("uefi-out"))?;
+    fs::create_dir(cwd.join("uefi-companions"))?;
     fs::write(
         cwd.join("probe.rs"),
         br#"
@@ -7314,6 +7322,9 @@ pub extern "efiapi" fn efi_main(_: usize, _: usize) -> usize { 42 }
         "-Copt-level=3",
         "-Cstrip=debuginfo",
         "-Clink-arg=/Brepro",
+        "-Clink-arg=/debug:full",
+        "-Clink-arg=/pdb:uefi-companions/probe.pdb",
+        "-Clink-arg=/map:uefi-companions/probe.map",
         "--out-dir",
         "uefi-out",
         "probe.rs",
@@ -7323,13 +7334,23 @@ pub extern "efiapi" fn efi_main(_: usize, _: usize) -> usize { 42 }
     let dependency = cwd.join("uefi-out/probe.d");
     let first = fs::read(&firmware)?;
     let first_dep = fs::read(&dependency)?;
+    let pdb = cwd.join("uefi-companions/probe.pdb");
+    let map = cwd.join("uefi-companions/probe.map");
+    let first_pdb = fs::read(&pdb)?;
+    let first_map = fs::read(&map)?;
+    assert!(first_pdb.starts_with(b"Microsoft C/C++ MSF 7.00"));
+    assert!(!first_map.is_empty());
     assert!(first.starts_with(b"MZ"));
     fs::remove_file(&firmware)?;
     fs::remove_file(&dependency)?;
+    fs::remove_file(&pdb)?;
+    fs::remove_file(&map)?;
     let before = fixture.service.stats()?;
     fixture.run(&fixture.rustc, &args, None)?;
     assert_eq!(fs::read(&firmware)?, first);
     assert_eq!(fs::read(&dependency)?, first_dep);
+    assert_eq!(fs::read(&pdb)?, first_pdb);
+    assert_eq!(fs::read(&map)?, first_map);
     let after = fixture.service.stats()?;
     assert_eq!(after.dist_errors, 0);
     assert!(after.cache_hits.all() > before.cache_hits.all());
