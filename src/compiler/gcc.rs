@@ -1291,7 +1291,7 @@ pub(super) fn trace_source_preprocessing(
     cwd: &Path,
     environment: &[(OsString, OsString)],
     stdin: Option<&[u8]>,
-    (key_clock, phase, proof): (
+    (key_clock, phase, memo): (
         bool,
         crate::server::activity::IntervalKind,
         Option<&super::source_preprocessing::Policy>,
@@ -1367,7 +1367,7 @@ pub(super) fn trace_source_preprocessing(
             depfile,
         }
         .run(if query == SourceQuery::Preprocessor {
-            proof
+            memo
         } else {
             None
         })?;

@@ -1,9 +1,7 @@
-//! Compiler-qualified source coordinates for a compound driver action.
+//! Source coordinate lowering for a compound driver action.
 use super::{architecture_dependency_queries, external_assembler, gcc_frontend, preprocesses};
 use crate::{
-    build_runtime::{
-        DiscoveryMode, MappedTree, TreeId, TreePath, lexical_path, sandbox::SandboxInvocation,
-    },
+    build_runtime::{DiscoveryMode, MappedTree, TreePath, lexical_path},
     compiler::{
         CCompilerKind, Language, NativeCommand,
         args::{ArgsIter, Argument},
@@ -14,12 +12,10 @@ use crate::{
         discovery::DiscoveryPaths,
         gcc,
         native::{
-            NativePreparation,
             link_capture::CapturedInvocation,
             link_inputs::{closure::LinkClosure, relocation},
         },
     },
-    dist::pkg::NativeToolchain,
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -37,7 +33,6 @@ pub(in crate::compiler::native::link_inputs) struct SourceProbe {
 
 #[derive(Clone, Default)]
 struct ModuleQueries {
-    queries: Vec<(Vec<OsString>, Vec<u8>)>,
     coordinates: BTreeSet<PathBuf>,
     outputs: BTreeSet<PathBuf>,
 }
@@ -215,13 +210,10 @@ impl SourceProbe {
 
     pub(super) fn record_module_query(
         &mut self,
-        query: Vec<OsString>,
-        transcript: Vec<u8>,
         coordinates: BTreeSet<PathBuf>,
         outputs: &BTreeSet<PathBuf>,
     ) {
         if let Some(modules) = &mut self.modules {
-            modules.queries.push((query, transcript));
             modules.coordinates.extend(coordinates);
             modules.outputs.extend(outputs.iter().cloned());
         }
@@ -244,7 +236,7 @@ impl SourceProbe {
         let mut environment = environment.clone();
         environment.insert("TMPDIR".into(), private.path().as_os_str().to_owned());
         let mut paths = DiscoveryPaths::default();
-        let mut queries = Vec::new();
+        let mut preprocessed = Vec::new();
         let mut names = BTreeSet::new();
         let mut parents = 0;
         for query in &self.queries {
@@ -284,14 +276,14 @@ impl SourceProbe {
             paths.directories.extend(observed.directories);
             paths.executed_files.extend(observed.executed_files);
             paths.interpreter_files.extend(observed.interpreter_files);
-            queries.push((query.clone(), output.stdout));
+            preprocessed.push(output.stdout);
         }
         paths.exclude_scratch(private.path());
         let raw_inputs = self.raw_inputs.intersection(&names).cloned().collect();
         Ok((
             SourceObservation {
                 kind: self.kind,
-                queries,
+                preprocessed,
                 absolute_sources: raw_inputs,
                 parents,
                 modules: self.modules.clone(),
@@ -303,7 +295,7 @@ impl SourceProbe {
 
 pub(in crate::compiler::native::link_inputs) struct SourceObservation {
     kind: CCompilerKind,
-    queries: Vec<(Vec<OsString>, Vec<u8>)>,
+    preprocessed: Vec<Vec<u8>>,
     pub absolute_sources: BTreeSet<PathBuf>,
     pub parents: usize,
     modules: Option<ModuleQueries>,
@@ -322,11 +314,7 @@ impl SourceObservation {
 pub(in crate::compiler::native::link_inputs) struct ProjectedSource {
     pub arguments: Vec<OsString>,
     pub environment: BTreeMap<OsString, OsString>,
-    cwd: PathBuf,
-    executable: PathBuf,
-    queries: Vec<(Vec<OsString>, Vec<u8>)>,
     module_parents: BTreeSet<TreePath>,
-    module: bool,
 }
 
 fn projected_command(
@@ -374,7 +362,7 @@ impl SourceObservation {
             // a prefix map hides them from __FILE__. Unlike the ordinary
             // object proof, a CMI must preserve every actual source name.
             ensure!(
-                self.queries.iter().all(|(_, bytes)| {
+                self.preprocessed.iter().all(|bytes| {
                     ExecutionProjection::relative_serialized_names(bytes, &capture.cwd, root)
                 }),
                 "GCC module contains literal source coordinates"
@@ -410,8 +398,7 @@ impl SourceObservation {
                 .any(|arg| memchr::memmem::find(arg, root_bytes).is_some()),
             "compound invocation retains a literal physical coordinate"
         );
-        let mut queries = Vec::new();
-        for (query, original) in &self.queries {
+        for original in &self.preprocessed {
             ensure!(
                 projection.filename_contracts_match(
                     original,
@@ -421,24 +408,6 @@ impl SourceObservation {
                 ),
                 "compound frontend filename contract differs"
             );
-            let query = relocation::project_driver_link_operands(query, root, closure)?;
-            let query = projected_command(&projection, executable, &cwd, &query, environment)?;
-            queries.push((
-                query.arguments.into_iter().map(OsString::from).collect(),
-                projection.expected_preprocessing(original),
-            ));
-        }
-        if let Some(modules) = &self.modules {
-            // Re-run the actual AST reader against the staged namespace.
-            // Unlike preprocessing, this exercises mapper lookup and CMI
-            // deserialization and verifies the compiler-selected outputs.
-            for (query, expected) in &modules.queries {
-                let query = projected_command(&projection, executable, &cwd, query, environment)?;
-                queries.push((
-                    query.arguments.into_iter().map(OsString::from).collect(),
-                    expected.clone(),
-                ));
-            }
         }
         Ok(ProjectedSource {
             arguments: command.arguments.into_iter().map(OsString::from).collect(),
@@ -447,80 +416,22 @@ impl SourceObservation {
                 .into_iter()
                 .map(|(name, value)| (name.into(), value.into()))
                 .collect(),
-            cwd,
-            executable: executable.to_owned(),
-            queries,
             module_parents: self
                 .modules
                 .as_ref()
                 .map(|modules| modules.projected_parents(root))
                 .transpose()?
                 .unwrap_or_default(),
-            module: self.is_module(),
         })
     }
 }
 
 impl ProjectedSource {
-    /// A projected producer uses a stable repository topology. Both the
-    /// original frontend and actual AST reader must qualify this inventory.
+    /// Generated module outputs need their projected parent directories.
     pub fn prepare_generated_parents(&self, inputs: &mut MappedTree) -> Result<()> {
         for path in &self.module_parents {
             inputs.add_directory(path.clone())?;
         }
         Ok(())
-    }
-
-    /// Qualify the exact inventories which will enter native admission.
-    /// The caller rechecks both identities during actual dispatch.
-    pub fn verify(
-        &self,
-        inputs: &MappedTree,
-        tools: &NativeToolchain,
-        native: &NativePreparation,
-    ) -> Result<(TreeId, TreeId)> {
-        let capture = || -> Result<(TreeId, TreeId)> {
-            Ok((
-                native.prepare_mapping(inputs.clone())?.id(),
-                native
-                    .prepare_toolchain_mapping(tools.mapping.clone())?
-                    .id(),
-            ))
-        };
-        let before = capture()?;
-        let scratch = tempfile::tempdir()?;
-        let root = scratch.path().join("root");
-        std::fs::create_dir(&root)?;
-        let plan = tools
-            .mapping
-            .clone()
-            .union_for_discovery(inputs.clone())?
-            .discovery_sandbox(&root)?;
-        for (arguments, expected) in &self.queries {
-            let invocation = SandboxInvocation::new(
-                self.executable.as_os_str().to_owned(),
-                arguments.clone(),
-                &self.cwd,
-                self.environment
-                    .iter()
-                    .map(|(key, value)| (key.clone(), value.clone())),
-                0o022,
-            )?
-            .with_argv0(crate::compiler::invocation_argv0(
-                self.executable.as_os_str(),
-            ))?;
-            let result = crate::compiler::preparation::with_discovery_control(|control| {
-                plan.discovery_output(Path::new("/usr/bin/bwrap"), &invocation, control)
-            })?;
-            ensure!(
-                result.stdout == *expected && (!self.module || result.stderr.is_empty()),
-                "projected compound frontend observation differs"
-            );
-        }
-        ensure!(
-            before == capture()?,
-            "compound inputs changed during source qualification"
-        );
-        Ok(before)
     }
 }

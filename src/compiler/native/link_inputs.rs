@@ -15,7 +15,7 @@ mod elf;
 pub(super) mod relocation;
 
 use crate::{
-    build_runtime::{MappedTree, PreparedTree, SourceDigestCache, TreeId, TreePath},
+    build_runtime::{MappedTree, PreparedTree, SourceDigestCache, TreePath},
     dist::{PathTransformer, pkg},
 };
 
@@ -342,7 +342,6 @@ pub(super) struct DirectDriverReplay {
     pub inputs: MappedTree,
     pub arguments: Vec<OsString>,
     pub environment: BTreeMap<OsString, OsString>,
-    pub verified: Option<(TreeId, TreeId)>,
 }
 
 pub(super) struct DirectDriverPlan {
@@ -1585,8 +1584,6 @@ impl LinkInputs {
             inputs,
             compound,
             &mut relative_root,
-            relocate_relative,
-            &tools,
             capture,
             &mut environment,
         )?;
@@ -1663,8 +1660,6 @@ fn finish_driver_mapping(
     inputs: pkg::ToolchainPackageBuilder,
     compound: Option<compile::ProjectedSource>,
     relative_root: &mut Option<PathBuf>,
-    native: Option<&super::NativePreparation>,
-    tools: &pkg::NativeToolchain,
     capture: &super::link_capture::CapturedInvocation,
     environment: &mut BTreeMap<OsString, OsString>,
 ) -> Result<(
@@ -1680,20 +1675,13 @@ fn finish_driver_mapping(
         .with_root_mapping(root.clone(), PathBuf::from(relocation::LOGICAL_ROOT))
         .and_then(pkg::ToolchainPackageBuilder::into_native_mapping)
         .and_then(|mut candidate| {
-            let verified = if let Some(projected) = &compound {
+            if let Some(projected) = &compound {
                 projected.prepare_generated_parents(&mut candidate)?;
-                Some(projected.verify(
-                    &candidate,
-                    tools,
-                    native.context("missing source proof context")?,
-                )?)
-            } else {
-                None
-            };
-            Ok((candidate, verified))
+            }
+            Ok(candidate)
         });
     match candidate {
-        Ok((candidate, verified)) => {
+        Ok(candidate) => {
             let (arguments, original_environment) = if let Some(projected) = compound {
                 (
                     Some(projected.arguments),
@@ -1706,12 +1694,11 @@ fn finish_driver_mapping(
                 inputs: physical,
                 arguments: capture.arguments.clone(),
                 environment: original_environment,
-                verified,
             };
             Ok((candidate, Some(replay), arguments))
         }
         Err(error) => {
-            debug!("driver coordinate proof rejected: {error:#}");
+            debug!("driver coordinate mapping unavailable: {error:#}");
             *relative_root = None;
             Ok((physical, None, None))
         }
