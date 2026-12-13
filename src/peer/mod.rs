@@ -5651,7 +5651,7 @@ mod scheduler_tests {
     }
 
     #[tokio::test]
-    async fn allocation_fails_if_assignment_is_cleaned_up() {
+    async fn cleaned_assignment_releases_capacity_and_allows_fresh_allocation() -> Result<()> {
         let scheduler = Arc::new(Scheduler::new());
         let server_id: ServerId = ServerId::from_digest([1; 32]);
         let server_nonce = ServerNonce::new();
@@ -5663,11 +5663,15 @@ mod scheduler_tests {
             server_id,
             server_nonce,
         };
-        let allocation = test_allocate(Arc::clone(&scheduler), &requester, 'c')
-            .await
-            .unwrap();
-
-        assert!(matches!(allocation, AllocJobResult::Fail { .. }));
+        let result = test_allocate(Arc::clone(&scheduler), &requester, 'c').await;
+        assert!(matches!(
+            result,
+            Err(error) if error.is::<sccache::build_runtime::NativeServiceBusy>()
+        ));
         assert_no_assigned_jobs(&scheduler, &server_id);
+        let allocation = test_allocate(Arc::clone(&scheduler), &AcceptAssign, 'c').await?;
+        assert!(matches!(allocation, AllocJobResult::Success { .. }));
+        assert_eq!(scheduler.handle_status()?.in_progress, 1);
+        Ok(())
     }
 }
