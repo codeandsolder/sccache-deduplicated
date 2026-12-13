@@ -5999,6 +5999,21 @@ fn native_staged_linker_runtime() -> Result<()> {
 
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
+fn native_staged_serialized_driver_outputs() -> Result<()> {
+    direct_compiler_stages_with_inputs(
+        FixtureInputs::DiscoveredOnDemand,
+        &[
+            ("wrapped GCC PCH output", native_wrapped_gcc_pch_output),
+            (
+                "wrapped Clang module companion",
+                native_wrapped_clang_module_output,
+            ),
+        ],
+    )
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
 fn native_staged_compound_lto_coordinates() -> Result<()> {
     direct_compiler_stages(&[
         ("GCC compound LTO coordinates", native_gcc_lto_compound_link),
@@ -7073,6 +7088,160 @@ fn native_relocatable_module_coordinates(fixture: &DirectCompilerFixture<'_>) ->
     fs::write(roots[1].join("value.h"), "#define VALUE 43\n")?;
     assert_ne!(action_report(&produce(&roots[1], false)?)?.0, key);
     assert_ne!(fs::read(roots[1].join("math.pcm"))?, artifacts[0]);
+    consume(43)
+}
+
+// Keep the wrapper process alive through code generation. Its query
+// invocation describes the selected compiler, but the worker must execute
+// the actual wrapper rather than bypassing it as a terminal exec alias.
+fn serialized_output_driver(cwd: &Path, compiler: &str) -> Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let driver = cwd.join(format!("wrapped-{compiler}"));
+    fs::write(
+        &driver,
+        format!(
+            r#"#!/bin/sh
+for arg in "$@"; do
+    case "$arg" in
+      -\#\#\#|-E|-M|-MM|-fsyntax-only) exec /usr/bin/{compiler} "$@" ;;
+    esac
+done
+/usr/bin/{compiler} "$@" || exit $?
+:
+"#
+        ),
+    )?;
+    fs::set_permissions(&driver, fs::Permissions::from_mode(0o755))?;
+    Ok(driver)
+}
+
+fn native_wrapped_gcc_pch_output(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let compiler = Path::new("/usr/bin/gcc");
+    let cwd = fixture.cwd;
+    let driver = serialized_output_driver(cwd, "gcc")?;
+    fs::write(
+        cwd.join("pch.h"),
+        "#include \"value.h\"\nstatic inline int value(void) { return VALUE; }\n",
+    )?;
+    fs::write(cwd.join("value.h"), "#define VALUE 42\n")?;
+    fs::write(
+        cwd.join("main.c"),
+        "#include \"pch.h\"\nint main(void) { return value(); }\n",
+    )?;
+    let produce = || {
+        fixture.run(
+            &driver,
+            &["-O2", "-x", "c-header", "-c", "pch.h", "-o", "pch.h.gch"],
+            None,
+        )
+    };
+    let (key, origin) = action_report(&produce()?)?;
+    assert_eq!(origin, "worker");
+    let artifact = cwd.join("pch.h.gch");
+    let bytes = fs::read(&artifact)?;
+    fs::remove_file(&artifact)?;
+    assert_eq!(action_report(&produce()?)?, (key.clone(), "hit".into()));
+    assert_eq!(fs::read(&artifact)?, bytes);
+    let consume = |expected| -> Result<()> {
+        let output = fixture.run(
+            compiler,
+            &[
+                "-O2",
+                "-fpch-preprocess",
+                "-H",
+                "-c",
+                "main.c",
+                "-o",
+                "main.o",
+            ],
+            None,
+        )?;
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .lines()
+                .any(|line| line.starts_with('!') && line.ends_with("pch.h.gch")),
+            "GCC did not actually load the delivered PCH: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        fixture.run(compiler, &["main.o", "-o", "program"], None)?;
+        assert_eq!(
+            Command::new(cwd.join("program")).status()?.code(),
+            Some(expected)
+        );
+        Ok(())
+    };
+    consume(42)?;
+    fs::write(cwd.join("value.h"), "#define VALUE 43\n")?;
+    assert_ne!(action_report(&produce()?)?.0, key);
+    consume(43)
+}
+
+fn native_wrapped_clang_module_output(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let compiler = Path::new("/usr/bin/clang++");
+    let cwd = fixture.cwd;
+    let driver = serialized_output_driver(cwd, "clang++")?;
+    fs::write(cwd.join("value.h"), "#define VALUE 42\n")?;
+    fs::write(
+        cwd.join("math.cppm"),
+        "module;\n#include \"value.h\"\nexport module math;\nexport int answer() { return VALUE; }\n",
+    )?;
+    fs::write(
+        cwd.join("main.cpp"),
+        "import math;\nint main() { return answer(); }\n",
+    )?;
+    let produce = || {
+        fixture.run(
+            &driver,
+            &[
+                "-std=c++20",
+                "-O2",
+                "-Werror",
+                "-c",
+                "math.cppm",
+                "-fmodule-output=math.pcm",
+                "-o",
+                "math.o",
+            ],
+            None,
+        )
+    };
+    let (key, origin) = action_report(&produce()?)?;
+    assert_eq!(origin, "worker");
+    let artifacts = [cwd.join("math.pcm"), cwd.join("math.o")];
+    let bytes = artifacts.each_ref().map(fs::read);
+    let [pcm, object] = bytes;
+    let bytes = [pcm?, object?];
+    for path in &artifacts {
+        fs::remove_file(path)?;
+    }
+    assert_eq!(action_report(&produce()?)?, (key.clone(), "hit".into()));
+    for (path, expected) in artifacts.iter().zip(&bytes) {
+        assert_eq!(&fs::read(path)?, expected);
+    }
+    let consume = |expected| -> Result<()> {
+        fixture.run(
+            compiler,
+            &[
+                "-std=c++20",
+                "-O2",
+                "-fmodule-file=math=math.pcm",
+                "-c",
+                "main.cpp",
+                "-o",
+                "main.o",
+            ],
+            None,
+        )?;
+        fixture.run(compiler, &["main.o", "math.o", "-o", "program"], None)?;
+        assert_eq!(
+            Command::new(cwd.join("program")).status()?.code(),
+            Some(expected)
+        );
+        Ok(())
+    };
+    consume(42)?;
+    fs::write(cwd.join("value.h"), "#define VALUE 43\n")?;
+    assert_ne!(action_report(&produce()?)?.0, key);
     consume(43)
 }
 
