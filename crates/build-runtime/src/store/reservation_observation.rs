@@ -20,7 +20,7 @@ pub struct Work {
 
 /// Full declaration work, excluding cheap identity comparisons.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct TreeWork {
+pub struct TreeWork {
     pub verifications: usize,
     pub verified_entries: usize,
     pub closure_entries: usize,

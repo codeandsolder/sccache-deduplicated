@@ -171,7 +171,10 @@ async fn verified_ingress_checks_unpinned_physical_content_and_exact_index_recor
         .open_table(super::TREES)?
         .insert(&id.0, encoded.as_slice())?;
     write.commit()?;
-    assert!(service.offer(ticket, owner, tree)?.missing.is_empty());
+    assert_eq!(
+        service.offer(ticket, owner, tree)?.missing,
+        [] as [BlobRef; 0]
+    );
     assert_eq!(service.commit(ticket).await?, id);
     Ok(())
 }

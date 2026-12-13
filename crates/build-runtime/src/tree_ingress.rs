@@ -1000,7 +1000,7 @@ mod tests {
                     .join()
                     .map_err(|_| anyhow::anyhow!("concurrent offer panicked"))??;
                 assert_eq!(offer.id, id);
-                assert!(offer.missing.is_empty());
+                assert_eq!(offer.missing, [] as [BlobRef; 0]);
             }
             Ok(())
         })
@@ -1037,7 +1037,9 @@ mod tests {
             let Phase::Pending(pending) = &session.phase else {
                 anyhow::bail!("new input should require upload");
             };
-            Arc::clone(&pending.tree)
+            let proof = Arc::clone(&pending.tree);
+            drop(session);
+            proof
         };
         let charged = service.registry()?.bytes;
         assert_eq!(service.offer(ticket, owner, tree.clone())?, offer);
@@ -1079,7 +1081,9 @@ mod tests {
             let Phase::Ready(warm) = &session.phase else {
                 anyhow::bail!("resident input should be ready");
             };
-            assert!(Arc::ptr_eq(warm, &lease));
+            let same = Arc::ptr_eq(warm, &lease);
+            drop(session);
+            assert!(same);
         }
         service.release(ticket)?;
         drop(lease);
@@ -1109,7 +1113,7 @@ mod tests {
         let service = large_ingress_service(&store, 8)?;
         let offer = service.offer(ticket, owner, tree.clone())?;
         assert_eq!(offer.id, id);
-        assert!(offer.missing.is_empty());
+        assert_eq!(offer.missing, [] as [BlobRef; 0]);
         assert_eq!(
             store.take_tree_work(),
             TreeWork {
@@ -1296,7 +1300,7 @@ mod tests {
         for payload in &payloads {
             supply(&service, ticket, owner, payload)?;
         }
-        let upload = started.elapsed() - cold_offer;
+        let upload = started.elapsed().saturating_sub(cold_offer);
         let before_commit = Instant::now();
         assert_eq!(service.commit(ticket).await?, id);
         let cold_commit = before_commit.elapsed();
@@ -1308,11 +1312,9 @@ mod tests {
         );
         let declaration = tree.clone();
         let started = Instant::now();
-        assert!(
-            service
-                .offer(ticket, owner, declaration)?
-                .missing
-                .is_empty()
+        assert_eq!(
+            service.offer(ticket, owner, declaration)?.missing,
+            [] as [BlobRef; 0]
         );
         eprintln!(
             "exact replay={:?}, work={:?}, reservations={:?}",
@@ -1323,11 +1325,9 @@ mod tests {
         let declaration = tree.clone();
         let warm_ticket = Ticket(rand::random());
         let started = Instant::now();
-        assert!(
-            service
-                .offer(warm_ticket, owner, declaration)?
-                .missing
-                .is_empty()
+        assert_eq!(
+            service.offer(warm_ticket, owner, declaration)?.missing,
+            [] as [BlobRef; 0]
         );
         assert_eq!(service.commit(warm_ticket).await?, id);
         eprintln!(
