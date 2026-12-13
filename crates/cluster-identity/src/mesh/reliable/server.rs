@@ -159,6 +159,15 @@ impl Window {
         }
     }
 
+    // Once expired, a receiver can never be revived by another lookup.
+    fn expire_if_idle(&mut self, now: Instant) -> bool {
+        if self.expired || now.saturating_duration_since(self.touched) >= idle_lifetime() {
+            self.expired = true;
+            self.entries.clear();
+        }
+        self.expired
+    }
+
     const fn accepts(&self, sequence: Sequence) -> bool {
         sequence.number >= self.floor && sequence.number - self.floor < WINDOW
     }
@@ -202,20 +211,14 @@ struct ReceiverSession {
 impl ReceiverSession {
     fn expire_if_idle(&self, now: Instant) -> bool {
         let mut window = self.window.lock().unwrap_or_else(PoisonError::into_inner);
-        if now.saturating_duration_since(window.touched) >= idle_lifetime() {
-            window.expired = true;
-            window.entries.clear();
-        }
-        let expired = window.expired;
+        let expired = window.expire_if_idle(now);
         drop(window);
         expired
     }
 
     fn touch(&self, now: Instant) -> bool {
         let mut window = self.window.lock().unwrap_or_else(PoisonError::into_inner);
-        if window.expired || now.saturating_duration_since(window.touched) >= idle_lifetime() {
-            window.expired = true;
-            window.entries.clear();
+        if window.expire_if_idle(now) {
             return false;
         }
         window.touched = now;

@@ -454,7 +454,7 @@ mod wire_frame_tests {
                 codec,
             )
             .await?;
-            assert_eq!(empty, []);
+            assert_eq!(empty, Vec::<u8>::new());
         }
         Ok(())
     }
