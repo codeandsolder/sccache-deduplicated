@@ -556,7 +556,17 @@ cmp out/source-proof-isolation.o "$root/root-private/proof-root-reference.o"
 cmp out/source.d "$root/root-private/proof-root-reference.d"
 # Match the trace roots to the exact native action keys rather than rely on
 # optional output-name attributes propagated by the private executor.
-printf '%s\n' "$proof_key" "$root_proof_key" > "$action_dir/source-proof-keys"
+printf '%s\n' "$proof_key" "$root_proof_key" > "$action_dir/source-proof-keys.tmp"
+mv "$action_dir/source-proof-keys.tmp" "$action_dir/source-proof-keys"
+
+# Shutdown flushes to the durable spool, not necessarily to the remote
+# collector. Keep the actual daemon alive until the test has received its
+# last trace. Bound the wait and clean up normally on a failed assertion.
+for ((i=0; i<600; i++)); do
+    [[ -e "$action_dir/source-proof-collected" ]] && break
+    sleep .1
+done
+[[ -e "$action_dir/source-proof-collected" ]]
 
 stats | jq -e '[.stats.dist_compiles[]] | add > 0' >/dev/null
 rg -q 'shared toolchain memo: reused [1-9][0-9]* files' "$root/server.log"

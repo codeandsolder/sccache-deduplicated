@@ -690,7 +690,7 @@ fn shared_daemon_credential_isolation() -> Result<()> {
         b"credential restricted origin content",
     )?;
     drop(listener);
-    let distributed = Command::new("sudo")
+    let mut distributed = Command::new("sudo")
         .args(["-n", "bash"])
         .arg(script)
         .arg(binary)
@@ -701,34 +701,57 @@ fn shared_daemon_credential_isolation() -> Result<()> {
         .arg(&manifest_path)
         .arg(&trace_path)
         .arg(&worker_path)
-        .status()?;
+        .spawn()?;
+    // The node's shutdown barrier guarantees local spool publication,
+    // not remote delivery. Receive the final traces before letting the
+    // fixture stop its node. Release the fixture even on a collector error.
+    let proof_keys_path = declared.join("source-proof-keys");
+    let received = (|| -> Result<_> {
+        let start = Instant::now();
+        while !proof_keys_path.is_file() {
+            if let Some(status) = distributed.try_wait()? {
+                anyhow::bail!(
+                    "shared native daemon regression exited before trace collection: {status}"
+                );
+            }
+            ensure!(
+                start.elapsed() < Duration::from_secs(240),
+                "shared proof fixture did not finish"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&fs::read(declared.join("first.json"))?)?;
+        let declared_action = receipt["action"]
+            .as_str()
+            .context("missing shared action receipt")?;
+        let proof_keys = fs::read_to_string(&proof_keys_path)?;
+        let keys = proof_keys.lines().collect::<Vec<_>>();
+        let spans = collector
+            .collect(|spans| {
+                declared_command_trace_ready(spans, declared_action)
+                    && failed_command_trace_ready(spans)
+                    && shared_source_proof_roots(spans, &keys).len() >= 4
+            })
+            .with_context(|| format!("shared compilation traces for {keys:?}"))?;
+        Ok((declared_action.to_owned(), proof_keys, spans))
+    })();
+    let release = fs::write(declared.join("source-proof-collected"), b"");
+    let status = distributed.wait()?;
     drop(filesystem);
-    if !distributed.success() {
+    if !status.success() {
         report_fleet_logs(&fleet)?;
     }
     ensure!(
-        distributed.success(),
-        "shared native daemon regression failed: {distributed}"
+        status.success(),
+        "shared native daemon regression failed: {status}"
     );
-    let receipt: serde_json::Value =
-        serde_json::from_slice(&fs::read(declared.join("first.json"))?)?;
-    let declared_action = receipt["action"]
-        .as_str()
-        .context("missing shared action receipt")?;
-    let proof_keys = fs::read_to_string(declared.join("source-proof-keys"))?;
+    release?;
+    let (declared_action, proof_keys, spans) = received?;
     let keys = proof_keys.lines().collect::<Vec<_>>();
-    // All trace exporters run asynchronously. Do not drain and discard
-    // other requests while waiting for one earlier trace to arrive.
-    let spans = collector
-        .collect(|spans| {
-            declared_command_trace_ready(spans, declared_action)
-                && failed_command_trace_ready(spans)
-                && shared_source_proof_roots(spans, &keys).len() >= 4
-        })
-        .with_context(|| format!("shared compilation traces for {keys:?}"))?;
     assert_declared_command_traces(
         &spans,
-        declared_action,
+        &declared_action,
         &fixture_worker_name(temporary.path())?,
         fleet.worker_id,
     )?;
@@ -2929,7 +2952,14 @@ fn native_c_preprocessing_proofs_eliminate_warm_launches() -> Result<()> {
         );
         // An earlier missing header was part of the proof even though it
         // was not a content input. Inserting it must invalidate the result.
-        fs::write(cwd.join("first/value.h"), b"#define VALUE 91\n")?;
+        fs::write(
+            cwd.join("first/value.h"),
+            if caller_owned {
+                b"#define VALUE 191\n".as_slice()
+            } else {
+                b"#define VALUE 91\n".as_slice()
+            },
+        )?;
         let (shadowed, trace, shadowed_object, shadowed_dependencies, _, _) = run()?;
         assert_eq!(shadowed.1, "worker");
         assert_ne!(shadowed.0, cold.0);
