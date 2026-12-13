@@ -574,50 +574,71 @@ impl ProbeMemo {
         key: [u8; 32],
         compute: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
+        self.memo_immutable_value(key, false, compute, |_| true)
+            .map(|(value, _)| value)
+    }
+
+    /// Read through the client-local memo to an immutable fact producer.
+    /// A returned boolean distinguishes a local hit from the producer's result.
+    /// A refresh replaces the retained answer; interrupted executions are not
+    /// facts. Neither an immutable answer nor its CAS reference ages with the
+    /// mutable filesystem metadata clock.
+    pub(super) fn memo_immutable_value<T: Serialize + serde::de::DeserializeOwned>(
+        &self,
+        key: [u8; 32],
+        refresh: bool,
+        compute: impl FnOnce() -> Result<T>,
+        retain: impl FnOnce(&T) -> bool,
+    ) -> Result<(T, bool)> {
         self.transact(ProbeKey(key), |previous| {
-            match previous.and_then(|bytes| crate::ipc::decode::<Option<T>>(bytes).ok()) {
-                Some(Some(value)) => {
-                    #[cfg(test)]
-                    self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    return Ok((value, Update::Keep));
+            if !refresh {
+                match previous.and_then(|bytes| crate::ipc::decode::<Option<T>>(bytes).ok()) {
+                    Some(Some(value)) => {
+                        #[cfg(test)]
+                        self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return Ok(((value, true), Update::Keep));
+                    }
+                    Some(None) => {
+                        return self.artifact(key, |offer| {
+                            let available = matches!(&offer, Offer::Retained(_));
+                            if let Offer::Retained(Some(artifact)) = offer
+                                && let Ok(value) =
+                                    artifact.decode::<T>(&mut super::preparation::checkpoint)
+                            {
+                                #[cfg(test)]
+                                self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                return Ok((((value, true), Update::Keep), ArtifactUpdate::Keep));
+                            }
+                            let value = compute()?;
+                            let publication = if available && retain(&value) {
+                                probe_artifact::encode(&value)
+                                    .map_or(ArtifactUpdate::Discard, ArtifactUpdate::Publish)
+                            } else {
+                                ArtifactUpdate::Discard
+                            };
+                            Ok((((value, false), Update::Keep), publication))
+                        });
+                    }
+                    None => {}
                 }
-                Some(None) => {
-                    return self.artifact(key, |offer| {
-                        let available = matches!(&offer, Offer::Retained(_));
-                        if let Offer::Retained(Some(artifact)) = offer
-                            && let Ok(value) =
-                                artifact.decode::<T>(&mut super::preparation::checkpoint)
-                        {
-                            #[cfg(test)]
-                            self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            return Ok(((value, Update::Keep), ArtifactUpdate::Keep));
-                        }
-                        let value = compute()?;
-                        let publication = if available {
-                            probe_artifact::encode(&value)
-                                .map_or(ArtifactUpdate::Discard, ArtifactUpdate::Publish)
-                        } else {
-                            ArtifactUpdate::Discard
-                        };
-                        Ok(((value, Update::Keep), publication))
-                    });
-                }
-                None => {}
             }
             let value = compute()?;
+            if !retain(&value) {
+                return Ok(((value, false), Update::Discard));
+            }
             let inline = sccache_binary_codec::encoding()
                 .with_limit(MAX_ENTRY_BYTES as u64)
                 .encoded_size(&Some(&value))
                 .ok()
                 .and_then(|_| crate::ipc::encode(&Some(&value)).ok());
             let update = match inline {
-                Some(bytes) if bytes.len() <= MAX_ENTRY_BYTES => Update::Publish(bytes),
+                Some(bytes) if bytes.len() <= MAX_ENTRY_BYTES => Update::PublishImmutable(bytes),
                 _ => self.artifact(key, |offer| {
                     let update = if matches!(offer, Offer::Unavailable) {
                         (Update::Discard, ArtifactUpdate::Discard)
                     } else if let Ok(file) = probe_artifact::encode(&value) {
                         (
-                            Update::Publish(crate::ipc::encode(&None::<T>)?),
+                            Update::PublishImmutable(crate::ipc::encode(&None::<T>)?),
                             ArtifactUpdate::Publish(file),
                         )
                     } else {
@@ -626,7 +647,7 @@ impl ProbeMemo {
                     Ok(update)
                 })?,
             };
-            Ok((value, update))
+            Ok(((value, false), update))
         })
     }
 

@@ -1,0 +1,746 @@
+//! Explicit C driver observations. Immutable toolchain facts are ordinary
+//! global native actions; caller-dependent observations remain on the client.
+//! The supervisor memo is a read-through acceleration of these same answers,
+//! not a second distributed cache or a compiler execution admission.
+use super::{NativeCompilerClient, broker};
+use crate::{
+    build_runtime::{
+        ActionMode, BuildPath, CommandSpec, ContentId, ExecutionRoot, ExecutionSpec, MappedTree,
+        OutputKind, OutputSpec, TreeMetadata, TreePath, TreeRecipe, wire::RuntimeDependencies,
+    },
+    compiler::{
+        CCompilerKind,
+        args::{ArgsIter, Argument},
+        c, c_driver_environment, clang,
+        gcc::{self, ArgData},
+        probe_memo::{Invocation, ProbeInput},
+    },
+    protocol::{CompileFinished, NativeBuildSource, NativeCompileReport, NativeStage},
+    server::{
+        activity::{self, Phase},
+        shared::installations::ManagedEnvironment,
+    },
+};
+use anyhow::{Result, ensure};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::{OsStr, OsString},
+    io::Write,
+    os::unix::{ffi::OsStrExt, fs::PermissionsExt, process::ExitStatusExt},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
+};
+use tokio::runtime::Handle;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct QueryShape {
+    stdin: bool,
+    /// No source files or caller search coordinates participate.
+    closed: bool,
+    /// The answer contains only built-in compiler facts, not host paths.
+    compiler_fact: bool,
+    /// A scalar driver identity query does not require the frontend or sysroot.
+    scalar: bool,
+    native_cpu: bool,
+    compile: bool,
+}
+
+fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
+    if !matches!(kind, CCompilerKind::Gcc | CCompilerKind::Clang)
+        || c_driver_environment::opaque_driver_extension(args)
+    {
+        return None;
+    }
+    let driver_query = c::is_driver_query(kind, args);
+    let mut shape = QueryShape {
+        stdin: false,
+        closed: true,
+        compiler_fact: true,
+        scalar: false,
+        native_cpu: false,
+        compile: false,
+    };
+    let mut preprocess = false;
+    let mut scalar = false;
+    let mut scalar_only = true;
+    let mut dry_run = false;
+    let mut null_source = false;
+    let mut output_count = 0;
+    let mut simple = true;
+    for arg in ArgsIter::new(args.iter().cloned(), (gcc::ARGS, clang::ARGS)).with_double_dashes() {
+        let arg = arg.ok()?;
+        let flag = arg.flag_or_raw().as_encoded_bytes();
+        match &arg {
+            Argument::Raw(path) if path == "-" => shape.stdin = true,
+            Argument::Raw(path) if path == "/dev/null" => null_source = true,
+            Argument::Raw(_) => shape.closed = false,
+            _ => {}
+        }
+        if c::is_native_codegen_arg(arg.flag_or_raw()) {
+            shape.native_cpu = true;
+        }
+        match flag {
+            b"-c" | b"-S" | b"-fsyntax-only" => shape.compile = true,
+            b"-E" | b"-M" | b"-MM" => preprocess = true,
+            b"-###" => {
+                dry_run = true;
+                shape.compiler_fact = false;
+            }
+            b"-dumpmachine" | b"-dumpversion" | b"-dumpfullversion" => scalar = true,
+            b"--version" if kind == CCompilerKind::Gcc => scalar = true,
+            b"--version" | b"-v" | b"-V" | b"-version" | b"-qversion" => {
+                shape.compiler_fact = false
+            }
+            value if value.starts_with(b"-print-") && !value.starts_with(b"-print-multi-") => {
+                shape.compiler_fact = false
+            }
+            _ => {}
+        }
+        scalar_only &= matches!(
+            flag,
+            b"-dumpmachine"
+                | b"-dumpversion"
+                | b"-dumpfullversion"
+                | b"--version"
+                | b"-m32"
+                | b"-m64"
+                | b"-mx32"
+        ) || flag.starts_with(b"-march=")
+            || flag.starts_with(b"-mcpu=")
+            || flag.starts_with(b"-mtune=");
+        // Closed source actions may have ordinary language, warning, target,
+        // optimization and macro options, but no external inputs or side files.
+        simple &= matches!(
+            flag,
+            b"-c"
+                | b"-S"
+                | b"-fsyntax-only"
+                | b"-x"
+                | b"-o"
+                | b"-pipe"
+                | b"/dev/null"
+                | b"-"
+                | b"-pedantic"
+                | b"-pedantic-errors"
+        ) || [b"-W".as_slice(), b"-O", b"-m", b"-std=", b"-D", b"-U"]
+            .iter()
+            .any(|prefix| flag.starts_with(prefix))
+            || matches!(
+                flag,
+                b"-fPIC"
+                    | b"-fpic"
+                    | b"-fPIE"
+                    | b"-fpie"
+                    | b"-fno-pic"
+                    | b"-fno-pie"
+                    | b"-fno-builtin"
+                    | b"-ffreestanding"
+                    | b"-fno-strict-aliasing"
+                    | b"-fno-stack-protector"
+                    | b"-fstack-protector"
+                    | b"-fstack-protector-strong"
+            );
+        match arg.get_data() {
+            Some(ArgData::StdinInput) => shape.stdin = true,
+            Some(ArgData::Output(path)) if !driver_query => {
+                output_count += 1;
+                if path == Path::new("-") {
+                    return None;
+                }
+            }
+            Some(ArgData::Output(path))
+                if path == Path::new("/dev/null") || path == Path::new("-") => {}
+            // Dry runs do not create the requested output; all other file
+            // producers keep the existing artifact-aware compiler route.
+            Some(ArgData::Output(_)) if args.iter().any(|arg| arg == "-###") => {
+                shape.closed = false
+            }
+            Some(
+                ArgData::Output(_)
+                | ArgData::DepArgumentPath(_)
+                | ArgData::NeedDepTarget
+                | ArgData::SerializeDiagnostics(_)
+                | ArgData::ClangModuleOutput(_)
+                | ArgData::ProfileGenerate
+                | ArgData::TestCoverage
+                | ArgData::Coverage
+                | ArgData::SplitDwarf
+                | ArgData::ModuleOnlyFlag,
+            ) => return None,
+            Some(
+                ArgData::PassThroughPath(_)
+                | ArgData::PreprocessorArgumentPath(_)
+                | ArgData::ExtraHashFile(_)
+                | ArgData::ExtraHashFileClangModuleFile(_)
+                | ArgData::ClangProfileUse(_),
+            ) => shape.closed = false,
+            _ => {}
+        }
+        if matches!(
+            flag,
+            b"-Wp" | b"-Xpreprocessor" | b"-aux-info" | b"-save-temps" | b"--save-temps"
+        ) || flag.starts_with(b"-save-temps=")
+            || flag.starts_with(b"--save-temps=")
+            || flag.starts_with(b"-fdump-")
+            || flag.starts_with(b"-fdiagnostics-add-output")
+            || flag.starts_with(b"-fdiagnostics-format=sarif-file")
+            || flag.starts_with(b"-fdiagnostics-format=json-file")
+        {
+            return None;
+        }
+    }
+    if !driver_query {
+        if !shape.compile
+            || !shape.closed
+            || !null_source
+            || shape.stdin
+            || !simple
+            || output_count > 1
+            || (output_count != 1 && !args.iter().any(|arg| arg == "-fsyntax-only"))
+        {
+            return None;
+        }
+    } else {
+        shape.compile = false;
+    }
+    shape.scalar = scalar
+        && scalar_only
+        && shape.closed
+        && !shape.stdin
+        && !dry_run
+        && !preprocess
+        && shape.compiler_fact
+        && !shape.native_cpu;
+    // A real source or a source passed through stdin is not an immutable
+    // compiler fact merely because the driver was invoked with -E.
+    if preprocess && !shape.closed {
+        shape.compiler_fact = false;
+    }
+    Some(shape)
+}
+
+/// Canonicalize only the declared destination, not any other argument.
+fn normalize_destination(args: &mut Vec<OsString>, cwd: &Path) -> Option<PathBuf> {
+    let mut index = 0;
+    while index < args.len() {
+        if args[index] == "-o" {
+            let path = PathBuf::from(args.get(index + 1)?);
+            if path == Path::new("/dev/null") {
+                return None;
+            }
+            args[index + 1] = "/out/probe".into();
+            return Some(cwd.join(path));
+        }
+        if let Some(path) = args[index]
+            .as_encoded_bytes()
+            .strip_prefix(b"-o")
+            .filter(|p| !p.is_empty())
+        {
+            let path = PathBuf::from(OsStr::from_bytes(path));
+            if path == Path::new("/dev/null") {
+                return None;
+            }
+            args.splice(
+                index..=index,
+                [OsString::from("-o"), OsString::from("/out/probe")],
+            );
+            return Some(cwd.join(path));
+        }
+        index += 1;
+    }
+    None
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ProbeAnswer {
+    finished: CompileFinished,
+    artifact: Option<Vec<u8>>,
+}
+
+fn deliver_probe(bytes: &[u8], destination: &Path) -> Result<()> {
+    let parent = destination
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("probe destination has no parent"))?;
+    let mut stages = crate::output_staging::StageDirectories::default();
+    let (stage, file) = stages.create(parent)?;
+    (&file).write_all(bytes)?;
+    file.set_permissions(std::fs::Permissions::from_mode(
+        0o666 & !crate::util::current_umask().unwrap_or(0o022),
+    ))?;
+    drop(file);
+    stage.persist(destination)
+}
+
+fn caller_override(name: &OsStr, value: &OsStr) -> bool {
+    !value.is_empty()
+        && (name.as_encoded_bytes().starts_with(b"LD_")
+            || name.as_encoded_bytes().starts_with(b"GCC_")
+            || name.as_encoded_bytes().starts_with(b"COLLECT_")
+            || name.as_encoded_bytes().starts_with(b"COMPILER_")
+            || name.as_encoded_bytes().starts_with(b"CLANG_")
+            || name.as_encoded_bytes().starts_with(b"RC_")
+            || name.as_encoded_bytes().starts_with(b"LTO_")
+            || c_driver_environment::darwin_variable(name)
+            || matches!(
+                name.to_str(),
+                Some(
+                    "GLIBC_TUNABLES"
+                        | "LIBRARY_PATH"
+                        | "CPATH"
+                        | "C_INCLUDE_PATH"
+                        | "CPLUS_INCLUDE_PATH"
+                        | "OBJC_INCLUDE_PATH"
+                        | "CXX_MODULE_MAPPER"
+                        | "CCC_OVERRIDE_OPTIONS"
+                        | "STAGING_DIR"
+                        | "DEPENDENCIES_OUTPUT"
+                        | "SUNPRO_DEPENDENCIES"
+                )
+            ))
+}
+
+/// The managed base supplies the executable search, locale and temporary
+/// namespace. Build-system PATH prefixes and unrelated caller variables are
+/// not compiler information. Environment search queries keep their own PATH.
+fn closed_environment(environment: &[(OsString, OsString)]) -> Vec<(OsString, OsString)> {
+    let mut env = BTreeMap::from([
+        (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
+        ("LANG".into(), "C".into()),
+        ("LC_ALL".into(), "C".into()),
+        ("TZ".into(), "UTC".into()),
+        ("TMPDIR".into(), "/tmp".into()),
+    ]);
+    let epoch = environment
+        .iter()
+        .rev()
+        .find(|(name, _)| name == "SOURCE_DATE_EPOCH")
+        .map(|(_, value)| value.as_os_str());
+    env.insert(
+        "SOURCE_DATE_EPOCH".into(),
+        c_driver_environment::normalize_epoch(epoch),
+    );
+    env.into_iter().collect()
+}
+
+pub(crate) struct DriverProbe {
+    client: Arc<NativeCompilerClient>,
+    executable: PathBuf,
+    cwd: PathBuf,
+    args: Vec<OsString>,
+    environment: Vec<(OsString, OsString)>,
+    managed: Option<Arc<ManagedEnvironment>>,
+    shape: QueryShape,
+    destination: Option<PathBuf>,
+    mode: ActionMode,
+    pool: Handle,
+}
+
+impl NativeCompilerClient {
+    /// Recognize indexed drivers before ordinary compiler detection. For an
+    /// unmanaged compiler the caller supplies the detected grammar instead.
+    pub(crate) async fn prepare_driver_probe(
+        self: &Arc<Self>,
+        executable: PathBuf,
+        cwd: PathBuf,
+        args: &[OsString],
+        environment: &[(OsString, OsString)],
+        kind: Option<CCompilerKind>,
+        cache_control: crate::compiler::CacheControl,
+        pool: &Handle,
+    ) -> Result<Option<DriverProbe>> {
+        if ![CCompilerKind::Gcc, CCompilerKind::Clang]
+            .into_iter()
+            .any(|kind| query_shape(kind, args).is_some())
+        {
+            return Ok(None);
+        }
+        let memo = self.compiler_probes();
+        let managed =
+            crate::compiler::preparation::blocking(pool, move || memo.managed_environment())
+                .await??;
+        let executable = self.aliases.resolve(executable)?;
+        let executable = cwd.join(executable);
+        let declared = managed.as_ref().and_then(|env| env.driver(&executable));
+        let declared_kind = match declared {
+            Some(crate::build_runtime::CompilerDriver::Gcc { .. }) => Some(CCompilerKind::Gcc),
+            Some(crate::build_runtime::CompilerDriver::Clang { .. }) => Some(CCompilerKind::Clang),
+            _ => None,
+        };
+        let Some(kind) = declared_kind.or(kind) else {
+            return Ok(None);
+        };
+        let Some(shape) = query_shape(kind, args) else {
+            return Ok(None);
+        };
+        // Ambient extensions can perform arbitrary effects. Keep their
+        // established execution route rather than memoizing an opaque script.
+        if environment.iter().any(|(name, value)| {
+            !value.is_empty()
+                && matches!(
+                    name.to_str(),
+                    Some(
+                        "LD_PRELOAD"
+                            | "LD_AUDIT"
+                            | "CCC_OVERRIDE_OPTIONS"
+                            | "DEPENDENCIES_OUTPUT"
+                            | "SUNPRO_DEPENDENCIES"
+                    )
+                )
+        }) {
+            return Ok(None);
+        }
+        let managed = declared_kind.and(managed);
+        if managed.is_none() && c::validate_automatic_c_toolchain(&executable, environment).is_err()
+        {
+            return Ok(None);
+        }
+        let environment = c_driver_environment::link_environment(args, environment.to_vec(), false);
+        if shape.compile
+            && (managed.is_none()
+                || shape.native_cpu
+                || environment
+                    .iter()
+                    .any(|(name, value)| caller_override(name, value)))
+        {
+            return Ok(None);
+        }
+        let mut args = args.to_vec();
+        let destination = if shape.compile {
+            normalize_destination(&mut args, &cwd)
+        } else {
+            None
+        };
+        Ok(Some(DriverProbe {
+            client: Arc::clone(self),
+            executable,
+            cwd,
+            args,
+            environment,
+            destination,
+            managed,
+            shape,
+            mode: cache_control.native_mode()?,
+            pool: pool.clone(),
+        }))
+    }
+}
+
+impl DriverProbe {
+    pub(crate) const fn requires_stdin(&self) -> bool {
+        self.shape.stdin
+    }
+
+    pub(crate) async fn run(self, stdin: Option<Vec<u8>>) -> Result<CompileFinished> {
+        ensure!(
+            stdin.is_some() == self.shape.stdin,
+            "missing or unexpected compiler query stdin"
+        );
+        activity::phase(Phase::CompilerQuery);
+        let pool = self.pool.clone();
+        let client = Arc::clone(&self.client);
+        crate::compiler::preparation::limit_detection(
+            &client,
+            crate::compiler::preparation::blocking(&pool, move || self.run_sync(stdin)),
+        )
+        .await?
+    }
+
+    fn run_sync(self, stdin: Option<Vec<u8>>) -> Result<CompileFinished> {
+        let started = Instant::now();
+        let overrides = self
+            .environment
+            .iter()
+            .any(|(name, value)| caller_override(name, value));
+        let closed = self.shape.closed && stdin.as_ref().is_none_or(Vec::is_empty) && !overrides;
+        let global = closed
+            && self.shape.compiler_fact
+            && !self.shape.native_cpu
+            && (self.managed.is_some() || self.shape.scalar);
+        let memo = self.client.compiler_probes();
+        if global {
+            let env = closed_environment(&self.environment);
+            let identity = if let Some(managed) = &self.managed {
+                ContentId(managed.id().0)
+            } else {
+                self.client
+                    .toolchain_digests
+                    .file_digest(&self.executable)?
+                    .id
+            };
+            // The scalar unmanaged query is a fact of the binary and its
+            // invocation name. Its installation/worktree prefix is incidental.
+            let name = if self.managed.is_some() {
+                self.executable.as_os_str()
+            } else {
+                self.executable
+                    .file_name()
+                    .unwrap_or(self.executable.as_os_str())
+            };
+            let key = sccache_binary_codec::encoding().digest(
+                b"sccache-global-c-driver-probe-v1\0",
+                &(identity, name.as_encoded_bytes(), &self.args, &env, &stdin),
+            )?;
+            let mode = self.mode;
+            let destination = self.destination.clone();
+            let (answer, local_hit) = memo.memo_immutable_value(
+                key,
+                mode == ActionMode::Refresh,
+                || self.execute_global(env, stdin, ContentId(key)),
+                |result| result.finished.retcode.is_some() && result.finished.signal.is_none(),
+            )?;
+            let ProbeAnswer {
+                mut finished,
+                artifact,
+            } = answer;
+            if let (Some(bytes), Some(destination)) = (artifact, destination) {
+                deliver_probe(&bytes, &destination)?;
+            }
+            if local_hit {
+                for report in &mut finished.native {
+                    report.source = NativeBuildSource::Hit;
+                    report.duration = started.elapsed();
+                    report.mode = mode;
+                }
+            }
+            finished.native = finished
+                .native
+                .into_iter()
+                .map(activity::native_stage)
+                .collect();
+            return Ok(finished);
+        }
+        let environment = if closed
+            && self.managed.is_some()
+            && self.shape.compiler_fact
+            && self.shape.native_cpu
+        {
+            closed_environment(&self.environment)
+        } else {
+            self.environment.clone()
+        };
+        let invocation = Invocation::new(
+            &self.executable,
+            &self.cwd,
+            &environment,
+            self.args,
+            stdin.map(ProbeInput::Stdin),
+        );
+        // Local path queries validate their actual search inputs. Immutable
+        // host facts (native CPU, managed compiler) do not need a witness.
+        let output = if closed
+            && self.shape.compiler_fact
+            && self.shape.native_cpu
+            && let Some(managed) = &self.managed
+        {
+            memo.run_immutable(&invocation, ContentId(managed.id().0))?
+        } else {
+            memo.run_sync(&invocation)?
+        };
+        Ok(CompileFinished {
+            retcode: output.status.code(),
+            signal: output.status.signal(),
+            stdout: output.stdout,
+            stderr: output.stderr,
+            ..CompileFinished::default()
+        })
+    }
+
+    fn execute_global(
+        self,
+        environment: Vec<(OsString, OsString)>,
+        stdin: Option<Vec<u8>>,
+        semantic: ContentId,
+    ) -> Result<ProbeAnswer> {
+        let started = Instant::now();
+        let mut inputs = if let Some(managed) = &self.managed {
+            vec![managed.tree()?]
+        } else {
+            // Scalar version facts need only the real driver and its runtime.
+            let mut builder = crate::dist::pkg::ToolchainPackageBuilder::new();
+            builder.add_common()?;
+            builder.add_executable_and_deps(self.executable.clone(), &environment, &self.cwd)?;
+            vec![
+                builder
+                    .into_native_toolchain()?
+                    .mapping
+                    .prepare_with_cache(&self.client.toolchain_digests, None)?,
+            ]
+        };
+        let mut command = CommandSpec {
+            address_space: Default::default(),
+            umask: 0o022,
+            executable: BuildPath::new(self.executable.as_os_str().as_bytes().to_vec())?,
+            argv0: crate::compiler::invocation_argv0(self.executable.as_os_str())
+                .map(|value| value.as_encoded_bytes().to_vec()),
+            stdin: None,
+            arguments: self
+                .args
+                .into_iter()
+                .map(|arg| arg.as_encoded_bytes().to_vec())
+                .collect(),
+            cwd: BuildPath::new(b"/".to_vec())?,
+            environment: environment
+                .into_iter()
+                .map(|(name, value)| {
+                    (
+                        name.as_encoded_bytes().to_vec(),
+                        value.as_encoded_bytes().to_vec(),
+                    )
+                })
+                .collect(),
+        };
+        let mut outputs = BTreeMap::new();
+        let mut destinations = BTreeMap::new();
+        let mut scratch = BTreeSet::new();
+        let temporary = if self.destination.is_some() {
+            Some(tempfile::tempdir()?)
+        } else {
+            None
+        };
+        if let Some(directory) = &temporary {
+            let mut mapping = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
+            mapping.add_directory(TreePath::new(b"out".to_vec())?)?;
+            inputs.push(mapping.prepare()?);
+            outputs.insert(
+                "probe".to_owned(),
+                OutputSpec {
+                    path: BuildPath::new(b"/out/probe".to_vec())?,
+                    required: true,
+                    kind: OutputKind::File,
+                },
+            );
+            destinations.insert("probe".to_owned(), directory.path().join("probe"));
+        }
+        if self.shape.compile {
+            scratch.insert(BuildPath::new(b"/tmp".to_vec())?);
+        }
+        let root_inputs = inputs.len();
+        if let Some(bytes) = stdin {
+            let mut mapping = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
+            let path = TreePath::new(b"probe-stdin".to_vec())?;
+            let blob = crate::build_runtime::BlobRef {
+                id: ContentId::of(&bytes),
+                size: bytes.len() as u64,
+            };
+            mapping.add_bytes(path, bytes, TreeMetadata::compiler_file(0o644))?;
+            let tree = mapping.prepare()?;
+            command.stdin = Some(crate::build_runtime::CommandInput {
+                tree: tree.id(),
+                blob,
+            });
+            inputs.push(tree);
+        }
+        let root = ExecutionRoot::resolve_prepared(
+            TreeRecipe::union(
+                TreeMetadata::COMPILER_DIRECTORY,
+                inputs[..root_inputs].iter().map(|tree| tree.id()),
+            ),
+            &inputs,
+        )?;
+        let spec = ExecutionSpec {
+            platform: self.client.policy.platform,
+            root,
+            command,
+            mounts: BTreeMap::new(),
+            outputs,
+            unkeyed_environment: BTreeSet::new(),
+            late_link: None,
+            runtime_dependencies: RuntimeDependencies::Static,
+            rust_argument_offset: None,
+            early_outputs: BTreeSet::new(),
+            working_inputs: BTreeSet::new(),
+            working_producer: None,
+            compiler_result: (!self.shape.compile)
+                .then_some(crate::build_runtime::CompilerResultIdentity { semantic }),
+            scratch,
+        };
+        let (_, key) = activity::record_action_fingerprint(&spec)?;
+        let result = self.pool.block_on(Arc::clone(&self.client).execute_action(
+            broker::ActionSubmission {
+                dependency_resolver: None,
+                spec,
+                mode: self.mode,
+                inputs,
+                destinations,
+                retained: BTreeSet::new(),
+                native_descriptors: self.client.native_descriptors.clone(),
+                relocate_split_dwarf: false,
+                gcov_delivery: None,
+            },
+            &self.pool,
+        ))?;
+        let artifact = if result.output.status.success() {
+            temporary
+                .as_ref()
+                .map(|directory| std::fs::read(directory.path().join("probe")))
+                .transpose()?
+        } else {
+            None
+        };
+        Ok(ProbeAnswer {
+            artifact,
+            finished: CompileFinished {
+                retcode: result.output.status.code(),
+                signal: result.output.status.signal(),
+                stdout: result.output.stdout,
+                stderr: result.output.stderr,
+                native: vec![NativeCompileReport {
+                    key,
+                    source: result.source,
+                    mode: self.mode,
+                    stage: NativeStage::Command,
+                    successful: result.output.status.success(),
+                    duration: started.elapsed(),
+                }],
+                ..CompileFinished::default()
+            },
+        })
+    }
+}
+
+#[test]
+fn driver_facts_and_caller_queries_have_distinct_scopes() {
+    let args = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<_>>();
+    let shape = |values: &[&str]| query_shape(CCompilerKind::Gcc, &args(values));
+    assert!(shape(&["-dumpmachine"]).unwrap().scalar);
+    assert!(shape(&["-dumpversion", "-m32"]).unwrap().compiler_fact);
+    assert!(!shape(&["-print-prog-name=ld"]).unwrap().compiler_fact);
+    assert!(
+        shape(&["-dumpmachine", "-march=native"])
+            .unwrap()
+            .native_cpu
+    );
+    assert!(shape(&["-E", "-dM", "-x", "c", "-"]).unwrap().stdin);
+    assert!(
+        shape(&[
+            "-Werror",
+            "-Werror=incompatible-pointer-types",
+            "-c",
+            "-x",
+            "c",
+            "/dev/null",
+            "-o",
+            "a.o"
+        ])
+        .unwrap()
+        .compile
+    );
+    assert!(shape(&["-c", "real.c", "-o", "a.o"]).is_none());
+    assert!(shape(&["-c", "-x", "c", "/dev/null", "-MF", "dep", "-o", "a.o"]).is_none());
+    assert!(
+        shape(&["-E", "-dM", "-x", "c", "/dev/null"])
+            .unwrap()
+            .closed
+    );
+    assert!(!shape(&["-E", "-I", "headers", "probe.c"]).unwrap().closed);
+    assert!(shape(&["-E", "-MD", "probe.c"]).is_none());
+    assert!(shape(&["-E", "-o", "probe.i", "probe.c"]).is_none());
+    assert_eq!(
+        closed_environment(&[("PATH".into(), "/arbitrary/worktree/bin".into())]),
+        closed_environment(&[
+            ("PATH".into(), "/other/bin".into()),
+            ("CARGO_MANIFEST_DIR".into(), "/other".into())
+        ])
+    );
+}

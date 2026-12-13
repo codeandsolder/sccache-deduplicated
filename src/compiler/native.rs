@@ -42,6 +42,16 @@ use crate::{
 
 use super::{Compilation, NativePackaging};
 
+#[cfg(all(
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod driver_probe;
+#[cfg(all(
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(crate) use driver_probe::DriverProbe;
 mod provenance_capture;
 pub(super) mod runtime_dependencies;
 
@@ -1227,6 +1237,61 @@ impl NativeCompilerClient {
         })
     }
 
+    /// Dispatch an already declared action through the ordinary global result
+    /// cache, without compiler discovery or a second result-store protocol.
+    async fn execute_action(
+        self: Arc<Self>,
+        submission: broker::ActionSubmission,
+        pool: &tokio::runtime::Handle,
+    ) -> Result<NativeBuildResult> {
+        match &self.endpoint {
+            Endpoint::Direct(_) => {
+                let action = crate::dist::native::action::ActionControl::new(Duration::from_secs(
+                    self.policy.build_timeout_secs,
+                ))?;
+                let mut task = crate::dist::native::action::ActionTask::spawn(
+                    pool,
+                    action.clone(),
+                    crate::server::activity::inherit_blocking(move || {
+                        let Endpoint::Direct(endpoint) = &self.endpoint else {
+                            unreachable!()
+                        };
+                        let mut policy = self.policy.build_policy(submission.mode);
+                        policy.delivery_umask = crate::util::current_umask();
+                        policy.relocate_split_dwarf = submission.relocate_split_dwarf;
+                        policy.gcov_delivery = submission.gcov_delivery;
+                        self.connect_http()?.for_action(action).run_action_retained(
+                            &submission.spec,
+                            &submission.inputs,
+                            &submission.destinations,
+                            &policy,
+                            (
+                                &endpoint.intermediates,
+                                // SAFETY: geteuid only queries process credentials.
+                                unsafe { libc::geteuid() },
+                            ),
+                            (submission.retained, submission.dependency_resolver),
+                        )
+                    }),
+                );
+                task.join().await
+            }
+            Endpoint::Namespace {
+                connection,
+                chunk_bytes,
+            } => {
+                broker::run_action(
+                    Arc::clone(connection),
+                    *chunk_bytes,
+                    self.policy.clone(),
+                    submission,
+                )
+                .await
+            }
+        }
+        .context(crate::errors::DistributedActionError)
+    }
+
     async fn execute(
         self: Arc<Self>,
         plan: CompilerPlan,
@@ -1253,62 +1318,22 @@ impl NativeCompilerClient {
         } else {
             Vec::new()
         };
-        let result = match &self.endpoint {
-            Endpoint::Direct(_) => {
-                let action = crate::dist::native::action::ActionControl::new(Duration::from_secs(
-                    self.policy.build_timeout_secs,
-                ))?;
-                let mut task = crate::dist::native::action::ActionTask::spawn(
-                    pool,
-                    action.clone(),
-                    crate::server::activity::inherit_blocking(move || {
-                        let Endpoint::Direct(endpoint) = &self.endpoint else {
-                            unreachable!()
-                        };
-                        let mut policy = self.policy.build_policy(mode);
-                        policy.delivery_umask = crate::util::current_umask();
-                        policy.relocate_split_dwarf = plan.relocate_split_dwarf;
-                        policy.gcov_delivery = plan.gcov_delivery;
-                        self.connect_http()?.for_action(action).run_action_retained(
-                            &plan.spec,
-                            &plan.inputs,
-                            &plan.destinations,
-                            &policy,
-                            (
-                                &endpoint.intermediates,
-                                // SAFETY: geteuid only queries process credentials.
-                                unsafe { libc::geteuid() },
-                            ),
-                            (retained, dependency_resolver),
-                        )
-                    }),
-                );
-                task.join().await
-            }
-            Endpoint::Namespace {
-                connection,
-                chunk_bytes,
-            } => {
-                broker::run_action(
-                    Arc::clone(connection),
-                    *chunk_bytes,
-                    self.policy.clone(),
-                    broker::ActionSubmission {
-                        dependency_resolver,
-                        spec: plan.spec,
-                        mode,
-                        inputs: plan.inputs,
-                        destinations: plan.destinations,
-                        retained,
-                        native_descriptors: self.native_descriptors.clone(),
-                        relocate_split_dwarf: plan.relocate_split_dwarf,
-                        gcov_delivery: plan.gcov_delivery,
-                    },
-                )
-                .await
-            }
-        }
-        .context(crate::errors::DistributedActionError)?;
+        let result = Arc::clone(&self)
+            .execute_action(
+                broker::ActionSubmission {
+                    dependency_resolver,
+                    spec: plan.spec,
+                    mode,
+                    inputs: plan.inputs,
+                    destinations: plan.destinations,
+                    retained,
+                    native_descriptors: self.native_descriptors.clone(),
+                    relocate_split_dwarf: plan.relocate_split_dwarf,
+                    gcov_delivery: plan.gcov_delivery,
+                },
+                pool,
+            )
+            .await?;
         let resolved = resolved
             .lock()
             .map_err(|_| anyhow::anyhow!("resolved link plan poisoned"))?

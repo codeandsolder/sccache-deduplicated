@@ -789,7 +789,7 @@ pub enum CacheControl {
 
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 impl CacheControl {
-    fn native_mode(self) -> Result<crate::build_runtime::ActionMode> {
+    pub(crate) fn native_mode(self) -> Result<crate::build_runtime::ActionMode> {
         use crate::build_runtime::ActionMode;
         match self {
             Self::Default => Ok(ActionMode::Reuse),
