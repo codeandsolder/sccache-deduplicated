@@ -15,4 +15,4 @@ The observed action receipt identity and incremental proof disambiguator
 are versioned, so prior receipts cannot be selected by the new contract.
 Immutable CAS trees and blobs remain valid; no cache epoch change is needed.
 
-Schema-change: b92443b35c7cbfa2aab0bdf07012b7d63bfe4fd14693ddb60d504799133643ae
+Schema-change: 8c96b58d0ee4eb868ced632780f32e47b47fbf28a2d9cf25ccb4571d0f556ac4
