@@ -312,7 +312,7 @@ static ALLOWED_EMIT: LazyLock<HashSet<&'static str>> =
     LazyLock::new(|| ["link", "metadata", "dep-info"].iter().copied().collect());
 
 /// Version number for cache key.
-const CACHE_VERSION: &[u8] = b"29";
+const CACHE_VERSION: &[u8] = b"30";
 
 #[derive(Clone, Copy)]
 enum DependencyProbe {
@@ -4634,7 +4634,11 @@ where
                             .map(OsString::as_os_str),
                     );
                 }
-                if !paths.constrain_observed_environment(&env_vars, &env_dep_names, &cwd)
+                if native.is_some_and(|native| {
+                    !paths.preserve_literal_namespaces(
+                        native.literal_paths().iter().map(PathBuf::as_path),
+                    )
+                }) || !paths.constrain_observed_environment(&env_vars, &env_dep_names, &cwd)
                     || !operands::constrain_layout(&effective_arguments, paths, &cwd)
                     || explicit_alias
                         && !paths.preserve_literal_namespaces(
@@ -5500,6 +5504,7 @@ where
         });
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let standalone_source_projection = native_discovery
+            && native.is_none_or(|native| native.literal_paths().is_empty())
             && canonical_paths.is_none()
             && self
                 .parsed_args
@@ -5543,14 +5548,16 @@ where
                     .then_some(NATIVE_OUTPUT_DIRECTORY),
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 result_policy: super::packaging::RustResultPolicy::new(
-                    // A no-codegen query cannot prove the external closure
-                    // of assembly or a backend that selects native files.
+                    // Relocated inputs must also be qualified for metadata-only
+                    // actions: an absolute include can retain a caller spelling
+                    // even when the dependency query succeeded physically.
                     self.parsed_args
                         .emit
                         .iter()
                         .any(|kind| !matches!(kind.as_str(), "metadata" | "dep-info"))
                         || opaque
-                        || custom_backend,
+                        || custom_backend
+                        || canonical_paths.is_some(),
                     !self.parsed_args.exact_outputs,
                     !needs_native_libraries
                         && archive_requests.is_empty()
@@ -5706,16 +5713,6 @@ fn exact_rust_scratch_directories<'a>(
 
 impl Compilation for RustCompilation {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    fn native_exact_replay(&self) -> Option<(Box<dyn Compilation>, Option<ContentId>)> {
-        if !self.standalone_source_projection {
-            return None;
-        }
-        let mut replay = self.clone();
-        replay.standalone_source_projection = false;
-        Some((Box::new(replay), None))
-    }
-
-    #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_rust_incremental(&self) -> bool {
         self.incremental
     }
@@ -5753,11 +5750,10 @@ impl Compilation for RustCompilation {
         }
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         if self.standalone_source_projection {
-            path_transformer
-                .add_source_projection_mapping(self.cwd.clone(), STANDALONE_SOURCE_ROOT);
+            path_transformer.add_replannable_root_mapping(self.cwd.clone(), STANDALONE_SOURCE_ROOT);
             let resolved = self.cwd.canonicalize()?;
             if resolved != self.cwd {
-                path_transformer.add_source_projection_mapping(resolved, STANDALONE_SOURCE_ROOT);
+                path_transformer.add_replannable_root_mapping(resolved, STANDALONE_SOURCE_ROOT);
             }
         }
         let mut arguments = self.native_arguments(path_transformer)?;

@@ -76,6 +76,22 @@ pub struct NativeCompilerClient {
     compiler_probes: Arc<super::probe_memo::ProbeMemo>,
 }
 
+/// The current compiler namespace cannot represent an actual caller lookup.
+#[derive(Debug)]
+pub(super) struct RuntimeLiteralConflict(pub(super) PathBuf);
+
+impl std::fmt::Display for RuntimeLiteralConflict {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "runtime caller coordinate requires literal placement: {}",
+            self.0.display()
+        )
+    }
+}
+
+impl std::error::Error for RuntimeLiteralConflict {}
+
 /// The mutable source observation memo is owned by exactly one compile
 /// request, never by the long-lived direct or namespace client.
 #[derive(Clone)]
@@ -83,6 +99,7 @@ pub(super) struct NativePreparation {
     client: Arc<NativeCompilerClient>,
     observed: Arc<InvocationDigests>,
     live_link: bool,
+    literal_paths: BTreeSet<PathBuf>,
     #[cfg(all(
         target_env = "gnu",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -96,6 +113,7 @@ impl NativePreparation {
             client,
             observed: Arc::default(),
             live_link: false,
+            literal_paths: BTreeSet::new(),
             #[cfg(all(
                 target_env = "gnu",
                 any(target_arch = "x86_64", target_arch = "aarch64")
@@ -117,6 +135,20 @@ impl NativePreparation {
         }
         self.selected_driver = selected.map(Arc::new);
         Ok(self)
+    }
+
+    pub(super) fn literal_paths(&self) -> &BTreeSet<PathBuf> {
+        &self.literal_paths
+    }
+
+    /// The retry must discover and hash the newly realized action, not
+    /// retain a digest memo from an abandoned namespace.
+    pub(super) fn constrain_literal_path(&mut self, path: PathBuf) -> bool {
+        if !self.literal_paths.insert(path) {
+            return false;
+        }
+        self.observed = Arc::default();
+        true
     }
 
     pub(super) fn installed_file_digests(&self, paths: &[PathBuf]) -> Result<Vec<BlobRef>> {
@@ -3320,7 +3352,18 @@ pub(super) async fn compile(
             plan.declare_caller_outputs(&directory, caller_outputs)?;
             plan.relocate_split_dwarf = relocate_split_dwarf;
             plan.gcov_delivery = gcov_delivery;
-            plan.configure_delivery(stdin.as_deref(), early_metadata && split.is_none())?;
+            // A prefix receipt cannot rule out a later literal-coordinate
+            // conflict. Publish only after the final layout is known.
+            let can_replan = plan.spec.rust_argument_offset.is_some()
+                && plan.spec.runtime_dependencies.observes()
+                && plan
+                    .runtime_coordinates
+                    .iter()
+                    .any(dist::PathLayout::has_replannable_roots);
+            plan.configure_delivery(
+                stdin.as_deref(),
+                early_metadata && split.is_none() && !can_replan,
+            )?;
             Ok::<_, anyhow::Error>((plan, split, stdout_artifact, direct_link))
         }))
         .await??;

@@ -97,7 +97,7 @@ mod path_transform {
         roots: Arc<RootTable<String>>,
         literal_roots: Arc<Vec<PathBuf>>,
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        source_projections: Arc<Vec<PathBuf>>,
+        replannable_roots: Arc<Vec<PathBuf>>,
     }
 
     #[derive(Debug)]
@@ -125,12 +125,12 @@ mod path_transform {
             self.layout.add(local_root, dist_root);
         }
 
-        /// Source projections are qualified optimizations, unlike an
-        /// explicitly declared virtual toolchain or build namespace.
+        /// Mark a compiler coordinate that can be replanned when actual
+        /// execution observes a conflicting literal caller path.
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        pub(crate) fn add_source_projection_mapping(&mut self, local: PathBuf, logical: &str) {
+        pub(crate) fn add_replannable_root_mapping(&mut self, local: PathBuf, logical: &str) {
             self.add_root_mapping(local.clone(), logical);
-            let projections = Arc::make_mut(&mut self.layout.source_projections);
+            let projections = Arc::make_mut(&mut self.layout.replannable_roots);
             if !projections.contains(&local) {
                 projections.push(local);
             }
@@ -315,23 +315,29 @@ mod path_transform {
         }
 
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        pub(crate) fn source_projection_moves(&self, physical: &Path) -> bool {
-            self.source_projections
+        pub(crate) fn replannable_root_moves(&self, physical: &Path) -> bool {
+            self.replannable_roots
                 .iter()
                 .any(|root| physical.starts_with(root))
                 && self.runtime_logical_path(physical) != physical
         }
 
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        pub(crate) fn source_projection_parent_compatible(&self, from: &Path, to: &Path) -> bool {
+        pub(crate) fn projection_parent_conflict(&self, from: &Path, to: &Path) -> Option<PathBuf> {
             self.runtime_candidates(from)
                 .into_iter()
-                .all(|(_, physical)| {
-                    !self.source_projection_moves(&physical)
-                        || physical
+                .map(|(_, physical)| physical)
+                .find(|physical| {
+                    self.replannable_root_moves(physical)
+                        && physical
                             .parent()
-                            .is_some_and(|parent| self.runtime_logical_path(parent) == to)
+                            .is_none_or(|parent| self.runtime_logical_path(parent) != to)
                 })
+        }
+
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        pub(crate) fn has_replannable_roots(&self) -> bool {
+            !self.replannable_roots.is_empty()
         }
 
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -418,20 +424,23 @@ mod path_transform {
     #[test]
     fn source_projection_checks_parent_geometry_and_literal_names() {
         let mut transformer = PathTransformer::new();
-        transformer.add_source_projection_mapping(PathBuf::from("/checkout/project"), "/project");
-        transformer.add_source_projection_mapping(
+        transformer.add_replannable_root_mapping(PathBuf::from("/checkout/project"), "/project");
+        transformer.add_replannable_root_mapping(
             PathBuf::from("/checkout/project/subdir"),
             "/project/subdir",
         );
         let layout = transformer.into_layout();
-        assert!(layout.source_projection_parent_compatible(
-            Path::new("/project/subdir"),
-            Path::new("/project")
-        ));
-        assert!(!layout.source_projection_parent_compatible(Path::new("/project"), Path::new("/")));
-        assert!(layout.source_projection_moves(Path::new("/checkout/project/source.rs")));
-        assert!(!layout.source_projection_moves(Path::new("/checkout/unrelated.rs")));
-        assert!(!layout.source_projection_moves(Path::new("/project/source.rs")));
+        assert_eq!(
+            layout.projection_parent_conflict(Path::new("/project/subdir"), Path::new("/project")),
+            None
+        );
+        assert_eq!(
+            layout.projection_parent_conflict(Path::new("/project"), Path::new("/")),
+            Some(PathBuf::from("/checkout/project"))
+        );
+        assert!(layout.replannable_root_moves(Path::new("/checkout/project/source.rs")));
+        assert!(!layout.replannable_root_moves(Path::new("/checkout/unrelated.rs")));
+        assert!(!layout.replannable_root_moves(Path::new("/project/source.rs")));
     }
 
     #[cfg(windows)]
