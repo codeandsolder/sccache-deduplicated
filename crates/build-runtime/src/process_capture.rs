@@ -165,7 +165,7 @@ impl Drop for RunningChild {
 
 // A seekable anonymous input avoids blocking on a full pipe before the
 // output-draining loop starts. The traced path supplies its private root.
-pub(crate) fn prepare_stdin(
+pub(super) fn prepare_stdin(
     command: &mut std::process::Command,
     bytes: Option<&[u8]>,
     private: Option<&std::path::Path>,
