@@ -2376,6 +2376,61 @@ sccache-runtime --host-toolchain --bind /opt/sccache/toolchains/example -- \
 
 The underlying FUSE mount is intrinsically read-only even through a bind.
 
+Compiler roles and release metadata are part of the portable installation
+recipe. Rustup provisioning obtains the Rust compiler release and host from
+the selected channel/package metadata. The daemon obtains the declared role
+and executable CAS identity from the admitted mount, not from compiler
+version, sysroot, vendor preprocessing or proxy queries. The mount also
+exposes the small immutable `.sccache-compilers` table to the native Rust
+planner. Native Clippy companions must declare the matching Rust release and
+metadata capability explicitly; a stock Clippy driver is not a native
+companion.
+
+For other managed toolchains, acquire the exact original package archives
+into the local worker store, then compose an installation from a release
+specification while that store is offline:
+
+```sh
+sccache --peer native-compose-installation --store /path/to/worker-store \
+  --specification /path/to/toolchain.json --output /path/to/toolchain.recipe
+```
+
+The JSON specification selects exact archive identities, optional
+archive-relative payload roots, explicit exclusions, and installation-relative
+driver paths. For example (substitute the real trusted package checksums):
+
+```json
+{
+  "release": "gcc-16.2.1",
+  "packages": {
+    "gcc": {
+      "sha256": "<64 hexadecimal characters>",
+      "compression": "zstd",
+      "exclude": [".PKGINFO", ".BUILDINFO", ".MTREE", ".INSTALL"]
+    }
+  },
+  "compilers": {
+    "usr/bin/gcc": {"gcc": {"version": "16.2.1", "cxx": false}},
+    "usr/bin/g++": {"gcc": {"version": "16.2.1", "cxx": true}}
+  }
+}
+```
+
+Add the actual required runtime and cross-toolchain packages to the
+specification; package selection is not a dependency resolver. Archives
+whose payload lives beneath a release directory may specify `source`.
+Payload projection uses the already verified file blobs and preserves
+hardlinks; it does not execute package installation scripts. Driver
+declarations support Rust/Clippy, GCC/G++, Clang/Clang++, Clang-CL/MSVC, CUDA
+driver/frontend/optimizer/assembler, NVHPC and embedded compiler roles.
+Aliases with different invocation grammars require their own role entries.
+A managed compiler not declared by the installation is an error, not a
+request to probe an arbitrary compiler. Mutable unregistered installations
+are not immutable toolchain generations; they remain on the existing external
+compiler path. The recipe format has changed; regenerate existing recipes
+with the matching provisioning binary.
+
+
 The compiler obtains a proof only by transferring the actual root
 descriptor over the authenticated local memo channel. An unrelated FUSE
 root, an ordinary directory, or a root obscured by a nested mount is not

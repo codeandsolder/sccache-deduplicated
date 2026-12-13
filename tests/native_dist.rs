@@ -1025,10 +1025,7 @@ fn rustup_sync_acquires_once_and_reuses_portable_recipe_and_catalog() -> Result<
     assert_eq!(upstream.peak.load(std::sync::atomic::Ordering::SeqCst), 2);
     assert_eq!(fs::read(&recipe)?, fs::read(&recipe2)?);
     let installation = InstallationRecipe::read(File::open(&recipe)?)?;
-    assert_eq!(
-        installation.components["compiler-host"].component,
-        "compiler"
-    );
+    assert_eq!(installation.components["rustc-host"].component, "rustc");
     assert_eq!(installation.tree_recipe()?.layers.len(), 2);
     assert_eq!(first["attestation"]["verified_files"], 2);
     assert_eq!(second["attestation"]["verified_files"], 2);
@@ -15010,8 +15007,8 @@ fn prepare_rustup_fixture(
     let mut channel = String::from("manifest-version = \"2\"\ndate = \"2026-11-22\"\n");
     let mut archive_bytes = 0;
     for (component, file, contents) in [
-        ("compiler", "bin/rustc", &b"original compiler bytes"[..]),
-        ("runtime", "lib/libexample", &b"original runtime bytes"[..]),
+        ("rustc", "bin/rustc", &b"original compiler bytes"[..]),
+        ("rust-std", "lib/libexample", &b"original runtime bytes"[..]),
     ] {
         use std::fmt::Write as _;
         let archive = root.join(format!("{component}.tar"));
@@ -15031,7 +15028,7 @@ fn prepare_rustup_fixture(
         )?;
         writeln!(
             channel,
-            "[pkg.{component}.target.host]\navailable = true\nxz_url = \"https://other-mirror.example{path}\"\nxz_hash = \"{}\"",
+            "[pkg.{component}]\nversion = \"1.102.0-nightly (abc 2026-11-21)\"\n[pkg.{component}.target.host]\navailable = true\nxz_url = \"https://other-mirror.example{path}\"\nxz_hash = \"{}\"",
             identity.checksum_hex()
         )?;
         archives.insert(path, compressed.stdout);

@@ -2304,6 +2304,31 @@ fn native_rust_compiler_files(
 }
 
 impl Rust {
+    #[cfg(all(
+        feature = "dist-client",
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(super) fn from_installation(
+        executable: PathBuf,
+        sysroot: PathBuf,
+        version: String,
+    ) -> Result<Self> {
+        let host = version
+            .lines()
+            .find_map(|line| line.strip_prefix("host: "))
+            .context("managed compiler metadata has no host triple")?
+            .to_owned();
+        Ok(Self {
+            executable,
+            host,
+            version,
+            sysroot,
+            compiler_shlibs_digests: Vec::new(),
+        })
+    }
+
     /// Construct a resolved Rust compiler. Native results resolve their actual
     /// loaded compiler libraries per invocation; other discovery uses its
     /// installed toolchain inventory.
