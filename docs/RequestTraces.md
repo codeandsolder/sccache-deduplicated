@@ -183,6 +183,29 @@ and command arguments each have their own bounded initial/final stage budget,
 so frontend evidence cannot displace either one. The audit never changes cache
 identity, invocation semantics, or the execution decision.
 
+### Approved native runtime closure evidence
+
+For observed compiler actions, the final `native-runtime-closure-v1`
+span shares the **verified action key** of the completed native stage
+(and not the provisional admission key). It is recorded only for the
+approved origin plan, including revalidated historical hits, not rejected
+replays, incomplete attempts, or early artifact proofs. The span reports
+the exact full closure digest, root metadata, negative lookup witnesses,
+mount layout, ordered live-link context identity, and per-role digests
+of the projected entries. Entry labels hash the logical path bytes;
+content, metadata-only, topology and membership roles remain separate.
+The execution-context components explain the otherwise opaque
+`native/runtime-context` digest on a semantic result fingerprint.
+Sparse roles keep independent bounded partitions; every record contributes
+to a role digest. All values are hashes, not raw paths or operands.
+
+For paired near misses, first join each side by its completed action key,
+then compare the action fingerprint and closure evidence. A missing
+final span is unavailable evidence, never equality. Differences in
+requested output contracts, selected bytes or crate metadata remain
+significant; equal code sections alone cannot authorize cache reuse.
+These diagnostic fields do not change the closure encoding or key.
+
 ### Rust dependency evidence
 
 The `rust-input-details-v4` key-evidence span shares the Rust frontend key

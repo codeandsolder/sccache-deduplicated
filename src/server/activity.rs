@@ -278,20 +278,28 @@ const MAX_KEY_EVIDENCE: usize = 8;
 // Initial and verified execution identities may differ for each native stage.
 const MAX_NATIVE_EVIDENCE: usize = MAX_NATIVE_STAGES * 2;
 pub(crate) const NATIVE_ARGUMENT_EVIDENCE_KIND: &str = "native-command-arguments-v1";
+pub(crate) const NATIVE_CLOSURE_EVIDENCE_KIND: &str = "native-runtime-closure-v1";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EvidenceRole {
     Frontend,
     NativeAction,
     NativeArguments,
+    NativeClosure,
 }
 
 impl EvidenceRole {
-    const ALL: [Self; 3] = [Self::Frontend, Self::NativeAction, Self::NativeArguments];
+    const ALL: [Self; 4] = [
+        Self::Frontend,
+        Self::NativeAction,
+        Self::NativeArguments,
+        Self::NativeClosure,
+    ];
 
     fn of(kind: &str) -> Self {
         match kind {
             NATIVE_ARGUMENT_EVIDENCE_KIND => Self::NativeArguments,
+            NATIVE_CLOSURE_EVIDENCE_KIND => Self::NativeClosure,
             crate::build_runtime::EXECUTION_SCHEMA | crate::build_runtime::COMPILER_SCHEMA => {
                 Self::NativeAction
             }
@@ -303,6 +311,8 @@ impl EvidenceRole {
         match self {
             Self::Frontend => MAX_KEY_EVIDENCE,
             Self::NativeAction | Self::NativeArguments => MAX_NATIVE_EVIDENCE,
+            // Only the approved final closure is emitted for a stage.
+            Self::NativeClosure => MAX_NATIVE_STAGES,
         }
     }
 }
@@ -1911,6 +1921,15 @@ mod tests {
                     );
                 }
             }
+            for i in 0..=MAX_NATIVE_STAGES {
+                for _ in 0..2 {
+                    key_evidence(
+                        NATIVE_CLOSURE_EVIDENCE_KIND,
+                        &digest(i),
+                        vec![("closure/digest", digest(i))],
+                    );
+                }
+            }
             key_evidence("frontend", &digest(100), vec![("field", digest(100))]);
             key_evidence(
                 crate::build_runtime::COMPILER_SCHEMA,
@@ -1928,7 +1947,7 @@ mod tests {
         let history = parent.snapshot().trace;
         assert_eq!(
             history.key_evidence.len(),
-            MAX_KEY_EVIDENCE + 2 * MAX_NATIVE_EVIDENCE
+            MAX_KEY_EVIDENCE + 2 * MAX_NATIVE_EVIDENCE + MAX_NATIVE_STAGES
         );
         let mut spans = Vec::new();
         history.append_spans(
@@ -1940,6 +1959,7 @@ mod tests {
         for (role, component) in [
             (EvidenceRole::NativeAction, "root/tree"),
             (EvidenceRole::NativeArguments, "command/arguments"),
+            (EvidenceRole::NativeClosure, "closure/digest"),
         ] {
             let native = spans
                 .iter()
@@ -1949,7 +1969,7 @@ mod tests {
                     })
                 })
                 .collect::<Vec<_>>();
-            assert_eq!(native.len(), MAX_NATIVE_EVIDENCE);
+            assert_eq!(native.len(), role.limit());
             for (i, span) in native.iter().enumerate() {
                 assert!(span.attributes.contains(&("sccache.key.digest", digest(i))));
                 let fields = &span
