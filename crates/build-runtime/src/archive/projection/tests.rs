@@ -454,9 +454,17 @@ mod owners {
         );
         // The derived blob has never been published or duplicated into CAS.
         assert!(store.open_available_blob(projected)?.is_none());
+        assert_eq!(
+            store.cache_distribution()?.delivery_demand.in_epoch.objects,
+            0
+        );
         let mut reader = leases
             .open_projected(projected)?
             .context("missing live projection")?;
+        let delivered = store.cache_distribution()?.delivery_demand.in_epoch;
+        assert_eq!(delivered.objects, 1);
+        assert_eq!(delivered.logical_bytes, original.size);
+        assert_eq!(delivered.touches, 1);
         store.evict(action.key()?)?;
         store.collect_garbage(32)?;
         assert!(store.open_available_blob(original)?.is_some());

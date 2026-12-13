@@ -167,7 +167,6 @@ impl BlobDeliveryStats {
             let shared = self.retained_shared;
             self.annotate(&mut span, blob);
             span.attributes.extend([
-                ("sccache.retained.blob", blob.id.to_hex()),
                 ("sccache.retained.wait_ns", nanos(wait).to_string()),
                 ("sccache.retained.shared", shared.to_string()),
             ]);
@@ -204,6 +203,7 @@ impl BlobDeliveryStats {
     fn annotate(self, span: &mut crate::latency_trace::LatencySpan, blob: BlobRef) {
         use crate::latency_trace::nanos;
         span.attributes = vec![
+            ("sccache.content.id", blob.id.to_hex()),
             ("sccache.result.logical_bytes", blob.size.to_string()),
             (
                 "sccache.result.route_attempts",
@@ -1620,6 +1620,27 @@ async fn download_file(
 mod tests {
     use super::*;
     use std::ops::Bound;
+
+    #[test]
+    fn delivery_trace_identifies_the_exact_requested_content() {
+        let bytes = b"distinct artifact";
+        let blob = BlobRef {
+            id: ContentId::of(bytes),
+            size: bytes.len() as u64,
+        };
+        let expected = blob.id.to_hex();
+        for name in ["result_blob_delivery", "retained_blob_delivery"] {
+            let mut span =
+                crate::latency_trace::LatencySpan::standalone("sccache-client", name, 1, 2);
+            BlobDeliveryStats::default().annotate(&mut span, blob);
+            let attributes: BTreeMap<_, _> = span.attributes.into_iter().collect();
+            assert_eq!(attributes["sccache.content.id"], expected);
+            assert_eq!(
+                attributes["sccache.result.logical_bytes"],
+                blob.size.to_string()
+            );
+        }
+    }
 
     fn retained_fixture(bytes: &[u8]) -> Result<VerifiedFile> {
         use std::io::Write;

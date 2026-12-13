@@ -3303,7 +3303,7 @@ fn demand_cohort_tracks_epoch_activation_and_re_admission() -> Result<()> {
     let lease = store.lookup_tree(id)?.context("input tree missing")?;
     store.record_input_demand([&lease])?;
     let first = store.cache_distribution()?;
-    assert_eq!(first.demanded_in_epoch.objects, 1);
+    assert_eq!(first.input_demand.in_epoch.objects, 1);
     assert_eq!(first.retained_at_epoch.objects, 0);
     store.checkpoint_usage()?;
     drop(lease);
@@ -3312,15 +3312,32 @@ fn demand_cohort_tracks_epoch_activation_and_re_admission() -> Result<()> {
     let store = open(2)?;
     let second = store.cache_distribution()?;
     assert_eq!(second.demand_generation, first.demand_generation + 1);
-    assert_eq!(second.demanded_in_epoch.objects, 0);
+    assert_eq!(second.input_demand.in_epoch.objects, 0);
     assert_eq!(second.retained_at_epoch.objects, 1);
-    assert_eq!(second.retained_demanded_in_epoch.objects, 0);
+    assert_eq!(second.input_demand.retained_in_epoch.objects, 0);
+    // Successful authorized source opens count independently of local
+    // input admissions; mere availability checks do not count.
+    assert!(store.open_available_physical(blob)?.is_some());
+    assert_eq!(
+        store.cache_distribution()?.delivery_demand.in_epoch.objects,
+        0
+    );
+    assert!(store.open_delivery_physical(blob)?.is_some());
+    let served = store.cache_distribution()?;
+    assert_eq!(served.delivery_demand.retained_in_epoch.objects, 1);
+    assert_eq!(served.input_demand.in_epoch.objects, 0);
+    assert_eq!(served.retained_reused_in_epoch.objects, 1);
     let lease = store.lookup_tree(id)?.context("retained input missing")?;
     store.record_input_demand([&lease])?;
     assert_eq!(
+        store.cache_distribution()?.retained_reused_in_epoch.objects,
+        1
+    );
+    assert_eq!(
         store
             .cache_distribution()?
-            .retained_demanded_in_epoch
+            .input_demand
+            .retained_in_epoch
             .objects,
         1
     );
@@ -3331,7 +3348,9 @@ fn demand_cohort_tracks_epoch_activation_and_re_admission() -> Result<()> {
     let store = open(2)?;
     let reopened = store.cache_distribution()?;
     assert_eq!(reopened.demand_generation, second.demand_generation);
-    assert_eq!(reopened.retained_demanded_in_epoch.objects, 1);
+    assert_eq!(reopened.input_demand.retained_in_epoch.objects, 1);
+    assert_eq!(reopened.delivery_demand.retained_in_epoch.objects, 1);
+    assert_eq!(reopened.retained_reused_in_epoch.objects, 1);
     drop(store);
 
     // Re-activating a previously used result epoch creates a new observation
@@ -3340,14 +3359,17 @@ fn demand_cohort_tracks_epoch_activation_and_re_admission() -> Result<()> {
     let rolled_back = store.cache_distribution()?;
     assert_eq!(rolled_back.demand_generation, second.demand_generation + 1);
     assert_eq!(rolled_back.retained_at_epoch.objects, 1);
-    assert_eq!(rolled_back.retained_demanded_in_epoch.objects, 0);
+    assert_eq!(rolled_back.input_demand.retained_in_epoch.objects, 0);
+    assert_eq!(rolled_back.delivery_demand.retained_in_epoch.objects, 0);
+    assert_eq!(rolled_back.retained_reused_in_epoch.objects, 0);
     assert!(matches!(store.evict_tree(id)?, Eviction::Removed { .. }));
     assert_eq!(store.collect_garbage(16)?.blobs, 1);
     let stage = store.stage(&b"retained input"[..])?;
     assert_eq!(store.publish_tree(&tree, vec![stage])?, id);
     let admitted = store.cache_distribution()?;
     assert_eq!(admitted.retained_at_epoch.objects, 0);
-    assert_eq!(admitted.demanded_in_epoch.objects, 0);
+    assert_eq!(admitted.input_demand.in_epoch.objects, 0);
+    assert_eq!(admitted.delivery_demand.in_epoch.objects, 0);
     Ok(())
 }
 

@@ -363,7 +363,8 @@ fn native_package_commands(command: ClapCommand) -> ClapCommand {
                 .arg(flag_infer_long("index").value_parser(clap::value_parser!(PathBuf)).required(true))
                 .arg(flag_infer_long("schema").requires("without"))
                 .arg(flag_infer_long("without").action(clap::ArgAction::Append).requires("schema"))
-                .arg(flag_infer_long("action-key").conflicts_with_all(["schema", "without"])),
+                .arg(flag_infer_long("action-key").conflicts_with_all(["schema", "without"]))
+                .arg(flag_infer_long("reclaim-roots").value_parser(clap::value_parser!(u64).range(1..)).conflicts_with_all(["schema", "without", "action-key"])),
         )
 }
 
@@ -833,6 +834,7 @@ fn parse_installation(name: &str, matches: &clap::ArgMatches) -> anyhow::Result<
                 .clone(),
             schema: matches.get_one::<String>("schema").cloned(),
             action_key: matches.get_one::<String>("action-key").cloned(),
+            reclaim_roots: matches.get_one::<u64>("reclaim-roots").copied(),
             without: matches
                 .get_many::<String>("without")
                 .into_iter()
@@ -905,6 +907,34 @@ mod tests {
         let mut args = vec![EXE, "auth", "generate-jwt-hs256-server-token"];
         args.extend_from_slice(subcommand_args);
         args
+    }
+
+    #[test]
+    fn reclamation_preview_requires_a_positive_exclusive_root_limit() -> anyhow::Result<()> {
+        let base = [
+            EXE,
+            "native-audit",
+            "--index",
+            "index.redb",
+            "--reclaim-roots",
+        ];
+        let args = |extra: &[&str]| {
+            base.into_iter()
+                .chain(extra.iter().copied())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert!(matches!(
+            try_parse_from(args(&["128"]))?,
+            Command::NativeAudit {
+                reclaim_roots: Some(128),
+                ..
+            }
+        ));
+        assert!(parse_options(args(&["0"])).is_err());
+        assert!(parse_options(args(&["128", "--schema", "test", "--without", "source"])).is_err());
+        assert!(parse_options(args(&["128", "--action-key", "digest"])).is_err());
+        Ok(())
     }
 
     #[test]
