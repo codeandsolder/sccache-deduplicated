@@ -30,7 +30,7 @@ use crate::compiler::nvcc::Nvcc;
 use crate::compiler::nvcc::NvccHostCompiler;
 use crate::compiler::nvhpc::Nvhpc;
 use crate::compiler::ptxas::Ptxas;
-use crate::compiler::rust::{Rust, RustupProxy, discover_rust_sysroot, is_clippy_driver};
+use crate::compiler::rust::{Rust, RustupProxy, is_clippy_driver};
 use crate::dist;
 #[cfg(test)]
 use crate::mock_command::exit_status;
@@ -38,9 +38,7 @@ use crate::mock_command::{CommandChild, CommandCreatorSync, RunCommand};
 use crate::server;
 use crate::server::activity::{self, Phase};
 use crate::session::CompilationSession;
-use crate::util::{
-    CompilerKeyHasher, fmt_duration_as_secs, resolve_compiler_avoiding_wrapper, run_input_output,
-};
+use crate::util::{CompilerKeyHasher, fmt_duration_as_secs, resolve_compiler_avoiding_wrapper};
 use async_trait::async_trait;
 use fs::File;
 use fs_err as fs;
@@ -967,23 +965,26 @@ impl CompilerDiscovery {
         env: &[(OsString, OsString)],
         pool: &tokio::runtime::Handle,
     ) -> Result<PathBuf> {
-        if let Some(output) = self
-            .native_probe(
-                executable,
-                cwd,
-                env,
-                vec!["--print=sysroot".into()],
-                None,
-                pool,
-            )
+        use super::compiler_query::{CompilerQuery, Reuse};
+        use crate::util::successful_output;
+        let arguments = vec!["--print=sysroot".into()];
+        let output = if let Some(output) = self
+            .native_probe(executable, cwd, env, arguments.clone(), None, pool)
             .await?
         {
-            if !output.status.success() {
-                return Err(ProcessError(output).into());
+            successful_output(output)?
+        } else {
+            CompilerQuery {
+                executable,
+                cwd,
+                environment: env,
+                pool,
             }
-            return Ok(PathBuf::from(String::from_utf8(output.stdout)?.trim_end()));
-        }
-        discover_rust_sysroot(creator, executable, cwd, env).await
+            .run_checked(&creator, arguments, None, Reuse::Verified)
+            .await?
+        };
+        let sysroot = String::from_utf8(output.stdout).context("Error parsing sysroot")?;
+        Ok(PathBuf::from(sysroot.trim_end()))
     }
 
     /// Hash one installed tool with the same verified content memo used
@@ -1213,13 +1214,19 @@ where
     {
         output
     } else {
-        let mut child = creator.clone().new_command_sync(executable);
-        child
-            .current_dir(&cwd)
-            .env_clear()
-            .envs(env.to_vec())
-            .args(&probe_arguments);
-        run_input_output(child, None).await?
+        super::compiler_query::CompilerQuery {
+            executable,
+            cwd: &cwd,
+            environment: env,
+            pool: &pool,
+        }
+        .run(
+            &creator,
+            probe_arguments,
+            None,
+            super::compiler_query::Reuse::Verified,
+        )
+        .await?
     };
     if !output.status.success() {
         return Err(ProcessError(output).into());

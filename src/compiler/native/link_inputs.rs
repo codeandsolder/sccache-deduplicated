@@ -577,12 +577,13 @@ impl LinkInputs {
         // This is a print-only metadata query, not source compilation.
         let mut environment = self.environment.clone();
         environment.push(("RUSTC_BOOTSTRAP".into(), "1".into()));
-        let output = super::super::native_query::run_sync(
+        let output = super::super::compiler_query::run_sync(
             &self.compiler,
             &self.cwd,
             environment,
             query,
-            super::super::native_query::Reuse::Verified,
+            None,
+            super::super::compiler_query::Reuse::Verified,
         )?;
         ensure!(
             output.status.success(),
@@ -1082,14 +1083,20 @@ impl LinkInputs {
         let Ok(environment) = driver::environment(self, capture) else {
             return false;
         };
-        let mut command = crate::compiler::process_command(&self.compiler);
-        command
-            .current_dir(cwd)
-            .env_clear()
-            .envs(environment)
-            .args(driver::driver_search_arguments(&capture.arguments))
-            .arg("-print-file-name=liblto_plugin.so");
-        let Ok(output) = sccache_build::process_spawn::output(command) else {
+        let arguments = driver::driver_search_arguments(&capture.arguments)
+            .into_iter()
+            .chain(std::iter::once(OsString::from(
+                "-print-file-name=liblto_plugin.so",
+            )))
+            .collect();
+        let Ok(output) = super::super::compiler_query::run_sync(
+            &self.compiler,
+            &cwd,
+            environment,
+            arguments,
+            None,
+            super::super::compiler_query::Reuse::CaptureOnly,
+        ) else {
             return false;
         };
         if !output.status.success() {
