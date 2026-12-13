@@ -329,24 +329,17 @@ impl Mesh {
         })
     }
 
-    fn handler(self: &Arc<Self>, method: u16) -> Option<Service> {
+    fn handler(self: &Arc<Self>, method: u16, reliable: bool) -> Option<Service> {
         if reliable::reserved(method) {
-            return Some(reliable::service(self, method));
+            // Reserved methods are the transport itself, never a nested
+            // reliable application invocation.
+            return (!reliable).then(|| reliable::service(self, method));
         }
         self.handlers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&method)
-            .filter(|service| service.reliable.is_none())
-            .cloned()
-    }
-
-    fn reliable_handler(&self, method: u16) -> Option<Service> {
-        self.handlers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&method)
-            .filter(|service| service.reliable.is_some())
+            .filter(|service| service.reliable.is_some() == reliable)
             .cloned()
     }
 

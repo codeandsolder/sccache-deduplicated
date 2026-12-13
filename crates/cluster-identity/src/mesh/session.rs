@@ -287,7 +287,7 @@ impl Incoming {
             !self.calls.contains_key(&id) && body.bytes.len() <= MAX_MESSAGE,
             "invalid mesh RPC request"
         );
-        let handler = mesh.upgrade().and_then(|mesh| mesh.handler(method));
+        let handler = mesh.upgrade().and_then(|mesh| mesh.handler(method, false));
         // Only local service registration can classify a method as lifecycle
         // traffic; a remote caller cannot reserve server capacity for watches.
         let lane = handler

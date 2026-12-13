@@ -691,49 +691,22 @@ fn append_bound_routes(
 }
 
 #[cfg(feature = "dist-server")]
-pub(in crate::dist) fn advertised_addresses(
+pub(in crate::dist) fn advertised_routes(
     primary: std::net::SocketAddr,
     bind: std::net::SocketAddr,
-) -> Vec<std::net::SocketAddr> {
-    use sccache_peer_identity::RouteSet;
-    use std::net::SocketAddr;
+) -> sccache_peer_identity::RouteSet {
     let addresses = interface_addresses();
-    let ipv4_only = bind.is_ipv4();
-    let mut candidates = addresses
-        .iter()
-        .filter_map(|(&ip, address)| {
-            let socket = SocketAddr::new(ip, bind.port());
-            (socket != primary && (!ipv4_only || ip.is_ipv4()) && RouteSet::eligible(socket))
-                .then_some((socket, address.name.as_str(), address.priority))
-        })
-        .collect::<Vec<_>>();
-    candidates.sort_unstable_by_key(|(socket, name, priority)| (*priority, *name, *socket));
-    // First give each interface/family a slot; then include additional
-    // addresses where the canonical bounded advertisement has room.
-    let mut seen = BTreeSet::new();
-    let (first, rest): (Vec<_>, Vec<_>) = candidates
-        .into_iter()
-        .partition(|(socket, name, _)| seen.insert((*name, socket.is_ipv4())));
-    let ordered = first
-        .into_iter()
-        .chain(rest)
-        .map(|(socket, _, _)| socket)
-        .collect::<Vec<_>>();
-    let mut v4 = ordered.iter().copied().filter(SocketAddr::is_ipv4);
-    let mut v6 = ordered.iter().copied().filter(SocketAddr::is_ipv6);
-    let mut result = Vec::new();
-    while result.len() < RouteSet::MAX_ALTERNATIVES {
-        let next = if result.len().is_multiple_of(2) {
-            v4.next().or_else(|| v6.next())
-        } else {
-            v6.next().or_else(|| v4.next())
-        };
-        let Some(next) = next else {
-            break;
-        };
-        result.push(next);
-    }
-    result
+    super::super::ranked_interface_routes(
+        primary,
+        bind,
+        addresses.iter().map(|(&ip, address)| {
+            (
+                std::net::SocketAddr::new(ip, bind.port()),
+                address.name.as_str(),
+                address.priority,
+            )
+        }),
+    )
 }
 
 #[cfg(test)]
