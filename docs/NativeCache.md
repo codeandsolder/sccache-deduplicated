@@ -2361,8 +2361,12 @@ descriptor over the authenticated local memo channel. An unrelated FUSE
 root, an ordinary directory, or a root obscured by a nested mount is not
 admitted as this immutable generation. The supervisor precomputes the
 canonical ordinary-file projections of each selectable library component
-once for the mount's lifetime. Sealed manifests supply their exact CAS tree
-identities; the caller selects only the required host, cross-target and
+once for the mount's lifetime. Root admission transfers the compact directory
+index and component summaries, not the full installed inventory. Deep file
+metadata is resolved in batches against that same admitted generation; unusual
+directory selections request only the necessary descendants. Sealed component
+manifests supply their exact CAS tree identities; the caller selects only the
+required host, cross-target and
 extension layers, and imports their metadata without reconstructing a
 mapped file inventory. Literal compiler roots relocate those same metadata
 projections. Link-sensitive entries preserve actual caller inode

@@ -7194,9 +7194,10 @@ impl RustToolchainPackager {
                     self.managed_libraries(scope, alias.as_deref(), &root, |mapping| {
                         native.prepare_toolchain_mapping(mapping)
                     })?;
-                let runtime = self
-                    .runtime_builder(scope, source_driver, alias.as_deref(), None)?
-                    .into_native_toolchain_with(|file, mapping, destination| {
+                let builder = self.runtime_builder(scope, source_driver, alias.as_deref(), None)?;
+                root.prefetch(builder.reference_sources())?;
+                let runtime =
+                    builder.into_native_toolchain_with(|file, mapping, destination| {
                         root.add_reference(file, mapping, destination)
                     })?;
                 root.validate()?;

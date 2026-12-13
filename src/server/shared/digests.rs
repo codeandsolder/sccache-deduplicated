@@ -258,6 +258,15 @@ enum ProbeRequest {
         generation: super::installations::Generation,
         trees: Vec<crate::build_runtime::TreeId>,
     },
+    InstallationEntries {
+        generation: super::installations::Generation,
+        paths: Vec<crate::build_runtime::TreePath>,
+    },
+    InstallationSubtree {
+        generation: super::installations::Generation,
+        root: crate::build_runtime::TreePath,
+        direct: bool,
+    },
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -368,6 +377,32 @@ pub(super) fn serve(
                     generation,
                     &trees,
                 )?;
+            }
+            MemoRequest::Probe(ProbeRequest::InstallationEntries { generation, paths }) => {
+                let result =
+                    admitted_installation(probes, &installations, generation).and_then(|mount| {
+                        ensure!(
+                            !paths.is_empty() && paths.len() <= MAX_DESCRIPTOR_BATCH,
+                            "invalid installation entry batch"
+                        );
+                        Ok(mount.entries(&paths))
+                    });
+                reply(&mut stream, result)?;
+            }
+            MemoRequest::Probe(ProbeRequest::InstallationSubtree {
+                generation,
+                root,
+                direct,
+            }) => {
+                let result = admitted_installation(probes, &installations, generation)
+                    .and_then(|mount| probe_artifact::encode(&mount.subtree(&root, direct)));
+                match result {
+                    Ok(file) => {
+                        reply(&mut stream, Ok(()))?;
+                        send_descriptors(&stream, &[&file])?;
+                    }
+                    Err(error) => reply::<()>(&mut stream, Err(error))?,
+                }
             }
             MemoRequest::Probe(ProbeRequest::Begin(key)) => {
                 offer_probe(
@@ -744,7 +779,7 @@ impl MemoTransport {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     pub(crate) fn installation(&self, root: &File) -> Result<Option<super::installations::Proof>> {
-        use super::installations::{Generation, Manifest, Proof};
+        use super::installations::{Generation, Index, Proof};
         use crate::build_runtime::{BlobEncoding, BlobReader, ReferenceBlobProvider};
         let result = self
             .exchange(&ProbeRequest::InstallationRoot, |stream| {
@@ -758,15 +793,41 @@ impl MemoTransport {
                     "installation root changed"
                 );
                 let file = receive_artifact_file(stream)?;
-                let manifest: Manifest = probe_artifact::decode_sealed(&file)?;
-                Ok(Some((generation, manifest)))
+                let index: Index = probe_artifact::decode_sealed(&file)?;
+                Ok(Some((generation, index)))
             })?
             .flatten();
-        Ok(result.map(|(generation, manifest)| {
+        Ok(result.map(|(generation, index)| {
             let transport = self.clone();
             let libraries = self.clone();
+            let entries = self.clone();
+            let subtrees = self.clone();
             Proof {
-                manifest,
+                index,
+                entries: Arc::new(move |paths| {
+                    entries
+                        .probe_exchange(&ProbeRequest::InstallationEntries {
+                            generation,
+                            paths: paths.to_vec(),
+                        })?
+                        .context("installation entry lease connection unavailable")
+                }),
+                subtree: Arc::new(move |root, direct| {
+                    subtrees
+                        .exchange(
+                            &ProbeRequest::InstallationSubtree {
+                                generation,
+                                root: root.clone(),
+                                direct,
+                            },
+                            |stream| {
+                                let response: Reply<()> = read_sync_frame(stream)?;
+                                response.map_err(anyhow::Error::msg)?;
+                                probe_artifact::decode_sealed(&receive_artifact_file(stream)?)
+                            },
+                        )?
+                        .context("installation subtree lease connection unavailable")
+                }),
                 libraries: Arc::new(move |trees| {
                     let mut manifests = Vec::with_capacity(trees.len());
                     for batch in trees.chunks(MAX_DESCRIPTOR_BATCH) {

@@ -659,8 +659,9 @@ fn benchmark_managed(
         })?;
         managed_library_descriptors += descriptor_count.load(Ordering::Relaxed) - before;
         managed_library += start.elapsed();
-        let runtime = packager
-            .runtime_builder(scope, None, None, None)?
+        let builder = packager.runtime_builder(scope, None, None, None)?;
+        root.prefetch(builder.reference_sources())?;
+        let runtime = builder
             .into_native_toolchain_with(|file, mapping, destination| {
                 root.add_reference(file, mapping, destination)
             })?
@@ -708,6 +709,14 @@ fn managed_generation_selects_exact_cas_libraries_and_rejects_unregistered_roots
         fs::write(extension.join("value"), name.as_bytes())?;
     }
     fs::create_dir(fixture.sysroot.join("lib/rustlib/empty-extension"))?;
+    // The generation index does not transport this ignored source tree.
+    // An explicitly selected deep input can still be resolved exactly.
+    let deep = fixture.sysroot.join("lib/rustlib/src/extra/deeper");
+    fs::create_dir_all(deep.join("a"))?;
+    fs::write(deep.join("a/value"), b"deep file")?;
+    fs::write(deep.join("a-extra"), b"prefix neighbor")?;
+    fs::write(deep.join("a0"), b"next neighbor")?;
+    fs::hard_link(deep.join("a/value"), deep.join("alias"))?;
     // Original package components lack the generated Rustup ledger. The
     // recipe, not a filename heuristic, identifies the selected cross std.
     let cross_ledger = fixture
@@ -740,6 +749,7 @@ fn managed_generation_selects_exact_cas_libraries_and_rejects_unregistered_roots
         .context("missing live mount proof")?;
     let root = VerifiedRoot::new(mounted_root.clone(), descriptor, proof)?;
     assert_managed_selection(&root, &fixture, &mounted_root)?;
+    assert_deep_installation_lookup(&root)?;
 
     assert!(fs::write(mounted_root.join("lib/illegal-write"), b"no").is_err());
     assert!(matches!(store.evict_tree(generation)?, Eviction::Pinned));
@@ -775,6 +785,48 @@ fn managed_generation_selects_exact_cas_libraries_and_rejects_unregistered_roots
     Ok(())
 }
 
+fn assert_deep_installation_lookup(root: &VerifiedRoot) -> Result<()> {
+    let path = Path::new("lib/rustlib/src/extra/deeper");
+    let relative = path.as_os_str().as_encoded_bytes();
+    let value = root.path().join(path).join("a/value");
+    let alias = root.path().join(path).join("alias");
+    let missing = root.path().join(path).join("absent");
+    root.prefetch([value.as_path(), alias.as_path(), missing.as_path()].into_iter())?;
+    let children = root.children(relative)?;
+    let names = children.keys().map(TreePath::as_bytes).collect::<Vec<_>>();
+    assert_eq!(
+        names,
+        [
+            b"lib/rustlib/src/extra/deeper/a".as_slice(),
+            b"lib/rustlib/src/extra/deeper/a-extra",
+            b"lib/rustlib/src/extra/deeper/a0",
+            b"lib/rustlib/src/extra/deeper/alias",
+        ]
+    );
+    let descendants = root.descendants(relative)?;
+    assert_eq!(descendants.len(), 5);
+    assert!(
+        root.entry(b"lib/rustlib/src/extra/deeper/absent")?
+            .is_none()
+    );
+    let mut mapping = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
+    assert!(root.add_reference(&value, &mut mapping, TreePath::new(b"value".to_vec())?)?);
+    assert!(root.add_reference(&alias, &mut mapping, TreePath::new(b"alias".to_vec())?)?);
+    let prepared = mapping.prepare()?;
+    assert!(
+        prepared
+            .referenced_blobs()
+            .any(|blob| blob.id == ContentId::of(b"deep file"))
+    );
+    assert!(
+        compose(&[prepared], true)?
+            .entries
+            .values()
+            .any(|entry| matches!(entry, TreeEntry::Hardlink(_)))
+    );
+    Ok(())
+}
+
 fn assert_managed_selection(
     root: &VerifiedRoot,
     fixture: &Fixture,
@@ -783,7 +835,7 @@ fn assert_managed_selection(
     use std::io::Read as _;
     let cross_id = root
         .proof
-        .manifest
+        .index
         .libraries
         .get(format!("lib/rustlib/{CROSS}").as_bytes())
         .context("missing precomputed cross component")?
@@ -791,7 +843,7 @@ fn assert_managed_selection(
         .context("missing cross library tree")?;
     let host_id = root
         .proof
-        .manifest
+        .index
         .libraries
         .get(format!("lib/rustlib/{HOST}").as_bytes())
         .context("missing precomputed host component")?
