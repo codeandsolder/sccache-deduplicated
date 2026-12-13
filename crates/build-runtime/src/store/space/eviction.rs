@@ -8,7 +8,9 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use redb::{ReadTransaction, ReadableDatabase, ReadableMultimapTable, ReadableTable};
 
-use super::{EvictionTarget, UsageRecord, UsageRoot, now_ms, reuse_utility};
+use super::{
+    EvictionObservation, EvictionTarget, Root, UsageRecord, UsageRoot, now_ms, reuse_utility,
+};
 use crate::{
     ActionKey, BlobRef, ContentId, ResultId, TreeId,
     store::{
@@ -31,6 +33,8 @@ pub struct ReclamationPlan {
 
 pub(super) struct EvictionPlan {
     pub(super) targets: Vec<EvictionTarget>,
+    // Consecutive selections of whole owner sets commit atomically.
+    pub(super) batch_ends: Vec<usize>,
     pub(super) report: ReclamationPlan,
 }
 
@@ -217,6 +221,7 @@ impl NativeStore {
         if limit == 0 {
             return Ok(EvictionPlan {
                 targets: Vec::new(),
+                batch_ends: Vec::new(),
                 report,
             });
         }
@@ -322,6 +327,7 @@ impl NativeStore {
 
         let mut selected = vec![false; index.roots.len()];
         let mut targets = Vec::with_capacity(limit.min(index.roots.len()));
+        let mut batch_ends = Vec::new();
         for (_, group) in ranked {
             let needed = group.iter().filter(|&&id| !selected[id]).count();
             if needed == 0 || needed > limit - targets.len() {
@@ -334,6 +340,7 @@ impl NativeStore {
                     targets.push(index.roots[root].target);
                 }
             }
+            batch_ends.push(targets.len());
             if targets.len() == limit {
                 break;
             }
@@ -361,6 +368,7 @@ impl NativeStore {
             for (_, id) in partial.into_iter().take(limit - targets.len()) {
                 selected[id] = true;
                 targets.push(index.roots[id].target);
+                batch_ends.push(targets.len());
             }
         }
 
@@ -379,6 +387,54 @@ impl NativeStore {
             }
         }
         report.selected_roots = targets.len();
-        Ok(EvictionPlan { targets, report })
+        Ok(EvictionPlan {
+            targets,
+            batch_ends,
+            report,
+        })
+    }
+
+    // One owner-set selection, one commit. If any member acquired a lease
+    // since planning, skip the set rather than partially discard its roots
+    // without the anticipated reclaim. Live blob pins still protect GC.
+    pub(super) fn evict_batch(
+        &self,
+        targets: &[EvictionTarget],
+    ) -> Result<Vec<EvictionObservation>> {
+        let mutation = self.inner.lock_mutations()?;
+        let roots = targets.iter().map(|target| match *target {
+            EvictionTarget::Result(id) => Root::Result(id),
+            EvictionTarget::Tree(id) => Root::Tree(id),
+        });
+        let Some(claim) = self.inner.claim_evictions(mutation, roots)? else {
+            return Ok(Vec::new());
+        };
+        if self.inner.lock_pins()?.evicting.len() != targets.len() {
+            return Ok(Vec::new());
+        }
+        let write = self.inner.db.begin_write()?;
+        let mut observations = Vec::new();
+        let mut retired = Vec::new();
+        for &target in targets {
+            let (removed, root) = match target {
+                EvictionTarget::Result(id) => {
+                    (self.retire_result(&write, id)?, UsageRoot::Result(id))
+                }
+                EvictionTarget::Tree(id) => (
+                    Self::retire_tree(&write, id)?.map(|bytes| (bytes, 0)),
+                    UsageRoot::Tree(id),
+                ),
+            };
+            if let Some((bytes, aliases)) = removed {
+                observations.push(EvictionObservation {
+                    target,
+                    unreferenced_logical_bytes: bytes,
+                    action_aliases: aliases,
+                });
+                retired.push(root);
+            }
+        }
+        claim.commit_retirements(write, retired)?;
+        Ok(observations)
     }
 }

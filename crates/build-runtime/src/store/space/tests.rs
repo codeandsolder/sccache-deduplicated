@@ -1824,3 +1824,92 @@ fn foreground_input_demand_protects_content_shared_with_an_unrelated_root() -> R
     );
     Ok(())
 }
+
+#[test]
+fn healthy_maintenance_prunes_only_redundant_singletons() -> Result<()> {
+    let temp = crate::store::immediate_allocation_tempdir()?;
+    let store = NativeStore::open_managed(1, temp.path(), temp.path(), policy())?;
+    let staged = store.stage(&b"shared durable content"[..])?;
+    let blob = staged.reference();
+    let singleton = NativeStore::blob_retention_manifest(blob)?;
+    let synthetic = store.publish_tree(&singleton, vec![staged])?;
+    let mut ordinary = singleton.clone();
+    ordinary.root.mode = 0o755;
+    // The canonical root itself uses 0755, so give the actual tree a
+    // different filename instead of relying on metadata-only variation.
+    ordinary.entries = BTreeMap::from([(
+        TreePath::new(b"input.o".to_vec())?,
+        TreeEntry::File {
+            blob,
+            metadata: TreeMetadata {
+                mode: 0o444,
+                modified: TreeTimestamp {
+                    seconds: 0,
+                    nanoseconds: 0,
+                },
+            },
+        },
+    )]);
+    let durable = store.publish_tree(&ordinary, vec![])?;
+    let staged = store.stage(&b"singleton only"[..])?;
+    let lonely = store.publish_tree(
+        &NativeStore::blob_retention_manifest(staged.reference())?,
+        vec![staged],
+    )?;
+    let action = publish(&store, "result-only coverage")?;
+    let only_result_blob = BlobRef {
+        id: ContentId::of(b"result-only coverage"),
+        size: u64::try_from(b"result-only coverage".len())?,
+    };
+    let result_singleton = store.publish_tree(
+        &NativeStore::blob_retention_manifest(only_result_blob)?,
+        vec![],
+    )?;
+    let before = store.stats()?;
+    let report = store.maintain_space()?.context("managed report")?;
+    assert_eq!(report.compacted_retention_roots, 1);
+    assert_eq!(report.collected_blobs, 0);
+    assert!(store.lookup_tree(synthetic)?.is_none());
+    assert!(store.lookup_tree(durable)?.is_some());
+    assert!(store.lookup_tree(lonely)?.is_some());
+    assert!(store.lookup_tree(result_singleton)?.is_some());
+    assert!(store.lookup(action)?.is_some());
+    let after = store.stats()?;
+    assert_eq!(after.blobs, before.blobs);
+    assert_eq!(after.allocated_bytes, before.allocated_bytes);
+    assert_eq!(after.pending_gc_blobs, 0);
+    assert_eq!(after.trees + 1, before.trees);
+    drop(store);
+    let reopened = NativeStore::open_managed(1, temp.path(), temp.path(), policy())?;
+    assert!(reopened.lookup_tree(synthetic)?.is_none());
+    assert!(reopened.lookup_tree(durable)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn compaction_and_group_eviction_respect_newly_acquired_leases() -> Result<()> {
+    let temp = crate::store::immediate_allocation_tempdir()?;
+    let store = NativeStore::open(temp.path())?;
+    let staged = store.stage(&b"shared owner group"[..])?;
+    let singleton = NativeStore::blob_retention_manifest(staged.reference())?;
+    let first = store.publish_tree(&singleton, vec![staged])?;
+    let mut ordinary = singleton;
+    ordinary.root.mode = 0o700;
+    let second = store.publish_tree(&ordinary, vec![])?;
+    let plan = store.plan_evictions(2)?;
+    assert_eq!(plan.targets.len(), 2);
+    assert_eq!(plan.batch_ends, vec![2]);
+    let lease = store.lookup_tree(first)?.context("missing singleton")?;
+    assert_eq!(store.compact_retention(8)?, 0);
+    assert!(store.evict_batch(&plan.targets)?.is_empty());
+    assert!(store.lookup_tree(second)?.is_some());
+    drop(lease);
+    assert_eq!(store.evict_batch(&plan.targets)?.len(), 2);
+    let collected = store.collect_garbage(8)?;
+    assert_eq!(collected.blobs, 1);
+    assert_eq!(
+        collected.allocated_bytes,
+        plan.report.predicted_allocated_bytes
+    );
+    Ok(())
+}

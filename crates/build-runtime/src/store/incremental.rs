@@ -19,7 +19,7 @@ const FAMILIES: TableDefinition<'static, &[u8; 32], &[u8]> =
     TableDefinition::new("rust_incremental_heads");
 pub(super) const TREE_FAMILIES: MultimapTableDefinition<'static, &[u8; 32], &[u8; 32]> =
     MultimapTableDefinition::new("rust_incremental_tree_families");
-const RETIRED: TableDefinition<'static, &[u8; 32], ()> =
+pub(super) const RETIRED: TableDefinition<'static, &[u8; 32], ()> =
     TableDefinition::new("rust_incremental_retired");
 // Keep a compact generation watermark even if the physical head is evicted.
 const WATERMARKS: TableDefinition<'static, &[u8; 32], u64> =

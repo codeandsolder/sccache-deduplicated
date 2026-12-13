@@ -103,11 +103,14 @@ impl NativeStore {
             ids.extend(tree.blobs().keys().copied());
         }
         let observed = super::space::now_ms();
-        let mut pins = self.inner.lock_pins()?;
-        for id in ids {
-            // The supplied tree or its constituent leases keep the
-            // content live throughout this observation and checkpoint.
-            pins.touch_at(super::space::UsageRoot::Blob(id), observed);
+        let mut ids = ids.into_iter().peekable();
+        while ids.peek().is_some() {
+            let mut pins = self.inner.lock_pins()?;
+            for id in ids.by_ref().take(256) {
+                // The supplied tree or its constituent leases keep the
+                // content live throughout this observation and checkpoint.
+                pins.touch_blob(id, observed, self.inner.demand_generation);
+            }
         }
         Ok(())
     }

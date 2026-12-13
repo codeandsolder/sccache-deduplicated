@@ -575,24 +575,54 @@ if all reclaimable roots are pinned or reclamation is stalled, the regular
 one-second observation avoids repeated scans. Admission remains separate from
 reclamation, and compiler input leases are released before output publication.
 
-Under cache pressure, eviction ranks roots by the expected reuse cost per
-byte that deleting them could actually reclaim. It follows the transactional
-reverse-reference index: all action aliases of an immutable result share one
-reuse score and are removed atomically as one reclaimable root. A lease on
-any current alias excludes the group from eviction. The maintenance pass
-limit counts result groups and trees, not individual aliases; explicit
-single-action eviction still removes only the requested alias. Content
-shared between different trees or results is not double-counted, and
-original package archives are included with their own tree's eviction. Active content pins cannot free their underlying inode
-immediately and are excluded from reclaim estimates. Under either resident or filesystem free-space pressure the score uses exclusively
-reclaimable allocated blocks from the transactional index, so transparent ZFS
-compression influences ranking. Logical bytes remain useful for transfer and
-deduplication statistics. Snapshots or block clones
-can still retain blocks; only post-GC `statvfs` confirms real free space.
-A root that frees no content by itself can be evicted later if needed to
-remove the last remaining shared reference. Candidate selection runs only
-under pressure, holds at most the configured eviction batch in memory,
-and takes no pin mutex over filesystem metadata I/O.
+Under cache pressure, maintenance reads one reverse-reference snapshot and
+ranks sets of immutable roots by expected reuse cost per reclaimable allocated
+byte. All aliases of a result share a root; package archives are attributed
+to their owning expanded tree. A shared blob contributes its allocation once,
+only if every owning root is selected. Active result/tree leases or content
+pins exclude that allocation. Complete owner sets that fit the bounded batch
+commit together, after live lease revalidation. Larger sets can make bounded
+partial progress without reporting fractional allocation as reclaimed.
+Explicit single-action eviction still removes only the requested alias.
+
+The rank combines root reuse and foreground blob demand. Logical lengths
+represent transfer cost; the denominator uses the allocation ledger rather
+than logical length. Snapshots and block clones may retain filesystem blocks:
+only post-GC statvfs establishes free space. A healthy pass also performs a
+bounded, opportunistic sweep of synthetic singleton retention roots. It can
+remove such a root only when another non-incremental tree still owns the
+content; an action result alone is insufficient because result identity
+changes can retire it. Package-associated, incremental and leased singleton
+roots are preserved. Compaction is metadata-only, requires no foreground
+publication wait, and never schedules a payload for deletion.
+
+Foreground staging records distinct admitted content IDs, separate from tree
+lookups, publication, speculative replication and integrity checks. These are
+demand observations, not proof every input byte was read by a compiler.
+Demand age and frequency survive restart and pending-GC resurrection, but
+are removed when the content is collected. A persistent activation generation
+marks result identity transitions (including rollback) and the first tracking
+installation independently of wall time. Content admission generation allows
+the sampler to distinguish currently retained old bytes from newly admitted
+bytes; collected and later re-admitted IDs enter the new cohort.
+
+When trace collection is enabled, workers export:
+- `native_input_residency`: distinct requested and initially missing objects
+  and logical bytes for each assigned closure, with its action key and result
+  epoch. Missing bytes are an initial local-residency observation, not network
+  transfer totals.
+- `native_cas_retention`: existing periodic cache sample, including unique
+  live allocation, shared allocation, effective root references, demand
+  activation generation, old retained allocation, old retained allocation
+  demanded in this generation, and unknown demand allocation.
+- `native_cas_reclamation`: one maintenance observation when work or pressure
+  occurred, with planned roots/groups and unique predicted allocation,
+  committed evictions and compacted singleton roots, collected blob counts and
+  allocation removed after successful unlink/sync, failed collection attempts,
+  and post-pass resident/available bytes. Predictions are advisory, not
+  observed deletion; ledger allocation removed is not physical pool free space.
+  Existing `native_tree_evicted` and `native_result_evicted` spans describe
+  individual committed pressure evictions.
 
 Native workers advertise an advisory Bloom summary of the live content index
 (12 bits per blob, at most 1 MiB, refreshed every 15 seconds). This includes
@@ -640,7 +670,7 @@ cargo +nightly-2026-11-22 run --locked -p sccache-build   --example cache_budget
 ```
 
 The replay is an **offline deduplicated LRU baseline**, not a claim to
-implement the production frequency/recency and exclusive-reclaim ranking
+implement the production frequency/recency and shared-owner reclamation ranking
 exactly. For each budget it reports tree-hit rate, logical missing-content
 bytes, evictions and peak unique resident bytes. It counts a shared content ID
 once across all retained trees, handles trees too large to admit, and uses a

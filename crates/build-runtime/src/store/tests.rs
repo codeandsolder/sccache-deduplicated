@@ -3201,6 +3201,12 @@ fn result_epoch_retires_aliases_and_receipts_but_preserves_shared_cas() -> Resul
     let shared_path = store.inner.encoded_blob_path(shared_ref.id);
     let tree = NativeStore::blob_retention_manifest(shared_ref)?;
     let tree_id = store.publish_tree(&tree, vec![shared])?;
+    #[cfg(target_os = "linux")]
+    {
+        let lease = store.lookup_tree(tree_id)?.context("input tree missing")?;
+        store.record_input_demand([&lease])?;
+        assert_eq!(store.cache_distribution()?.demanded_in_epoch.objects, 1);
+    }
     let a = action("a");
     let alias = action("alias");
     let exclusive = action("exclusive");
@@ -3230,6 +3236,10 @@ fn result_epoch_retires_aliases_and_receipts_but_preserves_shared_cas() -> Resul
     drop(store);
 
     let store = open(2)?;
+    let distribution = store.cache_distribution()?;
+    assert_eq!(distribution.demanded_in_epoch.objects, 0);
+    assert_eq!(distribution.retained_at_epoch.objects, 1);
+    assert_eq!(distribution.retained_demanded_in_epoch.objects, 0);
     assert!(store.lookup(a.key()?)?.is_none());
     assert!(store.result_receipt(alias.key()?)?.is_none());
     assert!(store.result_receipt(exclusive.key()?)?.is_none());
@@ -3259,6 +3269,14 @@ fn result_epoch_retires_aliases_and_receipts_but_preserves_shared_cas() -> Resul
         .open_blob(shared_ref.id)?
         .read_to_end(&mut bytes)?;
     assert_eq!(bytes, b"shared with a toolchain tree");
+    #[cfg(target_os = "linux")]
+    {
+        let lease = store.lookup_tree(tree_id)?.context("input tree missing")?;
+        store.record_input_demand([&lease])?;
+        let distribution = store.cache_distribution()?;
+        assert_eq!(distribution.demanded_in_epoch.objects, 1);
+        assert_eq!(distribution.retained_demanded_in_epoch.objects, 1);
+    }
     // Republish using the retained bytes without restaging them.
     let fresh = action("fresh");
     store.publish(&fresh, &shared_result, vec![], ActionMode::Reuse)?;
@@ -3276,6 +3294,7 @@ fn result_epoch_retires_aliases_and_receipts_but_preserves_shared_cas() -> Resul
     let store = open(2)?;
     assert!(store.lookup(fresh.key()?)?.is_none());
     assert!(store.lookup_tree(tree_id)?.is_some());
+    assert_eq!(store.cache_distribution()?.demanded_in_epoch.objects, 0);
     assert_eq!(store.stats()?.logical_bytes, shared_ref.size);
     Ok(())
 }

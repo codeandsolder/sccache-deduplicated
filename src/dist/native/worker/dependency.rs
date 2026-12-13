@@ -174,13 +174,12 @@ impl<'a> DependencyExecution<'a> {
         self.client
             .announce_worker_inputs(self.context.ticket, self.deadline, self.check)
             .await?;
-        if let Err(error) = self
-            .context
-            .store
-            .record_input_demand(self.leases[first_new..].iter().map(std::sync::Arc::as_ref))
-        {
-            log::warn!("could not observe runtime-extension CAS demand: {error:#}");
-        }
+        super::record_worker_input_demand(
+            self.context.store,
+            &self.leases[first_new..],
+            self.delivery.transport,
+        )
+        .await;
         // An executing attempt owns its own leases. After refinement, no
         // obsolete speculative tree remains pinned by continuation state.
         self.leases.retain(|lease| active.contains(&lease.id()));

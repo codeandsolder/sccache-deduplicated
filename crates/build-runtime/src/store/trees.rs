@@ -397,7 +397,7 @@ impl NativeStore {
         read: &ReadTransaction,
         pins: MutexGuard<'_, Pins>,
     ) -> Result<Option<TreeLease>> {
-        if pins.evicting == Some(Root::Tree(id)) {
+        if pins.evicting.contains(&Root::Tree(id)) {
             return Ok(None);
         }
         let trees = read.open_table(TREES)?;
@@ -482,22 +482,30 @@ impl NativeStore {
                 }
             }
         }
+        let Some(bytes) = Self::retire_tree(&write, id)? else {
+            return Ok(Eviction::Missing);
+        };
+        claim.commit(write, Some(UsageRoot::Tree(id)), bytes)
+    }
+
+    // The caller owns a mutation claim covering this immutable tree.
+    pub(super) fn retire_tree(write: &WriteTransaction, id: TreeId) -> Result<Option<u64>> {
         let bytes = {
             let mut trees = write.open_table(TREES)?;
             let Some(record) = trees.remove(&id.0)? else {
-                return Ok(Eviction::Missing);
+                return Ok(None);
             };
             let manifest: TreeManifest = encoding().decode(record.value())?;
             let (actual, contents) = manifest.identity_and_blobs()?;
             ensure!(actual == id, "invalid indexed tree");
-            let archive_bytes = Self::evict_tree_packages(&write, id, &contents)?;
+            let archive_bytes = Self::evict_tree_packages(write, id, &contents)?;
             archive_bytes
-                .checked_add(Self::detach_blobs(&write, &id.0, contents)?)
+                .checked_add(Self::detach_blobs(write, &id.0, contents)?)
                 .context("tree eviction size overflow")?
         };
         #[cfg(target_os = "linux")]
-        super::incremental::forget_tree(&write, id)?;
-        claim.commit(write, Some(UsageRoot::Tree(id)), bytes)
+        super::incremental::forget_tree(write, id)?;
+        Ok(Some(bytes))
     }
 }
 

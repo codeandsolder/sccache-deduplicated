@@ -42,6 +42,7 @@ const STORE_CODEC_EPOCH: u64 = 1;
 // Separate durable generation of result lookup state, not the physical CAS.
 const RESULT_EPOCH_KEY: u8 = 2;
 const DEMAND_EPOCH_START_KEY: u8 = 3;
+const DEMAND_GENERATION_KEY: u8 = 4;
 const STORE_EPOCH: TableDefinition<'static, u8, u64> = TableDefinition::new("store_epoch_v1");
 const STORE_PATH_FORMAT: TableDefinition<'static, u8, u8> =
     TableDefinition::new("store_path_format");
@@ -61,6 +62,8 @@ const USAGE: TableDefinition<'static, &[u8; 33], &[u8]> = TableDefinition::new("
 // the result namespace. Its rows disappear only when content is collected.
 const BLOB_DEMAND: TableDefinition<'static, &[u8; 32], &[u8]> =
     TableDefinition::new("blob_demand_v1");
+// Missing entries belong to content already present when tracking was installed.
+const BLOB_BIRTH: TableDefinition<'static, &[u8; 32], u64> = TableDefinition::new("blob_birth_v1");
 const BLOB_LAYOUTS: TableDefinition<'static, &[u8; 32], u8> =
     TableDefinition::new("blob_layouts_v1");
 // Filesystem detection is used only by cross-filesystem tests.
@@ -683,6 +686,9 @@ pub struct CacheStats {
 pub struct GarbageCollected {
     pub blobs: u64,
     pub logical_bytes: u64,
+    /// Ledger allocation removed after unlink and directory sync; not a
+    /// claim about blocks freed by ZFS snapshots or shared extents.
+    pub allocated_bytes: u64,
     pub failed: Vec<ContentId>,
 }
 
@@ -692,7 +698,7 @@ struct Pins {
     trees: BTreeMap<crate::TreeId, usize>,
     blobs: BTreeMap<ContentId, usize>,
     results: BTreeMap<ResultId, Weak<ResultContent>>,
-    evicting: Option<space::Root>,
+    evicting: BTreeSet<space::Root>,
     usage: BTreeMap<space::UsageRoot, space::UsageRecord>,
     dirty_usage: BTreeSet<space::UsageRoot>,
     last_usage_checkpoint: Option<Instant>,
@@ -762,12 +768,13 @@ fn persist_usage(db: &Database, records: &[(space::UsageRoot, space::UsageRecord
         let mut usage = write.open_table(USAGE)?;
         let mut demand = write.open_table(BLOB_DEMAND)?;
         for (root, record) in records {
-            let bytes = encoding().encode(record)?;
             match root {
                 space::UsageRoot::Blob(id) => {
+                    let bytes = encoding().encode(&(record, record.demand_generation))?;
                     demand.insert(&id.0, bytes.as_slice())?;
                 }
                 _ => {
+                    let bytes = encoding().encode(record)?;
                     usage.insert(&root.key(), bytes.as_slice())?;
                 }
             }
@@ -839,6 +846,8 @@ struct Inner {
     deferred_allocations: Mutex<allocation::Deferred>,
     space: Mutex<space::SpaceState>,
     space_maintenance: Mutex<()>,
+    retention_sweep: Mutex<space::RetentionSweep>,
+    demand_generation: u64,
     space_wakeup: tokio::sync::Notify,
     #[cfg(target_os = "linux")]
     incremental_generation: AtomicU64,
@@ -1007,30 +1016,42 @@ impl Publication {
 
 // A mutation transaction excludes other evictions and refreshes, but
 // unrelated readers should never wait for the removal transaction. Only
-// this root stops accepting new delivery pins until the claim is released.
+// claimed roots stop accepting new delivery pins until the claim is released.
 struct EvictionClaim<'a> {
     inner: &'a Inner,
-    retired_usage: Option<space::UsageRoot>,
+    retired_usage: Vec<space::UsageRoot>,
     _mutation: MutexGuard<'a, ()>,
 }
 
 impl EvictionClaim<'_> {
     fn commit(
-        mut self,
+        self,
         write: WriteTransaction,
         retired: Option<space::UsageRoot>,
         unreferenced_logical_bytes: u64,
     ) -> Result<Eviction> {
-        if let Some(root) = retired {
-            write.open_table(USAGE)?.remove(&root.key())?;
+        self.commit_retirements(write, retired.into_iter().collect())?;
+        Ok(Eviction::Removed {
+            unreferenced_logical_bytes,
+        })
+    }
+
+    fn commit_retirements(
+        mut self,
+        write: WriteTransaction,
+        retired: Vec<space::UsageRoot>,
+    ) -> Result<()> {
+        {
+            let mut usage = write.open_table(USAGE)?;
+            for root in &retired {
+                usage.remove(&root.key())?;
+            }
         }
         // Durable deletion intent precedes physical deletion and removal of
         // the in-memory usage record. Failed transactions retain both.
         write.commit()?;
         self.retired_usage = retired;
-        Ok(Eviction::Removed {
-            unreferenced_logical_bytes,
-        })
+        Ok(())
     }
 }
 
@@ -1038,10 +1059,10 @@ impl Drop for EvictionClaim<'_> {
     fn drop(&mut self) {
         match self.inner.lock_pins() {
             Ok(mut pins) => {
-                if let Some(root) = self.retired_usage {
+                for root in self.retired_usage.drain(..) {
                     pins.forget_usage(root);
                 }
-                pins.evicting = None;
+                pins.evicting.clear();
             }
             Err(error) => log::error!("could not release native eviction claim: {error:#}"),
         }
@@ -1070,28 +1091,44 @@ impl Inner {
 
     fn claim_eviction(&self, root: space::Root) -> Result<Option<EvictionClaim<'_>>> {
         let mutation = self.lock_mutations()?;
+        self.claim_evictions(mutation, std::iter::once(root))
+    }
+
+    // One claim for a bounded transaction. Ignore currently leased candidates;
+    // all claims are published together while excluding new delivery pins.
+    fn claim_evictions<'a>(
+        &'a self,
+        mutation: MutexGuard<'a, ()>,
+        roots: impl IntoIterator<Item = space::Root>,
+    ) -> Result<Option<EvictionClaim<'a>>> {
+        let read = self.db.begin_read()?;
+        let aliases = read.open_multimap_table(RESULT_ACTIONS)?;
         let mut pins = self.lock_pins()?;
-        let pinned = match root {
-            space::Root::Action(action) => pins.actions.contains_key(&action),
-            space::Root::Result(result) => {
-                let read = self.db.begin_read()?;
-                let aliases = read.open_multimap_table(RESULT_ACTIONS)?;
-                space::result_has_pinned_alias(&pins, aliases.get(&result.0)?)?
-            }
-            space::Root::Tree(tree) => pins.trees.contains_key(&tree),
-        };
-        if pinned {
-            return Ok(None);
-        }
         ensure!(
-            pins.evicting.is_none(),
+            pins.evicting.is_empty(),
             "multiple concurrent native evictions"
         );
-        pins.evicting = Some(root);
+        let mut claimed = BTreeSet::new();
+        for root in roots {
+            let pinned = match root {
+                space::Root::Action(action) => pins.actions.contains_key(&action),
+                space::Root::Result(result) => {
+                    space::result_has_pinned_alias(&pins, aliases.get(&result.0)?)?
+                }
+                space::Root::Tree(tree) => pins.trees.contains_key(&tree),
+            };
+            if !pinned {
+                claimed.insert(root);
+            }
+        }
+        if claimed.is_empty() {
+            return Ok(None);
+        }
+        pins.evicting = claimed;
         drop(pins);
         Ok(Some(EvictionClaim {
             inner: self,
-            retired_usage: None,
+            retired_usage: Vec::new(),
             _mutation: mutation,
         }))
     }
@@ -1607,6 +1644,17 @@ impl Inner {
             for id in stale_demand {
                 demand.remove(&id)?;
             }
+            let mut birth = write.open_table(BLOB_BIRTH)?;
+            let mut stale_birth = Vec::new();
+            for entry in birth.iter()? {
+                let (id, _) = entry?;
+                if blobs.get(id.value())?.is_none() {
+                    stale_birth.push(*id.value());
+                }
+            }
+            for id in stale_birth {
+                birth.remove(&id)?;
+            }
             let mut pending = write.open_table(PENDING_DELETIONS)?;
             pending.retain(|_, _| false)?;
             let mut accounting = write.open_table(ACCOUNTING)?;
@@ -1777,10 +1825,11 @@ impl NativeStore {
         for entry in read.open_table(BLOB_DEMAND)?.iter()? {
             let (id, value) = entry?;
             if live.get(id.value())?.is_some() {
-                pins.usage.insert(
-                    space::UsageRoot::Blob(ContentId(*id.value())),
-                    encoding().decode(value.value())?,
-                );
+                let (mut record, generation): (space::UsageRecord, u64) =
+                    encoding().decode(value.value())?;
+                record.demand_generation = generation;
+                pins.usage
+                    .insert(space::UsageRoot::Blob(ContentId(*id.value())), record);
             }
         }
         Ok(pins)
@@ -1856,6 +1905,7 @@ impl NativeStore {
             state.insert(1, STORE_CODEC_EPOCH)?;
             state.remove(RESULT_EPOCH_KEY)?;
             state.remove(DEMAND_EPOCH_START_KEY)?;
+            state.remove(DEMAND_GENERATION_KEY)?;
         }
         write.commit()?;
         log::info!(
@@ -1882,6 +1932,7 @@ impl NativeStore {
         write.delete_table(TableDefinition::<&[u8; 33], &[u8]>::new("usage_v1"))?;
         write.open_table(USAGE)?;
         write.open_table(BLOB_DEMAND)?;
+        write.open_table(BLOB_BIRTH)?;
         write.open_table(BLOB_LAYOUTS)?;
         write.open_table(integrity::ATTESTATIONS)?;
         write.open_multimap_table(RESULT_ACTIONS)?;
@@ -1913,24 +1964,30 @@ impl NativeStore {
             .open_table(STORE_EPOCH)?
             .get(RESULT_EPOCH_KEY)?
             .map(|value| value.value());
-        if previous == Some(epoch) {
-            let mut state = write.open_table(STORE_EPOCH)?;
-            // First installation of demand tracking starts its observation
-            // window here, not at an invented earlier deployment time.
-            if state.get(DEMAND_EPOCH_START_KEY)?.is_none() {
-                state.insert(DEMAND_EPOCH_START_KEY, space::now_ms())?;
-            }
-            return Ok(());
+        let changed = previous != Some(epoch);
+        if changed {
+            retire(write)?;
+            history::reset(write)?;
+            duplicate_results::reset(write)?;
+            log::info!(
+                "native result identity epoch {previous:?} -> {epoch}; retired result indexes"
+            );
         }
-        retire(write)?;
-        history::reset(write)?;
-        duplicate_results::reset(write)?;
-        {
-            let mut state = write.open_table(STORE_EPOCH)?;
-            state.insert(RESULT_EPOCH_KEY, epoch)?;
+        let mut state = write.open_table(STORE_EPOCH)?;
+        let generation = state.get(DEMAND_GENERATION_KEY)?.map(|value| value.value());
+        // Wall-clock timestamps describe the observation window but do not
+        // determine membership: clocks can move backward and epochs can roll back.
+        if changed || generation.is_none() {
+            state.insert(
+                DEMAND_GENERATION_KEY,
+                generation
+                    .unwrap_or(0)
+                    .checked_add(1)
+                    .context("demand generation overflow")?,
+            )?;
             state.insert(DEMAND_EPOCH_START_KEY, space::now_ms())?;
         }
-        log::info!("native result identity epoch {previous:?} -> {epoch}; retired result indexes");
+        state.insert(RESULT_EPOCH_KEY, epoch)?;
         Ok(())
     }
 
@@ -2024,6 +2081,11 @@ impl NativeStore {
         Self::initialize_index(&db)?;
         let write = db.begin_write()?;
         Self::initialize_result_epoch(&write, result_epoch, Self::retire_worker_results)?;
+        let demand_generation = write
+            .open_table(STORE_EPOCH)?
+            .get(DEMAND_GENERATION_KEY)?
+            .context("missing demand generation")?
+            .value();
         write.commit()?;
         let pins = Self::load_usage(&db)?;
         let result_history_limit = history::configured_limit(&db)?;
@@ -2055,6 +2117,8 @@ impl NativeStore {
             deferred_allocations: Mutex::default(),
             space: Mutex::default(),
             space_maintenance: Mutex::default(),
+            retention_sweep: Mutex::default(),
+            demand_generation,
             space_wakeup: tokio::sync::Notify::new(),
             #[cfg(target_os = "linux")]
             incremental_generation,
@@ -2771,6 +2835,7 @@ impl NativeStore {
         let mut blob_roots = write.open_multimap_table(BLOB_ROOTS)?;
         let mut pending = write.open_table(PENDING_DELETIONS)?;
         let mut allocations = allocation::Ledger::open(write)?;
+        let mut birth = write.open_table(BLOB_BIRTH)?;
         let plans = {
             let index = BlobIndex {
                 live: &blob_table,
@@ -2839,6 +2904,12 @@ impl NativeStore {
                         .is_some()
                         .then_some(allocation::Class::Pending);
                     allocations.transition(id, from, Some(allocation::Class::Live), measured)?;
+                    // Resurrection of pending bytes preserves their cohort.
+                    // A truly new admission, even with a previously collected
+                    // content ID, begins a new residency lifetime.
+                    if from.is_none() {
+                        birth.insert(&id.0, self.inner.demand_generation)?;
+                    }
                     blob_table.insert(&id.0, size)?;
                     added = added.checked_add(size).context("store size overflow")?;
                     if let Some(old) = pending.remove(&id.0)? {
@@ -2947,8 +3018,8 @@ impl NativeStore {
         prepared: &mut Option<ResultSnapshot>,
     ) -> Result<ResultPin> {
         let mut pins = self.inner.lock_pins()?;
-        if pins.evicting == Some(space::Root::Action(action))
-            || pins.evicting == Some(space::Root::Result(result))
+        if pins.evicting.contains(&space::Root::Action(action))
+            || pins.evicting.contains(&space::Root::Result(result))
         {
             return Ok(ResultPin::Missing);
         }
@@ -3053,15 +3124,30 @@ impl NativeStore {
     // Space reclamation selects immutable results, not individual aliases.
     // The mutation claim excludes concurrent publication and prevents new
     // action leases for the entire selected generation.
+    #[cfg(test)]
     fn evict_result(&self, result: ResultId) -> Result<(Eviction, u64)> {
         let Some(claim) = self.inner.claim_eviction(space::Root::Result(result))? else {
             return Ok((Eviction::Pinned, 0));
         };
         let write = self.inner.db.begin_write()?;
+        let Some((bytes, count)) = self.retire_result(&write, result)? else {
+            return Ok((Eviction::Missing, 0));
+        };
+        Ok((
+            claim.commit(write, Some(space::UsageRoot::Result(result)), bytes)?,
+            count,
+        ))
+    }
+
+    fn retire_result(
+        &self,
+        write: &WriteTransaction,
+        result: ResultId,
+    ) -> Result<Option<(u64, u64)>> {
         let (manifest, count) = {
             let mut results = write.open_table(RESULTS)?;
             let Some(value) = results.remove(&result.0)? else {
-                return Ok((Eviction::Missing, 0));
+                return Ok(None);
             };
             let manifest: ResultManifest = encoding().decode(value.value())?;
             drop(value);
@@ -3078,19 +3164,12 @@ impl NativeStore {
                     .context("missing eviction action")?;
                 let record: ActionRecord = encoding().decode(record.value())?;
                 ensure!(record.result == result, "inconsistent result reverse index");
-                history::remember_evicted(&write, action, limit, || Ok(&manifest))?;
+                history::remember_evicted(write, action, limit, || Ok(&manifest))?;
             }
             (manifest, count)
         };
-        let unreferenced_logical_bytes = Self::detach_blobs(&write, &result.0, manifest.blobs()?)?;
-        Ok((
-            claim.commit(
-                write,
-                Some(space::UsageRoot::Result(result)),
-                unreferenced_logical_bytes,
-            )?,
-            count,
-        ))
+        let unreferenced_logical_bytes = Self::detach_blobs(write, &result.0, manifest.blobs()?)?;
+        Ok(Some((unreferenced_logical_bytes, count)))
     }
 
     fn release_result_reference(
@@ -3247,7 +3326,7 @@ impl NativeStore {
             drop(pins);
             candidates
         };
-        let (completed, report) = self.inner.reclaim_blobs(candidates)?;
+        let (completed, mut report) = self.inner.reclaim_blobs(candidates)?;
         if !completed.is_empty() {
             let write = self.inner.db.begin_write()?;
             {
@@ -3255,9 +3334,14 @@ impl NativeStore {
                 let mut layouts = write.open_table(BLOB_LAYOUTS)?;
                 let mut attestations = write.open_table(integrity::ATTESTATIONS)?;
                 let mut demand = write.open_table(BLOB_DEMAND)?;
+                let mut birth = write.open_table(BLOB_BIRTH)?;
                 let mut accounting = write.open_table(ACCOUNTING)?;
                 let mut allocations = allocation::Ledger::open(&write)?;
                 for id in &completed {
+                    report.allocated_bytes = report
+                        .allocated_bytes
+                        .checked_add(allocations.allocation(*id)?)
+                        .context("GC allocation overflow")?;
                     allocations.transition(*id, Some(allocation::Class::Pending), None, None)?;
                     ensure!(pending.remove(&id.0)?.is_some(), "missing pending deletion");
                     ensure!(
@@ -3266,6 +3350,7 @@ impl NativeStore {
                     );
                     attestations.remove(&id.0)?;
                     demand.remove(&id.0)?;
+                    birth.remove(&id.0)?;
                 }
                 let queued = accounting
                     .get(PENDING_BYTES)?

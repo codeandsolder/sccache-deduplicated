@@ -650,6 +650,14 @@ impl<'txn> Ledger<'txn> {
         Ok(())
     }
 
+    pub fn allocation(&self, id: ContentId) -> Result<u64> {
+        Ok(self
+            .objects
+            .get(&id.0)?
+            .context("missing CAS inode allocation")?
+            .value())
+    }
+
     /// Move an indexed inode between live and pending, replace its measured
     /// allocation after repair, or forget it only after successful unlink.
     pub fn transition(

@@ -585,9 +585,7 @@ impl NativeCacheClient {
             }
             // Complete tree leases now own the closure. Count foreground
             // demand once per unique blob, not per overlapping input tree.
-            if let Err(error) = store.record_input_demand(inputs.iter().map(Arc::as_ref)) {
-                log::warn!("could not observe foreground CAS input demand: {error:#}");
-            }
+            record_worker_input_demand(store, &inputs, delivery.transport).await;
             drop(pins);
             warm &= self.announce_worker_inputs(ticket, deadline, check).await?;
             let warm_staging = warm.then(|| started.elapsed());
@@ -976,6 +974,28 @@ async fn pin_worker_inputs(
     .await??;
     check()?;
     Ok(pins)
+}
+
+async fn record_worker_input_demand(
+    store: &NativeStore,
+    inputs: &[Arc<TreeLease>],
+    transport: &PackageTransportTracker,
+) {
+    let observe = async {
+        let permit = Arc::clone(&transport.resident_slots)
+            .acquire_owned()
+            .await?;
+        let store = store.clone();
+        let inputs = inputs.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            store.record_input_demand(inputs.iter().map(Arc::as_ref))
+        })
+        .await?
+    };
+    if let Err(error) = observe.await {
+        log::warn!("could not observe foreground CAS input demand: {error:#}");
+    }
 }
 
 fn trace_input_residency(

@@ -108,7 +108,12 @@ pub struct CacheDistribution {
     /// has not been observed by the demand tracker while resident.
     pub demand_age_seconds: Vec<CacheBucket>,
     pub demand_epoch_start_ms: u64,
+    pub demand_generation: u64,
     pub demanded_in_epoch: CacheWeight,
+    /// Current live bytes that predate this observation generation, including
+    /// the pre-installation population. Re-admitted collected blobs are new.
+    pub retained_at_epoch: CacheWeight,
+    pub retained_demanded_in_epoch: CacheWeight,
     pub shared_objects: u64,
     pub shared_allocated_bytes: u64,
     pub owner_references: u64,
@@ -124,7 +129,7 @@ pub struct EvictionDistribution {
 }
 
 impl EvictionDistribution {
-    /// Record one eligible root using the native eviction score and its independently reclaimable bytes.
+    /// Record an independent-root utility diagnostic, not the grouped reclamation plan.
     pub fn record(&mut self, utility: u64, logical: u64, allocated: Option<u64>) {
         let weight = CacheWeight {
             objects: 1,
@@ -196,7 +201,8 @@ impl CacheDistribution {
         &mut self,
         mut weight: CacheWeight,
         references: u64,
-        demand: Option<(u64, u64)>,
+        demand: Option<(u64, u64, u64)>,
+        birth_generation: u64,
         observed_ms: u64,
     ) {
         self.owner_references = self.owner_references.saturating_add(references);
@@ -206,16 +212,23 @@ impl CacheDistribution {
                 .shared_allocated_bytes
                 .saturating_add(weight.allocated_bytes);
         }
-        weight.touches = u128::from(demand.map_or(0, |(hits, _)| hits));
+        weight.touches = u128::from(demand.map_or(0, |(hits, _, _)| hits));
         weight.byte_touches = u128::from(weight.logical_bytes) * weight.touches;
-        if let Some((_, last_used_ms)) = demand
-            && last_used_ms >= self.demand_epoch_start_ms
+        let retained = birth_generation < self.demand_generation;
+        if retained {
+            self.retained_at_epoch.add(&weight);
+        }
+        if let Some((_, _, generation)) = demand
+            && generation == self.demand_generation
         {
             self.demanded_in_epoch.add(&weight);
+            if retained {
+                self.retained_demanded_in_epoch.add(&weight);
+            }
         }
         record_age_bucket(
             &mut self.demand_age_seconds,
-            demand.map(|(_, last_used_ms)| observed_ms.saturating_sub(last_used_ms) / 1000),
+            demand.map(|(_, last_used_ms, _)| observed_ms.saturating_sub(last_used_ms) / 1000),
             &weight,
         );
     }

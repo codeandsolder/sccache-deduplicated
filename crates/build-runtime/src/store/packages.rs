@@ -431,7 +431,7 @@ impl NativeStore {
             return Ok(None);
         }
         let id = record.tree;
-        if pins.evicting == Some(super::space::Root::Tree(id)) {
+        if pins.evicting.contains(&super::space::Root::Tree(id)) {
             return Ok(None);
         }
         let trees = read.open_table(TREES)?;

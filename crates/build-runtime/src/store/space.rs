@@ -90,6 +90,7 @@ impl EvictionTarget {
         }
     }
 
+    #[cfg(test)]
     fn evict(self, store: &NativeStore) -> Result<(Eviction, u64)> {
         match self {
             Self::Result(result) => store.evict_result(result),
@@ -116,6 +117,10 @@ pub(super) fn result_has_pinned_alias(
 pub(super) struct UsageRecord {
     hits: u64,
     last_used_ms: u64,
+    // Root counters retain their existing two-field representation. Blob
+    // demand stores the activation generation explicitly in its own table.
+    #[serde(skip)]
+    pub(super) demand_generation: u64,
 }
 
 pub(super) fn now_ms() -> u64 {
@@ -212,6 +217,13 @@ pub struct SpaceReport {
     pub evicted_roots: usize,
     /// Advisory batch estimate; concurrent pins/publications can change actual reclaim.
     pub reclamation: Option<ReclamationPlan>,
+    /// Redundant singleton metadata removed without unreferencing any blob.
+    pub compacted_retention_roots: usize,
+    /// Content unlinked and durably retired from the allocation ledger.
+    pub collected_blobs: u64,
+    pub collected_logical_bytes: u64,
+    pub collected_allocated_bytes: u64,
+    pub collection_failures: u64,
     /// Both physical free space and resident-budget admission are satisfied.
     pub minimum_satisfied: bool,
     /// The proactive retention and observed admission demand are satisfied.
@@ -488,7 +500,7 @@ impl NativeStore {
             drop(state);
             incoming
         };
-        self.reclaim(
+        let mut report = self.reclaim(
             policy,
             || {
                 let mut state = self
@@ -502,8 +514,12 @@ impl NativeStore {
             incoming,
             || self.available_bytes(),
             observe_eviction,
-        )
-        .map(Some)
+        )?;
+        if report.target_satisfied && report.evicted_roots == 0 {
+            report.compacted_retention_roots =
+                self.compact_retention(policy.max_evictions_per_pass)?;
+        }
+        Ok(Some(report))
     }
 
     fn reclaim(
@@ -524,7 +540,9 @@ impl NativeStore {
         let available_target = policy
             .target_available_bytes
             .max(policy.min_available_bytes.saturating_add(incoming.forecast));
-        let mut progress = self.collect_garbage(policy.gc_batch)?.blobs != 0;
+        let mut collected = self.collect_garbage(policy.gc_batch)?;
+        let mut collection_failures = u64::try_from(collected.failed.len())?;
+        let mut progress = collected.blobs != 0;
         let mut observe = || -> Result<(u64, u64, SpaceCharges)> {
             let charges = reservations()?;
             Ok((available()?, self.resident_bytes()?, charges))
@@ -555,25 +573,27 @@ impl NativeStore {
             let previous_free = free;
             (free, resident, charges) = observe()?;
             progress |= free > previous_free;
-            for candidate in plan.targets {
+            let mut start = 0;
+            for end in plan.batch_ends {
                 if !needs_reclaim(free, resident, charges)? {
                     break;
                 }
-                if let (
-                    Eviction::Removed {
-                        unreferenced_logical_bytes,
-                    },
-                    action_aliases,
-                ) = candidate.evict(self)?
-                {
-                    observe_eviction(EvictionObservation {
-                        target: candidate,
-                        unreferenced_logical_bytes,
-                        action_aliases,
-                    });
-                    evicted_roots += 1;
+                let observations = self.evict_batch(&plan.targets[start..end])?;
+                start = end;
+                if !observations.is_empty() {
+                    evicted_roots += observations.len();
+                    for event in observations {
+                        observe_eviction(event);
+                    }
                     progress = true;
-                    self.collect_garbage(policy.gc_batch)?;
+                    let gc = self.collect_garbage(policy.gc_batch)?;
+                    collected.blobs = collected.blobs.saturating_add(gc.blobs);
+                    collected.logical_bytes =
+                        collected.logical_bytes.saturating_add(gc.logical_bytes);
+                    collected.allocated_bytes =
+                        collected.allocated_bytes.saturating_add(gc.allocated_bytes);
+                    collection_failures =
+                        collection_failures.saturating_add(u64::try_from(gc.failed.len())?);
                 }
                 (free, resident, charges) = observe()?;
             }
@@ -603,6 +623,11 @@ impl NativeStore {
             resident_bytes: resident,
             evicted_roots,
             reclamation,
+            compacted_retention_roots: 0,
+            collected_blobs: collected.blobs,
+            collected_logical_bytes: collected.logical_bytes,
+            collected_allocated_bytes: collected.allocated_bytes,
+            collection_failures,
             minimum_satisfied: net_available >= policy.min_available_bytes
                 && projected_resident <= policy.resident_limit(),
             target_satisfied,
@@ -618,6 +643,8 @@ impl NativeStore {
 
 mod eviction;
 pub use eviction::ReclamationPlan;
+mod retention;
+pub(super) use retention::RetentionSweep;
 
 /// Higher scores mean more expected reuse benefit. Logarithmic hit and
 /// transport-size weights prevent an old, very popular artifact from becoming
@@ -672,11 +699,17 @@ impl super::Pins {
         self.touch_at(root, now_ms());
     }
 
-    pub(super) fn touch_at(&mut self, root: UsageRoot, observed: u64) {
+    fn touch_at(&mut self, root: UsageRoot, observed: u64) {
         let record = self.usage.entry(root).or_default();
         record.hits = record.hits.saturating_add(1);
         record.last_used_ms = observed;
         self.dirty_usage.insert(root);
+    }
+
+    pub(super) fn touch_blob(&mut self, id: ContentId, observed: u64, generation: u64) {
+        let root = UsageRoot::Blob(id);
+        self.touch_at(root, observed);
+        self.usage.entry(root).or_default().demand_generation = generation;
     }
 }
 
