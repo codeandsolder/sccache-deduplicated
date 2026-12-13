@@ -339,7 +339,7 @@ unsafe fn run(command: Command) -> Result<i32> {
         management @ (Command::NativeAudit { .. }
         | Command::ClusterInit { .. }
         | Command::ClusterId { .. }
-        | Command::EnrollmentDirectory(_)
+        | Command::PrintDirectory(_)
         | Command::ClusterMigrateRegistry { .. }
         | Command::ClusterRevoke { .. }
         | Command::ClusterStatus { .. }
@@ -377,7 +377,7 @@ fn run_management(command: Command) -> Result<i32> {
         ),
         Command::ClusterInit { directory } => cluster_init(&directory),
         Command::ClusterId { directory } => cluster_id(&directory),
-        Command::EnrollmentDirectory(directory) => print_enrollment_directory(&directory),
+        Command::PrintDirectory(directory) => print_service_directory(&directory),
         Command::ClusterMigrateRegistry { directory } => migrate_registry(&directory),
         Command::ClusterRevoke { directory, peer } => cluster_revoke(&directory, peer),
         Command::ClusterStatus {
@@ -390,13 +390,15 @@ fn run_management(command: Command) -> Result<i32> {
     }
 }
 
-fn print_enrollment_directory(directory: &Path) -> Result<i32> {
-    let directory = directory
-        .to_str()
-        .context("non-UTF-8 enrollment directory")?;
+fn print_service_directory(directory: &Path) -> Result<i32> {
+    anyhow::ensure!(
+        directory.is_absolute(),
+        "service directory must be absolute"
+    );
+    let directory = directory.to_str().context("non-UTF-8 service directory")?;
     anyhow::ensure!(
         !directory.contains(['\n', '\r']),
-        "invalid enrollment directory"
+        "invalid service directory"
     );
     println!("{directory}");
     Ok(0)

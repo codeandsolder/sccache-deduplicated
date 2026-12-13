@@ -2417,7 +2417,7 @@ impl Drop for LocalService {
 }
 
 #[test]
-fn enrollment_directory_is_read_from_validated_service_configuration() -> Result<()> {
+fn service_directories_are_read_from_validated_configuration() -> Result<()> {
     use sccache::config::node::{NodeConfig, Submission};
 
     let temporary = tempfile::tempdir()?;
@@ -2499,6 +2499,23 @@ fn enrollment_directory_is_read_from_validated_service_configuration() -> Result
             expected.to_str().context("fixture path")?
         );
     }
+    let output = peer_command()
+        .args(["scheduler-catalog-directory", "--config"])
+        .arg(root.join("scheduler.toml"))
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout)?.trim_end(),
+        scheduler
+            .native_cache
+            .index_directory
+            .to_str()
+            .context("fixture path")?
+    );
     Ok(())
 }
 

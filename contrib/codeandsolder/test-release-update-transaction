@@ -94,6 +94,9 @@ case "$1" in
                     node|worker) echo /var/lib/fixture-enrollment/node ;;
                     *) exit 1 ;;
                 esac ;;
+            scheduler-catalog-directory)
+                [[ "$3" == --config ]]
+                echo /var/lib/fixture-catalog ;;
             cluster-migrate-registry)
                 [[ "$3" == --directory && $(cat "$4/registry.bin") == 'legacy registry' ]]
                 printf 'unified registry\n' > "$4/registry.bin" ;;
@@ -233,6 +236,19 @@ case "$1" in
                     printf 'new catalog\n' > /var/lib/fixture-cache/catalog18/metadata
                 else
                     [[ $(cat /etc/sccache-dist/scheduler.conf) == 'fixture scheduler' ]]
+                fi
+                if [[ -f "$root/catalog-migration-mode" ]]; then
+                    catalog=/var/lib/fixture-catalog/result-catalog.redb
+                    if cmp -s "$root/live" "$root/old-live"; then
+                        if [[ $(cat "$root/catalog-migration-mode") == present ]]; then
+                            [[ $(cat "$catalog") == 'old receipt catalog' && $(stat -c '%a' "$catalog") == 600 ]]
+                        else
+                            [[ ! -e "$catalog" ]]
+                        fi
+                    else
+                        printf 'new receipt catalog\n' > "$catalog"
+                        chmod 0644 "$catalog"
+                    fi
                 fi
                 touch "$root/scheduler-start-verified"
             fi
@@ -559,7 +575,7 @@ echo 'Unified node validates before restart and qualifies distributed smoke with
 # No candidate may start before STOPPED, and failed/uncertain activation is
 # restored only after the coordinator's reverse stop acknowledgement.
 wire_disconnect() (
-    local decision=$1 last_phase=$2 from=${3:-5} to=${4:-6} cache=${5:-} transaction pid input output reply channel
+    local decision=$1 last_phase=$2 from=${3:-5} to=${4:-6} cache=${5:-} ledger=${6:-} transaction pid input output reply channel
     local -a approval=("$from:$to")
     [[ -z "$cache" ]] || approval+=("$cache")
     transaction=$(cat /proc/sys/kernel/random/uuid)
@@ -571,9 +587,9 @@ wire_disconnect() (
     exec {output}<"$channel/out"
     IFS= read -r -t 20 -u "$output" reply
     if [[ -n "$cache" ]]; then
-        [[ "$reply" == "READY $sha 1 6 7 $from:17:legacy-6 $to:18:legacy-6,cache-six,host-config-six,wire-six" ]]
+        [[ "$reply" == "READY $sha 1 6 7 $from:17:legacy-6 $to:18:${ledger:-legacy-6,cache-six,host-config-six,wire-six}" ]]
     else
-        [[ "$reply" == "READY $sha 1 6 7 $from:17:legacy-6 $to:17:legacy-6,host-config-six,wire-six" ]]
+        [[ "$reply" == "READY $sha 1 6 7 $from:17:legacy-6 $to:17:${ledger:-legacy-6,host-config-six,wire-six}" ]]
     fi
     printf 'CLOSE\n' >&"$input"
     IFS= read -r -t 20 -u "$output" reply
@@ -659,6 +675,38 @@ for case in 'abort stopped' 'abort activated' 'commit activated'; do
     [[ $(cat /var/lib/sccache-dashboard/current/index.html) == 'legacy dashboard bytes' ]]
     echo "Wire transition $decision after $last_phase verified"
 done
+# A scheduler-local storage change does not change the wire or worker CAS.
+# The predecessor catalog is restored before the original scheduler starts.
+mkdir -p /var/lib/fixture-catalog
+catalog=/var/lib/fixture-catalog/result-catalog.redb
+catalog_ledger=legacy-6,host-scheduler-catalog-receipts-v2
+sed -i "s/^dist_protocol=.*/dist_protocol=5/;s/^migration_requirements=.*/migration_requirements=$catalog_ledger/" "$wire_build"
+(cd "$root/cache/$tag"; sha256sum sccache-linux-x86_64-v2 build.txt > SHA256SUMS)
+for case in 'abort stopped present' 'abort activated present' 'abort activated absent' 'commit activated present'; do
+    reset_generation
+    touch "$root/services/"{sccache-local.service,sccache-dist-worker.service,sccache-dist-scheduler.service,sccache-dist-worker-watchdog.timer}
+    read -r decision last_phase preimage <<< "$case"
+    printf '%s\n' "$preimage" > "$root/catalog-migration-mode"
+    if [[ "$preimage" == present ]]; then
+        printf 'old receipt catalog\n' > "$catalog"
+        chmod 0600 "$catalog"
+    else
+        rm -f "$catalog"
+    fi
+    wire_disconnect "$decision" "$last_phase" 5 5 "" "$catalog_ledger" > "$root/catalog-$decision-$last_phase-$preimage.log" 2>&1 || { cat "$root/catalog-$decision-$last_phase-$preimage.log" >&2; exit 1; }
+    if [[ "$decision" == commit ]]; then
+        [[ $(cat "$catalog") == 'new receipt catalog' ]]
+    elif [[ "$preimage" == present ]]; then
+        [[ $(cat "$catalog") == 'old receipt catalog' && $(stat -c '%a' "$catalog") == 600 ]]
+    else
+        [[ ! -e "$catalog" ]]
+    fi
+    echo "Scheduler catalog transition $decision after $last_phase with $preimage preimage verified"
+done
+rm "$root/catalog-migration-mode"
+sed -i 's/^dist_protocol=.*/dist_protocol=6/;s/^migration_requirements=.*/migration_requirements=legacy-6,host-config-six,wire-six/' "$wire_build"
+(cd "$root/cache/$tag"; sha256sum sccache-linux-x86_64-v2 build.txt > SHA256SUMS)
+
 # Exercise the real protocol-22 enrollment boundary. A stopped-only abort
 # cannot change identity, an activated abort restores both old bytes, and
 # committed enrollment retains the scheduler migration and the new leaf.
