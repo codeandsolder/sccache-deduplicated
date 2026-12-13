@@ -1193,6 +1193,11 @@ impl PreparedTree {
     /// Returns an error for changed sources or storage failure.
     #[cfg(feature = "store")]
     pub fn import(&self, store: &crate::NativeStore) -> Result<crate::TreeLease> {
+        // An exact resident root already supplies a verified, pinned
+        // closure. Do not negotiate and publish that same root again.
+        if let Some(lease) = store.lookup_tree(self.id)? {
+            return Ok(lease);
+        }
         let reserved = store.reserve_tree_upload(&self.manifest)?;
         let mut staged = Vec::new();
         for blob in reserved.missing() {
