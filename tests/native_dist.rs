@@ -3013,7 +3013,13 @@ impl CSourceProofFixture {
         } = self;
         let caller_owned = *caller_owned;
         let run_with = |extra: &[&str], epoch: &str, cpath: Option<&Path>| {
-            self.run(service, direct, collector, extra, epoch, cpath)
+            // Native CPU selection is an ordinary input to warm reuse.
+            let mut flags = Vec::new();
+            if cfg!(target_arch = "x86_64") && !caller_owned && matches!(*name, "gcc" | "clang") {
+                flags.push("-march=native");
+            }
+            flags.extend_from_slice(extra);
+            self.run(service, direct, collector, &flags, epoch, cpath)
         };
         let run = || run_with(&[], "1700000000", None);
         let (cold, cold_trace, object, dependencies, diagnostics, _) = run()?;
@@ -3118,7 +3124,7 @@ fn verify_caller_owned_proof_variants(
     // Different options and observed search environments establish independent
     // proofs, each reusable on the next hit. Clock changes reuse the same proof.
     for (extra, epoch, cpath) in [
-        (&["-DPROOF_OPTION=53"][..], "1700000000", None),
+        (&["-Wp,-DPROOF_OPTION=53"][..], "1700000000", None),
         (
             &["-include", "proof-env.h"][..],
             "1700000000",
@@ -3149,9 +3155,9 @@ fn verify_caller_owned_proof_variants(
             assert_eq!(bytes, changed_object);
         }
     }
-    // A failed compiler query is never retained as a successful proof.
+    // Normal compiler errors are retained and invalidated by changed inputs.
     let mut failure = None;
-    for _ in 0..2 {
+    for attempt in 0..2 {
         let output = command(&["-include", "missing-proof.h"], "1700000000", None).output()?;
         assert!(!output.status.success());
         assert!(String::from_utf8_lossy(&output.stderr).contains("missing-proof.h"));
@@ -3160,16 +3166,20 @@ fn verify_caller_owned_proof_variants(
                 root.name == "compile"
                     && root.parent_span_id.is_empty()
                     && trace_attribute(root, "sccache.outcome").as_deref() == Some("failed")
-                    && spans.iter().any(|span| {
-                        span.trace_id == root.trace_id && is_c_preprocessing_launch(span)
-                    })
             })
         })?;
-        assert!(traces.iter().any(is_c_preprocessing_launch));
+        assert_eq!(traces.iter().any(is_c_preprocessing_launch), attempt == 0);
         if let Some(previous) = failure.replace((output.status, output.stderr.clone())) {
             assert_eq!(previous, (output.status, output.stderr));
         }
     }
+    fs::write(cwd.join("missing-proof.h"), b"\n")?;
+    let recovered = command(&["-include", "missing-proof.h"], "1700000000", None).output()?;
+    ensure!(
+        recovered.status.success(),
+        "newly available header was not found: {}",
+        String::from_utf8_lossy(&recovered.stderr)
+    );
     Ok(())
 }
 
@@ -7827,8 +7837,8 @@ fn native_staged_driver_phases() -> Result<()> {
     direct_compiler_stages(&[
         ("exact driver phases", native_exact_driver_phase_contract),
         (
-            "auxiliary artifacts and fresh traces",
-            native_driver_auxiliary_artifacts_and_fresh_traces,
+            "auxiliary artifacts and timing replay",
+            native_driver_auxiliary_artifacts_and_timing_replay,
         ),
     ])
 }
@@ -12069,7 +12079,7 @@ fn native_external_script_driver(fixture: &DirectCompilerFixture<'_>) -> Result<
 
 /// Native actions must deliver the complete driver output contract, including
 /// artifacts not named until the compiler actually executes.
-fn native_driver_auxiliary_artifacts_and_fresh_traces(
+fn native_driver_auxiliary_artifacts_and_timing_replay(
     fixture: &DirectCompilerFixture<'_>,
 ) -> Result<()> {
     let cwd = fixture.cwd;
@@ -12083,7 +12093,7 @@ fn native_driver_auxiliary_artifacts_and_fresh_traces(
     }
     if clang.is_file() {
         verify_clang_auxiliary_artifacts(fixture, clang)?;
-        verify_fresh_time_trace(fixture, clang)?;
+        verify_time_trace_replay(fixture, clang)?;
     }
     assert_eq!(fs::read(cwd.join("unrelated"))?, b"untouched");
     assert_eq!(
@@ -12252,7 +12262,7 @@ fn verify_clang_auxiliary_artifacts(
     Ok(())
 }
 
-fn verify_fresh_time_trace(fixture: &DirectCompilerFixture<'_>, clang: &Path) -> Result<()> {
+fn verify_time_trace_replay(fixture: &DirectCompilerFixture<'_>, clang: &Path) -> Result<()> {
     let cwd = fixture.cwd;
     fs::create_dir(cwd.join("traces"))?;
     let args = ["-c", "-ftime-trace=traces", "aux.c", "-o", "timed.o"];
@@ -12261,14 +12271,19 @@ fn verify_fresh_time_trace(fixture: &DirectCompilerFixture<'_>, clang: &Path) ->
     let trace = cwd.join("traces/timed.json");
     let first = fs::read(&trace)?;
     assert!(serde_json::from_slice::<serde_json::Value>(&first)?["traceEvents"].is_array());
+    let object = fs::read(cwd.join("timed.o"))?;
     fs::remove_file(&trace)?;
-    assert_eq!(
-        action_report(&fixture.run(clang, &args, None)?)?,
-        (key, "worker".into())
+    fs::remove_file(cwd.join("timed.o"))?;
+    fixture.verify_action(&fixture.run(clang, &args, None)?, (&key, "hit"))?;
+    assert_eq!(fs::read(&trace)?, first);
+    assert_eq!(fs::read(cwd.join("timed.o"))?, object);
+    let refreshed = fixture.run_configured(clang, &args, None, |command| {
+        command.env("SCCACHE_RECACHE", "1");
+    })?;
+    fixture.verify_action(&refreshed, (&key, "worker"))?;
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(&trace)?)?["traceEvents"].is_array()
     );
-    let second = fs::read(&trace)?;
-    assert!(serde_json::from_slice::<serde_json::Value>(&second)?["traceEvents"].is_array());
-    assert_ne!(first, second);
     Ok(())
 }
 
@@ -15704,6 +15719,7 @@ fn assembler_fixture_spec(
         early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
         working_inputs: std::collections::BTreeSet::default(),
+        working_producer: None,
         scratch: std::collections::BTreeSet::default(),
         platform: ContentId::of(PLATFORM.as_bytes()),
         root: ExecutionRoot::resolve(

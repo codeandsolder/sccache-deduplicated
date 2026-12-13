@@ -10,8 +10,8 @@ use serde::Serialize;
 
 use super::{ActionProvenance, ArtifactRole};
 use crate::{
-    Artifact, BlobRef, BuildPath, CommandInput, ContentId, ExecutionSpec, ResultManifest,
-    TreeEntry, TreeId, TreeManifest, TreePath,
+    ActionKey, Artifact, BlobRef, BuildPath, CommandInput, ContentId, ExecutionSpec,
+    ResultManifest, TreeEntry, TreeId, TreeManifest, TreePath,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -74,6 +74,7 @@ pub struct ProvenanceGraph {
     producers: BTreeMap<(ContentId, u64), BTreeSet<ContentId>>,
     roles: BTreeMap<(ContentId, u64), Option<ArtifactRole>>,
     codegen_trees: BTreeSet<TreeId>,
+    codegen_actions: BTreeMap<ActionKey, BTreeSet<ContentId>>,
 }
 
 impl ProvenanceGraph {
@@ -124,6 +125,12 @@ impl ProvenanceGraph {
         }
         let produced = output_blobs(record, result);
         self.nodes.insert(id, record.clone());
+        if !codegen_trees.is_empty() {
+            self.codegen_actions
+                .entry(record.action())
+                .or_default()
+                .insert(id);
+        }
         self.codegen_trees.extend(codegen_trees);
         for (blob, role) in produced {
             self.producers.entry(blob).or_default().insert(id);
@@ -166,6 +173,9 @@ impl ProvenanceGraph {
         action: &ActionProvenance,
         input: &ObservedInput,
     ) -> Result<bool> {
+        if self.opaque_working_set(action, input)?.is_some() {
+            return Ok(matches!(input.entry, TreeEntry::File { .. }));
+        }
         let Some(blob) = action.producer_blob(input) else {
             return Ok(false);
         };
@@ -186,6 +196,51 @@ impl ProvenanceGraph {
                 None => false,
             },
         )
+    }
+
+    /// Identify an actual member of an explicitly bound opaque producer set.
+    /// The observed variant may differ from the producer's recorded bytes;
+    /// its dependency is the verified producer action, not individual files.
+    /// # Errors
+    /// Missing producer evidence or invalid tree coordinates.
+    pub fn opaque_working_set(
+        &self,
+        action: &ActionProvenance,
+        input: &ObservedInput,
+    ) -> Result<Option<(TreePath, &BTreeSet<ContentId>)>> {
+        let Some(producer) = &action.request.working_producer else {
+            return Ok(None);
+        };
+        let InputLocation::Root(path) = &input.location else {
+            return Ok(None);
+        };
+        for layer in producer.layers(&action.request.root)? {
+            let root = layer
+                .destination
+                .as_ref()
+                .context("missing working placement")?;
+            let tree = self
+                .trees
+                .get(&layer.tree)
+                .context("missing working tree")?;
+            let member = if path == root {
+                true
+            } else {
+                path.as_bytes()
+                    .strip_prefix(root.as_bytes())
+                    .and_then(|suffix| suffix.strip_prefix(b"/"))
+                    .is_some_and(|relative| tree.entries.contains_key(relative))
+            };
+            if member {
+                return Ok(Some((
+                    root.clone(),
+                    self.codegen_actions
+                        .get(&producer.action)
+                        .context("missing opaque codegen producer action")?,
+                )));
+            }
+        }
+        Ok(None)
     }
 
     fn action_trees(&self, record: &ActionProvenance) -> Result<BTreeMap<TreeId, &TreeManifest>> {
@@ -240,6 +295,16 @@ impl ProvenanceGraph {
             }
             let record = self.nodes.get(&id).context("missing provenance action")?;
             self.visit_inputs(id, |input| {
+                if let Some((_, producers)) = self.opaque_working_set(record, &input)? {
+                    ensure!(!producers.contains(&id), "self-produced working set");
+                    pending.extend(
+                        producers
+                            .iter()
+                            .copied()
+                            .filter(|producer| !closure.actions.contains(producer)),
+                    );
+                    return Ok(());
+                }
                 if !produced_input(record, &input) {
                     return Ok(());
                 }

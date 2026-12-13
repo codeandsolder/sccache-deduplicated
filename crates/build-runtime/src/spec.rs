@@ -294,7 +294,7 @@ pub struct CompilerResultIdentity {
 /// #         source_driver: None,
 /// #         early_outputs: std::collections::BTreeSet::new(),
 /// #         compiler_result: None,
-/// #         working_inputs: BTreeSet::new(), scratch: BTreeSet::new(),
+/// #         working_inputs: BTreeSet::new(), working_producer: None, scratch: BTreeSet::new(),
 /// #         platform: ContentId::of(b"example-linux-runtime-v1"),
 /// #         root: ExecutionRoot::resolve(
 /// #             TreeRecipe::union(TreeMetadata::COMPILER_DIRECTORY, [id]),
@@ -342,6 +342,8 @@ pub struct ExecutionSpec {
     /// action's generated output tree. Other input files remain immutable
     /// except at independently declared replacement-file output paths.
     pub working_inputs: BTreeSet<TreePath>,
+    /// Verified logical action that produced this coherent working input set.
+    pub working_producer: Option<crate::ActionKey>,
     /// Existing directories made privately writable but never captured as results.
     pub scratch: BTreeSet<BuildPath>,
     pub platform: ContentId,
@@ -567,6 +569,12 @@ impl ExecutionSpec {
     }
 
     fn validate_working_inputs(&self) -> Result<()> {
+        ensure!(
+            self.working_producer.is_none()
+                || (!self.working_inputs.is_empty()
+                    && self.runtime_dependencies != crate::wire::RuntimeDependencies::Static),
+            "opaque working producer requires observed working inputs"
+        );
         if !self.working_inputs.is_empty() {
             ensure!(
                 self.compiler_result.is_none(),
@@ -714,8 +722,8 @@ impl ExecutionSpec {
         }
         if self.rust_incremental_split_link() {
             components.insert(
-                "output/rust-link-normalization".into(),
-                ContentId::of(b"rustc-incremental-rlink-v1"),
+                "output/rust-link-opaque".into(),
+                ContentId::of(b"rustc-incremental-opaque-tree-v1"),
             );
         }
         components
@@ -856,6 +864,12 @@ impl ExecutionSpec {
             late_link: self.late_link.clone(),
             runtime_dependencies: self.runtime_dependencies,
             incremental: self.rust_incremental_identity()?,
+            working_producer: self
+                .working_producer
+                .map(|action| crate::wire::WorkingProducer {
+                    action,
+                    roots: self.working_inputs.clone(),
+                }),
             early_outputs: self.early_outputs.clone(),
             result_fingerprint,
             fingerprint: ActionFingerprint {
@@ -886,6 +900,7 @@ mod tests {
             early_outputs: std::collections::BTreeSet::new(),
             compiler_result: None,
             working_inputs: std::collections::BTreeSet::new(),
+            working_producer: None,
             scratch: std::collections::BTreeSet::new(),
             platform: ContentId::of(b"platform"),
             root: ExecutionRoot {
@@ -1027,6 +1042,50 @@ mod tests {
     }
 
     #[test]
+    fn opaque_working_inputs_share_discovery_but_not_execution_identity() -> Result<()> {
+        let mut a = spec()?;
+        a.runtime_dependencies = crate::wire::RuntimeDependencies::Observe { max_attempts: 4 };
+        a.scratch.insert(BuildPath::new(b"/work".to_vec())?);
+        let placement = TreePath::new(b"work".to_vec())?;
+        a.working_inputs.insert(placement.clone());
+        a.working_producer = Some(crate::ActionKey([8; 32]));
+        a.root.recipe.layers.push(crate::TreeLayer {
+            tree: TreeId([3; 32]),
+            kind: crate::TreeLayerKind::Immutable,
+            source: None,
+            destination: Some(placement),
+        });
+        let mut b = a.clone();
+        b.root.id = TreeId([4; 32]);
+        b.root.recipe.layers[1].tree = TreeId([5; 32]);
+        let request_a = a.action_request()?;
+        let request_b = b.action_request()?;
+        let key = |spec: &ExecutionSpec| spec.action_request()?.action_fingerprint()?.key();
+        assert_eq!(key(&a)?, key(&b)?);
+        assert_ne!(
+            request_a.declaration_digest()?,
+            request_b.declaration_digest()?
+        );
+        let mut changed = b.clone();
+        changed.working_producer = Some(crate::ActionKey([9; 32]));
+        assert_ne!(key(&a)?, key(&changed)?);
+        changed = b.clone();
+        changed.root.recipe.layers[0].tree = TreeId([6; 32]);
+        assert_ne!(key(&a)?, key(&changed)?);
+        changed = b.clone();
+        changed
+            .command
+            .arguments
+            .push(b"--changed-link-option".to_vec());
+        assert_ne!(key(&a)?, key(&changed)?);
+        let evidence = Some(ContentId::of(b"validated external observations"));
+        a.resolve_dependencies(evidence)?;
+        b.resolve_dependencies(evidence)?;
+        assert_ne!(key(&a)?, key(&b)?);
+        Ok(())
+    }
+
+    #[test]
     fn incremental_split_link_versions_the_generated_result_contract() -> Result<()> {
         let mut action = spec()?;
         action.command.executable = BuildPath::new(b"/bin/rustc".to_vec())?;
@@ -1043,7 +1102,7 @@ mod tests {
         let output = action.outputs.get_mut("object").context("test output")?;
         output.kind = OutputKind::GeneratedTree;
         let split = action.action_request()?;
-        let key = "output/rust-link-normalization";
+        let key = "output/rust-link-opaque";
         assert!(split.fingerprint.components.contains_key(key));
         assert!(split.action_fingerprint()?.components.contains_key(key));
         let mut legacy = split.clone();

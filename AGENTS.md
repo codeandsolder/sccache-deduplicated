@@ -33,6 +33,23 @@ Consolidate redundant coverage while retaining distinct edge cases.
 
 No tests, no merge.
 
+## Cache policy
+
+Cache reuse and preparation latency are functional requirements. Construct
+managed actions from immutable input identities and track actual changes to
+mutable dependencies. Do not require repeated qualification of immutable
+inputs, hypothetical host changes, arbitrary timestamp maturity, or byte
+reproducibility of incidental outputs. Host CPU capabilities are stable for
+the lifetime of the host-local memo. Normal requests retain the first valid
+result, including incidental clocks, random names, and profiling reports;
+explicit recache requests execute again. Do not conflate an inability to
+normalize an action across coordinates with an inability to cache that exact
+action or execute it remotely.
+
+New cache bypasses must have a concrete supported-use-case reason and a test
+of the desired externally visible behavior. Warm-hit regressions should test
+the absence of unnecessary compiler launches, not merely the final hit count.
+
 ## 2. Keep the PR description short
 
 Describe the problem being solved and what changed. That is all.

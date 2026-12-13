@@ -2350,15 +2350,12 @@ where
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let source_proof = native.as_ref().zip(known_executables.as_ref()).and_then(
             |(preparation, executables)| {
-                (!super::canonical_native::serialized_compiler_paths(&parsed_args)
-                    && !super::canonical_native::observes_invocation(&parsed_args)
-                    && !super::c_driver_environment::opaque_driver_extension(
-                        &self.original_arguments,
-                    ))
-                .then(|| super::source_preprocessing::Policy {
-                    preparation: preparation.clone(),
-                    executables: executables.clone(),
-                })
+                (!super::c_driver_environment::opaque_driver_extension(&self.original_arguments))
+                    .then(|| super::source_preprocessing::Policy {
+                        preparation: preparation.clone(),
+                        executables: executables.clone(),
+                        native_target: native_resolution.as_ref().map(|target| target.fingerprint),
+                    })
             },
         );
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
