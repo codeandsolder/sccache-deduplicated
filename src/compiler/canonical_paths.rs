@@ -804,6 +804,12 @@ impl CanonicalRustPaths {
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    pub(super) fn preserve_toolchain_placement(&mut self) {
+        self.roots
+            .retain(|root| root.canonical != Path::new("/rust"));
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
     pub(super) fn relocates_toolchain(&self) -> bool {
         self.roots
             .iter()

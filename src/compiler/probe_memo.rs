@@ -297,8 +297,11 @@ enum Backend {
 /// Both daemon-local and shared-executor probes use the same bounded
 /// transaction contract. A private executor never accesses other callers'
 /// records, and every hit is validated under its own credentials.
+type SelectedEnvironment = Option<Arc<crate::server::shared::installations::ManagedEnvironment>>;
+
 pub struct ProbeMemo {
     backend: Backend,
+    environment: std::sync::Mutex<Option<SelectedEnvironment>>,
     #[cfg(test)]
     hits: std::sync::atomic::AtomicUsize,
 }
@@ -307,6 +310,7 @@ impl Default for ProbeMemo {
     fn default() -> Self {
         Self {
             backend: Backend::Local(Arc::default()),
+            environment: std::sync::Mutex::new(None),
             #[cfg(test)]
             hits: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -318,6 +322,7 @@ impl ProbeMemo {
     pub(crate) const fn local_with_store(store: Arc<ProbeStore>) -> Self {
         Self {
             backend: Backend::Local(store),
+            environment: std::sync::Mutex::new(None),
             #[cfg(test)]
             hits: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -331,6 +336,25 @@ impl ProbeMemo {
             Backend::Local(memo) => memo.installation(root),
             Backend::Shared(transport) => transport.installation(root),
         }
+    }
+
+    pub(super) fn managed_environment(
+        &self,
+    ) -> Result<Option<Arc<crate::server::shared::installations::ManagedEnvironment>>> {
+        use crate::server::shared::installations::{ENVIRONMENT_ROOT, ManagedEnvironment};
+        let mut selected = self
+            .environment
+            .lock()
+            .map_err(|_| anyhow::anyhow!("managed environment lock poisoned"))?;
+        if let Some(environment) = selected.as_ref() {
+            return Ok(environment.clone());
+        }
+        let environment = ManagedEnvironment::select(Path::new(ENVIRONMENT_ROOT), |root| {
+            self.installation(root)
+        })?
+        .map(Arc::new);
+        *selected = Some(environment.clone());
+        Ok(environment)
     }
 
     pub(super) fn artifact<T>(
@@ -351,6 +375,7 @@ impl ProbeMemo {
     pub(crate) const fn shared(transport: MemoTransport) -> Self {
         Self {
             backend: Backend::Shared(transport),
+            environment: std::sync::Mutex::new(None),
             #[cfg(test)]
             hits: std::sync::atomic::AtomicUsize::new(0),
         }

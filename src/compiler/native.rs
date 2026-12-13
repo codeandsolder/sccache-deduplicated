@@ -172,7 +172,14 @@ impl NativePreparation {
         let mut identities = vec![None; paths.len()];
         let mut pending = Vec::new();
         let mut positions = Vec::new();
+        let environment = self.managed_environment()?;
         for (index, path) in paths.iter().enumerate() {
+            if let Some(environment) = &environment
+                && let Some(blob) = environment.file(path)?
+            {
+                identities[index] = Some((blob, None));
+                continue;
+            }
             if let Some((_, observation)) =
                 crate::build_runtime::intermediate_fs::intermediate_path_observation(path, true)?
             {
@@ -242,7 +249,35 @@ impl NativePreparation {
         self.observed.restore_tree_evidence(evidence)
     }
 
-    pub(super) fn prepare_toolchain_mapping(&self, mapping: MappedTree) -> Result<PreparedTree> {
+    pub(super) fn managed_environment(
+        &self,
+    ) -> Result<Option<Arc<crate::server::shared::installations::ManagedEnvironment>>> {
+        #[cfg(all(
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        return self.client.compiler_probes().managed_environment();
+        #[cfg(not(all(
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        Ok(None)
+    }
+
+    pub(super) fn managed_compiler(&self, executable: &Path) -> Result<Option<ContentId>> {
+        let Some(environment) = self.managed_environment()? else {
+            return Ok(None);
+        };
+        Ok(environment
+            .compiler(executable)?
+            .map(|_| ContentId(environment.id().0)))
+    }
+
+    pub(super) fn prepare_toolchain_mapping(
+        &self,
+        mut mapping: MappedTree,
+    ) -> Result<PreparedTree> {
+        self.omit_environment(&mut mapping)?;
         self.client.prepare_mapping(
             mapping,
             &self.observed,
@@ -259,7 +294,15 @@ impl NativePreparation {
         self.client.compiler_probes()
     }
 
-    pub(super) fn prepare_mapping(&self, mapping: MappedTree) -> Result<PreparedTree> {
+    fn omit_environment(&self, mapping: &mut MappedTree) -> Result<()> {
+        if let Some(environment) = self.managed_environment()? {
+            mapping.omit_environment(environment.tree()?.manifest());
+        }
+        Ok(())
+    }
+
+    pub(super) fn prepare_mapping(&self, mut mapping: MappedTree) -> Result<PreparedTree> {
+        self.omit_environment(&mut mapping)?;
         self.client
             .prepare_mapping(mapping, &self.observed, self.live_link, None)
     }
@@ -816,9 +859,15 @@ impl NativePreparation {
                 .map(|digest| digest.context("missing input digest"))
                 .collect();
         }
+        let environment = self.managed_environment()?;
         files
             .iter()
             .map(|path| {
+                if let Some(environment) = &environment
+                    && let Some(blob) = environment.file(path)?
+                {
+                    return Ok(InputIdentity::Digest(blob.id));
+                }
                 if path.is_dir() {
                     return Ok(InputIdentity::Digest(
                         crate::util::CompilerKeyHasher::path_sync(path)?,
@@ -1545,36 +1594,11 @@ struct PreparedToolchain {
     source_driver: Option<crate::build_runtime::SourceDriver>,
 }
 
-fn prepare_toolchain(
-    packager: super::packaging::DeferredToolchain,
-    digests: &SourceDigestCache,
-    native: Option<&NativePreparation>,
+fn normalize_toolchain_environment(
     command: &mut CommandSpec,
-    inputs: &TreeManifest,
-) -> Result<PreparedToolchain> {
-    let _capture = TraceInterval::new(IntervalKind::ToolchainCapture);
-    let opaque = packager.uses_opaque_scope() && opaque_compiler_extension(command, inputs);
-    let preserves_environment = packager.preserves_environment();
-    let start = Instant::now();
-    let super::packaging::SelectedToolchain {
-        package,
-        preprocessed_c,
-        additional_code,
-        source_driver,
-        verified_tree,
-        installed,
-    } = packager.discover(opaque, command, native)?;
-    if let Some(search) = package.search {
-        if let Some(path) = search.path {
-            command.environment.insert(b"PATH".to_vec(), path);
-        }
-        command.environment.remove(b"LD_LIBRARY_PATH".as_slice());
-        if let Some(libraries) = search.libraries {
-            command
-                .environment
-                .insert(b"LD_LIBRARY_PATH".to_vec(), libraries);
-        }
-    }
+    preserves_environment: bool,
+    preprocessed_c: bool,
+) {
     if !preserves_environment {
         // The preprocessor already consumed source-level environment.
         // Construct the remaining driver environment explicitly. Search
@@ -1609,6 +1633,67 @@ fn prepare_toolchain(
             command.environment.insert(name.to_vec(), value.to_vec());
         }
     }
+}
+
+fn prepare_toolchain(
+    packager: super::packaging::DeferredToolchain,
+    digests: &SourceDigestCache,
+    native: Option<&NativePreparation>,
+    command: &mut CommandSpec,
+    inputs: &TreeManifest,
+) -> Result<PreparedToolchain> {
+    let _capture = TraceInterval::new(IntervalKind::ToolchainCapture);
+    let opaque = packager.uses_opaque_scope() && opaque_compiler_extension(command, inputs);
+    let preserves_environment = packager.preserves_environment();
+    if let Some(native) = native
+        && let Some(environment) = native.managed_environment()?
+        && let Some(executable) = packager.managed_executable()
+        && environment.compiler(executable)?.is_some()
+        && packager.managed_covers_inputs(&environment)?
+    {
+        let tree = environment.tree()?;
+        let path = Path::new(std::ffi::OsStr::from_bytes(command.executable.as_bytes()));
+        ensure!(
+            environment.file(path)?.is_some(),
+            "managed compiler command escaped the selected environment"
+        );
+        normalize_toolchain_environment(
+            command,
+            preserves_environment,
+            packager.preprocessed_c(opaque),
+        );
+        let source_driver = packager.managed_source_driver(command, &environment)?;
+        let source_driver = bind_source_driver(&[tree.manifest()], command, source_driver)?;
+        return Ok(PreparedToolchain {
+            tree,
+            installed: Vec::new(),
+            runtime_bootstrap: BTreeSet::new(),
+            additional_identity: Some(ContentId(environment.id().0)),
+            coordinates: dist::PathLayout::default(),
+            source_driver,
+        });
+    }
+    let start = Instant::now();
+    let super::packaging::SelectedToolchain {
+        package,
+        preprocessed_c,
+        additional_code,
+        source_driver,
+        verified_tree,
+        mut installed,
+    } = packager.discover(opaque, command, native)?;
+    if let Some(search) = package.search {
+        if let Some(path) = search.path {
+            command.environment.insert(b"PATH".to_vec(), path);
+        }
+        command.environment.remove(b"LD_LIBRARY_PATH".as_slice());
+        if let Some(libraries) = search.libraries {
+            command
+                .environment
+                .insert(b"LD_LIBRARY_PATH".to_vec(), libraries);
+        }
+    }
+    normalize_toolchain_environment(command, preserves_environment, preprocessed_c);
     let prepared = {
         let _interval = TraceInterval::new(IntervalKind::ToolchainDigestCapture);
         if let Some(native) = native {
@@ -1626,6 +1711,13 @@ fn prepare_toolchain(
             "compiler toolchain changed after projection qualification"
         );
     }
+    let environment = native
+        .map(NativePreparation::managed_environment)
+        .transpose()?
+        .flatten();
+    if let Some(environment) = &environment {
+        installed.push(environment.tree()?);
+    }
     let manifests = std::iter::once(&prepared)
         .chain(&installed)
         .map(PreparedTree::manifest)
@@ -1641,7 +1733,17 @@ fn prepare_toolchain(
         "native toolchain preparation took {:.3}s",
         start.elapsed().as_secs_f64()
     );
-    let additional_identity = additional_stage_identity(prepared.manifest(), &additional_code)?;
+    let additional_identity = if let Some(environment) = environment {
+        // The fixed base includes all its compiler stages; supplemental
+        // stage code remains bound by the exact prepared root.
+        let mut digest = crate::util::CompilerKeyHasher::new();
+        digest.delimiter(b"native-managed-environment-v1");
+        digest.update(&environment.id().0);
+        digest.update(&prepared.id().0);
+        Some(digest.finish())
+    } else {
+        additional_stage_identity(prepared.manifest(), &additional_code)?
+    };
     let source_driver = bind_source_driver(&manifests, command, source_driver)?;
     Ok(PreparedToolchain {
         tree: prepared,

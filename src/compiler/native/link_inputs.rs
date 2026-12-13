@@ -801,7 +801,14 @@ impl LinkInputs {
             archive_projection,
             environment,
             ..
-        } = self.prepare_mappings(driver, capture, generated_paths, true, None, projection)?;
+        } = self.prepare_mappings(
+            driver,
+            capture,
+            generated_paths,
+            true,
+            (native, false),
+            projection,
+        )?;
         let inputs = if let Some(native) = native {
             native.prepare_mapping(inputs)?
         } else {
@@ -833,9 +840,11 @@ impl LinkInputs {
     ) -> Result<(DirectDriverPlan, Vec<OsString>)> {
         let driver = driver::DriverPlan::discover_direct(self, capture, stdin)?;
         let preserve_search = self.preserve_direct_search(&driver, capture)?;
+        let managed = native.managed_environment()?.is_some();
         let relocate = stdin.is_none() && !preserve_search;
         let normalized_capture;
         let (driver, capture) = if relocate
+            && !managed
             && let Some((candidate, effective_capture)) =
                 self.canonical_direct_search(&driver, capture)
         {
@@ -868,7 +877,7 @@ impl LinkInputs {
             capture,
             &BTreeSet::new(),
             preserve_search,
-            relocate.then_some(native),
+            (Some(native), relocate),
             ProjectionRequest::default(),
         )?;
         let arguments = plan
@@ -991,7 +1000,7 @@ impl LinkInputs {
             candidate,
             &BTreeSet::new(),
             false,
-            Some(native),
+            (Some(native), true),
             ProjectionRequest::default(),
         )?;
         if let Some(replay) = &mut plan.coordinate_replay {
@@ -1507,9 +1516,27 @@ impl LinkInputs {
         capture: &super::link_capture::CapturedInvocation,
         generated_paths: &BTreeSet<PathBuf>,
         preserve_search: bool,
-        relocate_relative: Option<&super::NativePreparation>,
+        (native, relocate): (Option<&super::NativePreparation>, bool),
         projection: ProjectionRequest,
     ) -> Result<DirectDriverPlan> {
+        let environment = native
+            .map(super::NativePreparation::managed_environment)
+            .transpose()?
+            .flatten();
+        let managed = if let Some(environment) = &environment {
+            // Compound source projection still needs its discovery sandbox.
+            let mut covered = driver.compilation.tools.is_empty()
+                && driver.compilation.generated.is_empty()
+                && driver.compilation.inputs.is_empty()
+                && environment.file(&driver.executable)?.is_some();
+            for tool in &driver.tools {
+                covered &= environment.file(tool)?.is_some();
+            }
+            covered
+        } else {
+            false
+        };
+        let relocate_relative = native.filter(|_| relocate);
         // Captured generated paths are created by rustc itself in the final
         // action. All other paths have to be resolved in the caller's view.
         let generated = |path: &Path| {
@@ -1521,25 +1548,32 @@ impl LinkInputs {
         // archive need not be inspected twice just to classify the inputs.
         let ordinary = std::cell::OnceCell::new();
         let ordinary_inputs = || *ordinary.get_or_init(|| self.ordinary_link_inputs(&closure));
-        self.extend_deferred_lto(
-            &mut driver,
-            &closure,
-            capture,
-            !generated_paths.is_empty(),
-            &ordinary_inputs,
-        )?;
+        if !managed {
+            self.extend_deferred_lto(
+                &mut driver,
+                &closure,
+                capture,
+                !generated_paths.is_empty(),
+                &ordinary_inputs,
+            )?;
+        }
         let generated = |path: &Path| {
             generated_paths.contains(path) || driver.compilation.generated.contains(path)
         };
         let compatible = (projection.metadata || projection.archives)
             && Self::metadata_projection_allowed(&driver, &closure, capture);
         let metadata_projection = projection.metadata && compatible;
-        let tools =
-            self.prepare_link_toolchain(&driver, &closure, capture, &generated, preserve_search)?;
+        let tools = if managed {
+            // Fixed system tools and their loaders are already admitted as
+            // the immutable base; no helper inventory or search comparison.
+            self.package_builder().into_native_toolchain()?
+        } else {
+            self.prepare_link_toolchain(&driver, &closure, capture, &generated, preserve_search)?
+        };
         // Decide relocation using exactly the worker's effective environment.
         // The verified loader closure replaces the caller's search path, and
         // ordinary driver execution does not retain orchestration variables.
-        let mut environment = execution_environment(capture, &tools, preserve_search);
+        let mut environment = execution_environment(capture, &tools, preserve_search || managed);
         let (mut relative_root, compound) = relocate_relative.map_or((None, None), |_| {
             self.select_driver_coordinates(
                 &mut driver,

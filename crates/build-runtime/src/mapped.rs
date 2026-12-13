@@ -162,6 +162,44 @@ impl MappedTree {
         Ok(())
     }
 
+    /// Omit inputs already present at their unchanged coordinates in the
+    /// immutable environment. The environment is an independent root layer.
+    /// Generated replacements and relocated sources remain explicit inputs.
+    pub fn omit_environment(&mut self, environment: &TreeManifest) {
+        self.entries.retain(|destination, source| {
+            let Some(entry) = environment.entries.get(destination) else {
+                return true;
+            };
+            !match (&*source, entry) {
+                (Source::Directory(metadata), TreeEntry::Directory(base)) => metadata == base,
+                (
+                    Source::File {
+                        path,
+                        metadata: MappedMetadata::Normalize(_),
+                    },
+                    TreeEntry::File { .. } | TreeEntry::Hardlink(_),
+                ) => path.as_os_str().as_bytes().strip_prefix(b"/") == Some(destination.as_bytes()),
+                (
+                    Source::Symlink {
+                        target, modified, ..
+                    },
+                    TreeEntry::Symlink {
+                        target: base,
+                        modified: base_modified,
+                    },
+                ) => target == base && modified == base_modified,
+                (
+                    Source::Reference { blob, metadata, .. },
+                    TreeEntry::File {
+                        blob: base,
+                        metadata: base_metadata,
+                    },
+                ) => blob == base && metadata == base_metadata,
+                _ => false,
+            }
+        });
+    }
+
     /// Add a directory with the mapping's directory metadata.
     ///
     /// # Errors

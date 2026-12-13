@@ -328,6 +328,24 @@ profile_key=${selection#*|}
     exit 65
 }
 
+# The administrator registers each exact image with the complete CAS
+# environment from which its compiler filesystem was provisioned.
+# Profiles with a different image ID need their own immutable generation.
+environment_registration="/etc/sccache/runtime-environments/${image#sha256:}"
+if [[ -f $environment_registration ]]; then
+    [[ $(stat -c '%u:%a' -- "$environment_registration") == 0:644 ]] || {
+        echo 'Invalid managed environment registration permissions' >&2
+        exit 78
+    }
+    read -r environment_root < "$environment_registration"
+    [[ $environment_root == /* && $environment_root != *,* &&
+        -d $environment_root && -f $environment_root/.sccache-compilers ]] || {
+        echo 'Registered managed build environment is unavailable' >&2
+        exit 69
+    }
+    mounts+=(--mount "type=bind,src=$environment_root,dst=/run/sccache-environment,readonly")
+fi
+
 # Managed Cargo retains the exact installed host Rustup selection,
 # but compiler processes see the common immutable system runtime. The host
 # installation is read-only and its actual bytes still enter native identity.

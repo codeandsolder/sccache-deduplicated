@@ -426,6 +426,101 @@ pub fn compiler_descriptor(
     Ok(None)
 }
 
+/// The runtime launcher exposes the selected immutable build base here.
+/// Its contents and logical paths are the same as the caller runtime image.
+pub const ENVIRONMENT_ROOT: &str = "/run/sccache-environment";
+
+/// A complete immutable build environment, not a mutable compiler inventory.
+pub struct ManagedEnvironment {
+    proof: Proof,
+    tree: std::sync::OnceLock<crate::build_runtime::PreparedTree>,
+}
+
+impl ManagedEnvironment {
+    pub fn select(
+        root: &Path,
+        admit: impl FnOnce(&File) -> Result<Option<Proof>>,
+    ) -> Result<Option<Self>> {
+        let descriptor = match File::open(root) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let proof = admit(&descriptor)?.context("selected build environment is not admitted")?;
+        Ok(Some(Self {
+            proof,
+            tree: std::sync::OnceLock::new(),
+        }))
+    }
+
+    pub const fn id(&self) -> TreeId {
+        self.proof.index.tree
+    }
+
+    pub fn tree(&self) -> Result<crate::build_runtime::PreparedTree> {
+        if let Some(tree) = self.tree.get() {
+            return Ok(tree.clone());
+        }
+        let tree = prepare_generation(&self.proof)?;
+        // A concurrent consumer can only publish the same generation.
+        Ok(self.tree.get_or_init(|| tree).clone())
+    }
+
+    /// The invocation name, not the symlink's target basename, selects
+    /// compiler grammar (gcc/g++, clang/clang++, etc.).
+    pub fn compiler(&self, executable: &Path) -> Result<Option<ManagedCompiler>> {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(relative) = executable.strip_prefix("/") else {
+            return Ok(None);
+        };
+        let key = relative.as_os_str().as_bytes();
+        let Some(driver) = self.proof.index.compilers.get(key).cloned() else {
+            return Ok(None);
+        };
+        let blob = self
+            .file(executable)?
+            .context("declared compiler missing from environment")?;
+        let root = executable
+            .parent()
+            .and_then(Path::parent)
+            .context("compiler has no installation directory")?
+            .to_owned();
+        Ok(Some(ManagedCompiler {
+            executable: executable.to_owned(),
+            root,
+            driver,
+            digest: blob.id,
+        }))
+    }
+
+    /// Resolve regular files using the immutable namespace, including its
+    /// symlink/hardlink topology. No installed file is opened or hashed.
+    pub fn file(&self, path: &Path) -> Result<Option<BlobRef>> {
+        use crate::build_runtime::runtime_receipt::{
+            ObservedPath,
+            namespace::{ManifestNamespace, ManifestObject, NamespaceLookup},
+        };
+        use std::os::unix::ffi::OsStrExt;
+        if !path.is_absolute() {
+            return Ok(None);
+        }
+        let tree = self.tree()?;
+        let namespace = ManifestNamespace::new(tree.manifest(), BTreeMap::new())?;
+        Ok(
+            match namespace.resolve(
+                &ObservedPath::new(path.as_os_str().as_bytes().to_vec())?,
+                true,
+            )? {
+                NamespaceLookup::Present {
+                    object: ManifestObject::Entry(TreeEntry::File { blob, .. }),
+                    ..
+                } => Some(*blob),
+                _ => None,
+            },
+        )
+    }
+}
+
 /// Obtain a complete installation tree through its existing generation
 /// lease, without enumerating or reading installed files in the caller.
 #[cfg(all(
@@ -438,6 +533,10 @@ pub fn prepared_installation(
 ) -> Result<crate::build_runtime::PreparedTree> {
     let descriptor = File::open(root)?;
     let proof = admit(&descriptor)?.context("managed installation is not mounted")?;
+    prepare_generation(&proof)
+}
+
+fn prepare_generation(proof: &Proof) -> Result<crate::build_runtime::PreparedTree> {
     let id = proof.index.tree;
     let mut manifests = (proof.libraries)(&[id])?;
     ensure!(manifests.len() == 1, "invalid installation tree response");

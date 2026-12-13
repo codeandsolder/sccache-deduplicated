@@ -2240,11 +2240,29 @@ where
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        let native_toolchain = if let Some(preparation) = native.clone()
+        let managed_generation = native
+            .as_ref()
+            .map(|preparation| preparation.managed_compiler(&self.executable))
+            .transpose()?
+            .flatten();
+        #[cfg(all(
+            feature = "dist-client",
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        let native_toolchain = if let Some(generation) = managed_generation {
+            Some(CCompilerIdentity {
+                executables: HashSet::new(),
+                driver: self.executable_digest,
+                implementation: vec![generation],
+                assembler: None,
+            })
+        } else if let Some(preparation) = native.clone()
             && matches!(
                 self.compiler.native_toolchain_kind(),
                 CCompilerKind::Gcc | CCompilerKind::Clang
-            ) {
+            )
+        {
             let packager = CToolchainPackager {
                 executable: self.executable.clone(),
                 kind: self.compiler.native_toolchain_kind(),
@@ -4738,6 +4756,10 @@ pub(super) struct CToolchainPackager {
 
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
 impl CToolchainPackager {
+    pub(super) fn executable(&self) -> &Path {
+        &self.executable
+    }
+
     pub(super) const fn gnu_driver_arguments(&self) -> bool {
         matches!(self.kind, CCompilerKind::Gcc | CCompilerKind::Clang)
     }
