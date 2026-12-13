@@ -16,3 +16,5 @@ coordinated rollback. Old single-receipt aliases remain eligible for
 validation and normal eviction. Existing exact action keys, CAS
 representation and result epoch remain unchanged. No storage migration or
 cache flush is required.
+
+Schema-change: 03cca3d11e6e3fc29fd58be980b90710ed6ca31a6c531e5ba4382d7ed6256e02
