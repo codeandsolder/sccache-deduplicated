@@ -549,12 +549,12 @@ impl NativeStore {
         })
     }
 
-    fn lookup_tree_record_in(
+    fn lookup_tree_record_in<T>(
         id: TreeId,
         read: &ReadTransaction,
         pins: MutexGuard<'_, Pins>,
-        lease: impl FnOnce(&[u8], MutexGuard<'_, Pins>) -> Result<Option<TreeLease>>,
-    ) -> Result<Option<TreeLease>> {
+        lease: impl FnOnce(&[u8], MutexGuard<'_, Pins>) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
         if pins.evicting.contains(&Root::Tree(id)) {
             return Ok(None);
         }
