@@ -81,19 +81,19 @@ impl SelectedDriver {
 
     pub(super) fn verify_toolchain(
         &self,
-        manifest: &TreeManifest,
+        manifests: &[&TreeManifest],
         executable: &[u8],
     ) -> Result<()> {
         self.verify_live()?;
-        let path = resolve_file(manifest, Path::new(OsStr::from_bytes(executable)))?;
-        let mut entry = manifest
-            .entries
-            .get(&path)
+        let path = resolve_file(manifests, Path::new(OsStr::from_bytes(executable)))?;
+        let mut entry = manifests
+            .iter()
+            .find_map(|manifest| manifest.entries.get(&path))
             .context("selected compiler missing from prepared toolchain")?;
         if let TreeEntry::Hardlink(target) = entry {
-            entry = manifest
-                .entries
-                .get(target)
+            entry = manifests
+                .iter()
+                .find_map(|manifest| manifest.entries.get(target))
                 .context("selected compiler hardlink missing from prepared toolchain")?;
         }
         ensure!(
@@ -107,7 +107,7 @@ impl SelectedDriver {
 /// Follow the prepared namespace's symlinks, including symlinked parent
 /// directories. Host canonicalization alone does not identify a packaged
 /// executable. The manifest has already validated hardlink targets.
-fn resolve_file(manifest: &TreeManifest, executable: &Path) -> Result<TreePath> {
+fn resolve_file(manifests: &[&TreeManifest], executable: &Path) -> Result<TreePath> {
     fn components(path: &Path) -> VecDeque<OsString> {
         path.components()
             .filter_map(|component| match component {
@@ -131,9 +131,9 @@ fn resolve_file(manifest: &TreeManifest, executable: &Path) -> Result<TreePath> 
         }
         resolved.push(part);
         let path = TreePath::new(resolved.as_os_str().as_bytes().to_vec())?;
-        let entry = manifest
-            .entries
-            .get(&path)
+        let entry = manifests
+            .iter()
+            .find_map(|manifest| manifest.entries.get(&path))
             .context("missing selected compiler path component")?;
         if let TreeEntry::Symlink { target, .. } = entry {
             links += 1;
@@ -326,7 +326,7 @@ mod tests {
         };
         manifest.validate()?;
         assert_eq!(
-            resolve_file(&manifest, Path::new("/bin/cc"))?,
+            resolve_file(&[&manifest], Path::new("/bin/cc"))?,
             TreePath::new(b"opt/bin/gcc".to_vec())?
         );
         Ok(())

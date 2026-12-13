@@ -1,6 +1,8 @@
 use super::*;
 use crate::{
-    build_runtime::{SourceDigestCache, TreeEntry, TreePath},
+    build_runtime::{
+        SourceDigestCache, TreeEntry, TreeManifest, TreeMetadata, TreePath, TreeRecipe,
+    },
     server::shared::{digests::test_transport, probe_store::ProbeStore},
 };
 use std::{
@@ -94,6 +96,21 @@ fn fresh(packager: &RustToolchainPackager) -> Result<PreparedTree> {
     builder.into_native_mapping()?.prepare()
 }
 
+fn compose(layers: &[PreparedTree], bind_hardlinks: bool) -> Result<TreeManifest> {
+    let mut recipe = TreeRecipe::union(
+        TreeMetadata::COMPILER_DIRECTORY,
+        layers.iter().map(PreparedTree::id),
+    );
+    if bind_hardlinks {
+        recipe.capture_hardlinks(layers)?;
+    }
+    recipe.compose_prepared(layers)
+}
+
+fn layer_ids(layers: &[PreparedTree]) -> Vec<crate::build_runtime::TreeId> {
+    layers.iter().map(PreparedTree::id).collect()
+}
+
 fn no_capture(_: MappedTree) -> Result<PreparedTree> {
     bail!("warm installed tree unexpectedly reconstructed its inventory")
 }
@@ -128,10 +145,10 @@ fn installed_rust_tree_reuses_across_private_executors_and_invalidates_changes()
             &reader,
             no_capture,
         )?;
-        assert_eq!(cold.id(), warm.id());
-        assert_eq!(cold.id(), fresh(&packager)?.id());
-        assert_eq!(cold.hardlink_sources(), warm.hardlink_sources());
-        original.push(cold.id());
+        assert_eq!(layer_ids(&cold), layer_ids(&warm));
+        assert_eq!(compose(&cold, false)?, *fresh(&packager)?.manifest());
+        assert_eq!(compose(&cold, true)?, compose(&warm, true)?);
+        original.push(cold[0].id());
     }
 
     // Same-size rewrite with original mtime; ctime still invalidates.
@@ -164,8 +181,8 @@ fn installed_rust_tree_reuses_across_private_executors_and_invalidates_changes()
             },
         )?;
         assert_eq!(captures.load(Ordering::Relaxed), 1);
-        assert_ne!(previous, actual.id());
-        assert_eq!(actual.id(), fresh(&packager)?.id());
+        assert_ne!(previous, actual[0].id());
+        assert_eq!(compose(&actual, false)?, *fresh(&packager)?.manifest());
     }
     drop(writer);
     drop(reader);
@@ -210,15 +227,20 @@ fn installed_rust_tree_matches_complete_inventory_for_target_and_explicit_aliase
                 .into_native_toolchain()?
                 .mapping
                 .prepare()?;
-            let split = installed.union(runtime)?;
+            for tree in &installed {
+                tree.validate_installation_overlap(&runtime)?;
+            }
+            let mut layers = installed;
+            layers.push(runtime);
+            let split = compose(&layers, false)?;
             let complete = make()
                 .package_builder(RustToolchainScope::Compiler, None)?
                 .into_native_toolchain()?
                 .mapping
                 .prepare()?;
-            assert_eq!(split.id(), complete.id());
-            assert_eq!(split.manifest(), complete.manifest());
-            assert_eq!(split.hardlink_sources(), complete.hardlink_sources());
+            assert_eq!(split.id()?, complete.id());
+            assert_eq!(&split, complete.manifest());
+            assert_eq!(compose(&layers, true)?, compose(&[complete], true)?);
             let logical = |path: &str| -> Result<TreePath> {
                 let path = if canonical {
                     Path::new("rust").join(path)
@@ -228,15 +250,9 @@ fn installed_rust_tree_matches_complete_inventory_for_target_and_explicit_aliase
                 TreePath::new(path.as_os_str().as_encoded_bytes().to_vec())
             };
             let cross = logical(&format!("lib/rustlib/{CROSS}/lib/libstd.rlib"))?;
-            assert_eq!(
-                split.manifest().entries.contains_key(&cross),
-                target == CROSS
-            );
+            assert_eq!(split.entries.contains_key(&cross), target == CROSS);
             assert!(matches!(
-                split
-                    .manifest()
-                    .entries
-                    .get(&logical("lib/rustlib/components")?),
+                split.entries.get(&logical("lib/rustlib/components")?),
                 Some(TreeEntry::File { .. })
             ));
         }
@@ -271,8 +287,11 @@ fn installed_rust_tree_shares_host_inventory_across_targets() -> Result<()> {
             Ok(tree)
         })?;
     assert_eq!(captures.load(Ordering::Relaxed), 1);
-    assert_eq!(cross_tree.id(), fresh(&cross)?.id());
-    assert_eq!(host_tree.id(), fresh(&host)?.id());
+    assert_eq!(cross_tree.len(), 2);
+    assert_eq!(host_tree.len(), 1);
+    assert_eq!(host_tree[0].id(), cross_tree[0].id());
+    assert_eq!(compose(&cross_tree, false)?, *fresh(&cross)?.manifest());
+    assert_eq!(compose(&host_tree, false)?, *fresh(&host)?.manifest());
 
     // Warm concurrent callers must reconstruct neither selected inventory.
     std::thread::scope(|scope| -> Result<()> {
@@ -281,14 +300,14 @@ fn installed_rust_tree_shares_host_inventory_across_targets() -> Result<()> {
             scope.spawn(move || {
                 packager
                     .memo_libraries(RustToolchainScope::Compiler, None, memo, no_capture)
-                    .map(|(tree, _)| tree.id())
+                    .map(|(trees, _)| layer_ids(&trees))
             })
         });
         for (caller, expected) in callers.into_iter().zip([
-            host_tree.id(),
-            cross_tree.id(),
-            host_tree.id(),
-            cross_tree.id(),
+            layer_ids(&host_tree),
+            layer_ids(&cross_tree),
+            layer_ids(&host_tree),
+            layer_ids(&cross_tree),
         ]) {
             assert_eq!(
                 caller.join().expect("concurrent caller panicked")?,
@@ -305,15 +324,16 @@ fn installed_rust_tree_shares_host_inventory_across_targets() -> Result<()> {
     )?;
     let (host_again, _) =
         host.memo_libraries(RustToolchainScope::Compiler, None, &memo, no_capture)?;
-    assert_eq!(host_again.id(), host_tree.id());
+    assert_eq!(layer_ids(&host_again), layer_ids(&host_tree));
     let (updated, _) = cross.memo_libraries(
         RustToolchainScope::Compiler,
         None,
         &memo,
         MappedTree::prepare,
     )?;
-    assert_ne!(updated.id(), cross_tree.id());
-    assert_eq!(updated.id(), fresh(&cross)?.id());
+    assert_eq!(updated[0].id(), cross_tree[0].id());
+    assert_ne!(updated[1].id(), cross_tree[1].id());
+    assert_eq!(compose(&updated, false)?, *fresh(&cross)?.manifest());
     Ok(())
 }
 
@@ -341,7 +361,11 @@ fn installed_rust_tree_rechecks_freshly_selected_overlap() -> Result<()> {
         .into_native_toolchain()?
         .mapping
         .prepare()?;
-    assert!(installed.union(runtime).is_err());
+    assert!(
+        installed
+            .iter()
+            .any(|tree| tree.validate_installation_overlap(&runtime).is_err())
+    );
     Ok(())
 }
 
@@ -403,6 +427,8 @@ fn installed_rust_tree_real_toolchain_benchmark() -> Result<()> {
             |mapping| mapping.prepare_with_cache(&cache(), None),
         )?;
         let cold_time = start.elapsed();
+        let cold_manifest = compose(&cold, false)?;
+        let cold_ids = layer_ids(&cold);
         descriptor_count.store(0, Ordering::Relaxed);
         let start = Instant::now();
         for _ in 0..5 {
@@ -416,7 +442,7 @@ fn installed_rust_tree_real_toolchain_benchmark() -> Result<()> {
             let baseline = builder
                 .into_native_mapping()?
                 .prepare_with_cache(&cache(), None)?;
-            assert_eq!(baseline.id(), cold.id());
+            assert_eq!(baseline.id(), cold_manifest.id()?);
         }
         let baseline = start.elapsed() / 5;
         let baseline_descriptors = descriptor_count.swap(0, Ordering::Relaxed) / 5;
@@ -428,13 +454,13 @@ fn installed_rust_tree_real_toolchain_benchmark() -> Result<()> {
                 &memo,
                 no_capture,
             )?;
-            assert_eq!(warm.id(), cold.id());
+            assert_eq!(layer_ids(&warm), cold_ids);
         }
         let warm = start.elapsed() / 20;
         assert_eq!(descriptor_count.load(Ordering::Relaxed), 0);
         eprintln!(
             "installed-tree benchmark: target={target} entries={} cold={cold_time:?} baseline={baseline:?} warm={warm:?} baseline_descriptors={baseline_descriptors} warm_descriptors=0",
-            cold.manifest().entries.len()
+            cold_manifest.entries.len()
         );
     }
     drop(memo);

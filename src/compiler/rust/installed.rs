@@ -54,7 +54,7 @@ impl RustToolchainPackager {
         scope: RustToolchainScope,
         alias: Option<&Path>,
         native: &NativePreparation,
-    ) -> Result<(PreparedTree, pkg::InstalledFiles)> {
+    ) -> Result<(Vec<PreparedTree>, pkg::InstalledFiles)> {
         self.memo_libraries(scope, alias, &native.installed_tree_memo(), |mapping| {
             native.prepare_toolchain_mapping(mapping)
         })
@@ -66,18 +66,21 @@ impl RustToolchainPackager {
         alias: Option<&Path>,
         memo: &ProbeMemo,
         mut prepare: impl FnMut(MappedTree) -> Result<PreparedTree>,
-    ) -> Result<(PreparedTree, pkg::InstalledFiles)> {
+    ) -> Result<(Vec<PreparedTree>, pkg::InstalledFiles)> {
         let _memo = TraceInterval::new(IntervalKind::InstalledToolchainMemo);
         // All actions share the host libraries and target-independent
         // extensions. Only an independently identified cross std component
         // needs its own inventory. Unknown target-like directories are common.
-        let mut common = self.memo_layer(scope, alias, memo, None, &mut prepare)?;
+        let common = self.memo_layer(scope, alias, memo, None, &mut prepare)?;
+        let mut files = common.files;
+        let mut trees = vec![common.tree];
         if common.other_targets.contains(&self.target) {
             let target = self.memo_layer(scope, alias, memo, Some(&self.target), &mut prepare)?;
-            common.files.merge(target.files)?;
-            common.tree = common.tree.union(target.tree)?;
+            trees[0].validate_installation_overlap(&target.tree)?;
+            files.merge(target.files)?;
+            trees.push(target.tree);
         }
-        Ok((common.tree, common.files))
+        Ok((trees, files))
     }
 
     fn memo_layer(

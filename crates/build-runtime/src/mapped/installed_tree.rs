@@ -124,63 +124,26 @@ impl PreparedTree {
             })
     }
 
-    /// Union independently selected toolchain inventories. Overlapping
-    /// placements must identify the same inode metadata and content.
-    /// Keep all verified local locators and reference providers.
-    pub fn union(self, other: Self) -> Result<Self> {
-        ensure!(
-            self.manifest.root == other.manifest.root,
-            "different tree root metadata"
-        );
-        let mut manifest = (*self.manifest).clone();
-        for (path, entry) in &other.manifest.entries {
-            match manifest.entries.entry(path.clone()) {
-                Entry::Vacant(slot) => {
-                    slot.insert(entry.clone());
-                }
-                Entry::Occupied(slot) => {
-                    ensure!(
-                        slot.get() == entry
-                            && self.hardlink_sources.get(path) == other.hardlink_sources.get(path),
-                        "conflicting toolchain inventory at {path:?}"
-                    );
-                }
+    /// Reject conflicting observations of the same installed placement
+    /// before composing independently selected immutable layers.
+    ///
+    /// # Errors
+    /// Different entries or caller inode provenance for an overlapping path.
+    pub fn validate_installation_overlap(&self, other: &Self) -> Result<()> {
+        let (small, large) = if self.manifest.entries.len() <= other.manifest.entries.len() {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        for (path, entry) in &small.manifest.entries {
+            if let Some(previous) = large.manifest.entries.get(path) {
+                ensure!(
+                    previous == entry
+                        && small.hardlink_sources.get(path) == large.hardlink_sources.get(path),
+                    "conflicting toolchain inventory at {path:?}"
+                );
             }
         }
-        let mut hardlinks = (*self.hardlink_sources).clone();
-        for (path, version) in other.hardlink_sources.iter() {
-            ensure!(
-                hardlinks
-                    .insert(path.clone(), *version)
-                    .is_none_or(|old| old == *version),
-                "conflicting toolchain inode provenance"
-            );
-        }
-        let mut sources = ContentSources((*self.content.0).clone());
-        for (&id, source) in other.content.0.iter() {
-            let blob = BlobRef {
-                id,
-                size: source.size,
-            };
-            match &source.local {
-                Some(PreparedSource::File(files)) => {
-                    for file in std::iter::once(&files.primary).chain(&files.alternatives) {
-                        sources.add_file(blob, file.clone())?;
-                    }
-                }
-                Some(PreparedSource::Bytes(bytes)) => sources.add_bytes(blob, Arc::clone(bytes))?,
-                None => {}
-            }
-            for provider in &source.references {
-                sources.add_reference(blob, provider.clone())?;
-            }
-        }
-        let (id, blobs) = manifest.identity_and_blobs()?;
-        Ok(Self {
-            id,
-            manifest: Arc::new(manifest),
-            content: sources.finish(&blobs)?,
-            hardlink_sources: Arc::new(hardlinks),
-        })
+        Ok(())
     }
 }

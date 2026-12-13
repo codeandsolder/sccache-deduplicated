@@ -7110,7 +7110,7 @@ impl RustToolchainPackager {
         scope: RustToolchainScope,
         source_driver: Option<&Path>,
         alias: Option<&Path>,
-        installed: Option<(&crate::build_runtime::PreparedTree, &pkg::InstalledFiles)>,
+        installed: Option<(&[crate::build_runtime::PreparedTree], &pkg::InstalledFiles)>,
     ) -> Result<pkg::ToolchainPackageBuilder> {
         let mut builder = self.base_builder(alias);
         builder.add_common()?;
@@ -7203,7 +7203,7 @@ impl RustToolchainPackager {
         native: Option<&super::native::NativePreparation>,
     ) -> Result<(
         pkg::NativeToolchain,
-        Option<crate::build_runtime::PreparedTree>,
+        Vec<crate::build_runtime::PreparedTree>,
     )> {
         #[cfg(target_env = "gnu")]
         if let Some(native) = native {
@@ -7217,14 +7217,14 @@ impl RustToolchainPackager {
                     Some((&installed, &files)),
                 )?
                 .into_native_toolchain()?;
-            return Ok((runtime, Some(installed)));
+            return Ok((runtime, installed));
         }
         #[cfg(not(target_env = "gnu"))]
         let _ = native;
         Ok((
             self.package_builder(scope, source_driver)?
                 .into_native_toolchain()?,
-            None,
+            Vec::new(),
         ))
     }
 }

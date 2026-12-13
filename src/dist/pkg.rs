@@ -437,7 +437,7 @@ mod toolchain_imp {
         /// bytes. Keep any freshly discovered loader aliases and topology.
         pub(crate) fn reuse_installed_files(
             &mut self,
-            tree: &crate::build_runtime::PreparedTree,
+            trees: &[crate::build_runtime::PreparedTree],
             installed: &super::InstalledFiles,
         ) -> Result<()> {
             use std::os::unix::ffi::OsStrExt;
@@ -467,7 +467,10 @@ mod toolchain_imp {
                     let path = crate::build_runtime::TreePath::new(
                         destination.as_os_str().as_bytes().to_vec(),
                     )?;
-                    if tree.has_current_local_file(&path, &file.source.resolved) {
+                    if trees
+                        .iter()
+                        .any(|tree| tree.has_current_local_file(&path, &file.source.resolved))
+                    {
                         reused.push(destination.clone());
                     }
                 }

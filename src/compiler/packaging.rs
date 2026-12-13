@@ -70,7 +70,7 @@ pub(super) struct SelectedToolchain {
     pub(super) additional_code: Vec<std::path::PathBuf>,
     pub(super) source_driver: Option<crate::build_runtime::BuildPath>,
     pub(super) verified_tree: Option<TreeId>,
-    pub(super) installed: Option<crate::build_runtime::PreparedTree>,
+    pub(super) installed: Vec<crate::build_runtime::PreparedTree>,
 }
 
 /// Input discovery runs before the toolchain scope is selected from the
@@ -256,7 +256,7 @@ impl DeferredToolchain {
                     !preprocessed || package.search.is_some(),
                     "C toolchain did not establish its execution environment"
                 );
-                (package, preprocessed, additional_code, None, None)
+                (package, preprocessed, additional_code, None, Vec::new())
             }
             Self::Rust(toolchain, policy) => {
                 let scope = if opaque {
@@ -282,7 +282,7 @@ impl DeferredToolchain {
                     .transpose()?;
                 (package, false, Vec::new(), source_driver, installed)
             }
-            Self::DirectDriver(toolchain, _) => (toolchain, false, Vec::new(), None, None),
+            Self::DirectDriver(toolchain, _) => (toolchain, false, Vec::new(), None, Vec::new()),
         };
         Ok(SelectedToolchain {
             package,
