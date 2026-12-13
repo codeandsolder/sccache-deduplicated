@@ -11,7 +11,7 @@ use std::{
     os::unix::fs::FileExt,
 };
 
-use super::probe_store::Update;
+use super::probe_store::{ProbeStore, Update};
 
 const LIMIT: u64 = sccache_binary_codec::MAX_METADATA_BYTES;
 const SEALS: SealFlags = SealFlags::WRITE
@@ -40,6 +40,12 @@ pub(crate) enum ArtifactUpdate {
     Publish(File),
 }
 
+/// A lease distinguishes a retainable miss from an unavailable memo.
+pub(crate) enum Offer {
+    Unavailable,
+    Retained(Option<Artifact>),
+}
+
 pub(crate) struct Artifact {
     pub(super) reference: Reference,
     pub(super) file: File,
@@ -58,6 +64,38 @@ impl Artifact {
         reader.rewind()?;
         Ok(sccache_binary_codec::encoding().decode_from(reader, self.reference.blob.size)?)
     }
+}
+
+/// Execute the same bounded artifact transaction locally as in the private
+/// broker. Without a lease, never populate CAS with an unreachable proof.
+pub(crate) fn transact<T>(
+    memo: &ProbeStore,
+    key: [u8; 32],
+    work: impl FnOnce(Offer) -> Result<(T, ArtifactUpdate)>,
+) -> Result<T> {
+    let Some(store) = memo.artifact_store() else {
+        return work(Offer::Unavailable).map(|(value, _)| value);
+    };
+    let Some(lease) = memo.begin(scope(ContentId::of(b"local compiler probes")), key, true)? else {
+        return work(Offer::Unavailable).map(|(value, _)| value);
+    };
+    let artifact = lease.candidate().and_then(|candidate| {
+        load(store, candidate).unwrap_or_else(|error| {
+            debug!("compiler observation unavailable: {error:#}");
+            None
+        })
+    });
+    let (value, update) = work(Offer::Retained(artifact))?;
+    let update = match update {
+        ArtifactUpdate::Keep => Update::Keep,
+        ArtifactUpdate::Discard => Update::Discard,
+        ArtifactUpdate::Publish(file) => publish(store, &file).unwrap_or_else(|error| {
+            debug!("could not retain compiler observation: {error:#}");
+            Update::Discard
+        }),
+    };
+    lease.complete(update)?;
+    Ok(value)
 }
 
 /// Producer-side publication is an immutable anonymous descriptor, not a

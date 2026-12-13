@@ -305,38 +305,12 @@ impl ProbeMemo {
         &self,
         key: [u8; 32],
         work: impl FnOnce(
-            Option<crate::server::shared::probe_artifact::Artifact>,
+            crate::server::shared::probe_artifact::Offer,
         ) -> Result<(T, crate::server::shared::probe_artifact::ArtifactUpdate)>,
     ) -> Result<T> {
-        use crate::server::shared::probe_artifact::{self, ArtifactUpdate};
         match &self.backend {
             Backend::Local(memo) => {
-                let Some(store) = memo.artifact_store() else {
-                    return work(None).map(|(value, _)| value);
-                };
-                memo.transact(
-                    probe_artifact::scope(ContentId::of(b"local compiler probes")),
-                    key,
-                    |candidate| {
-                        let artifact = candidate.and_then(|candidate| {
-                            probe_artifact::load(store, candidate).unwrap_or_else(|error| {
-                                debug!("compiler observation unavailable: {error:#}");
-                                None
-                            })
-                        });
-                        let (value, update) = work(artifact)?;
-                        let update = match update {
-                            ArtifactUpdate::Keep => Update::Keep,
-                            ArtifactUpdate::Discard => Update::Discard,
-                            ArtifactUpdate::Publish(file) => probe_artifact::publish(store, &file)
-                                .unwrap_or_else(|error| {
-                                    debug!("could not retain compiler observation: {error:#}");
-                                    Update::Discard
-                                }),
-                        };
-                        Ok((value, update))
-                    },
-                )
+                crate::server::shared::probe_artifact::transact(memo, key, work)
             }
             Backend::Shared(transport) => transport.artifact(key, work),
         }

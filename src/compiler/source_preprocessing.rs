@@ -71,7 +71,7 @@ mod retained {
     use crate::{
         build_runtime::{FileVersion, QueryControl, TreeId, discovery::ProbeWitness},
         dist::{PathTransformer, pkg::CompilerInputs},
-        server::shared::probe_artifact::{self, ArtifactUpdate},
+        server::shared::probe_artifact::{self, ArtifactUpdate, Offer},
     };
     use anyhow::ensure;
     use serde::{Deserialize, Serialize};
@@ -319,7 +319,10 @@ mod retained {
                 ),
             )?;
             super::super::preparation::with_discovery_control(|control| {
-                memo.artifact(key, |candidate| {
+                memo.artifact(key, |offer| {
+                    let Offer::Retained(candidate) = offer else {
+                        return Ok((self.ordinary()?, ArtifactUpdate::Discard));
+                    };
                     if let Some(candidate) = candidate {
                         let hit = (|| -> Result<Option<_>> {
                             let mut proof: Proof = candidate.decode()?;

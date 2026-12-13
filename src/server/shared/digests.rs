@@ -252,7 +252,7 @@ pub(super) fn serve(
         snapshot: None,
     };
     let mut pending = BTreeMap::new();
-    let mut artifacts = BTreeMap::new();
+    let mut artifacts: BTreeMap<u64, ProbeLease<'_>> = BTreeMap::new();
     let mut next_ticket = 0_u64;
     while let Some(request) = receive_request(&mut stream)? {
         match request {
@@ -647,11 +647,9 @@ impl MemoTransport {
     pub(crate) fn artifact<T>(
         &self,
         key: [u8; 32],
-        work: impl FnOnce(
-            Option<probe_artifact::Artifact>,
-        ) -> Result<(T, probe_artifact::ArtifactUpdate)>,
+        work: impl FnOnce(probe_artifact::Offer) -> Result<(T, probe_artifact::ArtifactUpdate)>,
     ) -> Result<T> {
-        use probe_artifact::ArtifactUpdate;
+        use probe_artifact::{ArtifactUpdate, Offer};
         let offer = self.exchange(&ProbeRequest::BeginArtifact(key), |stream| {
             let offer: Reply<ProbeOffer<probe_artifact::Reference>> = read_sync_frame(stream)?;
             let offer = offer.map_err(anyhow::Error::msg)?;
@@ -667,7 +665,7 @@ impl MemoTransport {
             Ok((offer.ticket, artifact))
         })?;
         let Some((ticket, candidate)) = offer else {
-            return work(None).map(|(result, _)| result);
+            return work(Offer::Unavailable).map(|(result, _)| result);
         };
         let mut pending = PendingProbe {
             transport: self,
@@ -678,17 +676,24 @@ impl MemoTransport {
             !pending.has_candidate || pending.ticket.is_some(),
             "unowned artifact offer"
         );
-        let (result, update) = work(candidate)?;
+        if pending.ticket.is_none() {
+            return work(Offer::Unavailable).map(|(result, _)| result);
+        }
+        let (result, update) = work(Offer::Retained(candidate))?;
         match update {
             ArtifactUpdate::Keep => pending.complete(Update::Keep),
             ArtifactUpdate::Discard => pending.complete(Update::Discard),
             ArtifactUpdate::Publish(file) => {
                 if let Some(ticket) = pending.ticket.take() {
-                    self.exchange(&ProbeRequest::PublishArtifact { ticket }, |stream| {
-                        send_descriptors(stream, &[&file])?;
-                        let reply: Reply<()> = read_sync_frame(stream)?;
-                        reply.map_err(anyhow::Error::msg)
-                    })?;
+                    if let Err(error) =
+                        self.exchange(&ProbeRequest::PublishArtifact { ticket }, |stream| {
+                            send_descriptors(stream, &[&file])?;
+                            let reply: Reply<()> = read_sync_frame(stream)?;
+                            reply.map_err(anyhow::Error::msg)
+                        })
+                    {
+                        warn!("shared compiler artifact publication unavailable: {error:#}");
+                    }
                 }
             }
         }
@@ -814,7 +819,7 @@ mod tests {
     ))]
     #[test]
     fn large_artifact_reuses_only_authenticated_scope_across_connections() -> Result<()> {
-        use crate::server::shared::probe_artifact::{self, ArtifactUpdate};
+        use crate::server::shared::probe_artifact::{self, ArtifactUpdate, Offer};
         let root = tempfile::tempdir()?;
         let store = crate::build_runtime::NativeStore::open(root.path())?;
         let probes = Arc::new(ProbeStore::with_store(Some(store)));
@@ -823,8 +828,8 @@ mod tests {
         let key = [93; 32];
         let payload = serde_bytes::ByteBuf::from(vec![42; 9 * 1024 * 1024]);
         let (first, broker) = test_transport(scope, Arc::clone(&probes))?;
-        first.artifact(key, |candidate| {
-            assert!(candidate.is_none());
+        first.artifact(key, |offer| {
+            assert!(matches!(offer, Offer::Retained(None)));
             Ok((
                 (),
                 ArtifactUpdate::Publish(probe_artifact::encode(&payload)?),
@@ -842,8 +847,11 @@ mod tests {
             );
             Ok(((), Update::Publish(vec![1, 2, 3])))
         })?;
-        second.artifact(key, |candidate| {
-            let data: serde_bytes::ByteBuf = candidate.context("missing CAS artifact")?.decode()?;
+        second.artifact(key, |offer| {
+            let Offer::Retained(Some(candidate)) = offer else {
+                anyhow::bail!("missing CAS artifact");
+            };
+            let data: serde_bytes::ByteBuf = candidate.decode()?;
             assert_eq!(data, payload);
             Ok(((), ArtifactUpdate::Keep))
         })?;
@@ -852,9 +860,9 @@ mod tests {
             .join()
             .map_err(|_| anyhow::anyhow!("memo broker panicked"))??;
         let (third, broker) = test_transport(other, probes)?;
-        third.artifact(key, |candidate| {
+        third.artifact(key, |offer| {
             assert!(
-                candidate.is_none(),
+                matches!(offer, Offer::Retained(None)),
                 "cross-scope retained observation disclosed"
             );
             Ok(((), ArtifactUpdate::Discard))
