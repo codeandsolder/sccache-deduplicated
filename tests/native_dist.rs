@@ -3201,7 +3201,9 @@ fn trace_rust_closure_pair(
         root.join("closure_probe.rs"),
         "pub fn closure_probe() -> u32 { 42 }",
     )?;
-    let artifact = root.join("libclosure_probe.rmeta");
+    // Metadata-only compilation can use a static dependency plan. Exercise an
+    // observed native action so both execution and replay have runtime receipts.
+    let artifact = root.join("closure_probe.o");
     let mut produced = None;
     for _ in 0..2 {
         let output = service
@@ -3211,7 +3213,7 @@ fn trace_rust_closure_pair(
                 "--crate-name",
                 "closure_probe",
                 "--crate-type=rlib",
-                "--emit=metadata",
+                "--emit=obj",
                 "closure_probe.rs",
             ])
             .current_dir(root)
