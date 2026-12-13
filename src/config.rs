@@ -1183,6 +1183,7 @@ pub mod scheduler {
         pub index_directory: PathBuf,
         #[serde(default = "super::default_native_idle_timeout_secs")]
         pub idle_timeout_secs: u64,
+        /// Per-class bound for admissions, actions, required and advisory deliveries.
         pub max_sessions: usize,
         pub max_result_bytes: u64,
         pub max_result_blobs: usize,

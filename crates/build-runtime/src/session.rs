@@ -98,6 +98,9 @@ pub enum RecomputePreparation {
 #[derive(Debug, Clone, Copy)]
 pub struct SessionLimits {
     pub idle_timeout: Duration,
+    /// Independent limit for each admission, active-action, required delivery,
+    /// and advisory delivery pool. Each action can own at most one live
+    /// delivery of each class.
     pub max_sessions: usize,
     pub max_result_bytes: u64,
     pub max_result_blobs: usize,
@@ -453,10 +456,33 @@ pub struct DeliveryReceipt {
     pub observation: ClientDeliveryObservation,
 }
 
+#[derive(Default)]
+struct DeliveryTickets {
+    required: Option<Ticket>,
+    advisory: Option<Ticket>,
+}
+
+impl DeliveryTickets {
+    fn slot(&mut self, advisory: bool) -> &mut Option<Ticket> {
+        if advisory {
+            &mut self.advisory
+        } else {
+            &mut self.required
+        }
+    }
+
+    fn take(&mut self) -> impl Iterator<Item = Ticket> + use<> {
+        [self.required.take(), self.advisory.take()]
+            .into_iter()
+            .flatten()
+    }
+}
+
 struct Session {
     /// A hit ticket is bound to the exact admitted action, never an arbitrary spec.
     hit_action: Option<ActionKey>,
     capacity: Option<OwnedSemaphorePermit>,
+    deliveries: DeliveryTickets,
     admission_owner: Option<crate::PeerId>,
     admission_claimed: bool,
     admission_wait: Option<crate::FlightObservation>,
@@ -620,6 +646,8 @@ pub struct NativeSessions {
     sessions: Mutex<HashMap<Ticket, SharedSession>>,
     admission_slots: Arc<Semaphore>,
     session_slots: Arc<Semaphore>,
+    required_delivery_slots: Arc<Semaphore>,
+    advisory_delivery_slots: Arc<Semaphore>,
     retained: retention::RetentionGroups,
     backfills: Mutex<HashMap<(crate::PeerId, ContentId), Weak<Backfill>>>,
     manifests: Mutex<ManifestCatalog>,
@@ -750,6 +778,8 @@ impl NativeSessions {
             sessions: Mutex::new(HashMap::new()),
             admission_slots: Arc::new(Semaphore::new(limits.max_sessions)),
             session_slots: Arc::new(Semaphore::new(limits.max_sessions)),
+            required_delivery_slots: Arc::new(Semaphore::new(limits.max_sessions)),
+            advisory_delivery_slots: Arc::new(Semaphore::new(limits.max_sessions)),
             retained: retention::RetentionGroups::default(),
             backfills: Mutex::new(HashMap::new()),
             manifests: Mutex::new(ManifestCatalog::default()),
@@ -860,6 +890,25 @@ impl NativeSessions {
         let capacity = Arc::clone(slots)
             .try_acquire_owned()
             .map_err(|_| NativeServiceBusy)?;
+        self.register_with_capacity(
+            kind,
+            publisher,
+            phase,
+            hit_action,
+            admission_owner,
+            capacity,
+        )
+    }
+
+    fn register_with_capacity(
+        &self,
+        kind: Kind,
+        publisher: Publisher,
+        phase: Phase,
+        hit_action: Option<ActionKey>,
+        admission_owner: Option<crate::PeerId>,
+        capacity: OwnedSemaphorePermit,
+    ) -> Result<Ticket> {
         let mut sessions = self.sessions()?;
         let ticket = loop {
             let candidate = Ticket(rand::random());
@@ -872,6 +921,7 @@ impl NativeSessions {
             Arc::new(Mutex::new(Session {
                 hit_action,
                 capacity: Some(capacity),
+                deliveries: DeliveryTickets::default(),
                 admission_owner,
                 admission_claimed: false,
                 admission_wait: None,
@@ -955,30 +1005,47 @@ impl NativeSessions {
         }
     }
 
+    // Called with the authenticated parent locked, so closing/reaping the
+    // action cannot race publication of a new child. One required child per
+    // action is sufficient: the worker stages its input trees sequentially.
     fn register_tree_delivery(
         &self,
-        action: Ticket,
+        parent: &mut Session,
         reader: Publisher,
-        origin: crate::PeerId,
-        input: Arc<InputManifest>,
-        incremental: Option<RemoteTree>,
+        delivery: TreeDelivery,
+        capacity: OwnedSemaphorePermit,
     ) -> Result<TreeRead> {
-        let manifest = input.shared_manifest();
-        let ticket = self.register(
+        let slot = parent.deliveries.slot(delivery.incremental.is_some());
+        if let Some(ticket) = *slot
+            && self.sessions()?.contains_key(&ticket)
+        {
+            return Err(NativeServiceBusy.into());
+        }
+        let manifest = delivery.input.shared_manifest();
+        let ticket = self.register_with_capacity(
             Kind::Tree,
             reader,
-            Phase::Ready(Ready::Tree(Box::new(TreeDelivery {
-                incremental,
-                action,
-                origin,
-                input,
-                packages: BTreeMap::new(),
-                package_offers: BTreeMap::new(),
-            }))),
+            Phase::Ready(Ready::Tree(Box::new(delivery))),
             None,
             None,
+            capacity,
         )?;
+        *slot = Some(ticket);
         Ok(TreeRead { ticket, manifest })
+    }
+
+    fn revoke_deliveries(&self, tickets: impl IntoIterator<Item = Ticket>) -> Result<usize> {
+        let mut removed = 0;
+        for ticket in tickets {
+            match self.close_checked(ticket, |_| Ok(true)) {
+                Ok(closed) => removed += usize::from(closed),
+                Err(error)
+                    if error.downcast_ref::<NativeLeaseRejected>()
+                        == Some(&NativeLeaseRejected::Expired) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(removed)
     }
 
     fn authorize_reader(&self, session: &mut Session, reader: Publisher) -> Result<()> {
@@ -998,10 +1065,11 @@ impl NativeSessions {
     /// Returns an error if the session map is poisoned.
     pub fn reap(&self) -> Result<usize> {
         let now = Instant::now();
-        let (count, expired) = {
+        let (count, expired, deliveries) = {
             let mut map = self.sessions()?;
             let before = map.len();
             let mut expired = Vec::new();
+            let mut deliveries = Vec::new();
             // Never wait on another session's I/O while holding the global map.
             map.retain(|_, shared| match shared.try_lock() {
                 Ok(mut state) => {
@@ -1011,8 +1079,11 @@ impl NativeSessions {
                         && !(matches!(state.phase, Phase::Admitting(Some(_)))
                             && state.admission_wait.is_some())
                     {
-                        state.capacity.take();
-                        expired.push(std::mem::replace(&mut state.phase, Phase::Failed));
+                        deliveries.extend(state.deliveries.take());
+                        expired.push((
+                            state.capacity.take(),
+                            std::mem::replace(&mut state.phase, Phase::Failed),
+                        ));
                         state.changes.send_replace(());
                         false
                     } else {
@@ -1022,18 +1093,23 @@ impl NativeSessions {
                 Err(std::sync::TryLockError::WouldBlock) => true,
                 Err(std::sync::TryLockError::Poisoned(error)) => {
                     let mut state = error.into_inner();
-                    state.capacity.take();
-                    expired.push(std::mem::replace(&mut state.phase, Phase::Failed));
+                    deliveries.extend(state.deliveries.take());
+                    expired.push((
+                        state.capacity.take(),
+                        std::mem::replace(&mut state.phase, Phase::Failed),
+                    ));
                     state.changes.send_replace(());
                     false
                 }
             });
-            (before - map.len(), expired)
+            (before - map.len(), expired, deliveries)
         };
-        // Release permits even if an expired upload still owns a session Arc.
+        // Release children before returning the parent's active-action permit.
+        // Old session Arcs cannot prolong the retired resource reservations.
+        let children = self.revoke_deliveries(deliveries)?;
         drop(expired);
         self.reap_backfills(now)?;
-        Ok(count + self.retained.reap(now)? + self.tree_offers.reap()?)
+        Ok(count + children + self.retained.reap(now)? + self.tree_offers.reap()?)
     }
 
     // A canceled origin can leave an upload claim alive in a flight shared
@@ -1571,8 +1647,10 @@ impl NativeSessions {
         self.tree_offers.close(ticket, sender).await
     }
 
-    /// Open a tree delivery lease. Executors can only fetch a declared input of
-    /// their currently delegated action.
+    /// Open the next required tree delivery for a delegated action. The worker
+    /// stages trees serially: opening the next tree retires the previous
+    /// delivery, even if its asynchronous close was lost. Executors can only
+    /// fetch a declared input of their current assignment.
     ///
     /// # Errors
     /// Returns an error for unauthorized, missing or invalid trees.
@@ -1601,8 +1679,26 @@ impl NativeSessions {
             .as_ref()
             .context("missing delegated action allocation")?
             .requester;
-        drop(state);
-        self.register_tree_delivery(action_ticket, reader, origin, input, None)
+        // The previous tree may already be locally pinned while its
+        // best-effort close is still in flight. Never depend on that RPC to
+        // free this action's staging capacity.
+        self.revoke_deliveries(state.deliveries.required.take())?;
+        let capacity = Arc::clone(&self.required_delivery_slots)
+            .try_acquire_owned()
+            .map_err(|_| NativeServiceBusy)?;
+        self.register_tree_delivery(
+            &mut state,
+            reader,
+            TreeDelivery {
+                incremental: None,
+                action: action_ticket,
+                origin,
+                input,
+                packages: BTreeMap::new(),
+                package_offers: BTreeMap::new(),
+            },
+            capacity,
+        )
     }
 
     /// Observe peer head incarnations before a delegated compilation starts.
@@ -1699,6 +1795,11 @@ impl NativeSessions {
         let Some(identity) = identity else {
             return Ok(None);
         };
+        // Include asynchronous discovery and owner acquisition in the advisory
+        // budget. Pressure here is a cold compile, never required-input pressure.
+        let Ok(capacity) = Arc::clone(&self.advisory_delivery_slots).try_acquire_owned() else {
+            return Ok(None);
+        };
         let Some(seed) = self
             .tree_offers
             .incremental_seed(
@@ -1718,9 +1819,19 @@ impl NativeSessions {
             pending.inputs_staged,
             "incremental discovery before required input staging"
         );
-        drop(state);
-        self.register_tree_delivery(action_ticket, reader, seed.worker(), input, Some(seed))
-            .map(Some)
+        let delivery = TreeDelivery {
+            origin: seed.worker(),
+            incremental: Some(seed),
+            action: action_ticket,
+            input,
+            packages: BTreeMap::new(),
+            package_offers: BTreeMap::new(),
+        };
+        match self.register_tree_delivery(&mut state, reader, delivery, capacity) {
+            Ok(read) => Ok(Some(read)),
+            Err(error) if error.is::<NativeServiceBusy>() => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     async fn collect_package_catalog(
@@ -1893,6 +2004,7 @@ impl NativeSessions {
             Phase::Publishing(_) => return Err(NativeServiceBusy.into()),
             Phase::Admitting(_) | Phase::Failed => bail!("native session cannot commit"),
         }
+        self.revoke_deliveries(state.deliveries.take())?;
         let preview = state.negotiated_result().cloned();
         let Phase::Pending(pending) =
             std::mem::replace(&mut state.phase, Phase::Publishing(preview))
@@ -2330,6 +2442,7 @@ impl NativeSessions {
             action.demands.clear();
             action.unavailable.clear();
             action.inputs_staged = true;
+            self.revoke_deliveries(state.deliveries.required.take())?;
             state.changes.send_replace(());
         }
         drop(state);
@@ -2807,11 +2920,22 @@ impl NativeSessions {
     /// # Errors
     /// Returns an error for unauthorized tickets or publication already in progress.
     pub fn close(&self, ticket: Ticket, reader: Publisher) -> Result<()> {
-        self.close_checked(ticket, |state| {
+        match self.close_checked(ticket, |state| {
             self.authorize_reader(state, reader)?;
             Ok(true)
-        })
-        .map(|_| ())
+        }) {
+            // A worker delivery can already have been retired by the next
+            // tree open or a parent transition. Cleanup is idempotent; known
+            // tickets belonging to another assignment still reject the caller.
+            Err(error)
+                if matches!(reader, Publisher::Worker { .. })
+                    && error.downcast_ref::<NativeLeaseRejected>()
+                        == Some(&NativeLeaseRejected::Expired) =>
+            {
+                Ok(())
+            }
+            result => result.map(|_| ()),
+        }
     }
 
     fn close_checked(
@@ -2831,6 +2955,7 @@ impl NativeSessions {
             );
             state.expires = Instant::now();
             state.allocating = None;
+            self.revoke_deliveries(state.deliveries.take())?;
             state.capacity.take();
             let previous = std::mem::replace(&mut state.phase, Phase::Failed);
             state.changes.send_replace(());
@@ -2854,6 +2979,7 @@ impl NativeSessions {
             matches!(state.phase, Phase::Pending(_) | Phase::Failed),
             "native action already publishing or committed"
         );
+        self.revoke_deliveries(state.deliveries.take())?;
         let previous = std::mem::replace(&mut state.phase, Phase::Failed);
         state.changes.send_replace(());
         drop(state);
