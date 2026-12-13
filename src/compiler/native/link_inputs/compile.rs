@@ -619,6 +619,10 @@ impl CompileGraph {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dependency discovery is one ordered compiler observation pipeline"
+    )]
     pub(super) fn discover(
         driver: &Path,
         stages: &[(PathBuf, Vec<OsString>)],

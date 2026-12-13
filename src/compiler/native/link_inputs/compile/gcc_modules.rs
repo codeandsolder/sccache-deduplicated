@@ -166,7 +166,7 @@ impl<'a> ModuleAction<'a> {
     /// Syntax-only cannot manufacture an earlier frontend's CMI for a
     /// subsequent frontend. Plan destinations without reading an old CMI,
     /// then let the actual observed worker execution establish the closure.
-    pub(super) fn metadata_phase(&self) -> MetadataPhase {
+    pub(super) const fn metadata_phase(&self) -> MetadataPhase {
         if self.writes_cmi && self.mappers.len() > 1 {
             MetadataPhase::Plan
         } else {
@@ -193,7 +193,7 @@ impl<'a> ModuleAction<'a> {
                 coordinates.insert(path.clone());
                 let path = cwd.join(path);
                 let prior_read = opened_files.contains(&path)
-                    || path.canonicalize().ok().is_some_and(|resolved| {
+                    || path.canonicalize().is_ok_and(|resolved| {
                         opened_files
                             .iter()
                             .any(|input| input.canonicalize().is_ok_and(|input| input == resolved))
