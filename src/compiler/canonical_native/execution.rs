@@ -768,7 +768,7 @@ struct ProjectedProof<'a> {
 #[derive(PartialEq, Eq, serde::Serialize)]
 struct ProjectedIdentity {
     tree: TreeId,
-    versions: BTreeMap<crate::build_runtime::TreePath, crate::build_runtime::FileVersion>,
+    versions: BTreeMap<crate::build_runtime::TreePath, (crate::build_runtime::FileVersion, bool)>,
     launcher: crate::build_runtime::ContentId,
 }
 
@@ -852,7 +852,7 @@ impl ProjectedProof<'_> {
             }
         };
         let key = sccache_binary_codec::encoding().digest(
-            b"c-projected-preprocessing-proof-v6",
+            b"c-projected-preprocessing-proof-v7",
             &(
                 before,
                 &identity,
