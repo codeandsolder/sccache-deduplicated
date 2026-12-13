@@ -4625,7 +4625,8 @@ mod tests {
             max_result_bytes: 64 * 1024 * 1024,
             compiler_cgroup: None,
         };
-        let (linked, link_plan, receipts) = execute_observed_fixture(&link_plan, store, &policy)?;
+        let (linked, mut link_plan, receipts) =
+            execute_observed_fixture(&link_plan, store, &policy)?;
         if !linked.status().success() {
             let mut stderr = Vec::new();
             if let Some(blob) = linked.diagnostics().1 {
@@ -4652,7 +4653,7 @@ mod tests {
             assert!(plan.codegen_only.contains(&source_path));
             assert!(!root.entries.contains_key(&source_path) || members.contains(&source_path));
         }
-        verify_observed_link_metadata(plan, &root, &members, &receipts)?;
+        verify_observed_link_metadata(plan, &mut link_plan, &root, &members, &receipts)?;
         if cwd.join("deps/libfixture_dep.rlib").is_file() {
             let path = TreePath::new(
                 cwd.join("deps/libfixture_dep.rlib")
@@ -4698,11 +4699,11 @@ mod tests {
 
     fn verify_observed_link_metadata(
         original: &CompilerPlan,
+        executed: &mut CompilerPlan,
         root: &TreeManifest,
         members: &BTreeSet<TreePath>,
         receipts: &[crate::build_runtime::runtime_receipt::RuntimeReceipt],
     ) -> Result<()> {
-        use crate::build_runtime::runtime_receipt::{LookupOutcome, RuntimeObservation};
         let receipt = receipts
             .last()
             .context("missing final observed link receipt")?;
@@ -4715,15 +4716,7 @@ mod tests {
             // be restored if the real linker process looks it up. Require
             // both exact original bytes and evidence from the approved
             // attempt, not merely a discovery from a discarded attempt.
-            let absolute = [b"/", path.as_bytes()].concat();
-            let observed = receipt.observations.iter().any(|entry| {
-                matches!(entry, RuntimeObservation::Lookup { path, outcome: LookupOutcome::Success { resolved, .. }, .. }
-                    if path.as_bytes() == absolute || resolved.as_ref().is_some_and(|resolved| resolved.as_bytes() == absolute))
-            });
-            assert!(
-                observed,
-                "unobserved frontend metadata retained in final link snapshot: {path:?}"
-            );
+            runtime_dependencies::verify_requires_content(executed, receipt, path)?;
             assert_eq!(
                 root.entries.get(path),
                 original.inputs[1].manifest().entries.get(path),

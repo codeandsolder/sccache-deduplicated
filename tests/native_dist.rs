@@ -8622,14 +8622,7 @@ fn verify_elf_companion_mode(
     let (restored, origin) = replay.last().context("missing replay report")?;
     assert_eq!((restored, origin.as_str()), (key, "hit"), "{mode}");
     assert!(replay.iter().all(|(_, origin)| origin == "hit"), "{mode}");
-    for (name, expected) in names.into_iter().zip(originals) {
-        assert_eq!(
-            fs::read(cwd.join(name))
-                .with_context(|| format!("{mode}: missing {name} on replay"))?,
-            expected,
-            "{mode}: {name}"
-        );
-    }
+    verify_elf_companion_replay(&cwd, &names, &originals, mode)?;
     let after = fixture.service.stats()?;
     assert_eq!(after.dist_errors, 0);
     assert_eq!(after.dist_compiles, before.dist_compiles);
@@ -8647,6 +8640,24 @@ fn verify_elf_companion_mode(
         b"keep this file"
     );
     assert_eq!(fs::read_dir(cwd.join("companions"))?.count(), 3);
+    Ok(())
+}
+
+fn verify_elf_companion_replay(
+    cwd: &Path,
+    names: &[&str],
+    originals: &[Vec<u8>],
+    mode: &str,
+) -> Result<()> {
+    assert_eq!(names.len(), originals.len());
+    for (name, expected) in names.iter().zip(originals) {
+        assert_eq!(
+            fs::read(cwd.join(name))
+                .with_context(|| format!("{mode}: missing {name} on replay"))?,
+            *expected,
+            "{mode}: {name}"
+        );
+    }
     Ok(())
 }
 

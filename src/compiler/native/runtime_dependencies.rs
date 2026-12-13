@@ -1666,6 +1666,49 @@ fn resolve_attempt(
     extend_discovered_inputs(plan, members, tree)
 }
 
+/// Assert that the completed receipt would require a full caller input even
+/// if the candidate had been admitted only as a directory member. This
+/// exercises reconciliation of the actual namespace (including aliases,
+/// failed lookups, and descriptor operations), not a pathname text search.
+#[cfg(test)]
+pub(super) fn verify_requires_content(
+    plan: &mut CompilerPlan,
+    receipt: &RuntimeReceipt,
+    path: &TreePath,
+) -> Result<()> {
+    let immutable = plan.runtime_namespace()?;
+    let response =
+        crate::build_runtime::runtime_response_tree(&plan.spec, immutable.prepared.manifest())?;
+    let namespace =
+        ManifestNamespace::new_prepared(&immutable.prepared, manifest_mounts(plan)?, response)?
+            .with_execution_layout(&plan.spec)?;
+    let private = authorized_private_mounts(&plan.spec)?;
+    let mut baseline = Capture::new(plan);
+    assert!(matches!(
+        reconcile(
+            &namespace,
+            &mut baseline,
+            receipt,
+            &private,
+            &immutable.members
+        )?,
+        Validation::Verified(_)
+    ));
+    let path = BuildPath::new([b"/", path.as_bytes()].concat())?;
+    let mut members = immutable.members.clone();
+    assert!(members.insert(path.clone()));
+    let mut candidate = Capture::new(plan);
+    let validation = reconcile(&namespace, &mut candidate, receipt, &private, &members)?;
+    assert!(
+        validation == Validation::Retry && candidate.content_paths.contains(&path),
+        "retained metadata did not require materialization during the final receipt: {path:?}; validation={validation:?}; observed content={:?}; metadata={:?}; topology={:?}",
+        baseline.used_content.contains(&path),
+        baseline.used_metadata.contains(&path),
+        baseline.used_topology.contains(&path)
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
