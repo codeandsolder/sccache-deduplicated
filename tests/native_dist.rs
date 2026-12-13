@@ -3197,6 +3197,14 @@ fn verify_caller_owned_proof_variants(
         "newly available header was not found: {}",
         String::from_utf8_lossy(&recovered.stderr)
     );
+    let reports = action_reports(&recovered)?;
+    let trace = c_preparation_trace(collector)?;
+    assert_eq!(trace.0, "worker");
+    assert!(
+        trace.1 > 0,
+        "new header did not invalidate the failed observation"
+    );
+    assert!(reports.iter().any(|(_, origin)| origin == "worker"));
     Ok(())
 }
 
