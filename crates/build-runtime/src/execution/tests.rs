@@ -1942,6 +1942,22 @@ fn verify_named_replacement(
     );
     spec.command.arguments[1] = b"printf object > /out/nested/object; /bin/rm /out/source".to_vec();
     assert!(execute_test(&spec, store, &policy, None, || Ok(())).is_err());
+    verify_late_named_child(&mut spec, store, &policy)?;
+
+    spec.command.arguments[1] = b"printf object > /out/nested/object; : > /out/source".to_vec();
+    spec.outputs
+        .get_mut("replacement")
+        .context("replacement")?
+        .kind = OutputKind::AppendFile;
+    assert!(execute_test(&spec, store, &policy, None, || Ok(())).is_err());
+    Ok(())
+}
+
+fn verify_late_named_child(
+    spec: &mut ExecutionSpec,
+    store: &NativeStore,
+    policy: &ExecutionPolicy,
+) -> Result<()> {
     spec.outputs.insert(
         "late-child".into(),
         OutputSpec {
@@ -1952,7 +1968,7 @@ fn verify_named_replacement(
     );
     spec.command.arguments[1] =
         b"printf object > /out/nested/object; /bin/mkdir /out/created; printf sidecar > /out/created/sidecar".to_vec();
-    let result = execute_test(&spec, store, &policy, None, || Ok(()))?;
+    let result = execute_test(spec, store, policy, None, || Ok(()))?;
     let manifest = result
         .successful_result()
         .context("generated parent action failed")?;
@@ -1963,12 +1979,6 @@ fn verify_named_replacement(
     );
     spec.outputs.remove("late-child");
 
-    spec.command.arguments[1] = b"printf object > /out/nested/object; : > /out/source".to_vec();
-    spec.outputs
-        .get_mut("replacement")
-        .context("replacement")?
-        .kind = OutputKind::AppendFile;
-    assert!(execute_test(&spec, store, &policy, None, || Ok(())).is_err());
     Ok(())
 }
 

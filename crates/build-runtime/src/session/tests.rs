@@ -4442,27 +4442,8 @@ async fn observed_early_artifacts_require_their_exact_runtime_prefix() -> Result
             },
         )?;
         if approved {
-            let mut wrong = receipt.clone();
-            wrong.mode = 0o600;
-            assert!(
-                service
-                    .publish_early_artifact(ticket, publisher, wrong)
-                    .await
-                    .is_err()
-            );
-            let lease = publish_test_early_artifact(&service, ticket, publisher, &receipt).await?;
-            let retained = tokio::time::timeout(
-                Duration::from_secs(5),
-                service.retain_next_early_artifact(
-                    group,
-                    ticket,
-                    owner,
-                    BTreeSet::from(["obj".into()]),
-                ),
-            )
-            .await??;
-            assert_eq!(retained, Some(receipt.clone()));
-            drop(lease);
+            verify_approved_early_artifact(&service, ticket, publisher, owner, group, &receipt)
+                .await?;
         } else {
             assert!(
                 service
@@ -4477,6 +4458,33 @@ async fn observed_early_artifacts_require_their_exact_runtime_prefix() -> Result
     }
     service.close_retention(group, owner)?;
     drop(service);
+    Ok(())
+}
+
+async fn verify_approved_early_artifact(
+    service: &TestService,
+    ticket: Ticket,
+    publisher: Publisher,
+    owner: crate::PeerId,
+    group: Ticket,
+    receipt: &crate::wire::EarlyArtifactReceipt,
+) -> Result<()> {
+    let mut wrong = receipt.clone();
+    wrong.mode = 0o600;
+    assert!(
+        service
+            .publish_early_artifact(ticket, publisher, wrong)
+            .await
+            .is_err()
+    );
+    let lease = publish_test_early_artifact(service, ticket, publisher, receipt).await?;
+    let retained = tokio::time::timeout(
+        Duration::from_secs(5),
+        service.retain_next_early_artifact(group, ticket, owner, BTreeSet::from(["obj".into()])),
+    )
+    .await??;
+    assert_eq!(retained, Some(receipt.clone()));
+    drop(lease);
     Ok(())
 }
 
@@ -5180,9 +5188,23 @@ fn dependency_publication(observed: bool) -> Result<()> {
             .id()?,
         recipe,
     };
+    let companion_path = BuildPath::new(b"/out/link.map".to_vec())?;
+    let companion_name = crate::wire::link_output_name(&companion_path);
+    let link_outputs = if observed {
+        BTreeMap::from([(
+            companion_name.clone(),
+            crate::OutputSpec {
+                path: companion_path,
+                required: true,
+                kind: crate::OutputKind::File,
+            },
+        )])
+    } else {
+        BTreeMap::new()
+    };
     let resolution = DependencyResolution {
         root: root.clone(),
-        outputs: BTreeMap::new(),
+        outputs: link_outputs.clone(),
         decision: DependencyDecision::Link(Box::new(CommandSpec {
             argv0: None,
             executable: BuildPath::new(b"/cc".to_vec())?,
@@ -5246,6 +5268,7 @@ fn dependency_publication(observed: bool) -> Result<()> {
             &service,
             (ticket, worker, sender),
             &root,
+            &link_outputs,
             &mut requests,
         )?)
     } else {
@@ -5262,7 +5285,15 @@ fn dependency_publication(observed: bool) -> Result<()> {
             .is_err()
     );
     service.dependency_begin(ticket, worker, discovery_receipt.clone())?;
-    let mut resolved = initial.resolved_dependencies(evidence)?;
+    let mut resolved = initial.clone();
+    resolved.replace_link_outputs(&BTreeMap::new(), &link_outputs)?;
+    let mut resolved = resolved.resolved_dependencies(evidence)?;
+    let mut output = output;
+    if observed {
+        assert!(service.begin(ticket, worker, output.clone()).is_err());
+        let companion = output.outputs["obj"].clone();
+        output.outputs.insert(companion_name, companion);
+    }
     resolved.root = root;
     resolved.input_trees.insert(extension_id);
     let final_key = resolved.action_fingerprint()?;
@@ -5309,6 +5340,7 @@ fn approve_runtime_attempt(
     service: &TestService,
     (ticket, worker, sender): (Ticket, Publisher, crate::PeerId),
     root: &ExecutionRoot,
+    link_outputs: &crate::wire::LinkOutputs,
     requests: &mut Vec<crate::wire::DependencyRequest>,
 ) -> Result<ContentId> {
     use crate::{
@@ -5357,7 +5389,7 @@ fn approve_runtime_attempt(
             sequence,
             resolution: DependencyResolution {
                 root: root.clone(),
-                outputs: BTreeMap::new(),
+                outputs: link_outputs.clone(),
                 decision,
             },
             manifests: BTreeMap::new(),

@@ -1419,7 +1419,7 @@ impl NativeCacheClient {
         let result = match result {
             Ok(std::ops::ControlFlow::Break(manifest)) => {
                 validate_manifest(
-                    &inputs.effective_spec(spec)?,
+                    inputs.effective_spec(spec)?.as_ref(),
                     &manifest,
                     policy.max_result_bytes,
                     None,

@@ -7224,25 +7224,7 @@ fn main() { println!("linker companion {}", unsafe { aux_value() }); }"#,
                 .windows(b"main".len())
                 .any(|bytes| bytes == b"main")
         );
-        let mut reproducer = tar::Archive::new(originals[2].as_slice());
-        let mut reproduced_archive = None;
-        for entry in reproducer.entries()? {
-            let mut entry = entry?;
-            if entry
-                .path()?
-                .file_name()
-                .is_some_and(|name| name == "libaux_fixture.a")
-            {
-                let mut bytes = Vec::new();
-                std::io::Read::read_to_end(&mut entry, &mut bytes)?;
-                assert!(reproduced_archive.replace(bytes).is_none());
-            }
-        }
-        assert_eq!(
-            reproduced_archive.as_deref(),
-            Some(archive_bytes.as_slice()),
-            "{mode}: reproducer must preserve original archive serialization"
-        );
+        verify_reproduced_native_archive(&originals[2], &archive_bytes, mode)?;
         assert!(originals[3].starts_with(b"reference"));
         let executed = Command::new(cwd.join("outputs/program")).output()?;
         assert!(executed.status.success());
@@ -7268,6 +7250,33 @@ fn main() { println!("linker companion {}", unsafe { aux_value() }); }"#,
         );
         assert_eq!(fs::read_dir(cwd.join("companions"))?.count(), 3);
     }
+    Ok(())
+}
+
+fn verify_reproduced_native_archive(
+    reproducer_bytes: &[u8],
+    archive_bytes: &[u8],
+    mode: &str,
+) -> Result<()> {
+    let mut reproducer = tar::Archive::new(reproducer_bytes);
+    let mut reproduced_archive = None;
+    for entry in reproducer.entries()? {
+        let mut entry = entry?;
+        if entry
+            .path()?
+            .file_name()
+            .is_some_and(|name| name == "libaux_fixture.a")
+        {
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut bytes)?;
+            assert!(reproduced_archive.replace(bytes).is_none());
+        }
+    }
+    assert_eq!(
+        reproduced_archive.as_deref(),
+        Some(archive_bytes),
+        "{mode}: reproducer must preserve original archive serialization"
+    );
     Ok(())
 }
 

@@ -1980,26 +1980,16 @@ impl CompilerPlan {
     fn declare_link_outputs(
         &mut self,
         outputs: &link_inputs::auxiliary::AuxiliaryOutputs,
-        cwd: &Path,
-    ) -> Result<()> {
-        let paths = runtime_dependencies::link_output_destinations(self, outputs, cwd)?;
-        self.runtime_private_outputs.extend(paths);
-        // Generated directories are writable deltas, not wholly private.
-        Ok(())
-    }
-
-    fn declare_link_companions(
-        &mut self,
-        outputs: &link_inputs::auxiliary::AuxiliaryOutputs,
+        companions: &link_inputs::auxiliary::AuxiliaryOutputs,
         cwd: &Path,
         live: bool,
     ) -> Result<()> {
-        if outputs.files.is_empty() {
+        let layout = runtime_dependencies::link_output_layout(self, outputs, companions, cwd)?;
+        self.runtime_private_outputs.extend(layout.private);
+        if layout.companions.is_empty() {
             return Ok(());
         }
-        for (path, (destination, required)) in
-            runtime_dependencies::link_companion_destinations(self, outputs, cwd)?
-        {
+        for (path, (destination, required)) in layout.companions {
             let name = crate::build_runtime::wire::link_output_name(&path);
             let declared = OutputSpec {
                 path,
@@ -2090,7 +2080,6 @@ impl CompilerPlan {
                     archives: archives.enabled(),
                 },
             )?;
-            self.declare_link_outputs(&prepared.outputs, &invocation.cwd)?;
             project_metadata &= prepared.metadata_projection;
             archives.observe(&prepared.trees, prepared.archive_projection.as_ref());
             for tree in &prepared.trees {
@@ -2098,7 +2087,12 @@ impl CompilerPlan {
             }
             self.runtime_coordinates.push(prepared.coordinates);
             self.extend_inputs(prepared.trees)?;
-            self.declare_link_companions(&prepared.linker_companions, &invocation.cwd, false)?;
+            self.declare_link_outputs(
+                &prepared.outputs,
+                &prepared.linker_companions,
+                &invocation.cwd,
+                false,
+            )?;
         }
         if !self.spec.command.arguments.iter().any(|arg| {
             arg.windows(b"codegen-backend".len())
@@ -2321,7 +2315,6 @@ impl CompilerPlan {
         if self.spec.runtime_dependencies.observes() {
             self.bind_live_link_context(&capture, &command)?;
         }
-        self.declare_link_outputs(&prepared.outputs, &capture.cwd)?;
         self.runtime_coordinates.push(prepared.coordinates);
         let kind = if self.spec.runtime_dependencies.observes() {
             // Keep the preflight closure of the linkers actually invoked
@@ -2338,7 +2331,12 @@ impl CompilerPlan {
             TreeLayerKind::Immutable
         };
         self.extend_inputs_inner(prepared.trees, kind, false)?;
-        self.declare_link_companions(&prepared.linker_companions, &capture.cwd, true)?;
+        self.declare_link_outputs(
+            &prepared.outputs,
+            &prepared.linker_companions,
+            &capture.cwd,
+            true,
+        )?;
         Ok(command)
     }
 

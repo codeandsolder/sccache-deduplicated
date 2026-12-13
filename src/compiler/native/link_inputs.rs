@@ -1337,6 +1337,7 @@ impl LinkInputs {
                     closure
                         .outputs
                         .keys()
+                        .filter(|path| closure.primary_output.as_ref() != Some(*path))
                         .filter_map(|path| path.parent().map(Path::to_owned)),
                 ),
         )?;
