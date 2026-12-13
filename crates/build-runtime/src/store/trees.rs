@@ -23,12 +23,12 @@ enum TreeEviction {
     SupersededIncremental,
 }
 
-// A root pin and its independently verified indexed record. Only full
-// availability validation can turn this into a public content lease.
-struct VerifiedTreeRecord {
-    pin: TreePin,
-    manifest: TreeManifest,
-    blobs: BTreeMap<ContentId, u64>,
+// A root pin and verified declaration, not a proof of blob availability.
+// Only full availability validation can turn this into a public content lease.
+pub(super) struct PinnedTreeRecord {
+    pub(super) pin: TreePin,
+    pub(super) manifest: TreeManifest,
+    pub(super) blobs: BTreeMap<ContentId, u64>,
 }
 
 mod acquisition;
@@ -549,12 +549,12 @@ impl NativeStore {
         })
     }
 
-    fn lookup_tree_record_in(
+    fn lookup_tree_record_in<T>(
         id: TreeId,
         read: &ReadTransaction,
         pins: MutexGuard<'_, Pins>,
-        lease: impl FnOnce(&[u8], MutexGuard<'_, Pins>) -> Result<Option<TreeLease>>,
-    ) -> Result<Option<TreeLease>> {
+        lease: impl FnOnce(&[u8], MutexGuard<'_, Pins>) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
         if pins.evicting.contains(&Root::Tree(id)) {
             return Ok(None);
         }
@@ -625,7 +625,43 @@ impl NativeStore {
         encoded: &[u8],
         pins: MutexGuard<'_, Pins>,
         required: Option<&BTreeMap<ContentId, u64>>,
-    ) -> Result<Option<VerifiedTreeRecord>> {
+    ) -> Result<Option<PinnedTreeRecord>> {
+        let record = self.pin_tree_record(id, encoded, pins)?;
+        let blobs = &record.blobs;
+        let required = if let Some(required) = required {
+            ensure!(
+                required
+                    .iter()
+                    .all(|(id, size)| blobs.get(id) == Some(size)),
+                "owner package closure does not match indexed tree"
+            );
+            required
+        } else {
+            blobs
+        };
+        if !required.is_empty() && !self.blobs_present(required)? {
+            return Ok(None);
+        }
+        self.inner.lock_pins()?.touch(UsageRoot::Tree(id));
+        Ok(Some(record))
+    }
+
+    /// Retain the source declaration for a destination that will verify
+    /// every imported payload itself. No readable lease is produced.
+    pub(super) fn pin_seed_tree(&self, id: TreeId) -> Result<Option<PinnedTreeRecord>> {
+        let pins = self.inner.lock_pins()?;
+        let read = self.inner.db.begin_read()?;
+        Self::lookup_tree_record_in(id, &read, pins, |encoded, pins| {
+            self.pin_tree_record(id, encoded, pins).map(Some)
+        })
+    }
+
+    fn pin_tree_record(
+        &self,
+        id: TreeId,
+        encoded: &[u8],
+        pins: MutexGuard<'_, Pins>,
+    ) -> Result<PinnedTreeRecord> {
         // Pin before validating the manifest and files, without retaining
         // the shared pin mutex during filesystem or digest work.
         let pin = self.pin_indexed_tree(id, pins)?;
@@ -636,26 +672,11 @@ impl NativeStore {
             .reservation_observation
             .tree_verification(manifest.entries.len(), blobs.len());
         ensure!(actual == id, "invalid indexed tree");
-        let required = if let Some(required) = required {
-            ensure!(
-                required
-                    .iter()
-                    .all(|(id, size)| blobs.get(id) == Some(size)),
-                "owner package closure does not match indexed tree"
-            );
-            required
-        } else {
-            &blobs
-        };
-        if !required.is_empty() && !self.blobs_present(required)? {
-            return Ok(None);
-        }
-        self.inner.lock_pins()?.touch(UsageRoot::Tree(id));
-        Ok(Some(VerifiedTreeRecord {
+        Ok(PinnedTreeRecord {
             pin,
             manifest,
             blobs,
-        }))
+        })
     }
 
     /// Remove a tree root, preserving content shared with other trees or actions.

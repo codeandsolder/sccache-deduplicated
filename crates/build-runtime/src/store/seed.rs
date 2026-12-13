@@ -1,16 +1,25 @@
-//! Provision an isolated store from trusted, already verified local inputs.
+//! Provision an isolated store from an indexed local tree.
 //!
-//! Only the leased tree and its immutable physical blobs are shared. Action
+//! Only the pinned tree declaration and its immutable physical blobs are shared. Action
 //! mappings, result history, package provenance, and usage are not inherited.
 
-use std::{collections::BTreeMap, fs, os::unix::fs::MetadataExt};
+use std::{collections::BTreeMap, fs, os::unix::fs::MetadataExt, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
+use redb::ReadableDatabase;
 
 use super::{
-    ACCOUNTING, BLOB_LAYOUTS, BLOBS, LIVE_BYTES, NativeStore, Publication, TreeLease, allocation,
+    ACCOUNTING, BLOB_LAYOUTS, BLOBS, Inner, LIVE_BYTES, NativeStore, Publication, StagedBlob,
+    allocation,
 };
-use crate::{BlobRef, ContentId, TreeId};
+use crate::{BlobEncoding, BlobRef, ContentId, TreeId};
+
+struct SeedLink {
+    size: u64,
+    encoding: BlobEncoding,
+    allocated: u64,
+    metadata: fs::Metadata,
+}
 
 impl NativeStore {
     fn ensure_empty_seed_destination(&self) -> Result<()> {
@@ -26,47 +35,49 @@ impl NativeStore {
         Ok(())
     }
 
-    /// Initialize an empty store from a verified local input tree.
+    /// Initialize an empty store from a pinned, indexed local input tree.
     ///
     /// Same-filesystem, same-encoding immutable content uses hardlinks;
     /// otherwise use ordinary verified ingestion into the local encoding.
     /// Each store owns its own index and may evict its links independently.
-    /// Neither action keys nor result history are ever copied.
+    /// The destination verifies every payload before publishing its tree;
+    /// neither action keys nor result history are ever copied.
     ///
     /// # Errors
     /// Returns an error for a nonempty destination, invalid source content,
     /// insufficient capacity or a failed filesystem/index operation.
-    pub fn seed_input_tree(&self, seed: &TreeLease) -> Result<TreeId> {
-        ensure!(!seed.belongs_to(self), "cannot seed a store from itself");
+    pub fn seed_input_tree(&self, source: &Self, id: TreeId) -> Result<TreeId> {
+        ensure!(
+            !Arc::ptr_eq(&source.inner, &self.inner),
+            "cannot seed a store from itself"
+        );
         self.ensure_empty_seed_destination()?;
-        let blobs = seed.blobs();
+        // A public TreeLease would verify all source payloads before we
+        // verify them again in the destination. Pin the verified declaration
+        // instead; it authorizes no reads and lives through publication.
+        let record = source
+            .pin_seed_tree(id)?
+            .context("missing indexed seed tree")?;
+        let blobs = &record.blobs;
         let same_filesystem =
-            fs::metadata(self.root())?.dev() == fs::metadata(&seed.inner.root)?.dev();
-        if same_filesystem && seed.inner.has_unsettled(blobs.keys().copied())? {
+            fs::metadata(self.root())?.dev() == fs::metadata(source.root())?.dev();
+        if same_filesystem && source.inner.has_unsettled(blobs.keys().copied())? {
             self.inner.allocation_policy.wait_for_completion()?;
         }
-        let mut linked = BTreeMap::new();
-        let mut staged = Vec::new();
-        for (&id, &size) in blobs {
-            let (file, encoding) = seed.open_physical(id)?;
-            if same_filesystem && encoding == Self::physical_encoding() {
-                let allocated = allocation::bytes(&file.metadata()?)?;
-                linked.insert(id, (size, encoding, allocated));
-            } else {
-                staged.push(self.stage_expected_physical(BlobRef { id, size }, encoding, file)?);
-            }
-        }
-        let (linked_bytes, linked_allocated) = linked.values().try_fold(
-            (0_u64, 0_u64),
-            |(logical, physical), (size, _, allocated)| -> Result<_> {
-                Ok((
-                    logical.checked_add(*size).context("seed size overflow")?,
-                    physical
-                        .checked_add(*allocated)
-                        .context("seed allocation overflow")?,
-                ))
-            },
-        )?;
+        let (linked, staged) = self.prepare_seed_blobs(source, blobs, same_filesystem)?;
+        let (linked_bytes, linked_allocated) =
+            linked
+                .values()
+                .try_fold((0_u64, 0_u64), |(logical, physical), link| -> Result<_> {
+                    Ok((
+                        logical
+                            .checked_add(link.size)
+                            .context("seed size overflow")?,
+                        physical
+                            .checked_add(link.allocated)
+                            .context("seed allocation overflow")?,
+                    ))
+                })?;
         // Hardlinks consume no new payload blocks, but each independent store
         // must account for its own resident content and enforce its budget.
         let reservation = self.reserve_transfer(0)?;
@@ -74,8 +85,6 @@ impl NativeStore {
         reservation.admit(self, 0, true)?;
         let _mutation = self.inner.lock_mutations()?;
         self.ensure_empty_seed_destination()?;
-        let id = seed.manifest().id()?;
-        ensure!(id == seed.id(), "inconsistent seed identity");
         let mut publication = Publication::default();
         publication.reservations.push(reservation);
         let write = self.inner.db.begin_write()?;
@@ -87,22 +96,17 @@ impl NativeStore {
             let mut birth = write.open_table(super::BLOB_BIRTH)?;
             let temporary = tempfile::tempdir_in(self.root().join("staging"))?;
             let link = temporary.path().join("blob");
-            for (&blob, (size, encoding, allocated)) in &linked {
-                let measured =
-                    link_verified_blob(self, seed, blob, *encoding, &link, &mut publication)?;
-                ensure!(
-                    measured == *allocated,
-                    "seed allocation changed during linking"
-                );
-                live.insert(&blob.0, *size)?;
+            for (&blob, input) in &linked {
+                link_seed_blob(self, source, blob, input, &link, &mut publication)?;
+                live.insert(&blob.0, input.size)?;
                 birth.insert(&blob.0, self.inner.demand_generation)?;
-                regret.admit(blob, *size, super::space::now_ms())?;
-                layouts.insert(&blob.0, *encoding as u8)?;
+                regret.admit(blob, input.size, super::space::now_ms())?;
+                layouts.insert(&blob.0, input.encoding as u8)?;
                 allocations.transition(
                     blob,
                     None,
                     Some(allocation::Class::Live),
-                    Some(*allocated),
+                    Some(input.allocated),
                 )?;
             }
             regret.finish()?;
@@ -113,52 +117,94 @@ impl NativeStore {
         // Use the ordinary tree publication path for reverse references,
         // staged cross-format blobs, validation and durable accounting.
         let staged = self.prepare_staging(blobs, staged)?;
-        self.attach_tree(&write, id, seed.manifest(), blobs, staged, &mut publication)?;
+        self.attach_tree(
+            &write,
+            id,
+            &record.manifest,
+            blobs,
+            staged,
+            &mut publication,
+        )?;
         publication.commit(&self.inner, write)?;
         Ok(id)
     }
+
+    fn prepare_seed_blobs(
+        &self,
+        source: &Self,
+        blobs: &BTreeMap<ContentId, u64>,
+        same_filesystem: bool,
+    ) -> Result<(BTreeMap<ContentId, SeedLink>, Vec<StagedBlob>)> {
+        let read = source.inner.db.begin_read()?;
+        let layouts = read.open_table(BLOB_LAYOUTS)?;
+        let mut linked = BTreeMap::new();
+        let mut staged = Vec::new();
+        for (&id, &size) in blobs {
+            let encoding = Inner::indexed_encoding(&layouts, id)?;
+            let file = source
+                .inner
+                .open_blob_inode(id, encoding)?
+                .context("missing seed blob")?;
+            let metadata = file.metadata()?;
+            ensure!(
+                metadata.is_file()
+                    && metadata.mode() & 0o222 == 0
+                    && metadata.uid() == rustix::process::geteuid().as_raw(),
+                "seed blob is not owner-controlled immutable content"
+            );
+            if same_filesystem && encoding == Self::physical_encoding() {
+                linked.insert(
+                    id,
+                    SeedLink {
+                        size,
+                        encoding,
+                        allocated: allocation::bytes(&metadata)?,
+                        metadata,
+                    },
+                );
+            } else {
+                // Ingestion verifies decoded content while retaining the
+                // local physical representation, so no preceding hash is needed.
+                staged.push(self.stage_expected_physical(BlobRef { id, size }, encoding, file)?);
+            }
+        }
+        Ok((linked, staged))
+    }
 }
 
-fn link_verified_blob(
+fn link_seed_blob(
     store: &NativeStore,
-    seed: &TreeLease,
+    source: &NativeStore,
     id: ContentId,
-    expected_encoding: crate::BlobEncoding,
+    input: &SeedLink,
     link: &std::path::Path,
     publication: &mut Publication,
-) -> Result<u64> {
-    let source = seed.inner.physical_blob_path(id, expected_encoding);
-    let destination = store.inner.physical_blob_path(id, expected_encoding);
+) -> Result<()> {
+    let source = source.inner.physical_blob_path(id, input.encoding);
+    let destination = store.inner.physical_blob_path(id, input.encoding);
     let directory = destination
         .parent()
         .context("missing seed blob directory")?;
-    let (file, encoding) = seed.open_physical(id)?;
-    ensure!(
-        encoding == expected_encoding,
-        "seed blob encoding changed during linking"
-    );
-    let metadata = file.metadata()?;
-    ensure!(
-        metadata.is_file()
-            && metadata.mode() & 0o222 == 0
-            && metadata.uid() == rustix::process::geteuid().as_raw(),
-        "seed blob is not owner-controlled immutable content"
-    );
     store.inner.prepare_blob_directory(directory, publication)?;
-    // As with ordinary publication, an unindexed file from an interrupted
-    // transaction must be replaceable by verified content.
     fs::hard_link(&source, link)?;
-    // The pinned source's verified inode must be the one that was linked,
-    // even if another publication atomically replaced its pathname.
+    // Reject a replaced path. The destination's ordinary attachment path
+    // verifies the actual linked inode after the link changed its ctime.
+    // No source metadata alone authorizes publication.
     let actual = fs::symlink_metadata(link)?;
     ensure!(
-        actual.is_file() && actual.dev() == metadata.dev() && actual.ino() == metadata.ino(),
+        actual.is_file()
+            && actual.dev() == input.metadata.dev()
+            && actual.ino() == input.metadata.ino(),
         "seed blob changed during linking"
     );
-    store.inner.remove_alternate_blob(id, expected_encoding)?;
+    ensure!(
+        allocation::bytes(&actual)? == input.allocated,
+        "seed allocation changed during linking"
+    );
+    store.inner.remove_alternate_blob(id, input.encoding)?;
     fs::rename(link, &destination)?;
     publication.uncommitted.0.push(destination);
     publication.changed.push(id);
     publication.allocations.push((id, None));
-    allocation::bytes(&actual)
+    Ok(())
 }
