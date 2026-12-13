@@ -245,10 +245,8 @@ impl Inventory {
             .split_whitespace()
             .next()
             .context("missing rustc release")?;
-        let verbose_version = format!(
-            "rustc {version}\nbinary: rustc\nhost: {}\nrelease: {release}\n",
-            host
-        );
+        let verbose_version =
+            format!("rustc {version}\nbinary: rustc\nhost: {host}\nrelease: {release}\n");
         ensure!(
             self.compilers
                 .insert(
