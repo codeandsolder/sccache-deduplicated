@@ -1,7 +1,7 @@
-//! Standalone scheduler-side metadata benchmark. No network or CAS payload I/O.
+//! Standalone immutable metadata benchmarks. No network or CAS payload I/O.
 #![cfg(all(target_os = "linux", feature = "store"))]
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use rustix::time::{ClockId, clock_gettime};
 use sccache_build::{
     Artifact, BlobRef, ContentId, NativeSessions, OwnerDirectory, OwnerDiscovery, OwnerLeaseFuture,
@@ -121,6 +121,111 @@ fn output_manifest(files: u32) -> Result<ResultManifest> {
         stdout: None,
         stderr: None,
     })
+}
+
+/// Eight simultaneous origins each validate four prefixes and a final
+/// receipt. Isolate root preparation, response overlays, and retained runtime
+/// layer selection from the cost of the mutable observation replay itself.
+#[test]
+#[ignore = "allocation and CPU benchmark"]
+fn repeated_runtime_namespace_metadata() -> Result<()> {
+    use sccache_build::{
+        BuildPath, PreparedComposition, PreparedTree, ReferenceBlobProvider, TreeLayerKind,
+        TreeRecipe, runtime_receipt::namespace::ManifestNamespace,
+    };
+    let provider = ReferenceBlobProvider::new(|_| bail!("metadata benchmark read content"));
+    let toolchain = PreparedTree::from_references(tree(0, 20_000)?, &provider)?;
+    let mut runtime = tree(1, 2_000)?;
+    runtime.entries = runtime
+        .entries
+        .into_iter()
+        .map(|(path, entry)| {
+            let mut bytes = b"runtime/".to_vec();
+            bytes.extend_from_slice(path.as_bytes());
+            Ok((TreePath::new(bytes)?, entry))
+        })
+        .collect::<Result<_>>()?;
+    runtime.entries.insert(
+        TreePath::new(b"runtime".to_vec())?,
+        TreeEntry::Directory(runtime.root),
+    );
+    let runtime = PreparedTree::from_references(runtime, &provider)?;
+    let packages = vec![toolchain, runtime];
+    let mut recipe = TreeRecipe::union(
+        TreeMetadata::COMPILER_DIRECTORY,
+        packages.iter().map(PreparedTree::id),
+    );
+    recipe.layers[1].kind = TreeLayerKind::RuntimeContent;
+    let snapshot = PreparedComposition::new(recipe.clone(), &packages)?.finish_namespace()?;
+    let id = snapshot.root().id;
+    let response = TreeManifest {
+        root: snapshot.manifest().root,
+        entries: BTreeMap::from([(
+            TreePath::new(b"response.rsp".to_vec())?,
+            TreeEntry::File {
+                blob: BlobRef {
+                    id: ContentId::of(b"args"),
+                    size: 4,
+                },
+                metadata: TreeMetadata::compiler_file(0o644),
+            },
+        )]),
+    };
+    let directory = BuildPath::new(b"/runtime/lib".to_vec())?;
+    let metadata = sccache_binary_codec::encoding().encoded_size(snapshot.manifest())?;
+    let concurrent = |work: &(dyn Fn() -> Result<()> + Sync)| -> Result<()> {
+        std::thread::scope(|scope| {
+            let tasks = (0..8).map(|_| scope.spawn(work)).collect::<Vec<_>>();
+            for task in tasks {
+                task.join()
+                    .map_err(|_| anyhow::anyhow!("benchmark worker panicked"))??;
+            }
+            Ok(())
+        })
+    };
+    measure(
+        "runtime namespaces, repeated composition",
+        40,
+        metadata,
+        || {
+            concurrent(&|| {
+                for _ in 0..5 {
+                    let (mut root, members) = recipe.compose_prepared_membership(&packages)?;
+                    ensure!(members.is_empty() && root.id()? == id);
+                    root.entries.extend(response.entries.clone());
+                    root.validate()?;
+                    let namespace = ManifestNamespace::new(&root, BTreeMap::new())?;
+                    ensure!(namespace.children(&directory)?.len() == 2_000);
+                }
+                let selected =
+                    packages[1].select_paths(packages[1].manifest().entries.keys().cloned())?;
+                let mut projected = recipe.clone();
+                projected.layers[1].tree = selected.id();
+                ensure!(PreparedComposition::new(projected, &packages)?.finish()?.id == id);
+                Ok(())
+            })
+        },
+    )?;
+    measure("runtime namespaces, verified reuse", 40, metadata, || {
+        concurrent(&|| {
+            let cached = PreparedComposition::new(recipe.clone(), &packages)?.finish_namespace()?;
+            ensure!(cached.root().id == id);
+            for _ in 0..5 {
+                let namespace = ManifestNamespace::new_prepared(
+                    &cached,
+                    BTreeMap::new(),
+                    Some(response.clone()),
+                )?;
+                ensure!(namespace.children(&directory)?.len() == 2_000);
+            }
+            let selected = packages[1]
+                .select_matching(|_, entry| !matches!(entry, TreeEntry::Directory(_)))?
+                .context("missing retained runtime closure")?;
+            ensure!(selected.id() == recipe.layers[1].tree);
+            Ok(())
+        })
+    })?;
+    Ok(())
 }
 
 #[test]
