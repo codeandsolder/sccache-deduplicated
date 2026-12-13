@@ -631,6 +631,8 @@ When trace collection is enabled, workers export:
   monotonic phase timings (preparation, planning, root retirement, garbage
   collection, compaction, and total), collected blob counts and
   allocation removed after successful unlink/sync, failed collection attempts,
+  and predicted allocation with observed input/delivery demand, including its
+  distinct union and current-generation union (not proof of future reuse),
   and post-pass resident/available bytes. Predictions are advisory, not
   observed deletion; ledger allocation removed is not physical pool free space.
   Existing `native_tree_evicted` and `native_result_evicted` spans describe
@@ -993,7 +995,9 @@ sccache --peer native-audit --index /path/to/index.redb --reclaim-roots 128
 The preview uses the production shared-owner planner and recorded inode
 allocations. It reports the live and pending allocation, the number of
 persisted observations, and the predicted uniquely reclaimable allocation
-for the selected root budget. A missing demand-observation table is
+for the selected root budget, including the predicted discarded allocation
+with recorded input demand, source delivery demand, their distinct union and
+current-generation demand. A missing demand-observation table is
 reported as null, not as evidence of no use. The preview has no access to
 live pins or uncheckpointed observations; it is an unpinned snapshot
 prediction, not a command to evict, nor a guarantee of filesystem space

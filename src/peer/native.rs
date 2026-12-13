@@ -705,28 +705,56 @@ fn trace_reclamation(report: &SpaceReport, started: u64) {
         .map(|(key, duration)| (key, duration.as_nanos().to_string())),
     );
     if let Some(plan) = report.reclamation {
-        span.attributes.extend([
-            ("sccache.planned_roots", plan.selected_roots.to_string()),
-            ("sccache.planned_groups", plan.selected_groups.to_string()),
-            (
-                "sccache.predicted_allocated_bytes",
-                plan.predicted_allocated_bytes.to_string(),
-            ),
-            (
-                "sccache.predicted_shared_allocated_bytes",
-                plan.predicted_shared_allocated_bytes.to_string(),
-            ),
-            (
-                "sccache.pinned_allocated_bytes",
-                plan.pinned_allocated_bytes.to_string(),
-            ),
-            (
-                "sccache.oversized_group_allocated_bytes",
-                plan.oversized_group_allocated_bytes.to_string(),
-            ),
-        ]);
+        trace_reclamation_plan(&mut span, plan);
     }
     latency_trace::submit(vec![span]);
+}
+
+fn trace_reclamation_plan(
+    span: &mut sccache::latency_trace::LatencySpan,
+    plan: sccache::build_runtime::ReclamationPlan,
+) {
+    let demand = plan.predicted_demand_allocated_bytes;
+    span.attributes.extend([
+        ("sccache.planned_roots", plan.selected_roots.to_string()),
+        (
+            "sccache.predicted_input_demand_allocated_bytes",
+            demand.input.to_string(),
+        ),
+        (
+            "sccache.predicted_delivery_demand_allocated_bytes",
+            demand.delivery.to_string(),
+        ),
+        (
+            "sccache.predicted_observed_demand_allocated_bytes",
+            demand.either.to_string(),
+        ),
+        (
+            "sccache.predicted_current_generation_demand_allocated_bytes",
+            demand.current_generation.to_string(),
+        ),
+        ("sccache.planned_groups", plan.selected_groups.to_string()),
+        (
+            "sccache.predicted_allocated_bytes",
+            plan.predicted_allocated_bytes.to_string(),
+        ),
+        (
+            "sccache.predicted_shared_allocated_bytes",
+            plan.predicted_shared_allocated_bytes.to_string(),
+        ),
+        (
+            "sccache.pinned_allocated_bytes",
+            plan.pinned_allocated_bytes.to_string(),
+        ),
+        (
+            "sccache.oversized_group_allocated_bytes",
+            plan.oversized_group_allocated_bytes.to_string(),
+        ),
+    ]);
+    if let Some(generation) = plan.demand_generation {
+        span.attributes
+            .push(("sccache.demand_generation", generation.to_string()));
+    }
 }
 
 /// Bounded distinct-blob observation from the existing asynchronous cache

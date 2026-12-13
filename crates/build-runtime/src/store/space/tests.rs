@@ -113,6 +113,18 @@ fn offline_preview_matches_the_unpinned_production_plan_without_writes() -> Resu
         expected.predicted_shared_allocated_bytes,
         expected.predicted_allocated_bytes
     );
+    let demand = expected.predicted_demand_allocated_bytes;
+    assert_eq!(demand.input, expected.predicted_allocated_bytes);
+    assert_eq!(demand.delivery, expected.predicted_allocated_bytes);
+    assert_eq!(demand.either, expected.predicted_allocated_bytes);
+    assert_eq!(
+        demand.current_generation,
+        expected.predicted_allocated_bytes
+    );
+    assert_eq!(
+        expected.demand_generation,
+        Some(store.inner.demand_generation)
+    );
     let allocation = store.stats()?.allocated_bytes;
     drop(store);
 
@@ -154,6 +166,9 @@ fn offline_preview_distinguishes_unavailable_observations_from_zero_use() -> Res
         for kind in DemandKind::ALL {
             write.delete_table(kind.table())?;
         }
+        write
+            .open_table(super::super::STORE_EPOCH)?
+            .remove(super::super::DEMAND_GENERATION_KEY)?;
         write.commit()?;
     }
     let before = std::fs::read(&path)?;
@@ -162,9 +177,135 @@ fn offline_preview_distinguishes_unavailable_observations_from_zero_use() -> Res
         let old = audit.preview_reclamation(1)?;
         assert_eq!(old.persisted_input_observations, None);
         assert_eq!(old.persisted_delivery_observations, None);
-        assert_eq!(old.plan_without_live_pins, expected);
+        assert_eq!(old.plan_without_live_pins.demand_generation, None);
+        assert_eq!(
+            old.plan_without_live_pins,
+            ReclamationPlan {
+                demand_generation: None,
+                ..expected
+            }
+        );
     }
     assert_eq!(std::fs::read(&path)?, before);
+    Ok(())
+}
+
+#[test]
+fn reclamation_plan_counts_only_selected_demand_and_skips_pending_allocations() -> Result<()> {
+    let dir = crate::store::immediate_allocation_tempdir()?;
+    let store = NativeStore::open(dir.path())?;
+    // Place pending allocation records before and between live keys, not
+    // merely after them. The planner's ordered join must skip these exactly.
+    let mut names = [
+        "pending or live a",
+        "pending or live b",
+        "pending or live c",
+        "pending or live d",
+        "pending or live e",
+        "pending or live f",
+        "pending or live g",
+        "pending or live h",
+    ];
+    names.sort_by_key(|name| ContentId::of(name.as_bytes()));
+    let mut live_bytes = 0;
+    let mut pending_bytes = 0;
+    let mut demanded = Vec::new();
+    for (i, name) in names.into_iter().enumerate() {
+        let stage = store.stage(name.as_bytes())?;
+        let blob = stage.reference();
+        let tree = NativeStore::blob_retention_manifest(blob)?;
+        let id = store.publish_tree(&tree, vec![stage])?;
+        let bytes = measured(&store, name.as_bytes())?;
+        if i % 2 == 0 {
+            assert!(matches!(store.evict_tree(id)?, Eviction::Removed { .. }));
+            pending_bytes += bytes;
+        } else {
+            live_bytes += bytes;
+            if i == 1 || i == 3 {
+                let lease = store.lookup_tree(id)?.context("missing live input")?;
+                store.record_input_demand([&lease])?;
+            }
+            if i == 1 || i == 5 {
+                assert!(store.open_delivery_physical(blob)?.is_some());
+            }
+            if i != 7 {
+                demanded.push(id);
+            }
+        }
+    }
+    let stats = store.stats()?;
+    assert_eq!(stats.pending_gc_allocated_bytes, pending_bytes);
+    let plan = store.plan_evictions(4)?.report;
+    assert_eq!(plan.selected_roots, 4);
+    assert_eq!(plan.predicted_allocated_bytes, live_bytes);
+    let both = measured(&store, names[1].as_bytes())?;
+    let input = measured(&store, names[3].as_bytes())?;
+    let delivery = measured(&store, names[5].as_bytes())?;
+    let demand = plan.predicted_demand_allocated_bytes;
+    assert_eq!(demand.input, both + input);
+    assert_eq!(demand.delivery, both + delivery);
+    assert_eq!(demand.either, both + input + delivery);
+    assert_eq!(demand.current_generation, demand.either);
+
+    // Reclaimable demand is counted only in selected content, not in the
+    // pinned or otherwise retained population.
+    let leases = demanded
+        .into_iter()
+        .map(|id| store.lookup_tree(id)?.context("missing demanded input"))
+        .collect::<Result<Vec<_>>>()?;
+    let cold = store.plan_evictions(4)?.report;
+    assert_eq!(cold.selected_roots, 1);
+    assert_eq!(
+        cold.predicted_allocated_bytes,
+        measured(&store, names[7].as_bytes())?
+    );
+    assert_eq!(cold.predicted_demand_allocated_bytes.either, 0);
+    assert_eq!(cold.pinned_allocated_bytes, demand.either);
+    drop(leases);
+    Ok(())
+}
+
+#[test]
+fn reclamation_demand_distinguishes_historical_and_current_generations() -> Result<()> {
+    let dir = crate::store::immediate_allocation_tempdir()?;
+    let root = dir.path();
+    let open = |epoch| NativeStore::open_inner(root, root, Some((policy(), 18)), epoch);
+    let store = open(1)?;
+    let stage = store.stage(b"retained generation witness".as_slice())?;
+    let blob = stage.reference();
+    let tree = NativeStore::blob_retention_manifest(blob)?;
+    let id = store.publish_tree(&tree, vec![stage])?;
+    let lease = store.lookup_tree(id)?.context("missing old input")?;
+    store.record_input_demand([&lease])?;
+    drop(lease);
+    store.checkpoint_usage()?;
+    let bytes = measured(&store, b"retained generation witness")?;
+    let initial = store.plan_evictions(1)?.report;
+    assert_eq!(
+        initial.predicted_demand_allocated_bytes.current_generation,
+        bytes
+    );
+    drop(store);
+    let store = open(2)?;
+    let historical = store.plan_evictions(1)?.report;
+    assert_eq!(historical.predicted_allocated_bytes, bytes);
+    assert_eq!(historical.predicted_demand_allocated_bytes.either, bytes);
+    assert_eq!(
+        historical
+            .predicted_demand_allocated_bytes
+            .current_generation,
+        0
+    );
+    assert!(historical.demand_generation > initial.demand_generation);
+    assert!(store.open_delivery_physical(blob)?.is_some());
+    let current = store.plan_evictions(1)?.report;
+    assert_eq!(current.predicted_demand_allocated_bytes.input, bytes);
+    assert_eq!(current.predicted_demand_allocated_bytes.delivery, bytes);
+    assert_eq!(current.predicted_demand_allocated_bytes.either, bytes);
+    assert_eq!(
+        current.predicted_demand_allocated_bytes.current_generation,
+        bytes
+    );
     Ok(())
 }
 

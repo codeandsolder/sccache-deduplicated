@@ -752,8 +752,8 @@ impl ReclaimTargets {
 }
 
 mod eviction;
-pub use eviction::ReclamationPlan;
 pub(super) use eviction::preview_reclamation;
+pub use eviction::{ReclamationDemand, ReclamationPlan};
 mod retention;
 pub(super) use retention::RetentionSweep;
 
