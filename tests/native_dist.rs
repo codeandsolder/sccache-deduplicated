@@ -2774,16 +2774,20 @@ fn c_preparation_trace(collector: &TraceCollector) -> Result<(String, usize, u64
 
 // /proc stat reports process and waited-child user/system CPU in clock ticks.
 // Split after comm, which may contain spaces and parentheses.
-fn process_cpu_ticks(pid: u32) -> Result<u64> {
+fn process_cpu_ticks(pid: u32, children_only: bool) -> Result<u64> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
     let (_, fields) = stat.rsplit_once(')').context("invalid process stat")?;
     let values = fields
         .split_whitespace()
-        .skip(11)
-        .take(4)
+        .skip(if children_only { 13 } else { 11 })
+        .take(if children_only { 2 } else { 4 })
         .map(str::parse::<u64>)
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    assert_eq!(values.len(), 4, "incomplete process stat");
+    assert_eq!(
+        values.len(),
+        if children_only { 2 } else { 4 },
+        "incomplete process stat"
+    );
     Ok(values.into_iter().sum())
 }
 
@@ -2841,7 +2845,7 @@ type CSourceProofRun = (
     Vec<u8>,
     Vec<u8>,
     Vec<String>,
-    (Duration, u64),
+    (Duration, u64, u64),
 );
 
 fn c_source_proof_fixtures(sources: &Path) -> Result<Vec<CSourceProofFixture>> {
@@ -2946,13 +2950,16 @@ impl CSourceProofFixture {
             .context("missing local daemon")?
             .child
             .id();
-        let cpu_before = process_cpu_ticks(pid)?;
+        let cpu_before = process_cpu_ticks(pid, false)?;
+        let caller_before = process_cpu_ticks(std::process::id(), true)?;
         let started = Instant::now();
         let output = self
             .command(service, direct, extra, epoch, cpath)
             .output()?;
         let elapsed = started.elapsed();
-        let cpu_ticks = process_cpu_ticks(pid)?.saturating_sub(cpu_before);
+        let cpu_ticks = process_cpu_ticks(pid, false)?.saturating_sub(cpu_before);
+        let caller_ticks =
+            process_cpu_ticks(std::process::id(), true)?.saturating_sub(caller_before);
         let report = action_report(&output)?;
         let trace = c_preparation_trace(collector)?;
         assert_eq!(trace.0, report.1);
@@ -2967,7 +2974,7 @@ impl CSourceProofFixture {
             fs::read(self.cwd.join("out/probe.o"))?,
             fs::read(self.cwd.join("out/probe.d"))?,
             diagnostics,
-            (elapsed, cpu_ticks),
+            (elapsed, cpu_ticks, caller_ticks),
         ))
     }
 
@@ -3040,13 +3047,15 @@ impl CSourceProofFixture {
         assert_eq!(rechecked_dependencies, dependencies);
         assert_eq!(rechecked_diagnostics, diagnostics);
         eprintln!(
-            "{name} (caller_owned={caller_owned}): hit with proof: {} ns preparation, {:?} wall, {} daemon+child CPU ticks; hit after proof invalidation: {} ns preparation, {:?} wall, {} daemon+child CPU ticks",
+            "{name} (caller_owned={caller_owned}): hit with proof: {} ns preparation, {:?} wall, {} daemon+child CPU ticks, {} caller+child CPU ticks; hit after proof invalidation: {} ns preparation, {:?} wall, {} daemon+child CPU ticks, {} caller+child CPU ticks",
             warm_trace.2,
             warm_cost.0,
             warm_cost.1,
+            warm_cost.2,
             rechecked_trace.2,
             rechecked_cost.0,
             rechecked_cost.1,
+            rechecked_cost.2,
         );
         // An earlier missing header was part of the proof even though it
         // was not a content input. Inserting it must invalidate the result.

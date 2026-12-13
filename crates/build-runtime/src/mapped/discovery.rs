@@ -1,5 +1,5 @@
 //! Metadata-only compiler queries use the same path inventory as execution.
-use super::{MappedMetadata, MappedTree, Source, mapped_file_metadata};
+use super::{MappedTree, Source, mapped_file_metadata};
 use crate::{
     FileVersion,
     sandbox::{MountAccess, SandboxPath, SandboxPlan},
@@ -390,7 +390,7 @@ fn discovery_preserves_inode_aliases_across_inaccessible_ancestors() -> Result<(
         mode: 0o755,
         modified: crate::TreeTimestamp::COMPILER,
     });
-    let metadata = MappedMetadata::Normalize(crate::TreeTimestamp::COMPILER);
+    let metadata = super::MappedMetadata::Normalize(crate::TreeTimestamp::COMPILER);
     for (destination, source) in [
         (b"first.h".as_slice(), &source),
         (b"second.h".as_slice(), &alias),
