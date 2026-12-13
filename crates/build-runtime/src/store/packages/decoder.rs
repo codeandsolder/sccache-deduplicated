@@ -100,7 +100,7 @@ impl<R: Read> Read for BoundedTar<R> {
     }
 }
 
-fn decode(
+pub(super) fn decode(
     reader: impl Read,
     compression: PackageCompression,
     max_tar_bytes: u64,

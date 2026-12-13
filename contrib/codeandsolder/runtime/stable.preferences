@@ -1,0 +1,21 @@
+# Select released upstream versions, not experimental GCC 17/LLVM 24
+# or the binutils development snapshots in the latest Debian suite.
+Package: src:binutils:any
+Pin: version 2.47-6
+Pin-Priority: 1001
+
+Package: src:glibc:any
+Pin: version 2.44-4
+Pin-Priority: 1001
+
+Package: src:gcc-16:any
+Pin: version 16.2.0-8*
+Pin-Priority: 1001
+
+Package: src:llvm-toolchain-23:any
+Pin: version 1:23.1.7-1*
+Pin-Priority: 1001
+
+Package: *
+Pin: release a=experimental
+Pin-Priority: 1

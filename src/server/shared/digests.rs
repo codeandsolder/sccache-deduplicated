@@ -481,7 +481,7 @@ fn offer_installation(
 ) -> Result<()> {
     let root = receive_artifact_file(stream)?;
     let generation = super::installations::identity(&root)?;
-    if let Some(mounted) = probes.installations.get(generation) {
+    if let Some(mounted) = probes.installations.admit(&root, probes.artifact_store())? {
         admitted.insert(generation);
         reply(stream, Ok(Some(generation)))?;
         send_descriptors(stream, &[mounted.encoded()])
@@ -490,19 +490,18 @@ fn offer_installation(
     }
 }
 
-fn admitted_installation<'a>(
-    probes: &'a ProbeStore,
+fn admitted_installation(
+    probes: &ProbeStore,
     admitted: &std::collections::BTreeSet<super::installations::Generation>,
     generation: super::installations::Generation,
-) -> Result<&'a super::installations::Mounted> {
+) -> Result<Arc<super::installations::Mounted>> {
     ensure!(
         admitted.contains(&generation),
         "installation generation not admitted on this connection"
     );
     probes
         .installations
-        .get(generation)
-        .map(Arc::as_ref)
+        .get(generation)?
         .context("installation generation expired")
 }
 
@@ -565,19 +564,21 @@ fn send_installation_libraries(
     generation: super::installations::Generation,
     trees: &[crate::build_runtime::TreeId],
 ) -> Result<()> {
-    let result = (|| {
-        let mount = admitted_installation(probes, admitted, generation)?;
+    let result = admitted_installation(probes, admitted, generation).and_then(|mount| {
         ensure!(
             !trees.is_empty() && trees.len() <= MAX_DESCRIPTOR_BATCH,
             "invalid installation library batch"
         );
-        mount.library_files(trees)
-    })();
+        Ok(mount)
+    });
     match result {
-        Ok(files) => {
-            reply(stream, Ok(()))?;
-            send_descriptors(stream, &files)
-        }
+        Ok(mount) => match mount.library_files(trees) {
+            Ok(files) => {
+                reply(stream, Ok(()))?;
+                send_descriptors(stream, &files)
+            }
+            Err(error) => reply::<()>(stream, Err(error)),
+        },
         Err(error) => reply::<()>(stream, Err(error)),
     }
 }

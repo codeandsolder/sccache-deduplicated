@@ -2421,15 +2421,26 @@ executable bytes are identical. Daemon mounts retain that same indexed tree;
 the existing immutable generation broker serves its complete manifest as
 well as the smaller selected library trees.
 
+Automatic native compilation uses the environment for the exact OCI image
+selected by the runtime launcher. The existing profile broker automatically
+registers the configured base and each approved derived image under
+`/etc/sccache/runtime-environments/<image-digest>`. The launcher exposes its
+registration read-only at `/run/sccache-environment`; the shared daemon
+imports the image's static compiler filesystem directly into CAS on first
+use, publishes its compiler role table, and records the resulting tree ID.
+Subsequent builds and daemon restarts reuse the resident tree. If it has
+been evicted, the same image is imported again. No manual registration,
+second cache daemon, full exported tar file or compiler invocation per
+compilation is needed. Mutable project data and session account/host
+configuration are not part of this image generation.
+
 A declared native action can specify `"environment_root": "/path/to/managed-mount"`
 to use this tree as its read-only sandbox root layer. Its usual project
 mounts, explicit output and scratch directories, and stdin remain separate
 action inputs. The base selection path is not a cache input: the actual
 immutable tree is. The caller does not capture or hash its installed files.
 The mount must have been provisioned and admitted by the managed daemon.
-This is also the foundation for using the same fixed environment in
-automatic compiler actions; ordinary compiler preparation still performs
-its existing toolchain selection until that path is migrated.
+Automatic compiler actions also use the selected fixed environment.
 
 Payload projection uses the already verified file blobs and preserves
 hardlinks; it does not execute package installation scripts. Driver

@@ -162,6 +162,51 @@ impl MappedTree {
         Ok(())
     }
 
+    /// Omit inputs already present at their unchanged coordinates in the
+    /// immutable environment. The environment is an independent root layer.
+    /// Generated replacements and relocated sources remain explicit inputs.
+    pub fn omit_environment(&mut self, environment: &TreeManifest) {
+        self.entries.retain(|destination, source| {
+            let Some(entry) = environment.entries.get(destination) else {
+                return true;
+            };
+            !match (&*source, entry) {
+                (Source::Directory(metadata), TreeEntry::Directory(base)) => metadata == base,
+                (
+                    Source::File {
+                        path,
+                        metadata: MappedMetadata::Normalize(_),
+                    },
+                    TreeEntry::File { .. } | TreeEntry::Hardlink(_),
+                ) => path.as_os_str().as_bytes().strip_prefix(b"/") == Some(destination.as_bytes()),
+                (
+                    Source::Symlink {
+                        target, modified, ..
+                    },
+                    TreeEntry::Symlink {
+                        target: base,
+                        modified: base_modified,
+                    },
+                ) => target == base && modified == base_modified,
+                (
+                    Source::Bytes { data, metadata },
+                    TreeEntry::File {
+                        blob,
+                        metadata: base_metadata,
+                    },
+                ) => metadata == base_metadata && ContentId::of(data) == blob.id,
+                (
+                    Source::Reference { blob, metadata, .. },
+                    TreeEntry::File {
+                        blob: base,
+                        metadata: base_metadata,
+                    },
+                ) => blob == base && metadata == base_metadata,
+                _ => false,
+            }
+        });
+    }
+
     /// Add a directory with the mapping's directory metadata.
     ///
     /// # Errors
@@ -1359,6 +1404,65 @@ mod tests {
         io::Read,
         os::unix::fs::{PermissionsExt, symlink},
     };
+
+    #[test]
+    fn environment_omission_preserves_generated_and_relocated_inputs() -> Result<()> {
+        let metadata = TreeMetadata::COMPILER_DIRECTORY;
+        let file_metadata = TreeMetadata::compiler_file(0o644);
+        let path = |name: &str| TreePath::new(name.as_bytes().to_vec());
+        let mut base = MappedTree::new(metadata);
+        base.add_bytes(
+            path("usr/lib/managed-only")?,
+            b"base".to_vec(),
+            file_metadata,
+        )?;
+        base.add_bytes(
+            path("usr/lib/generated")?,
+            b"original".to_vec(),
+            file_metadata,
+        )?;
+        let base = base.prepare()?;
+        let temp = tempfile::tempdir()?;
+        let physical = temp.path().join("relocated");
+        fs::write(&physical, b"project")?;
+        let mut inputs = MappedTree::new(metadata);
+        inputs.add_file(
+            path("usr/lib/managed-only")?,
+            PathBuf::from("/usr/lib/managed-only"),
+            MappedMetadata::Normalize(file_metadata.modified),
+        )?;
+        inputs.add_bytes(
+            path("usr/lib/generated")?,
+            b"replacement".to_vec(),
+            file_metadata,
+        )?;
+        inputs.add_file(
+            path("project/relocated")?,
+            physical,
+            MappedMetadata::Preserve,
+        )?;
+        inputs.omit_environment(base.manifest());
+        let inputs = inputs.prepare()?;
+        assert!(
+            !inputs
+                .manifest()
+                .entries
+                .contains_key(b"usr/lib/managed-only".as_slice())
+        );
+        assert!(
+            inputs
+                .manifest()
+                .entries
+                .contains_key(b"usr/lib/generated".as_slice())
+        );
+        assert!(
+            inputs
+                .manifest()
+                .entries
+                .contains_key(b"project/relocated".as_slice())
+        );
+        Ok(())
+    }
 
     #[test]
     fn covering_projection_retains_ancestors_and_aliases() -> Result<()> {
