@@ -1134,12 +1134,11 @@ fn ranked_interface_routes<N: Ord + Clone>(
     addresses: impl IntoIterator<Item = (SocketAddr, N, u8)>,
 ) -> RouteSet {
     use std::collections::BTreeSet;
+    let ipv4_only = bind.is_ipv4();
     let mut candidates = addresses
         .into_iter()
         .filter(|(socket, _, _)| {
-            *socket != primary
-                && (bind.is_ipv6() || socket.is_ipv4())
-                && RouteSet::eligible(*socket)
+            *socket != primary && (!ipv4_only || socket.is_ipv4()) && RouteSet::eligible(*socket)
         })
         .collect::<Vec<_>>();
     candidates.sort_unstable_by(|(a, an, ap), (b, bn, bp)| (ap, an, a).cmp(&(bp, bn, b)));
