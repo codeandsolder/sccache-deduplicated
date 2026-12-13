@@ -640,7 +640,7 @@ impl ExecutionProjection {
         additional: &[PathBuf],
         physical_cwd: &Path,
         command: &NativeCommand,
-        expected: &[u8],
+        (query, expected): (gcc::SourceQuery, &[u8]),
         preparation: &super::super::native::NativePreparation,
     ) -> Result<Self> {
         use crate::build_runtime::sandbox::SandboxInvocation;
@@ -662,39 +662,46 @@ impl ExecutionProjection {
                 .chain(&paths.executed_files)
                 .chain(&paths.interpreter_files),
         )?;
-        let mut arguments = Vec::new();
-        for argument in ArgsIter::new(
-            command.arguments.iter().map(OsString::from),
-            (gcc::ARGS, clang::ARGS),
-        )
-        .with_double_dashes()
-        {
-            let argument = argument?;
-            match argument.flag_str() {
-                Some("-c") => arguments.push("-E".into()),
-                Some("-o" | "-fmodule-output") => {}
-                _ => arguments.extend(argument.iter_os_strings()),
+        for &action in query.actions() {
+            let mut arguments = Vec::new();
+            for argument in ArgsIter::new(
+                command.arguments.iter().map(OsString::from),
+                (gcc::ARGS, clang::ARGS),
+            )
+            .with_double_dashes()
+            {
+                let argument = argument?;
+                match argument.flag_str() {
+                    Some("-c") => arguments.push(action.into()),
+                    Some("-o") => {}
+                    _ => arguments.extend(argument.iter_os_strings()),
+                }
+            }
+            if self.kind == CCompilerKind::Clang {
+                arguments = clang::metadata_query_options(arguments)?;
+            }
+            let invocation = SandboxInvocation::new(
+                command.executable.clone().into(),
+                arguments,
+                Path::new(&command.cwd),
+                command
+                    .env_vars
+                    .iter()
+                    .map(|(name, value)| (name.into(), value.into())),
+                0o022,
+            )?
+            .with_argv0(command.argv0.clone())?;
+            let output = super::super::preparation::with_discovery_control(|control| {
+                inputs.projected_discovery(&invocation, control)
+            })
+            .context("projected source frontend query failed")?;
+            if action == "-E" {
+                ensure!(
+                    output.stdout == expected,
+                    "projected preprocessing changed compiler-observed source"
+                );
             }
         }
-        let invocation = SandboxInvocation::new(
-            command.executable.clone().into(),
-            arguments,
-            Path::new(&command.cwd),
-            command
-                .env_vars
-                .iter()
-                .map(|(name, value)| (name.into(), value.into())),
-            0o022,
-        )?
-        .with_argv0(command.argv0.clone())?;
-        let output = super::super::preparation::with_discovery_control(|control| {
-            inputs.projected_discovery(&invocation, control)
-        })
-        .context("projected preprocessing failed")?;
-        ensure!(
-            output.stdout == expected,
-            "projected preprocessing changed compiler-observed source"
-        );
         let after = capture()?;
         ensure!(
             before.id() == after.id(),

@@ -603,7 +603,7 @@ impl CompileGraph {
         let (mut query, inputs) =
             dependency_arguments(arguments, cwd, gcc, clang_sources.as_ref())?;
         graph.inputs.extend(inputs);
-        let ast_reader = !gcc && clang::selected_ast_reader(stages);
+        let ast_reader = !gcc && clang::selected_ast_input(stages) != clang::AstInput::None;
         if ast_reader {
             query.splice(..DEP_PREFIX.len(), AST_DEP_PREFIX.map(OsString::from));
         } else {

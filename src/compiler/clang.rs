@@ -171,22 +171,33 @@ pub(super) fn frontend_options(
     Some(direct)
 }
 
-/// Recognize a typed explicit AST input, not a raw filename or macro
-/// replacement that happens to resemble an option.
+/// The actual AST input selected by a Clang driver. PCH is distinct
+/// because textual preprocessing re-includes its original header rather
+/// than reading the serialized frontend state.
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
-pub(super) fn explicit_ast_input(arg: &super::args::Argument<gcc::ArgData>) -> bool {
-    arg.flag_str() == Some("-include-pch")
-        || matches!(arg.get_data(), Some(ExtraHashFileClangModuleFile(_)))
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum AstInput {
+    None,
+    Module,
+    Pch,
 }
 
-/// The actual reader selected by a Clang driver action. A forced textual
-/// include can select an adjacent PCH; only the real driver can determine
-/// that selection, and a launcher can introduce either kind of AST input.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+fn ast_input(arg: &super::args::Argument<gcc::ArgData>) -> AstInput {
+    if arg.flag_str() == Some("-include-pch") {
+        AstInput::Pch
+    } else if matches!(arg.get_data(), Some(ExtraHashFileClangModuleFile(_))) {
+        AstInput::Module
+    } else {
+        AstInput::None
+    }
+}
+
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum AstReaderSelection {
     Preprocessor,
-    Explicit,
+    Explicit(AstInput),
     Driver,
 }
 
@@ -194,10 +205,12 @@ pub(super) enum AstReaderSelection {
 pub(super) fn ast_reader_selection(args: &ParsedArguments) -> AstReaderSelection {
     use AstReaderSelection::{Driver, Explicit, Preprocessor};
     if args.compilation_flag != "-c"
-        || !matches!(
-            args.language,
-            Language::C | Language::Cxx | Language::ObjectiveC | Language::ObjectiveCxx
-        )
+        || !(args.language.is_c_like_header()
+            || matches!(
+                args.language,
+                Language::C | Language::Cxx | Language::ObjectiveC | Language::ObjectiveCxx
+                    | Language::CxxModule
+            ))
         // Avoid allocating an option inventory for ordinary compilations.
         || !args.preprocessor_args.iter().chain(&args.common_args).any(|arg| {
             arg == "-include-pch" || arg == "-include"
@@ -209,31 +222,82 @@ pub(super) fn ast_reader_selection(args: &ParsedArguments) -> AstReaderSelection
     let Some(options) = frontend_options(args) else {
         return Preprocessor;
     };
-    if options.iter().any(|arg| {
-        matches!(
-            arg.flag_str(),
-            Some("-emit-pch" | "-verify-pch" | "-fmodule-output")
-        )
-    }) {
-        Preprocessor
-    } else if options.iter().any(explicit_ast_input) {
-        Explicit
+    if options
+        .iter()
+        .any(|arg| arg.flag_str() == Some("-verify-pch"))
+    {
+        return Preprocessor;
+    }
+    let input = options
+        .iter()
+        .map(ast_input)
+        .max()
+        .unwrap_or(AstInput::None);
+    if input == AstInput::Pch {
+        Explicit(input)
     } else if options.iter().any(|arg| arg.flag_str() == Some("-include")) {
+        // A forced textual include can select an adjacent PCH. The real
+        // driver determines that even if a named module is also present.
         Driver
+    } else if input == AstInput::Module {
+        Explicit(input)
     } else {
         Preprocessor
     }
 }
 
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
-pub(super) fn selected_ast_reader(stages: &[super::driver_plan::DriverCommand]) -> bool {
+pub(super) fn selected_ast_input(stages: &[super::driver_plan::DriverCommand]) -> AstInput {
     use super::args::ArgsIter;
-    stages.iter().any(|(_, args)| {
-        args.first().is_some_and(|arg| arg == "-cc1")
-            && ArgsIter::new(args.iter().cloned(), (gcc::ARGS, ARGS))
-                .with_double_dashes()
-                .any(|arg| arg.is_ok_and(|arg| explicit_ast_input(&arg)))
-    })
+    stages
+        .iter()
+        .filter(|(_, args)| args.first().is_some_and(|arg| arg == "-cc1"))
+        .flat_map(|(_, args)| {
+            ArgsIter::new(args.iter().cloned(), (gcc::ARGS, ARGS)).with_double_dashes()
+        })
+        .filter_map(std::result::Result::ok)
+        .map(|arg| ast_input(&arg))
+        .max()
+        .unwrap_or(AstInput::None)
+}
+
+/// Remove only producer destinations and explicit writer actions from
+/// metadata-only queries. Forwarded frontend options have their own
+/// operand grammar; a literal filename must not be mistaken for an action.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) fn metadata_query_options(arguments: Vec<OsString>) -> Result<Vec<OsString>> {
+    use super::args::{ArgsIter, Argument};
+
+    fn writer_option(arg: &Argument<gcc::ArgData>) -> bool {
+        matches!(arg.get_data(), Some(ClangModuleOutput(_) | ModuleOnlyFlag))
+            || arg.flag_str() == Some("-emit-pch")
+    }
+    fn flush(result: &mut Vec<OsString>, forwarded: &mut Vec<OsString>) -> Result<()> {
+        for arg in ArgsIter::new(std::mem::take(forwarded).into_iter(), (gcc::ARGS, ARGS)) {
+            let arg = arg?;
+            if !writer_option(&arg) {
+                for token in arg.iter_os_strings() {
+                    result.extend(["-Xclang".into(), token]);
+                }
+            }
+        }
+        Ok(())
+    }
+    let mut result = Vec::new();
+    let mut forwarded = Vec::new();
+    for arg in ArgsIter::new(arguments.into_iter(), (gcc::ARGS, ARGS)).with_double_dashes() {
+        let arg = arg?;
+        if let Some(XClang(value)) = arg.get_data() {
+            forwarded.push(value.clone());
+        } else {
+            flush(&mut result, &mut forwarded)?;
+            if !writer_option(&arg) {
+                result.extend(arg.iter_os_strings());
+            }
+        }
+    }
+    flush(&mut result, &mut forwarded)?;
+    Ok(result)
 }
 
 /// Clang normally copies the raw driver argv into its command-line and DWARF
