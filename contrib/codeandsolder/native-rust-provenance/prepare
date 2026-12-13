@@ -5,7 +5,6 @@ set -euo pipefail
 here=$(cd -- "$(dirname -- "$0")" && pwd -P)
 repo=$(cd -- "$here/../../.." && pwd -P)
 channel=$1
-[[ "$channel" == "$("$repo/scripts/repository-rust-toolchain" "$here")" ]]
 [[ "$channel" == "$("$repo/scripts/repository-rust-toolchain")" ]]
 rustup component add --toolchain "$channel" rustc-dev
 rustc=$(rustup which --toolchain "$channel" rustc)

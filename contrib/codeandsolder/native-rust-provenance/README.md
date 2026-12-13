@@ -38,7 +38,9 @@ source-only edits are rehashed for the result identity, not for the external
 guard. Warm early artifacts wait for completed proof. Unqualified stock
 compilers continue using the complete-action guard.
 
-Build with the pinned toolchain's rustc-dev component through managed Cargo.
+The companion inherits the repository's canonical Rust nightly, with no
+independent compiler pin. Build with that exact toolchain's rustc-dev
+component through managed Cargo (the prepare script installs the component).
 Install the companion next to the stock rustc executable in its matching
 sysroot. The relative ELF runpath selects that toolchain's own libraries.
 Do not replace stock rustc.
