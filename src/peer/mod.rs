@@ -311,7 +311,7 @@ unsafe fn run(command: Command) -> Result<i32> {
             source,
             (max_entries, max_expanded_bytes, max_tar_bytes),
             Duration::from_secs(decoder_timeout_secs),
-            manifest_output,
+            manifest_output.as_deref(),
         ),
         #[cfg(target_os = "linux")]
         Command::NativeSyncSystem {
@@ -511,7 +511,7 @@ fn import_rust_package(
     source: sccache::build_runtime::PackageSource,
     (max_entries, max_expanded_bytes, max_tar_bytes): (usize, u64, u64),
     decoder_timeout: Duration,
-    manifest_output: Option<PathBuf>,
+    manifest_output: Option<&Path>,
 ) -> Result<i32> {
     use sccache::build_runtime::{ArchiveLength, NativeStore, PackagePolicy};
     let mut policy = PackagePolicy::normalized_archive(
@@ -546,7 +546,7 @@ fn import_rust_package(
     };
     let before = store.stats()?;
     let manifest = store.publish_rust_installer(&package, policy.directory)?;
-    write_package_manifest(manifest_output.as_deref(), &manifest)?;
+    write_package_manifest(manifest_output, &manifest)?;
     let after = store.stats()?;
     anyhow::ensure!(
         before.logical_bytes == after.logical_bytes && before.blobs == after.blobs,
