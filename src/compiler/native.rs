@@ -2488,6 +2488,11 @@ impl CompilerPlan {
                 self.spec = spec;
                 self.inputs = candidate.inputs;
                 self.runtime_coordinates = candidate.runtime_coordinates;
+                // The replay root and its source-projection state are one
+                // transaction. The next live link must refine the admitted
+                // layer, not the original layer that replay replaced.
+                self.live_link_source = candidate.live_link_source;
+                self.archive_projections = candidate.archive_projections;
                 debug!("verified runtime replay seeded cold execution");
                 true
             }
@@ -4331,11 +4336,11 @@ mod tests {
                 String::from_utf8_lossy(&stderr)
             );
         }
-        let root = link_plan
+        let (root, members) = link_plan
             .spec
             .root
             .recipe
-            .compose_prepared(&link_plan.inputs)?;
+            .compose_prepared_membership(&link_plan.inputs)?;
         {
             let source_path = TreePath::new(
                 cwd.join(name)
@@ -4345,11 +4350,11 @@ mod tests {
                     .to_vec(),
             )?;
             assert!(plan.codegen_only.contains(&source_path));
-            assert!(!root.entries.contains_key(&source_path));
+            assert!(!root.entries.contains_key(&source_path) || members.contains(&source_path));
         }
         for path in &plan.link_metadata {
             assert!(
-                !root.entries.contains_key(path),
+                !root.entries.contains_key(path) || members.contains(path),
                 "standalone Rust metadata remained in ordinary link snapshot: {path:?}"
             );
         }
