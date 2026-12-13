@@ -4869,7 +4869,7 @@ fn cargo_leased_intermediates_recreate_target(
             .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
             .env("RUSTC_WRAPPER", executable::sccache())
             .env("CARGO_TARGET_DIR", workspace.join("target"))
-            .env("TMPDIR", data_root);
+            .env("TMPDIR", root);
         // CI installs the pinned toolchain using rustup. Preserve only the
         // toolchain discovery environment, never its compiler-cache socket.
         configure_cargo_fixture_command(&mut command, root)?;
@@ -4915,7 +4915,7 @@ fn cargo_leased_intermediates_recreate_target(
         |stats: &sccache::server::ServerStats| stats.dist_compiles.values().sum::<usize>();
     assert!(executed(&stats) >= executed(&before) + 2);
     assert!(stats.cache_hits.all() >= before.cache_hits.all() + 2);
-    verify_expired_cargo_leases(data_root)?;
+    verify_expired_cargo_leases(root)?;
     Ok(())
 }
 
@@ -4931,7 +4931,7 @@ fn cargo_fresh_producer_chain_reuses_verified_outputs() -> Result<()> {
             .prefix("native-fresh-chain-")
             .tempdir_in(parent)?;
         let data_root = temp.path().canonicalize()?;
-        // Control sockets and executable launcher scripts are independent
+        // Control sockets, FUSE mountpoints and executable launchers are independent
         // of the filesystem under test, including noexec tmpfs mounts.
         let control = tempfile::Builder::new()
             .prefix("native-fresh-control-")
