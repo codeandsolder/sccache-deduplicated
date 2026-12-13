@@ -1184,22 +1184,7 @@ impl NativeCompilerClient {
             .lock()
             .map_err(|_| anyhow::anyhow!("resolved link plan poisoned"))?
             .take();
-        let key = resolved.as_ref().map_or(Ok(key), |plan| {
-            let request = plan.spec.action_request()?;
-            let fingerprint = request.action_fingerprint()?;
-            let verified_key = fingerprint.key()?;
-            if verified_key != key {
-                crate::server::activity::observe_action_fingerprint(&fingerprint, verified_key);
-            }
-            record_native_argument_evidence(plan, verified_key);
-            let key = verified_key;
-            debug!(
-                "Verified native action {key:?}: result={:?}; command={:?}; scratch={:?}; outputs={:?}; root={:?}",
-                fingerprint.components, plan.spec.command.input_components()?,
-                plan.spec.scratch, plan.spec.outputs, plan.spec.root.id
-            );
-            Ok::<_, anyhow::Error>(key)
-        })?;
+        let key = verified_action_key(key, resolved.as_ref())?;
         if split_link && result.output.status.success() {
             // Live discovery can add or withdraw companions. Rejoin only
             // those in the final approved delivery contract, including hits.
@@ -1220,6 +1205,28 @@ impl NativeCompilerClient {
         .await?;
         Ok((result, key))
     }
+}
+
+fn verified_action_key(
+    key: crate::build_runtime::ActionKey,
+    resolved: Option<&CompilerPlan>,
+) -> Result<crate::build_runtime::ActionKey> {
+    resolved.map_or(Ok(key), |plan| {
+        let request = plan.spec.action_request()?;
+        let fingerprint = request.action_fingerprint()?;
+        let verified_key = fingerprint.key()?;
+        if verified_key != key {
+            crate::server::activity::observe_action_fingerprint(&fingerprint, verified_key);
+        }
+        record_native_argument_evidence(plan, verified_key);
+        let key = verified_key;
+        debug!(
+            "Verified native action {key:?}: result={:?}; command={:?}; scratch={:?}; outputs={:?}; root={:?}",
+            fingerprint.components, plan.spec.command.input_components()?,
+            plan.spec.scratch, plan.spec.outputs, plan.spec.root.id
+        );
+        Ok::<_, anyhow::Error>(key)
+    })
 }
 
 fn record_native_command(plan: &CompilerPlan) -> Result<crate::build_runtime::ActionKey> {
@@ -2708,6 +2715,10 @@ impl CompilerPlan {
         self.spec.validate()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "construct the complete immutable compiler plan from one qualified input snapshot"
+    )]
     fn prepare(
         command: crate::compiler::NativeCommand,
         cwd: &Path,
@@ -3968,6 +3979,10 @@ mod tests {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "fixture owns one observed execution transaction, including incremental state and its paired continuation callbacks"
+    )]
     fn execute_observed_fixture(
         plan: &CompilerPlan,
         store: &NativeStore,

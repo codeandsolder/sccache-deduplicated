@@ -163,7 +163,7 @@ pub(super) struct LinkSourceUpdate {
 }
 
 impl LiveSource {
-    pub(super) fn new(
+    pub(super) const fn new(
         source: PreparedTree,
         metadata: BTreeSet<TreePath>,
         archives: BTreeSet<TreePath>,
@@ -278,7 +278,7 @@ impl LiveSource {
         // compare the actual source inode provenance before changing bytes.
         let independent_inodes = trees
             .iter()
-            .flat_map(|tree| tree.hardlink_sources())
+            .flat_map(PreparedTree::hardlink_sources)
             .filter(|(path, _)| !selected.contains(*path))
             .map(|(_, version)| version.inode_identity())
             .collect::<BTreeSet<_>>();
@@ -717,6 +717,41 @@ mod tests {
         Ok(())
     }
 
+    fn verify_discarded_projection(
+        live: &LiveSource,
+        archives: &BTreeSet<TreePath>,
+        provenance: &BTreeMap<TreePath, ArchiveInputProjection>,
+        archive: &TreePath,
+    ) -> Result<()> {
+        // A projected input that disappears from the final link graph
+        // must not survive merely because a discarded attempt selected it.
+        let mut discarded = live.clone();
+        let unused = discarded
+            .finish_attempt(&BTreeSet::new(), &BTreeSet::new(), provenance)?
+            .context("discarded projection was not removed")?;
+        assert!(unused.exact.manifest().entries.is_empty());
+        assert!(unused.projected.manifest().entries.is_empty());
+        assert!(unused.provenance.is_empty());
+        let mut independently_used = live.clone();
+        let exact = independently_used
+            .finish_attempt(&BTreeSet::new(), archives, provenance)?
+            .context("independent observation was not restored")?;
+        assert!(
+            matches!(exact.exact.manifest().entries[archive], TreeEntry::File { blob: id, .. } if id == blob(b"original"))
+        );
+        assert!(exact.provenance.is_empty());
+        let mut discovered = live.clone();
+        let exact = discovered
+            .restore_independent(&tree(&["lib.rlib"], None)?, provenance)?
+            .context("independently discovered original was not restored")?;
+        assert!(
+            matches!(exact.exact.manifest().entries[archive], TreeEntry::File { blob: id, .. } if id == blob(b"original"))
+        );
+        assert!(exact.provenance.is_empty());
+
+        Ok(())
+    }
+
     #[test]
     fn live_projection_keeps_exact_inputs_for_new_opaque_consumer() -> Result<()> {
         let session = Ticket([7; 32]);
@@ -773,31 +808,7 @@ mod tests {
                 Ok(BTreeMap::new())
             })?;
         assert_eq!(again.projected.id(), projected.id());
-        // A projected input that disappears from the final link graph
-        // must not survive merely because a discarded attempt selected it.
-        let mut discarded = live.clone();
-        let unused = discarded
-            .finish_attempt(&BTreeSet::new(), &BTreeSet::new(), &provenance)?
-            .context("discarded projection was not removed")?;
-        assert!(unused.exact.manifest().entries.is_empty());
-        assert!(unused.projected.manifest().entries.is_empty());
-        assert!(unused.provenance.is_empty());
-        let mut independently_used = live.clone();
-        let exact = independently_used
-            .finish_attempt(&BTreeSet::new(), &archives, &provenance)?
-            .context("independent observation was not restored")?;
-        assert!(
-            matches!(exact.exact.manifest().entries[&archive], TreeEntry::File { blob: id, .. } if id == blob(b"original"))
-        );
-        assert!(exact.provenance.is_empty());
-        let mut discovered = live.clone();
-        let exact = discovered
-            .restore_independent(&tree(&["lib.rlib"], None)?, &provenance)?
-            .context("independently discovered original was not restored")?;
-        assert!(
-            matches!(exact.exact.manifest().entries[&archive], TreeEntry::File { blob: id, .. } if id == blob(b"original"))
-        );
-        assert!(exact.provenance.is_empty());
+        verify_discarded_projection(&live, &archives, &provenance, &archive)?;
 
         // The approved representation survives replay, but the earlier
         // receipt is not itself authority to project a new archive.

@@ -4825,7 +4825,7 @@ fn live_link_refinement_is_only_allowed_for_observed_runtime_layers() -> Result<
         source: None,
         destination: None,
     };
-    previous.recipe.layers.push(layer.clone());
+    previous.recipe.layers.push(layer);
     let command = CommandSpec {
         argv0: None,
         executable: BuildPath::new(b"/cc".to_vec())?,

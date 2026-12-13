@@ -1545,6 +1545,41 @@ impl ReplayEvidence {
     }
 }
 
+/// Refine the next attempt only after the current receipt is fully verified.
+fn refine_verified_attempt(
+    plan: &mut CompilerPlan,
+    root: &TreeManifest,
+    mut used_content: BTreeSet<BuildPath>,
+    used_metadata: BTreeSet<BuildPath>,
+    used_topology: BTreeSet<BuildPath>,
+    retained_links: Option<BTreeSet<TreePath>>,
+) -> Result<bool> {
+    // Metadata observations require the actual file attributes on the
+    // next attempt, not a zero-size directory membership marker.
+    used_content.extend(used_metadata);
+    if let Some(prior) = &retained_links {
+        for path in prior {
+            used_content.insert(BuildPath::new([b"/", path.as_bytes()].concat())?);
+        }
+    }
+    if plan.live_link_source.is_some() {
+        let mut actual = plan.runtime_link_required.clone();
+        if let Some(prior) = retained_links {
+            actual.extend(prior);
+        }
+        let observed = used_content
+            .iter()
+            .chain(&used_topology)
+            .filter(|path| path.as_bytes() != b"/")
+            .map(|path| TreePath::new(path.as_bytes()[1..].to_vec()))
+            .collect::<Result<BTreeSet<_>>>()?;
+        if plan.finish_live_link_source(&actual, &observed)? {
+            return Ok(true);
+        }
+    }
+    refine(plan, root, used_content, used_topology)
+}
+
 fn resolve_attempt(
     plan: &mut CompilerPlan,
     native: Option<&NativePreparation>,
@@ -1631,35 +1666,20 @@ fn resolve_attempt(
             );
             return Ok(scope.unverified(DependencyDecision::RetryCold));
         }
-        let mut used_content = std::mem::take(&mut capture.used_content);
+        let used_content = std::mem::take(&mut capture.used_content);
         let used_metadata = std::mem::take(&mut capture.used_metadata);
         let used_topology = std::mem::take(&mut capture.used_topology);
         drop(capture);
-        // Metadata observations require the actual file attributes on the
-        // next attempt, not a zero-size directory membership marker.
-        used_content.extend(used_metadata);
-        if let Some(prior) = retained {
-            for path in &prior.link_required {
-                used_content.insert(BuildPath::new([b"/", path.as_bytes()].concat())?);
-            }
-        }
-        if scope == ValidationScope::Complete && plan.live_link_source.is_some() {
-            let mut actual = plan.runtime_link_required.clone();
-            if let Some(prior) = retained {
-                actual.extend(prior.link_required.iter().cloned());
-            }
-            let observed = used_content
-                .iter()
-                .chain(&used_topology)
-                .filter(|path| path.as_bytes() != b"/")
-                .map(|path| TreePath::new(path.as_bytes()[1..].to_vec()))
-                .collect::<Result<BTreeSet<_>>>()?;
-            if plan.finish_live_link_source(&actual, &observed)? {
-                return Ok(DependencyDecision::Retry);
-            }
-        }
+        let retained_links = retained.map(|prior| prior.link_required.clone());
         if scope == ValidationScope::Complete
-            && refine(plan, &evidence_root, used_content, used_topology)?
+            && refine_verified_attempt(
+                plan,
+                &evidence_root,
+                used_content,
+                used_metadata,
+                used_topology,
+                retained_links,
+            )?
         {
             return Ok(DependencyDecision::Retry);
         }
