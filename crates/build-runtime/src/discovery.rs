@@ -1704,7 +1704,13 @@ impl<'a> Tracees<'a> {
         arguments: [u64; 6],
     ) {
         observations.descriptor_origins.syscall(number, arguments);
-        if observations.mode == DiscoveryMode::NormalizeAndWitness {
+        if observations.mode == DiscoveryMode::NormalizeAndWitness
+            && observations
+                .paths
+                .probe_witness
+                .as_ref()
+                .is_some_and(ProbeWitness::viable)
+        {
             observations.output_syscall_entry(pid, number, arguments);
         }
         if let Some(operation) = Operation::decode(number, arguments) {
@@ -2260,15 +2266,6 @@ impl Observations<'_> {
     }
 
     fn output_syscall_entry(&mut self, pid: Pid, number: u64, arguments: [u64; 6]) {
-        const MAX_OUTPUT: usize = sccache_binary_codec::MAX_METADATA_BYTES as usize;
-        if !self
-            .paths
-            .probe_witness
-            .as_ref()
-            .is_some_and(ProbeWitness::viable)
-        {
-            return;
-        }
         let Ok(number) = libc::c_long::try_from(number) else {
             return;
         };
@@ -2343,8 +2340,9 @@ impl Observations<'_> {
         if number == libc::SYS_write {
             let count = usize::try_from(arguments[2]).ok();
             let size = self.paths.output_writes.get(&path).map_or(0, Vec::len);
-            let Some(count) = count.filter(|count| size.saturating_add(*count) <= MAX_OUTPUT)
-            else {
+            let Some(count) = count.filter(|count| {
+                size.saturating_add(*count) as u64 <= sccache_binary_codec::MAX_METADATA_BYTES
+            }) else {
                 self.invalidate_witness();
                 return;
             };

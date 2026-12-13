@@ -20,7 +20,7 @@ use std::{
 // Observations share the ordinary CAS metadata capacity. Account for
 // the in-memory lookup index during capture, not a second arbitrary limit
 // on path count or a particular kind of compiler query.
-const LOOKUP_MEMORY_LIMIT: usize = sccache_binary_codec::MAX_METADATA_BYTES as usize;
+const LOOKUP_MEMORY_LIMIT: u64 = sccache_binary_codec::MAX_METADATA_BYTES;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Stamp {
@@ -330,7 +330,7 @@ impl ProbeWitness {
         let memory = self.lookup_memory.saturating_add(
             std::mem::size_of::<(OsString, Lookup)>() + path.as_os_str().as_encoded_bytes().len(),
         );
-        if memory > LOOKUP_MEMORY_LIMIT {
+        if memory as u64 > LOOKUP_MEMORY_LIMIT {
             self.invalidate();
             return;
         }
