@@ -451,7 +451,7 @@ impl IntoArg for () {
 
 /// A bare operand or a first-equals-delimited assignment. The enclosing
 /// flag determines the meaning of the key and whether the value is a path.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArgAssignment<T> {
     pub key: String,
     pub value: Option<T>,
