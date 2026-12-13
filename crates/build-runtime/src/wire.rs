@@ -523,7 +523,11 @@ impl ActionRequest {
                     .insert(
                         "native/runtime-dependencies".into(),
                         ContentId(typed_digest(
-                            b"native-runtime-dependencies-v2\0",
+                            if self.runtime_dependencies.observes() {
+                                b"native-runtime-discovery-v3\0"
+                            } else {
+                                b"native-runtime-dependencies-v2\0"
+                            },
                             &self.runtime_dependencies
                         )?)
                     )

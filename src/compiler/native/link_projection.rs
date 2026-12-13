@@ -7,7 +7,7 @@ use super::{
 use crate::build_runtime::{
     OwnerProjection, ReferenceBlobProvider, ReferenceReplacement, wire::MAX_SOURCE_BATCH,
 };
-use crate::build_runtime::{TreeId, provenance::ArchiveInputProjection};
+use crate::build_runtime::{provenance::ArchiveInputProjection, wire::RuntimeSeed};
 use anyhow::{Context, Result, ensure};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -140,20 +140,26 @@ pub(super) fn eligible_source_paths(
     selected
 }
 
-/// One replaceable, root-relative layer of the original split-link source
-/// snapshot. No independently declared file is part of this layer. The
+/// Replaceable exact and projected layers of the original split-link source
+/// snapshot. No independently declared file is part of these layers. The
 /// exact source and its leases survive every projected attempt.
 #[derive(Clone)]
 pub(super) struct LiveSource {
     source: PreparedTree,
-    pub(super) current: Option<TreeId>,
     metadata: BTreeSet<TreePath>,
     archives: BTreeSet<TreePath>,
     roles: ArchiveRoles,
     metadata_projection: bool,
     required: BTreeSet<TreePath>,
+    exact_required: BTreeSet<TreePath>,
     attempted: BTreeSet<TreePath>,
     replacements: BTreeMap<TreePath, ReferenceReplacement>,
+}
+
+pub(super) struct LinkSourceUpdate {
+    pub exact: PreparedTree,
+    pub projected: PreparedTree,
+    pub provenance: BTreeMap<TreePath, ArchiveInputProjection>,
 }
 
 impl LiveSource {
@@ -163,16 +169,31 @@ impl LiveSource {
         archives: BTreeSet<TreePath>,
     ) -> Self {
         Self {
-            current: None,
             source,
             roles: ArchiveRoles::new(!archives.is_empty()),
             metadata_projection: !metadata.is_empty(),
             metadata,
             archives,
             required: BTreeSet::new(),
+            exact_required: BTreeSet::new(),
             attempted: BTreeSet::new(),
             replacements: BTreeMap::new(),
         }
+    }
+
+    /// Reuse the approved representation choice, but never trust a prior
+    /// receipt to authorize projection. Current linker roles must still prove
+    /// eligibility. Exact inputs may have independent runtime consumers that
+    /// were not part of the recorded final linker argv.
+    pub(super) fn constrain_replay(&mut self, seed: &RuntimeSeed) {
+        self.exact_required.extend(
+            self.archives
+                .intersection(&seed.content)
+                .filter(|path| !seed.archive_projections.contains(*path))
+                .cloned(),
+        );
+        self.required
+            .extend(self.metadata.intersection(&seed.content).cloned());
     }
 
     pub(super) const fn request(&self) -> link_inputs::ProjectionRequest {
@@ -190,7 +211,7 @@ impl LiveSource {
         captured: &mut link_inputs::CapturedInputs,
         others: &[&PreparedTree],
         native: Option<&NativePreparation>,
-    ) -> Result<(PreparedTree, BTreeMap<TreePath, ArchiveInputProjection>)> {
+    ) -> Result<LinkSourceUpdate> {
         self.observe_with(
             &mut captured.trees,
             (
@@ -211,7 +232,7 @@ impl LiveSource {
             &PreparedTree,
             &BTreeSet<TreePath>,
         ) -> Result<BTreeMap<TreePath, ReferenceReplacement>>,
-    ) -> Result<(PreparedTree, BTreeMap<TreePath, ArchiveInputProjection>)> {
+    ) -> Result<LinkSourceUpdate> {
         self.metadata_projection &= metadata;
         self.roles.observe(trees, archives);
         self.required.extend(
@@ -222,10 +243,18 @@ impl LiveSource {
         let mut selected = self
             .roles
             .selected_from(&self.archives, &self.source, others);
+        selected.retain(|path| !self.exact_required.contains(path) && self.required.contains(path));
         for tree in &*trees {
             exclude_partial_inode_groups(tree.manifest(), &mut selected);
         }
         exclude_partial_inode_groups(self.source.manifest(), &mut selected);
+        self.exact_required.extend(
+            self.roles
+                .selected
+                .intersection(&self.archives)
+                .filter(|path| self.required.contains(*path) && !selected.contains(*path))
+                .cloned(),
+        );
         let missing = selected
             .difference(&self.attempted)
             .cloned()
@@ -238,18 +267,6 @@ impl LiveSource {
             .filter(|(path, _)| selected.contains(*path))
             .map(|(path, replacement)| (path.clone(), replacement.clone()))
             .collect::<BTreeMap<_, _>>();
-        let provenance = replacements
-            .iter()
-            .map(|(path, replacement)| {
-                (
-                    path.clone(),
-                    ArchiveInputProjection {
-                        original: replacement.original,
-                        projected: replacement.projected,
-                    },
-                )
-            })
-            .collect();
         // Captured packages refer to exact caller bytes; validate them before
         // suppressing duplicate entries already supplied by the projected
         // source. Unrelated paths and original bytes remain authoritative.
@@ -299,6 +316,77 @@ impl LiveSource {
                 )?;
             }
         }
+        self.materialize(replacements)
+    }
+
+    /// New independently captured inode classes must remain exact, including
+    /// aliases discovered by the runtime observer rather than the linker.
+    pub(super) fn restore_independent(
+        &mut self,
+        tree: &PreparedTree,
+        previous: &BTreeMap<TreePath, ArchiveInputProjection>,
+    ) -> Result<Option<LinkSourceUpdate>> {
+        let paths = previous.keys().cloned().collect();
+        let selected = eligible_source_paths(&self.source, &paths, &[tree]);
+        self.restore_removed(&paths, &selected)
+    }
+
+    fn restore_removed(
+        &mut self,
+        previous: &BTreeSet<TreePath>,
+        selected: &BTreeSet<TreePath>,
+    ) -> Result<Option<LinkSourceUpdate>> {
+        if previous == selected {
+            return Ok(None);
+        }
+        self.exact_required
+            .extend(previous.difference(selected).cloned());
+        let replacements = self
+            .replacements
+            .iter()
+            .filter(|(path, _)| selected.contains(*path))
+            .map(|(path, replacement)| (path.clone(), replacement.clone()))
+            .collect();
+        self.materialize(replacements).map(Some)
+    }
+
+    /// A discarded attempt cannot qualify a projected archive for a later
+    /// attempt. If its linker no longer uses the archive, retain original
+    /// bytes for any independent observation or drop the unused projection.
+    pub(super) fn finish_attempt(
+        &mut self,
+        actual: &BTreeSet<TreePath>,
+        observed: &BTreeSet<TreePath>,
+        previous: &BTreeMap<TreePath, ArchiveInputProjection>,
+    ) -> Result<Option<LinkSourceUpdate>> {
+        let paths: BTreeSet<_> = previous.keys().cloned().collect();
+        let mut selected = paths.intersection(actual).cloned().collect();
+        exclude_partial_inode_groups(self.source.manifest(), &mut selected);
+        if paths == selected {
+            return Ok(None);
+        }
+        self.required.retain(|path| {
+            !paths.contains(path) || actual.contains(path) || observed.contains(path)
+        });
+        self.restore_removed(&paths, &selected)
+    }
+
+    fn materialize(
+        &self,
+        replacements: BTreeMap<TreePath, ReferenceReplacement>,
+    ) -> Result<LinkSourceUpdate> {
+        let provenance = replacements
+            .iter()
+            .map(|(path, replacement)| {
+                (
+                    path.clone(),
+                    ArchiveInputProjection {
+                        original: replacement.original,
+                        projected: replacement.projected,
+                    },
+                )
+            })
+            .collect();
         let mut kept = self
             .source
             .manifest()
@@ -311,8 +399,7 @@ impl LiveSource {
             })
             .cloned()
             .collect::<BTreeSet<_>>();
-        // Keep all aliases together if a metadata path is also an exact
-        // input elsewhere in its inode group.
+        // Keep exact inode groups intact when any member is needed.
         for (path, entry) in &self.source.manifest().entries {
             if let TreeEntry::Hardlink(target) = entry
                 && (kept.contains(path) || kept.contains(target))
@@ -321,8 +408,6 @@ impl LiveSource {
                 kept.insert(target.clone());
             }
         }
-        // A canonical target can precede a later retained alias. Close the
-        // whole class rather than leaving earlier aliases out.
         for (path, entry) in &self.source.manifest().entries {
             if let TreeEntry::Hardlink(target) = entry
                 && kept.contains(target)
@@ -330,11 +415,19 @@ impl LiveSource {
                 kept.insert(path.clone());
             }
         }
-        let tree = self
+        let exact = self.source.select_paths(
+            kept.into_iter()
+                .filter(|path| !replacements.contains_key(path)),
+        )?;
+        let projected = self
             .source
-            .select_paths(kept)?
+            .select_paths(replacements.keys().cloned())?
             .replace_file_references(replacements)?;
-        Ok((tree, provenance))
+        Ok(LinkSourceUpdate {
+            exact,
+            projected,
+            provenance,
+        })
     }
 }
 
@@ -609,7 +702,7 @@ mod tests {
             archives.clone(),
         );
         let mut capture = [tree(&[], None)?, tree(&["lib.rlib", "libnative.a"], None)?];
-        let (projected, provenance) = live.observe_with(
+        let update = live.observe_with(
             &mut capture,
             (true, Some(&archives)),
             &[],
@@ -626,6 +719,12 @@ mod tests {
                 )
             },
         )?;
+        let LinkSourceUpdate {
+            exact,
+            projected,
+            provenance,
+        } = update;
+        assert!(!exact.manifest().entries.contains_key(&archive));
         assert_eq!(provenance[&archive].original, blob(b"original"));
         assert_eq!(provenance[&archive].projected, blob(b"projected"));
         assert!(
@@ -640,20 +739,20 @@ mod tests {
                 .contains_key(&path("libnative.a")?)
         );
         let mut capture = [tree(&[], None)?, tree(&["lib.rlib"], None)?];
-        let (again, _) =
+        let again =
             live.observe_with(&mut capture, (true, Some(&archives)), &[], |_, missing| {
                 assert!(missing.is_empty());
                 Ok(BTreeMap::new())
             })?;
-        assert_eq!(again.id(), projected.id());
+        assert_eq!(again.projected.id(), projected.id());
         let mut opaque = [tree(&[], None)?, tree(&["lib.rlib", "lib.rmeta"], None)?];
-        let (exact, provenance) =
-            live.observe_with(&mut opaque, (false, None), &[], |_, missing| {
-                assert!(missing.is_empty());
-                Ok(BTreeMap::new())
-            })?;
-        assert_eq!(exact.id(), source.id());
-        assert!(provenance.is_empty());
+        let restored = live.observe_with(&mut opaque, (false, None), &[], |_, missing| {
+            assert!(missing.is_empty());
+            Ok(BTreeMap::new())
+        })?;
+        assert_eq!(restored.exact.id(), source.id());
+        assert!(restored.provenance.is_empty());
+        assert!(restored.projected.manifest().entries.is_empty());
         assert!(opaque[1].manifest().entries.contains_key(&archive));
         assert!(opaque[1].manifest().entries.contains_key(&metadata));
         Ok(())

@@ -2225,11 +2225,13 @@ impl CompilerPlan {
         let Some(source) = self.live_link_source.as_mut() else {
             return Ok(());
         };
-        let mut recipe = self.spec.root.recipe.clone();
-        let active = recipe
+        let active = self
+            .spec
+            .root
+            .recipe
             .layers
             .iter()
-            .filter(|layer| Some(layer.tree) != source.current && !layer.kind.is_membership())
+            .filter(|layer| !layer.kind.is_link_source() && !layer.kind.is_membership())
             .map(|layer| layer.tree)
             .collect::<BTreeSet<_>>();
         let others = self
@@ -2237,39 +2239,74 @@ impl CompilerPlan {
             .iter()
             .filter(|tree| active.contains(&tree.id()))
             .collect::<Vec<_>>();
-        let (tree, provenance) = source.observe(captured, &others, native)?;
-        let next = (!tree.manifest().entries.is_empty()).then_some(tree.id());
-        if next != source.current {
-            if let Some(previous) = source.current {
-                let index = recipe
-                    .layers
-                    .iter()
-                    .position(|layer| {
-                        layer.kind == TreeLayerKind::RuntimeContent && layer.tree == previous
-                    })
-                    .context("missing live source layer")?;
-                if let Some(next) = next {
-                    recipe.layers[index].tree = next;
-                } else {
-                    recipe.layers.remove(index);
-                }
-            } else if let Some(next) = next {
-                recipe.layers.push(TreeLayer {
-                    tree: next,
-                    kind: TreeLayerKind::RuntimeContent,
-                    source: None,
-                    destination: None,
-                });
+        let update = source.observe(captured, &others, native)?;
+        self.install_live_link_source(update)
+    }
+
+    fn restore_independent_link_source(&mut self, tree: &PreparedTree) -> Result<()> {
+        if let Some(source) = &mut self.live_link_source
+            && let Some(update) = source.restore_independent(tree, &self.archive_projections)?
+        {
+            self.install_live_link_source(update)?;
+        }
+        Ok(())
+    }
+
+    fn finish_live_link_source(
+        &mut self,
+        actual: &BTreeSet<TreePath>,
+        observed: &BTreeSet<TreePath>,
+    ) -> Result<bool> {
+        let previous = self.spec.root.id;
+        if let Some(source) = &mut self.live_link_source
+            && let Some(update) =
+                source.finish_attempt(actual, observed, &self.archive_projections)?
+        {
+            self.install_live_link_source(update)?;
+        }
+        Ok(self.spec.root.id != previous)
+    }
+
+    fn install_live_link_source(
+        &mut self,
+        update: link_projection::LinkSourceUpdate,
+    ) -> Result<()> {
+        let mut recipe = self.spec.root.recipe.clone();
+        let previous = recipe
+            .layers
+            .iter()
+            .filter(|layer| layer.kind.is_link_source())
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut next = Vec::new();
+        for (kind, tree) in [
+            (TreeLayerKind::RuntimeLinkSource, update.exact),
+            (TreeLayerKind::RuntimeLinkProjection, update.projected),
+        ] {
+            if tree.manifest().entries.is_empty() {
+                continue;
             }
-            source.current = next;
-            if next.is_some() {
+            let id = tree.id();
+            next.push(TreeLayer {
+                tree: id,
+                kind,
+                source: None,
+                destination: None,
+            });
+            // Every newly referenced tree must reach the origin input
+            // provider, even if a previous attempt admitted the same ID.
+            if !previous.iter().any(|layer| layer.tree == id) {
                 self.inputs.push(tree);
             }
+        }
+        if previous != next {
+            recipe.layers.retain(|layer| !layer.kind.is_link_source());
+            recipe.layers.extend(next);
             recipe.hardlinks.clear();
             recipe.capture_hardlinks(&self.inputs)?;
             self.spec.root = ExecutionRoot::resolve_prepared(recipe, &self.inputs)?;
         }
-        self.archive_projections = provenance;
+        self.archive_projections = update.provenance;
         self.spec.validate()
     }
 
@@ -2564,6 +2601,9 @@ impl CompilerPlan {
             self.spec.runtime_dependencies.observes(),
             "runtime replay requires observed action"
         );
+        if let Some(source) = &mut self.live_link_source {
+            source.constrain_replay(&replay.seed);
+        }
         for request in &replay.links {
             self.resolve_live_link(
                 native.context("missing linker preparation for replay")?,

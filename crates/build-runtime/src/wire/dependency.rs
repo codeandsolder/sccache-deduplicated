@@ -768,6 +768,10 @@ pub struct RuntimeSeed {
     pub directories: BTreeSet<TreePath>,
     pub content: BTreeSet<TreePath>,
     pub membership: BTreeSet<TreePath>,
+    /// Paths of the final attempt actually supplied in a qualified archive
+    /// representation. Re-derive their bytes from current caller inputs;
+    /// exact entries are not silently upgraded during receipt replay.
+    pub archive_projections: BTreeSet<TreePath>,
 }
 
 impl RuntimeSeed {
@@ -787,6 +791,9 @@ impl RuntimeSeed {
                     seed.membership.insert(path.clone());
                 } else {
                     seed.content.insert(path.clone());
+                    if layer.kind == crate::TreeLayerKind::RuntimeLinkProjection {
+                        seed.archive_projections.insert(path.clone());
+                    }
                 }
             }
         }
@@ -798,8 +805,9 @@ impl RuntimeSeed {
         ensure!(
             self.content.is_disjoint(&self.membership)
                 && self.directories.is_disjoint(&self.content)
-                && self.directories.is_disjoint(&self.membership),
-            "overlapping runtime seed entries"
+                && self.directories.is_disjoint(&self.membership)
+                && self.archive_projections.is_subset(&self.content),
+            "overlapping or unbound runtime seed entries"
         );
         Ok(())
     }

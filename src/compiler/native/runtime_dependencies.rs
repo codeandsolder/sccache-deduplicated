@@ -877,12 +877,7 @@ fn refine(
     let mut marker = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
     let mut downgraded = BTreeSet::new();
     for layer in &recipe.layers {
-        if !layer.kind.is_runtime()
-            || plan
-                .live_link_source
-                .as_ref()
-                .is_some_and(|source| source.current == Some(layer.tree))
-        {
+        if !layer.kind.is_runtime() || layer.kind.is_link_source() {
             layers.push(layer.clone());
             continue;
         }
@@ -1072,6 +1067,7 @@ pub(super) fn restore_seed(
         );
     }
     let (members, tree) = capture.prepare_trees(native)?;
+    plan.restore_independent_link_source(&tree)?;
     plan.extend_membership(members)?;
     plan.extend_inputs_inner(vec![tree], TreeLayerKind::RuntimeContent, true)?;
     plan.bind_runtime_hardlinks()?;
@@ -1392,6 +1388,7 @@ fn extend_discovered_inputs(
     tree: PreparedTree,
 ) -> Result<DependencyDecision> {
     let previous = plan.spec.root.id;
+    plan.restore_independent_link_source(&tree)?;
     plan.extend_membership(members)?;
     plan.extend_inputs_inner(vec![tree], TreeLayerKind::RuntimeContent, true)?;
     ensure!(
@@ -1644,6 +1641,21 @@ fn resolve_attempt(
         if let Some(prior) = retained {
             for path in &prior.link_required {
                 used_content.insert(BuildPath::new([b"/", path.as_bytes()].concat())?);
+            }
+        }
+        if scope == ValidationScope::Complete && plan.live_link_source.is_some() {
+            let mut actual = plan.runtime_link_required.clone();
+            if let Some(prior) = retained {
+                actual.extend(prior.link_required.iter().cloned());
+            }
+            let observed = used_content
+                .iter()
+                .chain(&used_topology)
+                .filter(|path| path.as_bytes() != b"/")
+                .map(|path| TreePath::new(path.as_bytes()[1..].to_vec()))
+                .collect::<Result<BTreeSet<_>>>()?;
+            if plan.finish_live_link_source(&actual, &observed)? {
+                return Ok(DependencyDecision::Retry);
             }
         }
         if scope == ValidationScope::Complete
