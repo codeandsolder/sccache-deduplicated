@@ -3124,7 +3124,7 @@ fn verify_caller_owned_proof_variants(
     // Different options and observed search environments establish independent
     // proofs, each reusable on the next hit. Clock changes reuse the same proof.
     for (extra, epoch, cpath) in [
-        (&["-DPROOF_OPTION=53"][..], "1700000000", None),
+        (&["-Wp,-DPROOF_OPTION=53"][..], "1700000000", None),
         (
             &["-include", "proof-env.h"][..],
             "1700000000",
@@ -3155,9 +3155,9 @@ fn verify_caller_owned_proof_variants(
             assert_eq!(bytes, changed_object);
         }
     }
-    // A failed compiler query is never retained as a successful proof.
+    // Normal compiler errors are retained and invalidated by changed inputs.
     let mut failure = None;
-    for _ in 0..2 {
+    for attempt in 0..2 {
         let output = command(&["-include", "missing-proof.h"], "1700000000", None).output()?;
         assert!(!output.status.success());
         assert!(String::from_utf8_lossy(&output.stderr).contains("missing-proof.h"));
@@ -3166,16 +3166,20 @@ fn verify_caller_owned_proof_variants(
                 root.name == "compile"
                     && root.parent_span_id.is_empty()
                     && trace_attribute(root, "sccache.outcome").as_deref() == Some("failed")
-                    && spans.iter().any(|span| {
-                        span.trace_id == root.trace_id && is_c_preprocessing_launch(span)
-                    })
             })
         })?;
-        assert!(traces.iter().any(is_c_preprocessing_launch));
+        assert_eq!(traces.iter().any(is_c_preprocessing_launch), attempt == 0);
         if let Some(previous) = failure.replace((output.status, output.stderr.clone())) {
             assert_eq!(previous, (output.status, output.stderr));
         }
     }
+    fs::write(cwd.join("missing-proof.h"), b"\n")?;
+    let recovered = command(&["-include", "missing-proof.h"], "1700000000", None).output()?;
+    ensure!(
+        recovered.status.success(),
+        "newly available header was not found: {}",
+        String::from_utf8_lossy(&recovered.stderr)
+    );
     Ok(())
 }
 
