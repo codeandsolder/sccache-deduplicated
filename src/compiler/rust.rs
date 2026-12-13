@@ -7680,7 +7680,7 @@ mod test {
                     let archive = cwd.join("libprobe.a");
                     fs::write(&archive, b"archive")?;
                     let env = [("CARGO_PKG_NAME".into(), name.into())];
-                    let query = CompilerQuery {
+                    let query = || CompilerQuery {
                         executable: &rustc,
                         cwd,
                         environment: &env,
@@ -7715,7 +7715,7 @@ mod test {
                     assert!(
                         super::super::rust_target::TargetQuery {
                             creator: &creator,
-                            query: CompilerQuery { ..query },
+                            query: query(),
                             compiler_identity: identity,
                             target,
                             sysroot: None,
@@ -7730,7 +7730,7 @@ mod test {
                         &parsed.arguments,
                         None,
                         &creator,
-                        &query,
+                        &query(),
                         Some(identity),
                     )
                     .await?;
