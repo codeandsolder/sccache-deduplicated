@@ -141,9 +141,8 @@ pub(super) fn forget(write: &WriteTransaction, action: ActionKey) -> Result<()> 
         return Ok(());
     };
     let receipt: Receipt = encoding().decode(value.value())?;
-    let removed = charge(value.value().len())?
-        .checked_add(discovery::forget(write, action, receipt.sequence)?)
-        .context("result history charge overflow")?;
+    let removed = charge(value.value().len())?;
+    discovery::forget(write, action, receipt.sequence)?;
     ensure!(
         write.open_table(AGE)?.remove(receipt.sequence)?.is_some(),
         "missing result history age index"
@@ -207,7 +206,9 @@ fn trim(
             .open_table(STATE)?
             .get(BYTES)?
             .context("missing result history size")?
-            .value();
+            .value()
+            .checked_add(discovery::write_charge(write)?)
+            .context("result history charge overflow")?;
         if bytes <= limit {
             return Ok(());
         }
@@ -257,10 +258,11 @@ pub(super) fn remember(
         manifest,
         producer,
     })?;
-    let added = charge(bytes.len())?
+    let added = charge(bytes.len())?;
+    let total_added = added
         .checked_add(group.map_or(0, |_| discovery::INDEX_CHARGE))
         .context("result history charge overflow")?;
-    if added > limit {
+    if total_added > limit {
         drop(state);
         duplicate_results::forget(write, action)?;
         return Ok(false);
@@ -442,6 +444,13 @@ impl ResultCatalog {
         duplicate_results::initialize(&write, false)?;
         incremental::initialize(&write)?;
         NativeStore::initialize_result_epoch(&write, result_epoch, |_| Ok(()))?;
+        {
+            let manifests = write.open_table(MANIFESTS)?;
+            discovery::reconcile(&write, |action, generation| {
+                Ok(lookup_receipt(&manifests, action)?
+                    .is_some_and(|receipt| receipt.sequence == generation))
+            })?;
+        }
         trim(&write, limit, None, None)?;
         write.open_table(STATE)?.insert(LIMIT, limit)?;
         write.commit()?;
@@ -703,7 +712,9 @@ impl ResultCatalog {
             metadata_bytes: state
                 .get(BYTES)?
                 .context("missing result catalog size")?
-                .value(),
+                .value()
+                .checked_add(discovery::read_charge(&read)?)
+                .context("result catalog charge overflow")?,
             allocated_bytes: super::allocation::bytes(&fs::metadata(&self.path)?)?,
             metadata_limit: self.limit,
         })
@@ -1030,6 +1041,59 @@ mod tests {
         assert_eq!(catalog.stats()?.metadata_bytes, 0);
         catalog.publish_discovery(group, &first, peer(1))?;
         assert_eq!(candidates(&catalog, group, &empty)?, vec![first_key]);
+        Ok(())
+    }
+
+    #[test]
+    fn reopening_reconciles_discovery_indexes_after_authoritative_receipt_retirement() -> Result<()>
+    {
+        use crate::{owner_test_support::discovery as fixture, wire::DependencyDiscovery};
+        let dir = tempfile::tempdir()?;
+        let group = action("provisional").key()?;
+        let first = VerifiedOwnerManifest::new(fixture(b"first")?.manifest()?)?;
+        let second = VerifiedOwnerManifest::new(fixture(b"second")?.manifest()?)?;
+        let retired = DependencyDiscovery::fingerprint(group, first.id()).key()?;
+        let resident = DependencyDiscovery::fingerprint(group, second.id()).key()?;
+        let catalog = ResultCatalog::open(dir.path(), 11, 4096)?;
+        catalog.publish_discovery(group, &first, peer(1))?;
+        let one_charge = catalog.stats()?.metadata_bytes;
+        catalog.publish_discovery(group, &second, peer(1))?;
+        assert_eq!(catalog.stats()?.metadata_bytes, 2 * one_charge);
+
+        // Model retirement by the immediately preceding scheduler version,
+        // which owns the same receipt and age tables but not the derived
+        // discovery index. Its authoritative byte accounting must remain
+        // consistent without knowing about the new secondary index.
+        let write = catalog.db.begin_write()?;
+        let base_charge = {
+            let mut manifests = write.open_table(MANIFESTS)?;
+            let previous = manifests.remove(&retired.0)?.context("missing receipt")?;
+            let receipt: Receipt = encoding().decode(previous.value())?;
+            assert!(write.open_table(AGE)?.remove(receipt.sequence)?.is_some());
+            charge(previous.value().len())?
+        };
+        {
+            let mut state = write.open_table(STATE)?;
+            let base = state.get(BYTES)?.context("missing receipt budget")?.value();
+            assert_eq!(base, 2 * base_charge);
+            state.insert(BYTES, base - base_charge)?;
+        }
+        write.commit()?;
+        drop(catalog);
+
+        let catalog = ResultCatalog::open(dir.path(), 11, one_charge)?;
+        assert_eq!(catalog.stats()?.metadata_bytes, one_charge);
+        assert!(catalog.lookup(retired)?.is_none());
+        let (key, receipt) = catalog
+            .next_discovery(group, &BTreeSet::new(), None)?
+            .context("missing resident discovery")?;
+        assert_eq!(key, resident);
+        assert_eq!(receipt.result(), second.id());
+        assert!(
+            catalog
+                .next_discovery(group, &BTreeSet::new(), Some(receipt.generation))?
+                .is_none()
+        );
         Ok(())
     }
 

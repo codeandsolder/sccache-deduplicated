@@ -9,7 +9,10 @@ requires a coordinated fleet transition.
 
 Discovery receipt manifests remain unchanged. Workers retain each verified
 receipt under a distinct action alias; the scheduler charges its secondary
-index to the existing result-catalog budget. Old single-receipt aliases are
-still eligible for validation and normal eviction. Existing exact action
-keys, CAS representation and result epoch remain unchanged. No storage
-migration or cache flush is required.
+index to the existing result-catalog budget independently of the ordinary
+receipt-byte counter. On open it reconciles derived indexes against the
+authoritative receipt generations, including retirements made during a
+coordinated rollback. Old single-receipt aliases remain eligible for
+validation and normal eviction. Existing exact action keys, CAS
+representation and result epoch remain unchanged. No storage migration or
+cache flush is required.

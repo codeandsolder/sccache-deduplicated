@@ -2,14 +2,16 @@
 //! No receipt or CAS bytes live here; history owns the record and eviction.
 use std::collections::BTreeSet;
 
-use anyhow::{Result, ensure};
-use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
+use anyhow::{Context, Result, ensure};
+use redb::{
+    ReadTransaction, ReadableTable, ReadableTableMetadata, TableDefinition, WriteTransaction,
+};
 
 use crate::ActionKey;
 
 type Digest = [u8; 32];
 type Candidate = [u8; 40];
-const GROUPS: TableDefinition<'static, &Digest, &Digest> =
+const GROUPS: TableDefinition<'static, &Digest, &Candidate> =
     TableDefinition::new("discovery_receipt_groups_v1");
 const CANDIDATES: TableDefinition<'static, &Candidate, &Digest> =
     TableDefinition::new("discovery_receipt_candidates_v1");
@@ -42,36 +44,108 @@ pub(super) fn insert(
     action: ActionKey,
     generation: u64,
 ) -> Result<()> {
+    let candidate = candidate(group, generation);
     ensure!(
         write
             .open_table(GROUPS)?
-            .insert(&action.0, &group.0)?
+            .insert(&action.0, &candidate)?
             .is_none(),
         "duplicate discovery reverse index"
     );
     ensure!(
         write
             .open_table(CANDIDATES)?
-            .insert(&candidate(group, generation), &action.0)?
+            .insert(&candidate, &action.0)?
             .is_none(),
         "duplicate discovery candidate"
     );
     Ok(())
 }
 
-pub(super) fn forget(write: &WriteTransaction, action: ActionKey, generation: u64) -> Result<u64> {
-    let mut groups = write.open_table(GROUPS)?;
-    let Some(group) = groups.remove(&action.0)? else {
-        return Ok(0);
-    };
-    let mut candidates = write.open_table(CANDIDATES)?;
+fn generation(candidate: &Candidate) -> Result<u64> {
+    Ok(u64::from_be_bytes(candidate[32..].try_into()?))
+}
+
+fn remove_candidate(
+    candidates: &mut redb::Table<'_, &'static Candidate, &'static Digest>,
+    action: &Digest,
+    candidate: &Candidate,
+) -> Result<()> {
     ensure!(
         candidates
-            .remove(&candidate(ActionKey(*group.value()), generation))?
-            .is_some_and(|removed| removed.value() == &action.0),
+            .remove(candidate)?
+            .is_some_and(|removed| removed.value() == action),
         "missing discovery candidate"
     );
-    Ok(INDEX_CHARGE)
+    Ok(())
+}
+
+pub(super) fn forget(write: &WriteTransaction, action: ActionKey, expected: u64) -> Result<()> {
+    let mut groups = write.open_table(GROUPS)?;
+    let Some(candidate) = groups.remove(&action.0)? else {
+        return Ok(());
+    };
+    ensure!(
+        generation(candidate.value())? == expected,
+        "discovery index generation mismatch"
+    );
+    remove_candidate(
+        &mut write.open_table(CANDIDATES)?,
+        &action.0,
+        candidate.value(),
+    )
+}
+
+/// These are derived indexes. Reopening after an interrupted deployment or
+/// a rollback may find aliases the authoritative result history has retired.
+/// Reconcile them before using their charges or selecting candidates.
+pub(super) fn reconcile(
+    write: &WriteTransaction,
+    mut current: impl FnMut(ActionKey, u64) -> Result<bool>,
+) -> Result<()> {
+    let mut groups = write.open_table(GROUPS)?;
+    let mut candidates = write.open_table(CANDIDATES)?;
+    ensure!(
+        groups.len()? == candidates.len()?,
+        "discovery index size mismatch"
+    );
+    let mut retired = Vec::new();
+    for entry in groups.iter()? {
+        let (action, candidate) = entry?;
+        let action = *action.value();
+        let candidate = *candidate.value();
+        ensure!(
+            candidates
+                .get(&candidate)?
+                .is_some_and(|entry| entry.value() == &action),
+            "discovery index mismatch"
+        );
+        if !current(ActionKey(action), generation(&candidate)?)? {
+            retired.push((action, candidate));
+        }
+    }
+    for (action, candidate) in retired {
+        groups.remove(&action)?;
+        remove_candidate(&mut candidates, &action, &candidate)?;
+    }
+    Ok(())
+}
+
+/// Keep the ordinary receipt counter self-contained; charge derived indexes
+/// by their authoritative record count when enforcing the shared budget.
+fn charge(table: &impl ReadableTableMetadata) -> Result<u64> {
+    table
+        .len()?
+        .checked_mul(INDEX_CHARGE)
+        .context("discovery index size overflow")
+}
+
+pub(super) fn write_charge(write: &WriteTransaction) -> Result<u64> {
+    charge(&write.open_table(GROUPS)?)
+}
+
+pub(super) fn read_charge(read: &ReadTransaction) -> Result<u64> {
+    charge(&read.open_table(GROUPS)?)
 }
 
 /// Seek the next eligible generation without allocating or scanning unrelated
@@ -92,7 +166,7 @@ pub(super) fn next(
     let table = read.open_table(CANDIDATES)?;
     for item in table.range(&lower..=&upper)?.rev() {
         let (key, action) = item?;
-        let generation = u64::from_be_bytes(key.value()[32..].try_into()?);
+        let generation = generation(key.value())?;
         if !rejected.contains(&generation) {
             return Ok(Some((ActionKey(*action.value()), generation)));
         }
