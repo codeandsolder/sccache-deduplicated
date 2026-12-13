@@ -6018,6 +6018,15 @@ fn native_staged_cmake_scratch_links() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires Linux Bubblewrap, Clang and native distributed test fleet"]
+fn native_staged_relocatable_module_coordinates() -> Result<()> {
+    direct_compiler_stages(&[(
+        "Clang cwd-relative module",
+        native_relocatable_module_coordinates,
+    )])
+}
+
+#[test]
 #[ignore = "requires Linux Bubblewrap, GCC, Clang, managed nightly and native distributed test fleet"]
 fn native_staged_driver_phases() -> Result<()> {
     direct_compiler_stages(&[
@@ -6961,6 +6970,106 @@ fn verify_cmake_scratch_links(
         }
     }
     Ok(())
+}
+
+/// The explicit compiler module-home contract permits a consumer in an
+/// equivalent cwd to resolve module source filenames without an absolute
+/// producer root. Validate both the PCM and its companion native object.
+fn native_relocatable_module_coordinates(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let compiler = Path::new("/usr/bin/clang++");
+    let roots = [
+        fixture.cwd.join("first"),
+        fixture.cwd.join("other/deep/second"),
+    ];
+    for root in &roots {
+        fs::create_dir_all(root)?;
+        fs::write(root.join("value.h"), "#define VALUE 42\n")?;
+        fs::write(
+            root.join("math.cppm"),
+            "module;\n#include \"value.h\"\nexport module math;\nexport inline int answer() { return VALUE; }\nexport inline const char *name() { return __FILE__; }\n",
+        )?;
+        fs::write(
+            root.join("main.cpp"),
+            "#include <cstring>\nimport math;\nint main() { return answer() + (std::strcmp(name(), \"math.cppm\") != 0); }\n",
+        )?;
+    }
+    let produce = |root: &Path, refresh: bool| -> Result<_> {
+        fixture.run_configured(
+            compiler,
+            &[
+                "-std=c++20",
+                "-g",
+                "-O2",
+                "-c",
+                "math.cppm",
+                "-fmodule-output=math.pcm",
+                "-Xclang",
+                "-fmodule-file-home-is-cwd",
+                "-o",
+                "math.o",
+            ],
+            None,
+            |command| {
+                command.current_dir(root);
+                if refresh {
+                    command.env("SCCACHE_RECACHE", "1");
+                }
+            },
+        )
+    };
+    let (key, origin) = action_report(&produce(&roots[0], false)?)?;
+    assert_eq!(origin, "worker");
+    let artifacts = [
+        fs::read(roots[0].join("math.pcm"))?,
+        fs::read(roots[0].join("math.o"))?,
+    ];
+    for refresh in [false, true] {
+        assert_eq!(
+            action_report(&produce(&roots[1], refresh)?)?,
+            (key.clone(), if refresh { "worker" } else { "hit" }.into())
+        );
+        assert_eq!(fs::read(roots[1].join("math.pcm"))?, artifacts[0]);
+        assert_eq!(fs::read(roots[1].join("math.o"))?, artifacts[1]);
+    }
+    let consume = |expected| -> Result<()> {
+        let cwd = &roots[1];
+        fixture.run_configured(
+            compiler,
+            &[
+                "-std=c++20",
+                "-g",
+                "-O2",
+                "-fmodule-file=math=math.pcm",
+                "-c",
+                "main.cpp",
+                "-o",
+                "main.o",
+            ],
+            None,
+            |command| {
+                command.current_dir(cwd);
+            },
+        )?;
+        fixture.run_configured(
+            compiler,
+            &["main.o", "math.o", "-o", "program"],
+            None,
+            |command| {
+                command.current_dir(cwd);
+            },
+        )?;
+        assert_eq!(
+            Command::new(cwd.join("program")).status()?.code(),
+            Some(expected)
+        );
+        Ok(())
+    };
+    fs::remove_dir_all(&roots[0])?;
+    consume(42)?;
+    fs::write(roots[1].join("value.h"), "#define VALUE 43\n")?;
+    assert_ne!(action_report(&produce(&roots[1], false)?)?.0, key);
+    assert_ne!(fs::read(roots[1].join("math.pcm"))?, artifacts[0]);
+    consume(43)
 }
 
 /// GCC's linker plugin must discover its late compiler subprocesses even

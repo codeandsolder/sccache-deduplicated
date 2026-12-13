@@ -98,6 +98,34 @@ struct PrefixMap {
     canonical: String,
 }
 
+/// A named module with an explicit cwd-relative home uses the reader's
+/// cwd as its serialized source base. PCH relocation is a different
+/// compiler contract: its reader uses the sysroot, and older writers do
+/// not realize that base. Do not equate the two policies.
+fn module_home_is_cwd(args: &ParsedArguments) -> bool {
+    use super::{args::ArgsIter, clang, gcc};
+    let mut forwarded = Vec::new();
+    for argument in ArgsIter::new(
+        args.common_args
+            .iter()
+            .chain(&args.preprocessor_args)
+            .cloned(),
+        (gcc::ARGS, clang::ARGS),
+    )
+    .with_double_dashes()
+    {
+        let Ok(argument) = argument else {
+            return false;
+        };
+        if let Some(gcc::ArgData::XClang(value)) = argument.get_data() {
+            forwarded.push(value.clone());
+        }
+    }
+    ArgsIter::new(forwarded.into_iter(), (gcc::ARGS, clang::ARGS)).any(|argument| {
+        argument.is_ok_and(|argument| argument.flag_str() == Some("-fmodule-file-home-is-cwd"))
+    })
+}
+
 #[derive(Debug)]
 pub(super) struct NativeSourcePaths {
     kind: CCompilerKind,
@@ -109,6 +137,7 @@ pub(super) struct NativeSourcePaths {
     /// Explicit debug/file prefix maps belong to the caller. For serialized
     /// IR, discover execution roots without injecting a competing debug map.
     explicit_prefix_maps: bool,
+    fixed_ast_base: bool,
 }
 
 impl NativeSourcePaths {
@@ -168,6 +197,7 @@ impl NativeSourcePaths {
             maps: Vec::new(),
             debug_only: false,
             explicit_prefix_maps: false,
+            fixed_ast_base: false,
         };
         // Per-package OUT_DIR is the most specific stable identity, including
         // generated sources copied there by a build script. It deliberately
@@ -223,6 +253,9 @@ impl NativeSourcePaths {
         if observes_invocation(args) {
             return None;
         }
+        if let Some(paths) = Self::discover_declared_ast(kind, version, args, cwd) {
+            return Some(paths);
+        }
         if let Some(mut paths) = Self::discover_cargo(env, kind, version, args, true) {
             if let Some(probe) = cmake_probe_root(cwd) {
                 paths.add(probe, "/__sccache/cargo/probe", true);
@@ -243,6 +276,7 @@ impl NativeSourcePaths {
             maps: Vec::new(),
             debug_only: true,
             explicit_prefix_maps: false,
+            fixed_ast_base: false,
         };
         let mut roots = Vec::new();
         for arg in args.common_args.iter().chain(&args.preprocessor_args) {
@@ -308,6 +342,55 @@ impl NativeSourcePaths {
         }
         paths.maps.sort_by_key(|map| map.physical.len());
         (!paths.maps.is_empty()).then_some(paths)
+    }
+
+    fn discover_declared_ast(
+        kind: CCompilerKind,
+        version: Option<&str>,
+        args: &ParsedArguments,
+        cwd: &Path,
+    ) -> Option<Self> {
+        if !cfg!(target_os = "linux") || !supports_file_prefix_map(kind, version) {
+            return None;
+        }
+        if kind != CCompilerKind::Clang
+            || args.language != Language::CxxModule
+            || args.profile_generate
+            || observes_invocation(args)
+            || args
+                .outputs
+                .keys()
+                .any(|name| !matches!(*name, "obj" | "module" | "d"))
+            || !project_coordinate(cwd)
+            || cwd.components().count() <= 2
+            || !module_home_is_cwd(args)
+        {
+            return None;
+        }
+        let explicit_prefix_maps =
+            args.common_args
+                .iter()
+                .chain(&args.preprocessor_args)
+                .any(|arg| {
+                    let bytes = arg.as_encoded_bytes();
+                    bytes.starts_with(b"-fdebug-prefix-map=")
+                        || bytes.starts_with(b"-ffile-prefix-map=")
+                });
+        let mut paths = Self {
+            kind,
+            language: args.language,
+            maps: Vec::new(),
+            debug_only: true,
+            explicit_prefix_maps,
+            fixed_ast_base: true,
+        };
+        paths.add(cwd, "/__sccache/native/ast", true);
+        (!paths.maps.is_empty()).then_some(paths)
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    pub(super) const fn declared_ast_projection(&self) -> bool {
+        self.fixed_ast_base
     }
 
     fn covers(&self, path: &Path) -> bool {
@@ -1446,6 +1529,7 @@ mod tests {
             language: Language::C,
             debug_only: true,
             explicit_prefix_maps: false,
+            fixed_ast_base: false,
             maps: vec![
                 PrefixMap {
                     physical: "/physical/a\\nb".into(),
@@ -1494,6 +1578,7 @@ const char *literal = "/physical/a\nb/file.c";
             language: Language::C,
             debug_only: false,
             explicit_prefix_maps: false,
+            fixed_ast_base: false,
             maps: vec![PrefixMap {
                 physical: "/tmp/physical".into(),
                 canonical: "/stable".into(),
@@ -1573,6 +1658,7 @@ char ch = 'a';
             language: Language::C,
             debug_only: false,
             explicit_prefix_maps: false,
+            fixed_ast_base: false,
             maps: vec![PrefixMap {
                 physical: "/physical".into(),
                 canonical: "/stable".into(),
@@ -1623,6 +1709,7 @@ const char *raw = u8R"raw(
             language: Language::C,
             debug_only: false,
             explicit_prefix_maps: false,
+            fixed_ast_base: false,
             maps: vec![PrefixMap {
                 physical: "/physical".into(),
                 canonical: "/stable".into(),
@@ -1770,6 +1857,7 @@ const char *raw = u8R"raw(
             language: Language::C,
             debug_only: false,
             explicit_prefix_maps: false,
+            fixed_ast_base: false,
             maps: vec![PrefixMap {
                 physical: "/tmp/lease".into(),
                 canonical: "/stable".into(),

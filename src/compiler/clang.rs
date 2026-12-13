@@ -348,6 +348,7 @@ pub static ARGS: &[ArgInfo<gcc::ArgData>] = &[
         Concatenated(b'='),
         ExtraHashFileClangModuleFile
     ),
+    flag!("-fmodule-file-home-is-cwd", PassThroughFlag),
     take_arg!("-fmodule-header", OsString, Concatenated(b'='), TooHard),
     take_arg!(
         "-fmodule-map-file",
@@ -507,6 +508,7 @@ pub static ARGS: &[ArgInfo<gcc::ArgData>] = &[
     // Note: this is ROCm clang specific. Parallelism level shouldn't affect output.
     take_arg!("-parallel-jobs", OsString, Concatenated(b'='), Unhashed),
     take_arg!("-plugin-arg", OsString, Concatenated(b'-'), PassThrough),
+    flag!("-relocatable-pch", PassThroughFlag),
     take_arg!(
         "-resource-dir",
         PathBuf,

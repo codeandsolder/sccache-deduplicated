@@ -2915,6 +2915,9 @@ where
         // hash of normalized source paths. Reuse the same compiler-qualified
         // projection for ordinary relocatable objects and serialized IR.
         let projection = if (gcov_candidate
+            || canonical_native
+                .as_ref()
+                .is_some_and(NativeSourcePaths::declared_ast_projection)
             || (relocate_native_object && super::canonical_native::serialized_ir(&parsed_args))
             || ((relocate_native_object || project_split_dwarf)
                 && !super::canonical_native::serialized_compiler_paths(&parsed_args)))

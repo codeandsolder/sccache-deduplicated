@@ -548,15 +548,25 @@ pub static ARGS: &[ArgInfo<ArgData>] = &[
 /// Resolve the file operand in Clang's -fmodule-file=path and
 /// -fmodule-file=name=path forms without losing non-Unicode path bytes.
 pub(super) fn clang_module_file_path(cwd: &Path, value: &OsStr) -> PathBuf {
+    cwd.join(clang_module_file_parts(value).1)
+}
+
+/// Retain the optional module-name prefix separately from the filesystem
+/// operand. The path may itself contain additional '=' bytes.
+pub(super) fn clang_module_file_parts(value: &OsStr) -> (&OsStr, &OsStr) {
     let bytes = value.as_encoded_bytes();
-    let path_bytes = bytes
+    let index = bytes
         .iter()
         .position(|byte| *byte == b'=')
-        .map_or(bytes, |index| &bytes[index + 1..]);
-
-    // SAFETY: the slice comes from this OsStr's encoded bytes and is split
-    // immediately after an ASCII '=' byte, which is a valid encoding boundary.
-    cwd.join(unsafe { OsStr::from_encoded_bytes_unchecked(path_bytes) })
+        .map_or(0, |index| index + 1);
+    // SAFETY: both slices are split immediately after an ASCII '=' byte,
+    // a valid encoded OsStr boundary (or at the start of the string).
+    unsafe {
+        (
+            OsStr::from_encoded_bytes_unchecked(&bytes[..index]),
+            OsStr::from_encoded_bytes_unchecked(&bytes[index..]),
+        )
+    }
 }
 
 /// Parse `arguments`, determining whether it is supported.
