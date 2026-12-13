@@ -649,13 +649,6 @@ pub trait Compilation: Send {
         Vec::new()
     }
 
-    /// Whether this action must execute rather than reuse an existing result,
-    /// independently of the caller's requested cache policy.
-    #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    fn native_requires_refresh(&self) -> bool {
-        false
-    }
-
     /// Compiler-owned directory for independent, named output artifacts.
     /// The frontend lowers its typed output-directory operand to this path.
     #[cfg(all(feature = "dist-client", target_os = "linux"))]

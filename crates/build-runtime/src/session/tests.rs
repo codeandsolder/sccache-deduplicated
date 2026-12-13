@@ -571,6 +571,7 @@ fn request() -> Result<ActionRequest> {
         late_link: None,
         runtime_dependencies: crate::wire::RuntimeDependencies::Static,
         incremental: None,
+        working_producer: None,
         early_outputs: BTreeSet::new(),
         result_fingerprint: None,
         fingerprint: ActionFingerprint {
@@ -6792,7 +6793,7 @@ fn runtime_incremental_preflight_authorizes_only_matching_seed() -> Result<()> {
         );
         requests.push(final_demand.request);
         drop(service);
-        let discovery = DependencyDiscovery::from_execution(requests, &initial.root, |id| {
+        let discovery = DependencyDiscovery::from_execution(requests, &initial.root, None, |id| {
             ensure!(id == initial.root.id, "unexpected manifest");
             // No runtime extension layers in this fixture.
             bail!("unexpected manifest request")
@@ -7082,7 +7083,7 @@ fn runtime_refinement_releases_removed_tree_authority() -> Result<()> {
         &refined,
         BTreeMap::new(),
     )?;
-    let discovery = DependencyDiscovery::from_execution(requests, &refined, |id| {
+    let discovery = DependencyDiscovery::from_execution(requests, &refined, None, |id| {
         packages.get(&id).copied().context("missing test manifest")
     })?;
     let DependencyDiscovery::Runtime(replay) = &discovery else {
@@ -7669,7 +7670,7 @@ fn dependency_publication(observed: bool, add_tree: bool) -> Result<()> {
     } else {
         None
     };
-    let discovery = DependencyDiscovery::from_execution(requests, &root, |id| {
+    let discovery = DependencyDiscovery::from_execution(requests, &root, None, |id| {
         ensure!(id == extension_id, "unexpected runtime seed input");
         Ok(&extension)
     })?;

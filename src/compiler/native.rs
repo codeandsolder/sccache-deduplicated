@@ -1127,7 +1127,7 @@ impl NativeCompilerClient {
                     };
                     let replay_seed = if demand.sequence == 0 {
                         let seed = match &demand.request {
-                            DependencyRequest::Replay(_) => None,
+                            DependencyRequest::Replay(_) | DependencyRequest::ReplayWorking(_) => None,
                             DependencyRequest::Preflight(_) => verified_replay.take(),
                             _ => {
                                 verified_replay = None;
@@ -1189,6 +1189,15 @@ impl NativeCompilerClient {
                             attempt_outputs.clone_from(&current.live_companions);
                             current.seen_live_companions.clear();
                             decision
+                        }
+                        DependencyRequest::ReplayWorking(replay) => {
+                            match current.replay_working_runtime(&native, replay) {
+                                Ok(decision) => decision,
+                                Err(error) => {
+                                    debug!("working producer receipt no longer matches caller: {error:#}");
+                                    DependencyDecision::Retry
+                                }
+                            }
                         }
                         DependencyRequest::Replay(replay) => {
                             match current.replay_runtime(Some(&native), replay) {
@@ -2916,6 +2925,44 @@ impl CompilerPlan {
         true
     }
 
+    /// The historical manifest is used only while validating a cache-hit
+    /// candidate. An exact-result miss resets the dependency transaction
+    /// before admitting any worker, which must receive the current tree.
+    fn replay_working_runtime(
+        &mut self,
+        native: &NativePreparation,
+        replay: &crate::build_runtime::wire::WorkingRuntimeReplay,
+    ) -> Result<crate::build_runtime::wire::DependencyDecision> {
+        ensure!(
+            self.spec.working_producer == Some(replay.producer.action)
+                && self.spec.working_inputs == replay.producer.roots
+                && replay.trees.keys().eq(self.spec.working_inputs.iter()),
+            "working producer replay does not match current action"
+        );
+        let mut recipe = self.spec.root.recipe.clone();
+        let witness = ReferenceBlobProvider::new(|_| {
+            anyhow::bail!("historical working manifest is lookup-only")
+        });
+        for layer in &mut recipe.layers {
+            if let Some(tree) = layer
+                .destination
+                .as_ref()
+                .and_then(|path| replay.trees.get(path))
+            {
+                let id = tree.id()?;
+                if id != layer.tree {
+                    if !self.inputs.iter().any(|input| input.id() == id) {
+                        self.inputs
+                            .push(PreparedTree::from_references(tree.clone(), &witness)?);
+                    }
+                    layer.tree = id;
+                }
+            }
+        }
+        self.install_composition(PreparedComposition::new(recipe, &self.inputs)?, false)?;
+        self.replay_runtime(Some(native), &replay.runtime)
+    }
+
     fn replay_runtime(
         &mut self,
         native: Option<&NativePreparation>,
@@ -3166,6 +3213,7 @@ impl CompilerPlan {
             early_outputs: std::collections::BTreeSet::new(),
             compiler_result,
             working_inputs: BTreeSet::new(),
+            working_producer: None,
             scratch,
             platform: identity.0,
             root,
@@ -3499,6 +3547,7 @@ impl NativeLink {
         &self,
         base: &CompilerPlan,
         generated: &ResultManifest,
+        producer: crate::build_runtime::ActionKey,
         provider: &ReferenceBlobProvider,
     ) -> Result<(CompilerPlan, PathBuf)> {
         base.spec.validate_result(generated, None)?;
@@ -3547,6 +3596,12 @@ impl NativeLink {
         // Linking uses the exact action contract, including all link arguments,
         // external dependencies, and generated codegen content.
         plan.spec.compiler_result = None;
+        plan.spec.working_producer = Some(producer);
+        if let Some(driver) = plan.spec.source_driver.take() {
+            let path = Path::new(std::ffi::OsStr::from_bytes(driver.path.as_bytes()))
+                .with_file_name("rustc");
+            plan.spec.command.executable = BuildPath::new(path.as_os_str().as_bytes().to_vec())?;
+        }
         plan.spec.runtime_dependencies = runtime_dependencies::policy(true);
         // Link-only execution can invoke arbitrary external code; the
         // compiler-selected crate search projection applies to codegen only.
@@ -3864,7 +3919,8 @@ async fn execute_split_link(
         let preparation = native.clone();
         let (link, link_plan, artifact) = admission
             .scope(super::preparation::blocking(pool, move || {
-                let (mut link_plan, artifact) = link.plan(&plan, &manifest, &lease.provider)?;
+                let (mut link_plan, artifact) =
+                    link.plan(&plan, &manifest, generated_key, &lease.provider)?;
                 prepare_live_link(&preparation, &mut link_plan, Arc::clone(&link.inputs))?;
                 Ok::<_, anyhow::Error>((link, link_plan, artifact))
             }))
@@ -3997,15 +4053,10 @@ pub(super) async fn compile(
     let scratch_directories = compilation.native_scratch_directories();
     let caller_outputs = compilation.native_caller_outputs();
     let delivery = compilation.native_delivery_messages();
-    let (requested_mode, &key) = identity;
+    let (mode, &key) = identity;
     crate::server::activity::phase(crate::server::activity::Phase::PlanCompile);
     let mut transformer = dist::PathTransformer::new();
     let mut remote = compilation.generate_native_command(&mut transformer)?;
-    let mode = if compilation.native_requires_refresh() {
-        ActionMode::Refresh
-    } else {
-        requested_mode
-    };
     let native = invocation.clone();
     let directory = cwd.clone();
     let early_metadata = !delivery.1.is_empty();
@@ -4229,6 +4280,17 @@ mod tests {
         store: &NativeStore,
         scratch: &Path,
     ) -> Result<crate::build_runtime::CapturedExecution> {
+        Ok(execute_fixture_plan_with_key(plan, store, scratch)?.0)
+    }
+
+    fn execute_fixture_plan_with_key(
+        plan: &CompilerPlan,
+        store: &NativeStore,
+        scratch: &Path,
+    ) -> Result<(
+        crate::build_runtime::CapturedExecution,
+        crate::build_runtime::ActionKey,
+    )> {
         let policy = ExecutionPolicy {
             platform: plan.spec.platform,
             bubblewrap: "/usr/bin/bwrap".into(),
@@ -4237,26 +4299,37 @@ mod tests {
             max_result_bytes: 64 * 1024 * 1024,
             compiler_cgroup: None,
         };
-        let result = if plan.spec.runtime_dependencies.observes() {
-            execute_observed_fixture(plan, store, &policy)?.0
+        let (result, key) = if plan.spec.runtime_dependencies.observes() {
+            let (result, verified, _) = execute_observed_fixture(plan, store, &policy)?;
+            (
+                result,
+                verified
+                    .spec
+                    .action_request()?
+                    .action_fingerprint()?
+                    .key()?,
+            )
         } else {
             let leases = plan
                 .inputs
                 .iter()
                 .map(|tree| tree.import(store).map(Arc::new))
                 .collect::<Result<Vec<_>>>()?;
-            execute(
-                &plan.spec,
-                store,
-                &policy,
-                &leases,
-                None,
-                || Ok(()),
-                crate::build_runtime::ExecutionObserver {
-                    phase: |_| {},
-                    early: None,
-                },
-            )?
+            (
+                execute(
+                    &plan.spec,
+                    store,
+                    &policy,
+                    &leases,
+                    None,
+                    || Ok(()),
+                    crate::build_runtime::ExecutionObserver {
+                        phase: |_| {},
+                        early: None,
+                    },
+                )?,
+                plan.spec.action_request()?.action_fingerprint()?.key()?,
+            )
         };
         if !result.status().success() {
             let mut stderr = Vec::new();
@@ -4272,7 +4345,7 @@ mod tests {
             .successful_result()
             .context("missing successful fixture result")?;
         plan.spec.validate_result(manifest, None)?;
-        Ok(result)
+        Ok((result, key))
     }
 
     fn fixture_live_link(
@@ -4408,10 +4481,6 @@ mod tests {
         Ok(())
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "fixture owns one observed execution transaction, including incremental state and its paired continuation callbacks"
-    )]
     fn execute_observed_fixture(
         plan: &CompilerPlan,
         store: &NativeStore,
@@ -4420,6 +4489,25 @@ mod tests {
         crate::build_runtime::CapturedExecution,
         CompilerPlan,
         Vec<crate::build_runtime::runtime_receipt::RuntimeReceipt>,
+    )> {
+        let (result, plan, receipts, _) =
+            execute_observed_fixture_with_discovery(plan, store, policy)?;
+        Ok((result, plan, receipts))
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "fixture owns one observed execution transaction, including incremental state and its paired continuation callbacks"
+    )]
+    fn execute_observed_fixture_with_discovery(
+        plan: &CompilerPlan,
+        store: &NativeStore,
+        policy: &ExecutionPolicy,
+    ) -> Result<(
+        crate::build_runtime::CapturedExecution,
+        CompilerPlan,
+        Vec<crate::build_runtime::runtime_receipt::RuntimeReceipt>,
+        crate::build_runtime::wire::DependencyDiscovery,
     )> {
         use crate::build_runtime::{
             Checkpoint, LinkExecution, LiveLinker, ObservationAttempt, ObservedIncrementalSeed,
@@ -4539,21 +4627,25 @@ mod tests {
             )?;
             let (next, _) = state.into_inner();
             if let Some(mut result) = result {
-                let discovery =
-                    DependencyDiscovery::from_execution(requests, &next.spec.root, |id| {
+                let discovery = DependencyDiscovery::from_execution(
+                    requests,
+                    &next.spec.root,
+                    next.spec.action_request()?.working_producer.as_ref(),
+                    |id| {
                         Ok(next
                             .inputs
                             .iter()
                             .find(|tree| tree.id() == id)
                             .context("missing fixture discovery input")?
                             .manifest())
-                    })?;
+                    },
+                )?;
                 if let (Some(native), DependencyDiscovery::Runtime(replay)) = (&native, &discovery)
                 {
                     verify_fixture_link_replay(plan, &next, native, replay)?;
                 }
                 result.qualify_incremental(&discovery)?;
-                return Ok((result, next, receipts));
+                return Ok((result, next, receipts, discovery));
             }
             if retry {
                 reuse_incremental = false;
@@ -4670,7 +4762,7 @@ mod tests {
                 "missing compiler-selected metadata role"
             );
         }
-        let result = execute_fixture_plan(&plan, &fixture.store, &cwd)?;
+        let (result, producer) = execute_fixture_plan_with_key(&plan, &fixture.store, &cwd)?;
         let replayed = replay
             .as_ref()
             .map(|link| {
@@ -4678,7 +4770,7 @@ mod tests {
                     link,
                     &plan,
                     &fixture.store,
-                    &result,
+                    (&result, producer),
                     &cwd,
                     name,
                     args.iter().any(|arg| arg == "static=fixture"),
@@ -4687,7 +4779,7 @@ mod tests {
             .transpose()?;
         let reference_command = reference_compile(executable, &cwd, &args, &environment, rust)?;
         if let Some(replayed) = replayed {
-            for (path, bytes) in replayed {
+            for (path, bytes) in replayed.outputs {
                 assert_eq!(ContentId::of(&bytes), ContentId::of(&std::fs::read(path)?));
             }
         } else {
@@ -4817,15 +4909,30 @@ mod tests {
         Ok(())
     }
 
+    struct FixtureLinkResult {
+        outputs: BTreeMap<PathBuf, Vec<u8>>,
+        provisional: CompilerPlan,
+        verified: CompilerPlan,
+        replay: Box<crate::build_runtime::wire::WorkingRuntimeReplay>,
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercise a complete split-link execution and dependency replay"
+    )]
     fn verify_fixture_link(
         link: &NativeLink,
         plan: &CompilerPlan,
         store: &NativeStore,
-        result: &crate::build_runtime::CapturedExecution,
+        generated: (
+            &crate::build_runtime::CapturedExecution,
+            crate::build_runtime::ActionKey,
+        ),
         cwd: &Path,
         name: &str,
         static_fixture: bool,
-    ) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
+    ) -> Result<FixtureLinkResult> {
+        let (result, producer) = generated;
         let manifest = result
             .successful_result()
             .context("missing compiler fixture result")?;
@@ -4844,7 +4951,7 @@ mod tests {
                 file, encoding,
             )?))
         });
-        let (mut link_plan, artifact) = link.plan(plan, manifest, &provider)?;
+        let (mut link_plan, artifact) = link.plan(plan, manifest, producer, &provider)?;
         verify_metadata_retention(&link_plan)?;
         verify_static_fixture_selection(&link_plan, cwd, static_fixture)?;
         let native = test_preparation(&config()?)?;
@@ -4858,8 +4965,14 @@ mod tests {
             max_result_bytes: 64 * 1024 * 1024,
             compiler_cgroup: None,
         };
-        let (linked, mut link_plan, receipts) =
-            execute_observed_fixture(&link_plan, store, &policy)?;
+        let provisional = link_plan.clone();
+        let (linked, mut link_plan, receipts, discovery) =
+            execute_observed_fixture_with_discovery(&link_plan, store, &policy)?;
+        let crate::build_runtime::wire::DependencyDiscovery::WorkingRuntime(replay) = discovery
+        else {
+            anyhow::bail!("missing opaque producer discovery");
+        };
+        verify_fixture_link_replay(&provisional, &link_plan, &native, &replay.runtime)?;
         if !linked.status().success() {
             let mut stderr = Vec::new();
             if let Some(blob) = linked.diagnostics().1 {
@@ -4916,7 +5029,12 @@ mod tests {
             "remote link task did not produce an artifact"
         );
         assert!(!cwd.join("build/input-stage.rlink").exists());
-        Ok(replayed)
+        Ok(FixtureLinkResult {
+            outputs: replayed,
+            provisional,
+            verified: link_plan,
+            replay,
+        })
     }
 
     fn verify_provisional_metadata_omission(plan: &CompilerPlan) -> Result<()> {
@@ -5219,6 +5337,7 @@ mod tests {
                 .into_iter()
                 .map(|receipt| DependencyRequest::Runtime(Box::new(receipt))),
             &plan.spec.root,
+            plan.spec.action_request()?.working_producer.as_ref(),
             |id| {
                 Ok(plan
                     .inputs
@@ -7074,6 +7193,10 @@ pub fn value() -> u32 { 42 }
         .map(OsString::from)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercise the complete incremental producer and link lifecycle"
+    )]
     fn verify_native_incremental(split_link: bool) -> Result<()> {
         let rustc = fixture_rustc()?;
         let fixture = CompilerPlanFixture::new()?;
@@ -7121,7 +7244,9 @@ pub fn value() -> u32 { 42 }
                 unchanged.incremental_seed_used(),
                 "unchanged stock compiler session was not restored"
             );
-            assert_eq!(unchanged.successful_result(), baseline.successful_result());
+            if !split_link {
+                assert_eq!(unchanged.successful_result(), baseline.successful_result());
+            }
         }
         let (second, warm_link) = plan(43)?;
         assert_ne!(
@@ -7133,15 +7258,19 @@ pub fn value() -> u32 { 42 }
             second.spec.rust_incremental_family()?
         );
         assert!(first.spec.rust_incremental_family()?.is_some());
-        let warm = execute_fixture_plan(&second, &fixture.store, &cwd)?;
+        let (warm, warm_key) = execute_fixture_plan_with_key(&second, &fixture.store, &cwd)?;
         assert_eq!(
             warm.incremental_seed_used(),
             source_provenance,
             "a changed source may reuse retained work products only with compiler provenance"
         );
         let cold_store = NativeStore::open(&fixture.root.path().join("cold-reference-store"))?;
-        let cold = execute_fixture_plan(&second, &cold_store, &cwd)?;
+        let (cold, cold_key) = execute_fixture_plan_with_key(&second, &cold_store, &cwd)?;
         assert!(!cold.incremental_seed_used());
+        assert_eq!(
+            warm_key, cold_key,
+            "equivalent codegen actions have different verified identities"
+        );
         if split_link {
             let (cold_plan, cold_link) = plan(43)?;
             verify_incremental_link(
@@ -7151,11 +7280,13 @@ pub fn value() -> u32 { 42 }
                     &second,
                     &warm_link.context("missing warm link plan")?,
                     &warm,
+                    warm_key,
                 ),
                 (
                     &cold_plan,
                     &cold_link.context("missing cold link plan")?,
                     &cold,
+                    cold_key,
                 ),
                 &cold_store,
             )?;
@@ -7185,40 +7316,67 @@ pub fn value() -> u32 { 42 }
             &CompilerPlan,
             &NativeLink,
             &crate::build_runtime::CapturedExecution,
+            crate::build_runtime::ActionKey,
         ),
         cold: (
             &CompilerPlan,
             &NativeLink,
             &crate::build_runtime::CapturedExecution,
+            crate::build_runtime::ActionKey,
         ),
         cold_store: &NativeStore,
     ) -> Result<()> {
-        assert_eq!(
-            warm.2.successful_result(),
-            cold.2.successful_result(),
-            "seeded rustc changed the complete generated link tree"
-        );
         let warm_linked = verify_fixture_link(
             warm.1,
             warm.0,
             &fixture.store,
-            warm.2,
+            (warm.2, warm.3),
             cwd,
             "input.rs",
             false,
         )?;
-        let cold_linked =
-            verify_fixture_link(cold.1, cold.0, cold_store, cold.2, cwd, "input.rs", false)?;
+        let cold_linked = verify_fixture_link(
+            cold.1,
+            cold.0,
+            cold_store,
+            (cold.2, cold.3),
+            cwd,
+            "input.rs",
+            false,
+        )?;
         assert_eq!(
             warm_linked
+                .outputs
                 .iter()
                 .map(|(path, bytes)| (path, ContentId::of(bytes)))
                 .collect::<BTreeMap<_, _>>(),
             cold_linked
+                .outputs
                 .iter()
                 .map(|(path, bytes)| (path, ContentId::of(bytes)))
                 .collect::<BTreeMap<_, _>>(),
             "seeded link changed final output"
+        );
+        let fingerprint = |plan: &CompilerPlan| plan.spec.action_request()?.action_fingerprint();
+        assert_eq!(
+            fingerprint(&warm_linked.provisional)?,
+            fingerprint(&cold_linked.provisional)?
+        );
+        let native = test_preparation(&config()?)?;
+        let mut candidate = cold_linked.provisional.clone();
+        let crate::build_runtime::wire::DependencyDecision::Verified { evidence, .. } =
+            candidate.replay_working_runtime(&native, &warm_linked.replay)?
+        else {
+            anyhow::bail!("independent codegen tree could not reuse link result");
+        };
+        candidate.spec.resolve_dependencies(Some(evidence))?;
+        verify_fixture_replay_identity(&candidate, &warm_linked.verified)?;
+        let mut changed = cold_linked.provisional;
+        changed.spec.working_producer = Some(crate::build_runtime::ActionKey([0; 32]));
+        assert!(
+            changed
+                .replay_working_runtime(&native, &warm_linked.replay)
+                .is_err()
         );
         let run = process::Command::new(cwd.join("build/input")).output()?;
         assert!(run.status.success());

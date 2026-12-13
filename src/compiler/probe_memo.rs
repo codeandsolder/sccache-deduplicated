@@ -5,6 +5,7 @@ use crate::build_runtime::ContentId;
 use crate::build_runtime::{DiscoveryMode, QueryControl, discovery::ProbeWitness};
 use crate::server::shared::{
     digests::MemoTransport,
+    probe_artifact::{self, ArtifactUpdate, Offer},
     probe_store::{MAX_ENTRY_BYTES, ProbeStore, Update},
 };
 use anyhow::{Result, ensure};
@@ -19,7 +20,6 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-const OUTPUT_LIMIT: usize = 64 * 1024;
 // A successful probe whose observations cannot be reconstructed still
 // teaches us that witnessing the same query may be wasted work. Revisit
 // the decision after the installed-file timestamp race window.
@@ -112,7 +112,7 @@ impl Invocation {
             hash.update(&(bytes.len() as u64).to_le_bytes());
             hash.update(bytes);
         }
-        let mut hash = blake3::Hasher::new_derive_key("sccache physical compiler probe v5");
+        let mut hash = blake3::Hasher::new_derive_key("sccache physical compiler probe v6");
         hash.update(&[u8::from(include_cwd)]);
         field(&mut hash, self.executable.as_os_str().as_encoded_bytes());
         if let Some(argv0) = &self.argv0 {
@@ -209,37 +209,43 @@ impl Invocation {
     }
 }
 
-/// Successful compiler probe output and its byte-exact lookup evidence.
+/// Compiler probe output and its byte-exact lookup evidence.
 /// The shared supervisor only retains encoded bytes. The executor checks
 /// their bounds and witnesses before using anything in the record.
 #[derive(Serialize, Deserialize)]
-struct Entry {
+struct CapturedOutput {
+    status: i32,
     #[serde(with = "serde_bytes")]
     stdout: Vec<u8>,
     #[serde(with = "serde_bytes")]
     stderr: Vec<u8>,
-    witness: ProbeWitness,
 }
 
-impl Entry {
+impl CapturedOutput {
+    fn new(output: &Output) -> Self {
+        Self {
+            status: output.status.into_raw(),
+            stdout: output.stdout.clone(),
+            stderr: output.stderr.clone(),
+        }
+    }
     const fn output_size(&self) -> usize {
         self.stdout.len().saturating_add(self.stderr.len())
     }
 
-    fn validate(&self, cwd: &Path, control: &QueryControl<'_>) -> Result<bool> {
-        if self.output_size() > OUTPUT_LIMIT {
-            return Ok(false);
-        }
-        self.witness.validate_in(cwd, control)
-    }
-
     fn output(self) -> Output {
         Output {
-            status: std::process::ExitStatus::from_raw(0),
+            status: std::process::ExitStatus::from_raw(self.status),
             stdout: self.stdout,
             stderr: self.stderr,
         }
     }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Entry {
+    output: CapturedOutput,
+    witness: ProbeWitness,
 }
 
 /// A capture hint is an execution-policy decision, not a cached failure or
@@ -248,6 +254,14 @@ impl Entry {
 enum Record {
     Observed(Entry),
     CaptureSince(SystemTime),
+    Immutable(CapturedOutput),
+    External([u8; 32]),
+}
+
+enum RecordUpdate {
+    Keep,
+    Discard,
+    Publish(Box<Record>),
 }
 
 impl Record {
@@ -262,30 +276,22 @@ impl Record {
         output: &Output,
         witness: Option<ProbeWitness>,
         control: &QueryControl<'_>,
-    ) -> Result<Update> {
-        if !Self::eligible(output) {
-            return Ok(Update::Discard);
+    ) -> Result<RecordUpdate> {
+        if output.status.code().is_none() {
+            return Ok(RecordUpdate::Discard);
         }
         let record = match witness {
             Some(witness) if witness.validate(control)? => Self::Observed(Entry {
-                stdout: output.stdout.clone(),
-                stderr: output.stderr.clone(),
+                output: CapturedOutput::new(output),
                 witness,
             }),
             // A transient mutable input may become a retained producer
             // attachment before the next request. Do not suppress observation.
-            Some(witness) if witness.unsettled() => return Ok(Update::Discard),
-            _ => Self::CaptureSince(SystemTime::now()),
+            Some(witness) if witness.unsettled() => return Ok(RecordUpdate::Discard),
+            _ if output.status.success() => Self::CaptureSince(SystemTime::now()),
+            _ => return Ok(RecordUpdate::Discard),
         };
-        Ok(match crate::ipc::encode(&record) {
-            Ok(bytes) if bytes.len() <= MAX_ENTRY_BYTES => Update::Publish(bytes),
-            _ => Update::Discard,
-        })
-    }
-
-    fn eligible(output: &Output) -> bool {
-        output.status.success()
-            && output.stdout.len().saturating_add(output.stderr.len()) <= OUTPUT_LIMIT
+        Ok(RecordUpdate::Publish(Box::new(record)))
     }
 }
 
@@ -416,12 +422,11 @@ impl ProbeMemo {
         // to another directory, use an independent per-directory slot. Do
         // not replace the first observation or serialize unrelated queries.
         let key = invocation.shared_key();
-        let result = self.transact(key, |candidate| {
-            let candidate = candidate.and_then(Record::decode);
+        let result = self.transact_record(key, control, |candidate| {
             if let Some(Record::Observed(entry)) = &candidate
                 && !entry.witness.applies_to(&invocation.cwd)
             {
-                return Ok((None, Update::Keep));
+                return Ok((None, RecordUpdate::Keep));
             }
             Self::query_record(invocation, candidate, control)
                 .map(|(output, update)| (Some(output), update))
@@ -430,8 +435,8 @@ impl ProbeMemo {
         if let Some(output) = result {
             return Ok(output);
         }
-        let output = self.transact(invocation.key(), |candidate| {
-            Self::query_record(invocation, candidate.and_then(Record::decode), control)
+        let output = self.transact_record(invocation.key(), control, |candidate| {
+            Self::query_record(invocation, candidate, control)
         })?;
         control.check()?;
         Ok(output)
@@ -445,39 +450,30 @@ impl ProbeMemo {
         invocation: &Invocation,
         identity: ContentId,
     ) -> Result<Output> {
-        let mut hash = blake3::Hasher::new_derive_key("sccache immutable compiler query v1");
+        let mut hash = blake3::Hasher::new_derive_key("sccache immutable compiler query v2");
         hash.update(identity.as_bytes());
         hash.update(&invocation.shared_key().0);
         let key = ProbeKey(*hash.finalize().as_bytes());
         super::preparation::with_discovery_control(|control| {
             control.check()?;
-            self.transact(key, |candidate| {
-                if let Some((stdout, stderr)) =
-                    candidate.and_then(|bytes| crate::ipc::decode::<(Vec<u8>, Vec<u8>)>(bytes).ok())
-                {
+            self.transact_record(key, control, |candidate| {
+                if let Some(Record::Immutable(output)) = candidate {
                     ensure!(
-                        stdout.len().saturating_add(stderr.len()) as u64 <= control.output_limit,
+                        output.output_size() as u64 <= control.output_limit,
                         "compiler discovery output exceeded its budget"
                     );
                     control.check()?;
                     #[cfg(test)]
                     self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     trace!("immutable compiler query memo hit");
-                    return Ok((
-                        Output {
-                            status: std::process::ExitStatus::from_raw(0),
-                            stdout,
-                            stderr,
-                        },
-                        Update::Keep,
-                    ));
+                    return Ok((output.output(), RecordUpdate::Keep));
                 }
                 let (output, _) = invocation.execute(DiscoveryMode::CaptureOnly, control)?;
                 control.check()?;
-                let update = if Record::eligible(&output) {
-                    Update::Publish(crate::ipc::encode(&(&output.stdout, &output.stderr))?)
+                let update = if output.status.code().is_some() {
+                    RecordUpdate::Publish(Box::new(Record::Immutable(CapturedOutput::new(&output))))
                 } else {
-                    Update::Discard
+                    RecordUpdate::Discard
                 };
                 Ok((output, update))
             })
@@ -522,6 +518,64 @@ impl ProbeMemo {
         }
     }
 
+    /// Small observations remain inline. Large ones use the existing CAS
+    /// under a unique publication key, so a failed publication or eviction
+    /// cannot accidentally select an older observation.
+    fn transact_record<T>(
+        &self,
+        key: ProbeKey,
+        control: &QueryControl<'_>,
+        work: impl FnOnce(Option<Record>) -> Result<(T, RecordUpdate)>,
+    ) -> Result<T> {
+        self.transact(key, |candidate| {
+            let candidate = match candidate.and_then(Record::decode) {
+                Some(Record::External(key)) => self.artifact(key, |offer| {
+                    let Offer::Retained(Some(artifact)) = offer else {
+                        return Ok((None, ArtifactUpdate::Discard));
+                    };
+                    match artifact.decode::<Record>(&mut || control.check()) {
+                        Ok(record) => Ok((Some(record), ArtifactUpdate::Keep)),
+                        Err(error) => {
+                            control.check()?;
+                            debug!("could not decode retained compiler query: {error:#}");
+                            Ok((None, ArtifactUpdate::Discard))
+                        }
+                    }
+                })?,
+                other => other,
+            };
+            let (result, update) = work(candidate)?;
+            let update = match update {
+                RecordUpdate::Keep => Update::Keep,
+                RecordUpdate::Discard => Update::Discard,
+                RecordUpdate::Publish(record) => match crate::ipc::encode(&record) {
+                    Ok(bytes) if bytes.len() <= MAX_ENTRY_BYTES => Update::Publish(bytes),
+                    _ => {
+                        let external = rand::random();
+                        let retained = self.artifact(external, |offer| {
+                            if matches!(offer, Offer::Unavailable) {
+                                return Ok((false, ArtifactUpdate::Discard));
+                            }
+                            match probe_artifact::encode(&record) {
+                                Ok(file) => Ok((true, ArtifactUpdate::Publish(file))),
+                                Err(error) => {
+                                    debug!("could not encode compiler query: {error:#}");
+                                    Ok((false, ArtifactUpdate::Discard))
+                                }
+                            }
+                        })?;
+                        if retained {
+                            Update::Publish(crate::ipc::encode(&Record::External(external))?)
+                        } else {
+                            Update::Discard
+                        }
+                    }
+                },
+            };
+            Ok((result, update))
+        })
+    }
+
     /// Reuse the same bounded, caller-scoped store for installed tree
     /// observations. Keys are independently domain-separated by the caller.
     pub(super) fn installed_tree<T>(
@@ -535,7 +589,14 @@ impl ProbeMemo {
     #[cfg(test)]
     fn query(invocation: &Invocation, candidate: Option<&[u8]>) -> Result<(Output, Update)> {
         super::preparation::with_discovery_control(|control| {
-            Self::query_record(invocation, candidate.and_then(Record::decode), control)
+            let (output, update) =
+                Self::query_record(invocation, candidate.and_then(Record::decode), control)?;
+            let update = match update {
+                RecordUpdate::Keep => Update::Keep,
+                RecordUpdate::Discard => Update::Discard,
+                RecordUpdate::Publish(record) => Update::Publish(crate::ipc::encode(&record)?),
+            };
+            Ok((output, update))
         })
     }
 
@@ -543,27 +604,29 @@ impl ProbeMemo {
         invocation: &Invocation,
         candidate: Option<Record>,
         control: &QueryControl<'_>,
-    ) -> Result<(Output, Update)> {
+    ) -> Result<(Output, RecordUpdate)> {
         control.check()?;
         match candidate {
-            Some(Record::Observed(previous)) if previous.validate(&invocation.cwd, control)? => {
+            Some(Record::Observed(previous))
+                if previous.witness.validate_in(&invocation.cwd, control)? =>
+            {
                 control.check()?;
                 ensure!(
-                    previous.output_size() as u64 <= control.output_limit,
+                    previous.output.output_size() as u64 <= control.output_limit,
                     "compiler discovery output exceeded its budget"
                 );
                 trace!("verified compiler probe memo hit");
-                return Ok((previous.output(), Update::Keep));
+                return Ok((previous.output.output(), RecordUpdate::Keep));
             }
             Some(Record::CaptureSince(created))
                 if created.elapsed().is_ok_and(|age| age < CAPTURE_HINT_AGE) =>
             {
                 let (output, _) = invocation.execute(DiscoveryMode::CaptureOnly, control)?;
                 control.check()?;
-                let update = if Record::eligible(&output) {
-                    Update::Keep
+                let update = if output.status.success() {
+                    RecordUpdate::Keep
                 } else {
-                    Update::Discard
+                    RecordUpdate::Discard
                 };
                 return Ok((output, update));
             }
@@ -780,12 +843,31 @@ int main(int argc, char **argv) {
         assert!(error.to_string().contains("output exceeded its budget"));
         assert_eq!(memo.run(query(), &pool).await?.stdout, first.stdout);
         eprintln!("shared={shared}: concurrent cold pair {cold:?}, warm hit {warm_elapsed:?}");
+        let negative = || {
+            Invocation::new(
+                Path::new("/usr/bin/gcc"),
+                root,
+                &environment,
+                vec!["-E".into(), "-I".into(), include.clone().into_os_string()],
+                Some(ProbeInput::SourceFile(
+                    b"#include \"optional.h\"\n".to_vec(),
+                )),
+            )
+        };
+        let failed = memo.run(negative(), &pool).await?;
+        assert!(!failed.status.success());
+        let repeated = memo.run(negative(), &pool).await?;
+        assert_eq!(repeated.status, failed.status);
+        assert_eq!(repeated.stderr, failed.stderr);
         fs_err::write(include.join("optional.h"), b"FOUND_HEADER\n")?;
         let changed = memo.run(query(), &pool).await?;
         assert!(changed.status.success());
         let output = String::from_utf8_lossy(&changed.stdout);
         assert!(output.contains("FOUND_HEADER"));
         assert!(!output.contains("MISSING_HEADER"));
+        let recovered = memo.run(negative(), &pool).await?;
+        assert!(recovered.status.success());
+        assert!(String::from_utf8_lossy(&recovered.stdout).contains("FOUND_HEADER"));
         drop(memo);
         for broker in brokers {
             broker
@@ -865,17 +947,14 @@ int main(int argc, char **argv) {
             stdout: b"not a reusable result".to_vec(),
             stderr: Vec::new(),
         };
-        let Update::Publish(bytes) =
+        let RecordUpdate::Publish(record) =
             super::super::preparation::with_discovery_control(|control| {
                 Record::publication(&output, None, control)
             })?
         else {
             anyhow::bail!("missing capture policy");
         };
-        assert!(matches!(
-            Record::decode(&bytes),
-            Some(Record::CaptureSince(_))
-        ));
+        assert!(matches!(*record, Record::CaptureSince(_)));
         let failed = Output {
             status: std::process::ExitStatus::from_raw(1 << 8),
             ..output
@@ -884,7 +963,7 @@ int main(int argc, char **argv) {
             super::super::preparation::with_discovery_control(|control| Record::publication(
                 &failed, None, control
             ))?,
-            Update::Discard
+            RecordUpdate::Discard
         ));
         Ok(())
     }
@@ -1145,6 +1224,49 @@ int main(int argc, char **argv) {
                 timings.push((mode, elapsed[elapsed.len() / 2], reusable));
             }
             eprintln!("{} {args:?}: {timings:?}", executable.display());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn large_negative_immutable_query_is_reused() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = crate::build_runtime::NativeStore::open(directory.path())?;
+        let probes = Arc::new(ProbeStore::with_store(Some(store)));
+        let scope = ContentId::of(b"large immutable query test");
+        let identity = ContentId::of(b"fixed query executable");
+        let data = vec![b'x'; 2 * MAX_ENTRY_BYTES];
+        let query = || {
+            Invocation::new(
+                Path::new("/bin/sh"),
+                directory.path(),
+                &[],
+                vec![
+                    "-c".into(),
+                    "/bin/cat \"$1\"; printf '%s' \"$1\" >&2; exit 1".into(),
+                    "probe".into(),
+                ],
+                Some(ProbeInput::SourceFile(data.clone())),
+            )
+        };
+        let mut first = None;
+        for _ in 0..2 {
+            let (transport, broker) =
+                crate::server::shared::digests::test_transport(scope, Arc::clone(&probes))?;
+            let memo = ProbeMemo::shared(transport);
+            let output = memo.run_immutable(&query(), identity)?;
+            assert_eq!(output.status.code(), Some(1));
+            assert_eq!(output.stdout, data);
+            // The temporary source name differs on every physical execution.
+            if let Some(stderr) = &first {
+                assert_eq!(&output.stderr, stderr);
+            } else {
+                first = Some(output.stderr);
+            }
+            drop(memo);
+            broker
+                .join()
+                .map_err(|_| anyhow::anyhow!("memo broker panicked"))??;
         }
         Ok(())
     }

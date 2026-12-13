@@ -17,6 +17,7 @@ use std::{
 pub(super) struct Policy {
     pub(super) preparation: NativePreparation,
     pub(super) executables: HashSet<PathBuf>,
+    pub(super) native_target: Option<crate::build_runtime::ContentId>,
 }
 
 pub(super) struct Query<'a> {
@@ -96,6 +97,7 @@ mod retained {
         tree: TreeId,
         file_digests: FileDigestEvidence,
         paths: DiscoveryPaths,
+        status: i32,
         #[serde(with = "serde_bytes")]
         stdout: Vec<u8>,
         #[serde(with = "serde_bytes")]
@@ -111,6 +113,7 @@ mod retained {
         tree: TreeId,
         file_digests: &'a FileDigestEvidence,
         paths: &'a DiscoveryPaths,
+        status: i32,
         #[serde(with = "serde_bytes")]
         stdout: &'a [u8],
         #[serde(with = "serde_bytes")]
@@ -261,93 +264,6 @@ mod retained {
         Ok(())
     }
 
-    fn witnessable_options(arguments: &[std::ffi::OsString]) -> bool {
-        // Clang's driver injects validation-only frontend controls even for
-        // ordinary translation units. These do not enable modules or plugins.
-        fn validation_only(option: &[u8]) -> bool {
-            matches!(
-                option,
-                b"-fmodules-validate-system-headers" | b"-fvalidate-ast-input-files-content"
-            )
-        }
-
-        let mut arguments = arguments.iter();
-        while let Some(argument) = arguments.next() {
-            // The physical preprocessor still sees the original native
-            // target flag. A file witness cannot establish that the next
-            // process runs with the same CPU features (e.g. heterogeneous
-            // cores or a changed affinity mask). The existing backend
-            // target resolution is not an observation of this process.
-            if super::super::c::is_native_codegen_arg(argument) {
-                return false;
-            }
-            let option = argument.as_encoded_bytes();
-            if option == b"-Xclang" {
-                if !arguments
-                    .next()
-                    .is_some_and(|arg| validation_only(arg.as_encoded_bytes()))
-                {
-                    return false;
-                }
-            } else if let Some(frontend) = option.strip_prefix(b"-Xclang=") {
-                if !validation_only(frontend) {
-                    return false;
-                }
-            } else if !validation_only(option)
-                && [
-                    b"-B".as_slice(),
-                    b"-Xassembler",
-                    b"-mllvm",
-                    b"-Wp,",
-                    b"-fplugin",
-                    b"-fmodules",
-                    b"-fcxx-modules",
-                    b"-fimplicit-modules",
-                    b"-serialize-diagnostics",
-                    b"-MJ",
-                    b"-ftime-report",
-                    b"-fmem-report",
-                    b"-fstats",
-                    b"-ftime-trace",
-                ]
-                .iter()
-                .any(|prefix| option.starts_with(prefix))
-                || option == b"-v"
-            {
-                return false;
-            }
-        }
-        true
-    }
-
-    #[cfg(test)]
-    #[test]
-    fn frontend_validation_does_not_enable_opaque_extensions() {
-        let options = |args: &[&str]| {
-            args.iter()
-                .map(std::ffi::OsString::from)
-                .collect::<Vec<_>>()
-        };
-        assert!(witnessable_options(&options(&[
-            "-fpch-validate-input-files-content",
-            "-Xclang",
-            "-fmodules-validate-system-headers"
-        ])));
-        for args in [
-            &["-Xclang", "-load"][..],
-            &["-Xclang=-plugin"],
-            &["-fmodules"],
-            &["-Xclang"],
-            &["-ftime-report"],
-            &["-march=native"],
-            &["-mcpu=native"],
-            &["-mtune=native"],
-            &["-v"],
-        ] {
-            assert!(!witnessable_options(&options(args)));
-        }
-    }
-
     impl Query<'_> {
         fn closed_command(&self) -> std::process::Command {
             let mut command = super::super::process_command(self.executable);
@@ -373,14 +289,7 @@ mod retained {
         }
 
         pub(super) fn eligible(&self) -> bool {
-            self.environment
-                .get(std::ffi::OsStr::new("SOURCE_DATE_EPOCH"))
-                .is_some_and(|epoch| {
-                    epoch
-                        .to_str()
-                        .is_some_and(|epoch| epoch.parse::<u64>().is_ok())
-                })
-                && !self.environment.iter().any(|(name, value)| {
+            !self.environment.iter().any(|(name, value)| {
                     !value.is_empty()
                         && matches!(
                             name.to_str(),
@@ -388,8 +297,6 @@ mod retained {
                                 "LD_PRELOAD"
                                     | "LD_AUDIT"
                                     | "CCC_OVERRIDE_OPTIONS"
-                                    | "GCC_EXEC_PREFIX"
-                                    | "COMPILER_PATH"
                                     | "DEPENDENCIES_OUTPUT"
                                     | "SUNPRO_DEPENDENCIES"
                                     | "GCC_COMPARE_DEBUG"
@@ -401,14 +308,16 @@ mod retained {
                 && fs::symlink_metadata("/etc/ld.so.preload")
                     .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
                 && !super::super::c_driver_environment::opaque_driver_extension(self.arguments)
-                && witnessable_options(self.arguments)
                 && self
                     .depfile
                     .as_ref()
                     .is_none_or(|path| regular_output(path).is_ok())
         }
 
-        fn effects_match(&self, writes: &BTreeMap<PathBuf, Vec<u8>>) -> bool {
+        fn effects_match(&self, writes: &BTreeMap<PathBuf, Vec<u8>>, success: bool) -> bool {
+            if !success && writes.is_empty() {
+                return true;
+            }
             self.depfile.as_ref().map_or(writes.is_empty(), |path| {
                 writes.len() == 1 && writes.contains_key(path)
             })
@@ -420,13 +329,14 @@ mod retained {
             policy: &Policy,
             control: &QueryControl<'_>,
         ) -> Result<bool> {
-            if !self.effects_match(&proof.writes)
-                || !match (&proof.destination, &self.depfile) {
-                    (Some(destination), Some(path)) => destination.matches(path),
-                    (None, None) => true,
-                    _ => false,
-                }
-                || !known(&proof.paths, policy)
+            if !self.effects_match(
+                &proof.writes,
+                std::process::ExitStatus::from_raw(proof.status).success(),
+            ) || !match (&proof.destination, &self.depfile) {
+                (Some(destination), Some(path)) => destination.matches(path),
+                (None, None) => true,
+                _ => false,
+            } || !known(&proof.paths, policy)
                 || (proof.stdout.len() as u64).saturating_add(proof.stderr.len() as u64)
                     > control.output_limit
                 || !proof.witness.validate_in(self.cwd, control)?
@@ -477,7 +387,7 @@ mod retained {
             proof.paths.proof = Some(std::sync::Arc::new(proof.witness));
             Ok(Some((
                 Output {
-                    status: std::process::ExitStatus::from_raw(0),
+                    status: std::process::ExitStatus::from_raw(proof.status),
                     stdout: proof.stdout,
                     stderr: proof.stderr,
                 },
@@ -495,9 +405,9 @@ mod retained {
             let Some(witness) = observed.witness else {
                 return Ok(None);
             };
-            if !observed.output.status.success()
+            if observed.output.status.code().is_none()
                 || !known(paths, policy)
-                || !self.effects_match(&observed.writes)
+                || !self.effects_match(&observed.writes, observed.output.status.success())
                 || !witness.validate_in(self.cwd, control)?
             {
                 return Ok(None);
@@ -524,6 +434,7 @@ mod retained {
                 tree: tree.id(),
                 file_digests: &file_digests,
                 paths,
+                status: observed.output.status.into_raw(),
                 stdout: &observed.output.stdout,
                 stderr: &observed.output.stderr,
                 writes: observed.writes,
@@ -589,11 +500,12 @@ mod retained {
             memo: &super::super::probe_memo::ProbeMemo,
         ) -> Result<(Output, DiscoveryPaths)> {
             let key = sccache_binary_codec::encoding().digest(
-                b"c-source-preprocessing-proof-v5",
+                b"c-source-preprocessing-proof-v6",
                 &(
                     self.executable,
                     super::super::invocation_argv0(self.executable.as_os_str()),
                     self.arguments,
+                    policy.native_target,
                     self.cwd,
                     self.environment,
                     self.stdin.map(ContentId::of),

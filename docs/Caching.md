@@ -48,6 +48,9 @@ We also take into account in the hash:
 
 See https://github.com/mozilla/sccache/blob/8567bbe2ba493153e76177c1f9a6f98cc7ba419f/src/compiler/c.rs#L84
 
-C/C++ preprocessing runs as input discovery; there is no separate
-preprocessor cache. The resulting action and verified input tree are the
-native cache identity. See [native CAS](NativeCache.md).
+C/C++ preprocessing runs as input discovery. The host-local preparation memo
+can reuse the retained source stream and dependencies, including native CPU
+selection. The resulting action and input tree are the native cache identity.
+Timing and statistics reports are ordinary retained outputs: normal hits replay
+the original report, and `SCCACHE_RECACHE=1` requests a new execution when actual
+timing measurements are needed. See [native CAS](NativeCache.md).
