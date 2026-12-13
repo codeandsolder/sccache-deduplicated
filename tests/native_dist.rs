@@ -7162,7 +7162,7 @@ fn native_relocatable_module_coordinates(fixture: &DirectCompilerFixture<'_>) ->
     let produce = |root: &Path, refresh: bool| {
         produce_relocatable_module(fixture, root, refresh, "math", &[])
     };
-    let (key, artifacts) = verify_module_pair(&roots, "math", &produce)?;
+    let (key, artifacts) = verify_module_pair(&roots, "math", produce)?;
     let produce_outer = |root: &Path, refresh: bool| {
         produce_relocatable_module(
             fixture,
@@ -7176,7 +7176,7 @@ fn native_relocatable_module_coordinates(fixture: &DirectCompilerFixture<'_>) ->
             ],
         )
     };
-    let (outer_key, outer_artifacts) = verify_module_pair(&roots, "outer", &produce_outer)?;
+    let (outer_key, outer_artifacts) = verify_module_pair(&roots, "outer", produce_outer)?;
     let consume = |expected| -> Result<()> {
         let cwd = &roots[1];
         fixture.run_configured(
