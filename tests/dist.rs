@@ -258,6 +258,37 @@ extern "C" void specific_target_cpp(int *dst, const int *a, const int *b) {
     );
 }
 
+// Native is whatever the requesting compiler considers its CPU. Compare the
+// complete object against its direct invocation rather than assuming a CPU's
+// ISA feature dependencies or compiler-specific feature state.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn direct_cpu_target_reference(
+    compiler: &std::path::Path,
+    flags: &[&str],
+    is_cxx: bool,
+    source: &std::path::Path,
+    output: &std::path::Path,
+) -> Result<Vec<u8>> {
+    let mut reference = std::process::Command::new(compiler);
+    reference.args(flags);
+    if is_cxx {
+        reference.arg("-std=c++20");
+    }
+    let result = reference
+        .arg("-c")
+        .arg(source)
+        .arg("-o")
+        .arg(output)
+        .output()?;
+    ensure!(
+        result.status.success(),
+        "{} direct reference compilation failed: {}",
+        compiler.display(),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    Ok(std::fs::read(output)?)
+}
+
 /// GCC/Clang C and C++ jobs targeting native and explicit v4 must match the
 /// initiating compiler's exact codegen even on a different worker CPU, and
 /// every repeat must hit cache.
@@ -325,36 +356,19 @@ fn dist_c_native_target_codegen_and_cache(fixture: &mut WarmDistFixture) -> Resu
             assert_eq!(
                 cold.dist_compiles.values().sum::<usize>()
                     - before.dist_compiles.values().sum::<usize>(),
-                misses as usize
+                usize::try_from(misses)?
             );
             ensure!(!first.is_empty(), "distributed compile produced no object");
-            // Native is whatever the *requesting compiler* considers its CPU.
-            // Different hosted runner CPUs, compiler versions, or ISA feature
-            // dependencies can affect whether -mno-avx2 disables __AVX2__.
-            // Comparing the complete object against the initiating compiler's
-            // actual direct invocation tests equivalence without guessing that
-            // feature state or weakening the requirement for exact codegen.
             let reference_output = root.join(format!("reference-{case}-{index}.o"));
-            let mut reference = std::process::Command::new(&compiler_path);
-            reference.args(flags);
-            if is_cxx {
-                reference.arg("-std=c++20");
-            }
-            let reference_result = reference
-                .arg("-c")
-                .arg(root.join(source))
-                .arg("-o")
-                .arg(&reference_output)
-                .output()?;
-            ensure!(
-                reference_result.status.success(),
-                "{} direct {case} reference failed: {}",
-                compiler_path.display(),
-                String::from_utf8_lossy(&reference_result.stderr)
-            );
             assert_eq!(
                 first,
-                std::fs::read(reference_output)?,
+                direct_cpu_target_reference(
+                    &compiler_path,
+                    flags,
+                    is_cxx,
+                    &root.join(source),
+                    &reference_output
+                )?,
                 "{} {case} distributed codegen differs from requesting compiler",
                 compiler_path.display()
             );
