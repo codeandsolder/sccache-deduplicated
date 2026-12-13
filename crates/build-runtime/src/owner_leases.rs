@@ -25,7 +25,9 @@ const BLOB_BYTES: usize = 256;
 mod projection;
 
 enum ObjectPins {
-    Blobs(UploadReservation),
+    Blobs {
+        _reservation: UploadReservation,
+    },
     // The entire closure is already retained by other objects in this group.
     Covered,
     Package {
@@ -49,7 +51,7 @@ impl Group {
         self.objects
             .values()
             .filter_map(|pins| match pins {
-                ObjectPins::Blobs(pins) => Some(pins.owner_pin_capacity()),
+                ObjectPins::Blobs { _reservation: pins } => Some(pins.owner_pin_capacity()),
                 ObjectPins::Covered | ObjectPins::Package { .. } => None,
             })
             .fold((0, 0), |(len, capacity), (next_len, next_capacity)| {
@@ -257,7 +259,7 @@ impl OwnerLeases {
                 return Ok(None);
             }
             pins.compact_owner_pins()?;
-            Ok(Some(ObjectPins::Blobs(pins)))
+            Ok(Some(ObjectPins::Blobs { _reservation: pins }))
         }
     }
 
@@ -1002,10 +1004,16 @@ mod tests {
             alias.outputs.insert(format!("alias-{index}"), artifact);
             manifests.push(alias);
         }
+        let start = std::sync::Barrier::new(manifests.len());
         std::thread::scope(|scope| -> Result<()> {
             let workers: Vec<_> = manifests
                 .iter()
-                .map(|manifest| scope.spawn(|| acquire(&leases, group, false, manifest)))
+                .map(|manifest| {
+                    scope.spawn(|| {
+                        start.wait();
+                        acquire(&leases, group, false, manifest)
+                    })
+                })
                 .collect();
             for worker in workers {
                 assert!(matches!(
@@ -1032,8 +1040,13 @@ mod tests {
     }
 
     #[test]
-    fn release_or_reap_during_delta_reservation_cannot_resurrect_group() -> Result<()> {
-        for reap in [false, true] {
+    fn release_or_expiry_during_delta_reservation_cannot_resurrect_group() -> Result<()> {
+        enum EndLease {
+            Release,
+            Reap,
+            Expire,
+        }
+        for end in [EndLease::Release, EndLease::Reap, EndLease::Expire] {
             let dir = tempfile::tempdir()?;
             let store = NativeStore::open(dir.path())?;
             let (action, original) = publish(&store, "one", b"first")?;
@@ -1050,19 +1063,39 @@ mod tests {
             std::thread::scope(|scope| -> Result<()> {
                 let worker = scope.spawn(|| acquire(&leases, group, true, &new));
                 entered.recv_timeout(Duration::from_secs(30))?;
-                if reap {
-                    let expired = leases
-                        .lock()?
-                        .expire(Instant::now() + Duration::from_secs(61));
-                    drop(expired);
-                } else {
-                    assert_eq!(
+                match end {
+                    EndLease::Release => assert_eq!(
                         leases.handle(OwnerLeaseRequest::Release { group })?,
                         OwnerLeaseReply::Released
-                    );
+                    ),
+                    EndLease::Reap => {
+                        let expired = leases
+                            .lock()?
+                            .expire(Instant::now() + Duration::from_secs(61));
+                        drop(expired);
+                    }
+                    EndLease::Expire => {
+                        // Expire the deadline without running the reaper: commit
+                        // must reject even if the old pins are still resident.
+                        let mut state = leases.lock()?;
+                        let State {
+                            groups,
+                            expirations,
+                            ..
+                        } = &mut *state;
+                        State::touch(
+                            expirations,
+                            group,
+                            groups.get_mut(&group).context("missing group")?,
+                            Instant::now(),
+                        );
+                    }
                 }
                 store.collect_garbage(32)?;
-                assert!(store.open_available_physical(original_blob)?.is_none());
+                assert_eq!(
+                    store.open_available_physical(original_blob)?.is_some(),
+                    matches!(end, EndLease::Expire)
+                );
                 resume.send(())?;
                 assert_eq!(
                     worker.join().expect("acquisition panicked")?,
@@ -1070,10 +1103,12 @@ mod tests {
                 );
                 Ok(())
             })?;
+            leases.reap()?;
             assert!(leases.lock()?.groups.is_empty());
             assert_eq!(leases.lock()?.bytes, 0);
             store.evict(other_action.key()?)?;
             store.collect_garbage(32)?;
+            assert!(store.open_available_physical(original_blob)?.is_none());
             assert!(store.open_available_physical(new_blob)?.is_none());
         }
         Ok(())
