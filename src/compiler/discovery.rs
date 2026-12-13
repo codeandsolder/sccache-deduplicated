@@ -10,7 +10,7 @@ use std::{
 use crate::build_runtime::DiscoveryMode;
 use anyhow::{Context, Result, ensure};
 
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct DiscoveryPaths {
     pub files: BTreeSet<PathBuf>,
     pub opened_files: BTreeSet<PathBuf>,
@@ -83,6 +83,21 @@ pub(super) fn selected_child_executable(
 }
 
 impl DiscoveryPaths {
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(super) fn from_runtime(observed: crate::build_runtime::discovery::DiscoveryPaths) -> Self {
+        Self {
+            files: observed.files,
+            opened_files: observed.opened_files,
+            directories: observed.directories,
+            executed_files: observed.executed_files,
+            interpreter_files: observed.interpreter_files,
+            first_followup_exec: observed.exec_boundary.map(|boundary| boundary.invoked),
+        }
+    }
+
     pub(super) fn query(
         executable: &Path,
         arguments: &[OsString],
@@ -122,17 +137,7 @@ impl DiscoveryPaths {
                 .envs(environment)
                 .args(arguments);
             let (output, observed) = super::probe::run(command, private, excluded, stdin, mode)?;
-            Ok((
-                output,
-                Self {
-                    files: observed.files,
-                    opened_files: observed.opened_files,
-                    directories: observed.directories,
-                    executed_files: observed.executed_files,
-                    interpreter_files: observed.interpreter_files,
-                    first_followup_exec: observed.exec_boundary.map(|boundary| boundary.invoked),
-                },
-            ))
+            Ok((output, Self::from_runtime(observed)))
         }
         #[cfg(not(all(
             target_env = "gnu",

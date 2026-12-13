@@ -2140,6 +2140,8 @@ fn observe_on_tracer(
         writable: BTreeSet::new(),
         physical_metadata: std::collections::BTreeMap::new(),
         descriptor_origins: super::DescriptorOrigins::default(),
+        output_descriptors: Default::default(),
+        output_pending: Default::default(),
         paths: super::DiscoveryPaths::default(),
         incomplete: None,
         mode: DiscoveryMode::Observe,

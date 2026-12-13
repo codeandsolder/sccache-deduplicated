@@ -6,6 +6,8 @@ pub mod digests;
 mod executor;
 mod peer;
 #[cfg(feature = "dist-client")]
+pub(crate) mod probe_artifact;
+#[cfg(feature = "dist-client")]
 pub mod probe_store;
 pub use peer::Peer;
 
@@ -105,6 +107,7 @@ pub(super) fn for_listener(
     config: &Config,
     client: &Client,
     addr: &crate::net::SocketAddr,
+    #[cfg(feature = "dist-client")] store: Option<crate::build_runtime::NativeStore>,
 ) -> io::Result<Option<Arc<SharedExecutor>>> {
     if let Some(policy) = config.shared_daemon.clone() {
         if !addr.is_unix_path() {
@@ -114,7 +117,14 @@ pub(super) fn for_listener(
             ));
         }
         Ok(Some(Arc::new(
-            SharedExecutor::new(config, policy, client.clone()).map_err(io::Error::other)?,
+            SharedExecutor::new(
+                config,
+                policy,
+                client.clone(),
+                #[cfg(feature = "dist-client")]
+                store,
+            )
+            .map_err(io::Error::other)?,
         )))
     } else {
         Ok(None)
@@ -223,6 +233,7 @@ impl SharedExecutor {
         config: &Config,
         policy: SharedDaemonConfig,
         jobserver: Client,
+        #[cfg(feature = "dist-client")] store: Option<crate::build_runtime::NativeStore>,
     ) -> Result<Self> {
         ensure!(
             !config.client_side_mode,
@@ -289,7 +300,7 @@ impl SharedExecutor {
             #[cfg(feature = "dist-client")]
             digest_memo: Arc::default(),
             #[cfg(feature = "dist-client")]
-            probe_store: Arc::default(),
+            probe_store: Arc::new(probe_store::ProbeStore::with_store(store)),
         })
     }
 

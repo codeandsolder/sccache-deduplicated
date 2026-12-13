@@ -1,0 +1,372 @@
+//! Reuse an observed preprocessing stream only while both its physical
+//! lookup witness and its captured content tree are still current.
+use super::{discovery::DiscoveryPaths, native::NativePreparation};
+use crate::{
+    build_runtime::{ContentId, DiscoveryMode},
+    server::activity::{IntervalKind, TraceInterval},
+};
+use anyhow::Result;
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    ffi::OsString,
+    path::{Path, PathBuf},
+    process::Output,
+};
+
+#[derive(Clone)]
+pub(super) struct Policy {
+    pub(super) preparation: NativePreparation,
+    pub(super) executables: HashSet<PathBuf>,
+}
+
+pub(super) struct Query<'a> {
+    pub(super) executable: &'a Path,
+    pub(super) arguments: &'a [OsString],
+    pub(super) cwd: &'a Path,
+    pub(super) environment: &'a BTreeMap<OsString, OsString>,
+    pub(super) private: &'a Path,
+    pub(super) excluded: &'a BTreeSet<PathBuf>,
+    pub(super) stdin: Option<&'a [u8]>,
+    pub(super) phase: IntervalKind,
+    pub(super) depfile: Option<PathBuf>,
+}
+
+impl Query<'_> {
+    fn ordinary(&self) -> Result<(Output, DiscoveryPaths)> {
+        let _interval = TraceInterval::new(self.phase);
+        DiscoveryPaths::query_native(
+            self.executable,
+            self.arguments,
+            self.cwd,
+            self.environment,
+            self.private,
+            self.excluded,
+            self.stdin,
+            DiscoveryMode::NormalizeAndObserve,
+        )
+    }
+
+    pub(super) fn run(&self, policy: Option<&Policy>) -> Result<(Output, DiscoveryPaths)> {
+        #[cfg(all(
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        if let Some(policy) = policy
+            && let Some(memo) = super::preparation::probe_memo()
+            && self.eligible()
+        {
+            return self.retained(policy, &memo);
+        }
+        let _ = policy;
+        self.ordinary()
+    }
+}
+
+#[cfg(all(
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod retained {
+    use super::*;
+    use crate::{
+        build_runtime::{QueryControl, TreeId, discovery::ProbeWitness},
+        dist::{PathTransformer, pkg::CompilerInputs},
+        server::shared::probe_artifact::{self, ArtifactUpdate},
+    };
+    use anyhow::ensure;
+    use serde::{Deserialize, Serialize};
+    use std::{
+        fs,
+        io::Write as _,
+        os::unix::{
+            fs::{MetadataExt as _, OpenOptionsExt as _},
+            process::ExitStatusExt as _,
+        },
+    };
+
+    #[derive(Serialize, Deserialize)]
+    struct Proof {
+        witness: ProbeWitness,
+        tree: TreeId,
+        paths: DiscoveryPaths,
+        #[serde(with = "serde_bytes")]
+        stdout: Vec<u8>,
+        #[serde(with = "serde_bytes")]
+        stderr: Vec<u8>,
+        writes: BTreeMap<PathBuf, Vec<u8>>,
+    }
+
+    fn known(paths: &DiscoveryPaths, policy: &Policy) -> bool {
+        !paths.executed_files.is_empty()
+            && paths.executed_files.iter().all(|path| {
+                path.canonicalize()
+                    .is_ok_and(|path| policy.executables.contains(&path))
+            })
+    }
+
+    fn capture(witness: &ProbeWitness, paths: &DiscoveryPaths, policy: &Policy) -> Result<TreeId> {
+        let mut inputs = CompilerInputs::new(PathTransformer::new());
+        for path in witness
+            .observed_paths()
+            .chain(paths.files.iter().map(PathBuf::as_path))
+            .chain(paths.executed_files.iter().map(PathBuf::as_path))
+            .chain(paths.interpreter_files.iter().map(PathBuf::as_path))
+        {
+            match fs::metadata(path) {
+                Ok(metadata) if metadata.is_file() => inputs.file(path, None)?,
+                Ok(metadata) if metadata.is_dir() => {
+                    if path != Path::new("/") {
+                        inputs.directory(path)?;
+                    }
+                }
+                Ok(_) => anyhow::bail!("unsupported source input {}", path.display()),
+                Err(error)
+                    if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        for directory in &paths.directories {
+            if directory != Path::new("/") {
+                inputs.directory(directory)?;
+            }
+        }
+        Ok(policy
+            .preparation
+            .prepare_mapping(inputs.into_native_mapping()?)?
+            .id())
+    }
+
+    fn regular_output(path: &Path) -> Result<()> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => ensure!(
+                meta.is_file() && meta.nlink() == 1,
+                "depfile is not an ordinary independent file"
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
+    }
+
+    fn replay(path: &Path, bytes: &[u8]) -> Result<()> {
+        regular_output(path)?;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o666)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        let meta = file.metadata()?;
+        let current = fs::symlink_metadata(path)?;
+        ensure!(
+            meta.is_file()
+                && meta.nlink() == 1
+                && meta.ino() == current.ino()
+                && meta.dev() == current.dev(),
+            "depfile changed while opening"
+        );
+        file.set_len(0)?;
+        file.write_all(bytes)?;
+        Ok(())
+    }
+
+    impl Query<'_> {
+        pub(super) fn eligible(&self) -> bool {
+            self.environment
+                .get(std::ffi::OsStr::new("SOURCE_DATE_EPOCH"))
+                .is_some_and(|epoch| {
+                    epoch
+                        .to_str()
+                        .is_some_and(|epoch| epoch.parse::<u64>().is_ok())
+                })
+                && !self.environment.iter().any(|(name, value)| {
+                    !value.is_empty()
+                        && matches!(
+                            name.to_str(),
+                            Some(
+                                "LD_PRELOAD"
+                                    | "LD_AUDIT"
+                                    | "CCC_OVERRIDE_OPTIONS"
+                                    | "GCC_EXEC_PREFIX"
+                                    | "COMPILER_PATH"
+                                    | "DEPENDENCIES_OUTPUT"
+                                    | "SUNPRO_DEPENDENCIES"
+                                    | "GCC_COMPARE_DEBUG"
+                            )
+                        )
+                })
+                && !super::super::c_driver_environment::opaque_driver_extension(self.arguments)
+                && !self.arguments.iter().any(|arg| {
+                    let b = arg.as_encoded_bytes();
+                    [
+                        b"-B".as_slice(),
+                        b"-Xclang",
+                        b"-Xassembler",
+                        b"-mllvm",
+                        b"-Wp,",
+                        b"-fplugin",
+                        b"-fmodules",
+                        b"-serialize-diagnostics",
+                        b"-MJ",
+                    ]
+                    .iter()
+                    .any(|prefix| b.starts_with(prefix))
+                })
+                && self
+                    .depfile
+                    .as_ref()
+                    .is_none_or(|path| regular_output(path).is_ok())
+        }
+
+        fn effects_match(&self, writes: &BTreeMap<PathBuf, Vec<u8>>) -> bool {
+            match &self.depfile {
+                Some(path) => writes.len() == 1 && writes.contains_key(path),
+                None => writes.is_empty(),
+            }
+        }
+
+        fn current(
+            &self,
+            proof: &Proof,
+            policy: &Policy,
+            control: &QueryControl<'_>,
+        ) -> Result<bool> {
+            if !self.effects_match(&proof.writes)
+                || !known(&proof.paths, policy)
+                || (proof.stdout.len() as u64).saturating_add(proof.stderr.len() as u64)
+                    > control.output_limit
+                || !proof.witness.validate_in(self.cwd, control)?
+            {
+                return Ok(false);
+            }
+            Ok(capture(&proof.witness, &proof.paths, policy)? == proof.tree
+                && proof.witness.validate_in(self.cwd, control)?)
+        }
+
+        pub(super) fn retained(
+            &self,
+            policy: &Policy,
+            memo: &super::super::probe_memo::ProbeMemo,
+        ) -> Result<(Output, DiscoveryPaths)> {
+            let key = sccache_binary_codec::encoding().digest(
+                b"c-source-preprocessing-proof-v1",
+                &(
+                    self.executable,
+                    super::super::invocation_argv0(self.executable.as_os_str()),
+                    self.arguments,
+                    self.cwd,
+                    self.environment,
+                    self.stdin.map(ContentId::of),
+                    self.excluded,
+                    &self.depfile,
+                ),
+            )?;
+            super::super::preparation::with_discovery_control(|control| {
+                memo.artifact(key, |candidate| {
+                    if let Some(candidate) = candidate {
+                        let hit = (|| -> Result<Option<_>> {
+                            let proof: Proof = candidate.decode()?;
+                            if !self.current(&proof, policy, control)? {
+                                return Ok(None);
+                            }
+                            control.check()?;
+                            for (path, bytes) in &proof.writes {
+                                replay(path, bytes)?;
+                            }
+                            Ok(Some((
+                                Output {
+                                    status: std::process::ExitStatus::from_raw(0),
+                                    stdout: proof.stdout,
+                                    stderr: proof.stderr,
+                                },
+                                proof.paths,
+                            )))
+                        })();
+                        match hit {
+                            Ok(Some(result)) => return Ok((result, ArtifactUpdate::Keep)),
+                            Ok(None) => {}
+                            Err(error) => {
+                                debug!("source preprocessing observation unavailable: {error:#}")
+                            }
+                        }
+                    }
+                    control.check()?;
+                    let mut command = super::super::process_command(self.executable);
+                    command
+                        .current_dir(self.cwd)
+                        .env_clear()
+                        .envs(self.environment)
+                        .args(self.arguments);
+                    let mut excluded = self.excluded.clone();
+                    excluded.extend(self.depfile.iter().cloned());
+                    let (output, mut observed) = {
+                        let _interval = TraceInterval::new(self.phase);
+                        crate::build_runtime::discovery::query(
+                            command,
+                            self.private,
+                            &excluded,
+                            self.stdin,
+                            DiscoveryMode::NormalizeAndWitness,
+                            control,
+                        )?
+                    };
+                    let witness = observed.probe_witness.take();
+                    let writes = std::mem::take(&mut observed.output_writes);
+                    let paths = DiscoveryPaths::from_runtime(observed);
+                    let publication = (|| -> Result<Option<_>> {
+                        let Some(witness) = witness else {
+                            return Ok(None);
+                        };
+                        if !output.status.success()
+                            || !known(&paths, policy)
+                            || !self.effects_match(&writes)
+                            || !witness.validate_in(self.cwd, control)?
+                        {
+                            return Ok(None);
+                        }
+                        for (path, bytes) in &writes {
+                            regular_output(path)?;
+                            if fs::read(path)? != *bytes {
+                                return Ok(None);
+                            }
+                        }
+                        let tree = capture(&witness, &paths, policy)?;
+                        if !witness.validate_in(self.cwd, control)? {
+                            return Ok(None);
+                        }
+                        // Borrow the captured streams rather than duplicate large translations.
+                        #[derive(Serialize)]
+                        struct Publication<'a> {
+                            witness: ProbeWitness,
+                            tree: TreeId,
+                            paths: &'a DiscoveryPaths,
+                            #[serde(with = "serde_bytes")]
+                            stdout: &'a [u8],
+                            #[serde(with = "serde_bytes")]
+                            stderr: &'a [u8],
+                            writes: BTreeMap<PathBuf, Vec<u8>>,
+                        }
+                        Ok(Some(probe_artifact::encode(&Publication {
+                            witness,
+                            tree,
+                            paths: &paths,
+                            stdout: &output.stdout,
+                            stderr: &output.stderr,
+                            writes,
+                        })?))
+                    })();
+                    let update = match publication {
+                        Ok(Some(file)) => ArtifactUpdate::Publish(file),
+                        Ok(None) => ArtifactUpdate::Discard,
+                        Err(error) => {
+                            debug!("source preprocessing observation not retained: {error:#}");
+                            ArtifactUpdate::Discard
+                        }
+                    };
+                    Ok(((output, paths), update))
+                })
+            })
+        }
+    }
+}

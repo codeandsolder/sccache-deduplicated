@@ -63,6 +63,8 @@ pub enum DiscoveryMode {
     Witness,
     /// Collect observations and normalize metadata to the worker contract.
     NormalizeAndObserve,
+    /// Collect normalized source observations and physical lookup evidence together.
+    NormalizeAndWitness,
     /// Normalize metadata when the compiler itself reports the input closure.
     NormalizeOnly,
 }

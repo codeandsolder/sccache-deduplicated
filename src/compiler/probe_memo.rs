@@ -294,6 +294,54 @@ impl Default for ProbeMemo {
 }
 
 impl ProbeMemo {
+    #[cfg(feature = "dist-server")]
+    pub(crate) fn local_with_store(store: crate::build_runtime::NativeStore) -> Self {
+        Self {
+            backend: Backend::Local(ProbeStore::with_store(Some(store))),
+        }
+    }
+
+    pub(super) fn artifact<T>(
+        &self,
+        key: [u8; 32],
+        work: impl FnOnce(
+            Option<crate::server::shared::probe_artifact::Artifact>,
+        ) -> Result<(T, crate::server::shared::probe_artifact::ArtifactUpdate)>,
+    ) -> Result<T> {
+        use crate::server::shared::probe_artifact::{self, ArtifactUpdate};
+        match &self.backend {
+            Backend::Local(memo) => {
+                let Some(store) = memo.artifact_store() else {
+                    return work(None).map(|(value, _)| value);
+                };
+                memo.transact(
+                    probe_artifact::scope(ContentId::of(b"local compiler probes")),
+                    key,
+                    |candidate| {
+                        let artifact = candidate.and_then(|candidate| {
+                            probe_artifact::load(store, candidate).unwrap_or_else(|error| {
+                                debug!("compiler observation unavailable: {error:#}");
+                                None
+                            })
+                        });
+                        let (value, update) = work(artifact)?;
+                        let update = match update {
+                            ArtifactUpdate::Keep => Update::Keep,
+                            ArtifactUpdate::Discard => Update::Discard,
+                            ArtifactUpdate::Publish(file) => probe_artifact::publish(store, &file)
+                                .unwrap_or_else(|error| {
+                                    debug!("could not retain compiler observation: {error:#}");
+                                    Update::Discard
+                                }),
+                        };
+                        Ok((value, update))
+                    },
+                )
+            }
+            Backend::Shared(transport) => transport.artifact(key, work),
+        }
+    }
+
     pub(crate) const fn shared(transport: MemoTransport) -> Self {
         Self {
             backend: Backend::Shared(transport),

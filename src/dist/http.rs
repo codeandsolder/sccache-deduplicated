@@ -2102,6 +2102,13 @@ mod server {
             self.local_content.clone()
         }
 
+        /// Share the worker's existing managed content store with submission.
+        #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
+        #[must_use]
+        pub fn observation_store(&self) -> crate::build_runtime::NativeStore {
+            self._handler.tree_ingress().store()
+        }
+
         /// Close in-process content admission and wait for any active open
         /// operation to release its reference to the worker before teardown.
         #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]

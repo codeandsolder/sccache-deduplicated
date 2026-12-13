@@ -1149,9 +1149,9 @@ pub(super) fn trace_source_preprocessing(
     cwd: &Path,
     environment: &[(OsString, OsString)],
     stdin: Option<&[u8]>,
+    phase: crate::server::activity::IntervalKind,
+    policy: Option<&super::source_preprocessing::Policy>,
 ) -> Result<(process::Output, super::discovery::DiscoveryPaths)> {
-    use crate::server::activity::{IntervalKind, TraceInterval};
-    let _interval = TraceInterval::new(IntervalKind::CPreprocessor);
     let arguments = preprocess_arguments(
         parsed_args,
         PreprocessMode::PreserveSourceLocations,
@@ -1175,16 +1175,23 @@ pub(super) fn trace_source_preprocessing(
         .values()
         .map(|output| cwd.join(&output.path))
         .collect();
-    let (output, mut paths) = super::discovery::DiscoveryPaths::query_native(
+    let depfile = parsed_args
+        .dependency_args
+        .windows(2)
+        .filter_map(|pair| (pair[0] == "-MF").then(|| cwd.join(&pair[1])))
+        .last();
+    let (output, mut paths) = super::source_preprocessing::Query {
         executable,
-        &arguments,
+        arguments: &arguments,
         cwd,
-        &environment,
-        private.path(),
-        &excluded,
+        environment: &environment,
+        private: private.path(),
+        excluded: &excluded,
         stdin,
-        crate::build_runtime::DiscoveryMode::NormalizeAndObserve,
-    )?;
+        phase,
+        depfile,
+    }
+    .run(policy)?;
     for output in parsed_args.outputs.values() {
         paths.files.remove(&cwd.join(&output.path));
     }

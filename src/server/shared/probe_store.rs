@@ -271,6 +271,7 @@ impl Index {
 
 pub struct ProbeStore {
     index: Mutex<Index>,
+    store: Option<crate::build_runtime::NativeStore>,
 }
 
 impl Default for ProbeStore {
@@ -280,8 +281,20 @@ impl Default for ProbeStore {
 }
 
 impl ProbeStore {
+    pub(crate) fn with_store(store: Option<crate::build_runtime::NativeStore>) -> Self {
+        Self {
+            store,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn artifact_store(&self) -> Option<&crate::build_runtime::NativeStore> {
+        self.store.as_ref()
+    }
+
     fn with_limits(entries: NonZeroUsize, bytes: usize) -> Self {
         Self {
+            store: None,
             index: Mutex::new(Index {
                 slots: LruCache::new(entries),
                 budget: Arc::new(Budget {

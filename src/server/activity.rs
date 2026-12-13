@@ -192,6 +192,9 @@ pub(crate) enum IntervalKind {
     CToolchainInventory,
     ToolchainDigestCapture,
     RetainedArchiveProjection,
+    CAlternateClockPreprocessor,
+    CTokenlessPreprocessor,
+    CProjectedPreprocessor,
 }
 
 impl IntervalKind {
@@ -216,6 +219,9 @@ impl IntervalKind {
             Self::RustDiscoveryParse => "rust_discovery_parse",
             Self::CCompilerIdentity => "c_compiler_identity",
             Self::CPreprocessor => "c_preprocessor",
+            Self::CAlternateClockPreprocessor => "c_preprocessor_alternate_clock",
+            Self::CTokenlessPreprocessor => "c_preprocessor_tokenless",
+            Self::CProjectedPreprocessor => "c_preprocessor_projected",
             Self::CInlineAssemblyScan => "c_inline_assembly_scan",
             Self::CSourceAnalysis => "c_source_analysis",
             Self::NativeLoaderSearch => "native_loader_search",

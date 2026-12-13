@@ -230,6 +230,8 @@ fn get_signal(_status: ExitStatus) -> Option<i32> {
 pub struct NativeClient {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     native: Option<Arc<crate::compiler::NativeCompilerClient>>,
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    observation_store: Option<crate::build_runtime::NativeStore>,
 }
 
 impl NativeClient {
@@ -266,6 +268,7 @@ impl NativeClient {
     pub(crate) fn from_native(client: crate::compiler::NativeCompilerClient) -> Self {
         Self {
             native: Some(Arc::new(client)),
+            observation_store: None,
         }
     }
 
@@ -365,7 +368,13 @@ fn bind_server(
 ) -> io::Result<(crate::net::SocketAddr, StartupRunner)> {
     let settings = ServiceSettings::from_config(config);
     #[cfg(target_os = "linux")]
-    let shared = shared::for_listener(config, client, addr)?;
+    let shared = shared::for_listener(
+        config,
+        client,
+        addr,
+        #[cfg(feature = "dist-client")]
+        native_client.observation_store.clone(),
+    )?;
 
     match addr {
         crate::net::SocketAddr::Net(addr) => {
@@ -552,11 +561,21 @@ pub fn prepare_managed_submission(
     runtime: &Runtime,
     peer: Arc<sccache_cluster_identity::PeerCredentials>,
     local_content: crate::dist::native::LocalContent,
+    observation_store: crate::build_runtime::NativeStore,
 ) -> Result<SubmissionService> {
     crate::commands::require_server_start_authority()?;
     let client = NativeClient::configured_compiler(config)
         .context("node requires native compiler client")?;
-    let native = NativeClient::from_native(client.with_node(peer, local_content)?);
+    let client = client.with_node(peer, local_content)?;
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    let client = client.with_compiler_probes(Arc::new(
+        crate::compiler::probe_memo::ProbeMemo::local_with_store(observation_store.clone()),
+    ));
+    let mut native = NativeClient::from_native(client);
+    native.observation_store = Some(observation_store);
     prepare_submission(config, addr, runtime, Duration::ZERO, None, native)
 }
 

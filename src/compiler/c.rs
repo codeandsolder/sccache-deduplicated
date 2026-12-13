@@ -2296,6 +2296,20 @@ where
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let native_source = false;
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let source_proof = native.as_ref().zip(known_executables.as_ref()).and_then(
+            |(preparation, executables)| {
+                (!super::canonical_native::serialized_compiler_paths(&parsed_args)
+                    && !super::canonical_native::observes_invocation(&parsed_args)
+                    && !super::c_driver_environment::opaque_driver_extension(
+                        &self.original_arguments,
+                    ))
+                .then(|| super::source_preprocessing::Policy {
+                    preparation: preparation.clone(),
+                    executables: executables.clone(),
+                })
+            },
+        );
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let (source_result, source_observation, env_vars) = if native_source {
             let arguments = parsed_args
                 .preprocessor_args
@@ -2313,6 +2327,7 @@ where
             let directory = cwd.clone();
             let query_environment = environment.clone();
             let stdin = self.stdin.clone();
+            let proof = source_proof.clone();
             let (output, paths) = super::preparation::blocking(pool, move || {
                 super::gcc::trace_source_preprocessing(
                     kind,
@@ -2321,6 +2336,8 @@ where
                     &directory,
                     &query_environment,
                     stdin.as_deref(),
+                    crate::server::activity::IntervalKind::CPreprocessor,
+                    proof.as_ref(),
                 )
             })
             .await??;
@@ -2372,6 +2389,7 @@ where
                 let args = parsed_args.clone();
                 let directory = cwd.clone();
                 let stdin = self.stdin.clone();
+                let proof = source_proof.clone();
                 super::preparation::blocking(pool, move || {
                     let environment = super::c_driver_environment::qualify_source_epoch(
                         environment,
@@ -2384,6 +2402,8 @@ where
                                     &directory,
                                     candidate,
                                     stdin.as_deref(),
+                                    crate::server::activity::IntervalKind::CAlternateClockPreprocessor,
+                                    proof.as_ref(),
                                 )?;
                             Ok(candidate_output.status == output.status
                                 && candidate_output.stdout == output.stdout
@@ -2557,6 +2577,8 @@ where
                     &directory,
                     &query_environment,
                     stdin.as_deref(),
+                    crate::server::activity::IntervalKind::CPreprocessor,
+                    None,
                 )
             })
             .await??;
@@ -3286,6 +3308,7 @@ where
                 let candidate = candidate.clone();
                 let directory = cwd.clone();
                 let environment = env_vars.clone();
+                let proof = source_proof.clone();
                 let observed = super::preparation::blocking(pool, move || {
                     super::gcc::trace_source_preprocessing(
                         kind,
@@ -3294,6 +3317,8 @@ where
                         &directory,
                         &environment,
                         None,
+                        crate::server::activity::IntervalKind::CTokenlessPreprocessor,
+                        proof.as_ref(),
                     )
                 })
                 .await?;

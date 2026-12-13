@@ -665,6 +665,9 @@ impl ExecutionProjection {
         )?
         .with_argv0(command.argv0.clone())?;
         let output = super::super::preparation::with_discovery_control(|control| {
+            let _interval = crate::server::activity::TraceInterval::new(
+                crate::server::activity::IntervalKind::CProjectedPreprocessor,
+            );
             inputs.projected_discovery(&invocation, control)
         })
         .context("projected preprocessing failed")?;

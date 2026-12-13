@@ -234,6 +234,11 @@ impl ProbeWitness {
         self.validate(control)
     }
 
+    /// Absolute spellings retained by the physical lookup witness.
+    pub fn observed_paths(&self) -> impl Iterator<Item = &Path> {
+        self.paths.keys().map(Path::new)
+    }
+
     pub(super) const fn viable(&self) -> bool {
         !self.volatile
     }
