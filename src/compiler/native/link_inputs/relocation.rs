@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::{closure::LinkClosure, driver::DriverPlan};
+use super::{closure::LinkClosure, compile::SourceObservation, driver::DriverPlan};
 use crate::build_runtime::lexical_path;
 use crate::compiler::{
     args::{ArgsIter, Argument},
@@ -50,6 +50,17 @@ pub(super) fn relative_driver_arguments(
     arguments: &[OsString],
     cwd: &Path,
 ) -> anyhow::Result<Vec<OsString>> {
+    rewrite_driver_arguments(arguments, &|path| relative_operand(cwd, path), &|_| true)
+}
+
+/// The same linker grammar supports both relative lowering and an absolute
+/// execution projection. The latter must not rewrite frontend raw inputs:
+/// those have their own compiler-observed filename contract.
+fn rewrite_driver_arguments(
+    arguments: &[OsString],
+    rewrite: &dyn Fn(&OsStr) -> OsString,
+    raw_input: &dyn Fn(&OsStr) -> bool,
+) -> anyhow::Result<Vec<OsString>> {
     let mut parsed = ArgsIter::new(arguments.iter().cloned(), (gcc::ARGS, clang::ARGS))
         .with_double_dashes()
         .collect::<Result<Vec<_>, _>>()?;
@@ -57,12 +68,12 @@ pub(super) fn relative_driver_arguments(
     let mut spans = Vec::new();
     for (index, arg) in parsed.iter_mut().enumerate() {
         match arg {
-            Argument::Raw(path) => *path = relative_operand(cwd, path),
+            Argument::Raw(path) if raw_input(path) => *path = rewrite(path),
             Argument::WithValue(_, ArgData::Output(path), _) => {
-                *path = relative_operand(cwd, path.as_os_str()).into();
+                *path = rewrite(path.as_os_str()).into();
             }
             Argument::WithValue("-L" | "-T", ArgData::PassThrough(path), _) => {
-                *path = relative_operand(cwd, path);
+                *path = rewrite(path);
             }
             Argument::WithValue(flag @ ("-Wl" | "-Xlinker"), ArgData::PassThrough(value), _) => {
                 let begin = forwarded.len();
@@ -81,7 +92,7 @@ pub(super) fn relative_driver_arguments(
             _ => {}
         }
     }
-    let forwarded = super::closure::relative_arguments(forwarded, cwd)?;
+    let forwarded = super::closure::rewrite_arguments(forwarded, rewrite)?;
     for (index, span) in spans {
         if let Argument::WithValue(flag, ArgData::PassThrough(value), _) = &mut parsed[index] {
             *value = if *flag == "-Wl" {
@@ -100,6 +111,25 @@ pub(super) fn relative_driver_arguments(
         }
     }
     Ok(parsed.iter().flat_map(Argument::iter_os_strings).collect())
+}
+
+/// Absolute spelling is retained in the logical namespace. In contrast
+/// to relative lowering, this does not change the driver's filename policy.
+fn projected_operand(root: &Path, operand: &OsStr) -> OsString {
+    Path::new(operand).strip_prefix(root).map_or_else(
+        |_| operand.to_owned(),
+        |suffix| Path::new(LOGICAL_ROOT).join(suffix).into_os_string(),
+    )
+}
+
+pub(super) fn project_driver_link_operands(
+    arguments: &[OsString],
+    root: &Path,
+    closure: &LinkClosure,
+) -> anyhow::Result<Vec<OsString>> {
+    rewrite_driver_arguments(arguments, &|path| projected_operand(root, path), &|path| {
+        closure.paths.command_absolute.contains(Path::new(path))
+    })
 }
 
 /// A single, explicitly named ELF output has no caller-side filename
@@ -379,6 +409,7 @@ fn observed_path_roles(
     closure: &LinkClosure,
     capture: &CapturedInvocation,
     environment: &BTreeMap<OsString, OsString>,
+    source: Option<&SourceObservation>,
 ) -> Option<(
     std::collections::BTreeSet<PathBuf>,
     std::collections::BTreeSet<PathBuf>,
@@ -391,11 +422,24 @@ fn observed_path_roles(
         "LIBRARY_PATH",
         "LD_LIBRARY_PATH",
         "LD_RUN_PATH",
+        "CPATH",
+        "C_INCLUDE_PATH",
+        "CPLUS_INCLUDE_PATH",
+        "OBJC_INCLUDE_PATH",
     ] {
+        let source_search = matches!(
+            name,
+            "CPATH" | "C_INCLUDE_PATH" | "CPLUS_INCLUDE_PATH" | "OBJC_INCLUDE_PATH"
+        );
+        if source_search && source.is_none() {
+            continue;
+        }
         if let Some(value) = environment.get(OsStr::new(name)) {
             for path in std::env::split_paths(value) {
                 if path.is_absolute() {
-                    absolute.insert(path);
+                    if !source_search {
+                        absolute.insert(path);
+                    }
                 } else {
                     relatives.insert(capture.cwd.join(path));
                 }
@@ -408,6 +452,14 @@ fn observed_path_roles(
         .with_double_dashes()
     {
         let arg = arg.ok()?;
+        if source.is_some()
+            && let Argument::Raw(path) = &arg
+        {
+            let path = Path::new(path);
+            if path.is_relative() && path != Path::new("-") && path != Path::new("--") {
+                relatives.insert(capture.cwd.join(path));
+            }
+        }
         if let Some(
             ArgData::PassThroughPath(path)
             | ArgData::PreprocessorArgumentPath(path)
@@ -419,11 +471,28 @@ fn observed_path_roles(
         ) = arg.get_data()
         {
             if path.is_absolute() {
-                absolute.insert(path.clone());
+                if source.is_some() && matches!(arg.get_data(), Some(ArgData::Output(_))) {
+                    relatives.insert(path.clone());
+                }
+                if source.is_none()
+                    || !matches!(
+                        arg.get_data(),
+                        Some(ArgData::PreprocessorArgumentPath(_) | ArgData::Output(_))
+                    )
+                {
+                    absolute.insert(path.clone());
+                }
             } else {
                 relatives.insert(capture.cwd.join(path));
             }
         }
+    }
+    if let Some(source) = source {
+        relatives.insert(capture.cwd.join("../".repeat(source.parents)));
+        // Absolute sources are witnessed by the actual frontend and its
+        // line markers. Include sibling source directories in the geometry
+        // without treating installed headers as project roots.
+        relatives.extend(source.absolute_sources.iter().cloned());
     }
     Some((relatives, absolute))
 }
@@ -452,12 +521,14 @@ fn collision_free(
             .chain(closure.outputs.keys())
             .chain(&driver.discovery.files)
             .chain(&driver.discovery.directories)
+            .chain(&driver.compilation.inputs)
+            .chain(&driver.compilation.directories)
             .any(|path| collision(path))
-        || driver
-            .discovery
-            .opened_files
-            .iter()
-            .any(|path| contains_path(path, root) && !closure.files.contains(path))
+        || driver.discovery.opened_files.iter().any(|path| {
+            contains_path(path, root)
+                && !closure.files.contains(path)
+                && !driver.compilation.inputs.contains(path)
+        })
         || closure.outputs.keys().any(|path| !safe_output_parent(path))
     {
         debug!(
@@ -465,6 +536,70 @@ fn collision_free(
             root.display(),
             driver.discovery.opened_files,
             closure.outputs
+        );
+        return false;
+    }
+    true
+}
+
+/// A projected namespace must account for both rewritable linker operands
+/// and literal references that cannot be changed by the compiler driver.
+fn namespace_operands_match(
+    driver: &DriverPlan,
+    closure: &LinkClosure,
+    capture: &CapturedInvocation,
+    environment: &BTreeMap<OsString, OsString>,
+    root: &Path,
+    mut absolute: std::collections::BTreeSet<PathBuf>,
+    compound: bool,
+) -> bool {
+    // A caller-selected absolute command operand can move only in a
+    // compound namespace, where the driver's typed arguments are projected.
+    // A symlink spelling outside that namespace must still remain literal.
+    absolute.extend(
+        closure
+            .paths
+            .command_absolute
+            .iter()
+            .filter(|path| !compound || !path.starts_with(root))
+            .cloned(),
+    );
+    if compound
+        && (!crate::compiler::canonical_native::project_coordinate(root)
+            || root.components().count() <= 2)
+    {
+        return false;
+    }
+    if !collision_free(driver, closure, &absolute, root) {
+        return false;
+    }
+    // A literal path can also occur in a non-path option or environment
+    // string, such as a runpath. Do not silently rewrite those bytes.
+    let root_bytes = root.as_os_str().as_encoded_bytes();
+    let linker_arguments = if compound {
+        let Ok(arguments) = super::closure::rewrite_arguments(driver.arguments.clone(), &|path| {
+            projected_operand(root, path)
+        }) else {
+            return false;
+        };
+        arguments
+    } else {
+        driver.arguments.clone()
+    };
+    if linker_arguments
+        .iter()
+        .chain(
+            capture
+                .arguments
+                .iter()
+                .chain(environment.values())
+                .filter(|_| !compound),
+        )
+        .any(|arg| memchr::memmem::find(arg.as_encoded_bytes(), root_bytes).is_some())
+    {
+        debug!(
+            "link relocation rejected: literal reference to {}",
+            root.display()
         );
         return false;
     }
@@ -479,12 +614,14 @@ pub(super) fn discover(
     capture: &CapturedInvocation,
     environment: &BTreeMap<OsString, OsString>,
     relocatable_inputs: &dyn Fn() -> bool,
+    source: Option<&SourceObservation>,
 ) -> Option<PathBuf> {
     if !(driver.native_elf_linker || driver.relocatable_coff_linker())
         || driver.opaque_driver
-        || !driver.compilation.tools.is_empty()
-        || !driver.compilation.generated.is_empty()
-        || !driver.compilation.inputs.is_empty()
+        || (source.is_none()
+            && (!driver.compilation.tools.is_empty()
+                || !driver.compilation.generated.is_empty()
+                || !driver.compilation.inputs.is_empty()))
         || closure.paths.opaque
         || capture.cwd.canonicalize().ok().as_ref() != Some(&capture.cwd)
         || capture
@@ -528,28 +665,20 @@ pub(super) fn discover(
         );
         return None;
     }
-    let (relatives, absolute) = observed_path_roles(closure, capture, environment)?;
+    let (relatives, absolute) = observed_path_roles(closure, capture, environment, source)?;
     let root = anchor(&capture.cwd, relatives.clone()).or_else(|| {
         debug!("link relocation rejected: relative path geometry {relatives:?}");
         None
     })?;
-    if !collision_free(driver, closure, &absolute, &root) {
-        return None;
-    }
-    // A literal path can also occur in a non-path option or environment
-    // string, such as a runpath. Do not silently rewrite those bytes.
-    let root_bytes = root.as_os_str().as_encoded_bytes();
-    if capture
-        .arguments
-        .iter()
-        .chain(&driver.arguments)
-        .chain(environment.values())
-        .any(|arg| memchr::memmem::find(arg.as_encoded_bytes(), root_bytes).is_some())
-    {
-        debug!(
-            "link relocation rejected: literal reference to {}",
-            root.display()
-        );
+    if !namespace_operands_match(
+        driver,
+        closure,
+        capture,
+        environment,
+        &root,
+        absolute,
+        source.is_some(),
+    ) {
         return None;
     }
     // The selected backend and its complete input closure must support

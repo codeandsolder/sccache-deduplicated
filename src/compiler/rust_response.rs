@@ -82,6 +82,19 @@ pub(super) struct PreparedArguments<'a> {
     directory: Option<tempfile::TempDir>,
 }
 
+impl From<PreparedArguments<'_>> for super::compiler_query::QueryArguments {
+    fn from(prepared: PreparedArguments<'_>) -> Self {
+        Self {
+            args: prepared.args.into_owned(),
+            scratch: prepared
+                .directory
+                .into_iter()
+                .map(std::sync::Arc::new)
+                .collect(),
+        }
+    }
+}
+
 impl PreparedArguments<'_> {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     pub(super) fn into_owned(self) -> PreparedArguments<'static> {

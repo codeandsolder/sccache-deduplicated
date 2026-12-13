@@ -156,10 +156,7 @@ pub(super) fn query_driver(
         .collect::<Vec<_>>();
     let (output, discovery) =
         DiscoveryPaths::query(driver, &query, cwd, environment, private, None)?;
-    if !output.status.success() {
-        return Err(crate::errors::ProcessError(output).into());
-    }
-    Ok((output, discovery))
+    Ok((crate::util::successful_output(output)?, discovery))
 }
 
 #[cfg(test)]

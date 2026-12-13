@@ -4,7 +4,7 @@
 pub(in crate::compiler) use super::link_inputs::auxiliary::requires_driver as requires_auxiliary_driver;
 use super::{
     link_capture::CapturedInvocation,
-    link_inputs::{DirectDriverPlan, LinkInputs},
+    link_inputs::{CompoundReplay, DirectDriverPlan, LinkInputs},
 };
 use crate::{
     build_runtime::MappedTree,
@@ -70,6 +70,7 @@ impl LinkHasher {
     }
 }
 
+#[derive(Clone)]
 struct LinkCompilation {
     executable: PathBuf,
     arguments: Vec<OsString>,
@@ -84,6 +85,7 @@ struct LinkCompilation {
     links: bool,
     relative_root: Option<PathBuf>,
     independent_output: bool,
+    compound_replay: Option<CompoundReplay>,
     stdin: Option<Arc<[u8]>>,
 }
 
@@ -95,6 +97,7 @@ impl LinkCompilation {
         environment: Vec<(OsString, OsString)>,
         stdin: Option<Arc<[u8]>>,
         kind: CCompilerKind,
+        native: &super::NativePreparation,
     ) -> Result<Self> {
         ensure!(
             !arguments.iter().any(|argument| {
@@ -161,11 +164,12 @@ impl LinkCompilation {
                 links,
                 relative_root,
                 independent_output_arguments,
+                compound_replay,
                 environment,
                 ..
             },
             arguments,
-        ) = inputs.prepare_direct(&capture, stdin.as_deref())?;
+        ) = inputs.prepare_direct(&capture, stdin.as_deref(), native)?;
         let append_files = outputs
             .files
             .iter()
@@ -198,6 +202,7 @@ impl LinkCompilation {
             links,
             relative_root,
             independent_output,
+            compound_replay,
             stdin,
         })
     }
@@ -209,27 +214,28 @@ impl<T: CommandCreatorSync> CompilerHasher<T> for LinkHasher {
         &mut self,
         context: GenerateHashKeyContext<'_, T>,
     ) -> Result<HashResult> {
-        ensure!(
-            matches!(context.intent, crate::compiler::DiscoveryIntent::Native(_)),
-            "native scheduler is required for linking"
-        );
+        #[cfg(not(test))]
+        let crate::compiler::DiscoveryIntent::Native(native) = context.intent;
+        #[cfg(test)]
+        let crate::compiler::DiscoveryIntent::Native(native) = context.intent else {
+            anyhow::bail!("native scheduler is required for linking");
+        };
         let executable = self.executable.clone();
         let arguments = self.arguments.clone();
         let stdin = self.stdin.clone();
         let kind = self.kind;
-        let compilation = context
-            .pool
-            .spawn_blocking(move || {
-                LinkCompilation::discover(
-                    executable,
-                    arguments,
-                    context.cwd,
-                    context.env_vars,
-                    stdin,
-                    kind,
-                )
-            })
-            .await??;
+        let compilation = crate::compiler::preparation::blocking(context.pool, move || {
+            LinkCompilation::discover(
+                executable,
+                arguments,
+                context.cwd,
+                context.env_vars,
+                stdin,
+                kind,
+                &native,
+            )
+        })
+        .await??;
         Ok(HashResult {
             // The final ExecutionSpec is authoritative; link input bytes,
             // argv, environment and output paths participate in its exact key.
@@ -270,6 +276,26 @@ impl<T: CommandCreatorSync> CompilerHasher<T> for LinkHasher {
 }
 
 impl Compilation for LinkCompilation {
+    fn native_exact_replay(
+        &self,
+    ) -> Option<(
+        Box<dyn Compilation>,
+        Option<crate::build_runtime::ContentId>,
+    )> {
+        let original = self.compound_replay.as_ref()?;
+        let mut replay = self.clone();
+        replay.inputs = original.inputs.clone();
+        replay.arguments.clone_from(&original.arguments);
+        replay.environment = original
+            .environment
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        replay.relative_root = None;
+        replay.compound_replay = None;
+        Some((Box::new(replay), None))
+    }
+
     fn native_relocatable_output(&self) -> bool {
         self.independent_output
     }
@@ -295,7 +321,14 @@ impl Compilation for LinkCompilation {
         paths: &mut dist::PathTransformer,
     ) -> Result<crate::compiler::NativeCommand> {
         if let Some(root) = &self.relative_root {
-            paths.add_root_mapping(root.clone(), super::link_inputs::relocation::LOGICAL_ROOT);
+            if self.compound_replay.is_some() {
+                paths.add_replannable_root_mapping(
+                    root.clone(),
+                    super::link_inputs::relocation::LOGICAL_ROOT,
+                );
+            } else {
+                paths.add_root_mapping(root.clone(), super::link_inputs::relocation::LOGICAL_ROOT);
+            }
         }
         Ok(crate::compiler::NativeCommand {
             argv0: crate::compiler::invocation_argv0(self.executable.as_os_str()),
@@ -342,6 +375,7 @@ impl Compilation for LinkCompilation {
             tools,
             inputs,
             links,
+            compound_replay,
             ..
         } = *self;
         let stage = if links {
@@ -349,7 +383,12 @@ impl Compilation for LinkCompilation {
         } else {
             DirectDriverStage::Compile
         };
-        Ok(NativePackaging::direct_driver(inputs, tools, stage))
+        Ok(NativePackaging::direct_driver(
+            inputs,
+            tools,
+            stage,
+            compound_replay.map(|replay| replay.verified),
+        ))
     }
     fn outputs(&self) -> Box<dyn Iterator<Item = FileObjectSource> + '_> {
         Box::new(self.outputs.iter().cloned())

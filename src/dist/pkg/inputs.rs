@@ -2,7 +2,7 @@
 
 use std::{
     collections::{BTreeMap, btree_map::Entry},
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 use fs_err as fs;
@@ -40,84 +40,6 @@ struct InputFile {
     source: InputSource,
     generated: Option<Vec<u8>>,
     role: InputRole,
-}
-
-/// A private input may be readable to the requesting process but inaccessible
-/// after Bubblewrap remaps its UID/GID (notably a root request for a user-owned
-/// mode-0600 file). Materialize only such restricted inodes, with the same
-/// permissions as the worker's normalized compiler tree. Retain normal
-/// read-only bindings for publicly accessible toolchain and source files.
-#[cfg(target_os = "linux")]
-#[derive(Default)]
-struct RestrictedProbeInputs {
-    copies: BTreeMap<(u64, u64), (crate::build_runtime::FileVersion, PathBuf)>,
-}
-
-#[cfg(target_os = "linux")]
-impl RestrictedProbeInputs {
-    fn place(&mut self, source: &Path, local: &Path, generated: Option<Vec<u8>>) -> Result<bool> {
-        use crate::build_runtime::{FileVersion, TreeMetadata, try_reflink};
-        use std::{
-            io::Write as _,
-            os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
-        };
-        let metadata = fs::metadata(source)?;
-        let normalized = TreeMetadata::compiler_file(metadata.mode());
-        let public = normalized.mode & 0o005;
-        if generated.is_none() && metadata.mode() & public == public {
-            fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(local)?;
-            return Ok(false);
-        }
-        if let Some(bytes) = generated {
-            let mut file = fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(local)?;
-            file.write_all(&bytes)?;
-            file.set_permissions(std::fs::Permissions::from_mode(normalized.mode))?;
-            return Ok(true);
-        }
-        let input = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-            .open(source)?;
-        let version = FileVersion::from(&metadata);
-        anyhow::ensure!(
-            FileVersion::from(&input.metadata()?) == version,
-            "restricted probe input changed before capture"
-        );
-        let identity = (metadata.dev(), metadata.ino());
-        if let Some((previous_version, previous)) = self.copies.get(&identity) {
-            anyhow::ensure!(
-                *previous_version == version,
-                "restricted probe hardlink changed during capture"
-            );
-            fs::hard_link(previous, local)?;
-        } else {
-            let mut output = std::fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(local)?;
-            if !try_reflink(&input, &output)? {
-                output.set_len(0)?;
-                anyhow::ensure!(
-                    std::io::copy(&mut &input, &mut output)? == metadata.len(),
-                    "restricted probe input length changed"
-                );
-            }
-            output.set_permissions(std::fs::Permissions::from_mode(normalized.mode))?;
-            self.copies.insert(identity, (version, local.to_owned()));
-        }
-        anyhow::ensure!(
-            FileVersion::from(&input.metadata()?) == version
-                && FileVersion::from(&fs::metadata(source)?) == version,
-            "restricted probe input changed during capture"
-        );
-        Ok(true)
-    }
 }
 
 pub struct CompilerInputs {
@@ -220,67 +142,7 @@ impl CompilerInputs {
         self,
         root: &Path,
     ) -> Result<crate::build_runtime::sandbox::SandboxPlan> {
-        use crate::build_runtime::sandbox::{MountAccess, SandboxPath, SandboxPlan};
-        use std::os::unix::fs::symlink;
-
-        let destination = |path: &Path| -> Result<PathBuf> {
-            let path = SandboxPath::new(path)?;
-            Ok(root.join(path.as_path().strip_prefix("/")?))
-        };
-        self.paths.validate_mapped_directories()?;
-        self.paths.physical.validate_topology()?;
-        let mut plan = SandboxPlan::new(root, MountAccess::ReadOnly)?;
-        for directory in self
-            .paths
-            .directories
-            .iter()
-            .map(Path::new)
-            .chain(self.paths.physical.directories.iter().map(PathBuf::as_path))
-            .chain(["/tmp/home", "/proc", "/dev"].map(Path::new))
-        {
-            fs::create_dir_all(destination(directory)?)?;
-        }
-        // Cargo's discovery scratch is private. Keep any selected physical
-        // paths under /tmp visible, rather than mounting over them.
-        plan.bind(
-            &root.join("tmp"),
-            SandboxPath::new(Path::new("/tmp"))?,
-            MountAccess::Writable,
-        )?;
-        let mut restricted = RestrictedProbeInputs::default();
-        for (logical, input) in self.files {
-            let source = input.source.resolve()?;
-            let path = Path::new(&logical);
-            let local = destination(path)?;
-            fs::create_dir_all(
-                local
-                    .parent()
-                    .ok_or_else(|| anyhow!("missing probe parent"))?,
-            )?;
-            if !restricted.place(&source, &local, input.generated)? {
-                plan.bind(&source, SandboxPath::new(path)?, MountAccess::ReadOnly)?;
-            }
-        }
-        // Install links only after all regular-file and directory creation.
-        // Never follow a caller-supplied link outside the private probe root.
-        let links = self
-            .paths
-            .physical
-            .links
-            .into_iter()
-            .map(|(path, target)| Ok((destination(&path)?, target)))
-            .collect::<Result<Vec<_>>>()?;
-        for (local, _) in &links {
-            fs::create_dir_all(
-                local
-                    .parent()
-                    .ok_or_else(|| anyhow!("missing probe link parent"))?,
-            )?;
-        }
-        for (local, target) in links {
-            symlink(target, local)?;
-        }
-        Ok(plan)
+        self.into_native_mapping()?.discovery_sandbox(root)
     }
 
     /// Run a metadata-only query against precisely this input placement.

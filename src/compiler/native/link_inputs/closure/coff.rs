@@ -904,6 +904,9 @@ pub(super) fn discover(
         resolver.closure.paths.preserve_archive_bytes = true;
         resolver.closure.paths.archive_projection = false;
     }
+    if !plan.import_only() {
+        resolver.closure.primary_output = Some(cwd.join(&resolver.primary));
+    }
     resolver.closure.outputs =
         plan.output_paths(cwd, &mut resolver.closure.paths, resolver.possible_exports)?;
     Ok(resolver.closure)

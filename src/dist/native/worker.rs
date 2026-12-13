@@ -799,6 +799,10 @@ impl NativeCacheClient {
         Ok(Some(prepared))
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one worker publication transaction owns validation, leases, receipt and completion"
+    )]
     async fn publish_execution(
         &self,
         context: ExecutionContext<'_>,
@@ -832,7 +836,12 @@ impl NativeCacheClient {
                 // Compilation has finished. Publication needs the result descriptors,
                 // not leases over the compiler's input closure.
                 prepared.inputs.clear();
-                prepared.request.validate_result(&manifest)?;
+                // A continuation can change both the root and the named
+                // result contract. Validate against the exact declaration
+                // used to publish the final action, not the discovery key.
+                link.as_ref()
+                    .map_or(&prepared.request, |(resolved, _)| resolved)
+                    .validate_result(&manifest)?;
                 let mut captured = captured;
                 let discovery = self
                     .prepare_dependency_discovery(

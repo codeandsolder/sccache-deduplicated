@@ -259,7 +259,7 @@ impl SandboxPlan {
     ) -> Result<Output> {
         let mut status = tempfile::tempfile()?;
         let command = self.discovery_command(bubblewrap, invocation, status.try_clone()?)?;
-        let output = crate::process_capture::capture_command(command, control)?;
+        let output = crate::process_capture::capture_command(command, None, control)?;
         status.rewind()?;
         verify_status(status, output.status).with_context(|| {
             format!(

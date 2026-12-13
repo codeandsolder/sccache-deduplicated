@@ -165,7 +165,11 @@ impl OutputSpec {
     /// independently validated and is excluded from that directory's result.
     #[must_use = "overlapping output declarations require an explicit contract"]
     pub fn generated_file_child<'a>(&self, child: &'a Self) -> Option<&'a [u8]> {
-        if self.kind != OutputKind::GeneratedFiles || child.kind.is_tree() {
+        if !matches!(
+            self.kind,
+            OutputKind::GeneratedFiles | OutputKind::GeneratedTree
+        ) || child.kind.is_tree()
+        {
             return None;
         }
         let name = child
@@ -587,6 +591,29 @@ impl ExecutionSpec {
             .collect()
     }
 
+    /// Extend the original action with the origin-approved linker companions.
+    /// No ordinary compiler output may be replaced by a continuation.
+    ///
+    /// # Errors
+    /// An invalid or conflicting dynamic output declaration.
+    pub fn with_link_outputs(&self, outputs: &crate::wire::LinkOutputs) -> Result<Self> {
+        crate::wire::validate_link_outputs(outputs)?;
+        ensure!(
+            outputs.is_empty()
+                || (self.late_link.is_some() && self.runtime_dependencies.observes()),
+            "dynamic linker outputs require observed execution"
+        );
+        let mut spec = self.clone();
+        for (name, output) in outputs {
+            ensure!(
+                spec.outputs.insert(name.clone(), output.clone()).is_none(),
+                "linker output replaces a compiler declaration"
+            );
+        }
+        spec.validate()?;
+        Ok(spec)
+    }
+
     /// Validate the complete result and return the requested content closure.
     ///
     /// Unlike constructing an action fingerprint, delivery needs only the
@@ -614,7 +641,7 @@ impl ExecutionSpec {
             |name| self.outputs.get(name).map(|output| output.kind),
         )?;
         for (name, artifact) in &result.outputs {
-            if let Artifact::GeneratedFiles(tree) = artifact {
+            if let Artifact::GeneratedFiles(tree) | Artifact::GeneratedTree(tree) = artifact {
                 let directory = &self.outputs[name];
                 ensure!(
                     self.outputs
@@ -844,6 +871,50 @@ mod tests {
                 },
             )]),
         })
+    }
+
+    #[test]
+    fn live_link_output_contract_matches_exact_worker_action() -> Result<()> {
+        let mut initial = spec()?;
+        let control = BuildPath::new(b"/relay".to_vec())?;
+        initial.scratch.insert(control.clone());
+        initial.late_link = Some(crate::wire::LinkContinuation {
+            control,
+            relay_arguments: vec![b"relay".to_vec()],
+            max_requests: 4,
+        });
+        initial.runtime_dependencies =
+            crate::wire::RuntimeDependencies::Observe { max_attempts: 4 };
+        let path = BuildPath::new(b"/reports/program.map".to_vec())?;
+        let name = crate::wire::link_output_name(&path);
+        let mut companions = BTreeMap::from([(
+            name.clone(),
+            OutputSpec {
+                path,
+                kind: OutputKind::File,
+                required: true,
+            },
+        )]);
+        let original = initial.action_request()?;
+        let mut compact = original.clone();
+        let mut previous = BTreeMap::new();
+        for required in [true, false] {
+            companions
+                .get_mut(&name)
+                .context("missing companion")?
+                .required = required;
+            compact.replace_link_outputs(&previous, &companions)?;
+            let exact = initial.with_link_outputs(&companions)?.action_request()?;
+            assert_eq!(compact, exact);
+            assert_ne!(
+                compact.action_fingerprint()?.key()?,
+                original.action_fingerprint()?.key()?
+            );
+            previous.clone_from(&companions);
+        }
+        compact.replace_link_outputs(&previous, &BTreeMap::new())?;
+        assert_eq!(compact, original);
+        Ok(())
     }
 
     #[test]

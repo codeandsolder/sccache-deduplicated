@@ -4452,33 +4452,15 @@ async fn observed_early_artifacts_require_their_exact_runtime_prefix() -> Result
                 sequence: 0,
                 resolution: DependencyResolution {
                     root: request.root.clone(),
+                    outputs: BTreeMap::new(),
                     decision: DependencyDecision::EarlyArtifact { approved },
                 },
                 manifests: BTreeMap::new(),
             },
         )?;
         if approved {
-            let mut wrong = receipt.clone();
-            wrong.mode = 0o600;
-            assert!(
-                service
-                    .publish_early_artifact(ticket, publisher, wrong)
-                    .await
-                    .is_err()
-            );
-            let lease = publish_test_early_artifact(&service, ticket, publisher, &receipt).await?;
-            let retained = tokio::time::timeout(
-                Duration::from_secs(5),
-                service.retain_next_early_artifact(
-                    group,
-                    ticket,
-                    owner,
-                    BTreeSet::from(["obj".into()]),
-                ),
-            )
-            .await??;
-            assert_eq!(retained, Some(receipt.clone()));
-            drop(lease);
+            verify_approved_early_artifact(&service, ticket, publisher, owner, group, &receipt)
+                .await?;
         } else {
             assert!(
                 service
@@ -4493,6 +4475,33 @@ async fn observed_early_artifacts_require_their_exact_runtime_prefix() -> Result
     }
     service.close_retention(group, owner)?;
     drop(service);
+    Ok(())
+}
+
+async fn verify_approved_early_artifact(
+    service: &TestService,
+    ticket: Ticket,
+    publisher: Publisher,
+    owner: crate::PeerId,
+    group: Ticket,
+    receipt: &crate::wire::EarlyArtifactReceipt,
+) -> Result<()> {
+    let mut wrong = receipt.clone();
+    wrong.mode = 0o600;
+    assert!(
+        service
+            .publish_early_artifact(ticket, publisher, wrong)
+            .await
+            .is_err()
+    );
+    let lease = publish_test_early_artifact(service, ticket, publisher, receipt).await?;
+    let retained = tokio::time::timeout(
+        Duration::from_secs(5),
+        service.retain_next_early_artifact(group, ticket, owner, BTreeSet::from(["obj".into()])),
+    )
+    .await??;
+    assert_eq!(retained, Some(receipt.clone()));
+    drop(lease);
     Ok(())
 }
 
@@ -4584,13 +4593,21 @@ fn runtime_cold_retry_requires_a_retained_incremental_session() -> Result<()> {
     };
     let resolution = DependencyResolution {
         root: root.clone(),
+        outputs: BTreeMap::new(),
         decision: DependencyDecision::RetryCold,
     };
-    resolution.validate(&demand(receipt.clone()), &root, root.id)?;
+    resolution.validate(
+        &demand(receipt.clone()),
+        &root,
+        root.id,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    )?;
     let guard = receipt.incremental_guard.context("missing proof")?;
     for (proof, valid) in [(guard, true), (ContentId::of(b"different proof"), false)] {
         let approval = DependencyResolution {
             root: root.clone(),
+            outputs: BTreeMap::new(),
             decision: DependencyDecision::Verified {
                 evidence: ContentId::of(b"verified result"),
                 incremental_guard: proof,
@@ -4598,7 +4615,13 @@ fn runtime_cold_retry_requires_a_retained_incremental_session() -> Result<()> {
         };
         assert_eq!(
             approval
-                .validate(&demand(receipt.clone()), &root, root.id)
+                .validate(
+                    &demand(receipt.clone()),
+                    &root,
+                    root.id,
+                    &BTreeMap::new(),
+                    &BTreeMap::new()
+                )
                 .is_ok(),
             valid
         );
@@ -4606,7 +4629,13 @@ fn runtime_cold_retry_requires_a_retained_incremental_session() -> Result<()> {
     receipt.incremental_guard = None;
     assert!(
         resolution
-            .validate(&demand(receipt), &root, root.id)
+            .validate(
+                &demand(receipt),
+                &root,
+                root.id,
+                &BTreeMap::new(),
+                &BTreeMap::new()
+            )
             .is_err()
     );
     Ok(())
@@ -4699,6 +4728,7 @@ fn runtime_incremental_preflight_authorizes_only_matching_seed() -> Result<()> {
                     sequence,
                     resolution: DependencyResolution {
                         root: initial.root.clone(),
+                        outputs: BTreeMap::new(),
                         decision,
                     },
                     manifests: BTreeMap::new(),
@@ -4860,6 +4890,7 @@ fn runtime_refinement_releases_removed_tree_authority() -> Result<()> {
                 sequence,
                 resolution: DependencyResolution {
                     root: root.clone(),
+                    outputs: BTreeMap::new(),
                     decision,
                 },
                 manifests,
@@ -5055,6 +5086,7 @@ fn dependency_publication(observed: bool) -> Result<()> {
     let probes = std::collections::BTreeSet::from([response_probe.clone(), object_probe.clone()]);
     let snapshot_decision = DependencyResolution {
         root: initial.root.clone(),
+        outputs: BTreeMap::new(),
         decision: DependencyDecision::LinkSnapshot(probes),
     };
     service.dependency_supply(
@@ -5178,8 +5210,23 @@ fn dependency_publication(observed: bool) -> Result<()> {
             .id()?,
         recipe,
     };
+    let companion_path = BuildPath::new(b"/out/link.map".to_vec())?;
+    let companion_name = crate::wire::link_output_name(&companion_path);
+    let link_outputs = if observed {
+        BTreeMap::from([(
+            companion_name.clone(),
+            crate::OutputSpec {
+                path: companion_path,
+                required: true,
+                kind: crate::OutputKind::File,
+            },
+        )])
+    } else {
+        BTreeMap::new()
+    };
     let resolution = DependencyResolution {
         root: root.clone(),
+        outputs: link_outputs.clone(),
         decision: DependencyDecision::Link(Box::new(CommandSpec {
             argv0: None,
             executable: BuildPath::new(b"/cc".to_vec())?,
@@ -5243,6 +5290,7 @@ fn dependency_publication(observed: bool) -> Result<()> {
             &service,
             (ticket, worker, sender),
             &root,
+            &link_outputs,
             &mut requests,
         )?)
     } else {
@@ -5259,7 +5307,15 @@ fn dependency_publication(observed: bool) -> Result<()> {
             .is_err()
     );
     service.dependency_begin(ticket, worker, discovery_receipt.clone())?;
-    let mut resolved = initial.resolved_dependencies(evidence)?;
+    let mut resolved = initial.clone();
+    resolved.replace_link_outputs(&BTreeMap::new(), &link_outputs)?;
+    let mut resolved = resolved.resolved_dependencies(evidence)?;
+    let mut output = output;
+    if observed {
+        assert!(service.begin(ticket, worker, output.clone()).is_err());
+        let companion = output.outputs["obj"].clone();
+        output.outputs.insert(companion_name, companion);
+    }
     resolved.root = root;
     resolved.input_trees.insert(extension_id);
     let final_key = resolved.action_fingerprint()?;
@@ -5310,6 +5366,7 @@ fn approve_runtime_attempt(
     service: &TestService,
     (ticket, worker, sender): (Ticket, Publisher, crate::PeerId),
     root: &ExecutionRoot,
+    link_outputs: &crate::wire::LinkOutputs,
     requests: &mut Vec<crate::wire::DependencyRequest>,
 ) -> Result<ContentId> {
     use crate::{
@@ -5358,6 +5415,7 @@ fn approve_runtime_attempt(
             sequence,
             resolution: DependencyResolution {
                 root: root.clone(),
+                outputs: link_outputs.clone(),
                 decision,
             },
             manifests: BTreeMap::new(),

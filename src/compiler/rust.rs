@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::compiler_query::{CompilerQuery, Reuse};
 use super::native_archive::{ArchiveIdentity, ArchiveUse, hash_all_archives};
 use super::rust_native_library::{ArchiveRequest, Library, NativeLibraries};
-use super::rust_query::RustQuery;
 use crate::build_runtime::ContentId;
 use crate::compiler::FileObjectSource;
 use crate::compiler::args::{
@@ -510,9 +510,7 @@ where
         {
             let (output, paths, temp_dir) =
                 normalized_dependency_query(&request, prepared, temp_dir).await?;
-            if !output.status.success() {
-                return Err(crate::errors::ProcessError(output).into());
-            }
+            let output = crate::util::successful_output(output)?;
             if trace_reads {
                 (output, paths.files, paths.directories, temp_dir)
             } else {
@@ -864,15 +862,20 @@ where
     let mut arguments = arguments;
     arguments.extend([OsString::from("--print"), OsString::from("file-names")]);
     let prepared = super::rust_response::prepare(executable, &arguments)?;
-    let mut cmd = creator.clone().new_command_sync(executable);
-    cmd.args(&prepared.args)
-        .env_clear()
-        .envs(env_vars.to_vec())
-        .current_dir(cwd);
-    if log_enabled!(Trace) {
-        trace!("get_compiler_outputs: {cmd:?}");
+    trace!("get_compiler_outputs: {:?}", prepared.args);
+    let outputs = CompilerQuery {
+        executable,
+        cwd,
+        environment: env_vars,
+        pool: &tokio::runtime::Handle::current(),
     }
-    let outputs = run_input_output(cmd, stdin.map(<[u8]>::to_vec)).await?;
+    .run_checked(
+        creator,
+        prepared,
+        stdin.map(<[u8]>::to_vec),
+        Reuse::CaptureOnly,
+    )
+    .await?;
 
     let outstr = String::from_utf8(outputs.stdout).context("Error parsing rustc output")?;
     if log_enabled!(Trace) {
@@ -1000,13 +1003,14 @@ impl ParsedArguments {
                 })
                 .flat_map(|argument| argument.iter_os_strings()),
         );
-        let mut command = creator.clone().new_command_sync(executable);
-        command
-            .args(&arguments)
-            .env_clear()
-            .envs(env.to_vec())
-            .current_dir(cwd);
-        let output = run_input_output(command, Some(Vec::new())).await?;
+        let output = CompilerQuery {
+            executable,
+            cwd,
+            environment: env,
+            pool: &tokio::runtime::Handle::current(),
+        }
+        .run_checked(creator, arguments, Some(Vec::new()), Reuse::Verified)
+        .await?;
         let probe_name = format!("{}{STATIC_ARCHIVE_PROBE_SUFFIX}", self.crate_name);
         let naming = StaticArchiveNaming::parse(&output.stdout, &probe_name)?;
         Ok(requests
@@ -2081,7 +2085,7 @@ enum CpuQueryKind {
     Features,
 }
 
-impl RustQuery<'_> {
+impl CompilerQuery<'_> {
     async fn profile<T: CommandCreatorSync>(
         &self,
         creator: T,
@@ -2127,33 +2131,19 @@ impl RustQuery<'_> {
             arguments.extend(["-C".into(), format!("target-cpu={cpu}").into()]);
         }
         let output = self
-            .run(
-                creator,
+            .run_checked(
+                &creator,
                 arguments,
                 source.map(<[u8]>::to_vec),
-                cpu == Some("native"),
+                if cpu == Some("native") {
+                    Reuse::CaptureOnly
+                } else {
+                    Reuse::Verified
+                },
             )
             .await?;
         String::from_utf8(output.stdout).context("Rust CPU probe output was not UTF-8")
     }
-}
-
-pub(super) async fn discover_rust_sysroot<T: CommandCreatorSync>(
-    mut creator: T,
-    executable: &Path,
-    cwd: &Path,
-    env_vars: &[(OsString, OsString)],
-) -> Result<PathBuf> {
-    let mut cmd = creator.new_command_sync(executable);
-    cmd.stdout(process::Stdio::piped())
-        .stderr(process::Stdio::null())
-        .arg("--print=sysroot")
-        .current_dir(cwd)
-        .env_clear()
-        .envs(env_vars.to_vec());
-    let output = run_input_output(cmd, None).await?;
-    let outstr = String::from_utf8(output.stdout).context("Error parsing sysroot")?;
-    Ok(PathBuf::from(outstr.trim_end()))
 }
 
 fn installed_rust_libraries(sysroot: &Path) -> Result<Vec<PathBuf>> {
@@ -3461,12 +3451,19 @@ where
                 .collect::<Vec<_>>();
             arguments.push("--print=crate-name".into());
             let prepared = super::rust_response::prepare(&self.executable, &arguments)?;
-            let mut cmd = creator.clone().new_command_sync(&self.executable);
-            cmd.args(&prepared.args)
-                .env_clear()
-                .envs(env_vars.clone())
-                .current_dir(&cwd);
-            let name = run_input_output(cmd, self.stdin.as_deref().map(<[u8]>::to_vec)).await?;
+            let name = CompilerQuery {
+                executable: &self.executable,
+                cwd: &cwd,
+                environment: &env_vars,
+                pool,
+            }
+            .run_checked(
+                creator,
+                prepared,
+                self.stdin.as_deref().map(<[u8]>::to_vec),
+                Reuse::CaptureOnly,
+            )
+            .await?;
             std::str::from_utf8(&name.stdout)?
                 .trim()
                 .clone_into(&mut self.parsed_args.crate_name);
@@ -3562,7 +3559,7 @@ where
             });
             super::rust_target::TargetQuery {
                 creator,
-                query: RustQuery {
+                query: CompilerQuery {
                     executable: &self.executable,
                     cwd: &cwd,
                     environment: &env_vars,
@@ -3626,7 +3623,7 @@ where
             }
         };
 
-        let cpu_queries = RustQuery {
+        let cpu_queries = CompilerQuery {
             executable: &self.executable,
             cwd: &cwd,
             environment: &env_vars,
@@ -4415,7 +4412,7 @@ where
             &archive_inputs,
             pool,
             archive_target,
-            native_discovery && self.parsed_args.link_mode != RustLinkMode::Split,
+            native_discovery && self.parsed_args.link_mode == RustLinkMode::None,
             &source_files,
         )
         .await?;
@@ -6902,12 +6899,13 @@ impl RustToolchainPackager {
             Err(error) => return Err(error.into()),
         }
         let query = |path: &Path, argument: &str| -> Result<Vec<u8>> {
-            let output = super::native_query::run_sync(
+            let output = super::compiler_query::run_sync(
                 path,
                 &self.runtime.cwd,
                 self.runtime.environment.clone(),
                 vec![argument.into()],
-                super::native_query::Reuse::Verified,
+                None,
+                super::compiler_query::Reuse::Verified,
             )?;
             anyhow::ensure!(
                 output.status.success(),
@@ -7179,7 +7177,7 @@ mod test {
         let fixture = TestFixture::new();
         let creator = new_creator();
         let runtime = single_threaded_runtime();
-        let query = RustQuery {
+        let query = CompilerQuery {
             executable: Path::new("rustc"),
             cwd: fixture.tempdir.path(),
             environment: &[],
