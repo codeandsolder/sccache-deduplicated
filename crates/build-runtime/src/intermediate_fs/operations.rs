@@ -1,8 +1,9 @@
 use super::{
     Arc, AtFlags, Context, Errno, File, FileAttr, FileExt, FileHandle, FileType, Generation,
     Handle, INTERNAL, INodeNo, IntermediateFs, IntermediateReference, IntermediateState,
-    MetadataExt, Mode, Node, OFlags, OsStr, Path, PermissionsExt, REFERENCE_XATTR, Result,
-    SESSION_XATTR, Spool, SystemTime, TTL, ensure, fs, fs_error, io, lock, missing, rfs,
+    MetadataExt, Mode, Node, OFlags, OsStr, Path, PermissionsExt, REFERENCE_OBSERVATION_XATTR,
+    REFERENCE_XATTR, Result, SESSION_XATTR, Spool, SystemTime, TTL, ensure, fs, fs_error, io, lock,
+    missing, rfs,
 };
 use fuser::{
     BsdFileFlags, Filesystem, FopenFlags, IoctlFlags, LockOwner, OpenFlags, Owner, RenameFlags,
@@ -131,6 +132,12 @@ impl IntermediateState {
         if name == REFERENCE_XATTR {
             return node
                 .reference()?
+                .map(|r| r.encode().to_vec())
+                .ok_or_else(|| rustix::io::Errno::NODATA.into());
+        }
+        if name == REFERENCE_OBSERVATION_XATTR {
+            return node
+                .reference_observation()?
                 .map(|r| r.encode().to_vec())
                 .ok_or_else(|| rustix::io::Errno::NODATA.into());
         }
@@ -693,7 +700,10 @@ impl Filesystem for IntermediateFs {
             reply,
             (|| {
                 ensure!(
-                    name != INTERNAL && name != SESSION_XATTR && !node.kind.is_symlink(),
+                    name != INTERNAL
+                        && name != SESSION_XATTR
+                        && name != REFERENCE_OBSERVATION_XATTR
+                        && !node.kind.is_symlink(),
                     "reserved or unsupported xattr"
                 );
                 let _guard = lock(&node.mutation)?;
@@ -739,6 +749,7 @@ impl Filesystem for IntermediateFs {
                     name != INTERNAL
                         && name != SESSION_XATTR
                         && name != REFERENCE_XATTR
+                        && name != REFERENCE_OBSERVATION_XATTR
                         && !node.kind.is_symlink(),
                     "reserved or unsupported xattr"
                 );

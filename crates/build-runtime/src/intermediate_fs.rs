@@ -27,9 +27,11 @@ const INTERNAL: &str = "user.sccache.internal-reference";
 pub const SESSION_XATTR: &str = "user.sccache.session";
 /// A synthetic immutable reference, readable without fetching its data.
 pub const REFERENCE_XATTR: &str = "user.sccache.reference";
+/// A reference incarnation, supplied by the mount rather than the publisher.
+const REFERENCE_OBSERVATION_XATTR: &str = "user.sccache.reference-observation";
 
 /// Exact session and content identity, independently of inode metadata.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct IntermediateReference {
     pub session: Ticket,
     pub blob: BlobRef,
@@ -54,6 +56,38 @@ impl IntermediateReference {
                 id: ContentId(bytes[32..64].try_into()?),
                 size: u64::from_le_bytes(bytes[64..].try_into()?),
             },
+        })
+    }
+}
+
+/// A particular immutable attachment, not merely its content. A truncate
+/// followed by republication of the same blob must not preserve a query witness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ReferenceObservation {
+    pub reference: IntermediateReference,
+    generation: [u8; 16],
+}
+
+impl ReferenceObservation {
+    fn new(reference: IntermediateReference) -> Self {
+        Self {
+            reference,
+            generation: rand::random(),
+        }
+    }
+
+    fn encode(self) -> [u8; 88] {
+        let mut bytes = [0; 88];
+        bytes[..72].copy_from_slice(&self.reference.encode());
+        bytes[72..].copy_from_slice(&self.generation);
+        bytes
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        ensure!(bytes.len() == 88, "invalid reference observation length");
+        Ok(Self {
+            reference: IntermediateReference::decode(&bytes[..72])?,
+            generation: bytes[72..].try_into()?,
         })
     }
 }
@@ -115,17 +149,23 @@ impl Node {
     fn open(&self, flags: OFlags) -> Result<File> {
         Ok(rfs::open(self.path(), flags | OFlags::CLOEXEC, Mode::empty())?.into())
     }
-    fn reference(&self) -> Result<Option<IntermediateReference>> {
+    fn reference_observation(&self) -> Result<Option<ReferenceObservation>> {
         if !self.kind.is_file() {
             return Ok(None);
         }
-        let mut bytes = [0; 72];
+        let mut bytes = [0; 88];
         match rfs::getxattr(self.path(), INTERNAL, &mut bytes[..]) {
-            Ok(n) => Ok(Some(IntermediateReference::decode(&bytes[..n])?)),
+            Ok(n) => Ok(Some(ReferenceObservation::decode(&bytes[..n])?)),
             Err(rustix::io::Errno::NODATA) => Ok(None),
             Err(error) => Err(error.into()),
         }
     }
+    fn reference(&self) -> Result<Option<IntermediateReference>> {
+        Ok(self
+            .reference_observation()?
+            .map(|observed| observed.reference))
+    }
+
     fn attr(&self, ino: INodeNo) -> Result<FileAttr> {
         Self::observed_attr(ino, &self.fd.metadata()?)
     }
@@ -592,7 +632,7 @@ impl IntermediateState {
         rfs::setxattr(
             node.path(),
             INTERNAL,
-            &reference.encode(),
+            &ReferenceObservation::new(reference).encode(),
             rfs::XattrFlags::CREATE,
         )?;
         if let Err(error) = destination.set_len(reference.blob.size) {
@@ -730,26 +770,50 @@ pub fn intermediate_session(directory: &Path) -> Result<Option<Ticket>> {
 /// # Errors
 /// Returns an error on malformed attributes or failed filesystem access.
 pub fn intermediate_reference(input: &crate::PinnedInput) -> Result<Option<IntermediateReference>> {
+    Ok(intermediate_observation(input)?.map(|observed| observed.reference))
+}
+
+/// Check a selected path for a retained reference before opening its bytes.
+/// Ordinary installed files stay on the existing descriptor-batch route.
+/// # Errors
+/// Invalid or inaccessible inputs.
+pub fn intermediate_path_observation(
+    path: &Path,
+    follow_symlinks: bool,
+) -> Result<Option<ReferenceObservation>> {
+    if rfs::statfs(path)?.f_type != libc::FUSE_SUPER_MAGIC {
+        return Ok(None);
+    }
+    intermediate_observation(&crate::PinnedInput::open(path, follow_symlinks)?)
+}
+
+/// Read the mount-issued attachment identity without fetching the data.
+/// The caller must still authenticate the retained reference.
+/// # Errors
+/// Invalid or inaccessible reference metadata.
+pub fn intermediate_observation(
+    input: &crate::PinnedInput,
+) -> Result<Option<ReferenceObservation>> {
     if !is_fuse(input.file())? {
         return Ok(None);
     }
-    let mut bytes = [0; 72];
+    let mut bytes = [0; 88];
     // fgetxattr rejects O_PATH; its procfd magic link resolves the
     // same pinned inode without opening the data.
     let path = crate::source::descriptor_path(input.file());
-    match rfs::getxattr(&path, REFERENCE_XATTR, &mut bytes[..]) {
+    match rfs::getxattr(&path, REFERENCE_OBSERVATION_XATTR, &mut bytes[..]) {
         Ok(n) => {
             // Access through the same pinned procfd, without opening data.
             // rustix::accessat does not accept AT_EMPTY_PATH.
             rfs::accessat(rfs::CWD, &path, rfs::Access::READ_OK, AtFlags::EACCESS)
                 .context("check read access to retained intermediate descriptor")?;
-            let reference = IntermediateReference::decode(&bytes[..n])?;
+            let observation = ReferenceObservation::decode(&bytes[..n])?;
             ensure!(
-                reference.blob.size == input.size()?,
+                observation.reference.blob.size == input.size()?,
                 "intermediate inode length changed"
             );
             input.verify()?;
-            Ok(Some(reference))
+            Ok(Some(observation))
         }
         Err(rustix::io::Errno::NODATA | rustix::io::Errno::NOTSUP | rustix::io::Errno::NOSYS) => {
             Ok(None)

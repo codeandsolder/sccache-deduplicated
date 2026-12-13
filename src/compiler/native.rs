@@ -164,10 +164,34 @@ impl NativePreparation {
     }
 
     pub(super) fn installed_file_digests(&self, paths: &[PathBuf]) -> Result<Vec<BlobRef>> {
-        let digests = self
-            .client
-            .toolchain_digests
-            .file_digests(paths, Some(&self.observed))?;
+        let mut digests = vec![None; paths.len()];
+        let mut pending = Vec::new();
+        let mut positions = Vec::new();
+        let mut references = Vec::new();
+        for (index, path) in paths.iter().enumerate() {
+            if let Some(observation) =
+                crate::build_runtime::intermediate_fs::intermediate_path_observation(path, true)?
+            {
+                references.push(observation.reference);
+                digests[index] = Some(observation.reference.blob);
+            } else {
+                positions.push(index);
+                pending.push(path.clone());
+            }
+        }
+        for (index, blob) in positions.into_iter().zip(
+            self.client
+                .toolchain_digests
+                .file_digests(&pending, Some(&self.observed))?,
+        ) {
+            digests[index] = Some(blob);
+        }
+        self.client
+            .authorize_references_with_connection(references, self.live_link)?;
+        let digests = digests
+            .into_iter()
+            .map(|blob| blob.context("missing installed digest"))
+            .collect::<Result<Vec<_>>>()?;
         #[cfg(all(
             target_env = "gnu",
             any(target_arch = "x86_64", target_arch = "aarch64")
@@ -205,7 +229,24 @@ impl NativePreparation {
     }
 
     pub(super) fn prepare_toolchain_mapping(&self, mapping: MappedTree) -> Result<PreparedTree> {
-        mapping.prepare_with_cache(&self.client.toolchain_digests, Some(&self.observed))
+        let references = RefCell::new(Vec::new());
+        let tree = mapping.prepare_with_cache_and_references(
+            &self.client.toolchain_digests,
+            &|file, _| {
+                let Some(reference) = intermediate_reference(file)? else {
+                    return Ok(None);
+                };
+                references.borrow_mut().push(reference);
+                Ok(Some((
+                    reference.blob,
+                    self.client.reference_provider(reference)?,
+                )))
+            },
+            Some(&self.observed),
+        )?;
+        self.client
+            .authorize_references_with_connection(references.into_inner(), self.live_link)?;
+        Ok(tree)
     }
 
     #[cfg(all(
@@ -551,7 +592,9 @@ impl NativeCompilerClient {
         Arc::clone(&self.compiler_probes)
     }
 
-    pub(super) async fn acquire_preparation(&self) -> Result<super::preparation::Admission> {
+    pub(super) async fn acquire_preparation(
+        self: &Arc<Self>,
+    ) -> Result<super::preparation::Admission> {
         let permit = if let Some(budget) = &self.preparation {
             crate::server::activity::phase(crate::server::activity::Phase::PreparationAdmission);
             Some(budget.acquire().await?)
@@ -563,7 +606,7 @@ impl NativeCompilerClient {
             target_env = "gnu",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        let admission = admission.with_probes(self.compiler_probes());
+        let admission = admission.with_client(self);
         Ok(admission)
     }
 
@@ -577,14 +620,14 @@ impl NativeCompilerClient {
     /// publishing a fingerprint or input tree. Group by the original build
     /// session: possession of the same content in another session does not
     /// authorize this descriptor. No authorization is cached across calls.
-    fn authorize_references(
+    pub(super) fn authorize_references(
         &self,
         references: impl IntoIterator<Item = IntermediateReference>,
     ) -> Result<()> {
         self.authorize_references_with_connection(references, false)
     }
 
-    fn authorize_references_with_connection(
+    pub(super) fn authorize_references_with_connection(
         &self,
         references: impl IntoIterator<Item = IntermediateReference>,
         live_link: bool,
@@ -751,6 +794,12 @@ impl NativePreparation {
                     digests.push(Some(InputIdentity::Digest(
                         crate::util::CompilerKeyHasher::path_sync(path)?,
                     )));
+                } else if let Some(observation) =
+                    crate::build_runtime::intermediate_fs::intermediate_path_observation(
+                        path, true,
+                    )?
+                {
+                    digests.push(Some(InputIdentity::Retained(observation.reference)));
                 } else {
                     positions.push(digests.len());
                     toolchain.push(path.clone());

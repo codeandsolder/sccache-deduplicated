@@ -789,7 +789,7 @@ struct ProjectedProof<'a> {
 #[derive(PartialEq, Eq, serde::Serialize)]
 struct ProjectedIdentity {
     tree: TreeId,
-    versions: BTreeMap<crate::build_runtime::TreePath, (crate::build_runtime::FileVersion, bool)>,
+    versions: BTreeMap<crate::build_runtime::TreePath, crate::build_runtime::DiscoveryFileIdentity>,
     launcher: crate::build_runtime::ContentId,
 }
 
