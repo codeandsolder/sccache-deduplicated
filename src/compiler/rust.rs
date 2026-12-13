@@ -4953,13 +4953,7 @@ where
             m.delimiter(stdin);
         }
         if is_clippy_driver(&self.executable) {
-            // Separate correctly executed Clippy from old rustc-substituted results.
-            m.update(b"clippy-driver-correct-execution-v1");
-        }
-        if is_clippy_driver(&self.executable) {
-            // Old entries may have omitted inherited or implicit policy files
-            // and Cargo's MSRV. They cannot represent this search contract.
-            m.delimiter(b"clippy-config-search-v2");
+            m.delimiter(b"clippy-driver");
         }
         m.audit_field("sccache.key.clippy_policy");
         if let Some(policy) = &clippy_policy {
@@ -4982,12 +4976,6 @@ where
         m.audit_field("sccache.key.compiler_libraries");
         for d in compiler_shlibs_digests.iter() {
             m.update(d.as_bytes());
-        }
-        m.audit_field("sccache.key.layout");
-        // This is a fixed native coordinate schema, not a distinction
-        // between a projected and a literal layout.
-        if native_discovery || canonical_paths.is_some() {
-            m.update(b"canonical-rust-layout-v2");
         }
         // The selected auxiliary closure participates in result identity.
         m.audit_field("sccache.key.dlltool");
@@ -5199,9 +5187,6 @@ where
         }
         m.audit_field("sccache.key.clippy_environment");
         if is_clippy_driver(&self.executable) {
-            if native_discovery || canonical_paths.is_some() {
-                m.delimiter(b"canonical-clippy-env-v1");
-            }
             if let Some(clippy) = &clippy_invocation {
                 m.delimiter(b"clippy-effective-driver-v1");
                 m.update(&[u8::from(clippy.enabled())]);

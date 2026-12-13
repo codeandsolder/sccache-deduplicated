@@ -137,7 +137,7 @@ impl NativePreparation {
         Ok(self)
     }
 
-    pub(super) fn literal_paths(&self) -> &BTreeSet<PathBuf> {
+    pub(super) const fn literal_paths(&self) -> &BTreeSet<PathBuf> {
         &self.literal_paths
     }
 
