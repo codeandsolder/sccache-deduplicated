@@ -953,6 +953,7 @@ fn fixture_native_router(
         &commit_routes,
         1024 * 1024,
     );
+    drop(commit_routes);
     inject_tree_offer_fault(router, worker_state)
 }
 
