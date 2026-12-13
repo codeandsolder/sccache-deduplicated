@@ -33,8 +33,7 @@ jobs:
         run: |
           set -euo pipefail
           if ! command -v rg >/dev/null; then
-            sudo apt-get update -qq -o APT::Update::Error-Mode=any
-            sudo apt-get install -y --no-install-recommends ripgrep
+            bash scripts/ci-install-ubuntu-packages.sh ripgrep
           fi
       - name: Validate source migration requirements
         id: transition

@@ -69,6 +69,7 @@ case "$tier" in
       compiler::native::link_inputs::compile::tests::dependency_scan_captures_successful_header_existence_probes
       compiler::probe_memo::tests::mature_compiler_probe_contracts
       compiler::rust::test::native_rust_compiler_files_include_actual_versioned_libraries
+      compiler::rust::test::target_facts_reuse_across_crates_and_workspaces
       discovery::cancellation_stops_detached_descendants_after_pipes_close
       discovery::cancelled_discovery_does_not_launch_a_process
       discovery::capture_only_preserves_eof_output_and_status_without_observations
