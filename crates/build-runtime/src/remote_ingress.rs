@@ -931,6 +931,7 @@ impl RemoteTreeOffers {
             "remote tree ticket collision"
         );
         entries.insert(ticket, reservation);
+        drop(entries);
         Ok(ticket)
     }
 
@@ -944,22 +945,27 @@ impl RemoteTreeOffers {
     ) -> Result<RoutedTreeOffer> {
         self.reap()?;
         let reservation = self.reservation(ticket, sender)?;
-        let _admission = reservation.admission.lock().await;
+        let admission = reservation.admission.lock().await;
         drop(self.current_reservation(ticket, &reservation)?);
-        if let Some(entry) = reservation.active()? {
+        let active = reservation.active()?;
+        if let Some(entry) = active {
             ensure!(
                 entry.manifest.id() == verified.id(),
                 NativeLeaseRejected::Unauthorized
             );
             let missing = entry.refresh().await?;
             drop(self.current_entry(ticket, &entry)?);
-            return Ok(RoutedTreeOffer {
+            let routed = RoutedTreeOffer {
                 ticket,
                 id: verified.id(),
                 missing,
                 worker: entry.remote.worker,
                 routes: entry.routes.clone(),
-            });
+            };
+            drop(entry);
+            drop(admission);
+            drop(reservation);
+            return Ok(routed);
         }
         let mut pending = PendingOffer {
             offers: self,
@@ -998,7 +1004,10 @@ impl RemoteTreeOffers {
             .lock()
             .map_err(|_| anyhow!("remote tree reservation poisoned"))? = Some(entry);
         pending.armed = false;
+        drop(pending);
         drop(entries);
+        drop(admission);
+        drop(reservation);
         Ok(routed)
     }
 
@@ -1175,7 +1184,8 @@ impl RemoteTreeOffers {
     /// # Errors
     /// Unauthorized ticket or registry failure.
     pub fn abandon(&self, ticket: Ticket, sender: PeerId) -> Result<()> {
-        if let Some(reservation) = self.remove(ticket, sender)? {
+        let removed = self.remove(ticket, sender)?;
+        if let Some(reservation) = removed {
             drop(reservation.retire());
         }
         Ok(())
