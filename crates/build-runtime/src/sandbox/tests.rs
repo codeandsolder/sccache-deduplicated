@@ -48,7 +48,7 @@ fn environment_hashing_preserves_bytes_and_empty_values() -> Result<()> {
 
 #[test]
 fn observed_and_executed_commands_agree_on_native_byte_inputs() -> Result<()> {
-    use crate::LinkRequest;
+    use crate::wire::LinkRequest;
     let valid = CommandSpec {
         address_space: crate::AddressSpaceLayout::Inherited,
         argv0: None,
