@@ -65,6 +65,7 @@ pub enum Command {
         schema: Option<String>,
         without: Vec<String>,
         action_key: Option<String>,
+        reclaim_roots: Option<u64>,
     },
     NativeDecodePackage {
         compression: sccache::build_runtime::PackageCompression,

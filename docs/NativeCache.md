@@ -979,6 +979,24 @@ diagnostics and output metadata in the result identity. The audit deliberately
 uses a read-only offline index rather than adding an expensive enumeration
 endpoint to the scheduler's compilation listener.
 
+### Previewing physical CAS reclamation
+
+The same read-only audit can evaluate a bounded pressure pass on a closed
+index or a consistent offline snapshot:
+
+```sh
+sccache --peer native-audit --index /path/to/index.redb --reclaim-roots 128
+```
+
+The preview uses the production shared-owner planner and recorded inode
+allocations. It reports the live and pending allocation, the number of
+persisted observations, and the predicted uniquely reclaimable allocation
+for the selected root budget. A missing demand-observation table is
+reported as null, not as evidence of no use. The preview has no access to
+live pins or uncheckpointed observations; it is an unpinned snapshot
+prediction, not a command to evict, nor a guarantee of filesystem space
+returned. It does not open a writable store or touch CAS payloads.
+
 ### Provisioning original Rust distribution packages
 
 An exclusive offline store can be preseeded with original Rust installer v3

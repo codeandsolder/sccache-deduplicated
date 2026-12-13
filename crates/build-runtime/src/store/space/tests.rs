@@ -85,6 +85,90 @@ fn eviction_roots(store: &NativeStore, count: usize) -> Result<Vec<UsageRoot>> {
 }
 
 #[test]
+fn offline_preview_matches_the_unpinned_production_plan_without_writes() -> Result<()> {
+    let directory = crate::store::immediate_allocation_tempdir()?;
+    let store = NativeStore::open(directory.path())?;
+    let payload = b"shared allocation";
+    let staged = store.stage(&payload[..])?;
+    let blob = staged.reference();
+    let singleton = NativeStore::blob_retention_manifest(blob)?;
+    store.publish_tree(&singleton, vec![staged])?;
+    let mut other = singleton;
+    other.root.mode = 0o700;
+    let other_id = store.publish_tree(&other, vec![])?;
+    let lease = store
+        .lookup_tree(other_id)?
+        .context("missing shared tree")?;
+    store.record_input_demand([&lease])?;
+    drop(lease);
+    assert!(store.open_delivery_physical(blob)?.is_some());
+    store.checkpoint_usage()?;
+    let expected = store.plan_evictions(2)?.report;
+    assert_eq!(expected.selected_roots, 2);
+    assert_eq!(
+        expected.predicted_allocated_bytes,
+        measured(&store, payload)?
+    );
+    assert_eq!(
+        expected.predicted_shared_allocated_bytes,
+        expected.predicted_allocated_bytes
+    );
+    let allocation = store.stats()?.allocated_bytes;
+    drop(store);
+
+    let path = directory.path().join("index.redb");
+    let before = std::fs::read(&path)?;
+    {
+        let audit = crate::NativeIndexAudit::open(&path)?;
+        let preview = audit.preview_reclamation(2)?;
+        assert_eq!(preview.plan_without_live_pins, expected);
+        assert_eq!(preview.live_allocated_bytes, allocation);
+        assert_eq!(preview.pending_allocated_bytes, 0);
+        assert_eq!(preview.persisted_input_observations, Some(1));
+        assert_eq!(preview.persisted_delivery_observations, Some(1));
+        assert!(audit.preview_reclamation(0).is_err());
+    }
+    assert_eq!(std::fs::read(&path)?, before);
+    Ok(())
+}
+
+#[test]
+fn offline_preview_distinguishes_unavailable_observations_from_zero_use() -> Result<()> {
+    let directory = crate::store::immediate_allocation_tempdir()?;
+    let store = NativeStore::open(directory.path())?;
+    publish(&store, "retained old bytes")?;
+    store.checkpoint_usage()?;
+    let expected = store.plan_evictions(1)?.report;
+    drop(store);
+    let path = directory.path().join("index.redb");
+    let audit = crate::NativeIndexAudit::open(&path)?;
+    let current = audit.preview_reclamation(1)?;
+    assert_eq!(current.persisted_input_observations, Some(0));
+    assert_eq!(current.persisted_delivery_observations, Some(0));
+    drop(audit);
+    // Model an offline index captured before these observations existed.
+    // The audit does not initialize tables or interpret absence as no use.
+    {
+        let db = redb::Database::open(&path)?;
+        let write = db.begin_write()?;
+        for kind in DemandKind::ALL {
+            write.delete_table(kind.table())?;
+        }
+        write.commit()?;
+    }
+    let before = std::fs::read(&path)?;
+    {
+        let audit = crate::NativeIndexAudit::open(&path)?;
+        let old = audit.preview_reclamation(1)?;
+        assert_eq!(old.persisted_input_observations, None);
+        assert_eq!(old.persisted_delivery_observations, None);
+        assert_eq!(old.plan_without_live_pins, expected);
+    }
+    assert_eq!(std::fs::read(&path)?, before);
+    Ok(())
+}
+
+#[test]
 fn physical_pressure_evicts_oldest_root_but_never_active_leases() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let store = NativeStore::open(temp.path())?;

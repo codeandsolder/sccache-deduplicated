@@ -680,6 +680,7 @@ impl NativeStore {
 
 mod eviction;
 pub use eviction::ReclamationPlan;
+pub(super) use eviction::preview_reclamation;
 mod retention;
 pub(super) use retention::RetentionSweep;
 

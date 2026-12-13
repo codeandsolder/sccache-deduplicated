@@ -22,7 +22,7 @@ use crate::{
 
 /// Estimated reclamation from a bounded root batch. Shared content is charged
 /// exactly once, and only if all of its owners are in the batch.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct ReclamationPlan {
     pub selected_roots: usize,
     pub selected_groups: usize,
@@ -404,34 +404,74 @@ fn score(roots: &[RootInfo], group: &[usize], allocated: u64, observed: u64) -> 
     }
 }
 
+#[derive(Default)]
+struct PlanningState {
+    usage: BTreeMap<UsageRoot, UsageRecord>,
+    pinned_actions: BTreeSet<ActionKey>,
+    pinned_trees: BTreeSet<TreeId>,
+    pinned_blobs: BTreeSet<ContentId>,
+}
+
+fn plan_snapshot(
+    read: ReadTransaction,
+    state: &PlanningState,
+    limit: usize,
+    observed: u64,
+) -> Result<EvictionPlan> {
+    let mut report = ReclamationPlan::default();
+    if limit == 0 {
+        return Ok(EvictionPlan {
+            targets: Vec::new(),
+            batch_ends: Vec::new(),
+            report,
+        });
+    }
+    let mut index = OwnerIndex::load(
+        &read,
+        &state.usage,
+        &state.pinned_actions,
+        &state.pinned_trees,
+    )?;
+    let groups = index.collect_groups(
+        &read,
+        &state.usage,
+        &state.pinned_blobs,
+        limit,
+        observed,
+        &mut report,
+    )?;
+    drop(read);
+    Ok(index.select(groups, limit, observed, report))
+}
+
+pub(in crate::store) fn preview_reclamation(
+    read: ReadTransaction,
+    usage: BTreeMap<UsageRoot, UsageRecord>,
+    limit: usize,
+    observed: u64,
+) -> Result<ReclamationPlan> {
+    let state = PlanningState {
+        usage,
+        ..Default::default()
+    };
+    Ok(plan_snapshot(read, &state, limit, observed)?.report)
+}
+
 impl NativeStore {
     pub(super) fn plan_evictions(&self, limit: usize) -> Result<EvictionPlan> {
-        let mut report = ReclamationPlan::default();
-        if limit == 0 {
-            return Ok(EvictionPlan {
-                targets: Vec::new(),
-                batch_ends: Vec::new(),
-                report,
-            });
-        }
         let read = self.inner.db.begin_read()?;
         // Never hold the hot pin lock or the mutation lock across the graph
         // scan. Eviction revalidates the live pins and immutable IDs.
-        let (usage, pinned_actions, pinned_trees, pinned_blobs) = {
+        let state = {
             let pins = self.inner.lock_pins()?;
-            (
-                pins.usage.clone(),
-                pins.actions.keys().copied().collect::<BTreeSet<_>>(),
-                pins.trees.keys().copied().collect::<BTreeSet<_>>(),
-                pins.blobs.keys().copied().collect::<BTreeSet<_>>(),
-            )
+            PlanningState {
+                usage: pins.usage.clone(),
+                pinned_actions: pins.actions.keys().copied().collect(),
+                pinned_trees: pins.trees.keys().copied().collect(),
+                pinned_blobs: pins.blobs.keys().copied().collect(),
+            }
         };
-        let observed = now_ms();
-        let mut index = OwnerIndex::load(&read, &usage, &pinned_actions, &pinned_trees)?;
-        let groups =
-            index.collect_groups(&read, &usage, &pinned_blobs, limit, observed, &mut report)?;
-        drop(read);
-        Ok(index.select(groups, limit, observed, report))
+        plan_snapshot(read, &state, limit, now_ms())
     }
 
     // One owner-set selection, one commit. If any member acquired a lease
