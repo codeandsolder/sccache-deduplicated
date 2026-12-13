@@ -5557,7 +5557,9 @@ where
                         .any(|kind| !matches!(kind.as_str(), "metadata" | "dep-info"))
                         || opaque
                         || custom_backend
-                        || canonical_paths.is_some(),
+                        || canonical_paths
+                            .as_ref()
+                            .is_some_and(CanonicalRustPaths::relocates_inputs),
                     !self.parsed_args.exact_outputs,
                     !needs_native_libraries
                         && archive_requests.is_empty()

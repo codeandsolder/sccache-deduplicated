@@ -337,7 +337,9 @@ mod path_transform {
 
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         pub(crate) fn has_replannable_roots(&self) -> bool {
-            !self.replannable_roots.is_empty()
+            self.replannable_roots
+                .iter()
+                .any(|root| self.replannable_root_moves(root))
         }
 
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
