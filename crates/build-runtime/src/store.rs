@@ -1986,6 +1986,7 @@ impl NativeStore {
         write.open_multimap_table(RESULT_ACTIONS)?;
         write.open_multimap_table(BLOB_ROOTS)?;
         duplicate_results::initialize(&write, true)?;
+        history::trim_configured(&write)?;
         write.open_table(PENDING_DELETIONS)?;
         {
             let mut accounting = write.open_table(ACCOUNTING)?;
@@ -3163,7 +3164,7 @@ impl NativeStore {
                 "missing eviction action"
             );
             let limit = self.inner.result_history_limit.load(Ordering::Acquire);
-            history::remember_evicted(&write, action, limit, || {
+            history::remember_evicted(&write, action, record.result, limit, || {
                 let manifest = results
                     .get(&record.result.0)?
                     .context("missing indexed result")?;
@@ -3228,7 +3229,7 @@ impl NativeStore {
                     .context("missing eviction action")?;
                 let record: ActionRecord = encoding().decode(record.value())?;
                 ensure!(record.result == result, "inconsistent result reverse index");
-                history::remember_evicted(write, action, limit, || Ok(&manifest))?;
+                history::remember_evicted(write, action, result, limit, || Ok(&manifest))?;
             }
             (manifest, count)
         };
