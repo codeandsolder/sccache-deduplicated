@@ -1,11 +1,12 @@
 //! Read-only distinct-blob accounting. Never hold the mutation lock or invoke
 //! eviction while inspecting the store.
 use super::{
-    ActionKey, BLOB_ROOTS, BTreeMap, ContentId, Duration, NativeStore, PACKAGES, PackageRecord,
-    RESULT_ACTIONS, RESULTS, ReadableDatabase, ReadableMultimapTable, ReadableTable, Result, Root,
-    TREES, TreeId, UsageRecord, UsageRoot, anyhow, encoding, ensure, now_ms, reuse_utility,
+    ActionKey, BLOB_ROOTS, BTreeMap, ContentId, DemandKind, Duration, NativeStore, PACKAGES,
+    PackageRecord, RESULT_ACTIONS, RESULTS, ReadableDatabase, ReadableMultimapTable, ReadableTable,
+    Result, Root, TREES, TreeId, UsageRecord, UsageRoot, anyhow, encoding, ensure, now_ms,
+    reuse_utility,
 };
-use crate::analytics::CacheDistribution;
+use crate::analytics::{BlobDemandObservation, CacheDistribution, DemandObservation};
 use anyhow::Context as _;
 
 #[derive(Default)]
@@ -109,6 +110,21 @@ fn observe_roots(
     usage
 }
 
+fn content_observations(
+    pins: &crate::store::Pins,
+    id: ContentId,
+) -> [Option<DemandObservation>; 2] {
+    DemandKind::ALL.map(|kind| {
+        pins.usage
+            .get(&UsageRoot::Blob(id, kind))
+            .map(|record| DemandObservation {
+                hits: record.hits,
+                last_used_ms: record.last_used_ms,
+                generation: record.demand_generation,
+            })
+    })
+}
+
 impl NativeStore {
     /// Summarize live blobs using one index snapshot and current root touches.
     ///
@@ -193,13 +209,13 @@ impl NativeStore {
                 .ok()
                 .filter(std::fs::Metadata::is_file)
                 .map(|metadata| (metadata.len(), allocated));
-            let (usage, demand) = {
+            let (usage, input, delivery) = {
                 let pins = self.inner.lock_pins()?;
                 let usage =
                     observe_roots(&pins, &roots, &mut root_summaries, id, logical, physical);
-                let demand = pins.usage.get(&UsageRoot::Blob(id)).copied();
+                let [input, delivery] = content_observations(&pins, id);
                 drop(pins);
-                (usage, demand)
+                (usage, input, delivery)
             };
             let age = (usage.last_used_ms != 0)
                 .then(|| observed.saturating_sub(usage.last_used_ms) / 1000);
@@ -214,9 +230,12 @@ impl NativeStore {
             report.record_demand(
                 weight,
                 u64::try_from(owner_count)?,
-                demand.map(|record| (record.hits, record.last_used_ms, record.demand_generation)),
-                birth.get(&id.0)?.map_or(0, |value| value.value()),
-                observed,
+                BlobDemandObservation {
+                    input,
+                    delivery,
+                    birth_generation: birth.get(&id.0)?.map_or(0, |value| value.value()),
+                    observed_ms: observed,
+                },
             );
         }
         record_eviction_summary(&mut report, &root_summaries, observed);

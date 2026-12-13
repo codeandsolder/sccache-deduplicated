@@ -286,7 +286,7 @@ impl NativeWorker {
         blob: sccache::build_runtime::BlobRef,
     ) -> Result<Option<sccache::dist::WorkerBlobSource>> {
         use sccache::dist::WorkerBlobSource;
-        if let Some((file, encoding)) = self.store.open_available_physical(blob)? {
+        if let Some((file, encoding)) = self.store.open_delivery_physical(blob)? {
             return Ok(Some(WorkerBlobSource::Physical(file, encoding)));
         }
         Ok(self
@@ -712,7 +712,7 @@ fn trace_reclamation(report: SpaceReport, started: u64) {
 }
 
 /// Bounded distinct-blob observation from the existing asynchronous cache
-/// sampler. Root touches and actual foreground staging demand are separate.
+/// sampler. Root touches, local input admissions and source opens differ.
 fn trace_cache_retention(sample: &sccache::build_runtime::analytics::CacheAnalyticsSample) {
     use sccache::latency_trace::{self, LatencySpan};
     if !latency_trace::enabled() {
@@ -721,11 +721,6 @@ fn trace_cache_retention(sample: &sccache::build_runtime::analytics::CacheAnalyt
     let Some(report) = &sample.report else {
         return;
     };
-    let unknown = report
-        .demand_age_seconds
-        .iter()
-        .find(|bucket| bucket.upper.is_none())
-        .map_or(0, |bucket| bucket.weight.allocated_bytes);
     let at = sample.sampled_at.saturating_mul(1_000_000_000);
     let mut span = LatencySpan::standalone("sccache-worker", "native_cas_retention", at, at);
     span.attributes = vec![
@@ -750,15 +745,12 @@ fn trace_cache_retention(sample: &sccache::build_runtime::analytics::CacheAnalyt
             report.retained_at_epoch.allocated_bytes.to_string(),
         ),
         (
-            "sccache.retained_demanded_objects",
-            report.retained_demanded_in_epoch.objects.to_string(),
+            "sccache.retained_reused_objects",
+            report.retained_reused_in_epoch.objects.to_string(),
         ),
         (
-            "sccache.retained_demanded_allocated_bytes",
-            report
-                .retained_demanded_in_epoch
-                .allocated_bytes
-                .to_string(),
+            "sccache.retained_reused_allocated_bytes",
+            report.retained_reused_in_epoch.allocated_bytes.to_string(),
         ),
         ("sccache.live_objects", report.total.objects.to_string()),
         (
@@ -774,20 +766,51 @@ fn trace_cache_retention(sample: &sccache::build_runtime::analytics::CacheAnalyt
             "sccache.shared_allocated_bytes",
             report.shared_allocated_bytes.to_string(),
         ),
-        (
-            "sccache.demanded_in_epoch_objects",
-            report.demanded_in_epoch.objects.to_string(),
-        ),
-        (
-            "sccache.demanded_in_epoch_allocated_bytes",
-            report.demanded_in_epoch.allocated_bytes.to_string(),
-        ),
-        (
-            "sccache.unknown_demand_allocated_bytes",
-            unknown.to_string(),
-        ),
     ];
+    trace_demand_cohort(
+        &mut span,
+        &report.input_demand,
+        [
+            "sccache.input_demanded_objects",
+            "sccache.input_demanded_allocated_bytes",
+            "sccache.retained_input_demanded_objects",
+            "sccache.retained_input_demanded_allocated_bytes",
+            "sccache.unknown_input_demand_allocated_bytes",
+        ],
+    );
+    trace_demand_cohort(
+        &mut span,
+        &report.delivery_demand,
+        [
+            "sccache.delivery_opened_objects",
+            "sccache.delivery_opened_allocated_bytes",
+            "sccache.retained_delivery_opened_objects",
+            "sccache.retained_delivery_opened_allocated_bytes",
+            "sccache.unknown_delivery_demand_allocated_bytes",
+        ],
+    );
     latency_trace::submit(vec![span]);
+}
+
+fn trace_demand_cohort(
+    span: &mut sccache::latency_trace::LatencySpan,
+    cohort: &sccache::build_runtime::analytics::DemandCohort,
+    keys: [&'static str; 5],
+) {
+    let unknown = cohort
+        .age_seconds
+        .iter()
+        .find(|bucket| bucket.upper.is_none())
+        .map_or(0, |bucket| bucket.weight.allocated_bytes);
+    let values = [
+        cohort.in_epoch.objects,
+        cohort.in_epoch.allocated_bytes,
+        cohort.retained_in_epoch.objects,
+        cohort.retained_in_epoch.allocated_bytes,
+        unknown,
+    ];
+    span.attributes
+        .extend(keys.into_iter().zip(values.map(|value| value.to_string())));
 }
 
 #[cfg(test)]

@@ -117,6 +117,28 @@ impl NativeStore {
             .map(|(reader, encoding)| (reader.into_file(), encoding)))
     }
 
+    /// Open an authorized CAS delivery source and observe its actual
+    /// content identity independently of root ownership. Call only after
+    /// authorization; speculative checks use open_available_physical.
+    /// This records successful source opens, not completed transfers.
+    /// # Errors
+    /// Inconsistent storage metadata or I/O while opening the content.
+    pub fn open_delivery_physical(
+        &self,
+        blob: BlobRef,
+    ) -> Result<Option<(File, crate::BlobEncoding)>> {
+        let source = self.open_available_physical(blob)?;
+        if source.is_some()
+            && let Err(error) = self.record_indexed_usage(super::space::UsageRoot::Blob(
+                blob.id,
+                super::space::DemandKind::Delivery,
+            ))
+        {
+            log::warn!("could not observe native CAS source delivery: {error:#}");
+        }
+        Ok(source)
+    }
+
     fn open_available_reader(
         &self,
         blob: BlobRef,

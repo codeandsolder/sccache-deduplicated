@@ -9,7 +9,8 @@ use anyhow::{Context, Result, ensure};
 use redb::{ReadTransaction, ReadableDatabase, ReadableMultimapTable, ReadableTable};
 
 use super::{
-    EvictionObservation, EvictionTarget, Root, UsageRecord, UsageRoot, now_ms, reuse_utility,
+    DemandKind, EvictionObservation, EvictionTarget, Root, UsageRecord, UsageRoot, now_ms,
+    reuse_utility,
 };
 use crate::{
     ActionKey, BlobRef, ContentId, ResultId, TreeId,
@@ -228,24 +229,19 @@ impl OwnerIndex {
                     .then_some(root.usage)
                     .flatten()
             });
-            let demand = usage.get(&UsageRoot::Blob(id)).copied().or(prior);
+            let demand = content_demand(usage, id, prior, logical, observed);
             // Fixed-point shares preserve the ability to make progress
             // even when a tiny blob is owned by many historical roots.
             let share = (u128::from(allocated) << 32) / current.len() as u128;
             // Charge the loss of collateral content as well as that of the
             // candidate's defining group. Dividing by owner count avoids
             // counting one hot blob several times when its owners co-evict.
-            let demand_share = demand.filter(|_| logical != 0).map_or(0, |record| {
-                (u128::from(reuse_utility(Some(&record), logical, observed)) << 32)
-                    / current.len() as u128
-            });
+            let demand_share = (u128::from(demand.0) << 32) / current.len() as u128;
             for &root in &current {
                 let info = &mut self.roots[root];
                 info.fair_share = info.fair_share.saturating_add(share);
                 info.demand_share = info.demand_share.saturating_add(demand_share);
-                info.demand_last_used = info
-                    .demand_last_used
-                    .max(demand.map_or(0, |record| record.last_used_ms));
+                info.demand_last_used = info.demand_last_used.max(demand.1);
             }
             if current.len() > limit {
                 report.oversized_group_allocated_bytes = report
@@ -348,6 +344,34 @@ impl OwnerIndex {
             report,
         }
     }
+}
+
+// A blob may be staged locally and served to another peer. Use the stronger
+// evidence rather than summing both populations and overvaluing duplication.
+// Delivery includes speculative replica pulls, so do not equate it with a
+// separate successful compiler use. The singleton score is only a prior.
+fn content_demand(
+    usage: &BTreeMap<UsageRoot, UsageRecord>,
+    id: ContentId,
+    prior: Option<UsageRecord>,
+    logical: u64,
+    observed: u64,
+) -> (u64, u64) {
+    let records = DemandKind::ALL.map(|kind| usage.get(&UsageRoot::Blob(id, kind)).copied());
+    let records = if records.iter().all(Option::is_none) {
+        [prior, None]
+    } else {
+        records
+    };
+    let mut utility = 0;
+    let mut last_used = 0;
+    for record in records.into_iter().flatten() {
+        if logical != 0 {
+            utility = utility.max(reuse_utility(Some(&record), logical, observed));
+        }
+        last_used = last_used.max(record.last_used_ms);
+    }
+    (utility, last_used)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
