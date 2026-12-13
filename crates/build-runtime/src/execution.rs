@@ -2238,6 +2238,7 @@ fn run_observed_attempt(
         (guard, early.map(|capture| (capture, attempt.approve_early))),
         check,
     )?;
+    log::debug!(target: "native_runtime_observation", "observed compiler process completed");
     let mut receipt = session.finish()?;
     receipt.incremental_guard = guard;
     Ok((attempt.approve)(result.status, receipt, check)?.map(|guard| (result, guard)))

@@ -973,6 +973,7 @@ impl NativeCompilerClient {
             let mut attempt_root = initial.spec.root.id;
             let mut attempt_outputs = initial.live_companions.clone();
             let mut pending_link = None;
+            let mut verified_replay = None;
             let mut native = NativePreparation::new(Arc::clone(self));
             native.live_link = true;
             let resolved = Arc::clone(resolved);
@@ -981,21 +982,36 @@ impl NativeCompilerClient {
                     use crate::build_runtime::wire::{
                         DependencyDecision, DependencyRequest, DependencyResolution,
                     };
-                    if demand.sequence == 0 {
+                    let replay_seed = if demand.sequence == 0 {
+                        let seed = match &demand.request {
+                            DependencyRequest::Replay(_) => None,
+                            DependencyRequest::Preflight(_) => verified_replay.take(),
+                            _ => {
+                                verified_replay = None;
+                                None
+                            }
+                        };
                         current = initial.clone();
                         attempt_root = current.spec.root.id;
                         attempt_outputs.clone_from(&current.live_companions);
-                        native.observed = Arc::default();
+                        // The invocation memo rechecks mature inode versions. A
+                        // verified replay can reuse those digests during preflight.
+                        if seed.is_none() && verified_replay.is_none() {
+                            native.observed = Arc::default();
+                        }
                         pending_link = None;
                         *resolved
                             .lock()
                             .map_err(|_| anyhow::anyhow!("resolved dependency plan poisoned"))? =
                             None;
-                    }
+                        seed
+                    } else {
+                        None
+                    };
                     let count = current.inputs.len();
                     let decision = match &demand.request {
                         DependencyRequest::Preflight(proof) => {
-                            let decision = current.preflight_runtime(Some(&native), proof.as_deref())?;
+                            let decision = current.preflight_runtime(Some(&native), proof.as_deref(), replay_seed.as_deref())?;
                             attempt_root = current.spec.root.id;
                             attempt_outputs.clone_from(&current.live_companions);
                             current.seen_live_companions.clear();
@@ -1033,7 +1049,15 @@ impl NativeCompilerClient {
                         }
                         DependencyRequest::Replay(replay) => {
                             match current.replay_runtime(Some(&native), replay) {
-                                Ok(decision) => decision,
+                                Ok(decision) => {
+                                    if matches!(decision, DependencyDecision::Verified { .. }) {
+                                        // Keep the newest eligible historical candidate (the
+                                        // scheduler's first verified replay), even if later
+                                        // alternatives fail to verify.
+                                        verified_replay.get_or_insert_with(|| replay.clone());
+                                    }
+                                    decision
+                                }
                                 Err(error) => {
                                     debug!("approved runtime receipt no longer matches caller: {error:#}");
                                     DependencyDecision::Retry
@@ -2367,6 +2391,7 @@ impl CompilerPlan {
         &mut self,
         native: Option<&NativePreparation>,
         proof: Option<&crate::build_runtime::wire::IncrementalProof>,
+        replay: Option<&crate::build_runtime::wire::RuntimeReplay>,
     ) -> Result<crate::build_runtime::wire::DependencyDecision> {
         use crate::build_runtime::wire::DependencyDecision;
         if let Some(proof) = proof
@@ -2377,8 +2402,47 @@ impl CompilerPlan {
         {
             return Ok(DependencyDecision::Preflight { reuse: true });
         }
-        runtime_dependencies::seed_bootstrap(self, native)?;
+        if !replay.is_some_and(|replay| self.preflight_cold_replay(native, replay)) {
+            runtime_dependencies::seed_bootstrap(self, native)?;
+        }
         Ok(DependencyDecision::Preflight { reuse: false })
+    }
+
+    /// Admission may wait for another producer after the exact lookup. Recheck
+    /// the verified closure against the caller at execution preflight, using
+    /// fresh source handles and the invocation's version-checked digest memo.
+    /// A historical linker invocation may seed bytes, but not output roles,
+    /// link evidence, or incremental work-product authority.
+    fn preflight_cold_replay(
+        &mut self,
+        native: Option<&NativePreparation>,
+        replay: &crate::build_runtime::wire::RuntimeReplay,
+    ) -> bool {
+        use crate::build_runtime::wire::DependencyDecision;
+        let mut candidate = self.clone();
+        match candidate.replay_runtime(native, replay) {
+            Ok(DependencyDecision::Verified { .. }) => {
+                let mut spec = self.spec.clone();
+                spec.root = candidate.spec.root;
+                if let Err(error) = spec.validate() {
+                    debug!("runtime replay root cannot seed cold execution: {error:#}");
+                    return false;
+                }
+                self.spec = spec;
+                self.inputs = candidate.inputs;
+                self.runtime_coordinates = candidate.runtime_coordinates;
+                debug!("verified runtime replay seeded cold execution");
+                true
+            }
+            Ok(decision) => {
+                debug!("runtime replay seed no longer verifies: {decision:?}");
+                false
+            }
+            Err(error) => {
+                debug!("runtime replay seed changed before preflight: {error:#}");
+                false
+            }
+        }
     }
 
     /// An earlier session may prepopulate the next attempt's namespace,
@@ -3823,7 +3887,11 @@ mod tests {
         let mut receipts = Vec::new();
         let seed = ObservedIncrementalSeed::select(&current.spec, store, 64 << 20)?;
         let mut reuse_incremental = matches!(
-            current.preflight_runtime(None, seed.as_ref().map(ObservedIncrementalSeed::proof))?,
+            current.preflight_runtime(
+                None,
+                seed.as_ref().map(ObservedIncrementalSeed::proof),
+                None
+            )?,
             DependencyDecision::Preflight { reuse: true }
         );
         for _ in 0..max_attempts {
@@ -5172,9 +5240,92 @@ void payload(void) {
             initial.spec.action_request()?.action_fingerprint()?,
             changed.spec.action_request()?.action_fingerprint()?
         );
-        let changed = replay(changed)?;
-        assert_ne!(key, changed.spec.action_request()?.action_fingerprint()?);
+        let actual = verify_revalidated_cold_preflight(&fixture, &initial, &record, &cwd, &policy)?;
+        let changed = replay(prepare()?)?;
+        let exact = actual.spec.action_request()?.action_fingerprint()?;
+        assert_ne!(key, exact);
+        assert_eq!(exact, changed.spec.action_request()?.action_fingerprint()?);
         Ok(())
+    }
+
+    fn verify_revalidated_cold_preflight(
+        fixture: &CompilerPlanFixture,
+        initial: &CompilerPlan,
+        record: &crate::build_runtime::wire::RuntimeReplay,
+        cwd: &Path,
+        policy: &ExecutionPolicy,
+    ) -> Result<CompilerPlan> {
+        use crate::build_runtime::wire::{DependencyDecision, DependencyDemand, DependencyRequest};
+        // A successful lookup may be followed by failed historical alternatives,
+        // and admission can wait for a competing producer while caller files change.
+        let client = test_preparation(&fixture.config)?.client;
+        let resolved = Arc::new(std::sync::Mutex::new(None));
+        let mut resolve = client
+            .dependency_resolver(initial, &resolved)
+            .context("missing runtime resolver")?;
+        let (lookup, _, _) = resolve(&DependencyDemand {
+            sequence: 0,
+            request: DependencyRequest::Replay(Box::new(record.clone())),
+        })?;
+        assert!(matches!(
+            lookup.decision,
+            DependencyDecision::Verified { .. }
+        ));
+        let mut invalid = Box::new(record.clone());
+        invalid
+            .seed
+            .content
+            .insert(TreePath::new(b"nonexistent-1416-replay-input".to_vec())?);
+        let (rejected, _, _) = resolve(&DependencyDemand {
+            sequence: 0,
+            request: DependencyRequest::Replay(invalid),
+        })?;
+        assert!(matches!(rejected.decision, DependencyDecision::Retry));
+        std::fs::write(cwd.join("blob7.bin"), b"newer-asm-payload")?;
+        let (preflight, trees, outputs) = resolve(&DependencyDemand {
+            sequence: 0,
+            request: DependencyRequest::Preflight(None),
+        })?;
+        assert!(matches!(
+            preflight.decision,
+            DependencyDecision::Preflight { reuse: false }
+        ));
+        assert!(outputs.is_empty());
+        preflight.validate(
+            &DependencyDemand {
+                sequence: 0,
+                request: DependencyRequest::Preflight(None),
+            },
+            &initial.spec.root,
+            initial.spec.root.id,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )?;
+        let mut seeded = initial.clone();
+        seeded.spec.root = preflight.root;
+        seeded.inputs.extend(trees);
+        let (captured, actual, receipts) =
+            execute_observed_fixture(&seeded, &fixture.store, policy)?;
+        assert_eq!(receipts.len(), 1, "valid closure must execute only once");
+        assert!(!captured.incremental_seed_used());
+        let Artifact::File { blob, .. } = captured
+            .successful_result()
+            .context("missing seeded result")?
+            .outputs
+            .values()
+            .next()
+            .context("missing seeded object")?
+        else {
+            anyhow::bail!("expected seeded object file");
+        };
+        let mut object = Vec::new();
+        captured.open_blob(blob.id)?.read_to_end(&mut object)?;
+        assert!(
+            object
+                .windows(b"newer-asm-payload".len())
+                .any(|bytes| bytes == b"newer-asm-payload")
+        );
+        Ok(actual)
     }
 
     /// Manual qualification of an external compiler invocation without

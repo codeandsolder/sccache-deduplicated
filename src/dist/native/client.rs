@@ -1163,6 +1163,7 @@ impl NativeCacheClient {
         validate_policy(policy)?;
         let mut mode = policy.mode;
         let mut rejected_discoveries = BTreeSet::new();
+        let mut replay_started = None;
         spec.validate()?;
         let initial = spec;
         let mut spec = initial.clone();
@@ -1189,6 +1190,11 @@ impl NativeCacheClient {
                 },
             };
             let admission = reservation.admit(trace, &spec, &query, &declared)?;
+            let exact_miss = replaying
+                && matches!(
+                    admission,
+                    NativeAdmission::MissingInputs { .. } | NativeAdmission::Compile { .. }
+                );
             let resumed = !matches!(admission, NativeAdmission::InFlight { .. })
                 && std::mem::replace(&mut waiting, ProducerWait::Idle) != ProducerWait::Idle;
             match admission {
@@ -1208,13 +1214,18 @@ impl NativeCacheClient {
                             rejected_discoveries.insert(generation),
                             "scheduler repeated an excluded discovery generation"
                         );
-                        if !self.replay_dependency_discovery(
+                        let replay_start = trace
+                            .filter(|_| initial.runtime_dependencies.observes())
+                            .map(|_| (crate::latency_trace::unix_nanos(), Instant::now()));
+                        if self.replay_dependency_discovery(
                             (&mut reservation, ticket, trace, resumed),
                             &mut spec,
                             &manifest,
                             inputs,
                             policy.renewal_interval,
                         )? {
+                            replay_started = replay_start;
+                        } else {
                             spec = initial.clone();
                         }
                     } else {
@@ -1318,6 +1329,20 @@ impl NativeCacheClient {
                         };
                         return self.run_admitted(pin, &spec, inputs, &effective, start);
                     }
+                }
+            }
+            if exact_miss && initial.runtime_dependencies.observes() {
+                // Count exact misses independently from provisional discovery misses,
+                // and measure replay plus exact admission (including producer waits).
+                debug!("verified runtime replay missed exact result");
+                if let (Some(parent), Some((start, clock))) = (trace, replay_started.take()) {
+                    crate::latency_trace::submit(vec![crate::latency_trace::LatencySpan::child(
+                        parent,
+                        "sccache-client",
+                        "verified_runtime_replay_exact_miss",
+                        start,
+                        start.saturating_add(crate::latency_trace::nanos(clock.elapsed())),
+                    )]);
                 }
             }
             // Every candidate starts from the original declaration, and a
