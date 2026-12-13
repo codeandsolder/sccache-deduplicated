@@ -352,7 +352,7 @@ impl SourceDigestCache {
             .lock()
             .map_err(|_| anyhow::anyhow!("source digest index poisoned"))?;
         entries.synchronize(clock);
-        groups
+        let result = groups
             .into_iter()
             .map(|(version, indices)| {
                 let slot = if let Some(slot) = entries.values.get(&version) {
@@ -364,7 +364,9 @@ impl SourceDigestCache {
                 };
                 Ok((version, indices, slot))
             })
-            .collect()
+            .collect();
+        drop(entries);
+        result
     }
 
     fn digest_batch(
@@ -667,6 +669,7 @@ impl DescriptorMemo {
         for (probe, value) in probes.iter_mut().filter_map(|entry| entry.as_mut().ok()) {
             *value = probe.lookup(&entries);
         }
+        drop(entries);
         Ok(probes)
     }
 
@@ -693,7 +696,9 @@ impl DescriptorMemo {
                 .lock()
                 .map_err(|_| anyhow::anyhow!("descriptor memo poisoned"))?;
             entries.synchronize(clock);
-            probe.lookup(&entries)
+            let value = probe.lookup(&entries);
+            drop(entries);
+            value
         } else {
             None
         };

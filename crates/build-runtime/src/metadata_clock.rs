@@ -37,10 +37,19 @@ impl MetadataClock {
     pub const fn accepts(self, previous: Self) -> bool {
         #[cfg(target_os = "linux")]
         {
+            let earliest_observation = if self.observed < previous.observed {
+                self.observed
+            } else {
+                previous.observed
+            };
+            let latest_change = if self.last_change > previous.last_change {
+                self.last_change
+            } else {
+                previous.last_change
+            };
             self.boot == previous.boot
                 && self.origin == previous.origin
-                && previous.observed >= self.last_change
-                && self.observed >= previous.last_change
+                && earliest_observation >= latest_change
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -106,7 +115,7 @@ mod linux {
                 TimerfdFlags::CLOEXEC | TimerfdFlags::NONBLOCK,
             )
             .ok()?;
-            let mut monitor = Self {
+            let monitor = Self {
                 timer,
                 boot,
                 last_change: 0,
@@ -116,7 +125,7 @@ mod linux {
             Some(monitor)
         }
 
-        fn arm(&mut self) -> Option<()> {
+        fn arm(&self) -> Option<()> {
             let now = clock_gettime(ClockId::Realtime);
             let deadline = Timespec {
                 tv_sec: now.tv_sec.checked_add(365 * 24 * 60 * 60)?,
