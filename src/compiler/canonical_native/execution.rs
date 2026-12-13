@@ -853,7 +853,14 @@ impl ProjectedProof<'_> {
                 &command.env_vars,
                 ContentId::of(expected),
             ),
-        )?;
+        );
+        let key = match key {
+            Ok(key) => key,
+            Err(error) => {
+                log::debug!("projected proof key unavailable: {error:#}");
+                return Ok(None);
+            }
+        };
         let verified = memo.qualify_projection(key, |candidate| {
             if candidate && proof.current(&identity, control) {
                 control.check()?;

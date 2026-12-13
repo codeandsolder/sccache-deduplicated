@@ -465,6 +465,7 @@ impl ProbeWitness {
         for (path, original) in &self.paths {
             control.check()?;
             if !original.is_current(Path::new(path)) {
+                #[cfg(feature = "mapping")]
                 log::debug!(
                     "compiler filesystem witness changed at {}",
                     Path::new(path).display()
