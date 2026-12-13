@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     ACTIONS, ActionRecord, NativeStore, RESULTS, ReclamationPlan, STORE_CODEC_EPOCH, STORE_EPOCH,
+    duplicate_results::OutputIdentity,
     encoding, read_usage_records,
     space::{DemandKind, UsageRoot},
 };
@@ -20,9 +21,9 @@ use crate::{ActionKey, ResultId};
 /// Observed evidence for jointly ignoring selected named action components.
 ///
 /// Counts are over unordered pairs of distinct actions in the same schema
-/// whose other component digests all agree. Successful complete results,
-/// including diagnostics and metadata, are compared. Equal results are
-/// evidence to investigate, never authorization to merge action identities.
+/// whose other component digests all agree. Compiler actions compare
+/// produced artifacts and metadata, not diagnostic bytes. Explicit command
+/// actions compare complete results because their streams can be outputs.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComponentAudit {
     pub examined_actions: u64,
@@ -37,7 +38,7 @@ pub struct ComponentAudit {
 #[derive(Default)]
 struct Group {
     total: u64,
-    outcomes: BTreeMap<ResultId, Outcome>,
+    outcomes: BTreeMap<[u8; 32], Outcome>,
 }
 
 struct Outcome {
@@ -49,7 +50,7 @@ impl Group {
     fn insert(
         &mut self,
         key: ActionKey,
-        result: ResultId,
+        result: [u8; 32],
         report: &mut ComponentAudit,
     ) -> Result<()> {
         // A streaming count of all newly created pairs, without generating
@@ -272,6 +273,7 @@ fn compare(db: &impl ReadableDatabase, schema: &str, ignored: &[String]) -> Resu
     );
     let read = db.begin_read()?;
     let actions = read.open_table(ACTIONS)?;
+    let results = read.open_table(RESULTS)?;
     let mut groups = BTreeMap::<ActionKey, Group>::new();
     let mut report = ComponentAudit::default();
     for row in actions.iter()? {
@@ -296,10 +298,21 @@ fn compare(db: &impl ReadableDatabase, schema: &str, ignored: &[String]) -> Resu
             .components
             .retain(|name, _| !selection.contains(name));
         let reduced = fingerprint.key()?;
+        let outcome = if schema == crate::COMPILER_SCHEMA {
+            let manifest: crate::ResultManifest = encoding().decode(
+                results
+                    .get(&result.0)?
+                    .context("missing indexed result")?
+                    .value(),
+            )?;
+            OutputIdentity::new(&manifest)?.digest
+        } else {
+            result.0
+        };
         groups
             .entry(reduced)
             .or_default()
-            .insert(key, result, &mut report)?;
+            .insert(key, outcome, &mut report)?;
     }
     for group in groups.values().filter(|group| group.total > 1) {
         report.matched_groups = report
@@ -382,6 +395,57 @@ mod tests {
         }
         let store = NativeStore::open(dir.path())?;
         assert!(store.lookup(key)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn compiler_audit_ignores_diagnostic_spelling() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = NativeStore::open(dir.path())?;
+        let object = store.stage(&b"object"[..])?;
+        let mut manifest = result(object.reference());
+        let first = store.stage(&b"/first/source.c: warning"[..])?;
+        manifest.stderr = Some(first.reference());
+        let fingerprint = |schema: &str, path: &[u8]| ActionFingerprint {
+            schema: schema.into(),
+            components: BTreeMap::from([("cwd".into(), ContentId::of(path))]),
+        };
+        store.publish(
+            &fingerprint(crate::COMPILER_SCHEMA, b"first"),
+            &manifest,
+            vec![object, first],
+            crate::ActionMode::Reuse,
+        )?;
+        store.publish(
+            &fingerprint(crate::EXECUTION_SCHEMA, b"first"),
+            &manifest,
+            vec![],
+            crate::ActionMode::Reuse,
+        )?;
+        let second = store.stage(&b"/second/source.c: warning"[..])?;
+        manifest.stderr = Some(second.reference());
+        store.publish(
+            &fingerprint(crate::COMPILER_SCHEMA, b"second"),
+            &manifest,
+            vec![second],
+            crate::ActionMode::Reuse,
+        )?;
+        store.publish(
+            &fingerprint(crate::EXECUTION_SCHEMA, b"second"),
+            &manifest,
+            vec![],
+            crate::ActionMode::Reuse,
+        )?;
+        let compiler = store.audit_components(crate::COMPILER_SCHEMA, &["cwd".into()])?;
+        assert_eq!(
+            (compiler.equivalent_pairs, compiler.conflicting_pairs),
+            (1, 0)
+        );
+        let command = store.audit_components(crate::EXECUTION_SCHEMA, &["cwd".into()])?;
+        assert_eq!(
+            (command.equivalent_pairs, command.conflicting_pairs),
+            (0, 1)
+        );
         Ok(())
     }
 

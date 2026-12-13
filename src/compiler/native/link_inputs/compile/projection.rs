@@ -255,10 +255,6 @@ impl SourceProbe {
                 "compound source preprocessing failed"
             );
             ensure!(
-                self.modules.is_none() || output.stderr.is_empty(),
-                "GCC module source observation contains diagnostics"
-            );
-            ensure!(
                 memchr::memmem::find(&output.stdout, b"#pragma GCC pch_preprocess").is_none()
                     && !assembly_observes_coordinates(Language::C, &output.stdout),
                 "compound frontend uses opaque source coordinates"

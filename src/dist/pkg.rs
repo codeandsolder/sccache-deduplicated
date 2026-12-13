@@ -79,7 +79,7 @@ pub struct NativeSearchEnvironment {
 }
 
 /// Ordered source identity prefix substitutions: compiler-realized maps
-/// and checkout-relative paths whose diagnostic spellings are separately keyed.
+/// and checkout-relative source paths.
 #[cfg(target_os = "linux")]
 pub type SourcePrefixMaps = Vec<(Vec<u8>, Vec<u8>)>;
 

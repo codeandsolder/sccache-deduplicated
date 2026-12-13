@@ -3684,7 +3684,6 @@ struct ActionReport {
 
 fn parsed_action_reports(output: &std::process::Output) -> Result<Vec<ActionReport>> {
     let log = String::from_utf8_lossy(&output.stderr);
-    ensure!(output.status.success(), "compiler failed: {log}");
     let reports = log
         .lines()
         .filter_map(|line| line.split_once("native_action "))
@@ -3731,6 +3730,11 @@ fn action_reports(output: &std::process::Output) -> Result<Vec<(String, String)>
 /// worker-executed if any attempt ran. A terminal hit cannot hide a prior miss.
 /// Split codegen/link invocations must use the ordered multi-stage API instead.
 fn action_report(output: &std::process::Output) -> Result<(String, String)> {
+    ensure!(
+        output.status.success(),
+        "compiler failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let reports = parsed_action_reports(output)?;
     let terminal = reports.last().context("missing terminal action report")?;
     ensure!(terminal.successful, "terminal action failed: {reports:?}");
@@ -7692,7 +7696,7 @@ fn native_gcc_module_literal_coordinates(fixture: &DirectCompilerFixture<'_>) ->
             command.current_dir(&root);
         })?;
         assert!(!result.status.success());
-        assert!(String::from_utf8_lossy(&result.stderr).contains(source_name));
+        assert!(String::from_utf8_lossy(&result.stderr).contains("missing"));
     }
     assert_ne!(keys[0], keys[1]);
     Ok(())
@@ -7801,9 +7805,9 @@ fn verify_absolute_gcc_pch(
     roots: &[PathBuf; 2],
 ) -> Result<()> {
     let compiler = Path::new("/usr/bin/gcc");
-    // GCC's serialized line table retains literal absolute diagnostic names
-    // even when a file-prefix map makes source-observed values equal.
-    // These are not interchangeable independent-root PCH artifacts.
+    // A later consumer evaluates builtin_name() using the stored line
+    // table and its own file-prefix map. The producer's physical source
+    // name is therefore program-visible, not just diagnostic text.
     let mut keys = Vec::new();
     for root in roots {
         let source = root.join("include/pch.h");
@@ -7943,21 +7947,17 @@ fn native_projected_source_diagnostics(fixture: &DirectCompilerFixture<'_>) -> R
             } else {
                 args.extend(["-c", "-o", "diagnostic.o"]);
             }
-            // Both the fresh action and cached replay must deliver caller
-            // diagnostics. The physical result need not have the same key
-            // as its canonical candidate.
-            for _ in 0..2 {
-                let output = fixture.run(compiler, &args, None)?;
+            // Warnings must survive delivery without another distributed
+            // compilation or a separate exact-coordinate cache entry.
+            let first = fixture.run(compiler, &args, None)?;
+            assert_eq!(action_reports(&first)?.len(), 1);
+            let (key, origin) = action_report(&first)?;
+            assert_eq!(origin, "worker");
+            let second = fixture.run(compiler, &args, None)?;
+            assert_eq!(action_reports(&second)?, [(key, "hit".into())]);
+            for output in [&first, &second] {
                 let stderr = String::from_utf8_lossy(&output.stderr);
-                assert!(
-                    stderr.contains(name) && stderr.contains("deprecated"),
-                    "{stderr}"
-                );
-                assert!(
-                    !stderr.contains("/__sccache/native/")
-                        && !stderr.contains("/__sccache/link-root"),
-                    "{stderr}"
-                );
+                assert!(stderr.contains("deprecated"), "{stderr}");
             }
             if linked {
                 assert_eq!(
@@ -7995,20 +7995,18 @@ fn native_projected_linker_diagnostics(fixture: &DirectCompilerFixture<'_>) -> R
     let second = cwd.join("second.o");
     let first = first.to_str().context("non-UTF8 fixture object")?;
     let second = second.to_str().context("non-UTF8 fixture object")?;
-    for _ in 0..2 {
-        let output = fixture.run(
-            compiler,
-            &["-Wl,--warn-common", first, second, "-o", "program"],
-            None,
-        )?;
+    let args = ["-Wl,--warn-common", first, second, "-o", "program"];
+    let cold = fixture.run(compiler, &args, None)?;
+    assert_eq!(action_reports(&cold)?.len(), 1);
+    let (key, origin) = action_report(&cold)?;
+    assert_eq!(origin, "worker");
+    let warm = fixture.run(compiler, &args, None)?;
+    assert_eq!(action_reports(&warm)?, [(key, "hit".into())]);
+    for output in [&cold, &warm] {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains("common") && stderr.contains(second),
-            "{stderr}"
-        );
-        assert!(!stderr.contains("/__sccache/link-root"), "{stderr}");
-        assert_eq!(Command::new(cwd.join("program")).status()?.code(), Some(0));
+        assert!(stderr.contains("common"), "{stderr}");
     }
+    assert_eq!(Command::new(cwd.join("program")).status()?.code(), Some(0));
     Ok(())
 }
 
@@ -8059,11 +8057,8 @@ fn native_literal_module_diagnostics(fixture: &DirectCompilerFixture<'_>) -> Res
         command.current_dir(&consumer);
     })?;
     let stderr = String::from_utf8_lossy(&actual.stderr);
-    assert!(
-        stderr.contains(source.to_str().context("non-UTF8 module source")?)
-            && stderr.contains("deprecated"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("deprecated"), "{stderr}");
+    assert_eq!(action_reports(&actual)?.len(), 1);
     // A real frontend diagnostic may read the original module source.
     // Compare the managed reader with the unmodified compiler's own
     // metadata-only action, rather than assuming every Clang ABI rejects.
@@ -11370,6 +11365,7 @@ fn native_rust_consumer_path_constraints(fixture: &DirectCompilerFixture<'_>) ->
     inputs.verify_thin_archive()?;
     inputs.verify_observed_environment()?;
     inputs.verify_layout_identity()?;
+    inputs.verify_diagnostic_path_noise()?;
     inputs.verify_runtime_literal_replan()
 }
 
@@ -11380,6 +11376,30 @@ struct RustConsumerConstraintFixture<'a, 'b> {
 }
 
 impl RustConsumerConstraintFixture<'_, '_> {
+    fn verify_diagnostic_path_noise(&self) -> Result<()> {
+        let compile = |name, path: &str| {
+            self.compile(
+                "diagnostic",
+                name,
+                b"pub fn value() -> u32 { 42 }
+",
+                &[
+                    "--emit=metadata",
+                    "-Z",
+                    &format!("ignore-directory-in-diagnostics-source-blocks={path}"),
+                ],
+                "libconstraint_probe.rmeta",
+                |_| {},
+            )
+        };
+        let ((key, origin), bytes) = compile("first", "/first")?;
+        assert_eq!(origin, "worker");
+        let ((next, origin), restored) = compile("second", "/second")?;
+        assert_eq!((next, origin), (key, "hit".into()));
+        assert_eq!(bytes, restored);
+        Ok(())
+    }
+
     fn compile(
         &self,
         case: &str,
@@ -12173,6 +12193,7 @@ for arg in "$@"; do
       -l*|-L*|-shared|-static) exec /usr/bin/gcc "$@" ;;
     esac
 done
+printf 'wrapper diagnostic: %s\n' "$*" >&2
 exec /usr/bin/gcc "-DWRAPPER_SELECTED=$WRAPPER_VALUE" "-DASSEMBLER_SELECTED=$AS" "-DOUTPUT_SELECTED=$branch" -I"$STAGING_DIR/include" -L"$STAGING_DIR/lib" "$@"
 "#,
     )?;
@@ -12204,9 +12225,12 @@ exec /usr/bin/gcc "-DWRAPPER_SELECTED=$WRAPPER_VALUE" "-DASSEMBLER_SELECTED=$AS"
     let bytes = fs::read(cwd.join("script.o"))?;
     fs::remove_file(cwd.join("script.o"))?;
     for output in ["script.o", "renamed.o", "another.o"] {
-        assert_eq!(
-            action_report(&compile("17", "3", output)?)?,
-            (first.clone(), "hit".into())
+        let result = compile("17", "3", output)?;
+        assert_eq!(action_report(&result)?, (first.clone(), "hit".into()));
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains(&format!("wrapper diagnostic: -c script.c -o {output}")),
+            "{stderr}"
         );
         assert_eq!(fs::read(cwd.join(output))?, bytes);
     }
@@ -13443,8 +13467,8 @@ fn driver_and_stream_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()>
     Ok(())
 }
 
-/// Diagnostic traces and maps must describe the caller's link coordinates.
-/// Repeated identical invocations must replay the complete report on a hit.
+/// Diagnostic traces and maps describe the normalized link. Equivalent
+/// invocations must reuse and deliver the complete cached report.
 fn verify_linker_report_relocation(fixture: &DirectCompilerFixture<'_>, cc: &Path) -> Result<()> {
     fixture.run(cc, &["-c", "main.c", "-o", "report-main.o"], None)?;
     fixture.run(cc, &["-c", "value.c", "-o", "report-value.o"], None)?;
@@ -13482,7 +13506,7 @@ fn verify_linker_path_spelling(
                 .success()
         );
     }
-    let link = |root: &Path, absolute: bool, refresh: bool| {
+    let link = |root: &Path, absolute: bool| {
         let path = |name: &str| {
             if absolute {
                 root.join(name).display().to_string()
@@ -13513,49 +13537,46 @@ fn verify_linker_path_spelling(
         let args = args.iter().map(String::as_str).collect::<Vec<_>>();
         fixture.run_configured(cc, &args, None, |command| {
             command.current_dir(root);
-            if refresh {
-                command.env("SCCACHE_RECACHE", "1");
-            }
         })
     };
-    let mut keys = BTreeSet::new();
+    let mut reference = None;
     for (root, absolute) in [(&roots[0], true), (&roots[1], true), (&roots[1], false)] {
-        let first = link(root, absolute, false)?;
+        let first = link(root, absolute)?;
         let (key, origin) = action_report(&first)?;
-        assert_eq!(origin, "worker");
-        assert!(
-            keys.insert(key.clone()),
-            "distinct literal link coordinates reused {key}"
-        );
-        let expected_input = if absolute {
-            root.join("report-main.o").display().to_string()
-        } else {
-            "report-main.o".into()
-        };
+        assert_eq!(action_reports(&first)?.len(), 1);
         let trace = String::from_utf8_lossy(&first.stdout);
         let report = fs::read(root.join("report.map"))?;
         let map = String::from_utf8_lossy(&report);
-        assert!(trace.contains(&expected_input), "{trace}");
+        assert!(trace.contains("report-main.o"), "{trace}");
         assert!(
-            map.contains(&expected_input) && map.contains("libreport.a"),
+            map.contains("report-main.o") && map.contains("libreport.a"),
             "{map}"
         );
-        assert!(!trace.contains("/__sccache/link-root"), "{trace}");
-        assert!(!map.contains("/__sccache/link-root"), "{map}");
         let program = fs::read(root.join("program"))?;
-        for refresh in [false, true] {
-            fs::remove_file(root.join("report.map"))?;
-            fs::remove_file(root.join("program"))?;
-            let result = link(root, absolute, refresh)?;
-            assert_eq!(
-                action_report(&result)?,
-                (key.clone(), if refresh { "worker" } else { "hit" }.into())
-            );
-            assert_eq!(result.stdout, first.stdout);
-            assert_eq!(fs::read(root.join("report.map"))?, report);
-            assert_eq!(fs::read(root.join("program"))?, program);
-            assert!(Command::new(root.join("program")).status()?.success());
+        if let Some((expected_key, expected_trace, expected_report, expected_program)) = &reference
+        {
+            assert_eq!(&key, expected_key);
+            assert_eq!(origin, "hit");
+            assert_eq!(&first.stdout, expected_trace);
+            assert_eq!(&report, expected_report);
+            assert_eq!(&program, expected_program);
+        } else {
+            assert_eq!(origin, "worker");
+            reference = Some((
+                key.clone(),
+                first.stdout.clone(),
+                report.clone(),
+                program.clone(),
+            ));
         }
+        fs::remove_file(root.join("report.map"))?;
+        fs::remove_file(root.join("program"))?;
+        let result = link(root, absolute)?;
+        assert_eq!(action_reports(&result)?, [(key, "hit".into())]);
+        assert_eq!(result.stdout, first.stdout);
+        assert_eq!(fs::read(root.join("report.map"))?, report);
+        assert_eq!(fs::read(root.join("program"))?, program);
+        assert!(Command::new(root.join("program")).status()?.success());
     }
     Ok(())
 }

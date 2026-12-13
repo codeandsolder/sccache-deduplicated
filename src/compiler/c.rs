@@ -3304,8 +3304,6 @@ where
                     || flag.starts_with(b"-R")
                     || flag.starts_with(b"-Wno-error")
                     || flag.starts_with(b"-mllvm")
-                    || flag.starts_with(b"-fdiagnostics-")
-                    || flag == b"-v"
             })
             && parsed_args.common_args.iter().any(|arg| arg == "-Werror")
             && super::canonical_native::tokenless_translation_unit(&preprocessor_output)

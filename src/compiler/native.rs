@@ -3947,23 +3947,6 @@ fn record_compiler_stage(
     })
 }
 
-/// An exact replay is supplied only when the original invocation has a
-/// different compiler or filesystem coordinate contract. Arbitrary
-/// diagnostic streams are not a path grammar; do not rewrite or classify
-/// their contents using substrings of our synthetic namespace.
-fn requires_physical_replay(
-    result: &Result<(NativeBuildResult, crate::build_runtime::ActionKey)>,
-) -> bool {
-    match result {
-        Ok((result, _)) => {
-            !result.output.status.success()
-                || !result.output.stdout.is_empty()
-                || !result.output.stderr.is_empty()
-        }
-        Err(error) => error.is::<super::artifact_relocation::RelocationFailure>(),
-    }
-}
-
 #[expect(
     clippy::too_many_lines,
     reason = "Keep native dispatch, physical replay, and delivery in one orchestration scope"
@@ -4064,8 +4047,14 @@ pub(super) async fn compile(
                 stage_start,
             ));
         }
+        // Compiler streams and their path spellings are result data, not
+        // reasons to execute again. Retry only an actual relocation failure
+        // or a failed speculative argument substitution.
         if let Some((replay, original_key)) = physical_replay
-            && requires_physical_replay(&result)
+            && match &result {
+                Ok((result, _)) => original_key.is_some() && !result.output.status.success(),
+                Err(error) => error.is::<super::artifact_relocation::RelocationFailure>(),
+            }
         {
             let key = original_key.unwrap_or_else(|| {
                 if relocate_split_dwarf {

@@ -408,7 +408,7 @@ statistics and map displays may report the logical worker namespace.
 
 For standalone and preprocessed assembly, target switches are reduced only
 when the actual compiler driver selects the same assembler executable, full
-stage arguments and diagnostic policy. The original source preprocessing and
+stage arguments. Diagnostic wording is not a qualification criterion. The original source preprocessing and
 its output remain unchanged, so target-defined macros still affect identity.
 Verified driver queries use the existing probe memo rather than a second cache.
 
@@ -418,9 +418,11 @@ display switches collapse to their last effective setting. Warning severity
 and enabled diagnostic categories remain part of the compilation. Clang
 command and DWARF recording use logical paths in the metadata supplied to its
 frontend; preprocessed assembly line markers are normalized in the actual
-worker input as well as its identity. Cached diagnostic streams never trigger
-an exact-identity recompilation merely because they contain messages; they
-may contain the original producer's diagnostic location.
+worker input as well as its identity. Diagnostic path spelling and informational reports are incidental output,
+not grounds for cache-key fragmentation, projection rejection or replay.
+Cached diagnostics may contain canonical paths or the original producer's
+locations. Compiler exit status, actual input selection and output delivery
+remain authoritative.
 Named tool lookups omit unrelated frontend/diagnostic arguments and build
 orchestration environment, and ELF loader list queries use their loader
 inputs instead of arbitrary environment. Both execute the reduced command,
@@ -941,8 +943,8 @@ Literal serialized source coordinates retain physical execution identity.
 Compiler-selected CMI files carry an explicit parent-creation contract:
 exact execution preserves observed directory topology and permits GCC to
 create missing parents inside the worker's writable ancestor. Projected
-execution uses stable repository directories qualified by preprocessing and
-the actual AST reader, including diagnostic silence. The caller
+execution uses stable repository directories selected from the observed
+preprocessing and module dependency graph. The caller
 does not create directories during discovery or result verification.
 Publication creates missing parents only after all selected bytes have
 been verified, without replacing the repository or unrelated modules.
@@ -1038,12 +1040,13 @@ sccache --peer native-audit --index /path/to/index.redb \
 ```
 
 Repeat `--without` to evaluate a group jointly. The report counts pairs of
-distinct actions whose remaining components coincide, distinguishing identical
-complete result manifests from conflicting results. The inventory reports
+distinct actions whose remaining components coincide. Compiler actions
+compare produced artifacts and output metadata, ignoring diagnostic streams;
+explicit command actions compare complete result manifests. The inventory reports
 schema and component coverage. The comparison does not ignore components in
 actual admission, change the cache, or justify discarding a component on its
-own: inputs that have never varied provide no evidence. The report includes
-diagnostics and output metadata in the result identity. The audit deliberately
+own: inputs that have never varied provide no evidence. The exact stored
+result identity still includes its diagnostics. The audit deliberately
 uses a read-only offline index rather than adding an expensive enumeration
 endpoint to the scheduler's compilation listener.
 
@@ -2272,7 +2275,7 @@ Redundant direct target selectors are removed from both the semantic key and
 worker arguments when the compiler selects the same effective stages. GCC
 assembly compares the selected assembler command; Clang source compilation
 compares the complete driver-selected compilation and caller preprocessing
-commands, including diagnostics. Driver-generated command-recording metadata
+commands, excluding diagnostic text. Driver-generated command-recording metadata
 is regenerated from the reduced invocation. Reuse the witnessed driver query
 memo; never assume a host's default ISA or equate different feature tests just
 because an empty translation unit produced the same artifact.
