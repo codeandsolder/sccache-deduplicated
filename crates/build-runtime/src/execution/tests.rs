@@ -1835,8 +1835,12 @@ fn dependent_action_consumes_owned_inputs_and_preserves_immutable_inputs() -> Re
 fn file_replacement_preserves_read_before_write_and_optional_presence() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let store = NativeStore::open(&temp.path().join("store"))?;
-    let (original, base) =
-        shell_with_immutable_file(&store, b"out/source", b"original", &["/bin/sh", "/bin/rm"])?;
+    let (original, base) = shell_with_immutable_file(
+        &store,
+        b"out/source",
+        b"original",
+        &["/bin/sh", "/bin/rm", "/bin/mkdir"],
+    )?;
     for kind in [OutputKind::GeneratedFiles, OutputKind::GeneratedTree] {
         verify_named_replacement(temp.path(), &store, &original, base, kind)?;
     }
@@ -1938,6 +1942,27 @@ fn verify_named_replacement(
     );
     spec.command.arguments[1] = b"printf object > /out/nested/object; /bin/rm /out/source".to_vec();
     assert!(execute_test(&spec, store, &policy, None, || Ok(())).is_err());
+    spec.outputs.insert(
+        "late-child".into(),
+        OutputSpec {
+            path: BuildPath::new(b"/out/created/sidecar".to_vec())?,
+            required: true,
+            kind: OutputKind::File,
+        },
+    );
+    spec.command.arguments[1] =
+        b"printf object > /out/nested/object; /bin/mkdir /out/created; printf sidecar > /out/created/sidecar".to_vec();
+    let result = execute_test(&spec, store, &policy, None, || Ok(()))?;
+    let manifest = result
+        .successful_result()
+        .context("generated parent action failed")?;
+    spec.validate_result(manifest, None)?;
+    assert_eq!(
+        manifest.outputs["late-child"].test_file_blob().id,
+        ContentId::of(b"sidecar")
+    );
+    spec.outputs.remove("late-child");
+
     spec.command.arguments[1] = b"printf object > /out/nested/object; : > /out/source".to_vec();
     spec.outputs
         .get_mut("replacement")

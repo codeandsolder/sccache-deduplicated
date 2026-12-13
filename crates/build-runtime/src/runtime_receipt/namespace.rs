@@ -218,7 +218,18 @@ impl<'a> ManifestNamespace<'a> {
             require_directory(path)?;
             writable.insert(path.clone());
         }
-        for output in spec.outputs.values() {
+        // Establish generated-directory bindings before their named children.
+        // A child parent may be created by the compiler during this action.
+        for output in spec
+            .outputs
+            .values()
+            .filter(|output| output.kind.is_tree())
+            .chain(
+                spec.outputs
+                    .values()
+                    .filter(|output| !output.kind.is_tree()),
+            )
+        {
             if output.kind.is_tree() && self.object_at(&output.path)?.is_some() {
                 require_directory(&output.path)?;
                 writable.insert(output.path.clone());
@@ -239,8 +250,26 @@ impl<'a> ManifestNamespace<'a> {
                 );
             }
             let parent = parent(&output.path)?;
-            require_directory(&parent)?;
-            writable.insert(parent);
+            let object = self.object_at(&parent)?;
+            if object.as_ref().is_some_and(ManifestObject::is_directory) {
+                writable.insert(parent);
+                continue;
+            }
+            // A generated tree's writable backing also covers descendants
+            // created during execution, but not a different input mount.
+            let mount = self.location(&parent).1;
+            ensure!(
+                object.is_none()
+                    && !output.kind.is_tree()
+                    && spec
+                        .outputs
+                        .values()
+                        .any(|tree| tree.generated_file_child(output).is_some())
+                    && writable.iter().any(|point| {
+                        parent.within(point.as_bytes()) && point.as_bytes().len() >= mount
+                    }),
+                "native directory is not declared: {parent:?}"
+            );
         }
         let mut result = BTreeSet::new();
         for path in writable {

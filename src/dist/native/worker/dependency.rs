@@ -97,7 +97,9 @@ impl<'a> DependencyExecution<'a> {
             &self.outputs,
             &self.attempt_outputs,
         )?;
-        self.context.spec.with_link_outputs(&resolution.outputs)?;
+        if self.outputs != resolution.outputs {
+            self.context.spec.with_link_outputs(&resolution.outputs)?;
+        }
         if !matches!(
             resolution.decision,
             DependencyDecision::LinkSnapshot(_) | DependencyDecision::EarlyArtifact { .. }
@@ -346,8 +348,12 @@ impl<'a> DependencyExecution<'a> {
             };
             self.reuse_incremental = reuse;
         }
+        let mut applied_outputs = LinkOutputs::new();
         for _ in 0..max_attempts {
-            spec = self.context.spec.with_link_outputs(&self.outputs)?;
+            if applied_outputs != self.outputs {
+                spec = self.context.spec.with_link_outputs(&self.outputs)?;
+                applied_outputs.clone_from(&self.outputs);
+            }
             spec.root = self.root.clone();
             let authorized = seed.as_ref().filter(|_| self.reuse_incremental);
             let early =
