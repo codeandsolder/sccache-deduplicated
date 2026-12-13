@@ -192,8 +192,15 @@ impl LiveSource {
                 .filter(|path| !seed.archive_projections.contains(*path))
                 .cloned(),
         );
-        self.required
-            .extend(self.metadata.intersection(&seed.content).cloned());
+        // Exact candidate paths can have been retained for an independent
+        // observer, not the final linker's argv. Reconstruct their original
+        // source layer as well as preventing an unauthorized projection.
+        self.required.extend(
+            self.metadata
+                .union(&self.exact_required)
+                .filter(|path| seed.content.contains(*path))
+                .cloned(),
+        );
     }
 
     pub(super) const fn request(&self) -> link_inputs::ProjectionRequest {
@@ -804,6 +811,56 @@ mod tests {
         assert!(restored.projected.manifest().entries.is_empty());
         assert!(opaque[1].manifest().entries.contains_key(&archive));
         assert!(opaque[1].manifest().entries.contains_key(&metadata));
+        Ok(())
+    }
+
+    #[test]
+    fn replay_retains_exact_archive_not_selected_by_final_linker() -> Result<()> {
+        let source = tree(
+            &["selected.rlib", "independent.rlib"],
+            Some(Ticket([9; 32])),
+        )?;
+        let selected = path("selected.rlib")?;
+        let independent = path("independent.rlib")?;
+        let mut live = LiveSource::new(
+            source,
+            BTreeSet::new(),
+            BTreeSet::from([selected.clone(), independent.clone()]),
+        );
+        let seed = RuntimeSeed {
+            content: BTreeSet::from([selected.clone(), independent.clone()]),
+            archive_projections: BTreeSet::from([selected.clone()]),
+            ..RuntimeSeed::default()
+        };
+        live.constrain_replay(&seed);
+        let mut captured = [tree(&[], None)?, tree(&["selected.rlib"], None)?];
+        let update = live.observe_with(
+            &mut captured,
+            (true, Some(&BTreeSet::from([selected.clone()]))),
+            &[],
+            |source, paths| {
+                assert_eq!(*paths, BTreeSet::from([selected.clone()]));
+                derive(
+                    source,
+                    paths,
+                    |owner, _| {
+                        assert_eq!(owner, Ticket([9; 32]));
+                        Ok(vec![OwnerProjection::Projected(blob(b"projected"))])
+                    },
+                    |_| Ok(retained(Ticket([9; 32]), b"projected")),
+                )
+            },
+        )?;
+        assert!(
+            matches!(update.exact.manifest().entries[&independent], TreeEntry::File { blob: id, .. } if id == blob(b"original"))
+        );
+        assert!(
+            matches!(update.projected.manifest().entries[&selected], TreeEntry::File { blob: id, .. } if id == blob(b"projected"))
+        );
+        assert_eq!(
+            update.provenance.keys().collect::<Vec<_>>(),
+            vec![&selected]
+        );
         Ok(())
     }
 
