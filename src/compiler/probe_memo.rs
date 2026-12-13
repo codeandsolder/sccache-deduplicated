@@ -230,8 +230,7 @@ impl Entry {
         if self.output_size() > OUTPUT_LIMIT {
             return Ok(false);
         }
-        Ok(self.witness.validate_in(cwd, control)?
-            && super::preparation::authorize_probe_references(&self.witness, control)?)
+        self.witness.validate_in(cwd, control)
     }
 
     fn output(self) -> Output {
@@ -248,7 +247,7 @@ impl Entry {
 #[derive(Serialize, Deserialize)]
 enum Record {
     Observed(Entry),
-    CaptureSince(SystemTime, Option<PathBuf>, Option<PathBuf>),
+    CaptureSince(SystemTime),
 }
 
 impl Record {
@@ -262,31 +261,21 @@ impl Record {
     fn publication(
         output: &Output,
         witness: Option<ProbeWitness>,
-        cwd: Option<&Path>,
         control: &QueryControl<'_>,
     ) -> Result<Update> {
         if !Self::eligible(output) {
             return Ok(Update::Discard);
         }
         let record = match witness {
-            Some(witness)
-                if witness.validate(control)?
-                    && super::preparation::authorize_probe_references(&witness, control)? =>
-            {
-                Self::Observed(Entry {
-                    stdout: output.stdout.clone(),
-                    stderr: output.stderr.clone(),
-                    witness,
-                })
-            }
-            witness => Self::CaptureSince(
-                SystemTime::now(),
-                cwd.map(Path::to_owned),
-                witness
-                    .as_ref()
-                    .and_then(ProbeWitness::unsettled_path)
-                    .map(Path::to_owned),
-            ),
+            Some(witness) if witness.validate(control)? => Self::Observed(Entry {
+                stdout: output.stdout.clone(),
+                stderr: output.stderr.clone(),
+                witness,
+            }),
+            // A transient mutable input may become a retained producer
+            // attachment before the next request. Do not suppress observation.
+            Some(witness) if witness.unsettled() => return Ok(Update::Discard),
+            _ => Self::CaptureSince(SystemTime::now()),
         };
         Ok(match crate::ipc::encode(&record) {
             Ok(bytes) if bytes.len() <= MAX_ENTRY_BYTES => Update::Publish(bytes),
@@ -541,10 +530,8 @@ impl ProbeMemo {
                 trace!("verified compiler probe memo hit");
                 return Ok((previous.output(), Update::Keep));
             }
-            Some(Record::CaptureSince(created, cwd, unsettled))
-                if cwd.as_deref() == Some(invocation.cwd.as_path())
-                    && created.elapsed().is_ok_and(|age| age < CAPTURE_HINT_AGE)
-                    && !unsettled.as_deref().is_some_and(ProbeWitness::lookup_ready) =>
+            Some(Record::CaptureSince(created))
+                if created.elapsed().is_ok_and(|age| age < CAPTURE_HINT_AGE) =>
             {
                 let (output, _) = invocation.execute(DiscoveryMode::CaptureOnly, control)?;
                 control.check()?;
@@ -558,7 +545,7 @@ impl ProbeMemo {
             _ => {}
         }
         let (output, witness) = invocation.execute(DiscoveryMode::Witness, control)?;
-        let update = Record::publication(&output, witness, Some(&invocation.cwd), control)?;
+        let update = Record::publication(&output, witness, control)?;
         control.check()?;
         Ok((output, update))
     }
@@ -698,7 +685,7 @@ int main(int argc, char **argv) {
         };
         assert!(matches!(
             Record::decode(&bytes),
-            Some(Record::CaptureSince(..))
+            Some(Record::CaptureSince(_))
         ));
         Ok(())
     }
@@ -835,11 +822,7 @@ int main(int argc, char **argv) {
                 None,
             )
         };
-        let bytes = crate::ipc::encode(&Record::CaptureSince(
-            SystemTime::now(),
-            Some(directory.path().to_owned()),
-            None,
-        ))?;
+        let bytes = crate::ipc::encode(&Record::CaptureSince(SystemTime::now()))?;
         for content in [b"first".as_slice(), b"second".as_slice()] {
             fs_err::write(&source, content)?;
             let (output, update) = ProbeMemo::query(&invocation(), Some(&bytes))?;
@@ -859,14 +842,14 @@ int main(int argc, char **argv) {
         };
         let Update::Publish(bytes) =
             super::super::preparation::with_discovery_control(|control| {
-                Record::publication(&output, None, None, control)
+                Record::publication(&output, None, control)
             })?
         else {
             anyhow::bail!("missing capture policy");
         };
         assert!(matches!(
             Record::decode(&bytes),
-            Some(Record::CaptureSince(..))
+            Some(Record::CaptureSince(_))
         ));
         let failed = Output {
             status: std::process::ExitStatus::from_raw(1 << 8),
@@ -874,7 +857,7 @@ int main(int argc, char **argv) {
         };
         assert!(matches!(
             super::super::preparation::with_discovery_control(|control| Record::publication(
-                &failed, None, None, control
+                &failed, None, control
             ))?,
             Update::Discard
         ));

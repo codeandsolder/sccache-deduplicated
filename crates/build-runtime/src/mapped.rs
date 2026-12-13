@@ -427,9 +427,15 @@ impl MappedTree {
                     path: source,
                     metadata: policy,
                 } => {
+                    #[cfg(feature = "store")]
+                    let retained = cache.is_some()
+                        && resolver.is_some()
+                        && crate::intermediate_fs::intermediate_path_observation(&source, false)?
+                            .is_some();
+                    #[cfg(not(feature = "store"))]
+                    let retained = false;
                     if let Some(cache) = cache
-                        && (resolver.is_none()
-                            || rustix::fs::statfs(&source)?.f_type != libc::FUSE_SUPER_MAGIC)
+                        && !retained
                     {
                         cached_files.push((path, source, policy));
                         if cached_files.len() == MAX_DESCRIPTOR_BATCH {

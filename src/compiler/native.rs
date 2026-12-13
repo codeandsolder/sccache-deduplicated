@@ -163,17 +163,21 @@ impl NativePreparation {
         true
     }
 
-    pub(super) fn installed_file_digests(&self, paths: &[PathBuf]) -> Result<Vec<BlobRef>> {
-        let mut digests = vec![None; paths.len()];
+    /// One resolver for installed-file fingerprints and compiler dependency
+    /// hashing; batch only local inputs and preserve retained leases.
+    fn installed_file_identities(
+        &self,
+        paths: &[PathBuf],
+    ) -> Result<Vec<(BlobRef, Option<IntermediateReference>)>> {
+        let mut identities = vec![None; paths.len()];
         let mut pending = Vec::new();
         let mut positions = Vec::new();
-        let mut references = Vec::new();
         for (index, path) in paths.iter().enumerate() {
-            if let Some(observation) =
+            if let Some((_, observation)) =
                 crate::build_runtime::intermediate_fs::intermediate_path_observation(path, true)?
             {
-                references.push(observation.reference);
-                digests[index] = Some(observation.reference.blob);
+                let reference = observation.reference;
+                identities[index] = Some((reference.blob, Some(reference)));
             } else {
                 positions.push(index);
                 pending.push(path.clone());
@@ -184,14 +188,24 @@ impl NativePreparation {
                 .toolchain_digests
                 .file_digests(&pending, Some(&self.observed))?,
         ) {
-            digests[index] = Some(blob);
+            identities[index] = Some((blob, None));
         }
-        self.client
-            .authorize_references_with_connection(references, self.live_link)?;
-        let digests = digests
+        identities
             .into_iter()
-            .map(|blob| blob.context("missing installed digest"))
-            .collect::<Result<Vec<_>>>()?;
+            .map(|identity| identity.context("missing installed digest"))
+            .collect()
+    }
+
+    pub(super) fn installed_file_digests(&self, paths: &[PathBuf]) -> Result<Vec<BlobRef>> {
+        let identities = self.installed_file_identities(paths)?;
+        self.client.authorize_references_with_connection(
+            identities.iter().filter_map(|(_, reference)| *reference),
+            self.live_link,
+        )?;
+        let digests = identities
+            .into_iter()
+            .map(|(blob, _)| blob)
+            .collect::<Vec<_>>();
         #[cfg(all(
             target_env = "gnu",
             any(target_arch = "x86_64", target_arch = "aarch64")
@@ -229,24 +243,12 @@ impl NativePreparation {
     }
 
     pub(super) fn prepare_toolchain_mapping(&self, mapping: MappedTree) -> Result<PreparedTree> {
-        let references = RefCell::new(Vec::new());
-        let tree = mapping.prepare_with_cache_and_references(
-            &self.client.toolchain_digests,
-            &|file, _| {
-                let Some(reference) = intermediate_reference(file)? else {
-                    return Ok(None);
-                };
-                references.borrow_mut().push(reference);
-                Ok(Some((
-                    reference.blob,
-                    self.client.reference_provider(reference)?,
-                )))
-            },
-            Some(&self.observed),
-        )?;
-        self.client
-            .authorize_references_with_connection(references.into_inner(), self.live_link)?;
-        Ok(tree)
+        self.client.prepare_mapping(
+            mapping,
+            &self.observed,
+            self.live_link,
+            Some(&self.client.toolchain_digests),
+        )
     }
 
     #[cfg(all(
@@ -259,7 +261,7 @@ impl NativePreparation {
 
     pub(super) fn prepare_mapping(&self, mapping: MappedTree) -> Result<PreparedTree> {
         self.client
-            .prepare_mapping(mapping, &self.observed, self.live_link)
+            .prepare_mapping(mapping, &self.observed, self.live_link, None)
     }
 }
 
@@ -592,9 +594,7 @@ impl NativeCompilerClient {
         Arc::clone(&self.compiler_probes)
     }
 
-    pub(super) async fn acquire_preparation(
-        self: &Arc<Self>,
-    ) -> Result<super::preparation::Admission> {
+    pub(super) async fn acquire_preparation(&self) -> Result<super::preparation::Admission> {
         let permit = if let Some(budget) = &self.preparation {
             crate::server::activity::phase(crate::server::activity::Phase::PreparationAdmission);
             Some(budget.acquire().await?)
@@ -606,7 +606,7 @@ impl NativeCompilerClient {
             target_env = "gnu",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        let admission = admission.with_client(self);
+        let admission = admission.with_probes(self.compiler_probes());
         Ok(admission)
     }
 
@@ -620,14 +620,14 @@ impl NativeCompilerClient {
     /// publishing a fingerprint or input tree. Group by the original build
     /// session: possession of the same content in another session does not
     /// authorize this descriptor. No authorization is cached across calls.
-    pub(super) fn authorize_references(
+    fn authorize_references(
         &self,
         references: impl IntoIterator<Item = IntermediateReference>,
     ) -> Result<()> {
         self.authorize_references_with_connection(references, false)
     }
 
-    pub(super) fn authorize_references_with_connection(
+    fn authorize_references_with_connection(
         &self,
         references: impl IntoIterator<Item = IntermediateReference>,
         live_link: bool,
@@ -730,25 +730,29 @@ impl NativeCompilerClient {
     /// The mapping reads reference attributes from pinned descriptors, but
     /// does not read their data. Authenticate every observed identity before
     /// returning the finished tree to any cache or execution caller.
-    pub(super) fn prepare_mapping(
+    fn prepare_mapping(
         &self,
         mapping: MappedTree,
         observed: &InvocationDigests,
         live_link: bool,
+        cache: Option<&SourceDigestCache>,
     ) -> Result<PreparedTree> {
         let references = RefCell::new(Vec::new());
         let capture = TraceInterval::new(IntervalKind::MappedInputCapture);
-        let tree = mapping.prepare_with_references(
-            &|file, _| {
-                let Some(reference) = intermediate_reference(file)? else {
-                    return Ok(None);
-                };
-                let provider = self.reference_provider(reference)?;
-                references.borrow_mut().push(reference);
-                Ok(Some((reference.blob, provider)))
-            },
-            Some(observed),
-        )?;
+        let resolve = |file: &crate::build_runtime::PinnedInput, _: &Path| {
+            let Some(reference) = intermediate_reference(file)? else {
+                return Ok(None);
+            };
+            let provider = self.reference_provider(reference)?;
+            references.borrow_mut().push(reference);
+            Ok(Some((reference.blob, provider)))
+        };
+        let tree = match cache {
+            Some(cache) => {
+                mapping.prepare_with_cache_and_references(cache, &resolve, Some(observed))
+            }
+            None => mapping.prepare_with_references(&resolve, Some(observed)),
+        }?;
         drop(capture);
         self.authorize_references_with_connection(references.into_inner(), live_link)?;
         Ok(tree)
@@ -794,24 +798,20 @@ impl NativePreparation {
                     digests.push(Some(InputIdentity::Digest(
                         crate::util::CompilerKeyHasher::path_sync(path)?,
                     )));
-                } else if let Some(observation) =
-                    crate::build_runtime::intermediate_fs::intermediate_path_observation(
-                        path, true,
-                    )?
-                {
-                    digests.push(Some(InputIdentity::Retained(observation.reference)));
                 } else {
                     positions.push(digests.len());
                     toolchain.push(path.clone());
                     digests.push(None);
                 }
             }
-            for (position, blob) in positions.into_iter().zip(
-                self.client
-                    .toolchain_digests
-                    .file_digests(&toolchain, Some(&self.observed))?,
-            ) {
-                digests[position] = Some(InputIdentity::Digest(blob.id));
+            for (position, (blob, reference)) in positions
+                .into_iter()
+                .zip(self.installed_file_identities(&toolchain)?)
+            {
+                digests[position] = Some(match reference {
+                    Some(reference) => InputIdentity::Retained(reference),
+                    None => InputIdentity::Digest(blob.id),
+                });
             }
             return digests
                 .into_iter()

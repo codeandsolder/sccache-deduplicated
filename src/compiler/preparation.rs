@@ -20,11 +20,6 @@ pub(super) struct Admission {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     probes: Option<Arc<super::probe_memo::ProbeMemo>>,
-    #[cfg(all(
-        target_env = "gnu",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    client: Option<Arc<super::NativeCompilerClient>>,
 }
 
 impl Default for Admission {
@@ -38,11 +33,6 @@ impl Default for Admission {
                 any(target_arch = "x86_64", target_arch = "aarch64")
             ))]
             probes: None,
-            #[cfg(all(
-                target_env = "gnu",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
-            client: None,
         }
     }
 }
@@ -62,11 +52,6 @@ impl Admission {
                 any(target_arch = "x86_64", target_arch = "aarch64")
             ))]
             probes: None,
-            #[cfg(all(
-                target_env = "gnu",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
-            client: None,
         }
     }
 
@@ -74,19 +59,8 @@ impl Admission {
         target_env = "gnu",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
-    #[cfg(test)]
     pub(super) fn with_probes(mut self, probes: Arc<super::probe_memo::ProbeMemo>) -> Self {
         self.probes = Some(probes);
-        self
-    }
-
-    #[cfg(all(
-        target_env = "gnu",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    pub(super) fn with_client(mut self, client: &Arc<super::NativeCompilerClient>) -> Self {
-        self.probes = Some(client.compiler_probes());
-        self.client = Some(Arc::clone(client));
         self
     }
 
@@ -99,7 +73,7 @@ impl Admission {
 // still use the configured deadline and output budget. Do not retain a
 // preparation permit across a potentially reentrant compiler wrapper.
 pub async fn limit_detection<F: Future>(
-    client: &Arc<super::NativeCompilerClient>,
+    client: &super::NativeCompilerClient,
     future: F,
 ) -> F::Output {
     let admission = Admission::new(None, client.namespace_policy());
@@ -107,7 +81,7 @@ pub async fn limit_detection<F: Future>(
         target_env = "gnu",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
-    let admission = admission.with_client(client);
+    let admission = admission.with_probes(client.compiler_probes());
     admission.scope(future).await
 }
 
@@ -125,32 +99,6 @@ pub(super) fn probe_memo() -> Option<Arc<super::probe_memo::ProbeMemo>> {
         .try_with(|admission| admission.probes.clone())
         .ok()
         .flatten()
-}
-
-#[cfg(all(
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-pub(super) fn authorize_probe_references(
-    witness: &crate::build_runtime::discovery::ProbeWitness,
-    control: &crate::build_runtime::QueryControl<'_>,
-) -> anyhow::Result<bool> {
-    let references = witness.retained_references().collect::<Vec<_>>();
-    if references.is_empty() {
-        return Ok(true);
-    }
-    let authorized = ADMISSION
-        .try_with(|admission| {
-            admission.client.as_ref().is_some_and(|client| {
-                client
-                    .authorize_references_with_connection(references, true)
-                    .is_ok()
-            })
-        })
-        .unwrap_or(false);
-    // Authorization can wait on another broker; recheck attachment identities
-    // afterwards instead of extending the observation across that wait.
-    Ok(authorized && witness.validate(control)?)
 }
 
 pub(super) fn is_active() -> bool {

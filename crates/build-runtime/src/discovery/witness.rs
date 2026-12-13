@@ -4,7 +4,7 @@
 //! Mutable observations retain the installed-file race window. A retained
 //! producer attachment instead carries the mount-issued content incarnation,
 //! independently of timestamp age. Consumers authenticate its lease.
-use crate::file_version::{FileVersion, version_is_mature};
+use crate::file_version::{FileObservation, FileVersion, version_is_mature};
 use rustix::{
     fs::{Access, AtFlags, CWD, Stat, accessat, lstat, stat},
     io::Errno,
@@ -40,72 +40,31 @@ impl Budget {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Stamp {
-    Present(FileVersion),
+    Present(FileObservation),
     Absent(i32),
-    #[cfg(feature = "store")]
-    Retained(FileVersion, crate::intermediate_fs::ReferenceObservation),
 }
 
 impl Stamp {
     fn version(&self) -> Option<FileVersion> {
         match self {
-            Self::Present(version) => Some(*version),
-            #[cfg(feature = "store")]
-            Self::Retained(version, _) => Some(*version),
+            Self::Present(observation) => Some(observation.version()),
             Self::Absent(_) => None,
         }
     }
 
-    #[cfg(feature = "store")]
-    fn retained(&self) -> bool {
-        matches!(self, Self::Retained(..))
-    }
-
-    fn capture_path(
-        path: &Path,
-        result: rustix::io::Result<Stat>,
-        follow: bool,
-        previous: Option<&Self>,
-    ) -> Option<Self> {
-        #[cfg(feature = "store")]
-        if let Ok(stat) = &result
-            && rustix::fs::FileType::from_raw_mode(stat.st_mode)
-                == rustix::fs::FileType::RegularFile
-            && (!version_is_mature(stat)
-                || previous.is_some_and(Self::retained)
-                || rustix::fs::statfs(path).is_ok_and(|fs| fs.f_type == libc::FUSE_SUPER_MAGIC))
-        {
-            // Pin the exact regular inode, not the name a second time.
-            // Revalidate both metadata and the mount-issued incarnation at
-            // every observation, including the actual tracee descriptor.
-            let input = crate::PinnedInput::open(path, follow).ok()?;
-            let version = FileVersion::from(stat);
-            if FileVersion::from(&input.file().metadata().ok()?) != version {
-                return None;
-            }
-            if let Some(observation) =
-                crate::intermediate_fs::intermediate_observation(&input).ok()?
-            {
-                return Some(Self::Retained(version, observation));
-            }
-        }
-        #[cfg(not(feature = "store"))]
-        let _ = (path, follow, previous);
-        Self::capture(result)
-    }
-
-    fn capture(result: rustix::io::Result<Stat>) -> Option<Self> {
+    fn capture(path: &Path, result: rustix::io::Result<Stat>, follow: bool) -> Option<Self> {
         match result {
             Ok(stat)
-                if version_is_mature(&stat)
-                    && matches!(
-                        rustix::fs::FileType::from_raw_mode(stat.st_mode),
-                        rustix::fs::FileType::RegularFile
-                            | rustix::fs::FileType::Directory
-                            | rustix::fs::FileType::Symlink
-                    ) =>
+                if matches!(
+                    rustix::fs::FileType::from_raw_mode(stat.st_mode),
+                    rustix::fs::FileType::RegularFile
+                        | rustix::fs::FileType::Directory
+                        | rustix::fs::FileType::Symlink
+                ) =>
             {
-                Some(Self::Present(FileVersion::from(&stat)))
+                FileObservation::capture(path, FileVersion::from(&stat), follow)
+                    .ok()?
+                    .map(Self::Present)
             }
             Err(error @ (Errno::NOENT | Errno::NOTDIR)) => Some(Self::Absent(error.raw_os_error())),
             _ => None,
@@ -123,7 +82,7 @@ struct Lookup {
 }
 
 impl Lookup {
-    fn capture(path: &Path, previous: Option<&Self>) -> Option<Self> {
+    fn capture(path: &Path) -> Option<Self> {
         // A final component that is not a symlink has the same
         // followed and unfollowed identity. Use one observation for both
         // instead of resolving the entire pathname twice. This also covers
@@ -132,9 +91,9 @@ impl Lookup {
         let symlink = result.as_ref().is_ok_and(|metadata| {
             rustix::fs::FileType::from_raw_mode(metadata.st_mode) == rustix::fs::FileType::Symlink
         });
-        let lexical = Stamp::capture_path(path, result, false, previous.map(|p| &p.lexical))?;
+        let lexical = Stamp::capture(path, result, false)?;
         let followed = if symlink {
-            Stamp::capture_path(path, stat(path), true, previous.map(|p| &p.followed))?
+            Stamp::capture(path, stat(path), true)?
         } else {
             lexical.clone()
         };
@@ -150,7 +109,7 @@ impl Lookup {
     }
 
     fn is_current(&self, path: &Path) -> bool {
-        Self::capture(path, Some(self)).is_some_and(|current| self.same_identity(&current))
+        Self::capture(path).is_some_and(|current| self.same_identity(&current))
             && self.resolved_name.as_ref().is_none_or(|name| {
                 std::fs::canonicalize(path).is_ok_and(|resolved| resolved.as_os_str() == name)
             })
@@ -236,7 +195,7 @@ pub struct ProbeWitness {
     volatile: bool,
     // If a fresh mutable dependency prevented capture, a capture hint must
     // be reconsidered as soon as this path becomes an immutable attachment.
-    unsettled: Option<PathBuf>,
+    unsettled: bool,
 }
 
 impl ProbeWitness {
@@ -335,31 +294,10 @@ impl ProbeWitness {
         })
     }
 
-    /// The actual retained dependencies still require authorization by the
-    /// consuming native compiler client. No content is fetched by this iterator.
-    #[cfg(feature = "store")]
-    pub fn retained_references(
-        &self,
-    ) -> impl Iterator<Item = crate::intermediate_fs::IntermediateReference> + '_ {
-        self.paths
-            .values()
-            .filter_map(|lookup| match &lookup.followed {
-                Stamp::Retained(_, observed) => Some(observed.reference),
-                _ => None,
-            })
-    }
-
-    /// The path whose recent mutable metadata prevented witness capture.
+    /// Transient mutable inputs must not install a capture-only policy.
     #[must_use]
-    pub fn unsettled_path(&self) -> Option<&Path> {
-        self.unsettled.as_deref()
-    }
-
-    /// Whether a previously unsettled lookup can now establish evidence.
-    /// This checks the actual attachment rather than waiting for its age.
-    #[must_use]
-    pub fn lookup_ready(path: &Path) -> bool {
-        Lookup::capture(path, None).is_some()
+    pub const fn unsettled(&self) -> bool {
+        self.unsettled
     }
 
     pub(super) const fn viable(&self) -> bool {
@@ -376,9 +314,9 @@ impl ProbeWitness {
             return;
         }
         let previous = self.paths.get(path.as_os_str());
-        let Some(observation) = Lookup::capture(path, previous) else {
+        let Some(observation) = Lookup::capture(path) else {
             if stat(path).is_ok_and(|stat| !version_is_mature(&stat)) {
-                self.unsettled = Some(path.to_owned());
+                self.unsettled = true;
             }
             self.invalidate();
             return;
@@ -419,7 +357,7 @@ impl ProbeWitness {
         } else {
             &lookup.followed
         };
-        let observed = Stamp::capture_path(descriptor, result, true, Some(expected));
+        let observed = Stamp::capture(descriptor, result, true);
         if observed.as_ref() != Some(expected) {
             self.invalidate();
         }
@@ -647,7 +585,7 @@ mod tests {
         let observations = paths
             .iter()
             .map(|path| {
-                Lookup::capture(path, None)
+                Lookup::capture(path)
                     .ok_or_else(|| anyhow::anyhow!("missing lookup for {}", path.display()))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -657,11 +595,11 @@ mod tests {
             // unfollowed observations, including failed lookups.
             assert_eq!(
                 Some(&observation.followed),
-                Stamp::capture(stat(*path)).as_ref()
+                Stamp::capture(path, stat(*path), true).as_ref()
             );
             assert_eq!(
                 Some(&observation.lexical),
-                Stamp::capture(lstat(*path)).as_ref()
+                Stamp::capture(path, lstat(*path), false).as_ref()
             );
         }
 
@@ -733,8 +671,7 @@ mod tests {
         fs::File::create(&file)?;
         let mut unsettled = ProbeWitness::default();
         unsettled.observe(&file);
-        assert_eq!(unsettled.unsettled_path(), Some(file.as_path()));
-        assert!(!ProbeWitness::lookup_ready(&file));
+        assert!(unsettled.unsettled());
         let descriptor = fs::File::open(&file)?;
         attach_intermediate(&descriptor, reference)?;
         drop(descriptor);
@@ -743,13 +680,8 @@ mod tests {
             output_limit: 0,
             cancelled: &|| false,
         };
-        assert!(ProbeWitness::lookup_ready(&file));
         let mut witness = ProbeWitness::default();
         witness.observe(&file);
-        assert_eq!(
-            witness.retained_references().collect::<Vec<_>>(),
-            vec![reference]
-        );
         assert!(witness.validate(&control)?);
         assert!(witness.validate(&control)?);
         let original = crate::intermediate_fs::intermediate_path_observation(&file, false)?
@@ -760,7 +692,7 @@ mod tests {
         fs::hard_link(&file, &alias)?;
         assert_eq!(
             crate::intermediate_fs::intermediate_path_observation(&alias, false)?,
-            Some(original)
+            Some((crate::FileVersion::from(&fs::metadata(&alias)?), original.1))
         );
         assert!(!witness.validate(&control)?);
         fs::remove_file(alias)?;
@@ -779,8 +711,8 @@ mod tests {
         drop(descriptor);
         let republished = crate::intermediate_fs::intermediate_path_observation(&file, false)?
             .ok_or_else(|| anyhow::anyhow!("missing republished observation"))?;
-        assert_eq!(original.reference, republished.reference);
-        assert_ne!(original, republished);
+        assert_eq!(original.1.reference, republished.1.reference);
+        assert_ne!(original.1, republished.1);
         assert!(!witness.validate(&control)?);
         let mut witness = ProbeWitness::default();
         witness.observe(&file);

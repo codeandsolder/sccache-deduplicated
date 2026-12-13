@@ -25,10 +25,8 @@ const TTL: Duration = Duration::ZERO;
 const INTERNAL: &str = "user.sccache.internal-reference";
 /// The synthetic session attribute on directories of a Cargo mount.
 pub const SESSION_XATTR: &str = "user.sccache.session";
-/// A synthetic immutable reference, readable without fetching its data.
+/// Publication writes the content reference; reading returns the mount-issued attachment.
 pub const REFERENCE_XATTR: &str = "user.sccache.reference";
-/// A reference incarnation, supplied by the mount rather than the publisher.
-const REFERENCE_OBSERVATION_XATTR: &str = "user.sccache.reference-observation";
 
 /// Exact session and content identity, independently of inode metadata.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -204,12 +202,14 @@ struct Entry {
     node: Arc<Node>,
     lookups: u64,
     opens: usize,
+    writers: usize,
 }
 enum Handle {
     File {
         ino: INodeNo,
         file: Arc<File>,
         spool: Option<Arc<Spool>>,
+        writable: bool,
     },
     Directory {
         ino: INodeNo,
@@ -239,6 +239,7 @@ impl Namespace {
             node: Arc::new(Node::new(fd, metadata.file_type())),
             lookups: 0,
             opens: 0,
+            writers: 0,
         });
         entry.lookups = entry
             .lookups
@@ -267,6 +268,9 @@ impl Namespace {
         let next = self.next.checked_add(1).context("handle overflow")?;
         let entry = self.nodes.get_mut(&ino).context("unknown inode")?;
         entry.opens = entry.opens.checked_add(1).context("open count overflow")?;
+        if matches!(&handle, Handle::File { writable: true, .. }) {
+            entry.writers += 1;
+        }
         self.next = next;
         self.handles.insert(id, handle);
         Ok(id)
@@ -299,6 +303,7 @@ impl Namespace {
             node,
             lookups: 0,
             opens: 0,
+            writers: 0,
         });
         let result = self.handle(ino, handle);
         if result.is_err() {
@@ -308,11 +313,13 @@ impl Namespace {
     }
     fn release(&mut self, handle: FileHandle) {
         if let Some(handle) = self.handles.remove(&handle) {
-            let ino = match handle {
-                Handle::File { ino, .. } | Handle::Directory { ino, .. } => ino,
+            let (ino, writable) = match handle {
+                Handle::File { ino, writable, .. } => (ino, writable),
+                Handle::Directory { ino, .. } => (ino, false),
             };
             if let Some(entry) = self.nodes.get_mut(&ino) {
                 entry.opens -= 1;
+                entry.writers -= usize::from(writable);
             }
             self.prune(ino);
         }
@@ -608,7 +615,12 @@ impl IntermediateState {
         lock(&self.namespace)?.handle_with_node(
             ino,
             Arc::clone(node),
-            Handle::File { ino, file, spool },
+            Handle::File {
+                ino,
+                file,
+                spool,
+                writable: flags & libc::O_ACCMODE != libc::O_RDONLY,
+            },
         )
     }
     fn attach(&self, node: &Node, reference: IntermediateReference) -> Result<()> {
@@ -631,18 +643,13 @@ impl IntermediateState {
         // Lock order matches open_file: inode mutation, then namespace.
         let namespace = lock(&self.namespace)?;
         let ino = namespace.inode(&metadata)?;
-        for handle in namespace.handles.values() {
-            if let Handle::File {
-                ino: owner, file, ..
-            } = handle
-                && *owner == ino
-            {
-                ensure!(
-                    rfs::fcntl_getfl(file.as_ref())? & OFlags::ACCMODE == OFlags::RDONLY,
-                    "cannot publish through an inode with a writable handle"
-                );
-            }
-        }
+        ensure!(
+            namespace
+                .nodes
+                .get(&ino)
+                .is_none_or(|entry| entry.writers == 0),
+            "cannot publish through an inode with a writable handle"
+        );
         drop(namespace);
         let destination = node.open(OFlags::WRONLY)?;
         // Marker first. A failed length update cannot expose zero-filled
@@ -721,6 +728,7 @@ fn mount_with_limits(
                     node: Arc::new(Node::new(fd, metadata.file_type())),
                     lookups: 1,
                     opens: 0,
+                    writers: 0,
                 },
             )]),
             handles: BTreeMap::new(),
@@ -791,18 +799,33 @@ pub fn intermediate_reference(input: &crate::PinnedInput) -> Result<Option<Inter
     Ok(intermediate_observation(input)?.map(|observed| observed.reference))
 }
 
-/// Check a selected path for a retained reference before opening its bytes.
-/// Ordinary installed files stay on the existing descriptor-batch route.
+/// Inspect a selected pathname without opening ordinary file data. Only a
+/// candidate reference needs a pinned descriptor and filesystem-type check.
 /// # Errors
-/// Invalid or inaccessible inputs.
+/// Invalid or inaccessible reference metadata.
 pub fn intermediate_path_observation(
     path: &Path,
     follow_symlinks: bool,
-) -> Result<Option<ReferenceObservation>> {
-    if rfs::statfs(path)?.f_type != libc::FUSE_SUPER_MAGIC {
-        return Ok(None);
+) -> Result<Option<(crate::FileVersion, ReferenceObservation)>> {
+    let candidate = if follow_symlinks {
+        rfs::getxattr_query(path, REFERENCE_XATTR)
+    } else {
+        rfs::lgetxattr_query(path, REFERENCE_XATTR)
+    };
+    match candidate {
+        Ok(_) => {}
+        Err(
+            rustix::io::Errno::NODATA
+            | rustix::io::Errno::NOTSUP
+            | rustix::io::Errno::NOSYS
+            | rustix::io::Errno::ACCESS
+            | rustix::io::Errno::PERM,
+        ) => return Ok(None),
+        Err(error) => return Err(error.into()),
     }
-    intermediate_observation(&crate::PinnedInput::open(path, follow_symlinks)?)
+    let input = crate::PinnedInput::open(path, follow_symlinks)?;
+    let version = crate::FileVersion::from(&input.file().metadata()?);
+    Ok(intermediate_observation(&input)?.map(|reference| (version, reference)))
 }
 
 /// Read the mount-issued attachment identity without fetching the data.
@@ -819,7 +842,7 @@ pub fn intermediate_observation(
     // fgetxattr rejects O_PATH; its procfd magic link resolves the
     // same pinned inode without opening the data.
     let path = crate::source::descriptor_path(input.file());
-    match rfs::getxattr(&path, REFERENCE_OBSERVATION_XATTR, &mut bytes[..]) {
+    match rfs::getxattr(&path, REFERENCE_XATTR, &mut bytes[..]) {
         Ok(n) => {
             // Access through the same pinned procfd, without opening data.
             // rustix::accessat does not accept AT_EMPTY_PATH.

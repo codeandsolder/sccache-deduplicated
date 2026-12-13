@@ -230,10 +230,8 @@ impl RestrictedProbeInputs {
 /// Exact physical identity of a file in a projected compiler query.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct DiscoveryFileIdentity {
-    version: FileVersion,
+    observation: crate::FileObservation,
     bind: bool,
-    #[cfg(feature = "store")]
-    retained: Option<crate::intermediate_fs::ReferenceObservation>,
 }
 
 impl MappedTree {
@@ -264,34 +262,17 @@ impl MappedTree {
         probe_file_placements(self, &mut ProbeAccess::new()?)?
             .into_iter()
             .map(|(path, placement)| {
-                #[cfg(feature = "store")]
-                let retained = match &self.entries[&path] {
-                    Source::File { path: source, .. } => {
-                        let retained =
-                            crate::intermediate_fs::intermediate_path_observation(source, false)?;
-                        ensure!(
-                            FileVersion::from(&fs::symlink_metadata(source)?) == placement.version,
-                            "projected input changed during identity capture"
-                        );
-                        retained
-                    }
-                    _ => unreachable!("only file placements are returned"),
+                let Source::File { path: source, .. } = &self.entries[&path] else {
+                    unreachable!("only file placements are returned");
                 };
-                #[cfg(feature = "store")]
-                let immutable = retained.is_some();
-                #[cfg(not(feature = "store"))]
-                let immutable = false;
-                ensure!(
-                    immutable || placement.version.is_mature(),
-                    "unsettled probe input {path:?}"
-                );
+                let observation =
+                    crate::FileObservation::capture(source, placement.version, false)?
+                        .with_context(|| format!("unsettled probe input {path:?}"))?;
                 Ok((
                     path,
                     DiscoveryFileIdentity {
-                        version: placement.version,
+                        observation,
                         bind: placement.bind,
-                        #[cfg(feature = "store")]
-                        retained,
                     },
                 ))
             })
