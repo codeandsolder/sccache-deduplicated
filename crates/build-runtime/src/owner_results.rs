@@ -406,7 +406,8 @@ impl OwnerResults {
     /// # Errors
     /// Receipt metadata or database failure.
     pub async fn previous(&self, action: ActionKey) -> Result<Option<ResultId>> {
-        Ok(self.receipt(action).await?.map(|receipt| receipt.result()))
+        let catalog = Arc::clone(&self.catalog);
+        tokio::task::spawn_blocking(move || catalog.previous(action)).await?
     }
 
     async fn receipt(&self, action: ActionKey) -> Result<Option<ResultReceipt>> {

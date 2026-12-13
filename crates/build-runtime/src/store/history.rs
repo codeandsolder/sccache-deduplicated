@@ -10,7 +10,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 
 use redb::{
-    Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
+    Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition, TableHandle,
     WriteTransaction,
 };
 use serde::{Deserialize, Serialize};
@@ -22,11 +22,17 @@ use crate::{
     analytics::{DuplicateMisses, DuplicatePublication, DuplicateReceipt},
 };
 
+#[cfg(test)]
+mod benchmark;
 mod discovery;
 mod incremental;
+mod verified;
 pub use incremental::Retirement;
+use verified::VerifiedReceipts;
 
 const MANIFESTS: TableDefinition<'static, &[u8; 32], &[u8]> =
+    TableDefinition::new("evicted_result_manifests_v2");
+const WORKER_MANIFESTS: TableDefinition<'static, &[u8; 32], &[u8]> =
     TableDefinition::new("evicted_result_manifests_v1");
 const AGE: TableDefinition<'static, u64, &[u8; 32]> = TableDefinition::new("evicted_result_age_v1");
 const STATE: TableDefinition<'static, u8, u64> = TableDefinition::new("evicted_result_state_v1");
@@ -88,15 +94,104 @@ impl RecentHits {
     }
 }
 
+// The header is authoritative in the same redb record as the immutable
+// payload. Generation and producer changes never require decoding a manifest.
+#[derive(Clone, Copy)]
+struct ReceiptHeader {
+    sequence: u64,
+    result: ResultId,
+    producer: PeerId,
+}
+
+struct Receipt<'a> {
+    header: ReceiptHeader,
+    payload: &'a [u8],
+}
+
+impl<'a> Receipt<'a> {
+    fn parse(bytes: &'a [u8]) -> Result<Self> {
+        ensure!(
+            bytes.len() as u64 <= sccache_binary_codec::MAX_METADATA_BYTES + 72,
+            "oversize result receipt"
+        );
+        let (prefix, payload) = bytes
+            .split_first_chunk::<72>()
+            .context("truncated receipt header")?;
+        let sequence = u64::from_le_bytes(prefix[..8].try_into()?);
+        let result = ResultId(prefix[8..40].try_into()?);
+        let producer = PeerId::from_digest(prefix[40..].try_into()?);
+        ensure!(!payload.is_empty(), "missing receipt manifest");
+        Ok(Self {
+            header: ReceiptHeader {
+                sequence,
+                result,
+                producer,
+            },
+            payload,
+        })
+    }
+
+    fn manifest(&self) -> Result<ResultManifest> {
+        let manifest: ResultManifest = encoding().decode(self.payload)?;
+        ensure!(
+            manifest.id()? == self.header.result,
+            "invalid receipt result identity"
+        );
+        Ok(manifest)
+    }
+}
+
+impl ReceiptHeader {
+    fn encode(self, manifest: &ResultManifest) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&self.sequence.to_le_bytes());
+        bytes.extend_from_slice(&self.result.0);
+        bytes.extend_from_slice(self.producer.digest());
+        // The metadata codec bounds the manifest itself. A formerly valid
+        // receipt must not fail migration because its fixed header grew.
+        encoding().encode_append(&mut bytes, manifest)?;
+        Ok(bytes)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
-struct Receipt<M = ResultManifest> {
+struct WorkerReceipt<M = ResultManifest> {
     sequence: u64,
     manifest: M,
     producer: Option<PeerId>,
 }
 
-pub(super) fn initialize(write: &WriteTransaction) -> Result<()> {
-    write.open_table(MANIFESTS)?;
+#[derive(Clone, Copy)]
+pub(super) enum HistoryKind {
+    Worker,
+    Catalog,
+}
+
+impl HistoryKind {
+    const fn table(self) -> TableDefinition<'static, &'static [u8; 32], &'static [u8]> {
+        match self {
+            Self::Worker => WORKER_MANIFESTS,
+            Self::Catalog => MANIFESTS,
+        }
+    }
+
+    fn sequence(self, bytes: &[u8]) -> Result<u64> {
+        match self {
+            Self::Worker => Ok(encoding().decode::<WorkerReceipt>(bytes)?.sequence),
+            Self::Catalog => Ok(Receipt::parse(bytes)?.header.sequence),
+        }
+    }
+
+    fn manifest(self, bytes: &[u8]) -> Result<ResultManifest> {
+        match self {
+            Self::Worker => Ok(encoding().decode::<WorkerReceipt>(bytes)?.manifest),
+            Self::Catalog => Receipt::parse(bytes)?.manifest(),
+        }
+    }
+}
+
+pub(super) fn initialize(write: &WriteTransaction, kind: HistoryKind) -> Result<()> {
+    write.open_table(kind.table())?;
     write.open_table(AGE)?;
     discovery::initialize(write)?;
     let mut state = write.open_table(STATE)?;
@@ -105,11 +200,54 @@ pub(super) fn initialize(write: &WriteTransaction) -> Result<()> {
             state.insert(key, 0)?;
         }
     }
+    // One transactional rewrite preserves retained generations and duplicate
+    // telemetry across the storage layout change. No legacy read path remains.
+    if matches!(kind, HistoryKind::Catalog)
+        && write
+            .list_tables()?
+            .any(|table| table.name() == WORKER_MANIFESTS.name())
+    {
+        let old = write.open_table(WORKER_MANIFESTS)?;
+        let mut new = write.open_table(MANIFESTS)?;
+        ensure!(new.is_empty()?, "conflicting receipt schemas");
+        let mut total = 0_u64;
+        let mut old_total = 0_u64;
+        for entry in old.iter()? {
+            let (action, bytes) = entry?;
+            old_total = old_total
+                .checked_add(charge(bytes.value().len())?)
+                .context("legacy receipt charge overflow")?;
+            let receipt: WorkerReceipt = encoding().decode(bytes.value())?;
+            receipt.manifest.blobs()?;
+            let header = ReceiptHeader {
+                sequence: receipt.sequence,
+                result: receipt.manifest.id()?,
+                producer: receipt.producer.context("missing result producer")?,
+            };
+            let encoded = header.encode(&receipt.manifest)?;
+            total = total
+                .checked_add(charge(encoded.len())?)
+                .context("receipt charge overflow")?;
+            new.insert(action.value(), encoded.as_slice())?;
+        }
+        ensure!(
+            state
+                .get(BYTES)?
+                .context("missing result history size")?
+                .value()
+                == old_total,
+            "legacy receipt charge mismatch"
+        );
+        drop(new);
+        drop(old);
+        write.delete_table(WORKER_MANIFESTS)?;
+        state.insert(BYTES, total)?;
+    }
     Ok(())
 }
 
-pub(super) fn reset(write: &WriteTransaction) -> Result<()> {
-    write.open_table(MANIFESTS)?.retain(|_, _| false)?;
+pub(super) fn reset(write: &WriteTransaction, kind: HistoryKind) -> Result<()> {
+    write.open_table(kind.table())?.retain(|_, _| false)?;
     write.open_table(AGE)?.retain(|_, _| false)?;
     discovery::reset(write)?;
     let mut state = write.open_table(STATE)?;
@@ -136,15 +274,19 @@ fn charge(bytes: usize) -> Result<u64> {
 }
 
 pub(super) fn forget(write: &WriteTransaction, action: ActionKey) -> Result<()> {
-    let mut manifests = write.open_table(MANIFESTS)?;
+    forget_receipt(write, HistoryKind::Worker, action)
+}
+
+fn forget_receipt(write: &WriteTransaction, kind: HistoryKind, action: ActionKey) -> Result<()> {
+    let mut manifests = write.open_table(kind.table())?;
     let Some(value) = manifests.remove(&action.0)? else {
         return Ok(());
     };
-    let receipt: Receipt = encoding().decode(value.value())?;
+    let sequence = kind.sequence(value.value())?;
     let removed = charge(value.value().len())?;
-    discovery::forget(write, action, receipt.sequence)?;
+    discovery::forget(write, action, sequence)?;
     ensure!(
-        write.open_table(AGE)?.remove(receipt.sequence)?.is_some(),
+        write.open_table(AGE)?.remove(sequence)?.is_some(),
         "missing result history age index"
     );
     let mut state = write.open_table(STATE)?;
@@ -197,6 +339,7 @@ fn eviction_candidate(
 
 fn trim(
     write: &WriteTransaction,
+    kind: HistoryKind,
     limit: u64,
     recent: Option<&Mutex<RecentHits>>,
     protected: Option<ActionKey>,
@@ -213,7 +356,7 @@ fn trim(
             return Ok(());
         }
         let action = eviction_candidate(write, recent, protected)?;
-        forget(write, action)?;
+        forget_receipt(write, kind, action)?;
         duplicate_results::forget(write, action)?;
     }
 }
@@ -230,16 +373,60 @@ pub(super) fn remember_evicted<M: std::borrow::Borrow<ResultManifest>>(
     if limit == 0 {
         duplicate_results::forget(write, action)?;
     } else {
-        remember(write, action, manifest()?.borrow(), None, limit, None, None)?;
+        remember(
+            write,
+            action,
+            &ReceiptSource::Worker(manifest()?.borrow()),
+            limit,
+            None,
+            None,
+        )?;
     }
     Ok(())
 }
 
-pub(super) fn remember(
+enum ReceiptSource<'a> {
+    Worker(&'a ResultManifest),
+    Catalog {
+        result: ResultId,
+        manifest: &'a ResultManifest,
+        producer: PeerId,
+    },
+}
+
+impl ReceiptSource<'_> {
+    const fn kind(&self) -> HistoryKind {
+        match self {
+            Self::Worker(_) => HistoryKind::Worker,
+            Self::Catalog { .. } => HistoryKind::Catalog,
+        }
+    }
+
+    fn encode(&self, sequence: u64) -> Result<Vec<u8>> {
+        match self {
+            Self::Worker(manifest) => Ok(encoding().encode(&WorkerReceipt {
+                sequence,
+                manifest,
+                producer: None,
+            })?),
+            Self::Catalog {
+                result,
+                manifest,
+                producer,
+            } => ReceiptHeader {
+                sequence,
+                result: *result,
+                producer: *producer,
+            }
+            .encode(manifest),
+        }
+    }
+}
+
+fn remember(
     write: &WriteTransaction,
     action: ActionKey,
-    manifest: &ResultManifest,
-    producer: Option<PeerId>,
+    source: &ReceiptSource<'_>,
     limit: u64,
     recent: Option<&Mutex<RecentHits>>,
     group: Option<ActionKey>,
@@ -247,17 +434,14 @@ pub(super) fn remember(
     if limit == 0 {
         return Ok(false);
     }
-    forget(write, action)?;
+    let kind = source.kind();
+    forget_receipt(write, kind, action)?;
     let mut state = write.open_table(STATE)?;
     let sequence = state
         .get(NEXT)?
         .context("missing result history sequence")?
         .value();
-    let bytes = encoding().encode(&Receipt {
-        sequence,
-        manifest,
-        producer,
-    })?;
+    let bytes = source.encode(sequence)?;
     let added = charge(bytes.len())?;
     let total_added = added
         .checked_add(group.map_or(0, |_| discovery::INDEX_CHARGE))
@@ -284,32 +468,35 @@ pub(super) fn remember(
     )?;
     drop(state);
     write
-        .open_table(MANIFESTS)?
+        .open_table(kind.table())?
         .insert(&action.0, bytes.as_slice())?;
     write.open_table(AGE)?.insert(sequence, &action.0)?;
     if let Some(group) = group {
         discovery::insert(write, group, action, sequence)?;
     }
-    trim(write, limit, recent, Some(action))?;
+    trim(write, kind, limit, recent, Some(action))?;
     Ok(true)
 }
 
-fn lookup_receipt(
+fn lookup_header(
     manifests: &impl ReadableTable<&'static [u8; 32], &'static [u8]>,
     action: ActionKey,
-) -> Result<Option<Receipt>> {
+) -> Result<Option<ReceiptHeader>> {
     manifests
         .get(&action.0)?
-        .map(|value| Ok(encoding().decode(value.value())?))
+        .map(|value| Ok(Receipt::parse(value.value())?.header))
         .transpose()
 }
 
-pub(super) fn seed_duplicate_index(write: &WriteTransaction) -> Result<()> {
-    let receipts = write.open_table(MANIFESTS)?;
+pub(super) fn seed_duplicate_index(write: &WriteTransaction, kind: HistoryKind) -> Result<()> {
+    let receipts = write.open_table(kind.table())?;
     for item in receipts.iter()? {
         let (key, value) = item?;
-        let receipt: Receipt = encoding().decode(value.value())?;
-        duplicate_results::record_existing(write, ActionKey(*key.value()), &receipt.manifest)?;
+        duplicate_results::record_existing(
+            write,
+            ActionKey(*key.value()),
+            &kind.manifest(value.value())?,
+        )?;
     }
     Ok(())
 }
@@ -321,7 +508,7 @@ impl NativeStore {
     pub(crate) fn enable_result_history(&self, limit: u64) -> Result<()> {
         let _mutation = self.inner.lock_mutations()?;
         let write = self.inner.db.begin_write()?;
-        trim(&write, limit, None, None)?;
+        trim(&write, HistoryKind::Worker, limit, None, None)?;
         write.open_table(STATE)?.insert(LIMIT, limit)?;
         write.commit()?;
         self.inner
@@ -357,10 +544,12 @@ impl NativeStore {
             );
             return Ok(Some(manifest));
         }
-        lookup_receipt(&read.open_table(MANIFESTS)?, action)?
-            .map(|receipt| {
-                receipt.manifest.blobs()?;
-                Ok(receipt.manifest)
+        read.open_table(WORKER_MANIFESTS)?
+            .get(&action.0)?
+            .map(|value| {
+                let manifest = HistoryKind::Worker.manifest(value.value())?;
+                manifest.blobs()?;
+                Ok(manifest)
             })
             .transpose()
     }
@@ -383,17 +572,6 @@ impl ResultReceipt {
     }
 }
 
-impl TryFrom<Receipt> for ResultReceipt {
-    type Error = anyhow::Error;
-    fn try_from(receipt: Receipt) -> Result<Self> {
-        Ok(Self {
-            generation: receipt.sequence,
-            manifest: VerifiedOwnerManifest::new(receipt.manifest)?,
-            producer: receipt.producer.context("missing result producer")?,
-        })
-    }
-}
-
 /// The scheduler's authoritative mapping from action keys to exact result
 /// manifests.
 ///
@@ -404,6 +582,7 @@ pub struct ResultCatalog {
     path: PathBuf,
     limit: u64,
     recent_hits: Mutex<RecentHits>,
+    verified: VerifiedReceipts,
 }
 
 enum Publication {
@@ -440,18 +619,20 @@ impl ResultCatalog {
         File::open(&directory)?.sync_all()?;
         NativeStore::initialize_epoch(&db, Some(epoch))?;
         let write = db.begin_write()?;
-        initialize(&write)?;
-        duplicate_results::initialize(&write, false)?;
+        initialize(&write, HistoryKind::Catalog)?;
+        duplicate_results::initialize(&write, HistoryKind::Catalog, false)?;
         incremental::initialize(&write)?;
-        NativeStore::initialize_result_epoch(&write, result_epoch, |_| Ok(()))?;
+        NativeStore::initialize_result_epoch(&write, result_epoch, HistoryKind::Catalog, |_| {
+            Ok(())
+        })?;
         {
             let manifests = write.open_table(MANIFESTS)?;
             discovery::reconcile(&write, |action, generation| {
-                Ok(lookup_receipt(&manifests, action)?
-                    .is_some_and(|receipt| receipt.sequence == generation))
+                Ok(lookup_header(&manifests, action)?
+                    .is_some_and(|header| header.sequence == generation))
             })?;
         }
-        trim(&write, limit, None, None)?;
+        trim(&write, HistoryKind::Catalog, limit, None, None)?;
         write.open_table(STATE)?.insert(LIMIT, limit)?;
         write.commit()?;
         Ok(Self {
@@ -459,6 +640,7 @@ impl ResultCatalog {
             path,
             limit,
             recent_hits: Mutex::default(),
+            verified: VerifiedReceipts::default(),
         })
     }
 
@@ -469,14 +651,36 @@ impl ResultCatalog {
     /// Invalid index metadata or database failure.
     pub fn lookup(&self, action: ActionKey) -> Result<Option<ResultReceipt>> {
         let read = self.db.begin_read()?;
-        lookup_receipt(&read.open_table(MANIFESTS)?, action)?
-            .map(ResultReceipt::try_from)
+        self.load_receipt(&read.open_table(MANIFESTS)?, action)
+    }
+
+    fn load_receipt(
+        &self,
+        manifests: &impl ReadableTable<&'static [u8; 32], &'static [u8]>,
+        action: ActionKey,
+    ) -> Result<Option<ResultReceipt>> {
+        manifests
+            .get(&action.0)?
+            .map(|value| self.materialize_receipt(&Receipt::parse(value.value())?))
             .transpose()
     }
 
-    /// Select the newest eligible receipt and its metadata in one read
-    /// transaction. The original provisional alias is an ordinary retained
-    /// receipt too; it competes for the same budget.
+    fn materialize_receipt(&self, receipt: &Receipt<'_>) -> Result<ResultReceipt> {
+        Ok(ResultReceipt {
+            generation: receipt.header.sequence,
+            producer: receipt.header.producer,
+            manifest: self.verified.load(receipt.header.result, receipt.payload)?,
+        })
+    }
+
+    // Refresh needs only the current authoritative identity, not ownership
+    // or a decoded closure. Publication still verifies the previous receipt.
+    pub(crate) fn previous(&self, action: ActionKey) -> Result<Option<ResultId>> {
+        let read = self.db.begin_read()?;
+        Ok(lookup_header(&read.open_table(MANIFESTS)?, action)?.map(|header| header.result))
+    }
+
+    /// Select the newest eligible generation before loading its manifest.
     pub(crate) fn next_discovery(
         &self,
         group: ActionKey,
@@ -486,23 +690,27 @@ impl ResultCatalog {
         let read = self.db.begin_read()?;
         let candidate = discovery::next(&read, group, rejected, before)?;
         let manifests = read.open_table(MANIFESTS)?;
-        if let Some(receipt) = lookup_receipt(&manifests, group)?
-            && before.is_none_or(|generation| receipt.sequence < generation)
-            && !rejected.contains(&receipt.sequence)
-            && candidate.is_none_or(|(_, generation)| receipt.sequence > generation)
+        let candidate = if let Some(header) = lookup_header(&manifests, group)?
+            && before.is_none_or(|generation| header.sequence < generation)
+            && !rejected.contains(&header.sequence)
+            && candidate.is_none_or(|(_, generation)| header.sequence > generation)
         {
-            return Ok(Some((group, ResultReceipt::try_from(receipt)?)));
-        }
+            Some((group, header.sequence))
+        } else {
+            candidate
+        };
         let Some((action, generation)) = candidate else {
             return Ok(None);
         };
-        let receipt =
-            lookup_receipt(&manifests, action)?.context("missing indexed discovery receipt")?;
+        let value = manifests
+            .get(&action.0)?
+            .context("missing indexed discovery receipt")?;
+        let receipt = Receipt::parse(value.value())?;
         ensure!(
-            receipt.sequence == generation,
+            receipt.header.sequence == generation,
             "discovery index generation mismatch"
         );
-        Ok(Some((action, ResultReceipt::try_from(receipt)?)))
+        Ok(Some((action, self.materialize_receipt(&receipt)?)))
     }
 
     /// The provisional action's single-flight permit is held by the caller.
@@ -578,8 +786,7 @@ impl ResultCatalog {
             Publication::Exact { expected, mode } => (expected, None, mode),
             Publication::Discovery(group) => (None, Some(group), ActionMode::Refresh),
         };
-        if let Some(previous) = lookup_receipt(&write.open_table(MANIFESTS)?, action)? {
-            let previous = ResultReceipt::try_from(previous)?;
+        if let Some(previous) = self.load_receipt(&write.open_table(MANIFESTS)?, action)? {
             ensure!(
                 previous.result() == result || Some(previous.result()) == expected,
                 "result receipt changed before publication"
@@ -599,12 +806,12 @@ impl ResultCatalog {
             // a previously missing resolved result can now be resident.
             // Replace an identical receipt stored under the original
             // provisional alias rather than charging the same receipt twice.
-            if lookup_receipt(&write.open_table(MANIFESTS)?, group)?
-                .map(|receipt| receipt.manifest.id())
-                .transpose()?
-                == Some(result)
-            {
-                forget(&write, group)?;
+            let manifests = write.open_table(MANIFESTS)?;
+            if lookup_header(&manifests, group)?.is_some_and(|header| header.result == result) {
+                self.load_receipt(&manifests, group)?
+                    .context("missing provisional receipt")?;
+                drop(manifests);
+                forget_receipt(&write, HistoryKind::Catalog, group)?;
                 duplicate_results::forget(&write, group)?;
             }
             None
@@ -623,11 +830,11 @@ impl ResultCatalog {
                 let manifests = write.open_table(MANIFESTS)?;
                 let receipt = |action: ActionKey| -> Result<DuplicateReceipt> {
                     let prior =
-                        lookup_receipt(&manifests, action)?.context("missing duplicate receipt")?;
+                        lookup_header(&manifests, action)?.context("missing duplicate receipt")?;
                     Ok(DuplicateReceipt {
                         action,
                         generation: prior.sequence,
-                        producer: prior.producer.context("missing duplicate producer")?,
+                        producer: prior.producer,
                     })
                 };
                 let output_match = keys.output.map(receipt).transpose()?;
@@ -651,8 +858,11 @@ impl ResultCatalog {
             remember(
                 &write,
                 action,
-                manifest,
-                Some(producer),
+                &ReceiptSource::Catalog {
+                    result,
+                    manifest,
+                    producer,
+                },
                 self.limit,
                 Some(&self.recent_hits),
                 group,
@@ -672,21 +882,18 @@ impl ResultCatalog {
         let write = self.db.begin_write()?;
         {
             let mut manifests = write.open_table(MANIFESTS)?;
-            let Some(mut receipt) = lookup_receipt(&manifests, action)? else {
+            let Some(value) = manifests.get(&action.0)? else {
                 return Ok(());
             };
-            receipt.manifest.blobs()?;
-            if receipt.manifest.id()? != expected || receipt.producer == Some(producer) {
+            let receipt = Receipt::parse(value.value())?;
+            let old = receipt.header.producer;
+            self.verified.load(receipt.header.result, receipt.payload)?;
+            if receipt.header.result != expected || old == producer {
                 return Ok(());
             }
-            ensure!(receipt.producer.is_some(), "missing result producer");
-            let previous = encoding().encoded_size(&receipt)?;
-            receipt.producer = Some(producer);
-            let bytes = encoding().encode(&receipt)?;
-            ensure!(
-                u64::try_from(bytes.len())? == previous,
-                "producer update changed receipt charge"
-            );
+            let mut bytes = value.value().to_vec();
+            bytes[40..72].copy_from_slice(producer.digest());
+            drop(value);
             manifests.insert(&action.0, bytes.as_slice())?;
         }
         write.commit()?;
@@ -772,6 +979,241 @@ mod tests {
                 mode,
             )
             .map(|(id, _)| id)
+    }
+
+    #[test]
+    fn concurrent_alias_lookups_share_verified_metadata_but_not_catalog_state() -> Result<()> {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir()?;
+        let first = action("first alias");
+        let second = action("second alias");
+        let first_key = first.key()?;
+        let second_key = second.key()?;
+        let manifest = VerifiedOwnerManifest::new(result(b"object"))?;
+        let catalog = ResultCatalog::open(dir.path(), 17, 1 << 20)?;
+        catalog.publish(&first, &manifest, peer(1), None, ActionMode::Reuse)?;
+        catalog.publish(&second, &manifest, peer(2), None, ActionMode::Reuse)?;
+        drop(catalog);
+        let catalog = ResultCatalog::open(dir.path(), 17, 1 << 20)?;
+        for _ in 0..64 {
+            assert_eq!(catalog.previous(first_key)?, Some(manifest.id()));
+        }
+        assert_eq!(catalog.verified.loads.load(Ordering::Relaxed), 0);
+        let receipts = std::thread::scope(|scope| {
+            let catalog = &catalog;
+            let barrier = Arc::new(std::sync::Barrier::new(8));
+            // Start every participant before joining any of them: the
+            // barrier intentionally requires concurrent cold lookups.
+            let mut threads = Vec::with_capacity(8);
+            for index in 0..8 {
+                let barrier = Arc::clone(&barrier);
+                threads.push(scope.spawn(move || {
+                    barrier.wait();
+                    let key = if index % 2 == 0 {
+                        first_key
+                    } else {
+                        second_key
+                    };
+                    catalog.lookup(key)?.context("missing concurrent receipt")
+                }));
+            }
+            threads
+                .into_iter()
+                .map(|thread| {
+                    thread
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("lookup thread panicked"))?
+                })
+                .collect::<Result<Vec<_>>>()
+        })?;
+        assert_eq!(catalog.verified.loads.load(Ordering::Relaxed), 1);
+        for (index, receipt) in receipts.iter().enumerate() {
+            assert!(Arc::ptr_eq(&receipt.manifest, &receipts[0].manifest));
+            assert_eq!(receipt.producer, peer(if index % 2 == 0 { 1 } else { 2 }));
+        }
+        catalog.update_producer(first_key, manifest.id(), peer(3))?;
+        let updated = catalog
+            .lookup(first_key)?
+            .context("missing updated receipt")?;
+        assert_eq!(updated.producer, peer(3));
+        assert_eq!(updated.generation, receipts[0].generation);
+        assert!(Arc::ptr_eq(&updated.manifest, &receipts[0].manifest));
+        let replacement = VerifiedOwnerManifest::new(result(b"new"))?;
+        catalog.publish(
+            &first,
+            &replacement,
+            peer(4),
+            Some(manifest.id()),
+            ActionMode::Refresh,
+        )?;
+        let updated = catalog.lookup(first_key)?.context("missing replacement")?;
+        assert_eq!(updated.result(), replacement.id());
+        assert!(updated.generation > receipts[0].generation);
+        assert_eq!(catalog.previous(first_key)?, Some(replacement.id()));
+        assert_eq!(
+            catalog
+                .lookup(second_key)?
+                .context("missing second alias")?
+                .result(),
+            manifest.id()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_catalog_snapshots_and_trim_never_reuse_stale_aliases() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let first = action("first");
+        let second = action("second");
+        let key = first.key()?;
+        let old = VerifiedOwnerManifest::new(result(b"old"))?;
+        let new = VerifiedOwnerManifest::new(result(b"new"))?;
+        let catalog = ResultCatalog::open(dir.path(), 17, 1 << 20)?;
+        catalog.publish(&first, &old, peer(1), None, ActionMode::Reuse)?;
+        let limit = catalog.stats()?.metadata_bytes;
+        drop(catalog);
+        let catalog = ResultCatalog::open(dir.path(), 17, limit)?;
+        let snapshot = catalog.db.begin_read()?;
+        let manifests = snapshot.open_table(MANIFESTS)?;
+        let before = catalog
+            .load_receipt(&manifests, key)?
+            .context("missing receipt")?;
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    catalog.publish(&first, &new, peer(2), Some(old.id()), ActionMode::Refresh)
+                })
+                .join()
+                .map_err(|_| anyhow::anyhow!("publisher panicked"))?
+        })?;
+        let after = catalog.lookup(key)?.context("missing replacement")?;
+        assert_eq!(after.result(), new.id());
+        assert_eq!(after.producer, peer(2));
+        assert!(after.generation > before.generation);
+        assert!(Arc::ptr_eq(
+            &before.manifest,
+            &catalog
+                .load_receipt(&manifests, key)?
+                .context("missing snapshot receipt")?
+                .manifest
+        ));
+        catalog.publish(&second, &new, peer(3), None, ActionMode::Reuse)?;
+        assert!(catalog.lookup(key)?.is_none());
+        assert_eq!(catalog.previous(key)?, None);
+        let other = catalog
+            .lookup(second.key()?)?
+            .context("missing surviving alias")?;
+        assert!(Arc::ptr_eq(&after.manifest, &other.manifest));
+        assert_eq!(other.producer, peer(3));
+        assert_eq!(catalog.stats()?.entries, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn excluded_provisional_payload_is_never_decoded_and_hot_corruption_is_rejected() -> Result<()>
+    {
+        use crate::owner_test_support::discovery as fixture;
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir()?;
+        let provisional = action("provisional");
+        let group = provisional.key()?;
+        let catalog = ResultCatalog::open(dir.path(), 17, 1 << 20)?;
+        let initial = VerifiedOwnerManifest::new(fixture(b"initial")?.manifest()?)?;
+        catalog.publish(&provisional, &initial, peer(1), None, ActionMode::Reuse)?;
+        let initial_receipt = catalog.lookup(group)?.context("missing provisional")?;
+        for index in b'a'..=b'p' {
+            let next = VerifiedOwnerManifest::new(fixture(&[index])?.manifest()?)?;
+            catalog.publish_discovery(group, &next, peer(2))?;
+        }
+        // Damage a hot payload while retaining the authoritative generation
+        // and identity. The cache may not mask corruption on a direct hit.
+        let write = catalog.db.begin_write()?;
+        {
+            let mut table = write.open_table(MANIFESTS)?;
+            let mut bytes = table
+                .get(&group.0)?
+                .context("missing provisional")?
+                .value()
+                .to_vec();
+            *bytes.last_mut().context("missing payload")? ^= 0x80;
+            table.insert(&group.0, bytes.as_slice())?;
+        }
+        write.commit()?;
+        assert!(catalog.lookup(group).is_err());
+        let rejected = BTreeSet::from([initial_receipt.generation]);
+        let before_loads = catalog.verified.loads.load(Ordering::Relaxed);
+        let mut before = None;
+        let mut count = 0;
+        while let Some((key, receipt)) = catalog.next_discovery(group, &rejected, before)? {
+            assert_ne!(key, group);
+            before = Some(receipt.generation);
+            count += 1;
+        }
+        assert_eq!(count, 16);
+        assert_eq!(
+            catalog.verified.loads.load(Ordering::Relaxed) - before_loads,
+            16
+        );
+        assert!(
+            catalog
+                .next_discovery(group, &BTreeSet::new(), before)
+                .is_err()
+        );
+        drop(catalog);
+        let catalog = ResultCatalog::open(dir.path(), 17, 1 << 20)?;
+        assert!(catalog.lookup(group).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn receipt_layout_migration_preserves_generation_and_metadata_budget() -> Result<()> {
+        #[derive(serde::Serialize)]
+        struct OldReceipt<'a> {
+            sequence: u64,
+            manifest: &'a ResultManifest,
+            producer: Option<PeerId>,
+        }
+        let dir = tempfile::tempdir()?;
+        let action = action("legacy");
+        let key = action.key()?;
+        let catalog = ResultCatalog::open(dir.path(), 17, 1 << 20)?;
+        let manifest = VerifiedOwnerManifest::new(result(b"legacy result"))?;
+        catalog.publish(&action, &manifest, peer(1), None, ActionMode::Reuse)?;
+        let generation = catalog.lookup(key)?.context("missing receipt")?.generation;
+        let write = catalog.db.begin_write()?;
+        let bytes = encoding().encode(&OldReceipt {
+            sequence: generation,
+            manifest: manifest.manifest(),
+            producer: Some(peer(1)),
+        })?;
+        write.delete_table(MANIFESTS)?;
+        write
+            .open_table(WORKER_MANIFESTS)?
+            .insert(&key.0, bytes.as_slice())?;
+        write
+            .open_table(STATE)?
+            .insert(BYTES, charge(bytes.len())?)?;
+        write.commit()?;
+        drop(catalog);
+        let catalog = ResultCatalog::open(dir.path(), 17, 1 << 20)?;
+        let receipt = catalog.lookup(key)?.context("missing migrated receipt")?;
+        assert_eq!(receipt.result(), manifest.id());
+        assert_eq!(receipt.generation, generation);
+        assert_eq!(receipt.producer, peer(1));
+        assert_eq!(
+            catalog.stats()?.metadata_bytes,
+            charge(
+                ReceiptHeader {
+                    sequence: generation,
+                    result: manifest.id(),
+                    producer: peer(1)
+                }
+                .encode(manifest.manifest())?
+                .len()
+            )?
+        );
+        assert_eq!(catalog.generation_watermark()?, generation + 1);
+        Ok(())
     }
 
     #[test]
@@ -1069,16 +1511,19 @@ mod tests {
         catalog.publish_discovery(group, &second, peer(1))?;
         assert_eq!(catalog.stats()?.metadata_bytes, 2 * one_charge);
 
-        // Model retirement by the immediately preceding scheduler version,
-        // which owns the same receipt and age tables but not the derived
-        // discovery index. Its authoritative byte accounting must remain
+        // Model retirement of a receipt without its derived discovery index. Its authoritative byte accounting must remain
         // consistent without knowing about the new secondary index.
         let write = catalog.db.begin_write()?;
         let base_charge = {
             let mut manifests = write.open_table(MANIFESTS)?;
             let previous = manifests.remove(&retired.0)?.context("missing receipt")?;
-            let receipt: Receipt = encoding().decode(previous.value())?;
-            assert!(write.open_table(AGE)?.remove(receipt.sequence)?.is_some());
+            let receipt = Receipt::parse(previous.value())?;
+            assert!(
+                write
+                    .open_table(AGE)?
+                    .remove(receipt.header.sequence)?
+                    .is_some()
+            );
             charge(previous.value().len())?
         };
         {
