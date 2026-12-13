@@ -8610,19 +8610,7 @@ fn verify_elf_companion_mode(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    assert!(originals[0].starts_with(b"\x7fELF"));
-    assert!(
-        originals[1]
-            .windows(b"main".len())
-            .any(|bytes| bytes == b"main")
-    );
-    verify_reproduced_native_archive(&originals[2], archive_bytes, mode)?;
-    assert!(originals[3].starts_with(b"reference"));
-    let executed = Command::new(cwd.join("outputs/program"))
-        .output()
-        .with_context(|| format!("{mode}: execute published program"))?;
-    assert!(executed.status.success());
-    assert_eq!(executed.stdout, b"linker companion 42\n");
+    verify_elf_companion_outputs(&cwd, &originals, archive_bytes, mode)?;
     for name in names {
         fs::remove_file(cwd.join(name)).with_context(|| format!("{mode}: remove {name}"))?;
     }
@@ -8659,6 +8647,28 @@ fn verify_elf_companion_mode(
         b"keep this file"
     );
     assert_eq!(fs::read_dir(cwd.join("companions"))?.count(), 3);
+    Ok(())
+}
+
+fn verify_elf_companion_outputs(
+    cwd: &std::path::Path,
+    originals: &[Vec<u8>],
+    archive_bytes: &[u8],
+    mode: &str,
+) -> Result<()> {
+    assert!(originals[0].starts_with(b"\x7fELF"));
+    assert!(
+        originals[1]
+            .windows(b"main".len())
+            .any(|bytes| bytes == b"main")
+    );
+    verify_reproduced_native_archive(&originals[2], archive_bytes, mode)?;
+    assert!(originals[3].starts_with(b"reference"));
+    let executed = Command::new(cwd.join("outputs/program"))
+        .output()
+        .with_context(|| format!("{mode}: execute published program"))?;
+    assert!(executed.status.success());
+    assert_eq!(executed.stdout, b"linker companion 42\n");
     Ok(())
 }
 
