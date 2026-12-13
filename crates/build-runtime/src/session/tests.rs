@@ -583,24 +583,9 @@ async fn accepted_quote(
     })
 }
 
-#[tokio::test]
-async fn large_recompute_quote_transfers_verified_preparation_to_assignment() -> Result<()> {
-    use crate::wire::RecomputeReserveReply;
-    use std::sync::atomic::Ordering::Relaxed;
-    const FILES: u32 = 8192;
-    let dir = tempfile::tempdir()?;
-    let service = service_with_limits(
-        dir.path(),
-        1024 * 1024,
-        SessionLimits {
-            max_tree_blobs: FILES as usize,
-            max_tree_bytes: 64 * 1024 * 1024,
-            max_manifest_cache_bytes: 1,
-            ..test_session_limits()
-        },
-    )?;
+fn large_recompute_inputs(files: u32) -> Result<(ActionRequest, BTreeMap<TreeId, TreeManifest>)> {
     let mut root = empty_root();
-    for index in 0..FILES {
+    for index in 0..files {
         root.entries.insert(
             crate::TreePath::new(format!("compiler-header-{index:05}.h").into_bytes())?,
             crate::TreeEntry::File {
@@ -623,6 +608,27 @@ async fn large_recompute_quote_transfers_verified_preparation_to_assignment() ->
     };
     request.input_trees = BTreeSet::from([id]);
     let declared = BTreeMap::from([(id, root)]);
+    Ok((request, declared))
+}
+
+#[tokio::test]
+async fn large_recompute_quote_transfers_verified_preparation_to_assignment() -> Result<()> {
+    use crate::wire::RecomputeReserveReply;
+    use std::sync::atomic::Ordering::Relaxed;
+    const FILES: u32 = 8192;
+    let dir = tempfile::tempdir()?;
+    let service = service_with_limits(
+        dir.path(),
+        1024 * 1024,
+        SessionLimits {
+            max_tree_blobs: FILES as usize,
+            max_tree_bytes: 64 * 1024 * 1024,
+            max_manifest_cache_bytes: 1,
+            ..test_session_limits()
+        },
+    )?;
+    let (request, declared) = large_recompute_inputs(FILES)?;
+    let id = request.root.id;
     let result = publish_recompute_fixture(
         &service,
         &request,
@@ -682,6 +688,45 @@ async fn large_recompute_quote_transfers_verified_preparation_to_assignment() ->
             .await?,
         RecomputeReserveReply::Reserved(child)
     );
+    eprintln!(
+        "recompute: {FILES} input files; {manifest_bytes} manifest bytes eliminated from reservation; {reservation_bytes} total reservation bytes; one root composition, one root identity, one placement closure"
+    );
+    verify_recompute_assignment(
+        &service,
+        &request,
+        child,
+        &quoted,
+        &expected_blobs,
+        expected_counts,
+    )?;
+    service.close(child, Publisher::Client)?;
+    drop(quoted);
+    // Only the active quote or child may retain this over-budget manifest.
+    assert!(service.input_manifest(id, None)?.is_none());
+    assert_eq!(service.status(hit)?, NativeStatus::Ready(result));
+    service.close(hit, Publisher::Client)?;
+    drop(service);
+    Ok(())
+}
+
+fn verify_recompute_assignment(
+    service: &TestService,
+    request: &ActionRequest,
+    child: Ticket,
+    quoted: &Arc<PlacementInputs>,
+    expected_blobs: &BTreeMap<ContentId, u64>,
+    expected_counts: [usize; 3],
+) -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let selection = selection();
+    let counts = &service.preparation_counts;
+    let snapshot = || {
+        [
+            counts.root_compositions.load(Relaxed),
+            counts.root_identities.load(Relaxed),
+            counts.placement_closures.load(Relaxed),
+        ]
+    };
     let mut changed_request = request.clone();
     changed_request
         .fingerprint
@@ -698,11 +743,11 @@ async fn large_recompute_quote_transfers_verified_preparation_to_assignment() ->
     };
     assert!(
         service
-            .prepare_schedule(child, &request, test_peer(3), changed_selection)
+            .prepare_schedule(child, request, test_peer(3), changed_selection)
             .is_err()
     );
     let SchedulePreparation::Dispatch(dispatch) =
-        service.prepare_schedule(child, &request, test_peer(3), selection.clone())?
+        service.prepare_schedule(child, request, test_peer(3), selection.clone())?
     else {
         bail!("expected assignment")
     };
@@ -714,27 +759,24 @@ async fn large_recompute_quote_transfers_verified_preparation_to_assignment() ->
         test_peer(2)
     );
     let placement = dispatch.placement_inputs();
-    assert!(Arc::ptr_eq(&quoted, placement));
-    assert_eq!(placement.blobs.as_ref(), &expected_blobs);
+    assert!(Arc::ptr_eq(quoted, placement));
+    assert_eq!(placement.blobs.as_ref(), expected_blobs);
     assert_eq!(placement.trees.len(), 1);
-    assert_eq!(placement.trees[0].as_ref(), &expected_blobs);
+    assert_eq!(placement.trees[0].as_ref(), expected_blobs);
     assert_eq!(snapshot(), expected_counts);
-    eprintln!(
-        "recompute: {FILES} input files; {manifest_bytes} manifest bytes eliminated from reservation; {reservation_bytes} total reservation bytes; one root composition, one root identity, one placement closure"
-    );
     let refusal = ScheduleReply::Unavailable {
         message: "dynamic reprice refused".into(),
     };
     assert_eq!(dispatch.finish(refusal.clone())?, refusal);
     for _ in 0..3 {
         let SchedulePreparation::Dispatch(retry) =
-            service.prepare_schedule(child, &request, test_peer(3), selection.clone())?
+            service.prepare_schedule(child, request, test_peer(3), selection.clone())?
         else {
             bail!("expected retry");
         };
-        assert!(Arc::ptr_eq(&quoted, retry.placement_inputs()));
+        assert!(Arc::ptr_eq(quoted, retry.placement_inputs()));
         assert_eq!(snapshot(), expected_counts);
-        assert_eq!(counts.placement_entries.load(Relaxed), FILES as usize);
+        assert_eq!(counts.placement_entries.load(Relaxed), expected_blobs.len());
         drop(retry);
     }
     let assigned = ScheduleReply::Assigned(WorkerAllocation {
@@ -745,24 +787,18 @@ async fn large_recompute_quote_transfers_verified_preparation_to_assignment() ->
         auth: "recompute proof".into(),
     });
     let SchedulePreparation::Dispatch(retry) =
-        service.prepare_schedule(child, &request, test_peer(3), selection.clone())?
+        service.prepare_schedule(child, request, test_peer(3), selection.clone())?
     else {
         bail!("expected successful retry");
     };
-    assert!(Arc::ptr_eq(&quoted, retry.placement_inputs()));
+    assert!(Arc::ptr_eq(quoted, retry.placement_inputs()));
     assert_eq!(retry.finish(assigned.clone())?, assigned);
-    assert_eq!(Arc::strong_count(&quoted), 1);
+    assert_eq!(Arc::strong_count(quoted), 1);
     assert!(matches!(
-        service.prepare_schedule(child, &request, test_peer(3), selection)?,
+        service.prepare_schedule(child, request, test_peer(3), selection)?,
         SchedulePreparation::Replay(reply) if reply == assigned
     ));
     assert_eq!(snapshot(), expected_counts);
-    service.close(child, Publisher::Client)?;
-    drop(quoted);
-    // Only the active quote or child may retain this over-budget manifest.
-    assert!(service.input_manifest(id, None)?.is_none());
-    assert_eq!(service.status(hit)?, NativeStatus::Ready(result));
-    service.close(hit, Publisher::Client)?;
     Ok(())
 }
 
@@ -857,7 +893,22 @@ async fn recompute_quotes_are_single_use_owned_and_generation_conditional() -> R
             .await?,
         RecomputeReserveReply::Unavailable
     );
-    let expired = accepted_quote(&service, hit, &request, &result, BTreeMap::new()).await?;
+    verify_recompute_expiry_and_generation(&service, &request, result, hit, other_hit, competitor)
+        .await?;
+    drop(service);
+    Ok(())
+}
+
+async fn verify_recompute_expiry_and_generation(
+    service: &TestService,
+    request: &ActionRequest,
+    result: ResultManifest,
+    hit: Ticket,
+    other_hit: Ticket,
+    competitor: Ticket,
+) -> Result<()> {
+    use crate::wire::RecomputeReserveReply;
+    let expired = accepted_quote(service, hit, request, &result, BTreeMap::new()).await?;
     {
         let session = service.get(hit)?;
         NativeSessions::lock(&session)?
@@ -874,10 +925,10 @@ async fn recompute_quotes_are_single_use_owned_and_generation_conditional() -> R
     );
     service.reap()?;
     assert_eq!(service.status(hit)?, NativeStatus::Ready(result.clone()));
-    let stale = accepted_quote(&service, hit, &request, &result, BTreeMap::new()).await?;
+    let stale = accepted_quote(service, hit, request, &result, BTreeMap::new()).await?;
     let replacement = publish_recompute_fixture(
-        &service,
-        &request,
+        service,
+        request,
         BTreeMap::new(),
         ActionMode::Refresh,
         b"replacement",
@@ -889,9 +940,8 @@ async fn recompute_quotes_are_single_use_owned_and_generation_conditional() -> R
         RecomputeReserveReply::Unavailable
     );
     assert_eq!(service.status(hit)?, NativeStatus::Ready(result));
-    let fresh_hit = recompute_hit(&service, &request)?;
-    let fresh =
-        accepted_quote(&service, fresh_hit, &request, &replacement, BTreeMap::new()).await?;
+    let fresh_hit = recompute_hit(service, &request)?;
+    let fresh = accepted_quote(service, fresh_hit, request, &replacement, BTreeMap::new()).await?;
     assert_eq!(
         service
             .reserve_recompute(competitor, fresh.clone(), test_peer(3))
@@ -908,9 +958,9 @@ async fn recompute_quotes_are_single_use_owned_and_generation_conditional() -> R
         RecomputeReserveReply::Reserved(competitor)
     );
     service.cancel_admission(competitor, test_peer(3))?;
-    let fresh_hit = recompute_hit(&service, &request)?;
+    let fresh_hit = recompute_hit(service, &request)?;
     let closing =
-        accepted_quote(&service, fresh_hit, &request, &replacement, BTreeMap::new()).await?;
+        accepted_quote(service, fresh_hit, request, &replacement, BTreeMap::new()).await?;
     service.close(fresh_hit, Publisher::Client)?;
     let child = service.open_admission(test_peer(3))?;
     assert_eq!(
@@ -1537,11 +1587,13 @@ impl NativeSessions {
     }
 }
 
-fn placement_fixture() -> Result<(
+type PlacementFixture = (
     ExecutionRoot,
     BTreeMap<TreeId, TreeManifest>,
     BTreeMap<ContentId, u64>,
-)> {
+);
+
+fn placement_fixture() -> Result<PlacementFixture> {
     // Two actual large manifests: 8,192 references, 6,144 distinct blobs.
     // Equal content at different paths must contribute only one extent.
     let tree = |prefix: &str, range: std::ops::Range<u32>| -> Result<TreeManifest> {
@@ -1648,69 +1700,7 @@ fn placement_retries_preserve_overlapping_input_tree_closures() -> Result<()> {
         Ok::<(), anyhow::Error>(())
     })?;
     drop(reservation); // cancelled transport future
-    for attempt in 0..2 {
-        let selection = if attempt == 0 {
-            DeliverySelection {
-                outputs: BTreeSet::new(),
-                ..selection()
-            }
-        } else {
-            selection()
-        };
-        let SchedulePreparation::Dispatch(reservation) =
-            service.prepare_schedule(ticket, &request, test_peer(9), selection)?
-        else {
-            bail!("expected retry reservation");
-        };
-        assert!(Arc::ptr_eq(&placement, reservation.placement_inputs()));
-        assert_eq!(
-            reservation.placement_inputs().query.encoded()?.as_ptr(),
-            encoded.as_ptr()
-        );
-        assert_eq!(preparation_counts(&service), (1, 8192));
-        if attempt == 0 {
-            drop(reservation);
-        } else {
-            let reply = ScheduleReply::Unavailable {
-                message: "no capacity".into(),
-            };
-            assert_eq!(reservation.finish(reply.clone())?, reply);
-        }
-    }
-    for error in [
-        anyhow::Error::from(NativeServiceBusy),
-        anyhow!("transport failed"),
-    ] {
-        let result = service.schedule(
-            ticket,
-            &request,
-            test_peer(9),
-            selection(),
-            |blobs, trees| {
-                assert!(std::ptr::eq(blobs, placement.blobs.as_ref()));
-                assert!(std::ptr::eq(trees, placement.trees.as_ref()));
-                Err(error)
-            },
-        );
-        assert!(result.is_err());
-        assert_eq!(preparation_counts(&service), (1, 8192));
-    }
-    let mut changed = request.clone();
-    changed.root.id = TreeId([0; 32]);
-    assert!(
-        service
-            .prepare_schedule(ticket, &changed, test_peer(9), selection())
-            .is_err()
-    );
-    let wrong = DeliverySelection {
-        outputs: BTreeSet::from(["unknown".into()]),
-        ..selection()
-    };
-    assert!(
-        service
-            .prepare_schedule(ticket, &request, test_peer(9), wrong)
-            .is_err()
-    );
+    verify_placement_retry_failures(&service, &request, ticket, &placement, &encoded)?;
     let allocation = WorkerAllocation {
         peer: test_peer(1),
         worker_name: None,
@@ -1743,6 +1733,80 @@ fn placement_retries_preserve_overlapping_input_tree_closures() -> Result<()> {
     ));
     assert_eq!(preparation_counts(&service), (1, 8192));
     service.close(ticket, Publisher::Client)?;
+    drop(service);
+    Ok(())
+}
+
+fn verify_placement_retry_failures(
+    service: &TestService,
+    request: &ActionRequest,
+    ticket: Ticket,
+    placement: &Arc<PlacementInputs>,
+    encoded: &bytes::Bytes,
+) -> Result<()> {
+    for attempt in 0..2 {
+        let selection = if attempt == 0 {
+            DeliverySelection {
+                outputs: BTreeSet::new(),
+                ..selection()
+            }
+        } else {
+            selection()
+        };
+        let SchedulePreparation::Dispatch(reservation) =
+            service.prepare_schedule(ticket, request, test_peer(9), selection)?
+        else {
+            bail!("expected retry reservation");
+        };
+        assert!(Arc::ptr_eq(placement, reservation.placement_inputs()));
+        assert_eq!(
+            reservation.placement_inputs().query.encoded()?.as_ptr(),
+            encoded.as_ptr()
+        );
+        assert_eq!(preparation_counts(service), (1, 8192));
+        if attempt == 0 {
+            drop(reservation);
+        } else {
+            let reply = ScheduleReply::Unavailable {
+                message: "no capacity".into(),
+            };
+            assert_eq!(reservation.finish(reply.clone())?, reply);
+        }
+    }
+    for error in [
+        anyhow::Error::from(NativeServiceBusy),
+        anyhow!("transport failed"),
+    ] {
+        let result = service.schedule(
+            ticket,
+            request,
+            test_peer(9),
+            selection(),
+            |blobs, trees| {
+                assert!(std::ptr::eq(blobs, placement.blobs.as_ref()));
+                assert!(std::ptr::eq(trees, placement.trees.as_ref()));
+                Err(error)
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(preparation_counts(service), (1, 8192));
+    }
+    let mut changed = request.clone();
+    changed.root.id = TreeId([0; 32]);
+    assert!(
+        service
+            .prepare_schedule(ticket, &changed, test_peer(9), selection())
+            .is_err()
+    );
+    let wrong = DeliverySelection {
+        outputs: BTreeSet::from(["unknown".into()]),
+        ..selection()
+    };
+    assert!(
+        service
+            .prepare_schedule(ticket, request, test_peer(9), wrong)
+            .is_err()
+    );
     Ok(())
 }
 
@@ -1819,6 +1883,7 @@ fn placement_new_input_declaration_builds_a_new_union() -> Result<()> {
     assert_eq!(preparation_counts(&service), (2, 12288));
     drop(reservation);
     service.close(ticket, Publisher::Client)?;
+    drop(service);
     Ok(())
 }
 
@@ -2603,6 +2668,7 @@ fn placement_package_discovery_is_fresh_across_retries() -> Result<()> {
     assert_eq!(preparation_counts(&service), (1, 1));
     drop(retry);
     service.close(ticket, Publisher::Client)?;
+    drop(service);
     Ok(())
 }
 

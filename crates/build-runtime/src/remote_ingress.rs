@@ -37,7 +37,7 @@ pub struct PackageCatalogQuery {
 }
 
 impl PackageCatalogQuery {
-    pub(crate) fn new(blobs: Vec<BlobRef>) -> Self {
+    pub(crate) const fn new(blobs: Vec<BlobRef>) -> Self {
         Self {
             blobs,
             encoded: OnceLock::new(),

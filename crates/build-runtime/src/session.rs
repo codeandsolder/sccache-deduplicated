@@ -174,6 +174,7 @@ struct InputPreparationCounts {
 }
 
 /// Immutable placement metadata for exactly one verified input tree set.
+///
 /// A scheduling attempt borrows this preparation; worker availability,
 /// package coverage and forecasts are deliberately not part of it.
 pub struct PlacementInputs {
@@ -184,12 +185,12 @@ pub struct PlacementInputs {
 
 impl PlacementInputs {
     #[must_use = "the verified union is shared by placement attempts"]
-    pub fn blobs(&self) -> &Arc<BTreeMap<ContentId, u64>> {
+    pub const fn blobs(&self) -> &Arc<BTreeMap<ContentId, u64>> {
         &self.blobs
     }
 
     #[must_use = "the verified tree closures are shared by placement attempts"]
-    pub fn trees(&self) -> &Arc<[TreeBlobClosure]> {
+    pub const fn trees(&self) -> &Arc<[TreeBlobClosure]> {
         &self.trees
     }
 
@@ -631,7 +632,7 @@ impl ScheduleReservation {
     /// Share the verified union, per-tree closures and package query across
     /// allocation attempts without transferring ownership out of the action.
     #[must_use = "placement must use the admitted input closure"]
-    pub fn placement_inputs(&self) -> &Arc<PlacementInputs> {
+    pub const fn placement_inputs(&self) -> &Arc<PlacementInputs> {
         &self.placement
     }
 
