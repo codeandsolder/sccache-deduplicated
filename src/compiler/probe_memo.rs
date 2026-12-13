@@ -112,7 +112,7 @@ impl Invocation {
             hash.update(&(bytes.len() as u64).to_le_bytes());
             hash.update(bytes);
         }
-        let mut hash = blake3::Hasher::new_derive_key("sccache physical compiler probe v6");
+        let mut hash = blake3::Hasher::new_derive_key("sccache physical compiler probe v7");
         hash.update(&[u8::from(include_cwd)]);
         field(&mut hash, self.executable.as_os_str().as_encoded_bytes());
         if let Some(argv0) = &self.argv0 {

@@ -2260,7 +2260,15 @@ impl Observations<'_> {
     }
 
     fn output_syscall_entry(&mut self, pid: Pid, number: u64, arguments: [u64; 6]) {
-        const MAX_OUTPUT: usize = 16 * 1024 * 1024;
+        const MAX_OUTPUT: usize = sccache_binary_codec::MAX_METADATA_BYTES as usize;
+        if !self
+            .paths
+            .probe_witness
+            .as_ref()
+            .is_some_and(ProbeWitness::viable)
+        {
+            return;
+        }
         let Ok(number) = libc::c_long::try_from(number) else {
             return;
         };
@@ -3217,11 +3225,7 @@ fn query_observations<'a>(
     mode: DiscoveryMode,
 ) -> Result<Observations<'a>> {
     let probe_witness = mode.witnesses().then(|| {
-        let mut witness = if mode == DiscoveryMode::NormalizeAndWitness {
-            ProbeWitness::source()
-        } else {
-            ProbeWitness::default()
-        };
+        let mut witness = ProbeWitness::default();
         if let Some(cwd) = command.get_current_dir() {
             witness.bind_launch(Path::new(command.get_program()), cwd);
             if mode == DiscoveryMode::NormalizeAndWitness {

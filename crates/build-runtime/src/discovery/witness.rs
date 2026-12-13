@@ -17,26 +17,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const MAX_PATHS: usize = 2048;
-const MAX_PATH_BYTES: usize = 128 * 1024;
-
-// Capability probes retain small inline records; source translation units
-// use the independently bounded CAS artifact budget.
-#[derive(Debug, Default, Serialize, Deserialize)]
-enum Budget {
-    #[default]
-    Capability,
-    Source,
-}
-
-impl Budget {
-    const fn limits(&self) -> (usize, usize) {
-        match self {
-            Self::Capability => (MAX_PATHS, MAX_PATH_BYTES),
-            Self::Source => (65_536, 16 * 1024 * 1024),
-        }
-    }
-}
+// Observations share the ordinary CAS metadata capacity. Account for
+// the in-memory lookup index during capture, not a second arbitrary limit
+// on path count or a particular kind of compiler query.
+const LOOKUP_MEMORY_LIMIT: usize = sccache_binary_codec::MAX_METADATA_BYTES as usize;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Stamp {
@@ -124,7 +108,6 @@ impl Lookup {
             && self.resolved_name.as_ref().is_none_or(|name| {
                 std::fs::canonicalize(path).is_ok_and(|resolved| resolved.as_os_str() == name)
             })
-            && self.accesses.len() <= 16
             && self
                 .accesses
                 .iter()
@@ -204,24 +187,17 @@ enum WitnessState {
 /// unsettled mutable inputs disqualify it.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ProbeWitness {
-    budget: Budget,
     program: Option<OsString>,
     cwd: Option<WorkingDirectory>,
     cwd_sensitive: bool,
     paths: BTreeMap<OsString, Lookup>,
     proc_descriptor_accesses: BTreeMap<(u32, u32), i32>,
-    path_bytes: usize,
+    #[serde(skip)]
+    lookup_memory: usize,
     state: WitnessState,
 }
 
 impl ProbeWitness {
-    pub(super) fn source() -> Self {
-        Self {
-            budget: Budget::Source,
-            ..Self::default()
-        }
-    }
-
     pub(super) fn bind_launch(&mut self, program: &Path, cwd: &Path) {
         if !program.is_absolute() {
             self.invalidate();
@@ -351,15 +327,14 @@ impl ProbeWitness {
             }
             return;
         }
-        let bytes = self
-            .path_bytes
-            .saturating_add(path.as_os_str().as_encoded_bytes().len());
-        let (max_paths, max_path_bytes) = self.budget.limits();
-        if self.paths.len() >= max_paths || bytes > max_path_bytes {
+        let memory = self.lookup_memory.saturating_add(
+            std::mem::size_of::<(OsString, Lookup)>() + path.as_os_str().as_encoded_bytes().len(),
+        );
+        if memory > LOOKUP_MEMORY_LIMIT {
             self.invalidate();
             return;
         }
-        self.path_bytes = bytes;
+        self.lookup_memory = memory;
         self.paths.insert(path.as_os_str().to_owned(), observation);
     }
 
@@ -443,7 +418,6 @@ impl ProbeWitness {
             .accesses
             .get(&key)
             .is_some_and(|previous| *previous != result)
-            || (lookup.accesses.len() >= 16 && !lookup.accesses.contains_key(&key))
         {
             self.invalidate();
             return;
@@ -473,8 +447,6 @@ impl ProbeWitness {
             .proc_descriptor_accesses
             .get(&key)
             .is_some_and(|previous| *previous != result)
-            || (self.proc_descriptor_accesses.len() >= 16
-                && !self.proc_descriptor_accesses.contains_key(&key))
         {
             self.invalidate();
         } else {
@@ -502,25 +474,15 @@ impl ProbeWitness {
     /// The caller's query deadline or cancellation was reached.
     pub fn validate(&self, control: &crate::QueryControl<'_>) -> anyhow::Result<bool> {
         control.check()?;
-        let (max_paths, max_path_bytes) = self.budget.limits();
         if !self.viable()
             || (self.cwd_sensitive && !self.cwd.as_ref().is_some_and(WorkingDirectory::is_current))
             || self.paths.is_empty()
-            || self.proc_descriptor_accesses.len() > 16
             || self
                 .proc_descriptor_accesses
                 .iter()
                 .any(|(&(mode, flags), &result)| {
                     access_result(Path::new("/proc/self/fd"), mode, flags) != Some(result)
                 })
-            || self.paths.len() > max_paths
-            || self.path_bytes > max_path_bytes
-            || self
-                .paths
-                .keys()
-                .map(|path| path.as_encoded_bytes().len())
-                .sum::<usize>()
-                != self.path_bytes
         {
             return Ok(false);
         }
@@ -765,7 +727,7 @@ mod tests {
     }
 
     #[test]
-    fn absence_is_revalidated_and_witness_budget_is_bounded() -> Result<()> {
+    fn absence_is_revalidated() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("not-present");
         let control = crate::QueryControl {
@@ -778,21 +740,35 @@ mod tests {
         assert!(witness.validate(&control)?);
         std::fs::write(&path, b"now present")?;
         assert!(!witness.validate(&control)?);
-        let mut witness = ProbeWitness::default();
-        for index in 0..=MAX_PATHS {
-            witness.observe(&directory.path().join(index.to_string()));
-        }
-        assert!(!witness.validate(&control)?);
-        assert!(witness.paths.is_empty());
         Ok(())
     }
 
     #[test]
-    fn source_witness_retains_large_lookup_closure_and_revalidates_absence() -> Result<()> {
+    fn witness_retains_large_lookup_closure_and_revalidates_absence() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let mut witness = ProbeWitness::source();
-        for index in 0..=MAX_PATHS {
+        let mut witness = ProbeWitness::default();
+        for index in 0..8192 {
             witness.observe(&directory.path().join(index.to_string()));
+        }
+        let path = directory.path().join("8191");
+        // Every supported access mode/flag combination belongs to the same
+        // observation, even when the caller uses more than sixteen.
+        for mode in 0..=7 {
+            for effective in [AtFlags::empty(), AtFlags::EACCESS] {
+                for symlink in [AtFlags::empty(), AtFlags::SYMLINK_NOFOLLOW] {
+                    for empty in [AtFlags::empty(), AtFlags::EMPTY_PATH] {
+                        let flags = (effective | symlink | empty).bits();
+                        let result = access_result(&path, mode, flags)
+                            .ok_or_else(|| anyhow::anyhow!("valid access variant"))?;
+                        witness.verify_access(
+                            &path,
+                            u64::from(mode),
+                            u64::from(flags),
+                            i64::from(result),
+                        );
+                    }
+                }
+            }
         }
         let control = crate::QueryControl {
             deadline: std::time::Instant::now() + std::time::Duration::from_secs(10),
@@ -800,7 +776,7 @@ mod tests {
             cancelled: &|| false,
         };
         assert!(witness.validate(&control)?);
-        std::fs::write(directory.path().join(MAX_PATHS.to_string()), b"new header")?;
+        std::fs::write(directory.path().join("8191"), b"new header")?;
         assert!(!witness.validate(&control)?);
         Ok(())
     }
