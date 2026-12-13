@@ -945,11 +945,12 @@ struct ResolvedDriver {
     discovery: DiscoveryPaths,
 }
 
-/// A collect2 dry run identifies the wrapper, but not the compiler and
-/// assembler it will launch after the linker plugin claims an IR object.
+/// A collect2 dry run identifies the installed plugin and wrapper, but not
+/// the compiler and assembler they will launch after claiming an IR object.
 pub(super) struct GccLtoPlan {
     driver: OsString,
     wrapper: OsString,
+    plugin: Option<OsString>,
     search_arguments: Vec<OsString>,
     collect_environment: BTreeMap<OsString, OsString>,
 }
@@ -960,13 +961,33 @@ impl GccLtoPlan {
         collect_environment: &BTreeMap<OsString, OsString>,
         driver_arguments: &[OsString],
     ) -> Option<Self> {
+        // collect2's command is the driver's actual selection, not a
+        // hypothetical second search for liblto_plugin.so. Keep its logical
+        // operand alongside the LTO wrapper; the link closure will consume
+        // precisely this path.
+        let plugin = command.iter().enumerate().find_map(|(index, arg)| {
+            let bytes = arg.as_bytes();
+            let operand = match bytes {
+                b"-plugin" | b"--plugin" => command.get(index + 1)?.as_os_str(),
+                _ => OsStr::from_bytes(
+                    bytes
+                        .strip_prefix(b"-plugin=")
+                        .or_else(|| bytes.strip_prefix(b"--plugin="))?,
+                ),
+            };
+            let path = Path::new(operand);
+            (path.is_absolute() && path.file_name() == Some(OsStr::new("liblto_plugin.so")))
+                .then(|| operand.to_owned())
+        });
         // With the ordinary GCC plugin the wrapper may run even when the
         // link command has no -flto: the inputs themselves carry the IR.
-        if !command.iter().any(|arg| {
-            arg == "-plugin"
-                || arg.as_bytes().starts_with(b"-plugin=")
-                || arg.as_bytes().starts_with(b"-flto")
-        }) {
+        if plugin.is_none()
+            && !command.iter().any(|arg| {
+                arg == "-plugin"
+                    || arg.as_bytes().starts_with(b"-plugin=")
+                    || arg.as_bytes().starts_with(b"-flto")
+            })
+        {
             return None;
         }
         Some(Self {
@@ -978,9 +999,14 @@ impl GccLtoPlan {
                 .get(OsStr::new("COLLECT_LTO_WRAPPER"))
                 .filter(|value| !value.is_empty())?
                 .clone(),
+            plugin,
             search_arguments: driver_search_arguments(driver_arguments),
             collect_environment: collect_environment.clone(),
         })
+    }
+
+    pub(super) fn selects_plugin(&self, plugin: &OsStr) -> bool {
+        self.plugin.as_deref() == Some(plugin)
     }
 
     pub(super) fn extend_tools(
@@ -1262,9 +1288,14 @@ fn resolve_driver(
         };
         let program = locate(program.as_os_str(), cwd, environment, input)?;
         tools.insert(program.clone());
+        let logical = |path: &Path| operands.logical(input, path);
+        let link_arguments = command
+            .iter()
+            .map(|arg| translate_argument(arg, &logical))
+            .collect::<Result<Vec<_>>>()?;
         let linker = if program.file_name() == Some(OsStr::new("collect2")) {
             let collect_environment = collect_environment(&output.stderr)?;
-            gcc_lto = GccLtoPlan::discover(&command, &collect_environment, &arguments);
+            gcc_lto = GccLtoPlan::discover(&link_arguments, &collect_environment, &arguments);
             collect2_linker(
                 &program,
                 &command,
@@ -1276,12 +1307,7 @@ fn resolve_driver(
         } else {
             program
         };
-        let logical = |path: &Path| operands.logical(input, path);
-        let arguments = command
-            .iter()
-            .map(|arg| translate_argument(arg, &logical))
-            .collect::<Result<Vec<_>>>()?;
-        (linker, arguments)
+        (linker, link_arguments)
     } else {
         (executable.to_owned(), expanded)
     };

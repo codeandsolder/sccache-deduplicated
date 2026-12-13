@@ -1106,7 +1106,7 @@ impl LinkPaths {
             Operand::Library(..) | Operand::Search(_) | Operand::NoStandardLibraries => {}
             // Plugin lookup belongs to the host loader. Only an absolute
             // compiler-selected built-in plugin can participate in relocation;
-            // the caller proves that separately against the driver query.
+            // the caller recognizes that role in the captured driver plan.
             Operand::Plugin(plugin) => {
                 let path = Path::new(plugin);
                 if path.is_absolute() {
