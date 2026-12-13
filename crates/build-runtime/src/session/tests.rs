@@ -5125,6 +5125,7 @@ fn same_digest_recipe_refinement_is_validated_without_reopening_staging() -> Res
             .map_err(|_| anyhow::anyhow!("manifest catalog poisoned"))?;
         catalog.remember(extra_id, InputManifest::new(extra)?, 1, 1);
         assert!(!catalog.entries.contains_key(&initial.root.id));
+        drop(catalog);
     }
     let valid = supply(initial.root.id, BTreeMap::new());
     service.dependency_supply(ticket, sender, valid.clone())?;
@@ -5144,6 +5145,7 @@ fn same_digest_recipe_refinement_is_validated_without_reopening_staging() -> Res
     drop(state);
     service.fail(ticket, worker)?;
     assert!(service.dependency_supply(ticket, sender, valid).is_err());
+    drop(service);
     Ok(())
 }
 
@@ -5296,6 +5298,7 @@ fn dependency_refinement_preserves_immutable_inode_partition() -> Result<()> {
     })?;
     assert!(!service.inputs_staged(ticket, worker)?);
     let session = service.get(ticket)?;
+    drop(service);
     let state = NativeSessions::lock(&session)?;
     let Phase::Pending(action) = &state.phase else {
         bail!("expected pending refinement");
@@ -5303,6 +5306,7 @@ fn dependency_refinement_preserves_immutable_inode_partition() -> Result<()> {
     assert_eq!(action.request.root, initial.root);
     assert_eq!(action.request.input_trees, BTreeSet::from([base_id]));
     assert!(!action.inputs.contains_key(&alias_id));
+    drop(state);
     Ok(())
 }
 
