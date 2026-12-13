@@ -179,7 +179,7 @@ impl PackageMetadata {
             .flatten()
         {
             let absolute = path.is_absolute();
-            let mut projected = sccache_build::lexical_path(&root.join(path));
+            let mut projected = sccache_build::lexical_path(&root.join(&*path));
             map_path(&mut projected, map)?;
             *path = if absolute {
                 projected
