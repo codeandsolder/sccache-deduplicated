@@ -1,10 +1,7 @@
 //! Administrator-provisioned CAS installations. A root descriptor identifies
 //! a live mounted generation; neither an installation path nor a catalog
 //! attestation grants access to the generation's content.
-use crate::build_runtime::{
-    BlobRef, InstallationMount, InstallationRecipe, NativeStore, ReferenceBlobProvider,
-    TreeManifest,
-};
+use crate::build_runtime::{BlobRef, InstallationMount, ReferenceBlobProvider, TreeManifest};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -72,8 +69,9 @@ impl Mounted {
 pub(crate) struct Installations(BTreeMap<Generation, Arc<Mounted>>);
 
 impl Installations {
+    #[cfg(feature = "dist-server")]
     pub(super) fn load(
-        store: &NativeStore,
+        store: &crate::build_runtime::NativeStore,
         mounts: &[crate::config::InstallationMountConfig],
     ) -> Result<Self> {
         let mut generations = BTreeMap::new();
@@ -91,7 +89,7 @@ impl Installations {
                 );
             }
             let (_, file) = super::digests::open_trusted_catalog(&config.recipe)?;
-            let recipe = InstallationRecipe::read(file)?;
+            let recipe = crate::build_runtime::InstallationRecipe::read(file)?;
             let lease = store
                 .lease_recipe(&recipe.tree_recipe()?)
                 .context("installation component trees must be resident in the local CAS")?;
@@ -121,6 +119,7 @@ impl Installations {
         Ok(Self(generations))
     }
 
+    #[cfg(any(feature = "dist-server", test))]
     fn insert(
         generations: &mut BTreeMap<Generation, Arc<Mounted>>,
         mount: InstallationMount,

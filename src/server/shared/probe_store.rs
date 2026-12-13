@@ -289,6 +289,7 @@ impl ProbeStore {
         }
     }
 
+    #[cfg(any(feature = "dist-server", test))]
     pub(crate) fn with_installations(
         mut self,
         installations: super::installations::Installations,

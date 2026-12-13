@@ -314,10 +314,10 @@ impl RustToolchainPackager {
                         {
                             continue;
                         }
-                        if name
-                            .to_str()
-                            .is_some_and(|name| root.proof.manifest.targets.contains(name))
-                            && entry.is_dir()
+                        if name.to_str().is_some_and(|name| {
+                            root.proof.manifest.targets.contains(name)
+                                || rustlib.join(format!("manifest-rust-std-{name}")).is_file()
+                        }) && entry.is_dir()
                             && name != self.host.as_str()
                         {
                             if name == self.target.as_str() {
@@ -373,7 +373,9 @@ impl<'a> ManagedLibrarySelection<'a> {
         use std::{ops::Bound, os::unix::ffi::OsStrExt};
         let relative = path.strip_prefix(self.root.path())?;
         let mut prefix = relative.as_os_str().as_bytes().to_vec();
-        prefix.push(b'/');
+        if !prefix.is_empty() {
+            prefix.push(b'/');
+        }
         let entries = &self.root.proof.manifest.tree.entries;
         Ok(entries
             .range::<[u8], _>((Bound::Included(prefix.as_slice()), Bound::Unbounded))
