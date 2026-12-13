@@ -1079,11 +1079,21 @@ impl LinkInputs {
         closure: &closure::LinkClosure,
         preserve_search: bool,
         generated: &dyn Fn(&Path) -> bool,
+        native: Option<&super::NativePreparation>,
     ) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
         let mut normalized = BTreeMap::new();
         if !preserve_search && !closure.paths.preserve_archive_bytes && !closure.archives.is_empty()
         {
+            let environment = native
+                .map(super::NativePreparation::managed_environment)
+                .transpose()?
+                .flatten();
             for path in self.exclusive_archives(driver, closure, generated)? {
+                if let Some(environment) = &environment
+                    && environment.file(&path)?.is_some()
+                {
+                    continue;
+                }
                 if let Some(bytes) = super::super::native_archive::normalized_link_archive(&path)? {
                     normalized.insert(path, bytes);
                 }
@@ -1609,7 +1619,8 @@ impl LinkInputs {
             &generated,
             projection.archives && compatible,
         )?;
-        let normalized = self.normalize_archives(&driver, &closure, preserve_search, &generated)?;
+        let normalized =
+            self.normalize_archives(&driver, &closure, preserve_search, &generated, native)?;
         self.add_selected_link_inputs(
             &mut inputs,
             &mut driver,

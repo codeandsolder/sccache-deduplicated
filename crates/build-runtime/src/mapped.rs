@@ -189,6 +189,13 @@ impl MappedTree {
                     },
                 ) => target == base && modified == base_modified,
                 (
+                    Source::Bytes { data, metadata },
+                    TreeEntry::File {
+                        blob,
+                        metadata: base_metadata,
+                    },
+                ) => metadata == base_metadata && ContentId::of(data) == blob.id,
+                (
                     Source::Reference { blob, metadata, .. },
                     TreeEntry::File {
                         blob: base,
