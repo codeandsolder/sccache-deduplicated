@@ -362,7 +362,7 @@ pub fn unobscured(root: &Path) -> Result<bool> {
 }
 
 /// The release's compiler role and exact executable selected by the caller.
-pub(crate) struct ManagedCompiler {
+pub struct ManagedCompiler {
     pub executable: std::path::PathBuf,
     pub root: std::path::PathBuf,
     pub driver: crate::build_runtime::CompilerDriver,
@@ -370,7 +370,7 @@ pub(crate) struct ManagedCompiler {
 }
 
 /// Select the descriptor by the actual immutable mount and invoked path.
-pub(crate) fn compiler_descriptor(
+pub fn compiler_descriptor(
     executable: &Path,
     mut admit: impl FnMut(&File) -> Result<Option<Proof>>,
 ) -> Result<Option<ManagedCompiler>> {

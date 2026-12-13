@@ -2840,6 +2840,10 @@ LLVM version: 6.0",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single integration fixture exercises one mounted generation and multiple compiler roles"
+    )]
     fn managed_compiler_descriptors_need_no_compiler_process() -> Result<()> {
         use crate::build_runtime::{CompilerDriver as D, InstallationMount, NativeStore, TreePath};
         use crate::server::shared::{
