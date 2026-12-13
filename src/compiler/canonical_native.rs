@@ -13,7 +13,7 @@ use crate::build_runtime::ContentId;
 use crate::util::CompilerKeyHasher;
 use std::borrow::Cow;
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 mod execution;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
