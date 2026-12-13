@@ -13,3 +13,5 @@ they cannot survive a restart or protocol transition. Rollback likewise
 requires a coordinated fleet transition. Persistent CAS and result
 catalog data and action identities are unchanged; no storage migration
 is necessary.
+
+Schema-change: bc73dabb39e35398ef80537d005af643c212e5eba62332b52133535485028b44
