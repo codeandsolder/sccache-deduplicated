@@ -663,6 +663,7 @@ fn trace_reclamation(report: &SpaceReport, started: u64) {
             && report.compacted_retention_roots == 0
             && report.collected_blobs == 0
             && report.collection_failures == 0
+            && !report.eviction_regret_changed
             && report.timing.total < std::time::Duration::from_millis(100))
     {
         return;
@@ -717,6 +718,138 @@ fn trace_reclamation(report: &SpaceReport, started: u64) {
             report.target_satisfied.to_string(),
         ),
     ];
+    let demand = report.collected_demand_allocated_bytes;
+    span.attributes.extend([
+        (
+            "sccache.collected_input_demand_allocated_bytes",
+            demand.input.to_string(),
+        ),
+        (
+            "sccache.collected_delivery_demand_allocated_bytes",
+            demand.delivery.to_string(),
+        ),
+        (
+            "sccache.collected_observed_demand_allocated_bytes",
+            demand.either.to_string(),
+        ),
+        (
+            "sccache.collected_current_generation_demand_allocated_bytes",
+            demand.current_generation.to_string(),
+        ),
+    ]);
+    let regret = report.eviction_regret;
+    span.attributes.extend([
+        (
+            "sccache.regret_tracking_since_ms",
+            regret.tracking_since_ms.to_string(),
+        ),
+        (
+            "sccache.regret_collected_blobs",
+            regret.collected_blobs.to_string(),
+        ),
+        (
+            "sccache.regret_collected_allocated_bytes",
+            regret.collected_allocated_bytes.to_string(),
+        ),
+        (
+            "sccache.regret_collected_unknown_allocation",
+            regret.collected_unknown_allocation.to_string(),
+        ),
+        (
+            "sccache.regret_recovered_collections",
+            regret.recovered_collections.to_string(),
+        ),
+        ("sccache.regret_admissions", regret.admissions.to_string()),
+        (
+            "sccache.regret_admissions_without_witness",
+            regret.admissions_without_witness.to_string(),
+        ),
+        (
+            "sccache.regret_readmitted_blobs",
+            regret.readmitted_blobs.to_string(),
+        ),
+        (
+            "sccache.regret_readmitted_logical_bytes",
+            regret.readmitted_logical_bytes.to_string(),
+        ),
+        (
+            "sccache.regret_readmitted_prior_allocated_bytes",
+            regret.readmitted_prior_allocated_bytes.to_string(),
+        ),
+        (
+            "sccache.regret_readmitted_unknown_prior_allocation",
+            regret.readmitted_unknown_prior_allocation.to_string(),
+        ),
+        (
+            "sccache.regret_readmitted_input_blobs",
+            regret.readmitted_input_blobs.to_string(),
+        ),
+        (
+            "sccache.regret_readmitted_input_logical_bytes",
+            regret.readmitted_input_logical_bytes.to_string(),
+        ),
+        (
+            "sccache.regret_readmitted_delivery_blobs",
+            regret.readmitted_delivery_blobs.to_string(),
+        ),
+        (
+            "sccache.regret_readmitted_delivery_logical_bytes",
+            regret.readmitted_delivery_logical_bytes.to_string(),
+        ),
+        (
+            "sccache.regret_readmitted_observed_blobs",
+            regret.readmitted_observed_blobs.to_string(),
+        ),
+        (
+            "sccache.regret_readmitted_observed_logical_bytes",
+            regret.readmitted_observed_logical_bytes.to_string(),
+        ),
+        (
+            "sccache.regret_readmitted_successful_execution_blobs",
+            regret.readmitted_successful_execution_blobs.to_string(),
+        ),
+        (
+            "sccache.regret_readmitted_successful_execution_logical_bytes",
+            regret
+                .readmitted_successful_execution_logical_bytes
+                .to_string(),
+        ),
+        (
+            "sccache.regret_expired_witnesses",
+            regret.expired_witnesses.to_string(),
+        ),
+        (
+            "sccache.regret_capacity_discarded_witnesses",
+            regret.capacity_discarded_witnesses.to_string(),
+        ),
+        (
+            "sccache.regret_retained_witnesses",
+            regret.retained_witnesses.to_string(),
+        ),
+        (
+            "sccache.regret_witness_payload_bytes",
+            regret.witness_payload_bytes.to_string(),
+        ),
+        (
+            "sccache.regret_collected_input_demand_allocated_bytes",
+            regret.collected_demand_allocated_bytes.input.to_string(),
+        ),
+        (
+            "sccache.regret_collected_delivery_demand_allocated_bytes",
+            regret.collected_demand_allocated_bytes.delivery.to_string(),
+        ),
+        (
+            "sccache.regret_collected_observed_demand_allocated_bytes",
+            regret.collected_demand_allocated_bytes.either.to_string(),
+        ),
+        (
+            "sccache.regret_collected_current_generation_demand_allocated_bytes",
+            regret
+                .collected_demand_allocated_bytes
+                .current_generation
+                .to_string(),
+        ),
+    ]);
     let timing = report.timing;
     span.attributes.extend(
         [

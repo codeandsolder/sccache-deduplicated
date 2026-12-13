@@ -97,6 +97,27 @@ impl NativeStore {
         &self,
         trees: impl IntoIterator<Item = &'a TreeLease>,
     ) -> Result<()> {
+        self.observe_input_closure(trees, |pins, id, observed, generation| {
+            pins.touch_blob(id, super::space::DemandKind::Input, observed, generation);
+        })
+    }
+
+    /// Observe successful compilation while the input closure is still leased.
+    /// Witness updates are deferred to the normal usage checkpoint or collection.
+    /// # Errors
+    /// Returns an error for a foreign input lease or poisoned usage lock.
+    pub fn record_successful_input_demand<'a>(
+        &self,
+        trees: impl IntoIterator<Item = &'a TreeLease>,
+    ) -> Result<()> {
+        self.observe_input_closure(trees, super::Pins::touch_successful_input)
+    }
+
+    fn observe_input_closure<'a>(
+        &self,
+        trees: impl IntoIterator<Item = &'a TreeLease>,
+        observe: impl Fn(&mut super::Pins, ContentId, u64, u64),
+    ) -> Result<()> {
         let mut ids = std::collections::BTreeSet::new();
         for tree in trees {
             ensure!(tree.belongs_to(self), "foreign input demand lease");
@@ -107,14 +128,8 @@ impl NativeStore {
         while ids.peek().is_some() {
             let mut pins = self.inner.lock_pins()?;
             for id in ids.by_ref().take(256) {
-                // The supplied tree or its constituent leases keep the
-                // content live throughout this observation and checkpoint.
-                pins.touch_blob(
-                    id,
-                    super::space::DemandKind::Input,
-                    observed,
-                    self.inner.demand_generation,
-                );
+                // The input closure remains leased for the whole observation.
+                observe(&mut pins, id, observed, self.inner.demand_generation);
             }
         }
         Ok(())
@@ -519,6 +534,7 @@ mod demand_tests {
             Eviction::Removed { .. }
         ));
         assert_eq!(store.collect_garbage(16)?.blobs, 0);
+        assert_eq!(store.eviction_regret()?.collected_blobs, 0);
         // Pending but pinned content can still be attached without transfer,
         // and must retain the observation until its physical collection.
         let fingerprint = ActionFingerprint {
@@ -534,12 +550,27 @@ mod demand_tests {
             .publish(&fingerprint, &manifest, vec![], ActionMode::Reuse)?
             .action;
         drop(pins);
+        assert_eq!(store.eviction_regret()?.readmitted_blobs, 0);
+        assert_eq!(store.eviction_regret()?.admissions, 1);
         assert_eq!(store.cache_distribution()?.input_demand.in_epoch.touches, 1);
         store.evict(action)?;
-        assert_eq!(store.collect_garbage(16)?.blobs, 1);
+        let gc = store.collect_garbage(16)?;
+        assert_eq!(gc.blobs, 1);
+        assert_eq!(gc.demand_allocated_bytes.input, gc.allocated_bytes);
+        assert_eq!(gc.demand_allocated_bytes.either, gc.allocated_bytes);
+        assert_eq!(
+            gc.demand_allocated_bytes.current_generation,
+            gc.allocated_bytes
+        );
+        assert_eq!(gc.demand_allocated_bytes.delivery, 0);
         let stage = store.stage(&b"foreground demand"[..])?;
         store.publish_tree(&NativeStore::blob_retention_manifest(blob)?, vec![stage])?;
         assert_eq!(store.cache_distribution()?.input_demand.in_epoch.objects, 0);
+        let regret = store.eviction_regret()?;
+        assert_eq!(regret.readmitted_blobs, 1);
+        assert_eq!(regret.readmitted_logical_bytes, blob.size);
+        assert_eq!(regret.readmitted_input_blobs, 0);
+        assert_eq!(regret.readmitted_successful_execution_blobs, 0);
         store.checkpoint_usage()?;
         drop(store);
         assert_eq!(
@@ -605,6 +636,103 @@ mod demand_tests {
         assert_eq!(
             store.cache_distribution()?.delivery_demand.in_epoch.objects,
             0
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod regret_tests {
+    use super::*;
+
+    #[test]
+    fn regret_recovers_pending_collection_and_counts_each_readmitted_lifetime_once() -> Result<()> {
+        let directory = crate::store::immediate_allocation_tempdir()?;
+        let root = directory.path();
+        let bytes = b"regret after recovered collection";
+        let store = NativeStore::open(root)?;
+        let staged = store.stage(&bytes[..])?;
+        let blob = staged.reference();
+        let manifest = NativeStore::blob_retention_manifest(blob)?;
+        let tree = store.publish_tree(&manifest, vec![staged])?;
+        let lease = store.lookup_tree(tree)?.context("missing tree")?;
+        store.record_input_demand([&lease])?;
+        assert!(store.open_delivery_physical(blob)?.is_some());
+        drop(lease);
+        assert!(matches!(
+            store.evict_tree(tree)?,
+            crate::Eviction::Removed { .. }
+        ));
+        let allocation = store.stats()?.pending_gc_allocated_bytes;
+        store.checkpoint_usage()?;
+        drop(store);
+        let store = NativeStore::open(root)?;
+        let recovered = store.eviction_regret()?;
+        assert_eq!(recovered.recovered_collections, 1);
+        assert_eq!(recovered.collected_blobs, 1);
+        assert_eq!(recovered.collected_allocated_bytes, allocation);
+        assert_eq!(recovered.collected_demand_allocated_bytes.input, allocation);
+        assert_eq!(
+            recovered.collected_demand_allocated_bytes.delivery,
+            allocation
+        );
+        assert_eq!(
+            recovered.collected_demand_allocated_bytes.either,
+            allocation
+        );
+        assert_eq!(
+            recovered
+                .collected_demand_allocated_bytes
+                .current_generation,
+            allocation
+        );
+        assert_eq!(store.stats()?.pending_gc_blobs, 0);
+        let staged = store.stage(&bytes[..])?;
+        assert_eq!(store.publish_tree(&manifest, vec![staged])?, tree);
+        let published = store.eviction_regret()?;
+        assert_eq!(published.readmitted_blobs, 1);
+        assert_eq!(published.readmitted_observed_blobs, 0);
+        assert_eq!(published.readmitted_prior_allocated_bytes, allocation);
+        assert!(store.open_delivery_physical(blob)?.is_some());
+        store.checkpoint_usage()?;
+        let delivery = store.eviction_regret()?;
+        assert_eq!(delivery.readmitted_delivery_blobs, 1);
+        assert_eq!(delivery.readmitted_observed_blobs, 1);
+        assert_eq!(delivery.readmitted_input_blobs, 0);
+        assert_eq!(delivery.readmitted_successful_execution_blobs, 0);
+        drop(store);
+
+        let store = NativeStore::open(root)?;
+        assert_eq!(store.eviction_regret()?, delivery);
+        let lease = store
+            .lookup_tree(tree)?
+            .context("missing readmitted tree")?;
+        store.record_input_demand([&lease])?;
+        store.record_successful_input_demand([&lease])?;
+        store.record_successful_input_demand([&lease])?;
+        assert!(store.open_delivery_physical(blob)?.is_some());
+        drop(lease);
+        // No explicit checkpoint: collection must commit the outstanding
+        // observations before retiring them with this residency.
+        store.evict_tree(tree)?;
+        let gc = store.collect_garbage(16)?;
+        assert_eq!(gc.blobs, 1);
+        let reused = store.eviction_regret()?;
+        assert_eq!(reused.collected_blobs, 2);
+        assert_eq!(reused.readmitted_blobs, 1);
+        assert_eq!(reused.readmitted_observed_blobs, 1);
+        assert_eq!(reused.readmitted_input_blobs, 1);
+        assert_eq!(reused.readmitted_delivery_blobs, 1);
+        assert_eq!(reused.readmitted_successful_execution_blobs, 1);
+        assert_eq!(reused.retained_witnesses, 1);
+        let staged = store.stage(&bytes[..])?;
+        store.publish_tree(&manifest, vec![staged])?;
+        assert_eq!(store.eviction_regret()?.readmitted_blobs, 2);
+        assert_eq!(
+            store
+                .eviction_regret()?
+                .readmitted_successful_execution_blobs,
+            1
         );
         Ok(())
     }

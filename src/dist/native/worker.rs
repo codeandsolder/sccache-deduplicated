@@ -1134,6 +1134,13 @@ fn compile(
     let duration = started.elapsed();
     if captured.successful_result().is_some() {
         delivery.transport.observe_execution(duration);
+        if link.is_none()
+            && let Err(error) = context
+                .store
+                .record_successful_input_demand(inputs.iter().map(Arc::as_ref))
+        {
+            log::warn!("could not observe successful CAS execution demand: {error:#}");
+        }
     }
     Ok(MeasuredExecution {
         link,

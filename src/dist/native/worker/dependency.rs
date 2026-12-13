@@ -267,6 +267,18 @@ impl<'a> DependencyExecution<'a> {
         execution.run_extended(&command, &self.root, &self.leases, checkpoint)
     }
 
+    // Only the final accepted dependency closure represents successful execution.
+    fn observe_successful_inputs(&self, captured: &CapturedExecution) {
+        if captured.successful_result().is_some()
+            && let Err(error) = self
+                .context
+                .store
+                .record_successful_input_demand(self.leases.iter().map(Arc::as_ref))
+        {
+            log::warn!("could not observe successful dependency execution demand: {error:#}");
+        }
+    }
+
     fn complete(
         self,
         evidence: Option<crate::build_runtime::ContentId>,
@@ -298,6 +310,7 @@ impl<'a> DependencyExecution<'a> {
                     .as_ref()
                     .context("missing linker continuation")?;
                 let captured = self.link_only(config, observer)?;
+                self.observe_successful_inputs(&captured);
                 Ok((captured, self.complete(None)?))
             }
             RuntimeDependencies::Verified { .. } => {
@@ -383,6 +396,7 @@ impl<'a> DependencyExecution<'a> {
             let (captured, evidence) =
                 self.observed_attempt(&spec, authorized, &mut phase, early)?;
             if let Some(mut captured) = captured {
+                self.observe_successful_inputs(&captured);
                 let completed =
                     self.complete(Some(evidence.context("missing runtime approval")?))?;
                 captured.qualify_incremental(&completed.1)?;

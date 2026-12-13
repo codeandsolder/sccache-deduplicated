@@ -142,11 +142,16 @@ pub(super) fn result_has_pinned_alias(
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct UsageRecord {
     hits: u64,
-    last_used_ms: u64,
+    pub(super) last_used_ms: u64,
     // Root counters retain their existing two-field representation. Blob
     // demand stores the activation generation explicitly in its own table.
     #[serde(skip)]
     pub(super) demand_generation: u64,
+    // Success is checkpointed into the bounded witness, not a second unbounded history.
+    #[serde(skip)]
+    pub(super) successful_at_ms: Option<u64>,
+    #[serde(skip)]
+    pub(super) first_observed_at_ms: Option<u64>,
 }
 
 pub(super) fn now_ms() -> u64 {
@@ -177,6 +182,7 @@ struct SpaceDemand {
 pub(super) struct SpaceState {
     charges: SpaceCharges,
     waiting: SpaceDemand,
+    last_regret: Option<super::EvictionRegret>,
 }
 
 #[derive(Default)]
@@ -273,6 +279,10 @@ pub struct SpaceReport {
     pub collected_blobs: u64,
     pub collected_logical_bytes: u64,
     pub collected_allocated_bytes: u64,
+    pub collected_demand_allocated_bytes: ReclamationDemand,
+    /// Durable cumulative witness counters; not a free-space measurement.
+    pub eviction_regret: super::EvictionRegret,
+    pub eviction_regret_changed: bool,
     pub collection_failures: u64,
     /// Both physical free space and resident-budget admission are satisfied.
     pub minimum_satisfied: bool,
@@ -566,6 +576,7 @@ impl NativeStore {
             return Ok(None);
         };
         self.checkpoint_usage_if_due()?;
+        self.expire_eviction_witnesses()?;
         let incoming = {
             let mut state = self
                 .inner
@@ -598,6 +609,16 @@ impl NativeStore {
             report.compacted_retention_roots = timed(&mut report.timing.compaction, || {
                 self.compact_retention(policy.max_evictions_per_pass)
             })?;
+        }
+        report.eviction_regret = self.eviction_regret()?;
+        {
+            let mut state = self
+                .inner
+                .space
+                .lock()
+                .map_err(|_| anyhow!("native space lock poisoned"))?;
+            report.eviction_regret_changed = state.last_regret != Some(report.eviction_regret);
+            state.last_regret = Some(report.eviction_regret);
         }
         report.timing.total = started.elapsed();
         Ok(Some(report))
@@ -695,6 +716,9 @@ impl NativeStore {
             collected_blobs: collected.blobs,
             collected_logical_bytes: collected.logical_bytes,
             collected_allocated_bytes: collected.allocated_bytes,
+            collected_demand_allocated_bytes: collected.demand_allocated_bytes,
+            eviction_regret: super::EvictionRegret::default(),
+            eviction_regret_changed: false,
             collection_failures: u64::try_from(collected.failed.len())?,
             minimum_satisfied: net_available >= policy.min_available_bytes
                 && projected_resident <= policy.resident_limit(),
@@ -835,6 +859,26 @@ impl super::Pins {
         }
     }
 
+    pub(super) fn demand_observations(&self, id: ContentId) -> [Option<UsageRecord>; 2] {
+        DemandKind::ALL.map(|kind| self.usage.get(&UsageRoot::Blob(id, kind)).copied())
+    }
+
+    pub(super) fn touch_successful_input(&mut self, id: ContentId, observed: u64, generation: u64) {
+        let root = UsageRoot::Blob(id, DemandKind::Input);
+        if self
+            .usage
+            .get(&root)
+            .is_none_or(|record| record.demand_generation != generation)
+        {
+            self.touch_blob(id, DemandKind::Input, observed, generation);
+        }
+        let record = self.usage.entry(root).or_default();
+        if record.successful_at_ms.is_none() {
+            record.successful_at_ms = Some(observed);
+            self.dirty_usage.insert(root);
+        }
+    }
+
     pub(super) fn touch_blob(
         &mut self,
         id: ContentId,
@@ -844,7 +888,9 @@ impl super::Pins {
     ) {
         let root = UsageRoot::Blob(id, kind);
         self.touch_at(root, observed);
-        self.usage.entry(root).or_default().demand_generation = generation;
+        let record = self.usage.entry(root).or_default();
+        record.demand_generation = generation;
+        record.first_observed_at_ms.get_or_insert(observed);
     }
 }
 
