@@ -7153,20 +7153,42 @@ fn verify_kbuild_sibling_link_roots(fixture: &DirectCompilerFixture<'_>) -> Resu
 /// Exercise both the staged and live linker, and restore every file from
 /// the same verified action after deletion.
 fn native_rust_linker_companion_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    fs::write(
+        fixture.cwd.join("aux.c"),
+        b"int aux_value(void) { return 42; }",
+    )?;
+    fixture.run(
+        Path::new("/usr/bin/clang"),
+        &["-c", "aux.c", "-o", "aux.o"],
+        None,
+    )?;
+    ensure!(
+        Command::new("ar")
+            .current_dir(fixture.cwd)
+            .args(["rcU", "libaux_fixture.a", "aux.o"])
+            .status()?
+            .success(),
+        "create noncanonical fixture archive"
+    );
+    let archive_bytes = fs::read(fixture.cwd.join("libaux_fixture.a"))?;
     for (mode, bootstrap) in [("split", "1"), ("whole", "-1")] {
         let cwd = fixture.cwd.join(mode);
         fs::create_dir_all(cwd.join("outputs"))?;
         fs::create_dir_all(cwd.join("companions"))?;
         fs::write(cwd.join("companions/unrelated"), b"keep this file")?;
+        fs::write(cwd.join("libaux_fixture.a"), &archive_bytes)?;
         fs::write(
             cwd.join("main.rs"),
-            b"fn main() { println!(\"linker companion\"); }",
+            br#"unsafe extern "C" { fn aux_value() -> i32; }
+fn main() { println!("linker companion {}", unsafe { aux_value() }); }"#,
         )?;
         let args = [
             "--edition=2024",
             "--crate-name=aux_test",
             "--emit=link",
             "-Copt-level=2",
+            "-Lnative=.",
+            "-lstatic=aux_fixture",
             "-Clinker=/usr/bin/clang",
             "-Clink-arg=-fuse-ld=lld",
             "-Clink-arg=-Wl,-Map=companions/program.map",
@@ -7182,7 +7204,9 @@ fn native_rust_linker_companion_contract(fixture: &DirectCompilerFixture<'_>) ->
             })
         };
         let result = run()?;
-        let (key, origin) = action_report(&result)?;
+        let reports = action_reports(&result)?;
+        assert_eq!(reports.len() > 1, mode == "split", "{mode}");
+        let (key, origin) = reports.last().context("missing link report")?;
         assert_eq!(origin, "worker", "{mode}");
         let names = [
             "outputs/program",
@@ -7200,22 +7224,38 @@ fn native_rust_linker_companion_contract(fixture: &DirectCompilerFixture<'_>) ->
                 .windows(b"main".len())
                 .any(|bytes| bytes == b"main")
         );
-        assert!(
-            originals[2]
-                .windows(b"ustar".len())
-                .any(|bytes| bytes == b"ustar")
+        let mut reproducer = tar::Archive::new(originals[2].as_slice());
+        let mut reproduced_archive = None;
+        for entry in reproducer.entries()? {
+            let mut entry = entry?;
+            if entry
+                .path()?
+                .file_name()
+                .is_some_and(|name| name == "libaux_fixture.a")
+            {
+                let mut bytes = Vec::new();
+                std::io::Read::read_to_end(&mut entry, &mut bytes)?;
+                assert!(reproduced_archive.replace(bytes).is_none());
+            }
+        }
+        assert_eq!(
+            reproduced_archive.as_deref(),
+            Some(archive_bytes.as_slice()),
+            "{mode}: reproducer must preserve original archive serialization"
         );
         assert!(originals[3].starts_with(b"reference"));
         let executed = Command::new(cwd.join("outputs/program")).output()?;
         assert!(executed.status.success());
-        assert_eq!(executed.stdout, b"linker companion\n");
+        assert_eq!(executed.stdout, b"linker companion 42\n");
         for name in names {
             fs::remove_file(cwd.join(name))?;
         }
         let before = fixture.service.stats()?;
         let result = run()?;
-        let (restored, origin) = action_report(&result)?;
+        let replay = action_reports(&result)?;
+        let (restored, origin) = replay.last().context("missing replay report")?;
         assert_eq!((restored, origin.as_str()), (key, "hit"), "{mode}");
+        assert!(replay.iter().all(|(_, origin)| origin == "hit"), "{mode}");
         for (name, expected) in names.into_iter().zip(originals) {
             assert_eq!(fs::read(cwd.join(name))?, expected, "{mode}: {name}");
         }
