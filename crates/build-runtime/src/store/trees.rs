@@ -497,7 +497,7 @@ impl NativeStore {
     ) -> Result<Option<TreeLease>> {
         let pins = self.inner.lock_pins()?;
         let read = self.inner.db.begin_read()?;
-        self.lookup_tree_record_in(tree.id(), &read, pins, |encoded, pins| {
+        Self::lookup_tree_record_in(tree.id(), &read, pins, |encoded, pins| {
             self.lease_verified_tree_record(tree, encoded, pins)
         })
     }
@@ -536,13 +536,12 @@ impl NativeStore {
         read: &ReadTransaction,
         pins: MutexGuard<'_, Pins>,
     ) -> Result<Option<TreeLease>> {
-        self.lookup_tree_record_in(id, read, pins, |encoded, pins| {
+        Self::lookup_tree_record_in(id, read, pins, |encoded, pins| {
             self.lease_indexed_tree_record(id, encoded, pins)
         })
     }
 
     fn lookup_tree_record_in(
-        &self,
         id: TreeId,
         read: &ReadTransaction,
         pins: MutexGuard<'_, Pins>,
