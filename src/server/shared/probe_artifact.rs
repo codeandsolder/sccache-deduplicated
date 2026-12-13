@@ -53,16 +53,17 @@ pub struct Artifact {
 
 impl Artifact {
     pub fn decode<T: serde::de::DeserializeOwned>(self) -> Result<T> {
-        let mut reader =
-            BlobReader::open(self.file, BlobEncoding::try_from(self.reference.encoding)?)?;
+        let reader = BlobReader::open(self.file, BlobEncoding::try_from(self.reference.encoding)?)?;
         ensure!(
             self.reference.blob.size <= LIMIT,
             "oversized compiler observation"
         );
-        // Verify the exact logical bytes before interpreting the record.
-        crate::build_runtime::copy_verified(&mut reader, self.reference.blob, std::io::sink())?;
-        reader.rewind()?;
-        Ok(sccache_binary_codec::encoding().decode_from(reader, self.reference.blob.size)?)
+        // Interpret bounded bytes while hashing them, but release no decoded
+        // observation until the entire exact logical identity is verified.
+        self.reference.blob.verify_size(reader.len())?;
+        crate::build_runtime::read_verified(reader, self.reference.blob, |reader| {
+            Ok(sccache_binary_codec::encoding().decode_from(reader, self.reference.blob.size)?)
+        })
     }
 }
 

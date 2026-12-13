@@ -280,15 +280,7 @@ impl ProbeWitness {
         !self.volatile
     }
 
-    #[track_caller]
     pub(super) fn invalidate(&mut self) {
-        #[cfg(test)]
-        if !self.volatile {
-            eprintln!(
-                "probe witness invalidated at {}",
-                std::panic::Location::caller()
-            );
-        }
         self.volatile = true;
         self.paths.clear();
     }
