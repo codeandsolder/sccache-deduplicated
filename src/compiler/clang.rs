@@ -1837,21 +1837,27 @@ mod test {
         );
     }
 
-    // The path part is hashed, while the complete argument remains part of the
-    // compiler command. Named and unnamed modules share these invariants.
-    fn assert_module_file_path(flag: &str, expected_path: &str) {
+    // Eager unnamed module files and lazy named mappings retain their
+    // separate dependency contracts, without losing the complete option.
+    fn assert_module_file_path(flag: &str, expected_path: &str, named: bool) {
         let parsed = parses!("-c", "foo.cpp", "-o", "foo.o", flag);
         assert_eq!(Some("foo.cpp"), parsed.input.to_str());
         assert_eq!(ovec![flag], parsed.common_args);
+        let (actual, other) = if named {
+            (parsed.named_module_files, parsed.extra_hash_files)
+        } else {
+            (parsed.extra_hash_files, parsed.named_module_files)
+        };
         assert_eq!(
             vec![std::env::current_dir().unwrap().join(expected_path)],
-            parsed.extra_hash_files
+            actual
         );
+        assert!(other.is_empty());
     }
 
     #[test]
     fn test_parse_arguments_cxx20_module_fmodule_file() {
-        assert_module_file_path("-fmodule-file=mymodule.pcm", "mymodule.pcm");
+        assert_module_file_path("-fmodule-file=mymodule.pcm", "mymodule.pcm", false);
     }
 
     #[test]
@@ -1859,6 +1865,7 @@ mod test {
         assert_module_file_path(
             "-fmodule-file=mymodule=path/to/mymodule.pcm",
             "path/to/mymodule.pcm",
+            true,
         );
     }
 
@@ -1867,6 +1874,7 @@ mod test {
         assert_module_file_path(
             "-fmodule-file=mymodule=path/mod=foo.pcm",
             "path/mod=foo.pcm",
+            true,
         );
     }
 
@@ -1897,7 +1905,8 @@ mod test {
             let CompilerArguments::Ok(parsed) = parsed else {
                 panic!("failed to parse non-Unicode module file argument: {parsed:?}");
             };
-            assert_eq!(parsed.extra_hash_files, vec![cwd.join(&raw_path)]);
+            assert_eq!(parsed.named_module_files, vec![cwd.join(&raw_path)]);
+            assert!(parsed.extra_hash_files.is_empty());
         }
     }
 
@@ -1998,8 +2007,9 @@ mod test {
                 std::env::current_dir().unwrap().join("mymodule.pcm"),
                 std::env::current_dir().unwrap().join("other.pcm"),
             ],
-            a.extra_hash_files
+            a.named_module_files
         );
+        assert!(a.extra_hash_files.is_empty());
     }
 
     #[test]

@@ -551,6 +551,17 @@ pub(super) fn clang_module_file_path(cwd: &Path, value: &OsStr) -> PathBuf {
     cwd.join(clang_module_file_parts(value).1)
 }
 
+fn record_clang_module_input(
+    cwd: &Path,
+    value: &OsStr,
+    eager: &mut Vec<PathBuf>,
+    named: &mut Vec<PathBuf>,
+) {
+    let (name, path) = clang_module_file_parts(value);
+    let inputs = if name.is_empty() { eager } else { named };
+    inputs.push(cwd.join(path));
+}
+
 /// Retain the optional module-name prefix separately from the filesystem
 /// operand. The path may itself contain additional '=' bytes.
 pub(super) fn clang_module_file_parts(value: &OsStr) -> (&OsStr, &OsStr) {
@@ -611,6 +622,7 @@ where
     let mut preprocessor_args = vec![];
     let mut dependency_args = vec![];
     let mut extra_hash_files = vec![];
+    let mut named_module_files = Vec::new();
     let mut compilation = false;
     let mut multiple_input = false;
     let mut multiple_input_files = Vec::new();
@@ -815,7 +827,7 @@ where
                 &mut common_args
             }
             Some(ExtraHashFileClangModuleFile(val)) => {
-                extra_hash_files.push(clang_module_file_path(cwd, val));
+                record_clang_module_input(cwd, val, &mut extra_hash_files, &mut named_module_files);
                 &mut common_args
             }
             Some(
@@ -894,7 +906,7 @@ where
                 &mut common_args
             }
             Some(ExtraHashFileClangModuleFile(val)) => {
-                extra_hash_files.push(clang_module_file_path(cwd, val));
+                record_clang_module_input(cwd, val, &mut extra_hash_files, &mut named_module_files);
                 &mut common_args
             }
             Some(
@@ -1041,6 +1053,7 @@ where
         unhashed_args,
         extra_dist_files: vec![],
         extra_hash_files,
+        named_module_files,
         uses_external_assembler: !integrated_assembler,
         msvc_show_includes: false,
         msvc_explicit_language: false,

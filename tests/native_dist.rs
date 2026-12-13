@@ -7378,29 +7378,31 @@ fn native_wrapped_clang_module_output(fixture: &DirectCompilerFixture<'_>) -> Re
     for (path, expected) in artifacts.iter().zip(&bytes) {
         assert_eq!(&fs::read(path)?, expected);
     }
-    let consume = |expected| -> Result<()> {
+    let consume = |expected| -> Result<Vec<(String, String)>> {
+        let mut reports = Vec::new();
         for consumer in [compiler, driver.as_path()] {
-            fixture.run(
+            reports.push(action_report(&fixture.run(
                 consumer,
                 &[
                     "-std=c++20",
                     "-O2",
                     "-Werror",
                     "-fmodule-file=math=math.pcm",
+                    "-fmodule-file=unused=unused.pcm",
                     "-c",
                     "main.cpp",
                     "-o",
                     "main.o",
                 ],
                 None,
-            )?;
+            )?)?);
         }
         fixture.run(compiler, &["main.o", "math.o", "-o", "program"], None)?;
         assert_eq!(
             Command::new(cwd.join("program")).status()?.code(),
             Some(expected)
         );
-        Ok(())
+        Ok(reports)
     };
     consume(42)?;
     fs::write(cwd.join("value.h"), "#define VALUE 43\n")?;
@@ -7408,7 +7410,14 @@ fn native_wrapped_clang_module_output(fixture: &DirectCompilerFixture<'_>) -> Re
     consume(43)?;
     fs::remove_file(cwd.join("math.cppm"))?;
     fs::remove_file(cwd.join("value.h"))?;
-    consume(43)
+    let reports = consume(43)?;
+    // The unused named mapping is legal even when its destination does
+    // not exist. Its bytes cannot affect either actual AST reader.
+    fs::write(cwd.join("unused.pcm"), b"not a selected module")?;
+    for ((key, _), actual) in reports.into_iter().zip(consume(43)?) {
+        assert_eq!(actual, (key, "hit".into()));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]

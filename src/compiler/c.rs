@@ -116,6 +116,10 @@ pub struct ParsedArguments {
     pub extra_dist_files: Vec<PathBuf>,
     /// Extra files that need to have their contents hashed.
     pub extra_hash_files: Vec<PathBuf>,
+    /// Clang's named module mappings are lazy lookups, unlike eager
+    /// unnamed PCM imports. Native AST reader discovery selects the
+    /// actual files; other compilation modes retain explicit hashing.
+    pub named_module_files: Vec<PathBuf>,
     /// Whether the compiler runs a separate assembler to produce the object file.
     pub uses_external_assembler: bool,
     /// Whether or not the `-showIncludes` argument is passed on MSVC
@@ -151,6 +155,7 @@ impl ParsedArguments {
             unhashed_args: vec![],
             extra_dist_files: vec![],
             extra_hash_files: vec![],
+            named_module_files: vec![],
             uses_external_assembler: false,
             msvc_show_includes: false,
             msvc_explicit_language: false,
@@ -2127,6 +2132,20 @@ where
                 pool,
             )
             .await;
+        }
+        // A named mapping need not be opened or even exist. A native
+        // syntax-only AST reader observes which modules actually load;
+        // the worker's runtime observation covers later lazy loads.
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let observes_named_modules = native_identity
+            && self.compiler.kind() == CCompilerKind::Clang
+            && super::clang::explicit_ast_reader_query(&parsed_args);
+        #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+        let observes_named_modules = false;
+        if !observes_named_modules {
+            parsed_args
+                .extra_hash_files
+                .append(&mut parsed_args.named_module_files);
         }
         let key_args = parsed_args.clone();
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -6250,6 +6269,7 @@ mod test {
             unhashed_args: vec![],
             extra_dist_files: vec![],
             extra_hash_files: vec![],
+            named_module_files: vec![],
             uses_external_assembler: false,
             msvc_show_includes: false,
             msvc_explicit_language: false,

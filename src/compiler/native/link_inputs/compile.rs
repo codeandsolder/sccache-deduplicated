@@ -503,9 +503,6 @@ fn strip_arguments(
             Some(ArgData::ExtraHashFile(path)) => {
                 inputs.insert(cwd.join(path));
             }
-            Some(ArgData::ExtraHashFileClangModuleFile(value)) => {
-                inputs.insert(gcc::clang_module_file_path(cwd, value));
-            }
 
             _ => {}
         }
