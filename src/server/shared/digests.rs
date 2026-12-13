@@ -686,7 +686,6 @@ impl MemoTransport {
     pub(crate) fn installation(&self, root: &File) -> Result<Option<super::installations::Proof>> {
         use super::installations::{Generation, Manifest, Proof};
         use crate::build_runtime::{BlobEncoding, BlobReader, ReferenceBlobProvider};
-        use std::os::unix::fs::FileExt;
         let result = self
             .exchange(&ProbeRequest::InstallationRoot, |stream| {
                 send_descriptors(stream, &[root])?;
@@ -699,14 +698,7 @@ impl MemoTransport {
                     "installation root changed"
                 );
                 let file = receive_artifact_file(stream)?;
-                let size = file.metadata()?.len();
-                ensure!(
-                    size <= sccache_binary_codec::MAX_METADATA_BYTES,
-                    "oversized installation manifest"
-                );
-                let mut bytes = vec![0; usize::try_from(size)?];
-                file.read_exact_at(&mut bytes, 0)?;
-                let manifest: Manifest = sccache_binary_codec::encoding().decode(&bytes)?;
+                let manifest: Manifest = probe_artifact::decode_sealed(&file)?;
                 Ok(Some((generation, manifest)))
             })?
             .flatten();

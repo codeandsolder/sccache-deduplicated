@@ -289,7 +289,7 @@ impl ProbeStore {
         }
     }
 
-    pub(super) fn with_installations(
+    pub(crate) fn with_installations(
         mut self,
         installations: super::installations::Installations,
     ) -> Self {

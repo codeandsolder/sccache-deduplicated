@@ -274,7 +274,7 @@ impl RustToolchainPackager {
         scope: RustToolchainScope,
         alias: Option<&Path>,
         root: &crate::server::shared::installations::VerifiedRoot,
-        native: &NativePreparation,
+        mut prepare: impl FnMut(MappedTree) -> Result<PreparedTree>,
     ) -> Result<Vec<PreparedTree>> {
         let _memo = TraceInterval::new(IntervalKind::InstalledToolchainMemo);
         let mut common = ManagedLibrarySelection::new(self.base_builder(alias), root);
@@ -333,9 +333,9 @@ impl RustToolchainPackager {
                 }
             }
         }
-        let mut trees = vec![common.prepare(native)?];
+        let mut trees = vec![common.prepare(&mut prepare)?];
         if !target.files.is_empty() || target.special {
-            trees.push(target.prepare(native)?);
+            trees.push(target.prepare(&mut prepare)?);
             trees[0].validate_installation_overlap(&trees[1])?;
         }
         root.validate()?;
@@ -370,7 +370,7 @@ impl<'a> ManagedLibrarySelection<'a> {
         &self,
         path: &Path,
     ) -> Result<Vec<(PathBuf, crate::build_runtime::TreeEntry)>> {
-        use std::ops::Bound;
+        use std::{ops::Bound, os::unix::ffi::OsStrExt};
         let relative = path.strip_prefix(self.root.path())?;
         let mut prefix = relative.as_os_str().as_bytes().to_vec();
         prefix.push(b'/');
@@ -443,7 +443,10 @@ impl<'a> ManagedLibrarySelection<'a> {
         Ok(())
     }
 
-    fn prepare(self, native: &NativePreparation) -> Result<PreparedTree> {
+    fn prepare(
+        self,
+        prepare: &mut impl FnMut(MappedTree) -> Result<PreparedTree>,
+    ) -> Result<PreparedTree> {
         let placements = self
             .files
             .iter()
@@ -460,6 +463,6 @@ impl<'a> ManagedLibrarySelection<'a> {
                 "verified installed file escaped its generation"
             );
         }
-        native.prepare_toolchain_mapping(mapping)
+        prepare(mapping)
     }
 }

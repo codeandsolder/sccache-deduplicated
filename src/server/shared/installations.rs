@@ -69,7 +69,7 @@ impl Mounted {
 }
 
 #[derive(Default)]
-pub(super) struct Installations(BTreeMap<Generation, Arc<Mounted>>);
+pub(crate) struct Installations(BTreeMap<Generation, Arc<Mounted>>);
 
 impl Installations {
     pub(super) fn load(
@@ -115,26 +115,43 @@ impl Installations {
                 .keys()
                 .filter_map(|name| name.strip_prefix("rust-std-").map(str::to_owned))
                 .collect();
-            let blobs = tree.blobs()?;
-            let manifest = Manifest { tree, targets };
-            let encoded = super::probe_artifact::encode(&manifest)?;
-            let mount = InstallationMount::new(lease, &config.root)?;
-            let generation = identity(mount.root())?;
-            ensure!(
-                generations
-                    .insert(
-                        generation,
-                        Arc::new(Mounted {
-                            mount,
-                            manifest,
-                            encoded,
-                            blobs
-                        })
-                    )
-                    .is_none(),
-                "duplicate installation generation"
-            );
+            let mount = InstallationMount::new(lease, &config.root, true)?;
+            Self::insert(&mut generations, mount, targets)?;
         }
+        Ok(Self(generations))
+    }
+
+    fn insert(
+        generations: &mut BTreeMap<Generation, Arc<Mounted>>,
+        mount: InstallationMount,
+        targets: BTreeSet<String>,
+    ) -> Result<()> {
+        let tree = mount.lease().manifest().clone();
+        let blobs = tree.blobs()?;
+        let manifest = Manifest { tree, targets };
+        let encoded = super::probe_artifact::encode(&manifest)?;
+        let generation = identity(mount.root())?;
+        ensure!(
+            generations
+                .insert(
+                    generation,
+                    Arc::new(Mounted {
+                        mount,
+                        manifest,
+                        encoded,
+                        blobs
+                    })
+                )
+                .is_none(),
+            "duplicate installation generation"
+        );
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(mount: InstallationMount, targets: BTreeSet<String>) -> Result<Self> {
+        let mut generations = BTreeMap::new();
+        Self::insert(&mut generations, mount, targets)?;
         Ok(Self(generations))
     }
 

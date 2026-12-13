@@ -769,10 +769,12 @@ pub struct InstallationMount {
 impl InstallationMount {
     /// Mount a verified tree at an existing dedicated empty directory.
     /// The administrator is responsible for controlling the mountpoint ancestors.
+    /// Public mounts expose the normalized installation to authenticated callers;
+    /// owner-only mounts require no system-wide FUSE access configuration.
     ///
     /// # Errors
     /// Invalid mountpoint, unavailable FUSE or CAS content.
-    pub fn new(lease: TreeLease, root: &Path) -> Result<Self> {
+    pub fn new(lease: TreeLease, root: &Path, public: bool) -> Result<Self> {
         ensure!(
             root.is_absolute() && root.canonicalize()? == root,
             "installation mountpoint must be a canonical absolute path"
@@ -784,7 +786,9 @@ impl InstallationMount {
         let lease = Arc::new(lease);
         let filesystem = VirtualFs::new(Arc::clone(&lease), &mut || Ok(()))?;
         let mut config = Config::default();
-        config.acl = fuser::SessionACL::All;
+        if public {
+            config.acl = fuser::SessionACL::All;
+        }
         config.mount_options = vec![
             MountOption::RO,
             MountOption::DefaultPermissions,

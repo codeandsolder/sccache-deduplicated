@@ -7209,7 +7209,10 @@ impl RustToolchainPackager {
         if let Some(native) = native {
             let alias = self.installation_alias();
             if let Some(root) = self.verified_installation(native)? {
-                let installed = self.managed_libraries(scope, alias.as_deref(), &root, native)?;
+                let installed =
+                    self.managed_libraries(scope, alias.as_deref(), &root, |mapping| {
+                        native.prepare_toolchain_mapping(mapping)
+                    })?;
                 let runtime = self
                     .runtime_builder(scope, source_driver, alias.as_deref(), None)?
                     .into_native_toolchain_with(|file, mapping, destination| {

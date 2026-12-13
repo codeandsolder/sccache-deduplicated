@@ -548,3 +548,102 @@ fn installed_rust_tree_real_toolchain_benchmark() -> Result<()> {
     thread.join().expect("benchmark broker panicked")?;
     Ok(())
 }
+
+#[test]
+fn managed_generation_selects_exact_cas_libraries_and_rejects_unregistered_roots() -> Result<()> {
+    use crate::build_runtime::{InstallationMount, NativeStore};
+    use crate::server::shared::installations::{Installations, VerifiedRoot};
+    use std::io::Read as _;
+
+    let temp = tempfile::tempdir()?;
+    let fixture = Fixture::new(&temp.path().canonicalize()?)?;
+    // Exercise byte-prefix ordering, symlink resolution and shared inode
+    // identity across independently selected target/runtime layers.
+    fs::create_dir(fixture.sysroot.join("lib/rustlib/custom-extra"))?;
+    fs::write(
+        fixture.sysroot.join("lib/rustlib/custom-extra/value"),
+        b"extension-extra",
+    )?;
+    let mounted_root = temp.path().canonicalize()?.join("mounted");
+    fs::create_dir(&mounted_root)?;
+    let store = NativeStore::open(&temp.path().join("store"))?;
+    let lease = store.capture_tree(&fixture.sysroot)?;
+    let generation = lease.id();
+    let mount = InstallationMount::new(lease, &mounted_root, false)?;
+    let probes = Arc::new(
+        ProbeStore::with_store(Some(store.clone())).with_installations(Installations::fixture(
+            mount,
+            BTreeSet::from([HOST.into(), CROSS.into()]),
+        )?),
+    );
+    let (transport, broker) = test_transport(ContentId::of(b"installation-proof"), probes.clone())?;
+    assert!(
+        transport
+            .installation(&std::fs::File::open(&fixture.sysroot)?)?
+            .is_none()
+    );
+    let descriptor = std::fs::File::open(&mounted_root)?;
+    let proof = transport
+        .installation(&descriptor)?
+        .context("missing live mount proof")?;
+    let root = VerifiedRoot::new(mounted_root.clone(), descriptor, proof)?;
+    let mut previous_common = None;
+    for target in [HOST, CROSS] {
+        let packager =
+            fixture_rust_toolchain(&mounted_root, HOST, target, mounted_root.join("bin/rustc"));
+        let selected = packager.managed_libraries(
+            RustToolchainScope::Compiler,
+            None,
+            &root,
+            MappedTree::prepare,
+        )?;
+        assert_eq!(compose(&selected, false)?, *fresh(&packager)?.manifest());
+        assert_eq!(
+            compose(&selected, true)?,
+            compose(&[fresh(&packager)?], true)?
+        );
+        if let Some(previous) = previous_common {
+            assert_eq!(selected[0].id(), previous);
+            assert_eq!(selected.len(), 2);
+        } else {
+            assert_eq!(selected.len(), 1);
+            previous_common = Some(selected[0].id());
+        }
+        let blob = selected[0]
+            .referenced_blobs()
+            .find(|blob| blob.id == ContentId::of(b"aaaa"))
+            .context("missing installed file reference")?;
+        assert!(selected[0].open_local_source(blob.id).is_err());
+        let mut bytes = Vec::new();
+        selected[0].open_blob(blob.id)?.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, b"aaaa");
+        // External dependency selection still runs through ordinary discovery.
+        let runtime = packager
+            .runtime_builder(RustToolchainScope::Compiler, None, None, None)?
+            .into_native_toolchain_with(|file, mapping, destination| {
+                root.add_reference(file, mapping, destination)
+            })?
+            .mapping
+            .prepare()?;
+        for layer in &selected {
+            layer.validate_installation_overlap(&runtime)?;
+        }
+        let mut all = selected;
+        all.push(runtime);
+        let complete =
+            fixture_rust_toolchain(&mounted_root, HOST, target, mounted_root.join("bin/rustc"))
+                .package_builder(RustToolchainScope::Compiler, None)?
+                .into_native_toolchain()?
+                .mapping
+                .prepare()?;
+        assert_eq!(compose(&all, true)?, compose(&[complete], true)?);
+    }
+    assert!(fs::write(mounted_root.join("lib/illegal-write"), b"no").is_err());
+    // Drop the transport and its providers before joining the broker.
+    drop(root);
+    drop(transport);
+    broker.join().expect("installation broker panicked")?;
+    drop(probes);
+    assert!(store.lookup_tree(generation)?.is_some());
+    Ok(())
+}

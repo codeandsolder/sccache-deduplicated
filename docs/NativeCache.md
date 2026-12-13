@@ -2296,3 +2296,41 @@ The platform string must match the managed native configuration. No fallback
 daemon or local execution is attempted. Input snapshot preparation is part of
 the observed request, including failures before worker admission; it uses the
 ordinary preparation cancellation path and mapped input capture timing.
+
+### Live managed installation generations
+
+A read-only bind of an ordinary Rustup directory does not prove that the
+underlying files cannot be modified elsewhere. A unified node can instead
+expose an administrator-selected installation recipe directly from the
+worker's CAS:
+
+```toml
+[[dist.native_installation_mounts]]
+root = "/opt/sccache/toolchains/example"
+recipe = "/etc/sccache/installations/example.recipe"
+```
+
+The mountpoint must already exist, be empty, canonical, and have root-owned
+non-group/world-writable ancestors. The recipe is root-owned and contains
+normalized public component metadata. Import its exact component trees into
+the **local worker store** before starting the node (for example via
+`native-import-rust` while that store is offline). A remotely provisioned
+recipe alone does not ensure the local node owns every tree. Startup fails
+if a configured generation cannot be leased or mounted. The node retains
+the constituent CAS leases for the lifetime of the read-only FUSE mount;
+use a root with an explicit release identity rather than changing the
+contents behind a running mount. The installation must be visible to the
+compiler's mount namespace. Select its compiler by that root, e.g.
+`native-rust --toolchain-root /opt/sccache/toolchains/example ...`.
+
+The compiler obtains a proof only by transferring the actual root
+descriptor over the authenticated local memo channel. An unrelated FUSE
+root, an ordinary directory, or a root obscured by a nested mount is not
+admitted as this immutable generation. A sealed manifest supplies regular
+file identities without opening or hashing them. CAS blob access is
+restricted to the admitted generation on the same connection. Common host
+libraries and selected cross-target libraries are independent layers;
+explicit operands and runtime loader dependencies are discovered for the
+actual invocation. Symlinks and external targets retain ordinary resolver
+semantics. Custom and mutable installations use versioned inventory
+witnesses rather than this proof.

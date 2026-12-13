@@ -599,8 +599,8 @@ pub fn start_server(
     runtime: &Runtime,
 ) -> Result<()> {
     anyhow::ensure!(
-        config.dist.native.is_none(),
-        "native submission requires a unified node (--peer node)"
+        config.dist.native.is_none() && config.dist.native_installation_mounts.is_empty(),
+        "native submission and managed installations require a unified node (--peer node)"
     );
     info!("start_server: {addr}");
     crate::config::configure_cas_codec(config.dist.cas_codec.as_deref())?;
