@@ -16,9 +16,9 @@ use crate::{
     TreeId, TreeIngressTransport, TreeManifest, VerifiedOwnerManifest,
     wire::{
         ActionRequest, ArchiveSelection, ClientDeliveryObservation, DeliverySelection, InputDemand,
-        InputPoll, MAX_PACKAGE_OWNER_ASSOCIATIONS, MAX_PACKAGE_PINS, NativeAdmission, NativeStatus,
-        PackageDiscovery, Publisher, RecomputeConstraint, RecomputeQuote, RecomputeWitness,
-        ScheduleReply, Ticket, TreeDeliveryTarget, TreeRead, WorkerAllocation,
+        InputPoll, InputWatch, MAX_PACKAGE_OWNER_ASSOCIATIONS, MAX_PACKAGE_PINS, NativeAdmission,
+        NativeStatus, PackageDiscovery, Publisher, RecomputeConstraint, RecomputeQuote,
+        RecomputeWitness, ScheduleReply, Ticket, TreeDeliveryTarget, TreeRead, WorkerAllocation,
     },
 };
 
@@ -417,6 +417,7 @@ fn validate_archive_selections(
 type ClaimedOffer = Arc<tokio::sync::Mutex<Option<RemoteInputOffer>>>;
 
 enum InputSelection {
+    InitialStagingComplete,
     Dependency(Box<crate::wire::DependencyDemand>),
     Complete,
     Waiting,
@@ -2764,7 +2765,8 @@ impl NativeSessions {
         Ok(())
     }
 
-    fn select_input(&self, ticket: Ticket, sender: crate::PeerId) -> Result<InputSelection> {
+    fn select_input(&self, request: InputWatch, sender: crate::PeerId) -> Result<InputSelection> {
+        let ticket = request.ticket;
         let session = self.get(ticket)?;
         let mut state = Self::lock(&session)?;
         self.authorize_origin(&mut state, sender)?;
@@ -2774,6 +2776,9 @@ impl NativeSessions {
         let action = &**pending;
         if action.inputs_staged {
             if let Some(dependency) = &action.dependency {
+                if !request.initial_staging_seen {
+                    return Ok(InputSelection::InitialStagingComplete);
+                }
                 return Ok(dependency
                     .pending_demand()
                     .map_or(InputSelection::Waiting, |demand| {
@@ -2794,14 +2799,22 @@ impl NativeSessions {
     ///
     /// # Errors
     /// Invalid origin, expired action, or worker ingress failure.
-    pub async fn poll_input(&self, ticket: Ticket, sender: crate::PeerId) -> Result<InputPoll> {
+    pub async fn poll_input(
+        &self,
+        request: InputWatch,
+        sender: crate::PeerId,
+    ) -> Result<InputPoll> {
+        let ticket = request.ticket;
         let (demand, flight, offer) = {
             #[cfg(test)]
             let start = Instant::now();
-            let selected = self.select_input(ticket, sender)?;
+            let selected = self.select_input(request, sender)?;
             #[cfg(test)]
             self.backfills.record_selection(start.elapsed());
             match selected {
+                InputSelection::InitialStagingComplete => {
+                    return Ok(InputPoll::InitialStagingComplete);
+                }
                 InputSelection::Complete => return Ok(InputPoll::Complete),
                 InputSelection::Dependency(demand) => return Ok(InputPoll::Dependency(demand)),
                 InputSelection::Waiting => return Ok(InputPoll::Waiting),
@@ -2889,14 +2902,18 @@ impl NativeSessions {
     /// session closure cannot be lost between the state check and the wait.
     /// # Errors
     /// Invalid origin, expired action, or worker ingress failure.
-    pub async fn wait_input(&self, ticket: Ticket, sender: crate::PeerId) -> Result<InputPoll> {
-        let mut observer = self.input_observer(ticket)?;
+    pub async fn wait_input(
+        &self,
+        request: InputWatch,
+        sender: crate::PeerId,
+    ) -> Result<InputPoll> {
+        let mut observer = self.input_observer(request.ticket)?;
         loop {
-            let result = self.poll_input(ticket, sender).await?;
+            let result = self.poll_input(request, sender).await?;
             if !matches!(result, InputPoll::Waiting) {
                 return Ok(result);
             }
-            let deadline = self.input_deadline(ticket)?;
+            let deadline = self.input_deadline(request.ticket)?;
             #[cfg(test)]
             self.backfills.record_wait();
             tokio::select! {
