@@ -611,7 +611,9 @@ impl NativeCacheClient {
         address: Route,
         body: Option<&CompletedBody>,
         elapsed: Duration,
+        stats: Option<&mut PeerDownloadStats>,
     ) {
+        let started = Instant::now();
         if let Some(body) = body {
             self.routes.verified_download(
                 peer,
@@ -625,6 +627,9 @@ impl NativeCacheClient {
         // The real request established this path; sample other advertised
         // routes away from the critical path.
         self.prime_sources(plan);
+        if let Some(stats) = stats {
+            stats.route_bookkeeping += started.elapsed();
+        }
     }
 
     fn note_delivery_failure(&self, source: &BlobSource, address: Route, error: &anyhow::Error) {
@@ -740,17 +745,14 @@ impl NativeCacheClient {
                     match consumed {
                         Ok(value) => {
                             self.check_action()?;
-                            let started = Instant::now();
                             self.note_verified_delivery(
                                 plan,
                                 source.peer,
                                 address,
                                 completion.get(),
                                 elapsed,
+                                stats.as_deref_mut(),
                             );
-                            if let Some(stats) = stats.as_deref_mut() {
-                                stats.route_bookkeeping += started.elapsed();
-                            }
                             return Ok(Some(value));
                         }
                         Err(error) if error.is::<BlobDestinationError>() => return Err(error),
