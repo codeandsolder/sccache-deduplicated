@@ -21,19 +21,39 @@ use super::{
 
 pub(super) type Assignments = HashMap<JobId, AssignedNative>;
 
+// A reservation absent from the latest heartbeat remains live until a
+// terminal observation or explicit retirement. Every demand calculation
+// uses the same assignment snapshot and lifecycle boundary.
+fn active_assignments<'a>(
+    assigned: &'a Assignments,
+    placement: &'a NativePlacement,
+) -> impl Iterator<Item = (&'a AssignedNative, Option<&'a NativeJobProgress>)> {
+    assigned.iter().filter_map(|(id, job)| {
+        let progress = placement.queue.jobs.get(id);
+        progress
+            .is_none_or(|progress| progress.phase != NativeJobPhase::Terminal)
+            .then_some((job, progress))
+    })
+}
+
+pub(super) fn queued_input_trees<'a>(
+    assigned: &'a Assignments,
+    placement: &'a NativePlacement,
+) -> impl Iterator<Item = &'a NativeInputBlobs> {
+    sccache::dist::NativeInputClosure::distinct_trees(
+        active_assignments(assigned, placement).map(|(job, _)| &job.inputs),
+    )
+}
+
 /// A completed input closure is exact evidence, independently of the
 /// periodic Bloom inventory. The prediction never authorizes content.
 pub(super) fn confirmed_inputs(
     assigned: &Assignments,
     placement: &NativePlacement,
 ) -> HashSet<ContentId> {
-    let closures = placement
-        .queue
-        .jobs
-        .iter()
-        .filter(|(_, job)| job.phase != NativeJobPhase::Terminal && job.remaining_input_blobs == 0)
-        .filter_map(|(id, _)| assigned.get(id))
-        .map(|job| &job.inputs);
+    let closures = active_assignments(assigned, placement)
+        .filter(|(_, progress)| progress.is_some_and(|job| job.remaining_input_blobs == 0))
+        .map(|(job, _)| &job.inputs);
     sccache::dist::NativeInputClosure::distinct_trees(closures)
         .flat_map(|tree| tree.keys().copied())
         .collect()
@@ -69,6 +89,55 @@ impl<'a> WorkerResidency<'a> {
                 .as_ref()
                 .is_some_and(|filter| filter.may_contain(id))
     }
+
+    fn missing(&self, requested: &NativeInputBlobs) -> NativeInputBlobs {
+        requested
+            .iter()
+            .filter(|(id, size)| !self.contains(**id, **size))
+            .map(|(&id, &size)| (id, size))
+            .collect()
+    }
+}
+
+/// A cold request competes with the live queued content union. A wholly
+/// resident request requires no transfer and does not inherit that backlog.
+pub(super) fn missing_input_bytes(
+    assigned: &Assignments,
+    placement: &NativePlacement,
+    recent: &RecentResidency,
+    requested: &NativeInputBlobs,
+) -> u128 {
+    let residency = WorkerResidency::new(assigned, placement, recent);
+    let mut missing = residency.missing(requested);
+    if !missing.is_empty() {
+        for (&id, &size) in queued_input_trees(assigned, placement).flatten() {
+            if !residency.contains(id, size) {
+                missing.entry(id).or_insert(size);
+            }
+        }
+    }
+    missing.values().map(|&size| u128::from(size)).sum()
+}
+
+/// Marginal demand excludes content already requested by another live job,
+/// even if that content has not arrived yet.
+pub(super) fn additional_inputs(
+    assigned: &Assignments,
+    placement: &NativePlacement,
+    recent: &RecentResidency,
+    requested: &NativeInputBlobs,
+) -> NativeInputBlobs {
+    let residency = WorkerResidency::new(assigned, placement, recent);
+    let mut missing = residency.missing(requested);
+    if !missing.is_empty() {
+        for id in queued_input_trees(assigned, placement).flat_map(NativeInputBlobs::keys) {
+            missing.remove(id);
+            if missing.is_empty() {
+                break;
+            }
+        }
+    }
+    missing
 }
 
 struct Slots(BinaryHeap<Reverse<Duration>>);

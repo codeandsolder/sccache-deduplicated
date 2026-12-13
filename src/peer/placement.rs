@@ -25,46 +25,6 @@ use sccache::{
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-/// Exact missing content union for a worker, excluding advisory resident blobs.
-/// A warm new action does not depend on the unrelated backlog.
-fn native_missing_inputs(
-    assigned: &pipeline::Assignments,
-    placement: &dist::NativePlacement,
-    recent: &RecentResidency,
-    requested: Option<&dist::NativeInputBlobs>,
-) -> (u128, usize) {
-    let residency = pipeline::WorkerResidency::new(assigned, placement, recent);
-    let mut missing = dist::NativeInputBlobs::new();
-    if let Some(inputs) = requested {
-        missing.extend(
-            inputs
-                .iter()
-                .filter(|(id, size)| !residency.contains(**id, **size))
-                .map(|(&id, &size)| (id, size)),
-        );
-        if missing.is_empty() {
-            return (0, 0);
-        }
-    }
-    let queued = assigned
-        .iter()
-        .filter(|(job, _)| {
-            placement.queue.jobs.get(job).is_none_or(|progress| {
-                progress.phase != sccache::build_runtime::wire::NativeJobPhase::Terminal
-            })
-        })
-        .map(|(_, job)| &job.inputs);
-    for (&id, &size) in dist::NativeInputClosure::distinct_trees(queued).flat_map(BTreeMap::iter) {
-        if !residency.contains(id, size) {
-            missing.entry(id).or_insert(size);
-        }
-    }
-    (
-        missing.values().map(|&size| u128::from(size)).sum(),
-        missing.len(),
-    )
-}
-
 const LOCAL_CAS_PRIOR: u64 = 128 << 20;
 
 fn local_cas_for(
@@ -365,8 +325,7 @@ fn direct_input_forecasts(
                 .flat_map(|inputs| inputs.iter())
                 .map(|(&id, &size)| (id, size)),
         );
-        let queued = details.jobs_assigned.values().map(|job| &job.inputs);
-        for tree in dist::NativeInputClosure::distinct_trees(queued) {
+        for tree in pipeline::queued_input_trees(&details.jobs_assigned, placement) {
             inputs.extend(tree.iter().map(|(&id, &size)| (id, size)));
         }
         let mut direct = DirectInputs::new();
@@ -882,7 +841,7 @@ pub fn native_estimate(
         cost: action,
         ..
     } = forecast;
-    let (bytes, _) = native_missing_inputs(assigned, placement, recent, Some(requested));
+    let bytes = pipeline::missing_input_bytes(assigned, placement, recent, requested);
     let mut rates = DeliveryRates::new(
         &plan.send,
         plan.path_peer(peer, Direction::Send),

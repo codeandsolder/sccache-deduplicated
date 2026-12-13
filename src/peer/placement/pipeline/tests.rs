@@ -108,6 +108,67 @@ fn phase_assignments(
 }
 
 #[test]
+fn transfer_demand_excludes_terminal_and_confirmed_closures_but_counts_unobserved_reservations() {
+    let mut placement = placement();
+    let resident = ContentId::of(b"resident");
+    let staged = ContentId::of(b"staged");
+    let backlog = ContentId::of(b"backlog");
+    let terminal = ContentId::of(b"terminal");
+    let unobserved = ContentId::of(b"unobserved");
+    let new = ContentId::of(b"new");
+    let mut assigned = phase_assignments(
+        &mut placement,
+        &NativeInputBlobs::new(),
+        [
+            (JobId(1), NativeJobPhase::Ready),
+            (JobId(2), NativeJobPhase::Staging),
+            (JobId(3), NativeJobPhase::Terminal),
+            (JobId(4), NativeJobPhase::Staging),
+        ],
+    );
+    for (job, inputs) in [
+        (JobId(1), NativeInputBlobs::from([(resident, 10)])),
+        (
+            JobId(2),
+            NativeInputBlobs::from([(staged, 20), (backlog, 30)]),
+        ),
+        (JobId(3), NativeInputBlobs::from([(terminal, 40)])),
+        (JobId(4), NativeInputBlobs::from([(unobserved, 50)])),
+    ] {
+        assigned.get_mut(&job).unwrap().inputs = inputs.into();
+    }
+    placement.queue.jobs.insert(
+        JobId(2),
+        progress(NativeJobPhase::Staging, Duration::ZERO, 50),
+    );
+    placement.queue.jobs.remove(&JobId(4));
+    let recent = RecentResidency::default();
+    let warm = NativeInputBlobs::from([(resident, 10)]);
+    assert_eq!(
+        missing_input_bytes(&assigned, &placement, &recent, &warm),
+        0
+    );
+    assert!(additional_inputs(&assigned, &placement, &recent, &warm).is_empty());
+    let cold = NativeInputBlobs::from([(resident, 10), (staged, 20), (terminal, 40), (new, 60)]);
+    // Existing transfer demand is charged once, the terminal reservation
+    // is not a source of residency, and unseen live reservations count.
+    assert_eq!(
+        missing_input_bytes(&assigned, &placement, &recent, &cold),
+        200
+    );
+    assert_eq!(
+        additional_inputs(&assigned, &placement, &recent, &cold),
+        NativeInputBlobs::from([(terminal, 40), (new, 60)])
+    );
+    let unseen = NativeInputBlobs::from([(unobserved, 50)]);
+    assert!(additional_inputs(&assigned, &placement, &recent, &unseen).is_empty());
+    assert_eq!(
+        confirmed_inputs(&assigned, &placement),
+        HashSet::from([resident])
+    );
+}
+
+#[test]
 fn native_pipeline_releases_package_catalog_after_staging() {
     let packages = std::sync::Arc::new(PackageCatalog::default());
     let weak = std::sync::Arc::downgrade(&packages);
