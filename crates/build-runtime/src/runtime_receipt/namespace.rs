@@ -251,7 +251,7 @@ impl<'a> ManifestNamespace<'a> {
             }
             let parent = parent(&output.path)?;
             let object = self.object_at(&parent)?;
-            if object.as_ref().is_some_and(ManifestObject::is_directory) {
+            if object.is_some_and(ManifestObject::is_directory) {
                 writable.insert(parent);
                 continue;
             }
