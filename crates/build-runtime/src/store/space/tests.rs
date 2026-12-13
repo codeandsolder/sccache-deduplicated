@@ -454,7 +454,10 @@ fn empty_gc_and_healthy_space_maintenance_do_not_wait_for_publication() -> Resul
     let report = thread::scope(|scope| -> Result<_> {
         let (send, receive) = mpsc::channel();
         let store = &store;
-        let worker = scope.spawn(move || send.send(store.maintain_space()));
+        let worker = scope.spawn(move || {
+            send.send(store.maintain_space())
+                .map_err(|_| anyhow!("maintenance result receiver closed"))
+        });
         let observed = receive.recv_timeout(Duration::from_secs(2));
         drop(mutation);
         worker
@@ -1060,44 +1063,115 @@ fn eviction_prefers_exclusive_tree_content_over_shared_tree_blobs() -> Result<()
 }
 
 #[test]
-fn physical_reclaim_estimate_uses_file_allocation_not_logical_size() -> Result<()> {
+fn reclamation_plan_counts_physical_allocation_and_excludes_pinned_content() -> Result<()> {
     let temp = crate::store::immediate_allocation_tempdir()?;
     let store = NativeStore::open(temp.path())?;
     let name = "compressible-allocation-".repeat(4096);
     let action = publish(&store, &name)?;
     let lease = store.lookup(action)?.context("missing action")?;
-    let result = lease.manifest().id()?;
-    let id = ContentId::of(name.as_bytes());
-    let size = u64::try_from(name.len())?;
-    let blobs = BTreeMap::from([(id, size)]);
-    let disappearing = BTreeSet::from([result.0]);
-    let read = store.inner.db.begin_read()?;
-    let owners = read.open_multimap_table(BLOB_ROOTS)?;
-    let actual_blocks = super::super::allocation::measure(&store.inner.encoded_blob_path(id))?;
-    let allocations = super::super::allocation::allocated(&read)?;
-    assert_eq!(
-        NativeStore::reclaimable_potential(
-            &blobs,
-            &disappearing,
-            &BTreeSet::new(),
-            &owners,
-            &allocations
-        )?,
-        actual_blocks
-    );
-    let pinned = store
-        .inner
-        .lock_pins()?
-        .blobs
-        .keys()
-        .copied()
-        .collect::<BTreeSet<_>>();
-    assert!(pinned.contains(&id));
-    assert_eq!(
-        NativeStore::reclaimable_potential(&blobs, &disappearing, &pinned, &owners, &allocations)?,
-        0
-    );
+    let actual_blocks = measured(&store, name.as_bytes())?;
+    let plan = store.plan_evictions(1)?;
+    assert_eq!(plan.targets, []);
+    assert_eq!(plan.report.predicted_allocated_bytes, 0);
+    assert_eq!(plan.report.pinned_allocated_bytes, actual_blocks);
     drop(lease);
+    let plan = store.plan_evictions(1)?;
+    assert_eq!(
+        plan.targets,
+        vec![EvictionTarget::Result(
+            store
+                .lookup(action)?
+                .context("missing action")?
+                .manifest()
+                .id()?
+        )]
+    );
+    assert_eq!(plan.report.predicted_allocated_bytes, actual_blocks);
+    Ok(())
+}
+
+#[test]
+fn pressure_reclaims_cold_overlapping_roots_before_hot_exclusive_content() -> Result<()> {
+    let temp = crate::store::immediate_allocation_tempdir()?;
+    let store = NativeStore::open(temp.path())?;
+    let cold = store.stage(&b"cold shared payload"[..])?;
+    let shared = cold.reference();
+    let mut manifest = NativeStore::blob_retention_manifest(shared)?;
+    let singleton = store.publish_tree(&manifest, vec![cold])?;
+    manifest.root.mode = 0o700;
+    let ordinary = store.publish_tree(&manifest, vec![])?;
+    let hot = publish(&store, "hot independent payload")?;
+    for _ in 0..64 {
+        drop(store.lookup(hot)?.context("missing hot result")?);
+    }
+    let bytes = measured(&store, b"cold shared payload")?;
+    let plan = store.plan_evictions(2)?;
+    assert_eq!(
+        plan.targets.iter().copied().collect::<BTreeSet<_>>(),
+        BTreeSet::from([
+            EvictionTarget::Tree(singleton),
+            EvictionTarget::Tree(ordinary)
+        ])
+    );
+    assert_eq!(plan.report.predicted_allocated_bytes, bytes);
+    assert_eq!(plan.report.predicted_shared_allocated_bytes, bytes);
+    let mut limits = policy();
+    limits.max_evictions_per_pass = 2;
+    limits.max_resident_bytes = Some(measured(&store, b"hot independent payload")?);
+    limits.target_resident_bytes = limits.max_resident_bytes;
+    let report = store.reclaim(
+        limits,
+        || Ok(forecast(0)),
+        incoming_forecast(0),
+        || Ok(100_000),
+        |_| {},
+    )?;
+    assert_eq!(report.evicted_roots, 2);
+    assert!(report.target_satisfied);
+    assert!(store.lookup_tree(singleton)?.is_none());
+    assert!(store.lookup_tree(ordinary)?.is_none());
+    assert!(store.lookup(hot)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn oversized_owner_group_makes_bounded_progress_and_preserves_a_pinned_owner() -> Result<()> {
+    let temp = crate::store::immediate_allocation_tempdir()?;
+    let store = NativeStore::open(temp.path())?;
+    let staged = store.stage(&b"many owners"[..])?;
+    let blob = staged.reference();
+    let mut manifest = NativeStore::blob_retention_manifest(blob)?;
+    let first = store.publish_tree(&manifest, vec![staged])?;
+    manifest.root.mode = 0o700;
+    let second = store.publish_tree(&manifest, vec![])?;
+    manifest.root.mode = 0o750;
+    let third = store.publish_tree(&manifest, vec![])?;
+    let pin = store.lookup_tree(second)?.context("missing pinned tree")?;
+    let bytes = measured(&store, b"many owners")?;
+    assert_eq!(
+        store.plan_evictions(2)?.report.pinned_allocated_bytes,
+        bytes
+    );
+    assert_eq!(store.plan_evictions(2)?.targets, []);
+    drop(pin);
+    let plan = store.plan_evictions(2)?;
+    assert_eq!(plan.targets.len(), 2);
+    assert_eq!(plan.report.oversized_group_allocated_bytes, bytes);
+    assert_eq!(plan.report.predicted_allocated_bytes, 0);
+    for target in plan.targets {
+        assert!(matches!(target.evict(&store)?.0, Eviction::Removed { .. }));
+    }
+    let plan = store.plan_evictions(2)?;
+    assert_eq!(plan.targets.len(), 1);
+    assert_eq!(plan.report.predicted_allocated_bytes, bytes);
+    assert!(
+        matches!(plan.targets[0], EvictionTarget::Tree(id) if [first, second, third].contains(&id))
+    );
+    assert!(matches!(
+        plan.targets[0].evict(&store)?.0,
+        Eviction::Removed { .. }
+    ));
+    assert_eq!(store.collect_garbage(16)?.blobs, 1);
     Ok(())
 }
 
@@ -1725,5 +1799,150 @@ fn advisory_incremental_state_is_reclaimed_before_exact_results() -> Result<()> 
     assert!(matches!(store.evict_tree(id)?, Eviction::Removed { .. }));
     assert!(store.incremental_seed(family)?.is_none());
     assert!(store.lookup(action)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn foreground_input_demand_protects_collateral_content_during_shared_reclamation() -> Result<()> {
+    let directory = crate::store::immediate_allocation_tempdir()?;
+    let store = NativeStore::open(directory.path())?;
+    let cold_shared = store.stage(&b"cold shared payload"[..])?;
+    let singleton = NativeStore::blob_retention_manifest(cold_shared.reference())?;
+    let singleton_id = store.publish_tree(&singleton, vec![cold_shared])?;
+    let hot = store.stage(&b"frequently demanded bytes"[..])?;
+    let hot_blob = hot.reference();
+    let mut ordinary = singleton;
+    ordinary.root.mode = 0o700;
+    ordinary.entries.insert(
+        TreePath::new(b"hot".to_vec())?,
+        TreeEntry::File {
+            blob: hot_blob,
+            metadata: TreeMetadata {
+                mode: 0o444,
+                modified: TreeTimestamp {
+                    seconds: 0,
+                    nanoseconds: 0,
+                },
+            },
+        },
+    );
+    let ordinary_id = store.publish_tree(&ordinary, vec![hot])?;
+    let lease = store
+        .lookup_tree(ordinary_id)?
+        .context("missing hot tree")?;
+    for _ in 0..64 {
+        store.record_input_demand([&lease])?;
+    }
+    drop(lease);
+    let alternative = publish(&store, "cold independent payload")?;
+    let plan = store.plan_evictions(2)?;
+    // Releasing the shared cold blob requires retiring its ordinary owner,
+    // which also owns frequently demanded bytes. Prefer cold independent
+    // content rather than rank the shared blob as though it lived alone.
+    assert_eq!(plan.targets[0].root(), result_usage(&store, alternative)?);
+    let mut limits = policy();
+    limits.max_resident_bytes =
+        Some(store.stats()?.allocated_bytes - measured(&store, b"cold independent payload")?);
+    limits.target_resident_bytes = limits.max_resident_bytes;
+    let report = store.reclaim(
+        limits,
+        || Ok(forecast(0)),
+        incoming_forecast(0),
+        || Ok(100_000),
+        |_| {},
+    )?;
+    assert_eq!(report.evicted_roots, 1);
+    assert!(store.lookup(alternative)?.is_none());
+    assert!(store.lookup_tree(singleton_id)?.is_some());
+    assert!(store.lookup_tree(ordinary_id)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn healthy_maintenance_prunes_only_redundant_singletons() -> Result<()> {
+    let temp = crate::store::immediate_allocation_tempdir()?;
+    let store = NativeStore::open_managed(1, temp.path(), temp.path(), policy())?;
+    let staged = store.stage(&b"shared durable content"[..])?;
+    let blob = staged.reference();
+    let singleton = NativeStore::blob_retention_manifest(blob)?;
+    let synthetic = store.publish_tree(&singleton, vec![staged])?;
+    let mut ordinary = singleton;
+    ordinary.root.mode = 0o755;
+    // The canonical root itself uses 0755, so give the actual tree a
+    // different filename instead of relying on metadata-only variation.
+    ordinary.entries = BTreeMap::from([(
+        TreePath::new(b"input.o".to_vec())?,
+        TreeEntry::File {
+            blob,
+            metadata: TreeMetadata {
+                mode: 0o444,
+                modified: TreeTimestamp {
+                    seconds: 0,
+                    nanoseconds: 0,
+                },
+            },
+        },
+    )]);
+    let durable = store.publish_tree(&ordinary, vec![])?;
+    let staged = store.stage(&b"singleton only"[..])?;
+    let lonely = store.publish_tree(
+        &NativeStore::blob_retention_manifest(staged.reference())?,
+        vec![staged],
+    )?;
+    let action = publish(&store, "result-only coverage")?;
+    let only_result_blob = BlobRef {
+        id: ContentId::of(b"result-only coverage"),
+        size: u64::try_from(b"result-only coverage".len())?,
+    };
+    let result_singleton = store.publish_tree(
+        &NativeStore::blob_retention_manifest(only_result_blob)?,
+        vec![],
+    )?;
+    let before = store.stats()?;
+    let report = store.maintain_space()?.context("managed report")?;
+    assert_eq!(report.compacted_retention_roots, 1);
+    assert_eq!(report.collected_blobs, 0);
+    assert!(store.lookup_tree(synthetic)?.is_none());
+    assert!(store.lookup_tree(durable)?.is_some());
+    assert!(store.lookup_tree(lonely)?.is_some());
+    assert!(store.lookup_tree(result_singleton)?.is_some());
+    assert!(store.lookup(action)?.is_some());
+    let after = store.stats()?;
+    assert_eq!(after.blobs, before.blobs);
+    assert_eq!(after.allocated_bytes, before.allocated_bytes);
+    assert_eq!(after.pending_gc_blobs, 0);
+    assert_eq!(after.trees + 1, before.trees);
+    drop(store);
+    let reopened = NativeStore::open_managed(1, temp.path(), temp.path(), policy())?;
+    assert!(reopened.lookup_tree(synthetic)?.is_none());
+    assert!(reopened.lookup_tree(durable)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn compaction_and_group_eviction_respect_newly_acquired_leases() -> Result<()> {
+    let temp = crate::store::immediate_allocation_tempdir()?;
+    let store = NativeStore::open(temp.path())?;
+    let staged = store.stage(&b"shared owner group"[..])?;
+    let singleton = NativeStore::blob_retention_manifest(staged.reference())?;
+    let first = store.publish_tree(&singleton, vec![staged])?;
+    let mut ordinary = singleton;
+    ordinary.root.mode = 0o700;
+    let second = store.publish_tree(&ordinary, vec![])?;
+    let plan = store.plan_evictions(2)?;
+    assert_eq!(plan.targets.len(), 2);
+    assert_eq!(plan.batch_ends, vec![2]);
+    let lease = store.lookup_tree(first)?.context("missing singleton")?;
+    assert_eq!(store.compact_retention(8)?, 0);
+    assert_eq!(store.evict_batch(&plan.targets)?, []);
+    assert!(store.lookup_tree(second)?.is_some());
+    drop(lease);
+    assert_eq!(store.evict_batch(&plan.targets)?.len(), 2);
+    let collected = store.collect_garbage(8)?;
+    assert_eq!(collected.blobs, 1);
+    assert_eq!(
+        collected.allocated_bytes,
+        plan.report.predicted_allocated_bytes
+    );
     Ok(())
 }

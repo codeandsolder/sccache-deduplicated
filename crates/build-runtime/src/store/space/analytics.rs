@@ -123,6 +123,7 @@ impl NativeStore {
         let read = self.inner.db.begin_read()?;
         let blobs = read.open_table(super::super::BLOBS)?;
         let layouts = read.open_table(super::super::BLOB_LAYOUTS)?;
+        let birth = read.open_table(super::super::BLOB_BIRTH)?;
         let allocations = super::super::allocation::allocated(&read)?;
         let owners = read.open_multimap_table(BLOB_ROOTS)?;
         let results = read.open_table(RESULTS)?;
@@ -132,6 +133,12 @@ impl NativeStore {
         let observed = now_ms();
         let mut report = CacheDistribution {
             resident_allocated_bytes: super::super::allocation::totals(&read)?.resident()?,
+            demand_generation: self.inner.demand_generation,
+            demand_epoch_start_ms: read
+                .open_table(super::super::STORE_EPOCH)?
+                .get(super::super::DEMAND_EPOCH_START_KEY)?
+                .context("missing demand observation epoch")?
+                .value(),
             ..Default::default()
         };
         let mut root_summaries = BTreeMap::<UsageRoot, RootSummary>::new();
@@ -186,21 +193,30 @@ impl NativeStore {
                 .ok()
                 .filter(std::fs::Metadata::is_file)
                 .map(|metadata| (metadata.len(), allocated));
-            let usage = {
+            let (usage, demand) = {
                 let pins = self.inner.lock_pins()?;
                 let usage =
                     observe_roots(&pins, &roots, &mut root_summaries, id, logical, physical);
+                let demand = pins.usage.get(&UsageRoot::Blob(id)).copied();
                 drop(pins);
-                usage
+                (usage, demand)
             };
             let age = (usage.last_used_ms != 0)
                 .then(|| observed.saturating_sub(usage.last_used_ms) / 1000);
-            report.record(
+            let weight = report.record(
                 logical,
                 physical,
                 u64::try_from(roots.len())?,
                 (usage.last_used_ms != 0).then_some(usage.hits),
                 age,
+            );
+            let owner_count = roots.chunk_by(|a, b| a.0 == b.0).count();
+            report.record_demand(
+                weight,
+                u64::try_from(owner_count)?,
+                demand.map(|record| (record.hits, record.last_used_ms, record.demand_generation)),
+                birth.get(&id.0)?.map_or(0, |value| value.value()),
+                observed,
             );
         }
         record_eviction_summary(&mut report, &root_summaries, observed);

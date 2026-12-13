@@ -202,12 +202,14 @@ impl NativeWorker {
         }
         self.owner_leases.reap()?;
         self.tree_ingress.reap()?;
+        let started = sccache::latency_trace::unix_nanos();
         match self.store.maintain_space_observed(trace_eviction) {
             Ok(report) => {
-                if let Some(report) = report
-                    && !report.minimum_satisfied
-                {
-                    debug!("native worker cache space pressure: {report:?}");
+                if let Some(report) = report {
+                    trace_reclamation(report, started);
+                    if !report.minimum_satisfied {
+                        debug!("native worker cache space pressure: {report:?}");
+                    }
                 }
                 Ok(report)
             }
@@ -565,6 +567,7 @@ impl PlacementCache {
             .as_ref()
             .and_then(sccache::build_runtime::CacheAnalyticsSampler::poll)
         {
+            trace_cache_retention(&sample);
             self.latest_analytics = Some(sample.site_summary());
         }
         PlacementObservation {
@@ -600,7 +603,7 @@ impl PlacementCache {
 fn trace_eviction(event: sccache::build_runtime::EvictionObservation) {
     use sccache::{
         build_runtime::EvictionTarget,
-        latency_trace::{self, LatencySpan, TraceContext},
+        latency_trace::{self, LatencySpan},
     };
     if !latency_trace::enabled() {
         return;
@@ -621,19 +624,170 @@ fn trace_eviction(event: sccache::build_runtime::EvictionObservation) {
         }
     };
     let now = latency_trace::unix_nanos();
-    let context =
-        TraceContext::request(&format!("eviction-{name}-{now}-{}", rand::random::<u64>()));
-    latency_trace::submit(vec![LatencySpan {
-        context,
-        parent: None,
-        links: Vec::new(),
-        service: "sccache-worker",
-        name,
-        start: now,
-        end: now,
-        attributes,
-        error: false,
-    }]);
+    let mut span = LatencySpan::standalone("sccache-worker", name, now, now);
+    span.attributes = attributes;
+    latency_trace::submit(vec![span]);
+}
+
+/// One bounded maintenance observation, separating estimates, metadata
+/// retirement, actual ledger reclamation and post-GC filesystem availability.
+fn trace_reclamation(report: SpaceReport, started: u64) {
+    use sccache::latency_trace::{self, LatencySpan};
+    if !latency_trace::enabled()
+        || (report.reclamation.is_none()
+            && report.compacted_retention_roots == 0
+            && report.collected_blobs == 0
+            && report.collection_failures == 0)
+    {
+        return;
+    }
+    let mut span = LatencySpan::standalone(
+        "sccache-worker",
+        "native_cas_reclamation",
+        started,
+        latency_trace::unix_nanos(),
+    );
+    span.attributes = vec![
+        (
+            "sccache.compacted_retention_roots",
+            report.compacted_retention_roots.to_string(),
+        ),
+        ("sccache.evicted_roots", report.evicted_roots.to_string()),
+        (
+            "sccache.collected_blobs",
+            report.collected_blobs.to_string(),
+        ),
+        (
+            "sccache.collected_logical_bytes",
+            report.collected_logical_bytes.to_string(),
+        ),
+        (
+            "sccache.collected_allocated_bytes",
+            report.collected_allocated_bytes.to_string(),
+        ),
+        (
+            "sccache.collection_failures",
+            report.collection_failures.to_string(),
+        ),
+        (
+            "sccache.available_bytes",
+            report.available_bytes.to_string(),
+        ),
+        (
+            "sccache.resident_allocated_bytes",
+            report.resident_bytes.to_string(),
+        ),
+        (
+            "sccache.minimum_satisfied",
+            report.minimum_satisfied.to_string(),
+        ),
+        (
+            "sccache.target_satisfied",
+            report.target_satisfied.to_string(),
+        ),
+    ];
+    if let Some(plan) = report.reclamation {
+        span.attributes.extend([
+            ("sccache.planned_roots", plan.selected_roots.to_string()),
+            ("sccache.planned_groups", plan.selected_groups.to_string()),
+            (
+                "sccache.predicted_allocated_bytes",
+                plan.predicted_allocated_bytes.to_string(),
+            ),
+            (
+                "sccache.predicted_shared_allocated_bytes",
+                plan.predicted_shared_allocated_bytes.to_string(),
+            ),
+            (
+                "sccache.pinned_allocated_bytes",
+                plan.pinned_allocated_bytes.to_string(),
+            ),
+            (
+                "sccache.oversized_group_allocated_bytes",
+                plan.oversized_group_allocated_bytes.to_string(),
+            ),
+        ]);
+    }
+    latency_trace::submit(vec![span]);
+}
+
+/// Bounded distinct-blob observation from the existing asynchronous cache
+/// sampler. Root touches and actual foreground staging demand are separate.
+fn trace_cache_retention(sample: &sccache::build_runtime::analytics::CacheAnalyticsSample) {
+    use sccache::latency_trace::{self, LatencySpan};
+    if !latency_trace::enabled() {
+        return;
+    }
+    let Some(report) = &sample.report else {
+        return;
+    };
+    let unknown = report
+        .demand_age_seconds
+        .iter()
+        .find(|bucket| bucket.upper.is_none())
+        .map_or(0, |bucket| bucket.weight.allocated_bytes);
+    let at = sample.sampled_at.saturating_mul(1_000_000_000);
+    let mut span = LatencySpan::standalone("sccache-worker", "native_cas_retention", at, at);
+    span.attributes = vec![
+        (
+            "sccache.result_epoch",
+            sccache::build_runtime::RESULT_EPOCH.to_string(),
+        ),
+        (
+            "sccache.demand_epoch_start_ms",
+            report.demand_epoch_start_ms.to_string(),
+        ),
+        (
+            "sccache.demand_generation",
+            report.demand_generation.to_string(),
+        ),
+        (
+            "sccache.retained_objects",
+            report.retained_at_epoch.objects.to_string(),
+        ),
+        (
+            "sccache.retained_allocated_bytes",
+            report.retained_at_epoch.allocated_bytes.to_string(),
+        ),
+        (
+            "sccache.retained_demanded_objects",
+            report.retained_demanded_in_epoch.objects.to_string(),
+        ),
+        (
+            "sccache.retained_demanded_allocated_bytes",
+            report
+                .retained_demanded_in_epoch
+                .allocated_bytes
+                .to_string(),
+        ),
+        ("sccache.live_objects", report.total.objects.to_string()),
+        (
+            "sccache.live_allocated_bytes",
+            report.total.allocated_bytes.to_string(),
+        ),
+        (
+            "sccache.owner_references",
+            report.owner_references.to_string(),
+        ),
+        ("sccache.shared_objects", report.shared_objects.to_string()),
+        (
+            "sccache.shared_allocated_bytes",
+            report.shared_allocated_bytes.to_string(),
+        ),
+        (
+            "sccache.demanded_in_epoch_objects",
+            report.demanded_in_epoch.objects.to_string(),
+        ),
+        (
+            "sccache.demanded_in_epoch_allocated_bytes",
+            report.demanded_in_epoch.allocated_bytes.to_string(),
+        ),
+        (
+            "sccache.unknown_demand_allocated_bytes",
+            unknown.to_string(),
+        ),
+    ];
+    latency_trace::submit(vec![span]);
 }
 
 #[cfg(test)]

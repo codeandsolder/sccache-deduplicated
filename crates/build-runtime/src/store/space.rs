@@ -2,7 +2,7 @@
 //! Retained content is metered in allocated filesystem blocks. Staging
 //! reservations are prospective capacity, not stored content measurements.
 use std::{
-    collections::{BTreeMap, BTreeSet, BinaryHeap},
+    collections::{BTreeMap, BTreeSet},
     io::{self, Read},
     sync::{
         Arc, OnceLock, TryLockError,
@@ -13,19 +13,16 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, ensure};
 
-use redb::{
-    ReadOnlyMultimapTable, ReadOnlyTable, ReadTransaction, ReadableDatabase, ReadableMultimapTable,
-    ReadableTable,
-};
+use redb::{ReadableDatabase, ReadableMultimapTable, ReadableTable};
 use serde::{Deserialize, Serialize};
 
+#[cfg(test)]
+use super::Eviction;
 use super::{
-    BLOB_ROOTS, Eviction, Inner, NativeStore, PACKAGES, RESULT_ACTIONS, RESULTS, TREE_PACKAGES,
-    TREES, encoding, packages::PackageRecord, persist_usage,
+    BLOB_ROOTS, Inner, NativeStore, PACKAGES, RESULT_ACTIONS, RESULTS, TREES, encoding,
+    packages::PackageRecord, persist_usage,
 };
-use crate::{
-    ActionKey, BlobRef, ContentId, ResultId, ResultManifest, SpacePolicy, TreeId, TreeManifest,
-};
+use crate::{ActionKey, BlobRef, ContentId, ResultId, SpacePolicy, TreeId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Root {
@@ -34,11 +31,13 @@ pub(super) enum Root {
     Tree(TreeId),
 }
 
-/// Reuse belongs to immutable content, not to one of its action aliases.
+/// Root accesses and verified foreground input demand share the same batched
+/// persistence machinery, but are separate populations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum UsageRoot {
     Result(ResultId),
     Tree(TreeId),
+    Blob(ContentId),
 }
 
 impl UsageRoot {
@@ -48,6 +47,10 @@ impl UsageRoot {
             Self::Result(id) => out[1..].copy_from_slice(&id.0),
             Self::Tree(id) => {
                 out[0] = 1;
+                out[1..].copy_from_slice(&id.0);
+            }
+            Self::Blob(id) => {
+                out[0] = 2;
                 out[1..].copy_from_slice(&id.0);
             }
         }
@@ -89,6 +92,7 @@ impl EvictionTarget {
         }
     }
 
+    #[cfg(test)]
     fn evict(self, store: &NativeStore) -> Result<(Eviction, u64)> {
         match self {
             Self::Result(result) => store.evict_result(result),
@@ -115,9 +119,13 @@ pub(super) fn result_has_pinned_alias(
 pub(super) struct UsageRecord {
     hits: u64,
     last_used_ms: u64,
+    // Root counters retain their existing two-field representation. Blob
+    // demand stores the activation generation explicitly in its own table.
+    #[serde(skip)]
+    pub(super) demand_generation: u64,
 }
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     let elapsed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -209,6 +217,15 @@ pub struct SpaceReport {
     /// Allocated live and pending-GC content; excludes staging forecasts.
     pub resident_bytes: u64,
     pub evicted_roots: usize,
+    /// Advisory batch estimate; concurrent pins/publications can change actual reclaim.
+    pub reclamation: Option<ReclamationPlan>,
+    /// Redundant singleton metadata removed without unreferencing any blob.
+    pub compacted_retention_roots: usize,
+    /// Content unlinked and durably retired from the allocation ledger.
+    pub collected_blobs: u64,
+    pub collected_logical_bytes: u64,
+    pub collected_allocated_bytes: u64,
+    pub collection_failures: u64,
     /// Both physical free space and resident-budget admission are satisfied.
     pub minimum_satisfied: bool,
     /// The proactive retention and observed admission demand are satisfied.
@@ -374,6 +391,7 @@ impl NativeStore {
         let exists = match root {
             UsageRoot::Result(id) => read.open_table(RESULTS)?.get(&id.0)?.is_some(),
             UsageRoot::Tree(id) => read.open_table(TREES)?.get(&id.0)?.is_some(),
+            UsageRoot::Blob(id) => read.open_table(super::BLOBS)?.get(&id.0)?.is_some(),
         };
         if exists {
             pins.touch(root);
@@ -484,7 +502,7 @@ impl NativeStore {
             drop(state);
             incoming
         };
-        self.reclaim(
+        let mut report = self.reclaim(
             policy,
             || {
                 let mut state = self
@@ -498,8 +516,12 @@ impl NativeStore {
             incoming,
             || self.available_bytes(),
             observe_eviction,
-        )
-        .map(Some)
+        )?;
+        if report.target_satisfied && report.evicted_roots == 0 {
+            report.compacted_retention_roots =
+                self.compact_retention(policy.max_evictions_per_pass)?;
+        }
+        Ok(Some(report))
     }
 
     fn reclaim(
@@ -520,7 +542,8 @@ impl NativeStore {
         let available_target = policy
             .target_available_bytes
             .max(policy.min_available_bytes.saturating_add(incoming.forecast));
-        let mut progress = self.collect_garbage(policy.gc_batch)?.blobs != 0;
+        let mut collected = self.collect_garbage(policy.gc_batch)?;
+        let mut progress = collected.blobs != 0;
         let mut observe = || -> Result<(u64, u64, SpaceCharges)> {
             let charges = reservations()?;
             Ok((available()?, self.resident_bytes()?, charges))
@@ -542,33 +565,33 @@ impl NativeStore {
         };
         let (mut free, mut resident, mut charges) = observe()?;
         let mut evicted_roots = 0;
+        let mut reclamation = None;
         if needs_reclaim(free, resident, charges)? {
             #[cfg(target_os = "linux")]
             self.drop_idle_views(None)?;
-            let candidates = self.eviction_candidates(policy.max_evictions_per_pass)?;
+            let plan = self.plan_evictions(policy.max_evictions_per_pass)?;
+            reclamation = Some(plan.report);
             let previous_free = free;
             (free, resident, charges) = observe()?;
             progress |= free > previous_free;
-            for candidate in candidates {
+            let mut start = 0;
+            for end in plan.batch_ends {
                 if !needs_reclaim(free, resident, charges)? {
                     break;
                 }
-                if let (
-                    Eviction::Removed {
-                        unreferenced_logical_bytes,
-                    },
-                    action_aliases,
-                ) = candidate.evict(self)?
-                {
-                    observe_eviction(EvictionObservation {
-                        target: candidate,
-                        unreferenced_logical_bytes,
-                        action_aliases,
-                    });
-                    evicted_roots += 1;
-                    progress = true;
-                    self.collect_garbage(policy.gc_batch)?;
+                let observations = self.evict_batch(&plan.targets[start..end])?;
+                if observations.is_empty() {
+                    // A concurrent lease may have blocked an earlier group.
+                    // Later selections can depend on that group, so replan.
+                    break;
                 }
+                start = end;
+                evicted_roots += observations.len();
+                for event in observations {
+                    observe_eviction(event);
+                }
+                progress = true;
+                collected.merge(self.collect_garbage(policy.gc_batch)?);
                 (free, resident, charges) = observe()?;
             }
         }
@@ -596,6 +619,12 @@ impl NativeStore {
             staged_bytes: charges.staged,
             resident_bytes: resident,
             evicted_roots,
+            reclamation,
+            compacted_retention_roots: 0,
+            collected_blobs: collected.blobs,
+            collected_logical_bytes: collected.logical_bytes,
+            collected_allocated_bytes: collected.allocated_bytes,
+            collection_failures: u64::try_from(collected.failed.len())?,
             minimum_satisfied: net_available >= policy.min_available_bytes
                 && projected_resident <= policy.resident_limit(),
             target_satisfied,
@@ -603,210 +632,16 @@ impl NativeStore {
         })
     }
 
-    fn reclaimable_potential(
-        blobs: &BTreeMap<ContentId, u64>,
-        disappearing: &BTreeSet<[u8; 32]>,
-        pinned_blobs: &BTreeSet<ContentId>,
-        owners: &ReadOnlyMultimapTable<&[u8; 32], &[u8; 32]>,
-        allocations: &ReadOnlyTable<&[u8; 32], u64>,
-    ) -> Result<u64> {
-        if disappearing.is_empty() {
-            return Ok(0);
-        }
-        let mut potential = 0_u64;
-        for &id in blobs.keys() {
-            if pinned_blobs.contains(&id) {
-                continue;
-            }
-            let mut has_owner = false;
-            let mut exclusive = true;
-            for reference in owners.get(&id.0)? {
-                has_owner = true;
-                if !disappearing.contains(reference?.value()) {
-                    exclusive = false;
-                    break;
-                }
-            }
-            ensure!(has_owner, "indexed eviction blob has no reverse reference");
-            if exclusive {
-                // Allocation is not necessarily exclusive physical pool usage
-                // (e.g. snapshots and reflinks). Recheck statvfs after GC.
-                let bytes = allocations
-                    .get(&id.0)?
-                    .context("missing indexed allocation")?
-                    .value();
-                potential = potential
-                    .checked_add(bytes)
-                    .context("estimated reclaimable bytes overflow")?;
-            }
-        }
-        Ok(potential)
-    }
-
+    #[cfg(test)]
     fn eviction_candidates(&self, limit: usize) -> Result<Vec<EvictionTarget>> {
-        // Ranking is advisory: one committed reverse-index snapshot, while
-        // actual eviction still revalidates the action generation and pins.
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let read = self.inner.db.begin_read()?;
-        let mut scan = EvictionScan {
-            store: self,
-            owners: read.open_multimap_table(BLOB_ROOTS)?,
-            allocations: super::allocation::allocated(&read)?,
-            observed: now_ms(),
-            limit,
-            candidates: BinaryHeap::new(),
-        };
-        scan.results(&read)?;
-        scan.trees(&read)?;
-        Ok(scan
-            .candidates
-            .into_sorted_vec()
-            .into_iter()
-            .map(|(_, target)| target)
-            .collect())
+        Ok(self.plan_evictions(limit)?.targets)
     }
 }
 
-/// Rank whole immutable results and trees by their reclaimable allocation.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct EvictionScore {
-    no_reclaim: bool,
-    non_advisory: bool,
-    utility_per_byte: u128,
-    potential: std::cmp::Reverse<u64>,
-    last_used: u64,
-}
-
-struct EvictionScan<'a> {
-    store: &'a NativeStore,
-    owners: ReadOnlyMultimapTable<&'static [u8; 32], &'static [u8; 32]>,
-    allocations: ReadOnlyTable<&'static [u8; 32], u64>,
-    observed: u64,
-    limit: usize,
-    candidates: BinaryHeap<(EvictionScore, EvictionTarget)>,
-}
-
-impl EvictionScan<'_> {
-    fn score(
-        &self,
-        root: UsageRoot,
-        blobs: &BTreeMap<ContentId, u64>,
-        disappearing: &BTreeSet<[u8; 32]>,
-    ) -> Result<EvictionScore> {
-        // Release pins before consulting the immutable allocation snapshot.
-        let pins = self.store.inner.lock_pins()?;
-        let usage = pins.usage.get(&root).copied();
-        let pinned_blobs = if disappearing.is_empty() {
-            BTreeSet::new()
-        } else {
-            blobs
-                .keys()
-                .filter(|id| pins.blobs.contains_key(*id))
-                .copied()
-                .collect()
-        };
-        drop(pins);
-        let total_bytes = blobs.values().try_fold(0_u64, |sum, &size| {
-            sum.checked_add(size)
-                .context("eviction root bytes overflow")
-        })?;
-        let potential = NativeStore::reclaimable_potential(
-            blobs,
-            disappearing,
-            &pinned_blobs,
-            &self.owners,
-            &self.allocations,
-        )?;
-        Ok(EvictionScore {
-            no_reclaim: potential == 0,
-            non_advisory: true,
-            utility_per_byte: u128::from(reuse_utility(usage.as_ref(), total_bytes, self.observed))
-                .saturating_mul(1 << 20)
-                / u128::from(potential.max(1)),
-            potential: std::cmp::Reverse(potential),
-            last_used: usage.map_or(0, |record| record.last_used_ms),
-        })
-    }
-
-    fn consider(&mut self, score: EvictionScore, candidate: EvictionTarget) {
-        // Bound memory to K candidates even when the backing index is huge.
-        let rank = (score, candidate);
-        if self.candidates.len() < self.limit {
-            self.candidates.push(rank);
-        } else if self.candidates.peek().is_some_and(|worst| rank < *worst) {
-            self.candidates.pop();
-            self.candidates.push(rank);
-        }
-    }
-
-    fn results(&mut self, read: &ReadTransaction) -> Result<()> {
-        let results = read.open_table(RESULTS)?;
-        let result_actions = read.open_multimap_table(RESULT_ACTIONS)?;
-        for entry in results.iter()? {
-            let (id, value) = entry?;
-            let result = ResultId(*id.value());
-            let aliases = result_actions.get(&result.0)?;
-            ensure!(!aliases.is_empty(), "missing native result alias");
-            let pins = self.store.inner.lock_pins()?;
-            let pinned = result_has_pinned_alias(&pins, aliases)?;
-            drop(pins);
-            if pinned {
-                continue;
-            }
-            let manifest: ResultManifest = encoding().decode(value.value())?;
-            let score = self.score(
-                UsageRoot::Result(result),
-                &manifest.blobs()?,
-                &BTreeSet::from([result.0]),
-            )?;
-            self.consider(score, EvictionTarget::Result(result));
-        }
-        Ok(())
-    }
-
-    fn trees(&mut self, read: &ReadTransaction) -> Result<()> {
-        let trees = read.open_table(TREES)?;
-        let tree_packages = read.open_multimap_table(TREE_PACKAGES)?;
-        let packages = read.open_table(PACKAGES)?;
-        #[cfg(target_os = "linux")]
-        let incremental = read.open_multimap_table(super::incremental::TREE_FAMILIES)?;
-        for entry in trees.iter()? {
-            let (id, value) = entry?;
-            let id = TreeId(*id.value());
-            if self.store.inner.lock_pins()?.trees.contains_key(&id) {
-                continue;
-            }
-            let manifest: TreeManifest = encoding().decode(value.value())?;
-            let mut blobs = manifest.blobs()?;
-            let mut disappearing = BTreeSet::from([id.0]);
-            for package in tree_packages.get(&id.0)? {
-                let package = *package?.value();
-                let record = packages
-                    .get(&package)?
-                    .context("missing native eviction package")?;
-                let record: PackageRecord = encoding().decode(record.value())?;
-                ensure!(record.tree == id, "inconsistent native package tree");
-                disappearing.insert(package);
-                if let Some(BlobRef { id, size }) = record.archive
-                    && let Some(previous) = blobs.insert(id, size)
-                {
-                    ensure!(previous == size, "inconsistent archive content size");
-                }
-            }
-            let score = self.score(UsageRoot::Tree(id), &blobs, &disappearing)?;
-            #[cfg(target_os = "linux")]
-            let score = EvictionScore {
-                non_advisory: !tree_packages.get(&id.0)?.is_empty()
-                    || incremental.get(&id.0)?.is_empty(),
-                ..score
-            };
-            self.consider(score, EvictionTarget::Tree(id));
-        }
-        Ok(())
-    }
-}
+mod eviction;
+pub use eviction::ReclamationPlan;
+mod retention;
+pub(super) use retention::RetentionSweep;
 
 /// Higher scores mean more expected reuse benefit. Logarithmic hit and
 /// transport-size weights prevent an old, very popular artifact from becoming
@@ -858,10 +693,20 @@ impl super::Pins {
     }
 
     pub(super) fn touch(&mut self, root: UsageRoot) {
+        self.touch_at(root, now_ms());
+    }
+
+    fn touch_at(&mut self, root: UsageRoot, observed: u64) {
         let record = self.usage.entry(root).or_default();
         record.hits = record.hits.saturating_add(1);
-        record.last_used_ms = now_ms();
+        record.last_used_ms = observed;
         self.dirty_usage.insert(root);
+    }
+
+    pub(super) fn touch_blob(&mut self, id: ContentId, observed: u64, generation: u64) {
+        let root = UsageRoot::Blob(id);
+        self.touch_at(root, observed);
+        self.usage.entry(root).or_default().demand_generation = generation;
     }
 }
 

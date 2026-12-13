@@ -3280,6 +3280,77 @@ fn result_epoch_retires_aliases_and_receipts_but_preserves_shared_cas() -> Resul
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn demand_cohort_tracks_epoch_activation_and_re_admission() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("content");
+    let index = dir.path().join("index");
+    let policy = SpacePolicy {
+        min_available_bytes: 1,
+        target_available_bytes: 1,
+        max_resident_bytes: Some(1 << 20),
+        target_resident_bytes: Some(1 << 20),
+        max_evictions_per_pass: 8,
+        gc_batch: 16,
+    };
+    let open = |epoch| NativeStore::open_inner(&root, &index, Some((policy, 18)), epoch);
+    let store = open(1)?;
+    let stage = store.stage(&b"retained input"[..])?;
+    let blob = stage.reference();
+    let tree = NativeStore::blob_retention_manifest(blob)?;
+    let id = store.publish_tree(&tree, vec![stage])?;
+    let lease = store.lookup_tree(id)?.context("input tree missing")?;
+    store.record_input_demand([&lease])?;
+    let first = store.cache_distribution()?;
+    assert_eq!(first.demanded_in_epoch.objects, 1);
+    assert_eq!(first.retained_at_epoch.objects, 0);
+    store.checkpoint_usage()?;
+    drop(lease);
+    drop(store);
+
+    let store = open(2)?;
+    let second = store.cache_distribution()?;
+    assert_eq!(second.demand_generation, first.demand_generation + 1);
+    assert_eq!(second.demanded_in_epoch.objects, 0);
+    assert_eq!(second.retained_at_epoch.objects, 1);
+    assert_eq!(second.retained_demanded_in_epoch.objects, 0);
+    let lease = store.lookup_tree(id)?.context("retained input missing")?;
+    store.record_input_demand([&lease])?;
+    assert_eq!(
+        store
+            .cache_distribution()?
+            .retained_demanded_in_epoch
+            .objects,
+        1
+    );
+    store.checkpoint_usage()?;
+    drop(lease);
+    drop(store);
+
+    let store = open(2)?;
+    let reopened = store.cache_distribution()?;
+    assert_eq!(reopened.demand_generation, second.demand_generation);
+    assert_eq!(reopened.retained_demanded_in_epoch.objects, 1);
+    drop(store);
+
+    // Re-activating a previously used result epoch creates a new observation
+    // window rather than incorrectly counting demand from that old epoch.
+    let store = open(1)?;
+    let rolled_back = store.cache_distribution()?;
+    assert_eq!(rolled_back.demand_generation, second.demand_generation + 1);
+    assert_eq!(rolled_back.retained_at_epoch.objects, 1);
+    assert_eq!(rolled_back.retained_demanded_in_epoch.objects, 0);
+    assert!(matches!(store.evict_tree(id)?, Eviction::Removed { .. }));
+    assert_eq!(store.collect_garbage(16)?.blobs, 1);
+    let stage = store.stage(&b"retained input"[..])?;
+    assert_eq!(store.publish_tree(&tree, vec![stage])?, id);
+    let admitted = store.cache_distribution()?;
+    assert_eq!(admitted.retained_at_epoch.objects, 0);
+    assert_eq!(admitted.demanded_in_epoch.objects, 0);
+    Ok(())
+}
+
 #[test]
 fn unmanaged_store_rejects_previous_codec_and_reopens_current_metadata() -> Result<()> {
     let dir = tempfile::tempdir()?;

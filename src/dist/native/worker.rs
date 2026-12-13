@@ -581,7 +581,9 @@ impl NativeCacheClient {
                 on_tree(&tree);
                 inputs.push(tree);
             }
-            // Complete tree leases now own the closure.
+            // Complete tree leases now own the closure. Count foreground
+            // demand once per unique blob, not per overlapping input tree.
+            record_worker_input_demand(store, &inputs, delivery.transport).await;
             drop(pins);
             warm &= self.announce_worker_inputs(ticket, deadline, check).await?;
             let warm_staging = warm.then(|| started.elapsed());
@@ -957,6 +959,7 @@ async fn pin_worker_inputs(
     check: &LeaseCheck<'_>,
 ) -> Result<ResidentInputs> {
     check()?;
+    let started = crate::latency_trace::unix_nanos();
     let permit = Arc::clone(&transport.resident_slots)
         .acquire_owned()
         .await?;
@@ -969,7 +972,79 @@ async fn pin_worker_inputs(
     })
     .await??;
     check()?;
+    trace_input_residency(request, pins.demand(), started);
     Ok(pins)
+}
+
+async fn record_worker_input_demand(
+    store: &NativeStore,
+    inputs: &[Arc<TreeLease>],
+    transport: &PackageTransportTracker,
+) {
+    let observe = async {
+        let permit = Arc::clone(&transport.resident_slots)
+            .acquire_owned()
+            .await?;
+        let store = store.clone();
+        let inputs = inputs.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            store.record_input_demand(inputs.iter().map(Arc::as_ref))
+        })
+        .await?
+    };
+    if let Err(error) = observe.await {
+        log::warn!("could not observe foreground CAS input demand: {error:#}");
+    }
+}
+
+fn trace_input_residency(
+    request: &ActionRequest,
+    demand: crate::build_runtime::analytics::InputResidency,
+    started: u64,
+) {
+    use crate::latency_trace::{self, LatencySpan};
+    if !latency_trace::enabled() {
+        return;
+    }
+    let mut span = LatencySpan::standalone(
+        "sccache-worker",
+        "native_input_residency",
+        started,
+        latency_trace::unix_nanos(),
+    );
+    span.attributes.extend([
+        (
+            "sccache.result_epoch",
+            crate::build_runtime::RESULT_EPOCH.to_string(),
+        ),
+        (
+            "sccache.requested_objects",
+            demand.requested_objects.to_string(),
+        ),
+        (
+            "sccache.requested_logical_bytes",
+            demand.requested_bytes.to_string(),
+        ),
+        (
+            "sccache.missing_objects",
+            demand.missing_objects.to_string(),
+        ),
+        (
+            "sccache.missing_logical_bytes",
+            demand.missing_bytes.to_string(),
+        ),
+    ]);
+    if let Ok(key) = request
+        .action_fingerprint()
+        .and_then(|fingerprint| fingerprint.key())
+    {
+        span.attributes.push((
+            "sccache.action_key",
+            crate::build_runtime::ContentId(key.0).to_hex(),
+        ));
+    }
+    latency_trace::submit(vec![span]);
 }
 
 fn trace_tree_access(id: TreeId, tree: &TreeLease, hit: bool) -> Result<()> {
