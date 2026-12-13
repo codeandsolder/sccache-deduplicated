@@ -1837,8 +1837,21 @@ fn file_replacement_preserves_read_before_write_and_optional_presence() -> Resul
     let store = NativeStore::open(&temp.path().join("store"))?;
     let (original, base) =
         shell_with_immutable_file(&store, b"out/source", b"original", &["/bin/sh", "/bin/rm"])?;
+    for kind in [OutputKind::GeneratedFiles, OutputKind::GeneratedTree] {
+        verify_named_replacement(temp.path(), &store, &original, base, kind)?;
+    }
+    Ok(())
+}
+
+fn verify_named_replacement(
+    parent: &Path,
+    store: &NativeStore,
+    original: &TreeManifest,
+    base: crate::TreeId,
+    kind: OutputKind,
+) -> Result<()> {
     let (mut spec, policy) = shell_output_fixture(
-        temp.path(), base, ContentId::of(b"replacement"),
+        parent, base, ContentId::of(b"replacement"),
         br#"IFS= read -r old < /out/source || :; printf '%s replaced' "$old" > /out/source; printf object > /out/nested/object; printf extra > /out/pass.001"#,
     )?;
     spec.outputs.insert(
@@ -1854,38 +1867,45 @@ fn file_replacement_preserves_read_before_write_and_optional_presence() -> Resul
         OutputSpec {
             path: BuildPath::new(b"/out".to_vec())?,
             required: true,
-            kind: OutputKind::GeneratedFiles,
+            kind,
         },
     );
-    let result = execute_test(&spec, &store, &policy, None, || Ok(()))?;
+    let result = execute_test(&spec, store, &policy, None, || Ok(()))?;
     let manifest = result.successful_result().context("replacement failed")?;
     spec.action_request()?.validate_result(manifest)?;
+    spec.validate_result(manifest, None)?;
     let blob = manifest.outputs["replacement"].test_file_blob();
     assert_eq!(blob.id, ContentId::of(b"original replaced"));
-    let Artifact::GeneratedFiles(tree) = &manifest.outputs["generated"] else {
-        anyhow::bail!("wrong generated output kind");
+    let tree = match &manifest.outputs["generated"] {
+        Artifact::GeneratedFiles(tree) if kind == OutputKind::GeneratedFiles => tree,
+        Artifact::GeneratedTree(tree) if kind == OutputKind::GeneratedTree => tree,
+        _ => anyhow::bail!("wrong generated output kind"),
     };
-    assert_eq!(tree.entries.len(), 1);
     assert!(tree.entries.contains_key(b"pass.001".as_slice()));
+    assert!(!tree.entries.contains_key(b"source".as_slice()));
+    assert!(!tree.entries.contains_key(b"nested/object".as_slice()));
     assert_eq!(
         store
             .lookup_tree(base)?
             .context("missing input tree")?
             .manifest(),
-        &original
+        original
     );
 
     // An optional file that is not touched remains an input only, even
     // under the independently generated file-set directory.
     spec.command.arguments[1] = b"printf object > /out/nested/object".to_vec();
-    let result = execute_test(&spec, &store, &policy, None, || Ok(()))?;
+    let result = execute_test(&spec, store, &policy, None, || Ok(()))?;
     let manifest = result
         .successful_result()
         .context("optional output action failed")?;
     spec.action_request()?.validate_result(manifest)?;
+    spec.validate_result(manifest, None)?;
     assert!(!manifest.outputs.contains_key("replacement"));
-    let Artifact::GeneratedFiles(tree) = &manifest.outputs["generated"] else {
-        anyhow::bail!("wrong generated output kind");
+    let tree = match &manifest.outputs["generated"] {
+        Artifact::GeneratedFiles(tree) if kind == OutputKind::GeneratedFiles => tree,
+        Artifact::GeneratedTree(tree) if kind == OutputKind::GeneratedTree => tree,
+        _ => anyhow::bail!("wrong generated output kind"),
     };
     assert!(tree.entries.is_empty());
 
@@ -1894,7 +1914,7 @@ fn file_replacement_preserves_read_before_write_and_optional_presence() -> Resul
         .get_mut("replacement")
         .context("replacement")?
         .required = true;
-    let result = execute_test(&spec, &store, &policy, None, || Ok(()))?;
+    let result = execute_test(&spec, store, &policy, None, || Ok(()))?;
     let manifest = result
         .successful_result()
         .context("unchanged required output failed")?;
@@ -1908,7 +1928,7 @@ fn file_replacement_preserves_read_before_write_and_optional_presence() -> Resul
     let replacement = spec.outputs.get_mut("replacement").context("replacement")?;
     replacement.required = false;
     spec.command.arguments[1] = b"printf object > /out/nested/object; : > /out/source".to_vec();
-    let result = execute_test(&spec, &store, &policy, None, || Ok(()))?;
+    let result = execute_test(&spec, store, &policy, None, || Ok(()))?;
     let manifest = result
         .successful_result()
         .context("empty replacement failed")?;
@@ -1917,13 +1937,13 @@ fn file_replacement_preserves_read_before_write_and_optional_presence() -> Resul
         ContentId::of(b"")
     );
     spec.command.arguments[1] = b"printf object > /out/nested/object; /bin/rm /out/source".to_vec();
-    assert!(execute_test(&spec, &store, &policy, None, || Ok(())).is_err());
+    assert!(execute_test(&spec, store, &policy, None, || Ok(())).is_err());
     spec.command.arguments[1] = b"printf object > /out/nested/object; : > /out/source".to_vec();
     spec.outputs
         .get_mut("replacement")
         .context("replacement")?
         .kind = OutputKind::AppendFile;
-    assert!(execute_test(&spec, &store, &policy, None, || Ok(())).is_err());
+    assert!(execute_test(&spec, store, &policy, None, || Ok(())).is_err());
     Ok(())
 }
 

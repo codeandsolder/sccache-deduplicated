@@ -487,6 +487,11 @@ impl GeneratedBaseline {
             );
         }
 
+        // Named replacements have been validated above. Their separately
+        // captured bytes are not part of this generated-directory delta.
+        actual
+            .entries
+            .retain(|path, _| !named.contains_key(path.as_bytes()));
         // Existing directories are included only when needed as parents of
         // generated entries. No unchanged regular files, links, or unrelated
         // input directories are copied into the result.
