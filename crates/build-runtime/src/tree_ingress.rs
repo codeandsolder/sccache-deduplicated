@@ -195,6 +195,12 @@ impl TreeIngress {
         self.active_uploads.load(Ordering::Relaxed)
     }
 
+    #[cfg(test)]
+    pub(crate) fn reservation_usage(&self) -> Result<(usize, usize)> {
+        let registry = self.registry()?;
+        Ok((registry.entries.len(), registry.bytes))
+    }
+
     fn registry(&self) -> Result<MutexGuard<'_, Registry>> {
         self.registry
             .lock()

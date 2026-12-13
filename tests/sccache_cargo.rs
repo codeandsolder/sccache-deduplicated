@@ -90,16 +90,24 @@ pub fn value() -> u32 { 42 }
 #[serial]
 #[cfg(unix)]
 fn test_run_log_no_perm() -> Result<()> {
-    trace!("sccache with log");
     stop_sccache()?;
-    let mut cmd = helpers::test_sccache_command();
-    cmd.arg("gcc")
-        .env("SCCACHE_ERROR_LOG", "/no-perm.log") // Should not work
-        .env("SCCACHE_LOG", "debug");
-
-    cmd.assert().failure().stderr(predicate::str::contains(
-        "Cannot open/write log file '/no-perm.log'",
-    ));
+    let directory = tempfile::tempdir()?;
+    // A regular file cannot be a directory, regardless of the caller's UID.
+    let parent = directory.path().join("not-a-directory");
+    fs::write(&parent, b"")?;
+    let log = parent.join("error.log");
+    let expected = format!(
+        "Server startup failed: Cannot open/write log file '{}'",
+        log.display()
+    );
+    for invocation in ["gcc", "--start-server"] {
+        helpers::test_sccache_command()
+            .arg(invocation)
+            .env("SCCACHE_ERROR_LOG", &log)
+            .assert()
+            .try_failure()?
+            .try_stderr(predicates::str::contains(&expected))?;
+    }
     Ok(())
 }
 

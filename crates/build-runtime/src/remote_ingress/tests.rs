@@ -7,6 +7,7 @@ use tokio::sync::Notify;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Operation {
+    Offer,
     Commit,
     Renew,
 }
@@ -14,6 +15,7 @@ enum Operation {
 struct Transport {
     worker: PeerId,
     ingress: Arc<TreeIngress>,
+    store: NativeStore,
     leases: OwnerLeases,
     pause: Mutex<Option<Operation>>,
     replied: Notify,
@@ -55,6 +57,7 @@ impl TreeIngressTransport for Transport {
         Box::pin(async move {
             ensure!(worker == self.worker, "invalid route selected");
             let operation = match &request {
+                TreeIngressRequest::Offer { .. } => Some(Operation::Offer),
                 TreeIngressRequest::Commit { .. } => Some(Operation::Commit),
                 TreeIngressRequest::Renew { .. } => Some(Operation::Renew),
                 _ => None,
@@ -97,6 +100,7 @@ fn fixture(
                 uploads_per_tree: 2,
             },
         )?),
+        store: store.clone(),
         leases: OwnerLeases::new(store, Duration::from_secs(10), 1024 * 1024)?,
         pause: Mutex::default(),
         replied: Notify::new(),
@@ -127,7 +131,11 @@ async fn closed_explicit_ticket_cannot_be_restored_by_delayed_worker_reply() -> 
     let sender = PeerId::from_digest([3; 32]);
     for operation in [Operation::Commit, Operation::Renew] {
         let offer = offers
-            .offer(sender, VerifiedOwnerManifest::new(empty_tree())?)
+            .offer(
+                offers.reserve(sender)?,
+                sender,
+                VerifiedOwnerManifest::new(empty_tree())?,
+            )
             .await?;
         assert_eq!(offer.worker, transport.worker);
         *transport
@@ -139,6 +147,7 @@ async fn closed_explicit_ticket_cannot_be_restored_by_delayed_worker_reply() -> 
             match operation {
                 Operation::Commit => remote.commit(offer.ticket, sender).await.map(|_| ()),
                 Operation::Renew => remote.renew(offer.ticket, sender).await.map(|_| ()),
+                Operation::Offer => unreachable!(),
             }
         });
         tokio::time::timeout(Duration::from_secs(2), transport.replied.notified()).await?;
@@ -191,7 +200,11 @@ async fn definitive_worker_expiry_revokes_manifest_and_fences_delayed_proof() ->
     let (offers, transport) = fixture(root.path(), Duration::from_secs(5))?;
     let sender = PeerId::from_digest([3; 32]);
     let offer = offers
-        .offer(sender, VerifiedOwnerManifest::new(empty_tree())?)
+        .offer(
+            offers.reserve(sender)?,
+            sender,
+            VerifiedOwnerManifest::new(empty_tree())?,
+        )
         .await?;
     offers.commit(offer.ticket, sender).await?;
     assert!(offers.manifest(offer.id)?.is_some());
@@ -235,5 +248,203 @@ async fn definitive_worker_expiry_revokes_action_scoped_offer() -> Result<()> {
     assert!(!input.live());
     assert!(input.refresh().await.is_err());
     drop(input);
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_reservation_replay_binds_sender_manifest_and_worker() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (offers, transport) = fixture(root.path(), Duration::from_secs(5))?;
+    let sender = PeerId::from_digest([3; 32]);
+    let other = PeerId::from_digest([4; 32]);
+    let manifest = empty_tree();
+    let id = transport.store.publish_tree(&manifest, Vec::new())?;
+    let initial_sessions = offers.sessions.available_permits();
+    let initial_metadata = offers.metadata.available_permits();
+    let ticket = offers.reserve(sender)?;
+    assert_eq!(offers.count()?, 1);
+    assert_eq!(offers.sessions.available_permits(), initial_sessions - 1);
+    assert!(transport.ingress.refresh(ticket).is_err());
+    let verified = VerifiedOwnerManifest::new(manifest.clone())?;
+    assert!(
+        offers
+            .offer(ticket, other, Arc::clone(&verified))
+            .await
+            .is_err()
+    );
+    assert!(offers.abandon(ticket, other).is_err());
+    let offer = offers.offer(ticket, sender, Arc::clone(&verified)).await?;
+    assert_eq!(offer.ticket, ticket);
+    assert_eq!(offer.id, id);
+    assert_eq!(
+        offers.offer(ticket, sender, Arc::clone(&verified)).await?,
+        offer
+    );
+    assert_eq!(offers.sessions.available_permits(), initial_sessions - 1);
+    let mut different = manifest;
+    different.root.mode = 0o700;
+    assert!(
+        offers
+            .offer(ticket, sender, VerifiedOwnerManifest::new(different)?)
+            .await
+            .is_err()
+    );
+    assert_eq!(offers.count()?, 1);
+    offers.commit(ticket, sender).await?;
+    assert_eq!(transport.store.evict_tree(id)?, crate::Eviction::Pinned);
+    offers.close(ticket, sender).await?;
+    assert!(offers.offer(ticket, sender, verified).await.is_err());
+    assert!(transport.ingress.refresh(ticket).is_err());
+    assert_eq!(offers.count()?, 0);
+    assert_eq!(offers.sessions.available_permits(), initial_sessions);
+    assert_eq!(offers.metadata.available_permits(), initial_metadata);
+    Ok(())
+}
+
+#[tokio::test]
+async fn abandoned_explicit_reservation_fences_inflight_worker_admission() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (offers, transport) = fixture(root.path(), Duration::from_secs(5))?;
+    let sender = PeerId::from_digest([3; 32]);
+    let manifest = empty_tree();
+    let id = transport.store.publish_tree(&manifest, Vec::new())?;
+    let sessions = offers.sessions.available_permits();
+    let metadata = offers.metadata.available_permits();
+    let ingress = transport.ingress.reservation_usage()?;
+    let ticket = offers.reserve(sender)?;
+    *transport
+        .pause
+        .lock()
+        .map_err(|_| anyhow!("test pause poisoned"))? = Some(Operation::Offer);
+    let remote = Arc::clone(&offers);
+    let admission = tokio::spawn(async move {
+        remote
+            .offer(ticket, sender, VerifiedOwnerManifest::new(manifest)?)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), transport.replied.notified()).await?;
+    assert_eq!(transport.ingress.refresh(ticket)?.id, id);
+    assert_eq!(transport.ingress.reservation_usage()?.0, ingress.0 + 1);
+    assert_eq!(transport.store.evict_tree(id)?, crate::Eviction::Pinned);
+    offers.abandon(ticket, sender)?;
+    assert_eq!(offers.count()?, 0);
+    transport.release.notify_one();
+    assert!(
+        admission
+            .await?
+            .is_err_and(|error| error.is::<NativeLeaseRejected>())
+    );
+    // The late response is fenced, and the worker ticket's guard must
+    // release its exact reservation without waiting for either idle timeout.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while transport.ingress.refresh(ticket).is_ok() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        while transport.store.evict_tree(id)? == crate::Eviction::Pinned {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    assert_eq!(offers.sessions.available_permits(), sessions);
+    assert_eq!(offers.metadata.available_permits(), metadata);
+    assert_eq!(transport.ingress.reservation_usage()?, ingress);
+    assert_eq!(offers.count()?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn unused_explicit_reservation_is_bounded_and_reaped() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (offers, transport) = fixture(root.path(), Duration::from_millis(500))?;
+    let sender = PeerId::from_digest([3; 32]);
+    let capacity = offers.sessions.available_permits();
+    let tickets = (0..capacity)
+        .map(|_| offers.reserve(sender))
+        .collect::<Result<Vec<_>>>()?;
+    assert!(
+        offers
+            .reserve(sender)
+            .is_err_and(|error| error.is::<NativeServiceBusy>())
+    );
+    assert_eq!(offers.count()?, capacity);
+    tokio::time::sleep(Duration::from_millis(550)).await;
+    assert_eq!(offers.reap()?, capacity);
+    assert_eq!(offers.sessions.available_permits(), capacity);
+    assert_eq!(offers.count()?, 0);
+    for ticket in tickets {
+        assert!(transport.ingress.refresh(ticket).is_err());
+        assert!(
+            offers
+                .offer(ticket, sender, VerifiedOwnerManifest::new(empty_tree())?)
+                .await
+                .is_err()
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn abandon_only_retires_the_named_explicit_offer() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (offers, transport) = fixture(root.path(), Duration::from_secs(5))?;
+    let sender = PeerId::from_digest([3; 32]);
+    let first = empty_tree();
+    let mut second = first.clone();
+    second.root.mode = 0o700;
+    let first_id = transport.store.publish_tree(&first, Vec::new())?;
+    let second_id = transport.store.publish_tree(&second, Vec::new())?;
+    let initial_sessions = offers.sessions.available_permits();
+    let initial_metadata = offers.metadata.available_permits();
+    let initial_ingress = transport.ingress.reservation_usage()?;
+    let first_ticket = offers.reserve(sender)?;
+    offers
+        .offer(first_ticket, sender, VerifiedOwnerManifest::new(first)?)
+        .await?;
+    let first_metadata = offers.metadata.available_permits();
+    let first_ingress = transport.ingress.reservation_usage()?;
+    let second_ticket = offers.reserve(sender)?;
+    offers
+        .offer(second_ticket, sender, VerifiedOwnerManifest::new(second)?)
+        .await?;
+    assert_eq!(offers.count()?, 2);
+    assert_eq!(
+        transport.ingress.reservation_usage()?.0,
+        initial_ingress.0 + 2
+    );
+    assert_eq!(
+        transport.store.evict_tree(first_id)?,
+        crate::Eviction::Pinned
+    );
+    assert_eq!(
+        transport.store.evict_tree(second_id)?,
+        crate::Eviction::Pinned
+    );
+
+    offers.abandon(second_ticket, sender)?;
+    offers.abandon(second_ticket, sender)?;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while transport.ingress.refresh(second_ticket).is_ok()
+            || transport.store.evict_tree(second_id)? == crate::Eviction::Pinned
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    assert_eq!(offers.count()?, 1);
+    assert_eq!(offers.sessions.available_permits(), initial_sessions - 1);
+    assert_eq!(offers.metadata.available_permits(), first_metadata);
+    assert_eq!(transport.ingress.reservation_usage()?, first_ingress);
+    assert_eq!(transport.ingress.refresh(first_ticket)?.id, first_id);
+    assert_eq!(
+        transport.store.evict_tree(first_id)?,
+        crate::Eviction::Pinned
+    );
+    offers.close(first_ticket, sender).await?;
+    assert_eq!(offers.count()?, 0);
+    assert_eq!(offers.sessions.available_permits(), initial_sessions);
+    assert_eq!(offers.metadata.available_permits(), initial_metadata);
+    assert_eq!(transport.ingress.reservation_usage()?, initial_ingress);
     Ok(())
 }

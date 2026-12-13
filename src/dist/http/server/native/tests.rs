@@ -83,6 +83,14 @@ fn limits() -> SessionLimits {
 
 type ObservedPlacementInputs = Arc<Mutex<Vec<std::sync::Weak<crate::dist::NativeInputBlobs>>>>;
 
+#[derive(Default, Clone, Copy)]
+enum TreeOfferFault {
+    #[default]
+    None,
+    LoseNext,
+    Lost(Ticket),
+}
+
 struct TestEndpoint {
     url: url::Url,
     scheduler: ServerId,
@@ -106,6 +114,7 @@ struct TestEndpoint {
     maintenance_marker: std::path::PathBuf,
     prefetch_requests: Arc<std::sync::atomic::AtomicUsize>,
     tree_open_fault: Arc<std::sync::atomic::AtomicUsize>,
+    tree_offer_fault: Arc<Mutex<TreeOfferFault>>,
 }
 fn make_client(endpoint: &TestEndpoint, token: &str) -> Result<NativeCacheClient> {
     let peer = match token {
@@ -458,6 +467,7 @@ struct FixtureWorkerState {
     pause_owner: Arc<OwnerPause>,
     prefetch_requests: Arc<std::sync::atomic::AtomicUsize>,
     tree_open_fault: Arc<std::sync::atomic::AtomicUsize>,
+    tree_offer_fault: Arc<Mutex<TreeOfferFault>>,
 }
 
 fn fixture_worker_router(state: &FixtureWorkerState) -> Router {
@@ -588,6 +598,7 @@ fn fixture_worker_state(
             pause_owner,
             prefetch_requests: Arc::default(),
             tree_open_fault: Arc::default(),
+            tree_offer_fault: Arc::default(),
         },
         sessions,
     ))
@@ -762,6 +773,7 @@ fn with_native_service_timeout(
             maintenance_marker,
             prefetch_requests: worker_state.prefetch_requests,
             tree_open_fault: worker_state.tree_open_fault,
+            tree_offer_fault: worker_state.tree_offer_fault,
         };
         let outcome = operation(&endpoint, &sessions, &network, &observations);
         drop(endpoint);
@@ -870,7 +882,7 @@ fn fixture_native_router(
         source_plan: Arc::clone(&source_plan),
         replicate: None,
     };
-    native_router(
+    let router = native_router(
         move |request, role, operation| {
             if operation == "input_prefetch" {
                 prefetch_requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -940,7 +952,43 @@ fn fixture_native_router(
         },
         &commit_routes,
         1024 * 1024,
-    )
+    );
+    drop(commit_routes);
+    inject_tree_offer_fault(router, worker_state)
+}
+
+fn inject_tree_offer_fault(router: Router, worker_state: &FixtureWorkerState) -> Router {
+    let tree_offer_fault = Arc::clone(&worker_state.tree_offer_fault);
+    let fault_ingress = Arc::clone(&worker_state.ingress);
+    let fault_store = worker_state.store.clone();
+    router.layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let fault = Arc::clone(&tree_offer_fault);
+            let ingress = Arc::clone(&fault_ingress);
+            let store = fault_store.clone();
+            async move {
+                let lose = request.uri().path() == "/api/v5/native/client/tree_offer"
+                    && matches!(*fault.lock().unwrap(), TreeOfferFault::LoseNext);
+                let response = next.run(request).await;
+                if !lose || !response.status().is_success() {
+                    return response;
+                }
+                let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap();
+                let offer: crate::build_runtime::wire::RoutedTreeOffer =
+                    decode_metadata(&body, 1024 * 1024).unwrap();
+                // Fault is injected after real worker registration and pinning.
+                assert_eq!(ingress.refresh(offer.ticket).unwrap().id, offer.id);
+                assert_eq!(
+                    store.evict_tree(offer.id).unwrap(),
+                    crate::build_runtime::Eviction::Pinned
+                );
+                *fault.lock().unwrap() = TreeOfferFault::Lost(offer.ticket);
+                StatusCode::GATEWAY_TIMEOUT.into_response()
+            }
+        },
+    ))
 }
 
 #[test]
@@ -1004,6 +1052,7 @@ fn maintenance_waits_for_retention_admissions_and_tree_offers_then_fences_new_re
         for operation in [
             ReservationControl::OpenRetention,
             ReservationControl::OpenAdmission,
+            ReservationControl::OpenTreeOffer,
         ] {
             let result =
                 runtime.block_on(client.reservation_control(operation, Duration::from_secs(2)));
@@ -4233,6 +4282,88 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
         assert_eq!(client.wait_input_for_test(ticket)?, InputPoll::Complete);
         worker.fail(ticket)?;
         client.close(ticket)?;
+        Ok(())
+    })
+}
+
+#[test]
+fn explicit_tree_offer_lost_reply_reclaims_scheduler_and_worker_reservation() -> Result<()> {
+    with_native_service(|endpoint, sessions, _, _| {
+        let client = make_client(endpoint, "client-token")?;
+        let tree = TreeManifest {
+            root: bulk_upload_fixture_metadata(),
+            entries: BTreeMap::new(),
+        };
+        let id = endpoint.worker_store.publish_tree(&tree, Vec::new())?;
+        *endpoint.tree_offer_fault.lock().unwrap() = TreeOfferFault::LoseNext;
+        assert!(client.offer_tree(&tree).is_err());
+        let TreeOfferFault::Lost(ticket) = *endpoint.tree_offer_fault.lock().unwrap() else {
+            anyhow::bail!("fault did not follow a real ingress reservation");
+        };
+        assert_eq!(sessions.maintenance_leases()?.tree_offers, 0);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if endpoint.ingress.refresh(ticket).is_err()
+                && endpoint.worker_store.evict_tree(id)? != crate::build_runtime::Eviction::Pinned
+            {
+                break;
+            }
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "lost reply orphaned worker ingress or pins"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let next = client.offer_tree(&tree)?;
+        assert_ne!(next.ticket, ticket);
+        client.commit_tree(next.ticket)?;
+        client.close_tree(next.ticket)?;
+        assert_eq!(sessions.maintenance_leases()?.tree_offers, 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn explicit_tree_offer_failed_encoding_reclaims_real_ingress() -> Result<()> {
+    with_native_service(|endpoint, sessions, _, _| {
+        let client = make_client(endpoint, "client-token")?;
+        let sender = endpoint.client.current()?.id()?;
+        let runtime = crate::http_client::io_runtime()?;
+        let tree = TreeManifest {
+            root: bulk_upload_fixture_metadata(),
+            entries: BTreeMap::new(),
+        };
+        let id = endpoint.worker_store.publish_tree(&tree, Vec::new())?;
+        let ticket = runtime
+            .block_on(
+                client
+                    .reservation_control(ReservationControl::OpenTreeOffer, Duration::from_secs(5)),
+            )?
+            .context("missing explicit reservation")?;
+        // Execute the same scheduler response encoder as the HTTP handler,
+        // with an output budget too small for even a successful empty offer.
+        let error = runtime
+            .block_on(offer_tree_response(
+                sessions,
+                sender,
+                ticket,
+                tree.clone(),
+                1,
+            ))
+            .expect_err("offer unexpectedly encoded");
+        assert!(error.is::<sccache_binary_codec::Error>(), "{error:#}");
+        assert_eq!(sessions.maintenance_leases()?.tree_offers, 0);
+        assert!(endpoint.ingress.refresh(ticket).is_err());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while endpoint.worker_store.evict_tree(id)? == crate::build_runtime::Eviction::Pinned {
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "failed encoding orphaned worker pins"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let next = client.offer_tree(&tree)?;
+        client.close_tree(next.ticket)?;
         Ok(())
     })
 }
