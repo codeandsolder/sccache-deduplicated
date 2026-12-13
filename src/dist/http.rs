@@ -2078,7 +2078,7 @@ mod server {
     /// An initialized worker whose listener and heartbeat run on the node runtime.
     /// Keep this owner outside the runtime until all its blocking handlers have drained.
     pub struct WorkerService<S> {
-        _handler: Arc<S>,
+        handler: Arc<S>,
         #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
         peer: Arc<PeerCredentials>,
         runner: Option<futures::future::BoxFuture<'static, Result<()>>>,
@@ -2106,7 +2106,7 @@ mod server {
         #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
         #[must_use = "the submission service must share the worker store"]
         pub fn observation_store(&self) -> crate::build_runtime::NativeStore {
-            self._handler.tree_ingress().store()
+            self.handler.tree_ingress().store()
         }
 
         /// Close in-process content admission and wait for any active open
@@ -2126,6 +2126,7 @@ mod server {
         /// # Errors
         /// Returns a listener failure or an attempt to run an already consumed service.
         pub async fn run(&mut self) -> Result<()> {
+            let _owner = &self.handler;
             self.runner
                 .take()
                 .context("worker service already run")?
@@ -2283,7 +2284,7 @@ mod server {
                 }
             });
             Ok(WorkerService {
-                _handler: handler,
+                handler,
                 #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
                 peer,
                 runner: Some(runner),

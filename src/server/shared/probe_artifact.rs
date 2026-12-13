@@ -28,31 +28,31 @@ pub(super) struct Reference {
 /// Keep artifact references in a server-selected domain disjoint from
 /// ordinary opaque inline publications. No peer can submit a CAS reference
 /// via the inline memo protocol and subsequently ask to open that blob.
-pub(crate) fn scope(inline_scope: ContentId) -> ContentId {
+pub fn scope(inline_scope: ContentId) -> ContentId {
     let mut hash = blake3::Hasher::new_derive_key("sccache CAS compiler observation scope v1");
     hash.update(&inline_scope.0);
     ContentId(*hash.finalize().as_bytes())
 }
 
-pub(crate) enum ArtifactUpdate {
+pub enum ArtifactUpdate {
     Keep,
     Discard,
     Publish(File),
 }
 
 /// A lease distinguishes a retainable miss from an unavailable memo.
-pub(crate) enum Offer {
+pub enum Offer {
     Unavailable,
     Retained(Option<Artifact>),
 }
 
-pub(crate) struct Artifact {
+pub struct Artifact {
     pub(super) reference: Reference,
     pub(super) file: File,
 }
 
 impl Artifact {
-    pub(crate) fn decode<T: serde::de::DeserializeOwned>(self) -> Result<T> {
+    pub fn decode<T: serde::de::DeserializeOwned>(self) -> Result<T> {
         let mut reader =
             BlobReader::open(self.file, BlobEncoding::try_from(self.reference.encoding)?)?;
         ensure!(
@@ -68,7 +68,7 @@ impl Artifact {
 
 /// Execute the same bounded artifact transaction locally as in the private
 /// broker. Without a lease, never populate CAS with an unreachable proof.
-pub(crate) fn transact<T>(
+pub fn transact<T>(
     memo: &ProbeStore,
     key: [u8; 32],
     work: impl FnOnce(Offer) -> Result<(T, ArtifactUpdate)>,
@@ -101,7 +101,7 @@ pub(crate) fn transact<T>(
 /// Producer-side publication is an immutable anonymous descriptor, not a
 /// pathname for the privileged supervisor to open. Use the existing bounded
 /// metadata codec without accumulating a second in-memory encoded frame.
-pub(crate) fn encode(value: &impl Serialize) -> Result<File> {
+pub fn encode(value: &impl Serialize) -> Result<File> {
     let mut file = File::from(memfd_create(
         "sccache-compiler-observation",
         MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
@@ -134,7 +134,7 @@ impl Read for Positional<'_> {
 
 /// Verify and publish the producer's actual bytes before any reference is
 /// admitted to the scoped memo. The caller cannot select an unrelated blob.
-pub(crate) fn publish(store: &NativeStore, file: &File) -> Result<Update> {
+pub fn publish(store: &NativeStore, file: &File) -> Result<Update> {
     ensure!(
         fcntl_get_seals(file)?.contains(SEALS),
         "unsealed compiler observation"
@@ -159,7 +159,7 @@ pub(crate) fn publish(store: &NativeStore, file: &File) -> Result<Update> {
     Ok(update)
 }
 
-pub(crate) fn load(store: &NativeStore, candidate: &[u8]) -> Result<Option<Artifact>> {
+pub fn load(store: &NativeStore, candidate: &[u8]) -> Result<Option<Artifact>> {
     let blob: BlobRef = crate::ipc::decode(candidate)?;
     ensure!(
         blob.size > 0 && blob.size <= LIMIT,
@@ -174,6 +174,7 @@ pub(crate) fn load(store: &NativeStore, candidate: &[u8]) -> Result<Option<Artif
         "mismatched observation retention root"
     );
     let (file, encoding) = lease.open_physical(blob.id)?;
+    store.record_input_demand([&lease])?;
     Ok(Some(Artifact {
         reference: Reference {
             blob,

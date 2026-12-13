@@ -684,16 +684,15 @@ impl MemoTransport {
             ArtifactUpdate::Keep => pending.complete(Update::Keep),
             ArtifactUpdate::Discard => pending.complete(Update::Discard),
             ArtifactUpdate::Publish(file) => {
-                if let Some(ticket) = pending.ticket.take() {
-                    if let Err(error) =
+                if let Some(ticket) = pending.ticket.take()
+                    && let Err(error) =
                         self.exchange(&ProbeRequest::PublishArtifact { ticket }, |stream| {
                             send_descriptors(stream, &[&file])?;
                             let reply: Reply<()> = read_sync_frame(stream)?;
                             reply.map_err(anyhow::Error::msg)
                         })
-                    {
-                        warn!("shared compiler artifact publication unavailable: {error:#}");
-                    }
+                {
+                    warn!("shared compiler artifact publication unavailable: {error:#}");
                 }
             }
         }

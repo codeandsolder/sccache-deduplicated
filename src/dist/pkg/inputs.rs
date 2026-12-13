@@ -137,7 +137,7 @@ impl CompilerInputs {
     /// query. Bind existing regular files read-only, rather than copying the
     /// toolchain or populating a second content store. The caller owns the
     /// private root until the query exits.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn discovery_sandbox(
         self,
         root: &Path,

@@ -288,7 +288,7 @@ impl ProbeStore {
         }
     }
 
-    pub(crate) fn artifact_store(&self) -> Option<&crate::build_runtime::NativeStore> {
+    pub(crate) const fn artifact_store(&self) -> Option<&crate::build_runtime::NativeStore> {
         self.store.as_ref()
     }
 

@@ -2,7 +2,7 @@
 //! lookup witness and its captured content tree are still current.
 use super::{discovery::DiscoveryPaths, native::NativePreparation};
 use crate::{
-    build_runtime::{ContentId, DiscoveryMode},
+    build_runtime::DiscoveryMode,
     server::activity::{IntervalKind, TraceInterval},
 };
 use anyhow::Result;
@@ -67,18 +67,24 @@ impl Query<'_> {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod retained {
-    use super::*;
+    use super::{DiscoveryPaths, Policy, Query};
     use crate::{
-        build_runtime::{FileVersion, QueryControl, TreeId, discovery::ProbeWitness},
+        build_runtime::{
+            ContentId, DiscoveryMode, FileVersion, QueryControl, TreeId, discovery::ProbeWitness,
+        },
         dist::{PathTransformer, pkg::CompilerInputs},
+        server::activity::TraceInterval,
         server::shared::probe_artifact::{self, ArtifactUpdate, Offer},
     };
-    use anyhow::ensure;
+    use anyhow::{Result, ensure};
     use serde::{Deserialize, Serialize};
     use std::{
-        fs,
+        collections::BTreeMap,
+        fs::{self, File},
         io::Write as _,
         os::unix::{fs::MetadataExt as _, process::ExitStatusExt as _},
+        path::{Path, PathBuf},
+        process::Output,
     };
 
     #[derive(Serialize, Deserialize)]
@@ -92,6 +98,27 @@ mod retained {
         stderr: Vec<u8>,
         writes: BTreeMap<PathBuf, Vec<u8>>,
         destination: Option<OutputDestination>,
+    }
+
+    // Borrow the captured streams rather than duplicate large translations.
+    #[derive(Serialize)]
+    struct Publication<'a> {
+        witness: &'a ProbeWitness,
+        tree: TreeId,
+        paths: &'a DiscoveryPaths,
+        #[serde(with = "serde_bytes")]
+        stdout: &'a [u8],
+        #[serde(with = "serde_bytes")]
+        stderr: &'a [u8],
+        writes: BTreeMap<PathBuf, Vec<u8>>,
+        destination: Option<OutputDestination>,
+    }
+
+    struct PublicationInput<'a> {
+        witness: Option<ProbeWitness>,
+        output: &'a Output,
+        writes: BTreeMap<PathBuf, Vec<u8>>,
+        destination: Result<Option<OutputDestination>>,
     }
 
     /// The output may be missing on the next invocation. Bind the parent
@@ -271,10 +298,10 @@ mod retained {
         }
 
         fn effects_match(&self, writes: &BTreeMap<PathBuf, Vec<u8>>) -> bool {
-            match &self.depfile {
-                Some(path) => writes.len() == 1 && writes.contains_key(path),
-                None => writes.is_empty(),
-            }
+            self.depfile.as_ref().map_or_else(
+                || writes.is_empty(),
+                |path| writes.len() == 1 && writes.contains_key(path),
+            )
         }
 
         fn current(
@@ -300,6 +327,139 @@ mod retained {
                 && proof.witness.validate_in(self.cwd, control)?)
         }
 
+        fn reuse(
+            &self,
+            candidate: probe_artifact::Artifact,
+            policy: &Policy,
+            control: &QueryControl<'_>,
+        ) -> Result<Option<(Output, DiscoveryPaths)>> {
+            let mut proof: Proof = candidate.decode()?;
+            if !self.current(&proof, policy, control)? {
+                return Ok(None);
+            }
+            control.check()?;
+            for (path, bytes) in &proof.writes {
+                proof
+                    .destination
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("missing depfile destination"))?
+                    .replay(path, bytes, &proof.witness)?;
+            }
+            if !proof.witness.validate_in(self.cwd, control)? {
+                return Ok(None);
+            }
+            proof.paths.proof = Some(std::sync::Arc::new(proof.witness));
+            Ok(Some((
+                Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: proof.stdout,
+                    stderr: proof.stderr,
+                },
+                proof.paths,
+            )))
+        }
+
+        fn publish(
+            &self,
+            observed: PublicationInput<'_>,
+            paths: &mut DiscoveryPaths,
+            policy: &Policy,
+            control: &QueryControl<'_>,
+        ) -> Result<Option<File>> {
+            let Some(witness) = observed.witness else {
+                return Ok(None);
+            };
+            if !observed.output.status.success()
+                || !known(paths, policy)
+                || !self.effects_match(&observed.writes)
+                || !witness.validate_in(self.cwd, control)?
+            {
+                return Ok(None);
+            }
+            let destination = observed.destination?;
+            for (path, bytes) in &observed.writes {
+                regular_output(path)?;
+                if !destination
+                    .as_ref()
+                    .is_some_and(|destination| destination.matches(path))
+                    || witness.contains_inode(FileVersion::from(&fs::metadata(path)?))
+                    || fs::read(path)? != *bytes
+                {
+                    return Ok(None);
+                }
+            }
+            let tree = capture(&witness, paths, policy)?;
+            if !witness.validate_in(self.cwd, control)? {
+                return Ok(None);
+            }
+            let file = probe_artifact::encode(&Publication {
+                witness: &witness,
+                tree,
+                paths,
+                stdout: &observed.output.stdout,
+                stderr: &observed.output.stderr,
+                writes: observed.writes,
+                destination,
+            })?;
+            paths.proof = Some(std::sync::Arc::new(witness));
+            Ok(Some(file))
+        }
+
+        fn cold(
+            &self,
+            policy: &Policy,
+            control: &QueryControl<'_>,
+        ) -> Result<((Output, DiscoveryPaths), ArtifactUpdate)> {
+            control.check()?;
+            let destination = self
+                .depfile
+                .as_ref()
+                .map(|path| OutputDestination::capture(path))
+                .transpose();
+            let mut command = super::super::process_command(self.executable);
+            command
+                .current_dir(self.cwd)
+                .env_clear()
+                .envs(self.environment)
+                .args(self.arguments);
+            let mut excluded = self.excluded.clone();
+            excluded.extend(self.depfile.iter().cloned());
+            let (output, mut observed) = {
+                let _interval = TraceInterval::new(self.phase);
+                crate::build_runtime::discovery::query(
+                    command,
+                    self.private,
+                    &excluded,
+                    self.stdin,
+                    DiscoveryMode::NormalizeAndWitness,
+                    control,
+                )?
+            };
+            let witness = observed.probe_witness.take();
+            let writes = std::mem::take(&mut observed.output_writes);
+            let mut paths = DiscoveryPaths::from_runtime(observed);
+            let publication = self.publish(
+                PublicationInput {
+                    witness,
+                    output: &output,
+                    writes,
+                    destination,
+                },
+                &mut paths,
+                policy,
+                control,
+            );
+            let update = match publication {
+                Ok(Some(file)) => ArtifactUpdate::Publish(file),
+                Ok(None) => ArtifactUpdate::Discard,
+                Err(error) => {
+                    debug!("source preprocessing observation not retained: {error:#}");
+                    ArtifactUpdate::Discard
+                }
+            };
+            Ok(((output, paths), update))
+        }
+
         pub(super) fn retained(
             &self,
             policy: &Policy,
@@ -317,136 +477,25 @@ mod retained {
                     self.excluded,
                     &self.depfile,
                 ),
-            )?;
+            );
+            let Ok(key) = key else {
+                return self.ordinary();
+            };
             super::super::preparation::with_discovery_control(|control| {
                 memo.artifact(key, |offer| {
                     let Offer::Retained(candidate) = offer else {
                         return Ok((self.ordinary()?, ArtifactUpdate::Discard));
                     };
                     if let Some(candidate) = candidate {
-                        let hit = (|| -> Result<Option<_>> {
-                            let mut proof: Proof = candidate.decode()?;
-                            if !self.current(&proof, policy, control)? {
-                                return Ok(None);
-                            }
-                            control.check()?;
-                            for (path, bytes) in &proof.writes {
-                                proof
-                                    .destination
-                                    .as_ref()
-                                    .ok_or_else(|| anyhow::anyhow!("missing depfile destination"))?
-                                    .replay(path, bytes, &proof.witness)?;
-                            }
-                            if !proof.witness.validate_in(self.cwd, control)? {
-                                return Ok(None);
-                            }
-                            proof.paths.proof = Some(std::sync::Arc::new(proof.witness));
-                            Ok(Some((
-                                Output {
-                                    status: std::process::ExitStatus::from_raw(0),
-                                    stdout: proof.stdout,
-                                    stderr: proof.stderr,
-                                },
-                                proof.paths,
-                            )))
-                        })();
-                        match hit {
+                        match self.reuse(candidate, policy, control) {
                             Ok(Some(result)) => return Ok((result, ArtifactUpdate::Keep)),
                             Ok(None) => {}
                             Err(error) => {
-                                debug!("source preprocessing observation unavailable: {error:#}")
+                                debug!("source preprocessing observation unavailable: {error:#}");
                             }
                         }
                     }
-                    control.check()?;
-                    let destination = self
-                        .depfile
-                        .as_ref()
-                        .map(|path| OutputDestination::capture(path))
-                        .transpose();
-                    let mut command = super::super::process_command(self.executable);
-                    command
-                        .current_dir(self.cwd)
-                        .env_clear()
-                        .envs(self.environment)
-                        .args(self.arguments);
-                    let mut excluded = self.excluded.clone();
-                    excluded.extend(self.depfile.iter().cloned());
-                    let (output, mut observed) = {
-                        let _interval = TraceInterval::new(self.phase);
-                        crate::build_runtime::discovery::query(
-                            command,
-                            self.private,
-                            &excluded,
-                            self.stdin,
-                            DiscoveryMode::NormalizeAndWitness,
-                            control,
-                        )?
-                    };
-                    let witness = observed.probe_witness.take();
-                    let writes = std::mem::take(&mut observed.output_writes);
-                    let mut paths = DiscoveryPaths::from_runtime(observed);
-                    let publication = (|| -> Result<Option<_>> {
-                        let Some(witness) = witness else {
-                            return Ok(None);
-                        };
-                        if !output.status.success()
-                            || !known(&paths, policy)
-                            || !self.effects_match(&writes)
-                            || !witness.validate_in(self.cwd, control)?
-                        {
-                            return Ok(None);
-                        }
-                        let destination = destination?;
-                        for (path, bytes) in &writes {
-                            regular_output(path)?;
-                            if !destination
-                                .as_ref()
-                                .is_some_and(|destination| destination.matches(path))
-                                || witness.contains_inode(FileVersion::from(&fs::metadata(path)?))
-                                || fs::read(path)? != *bytes
-                            {
-                                return Ok(None);
-                            }
-                        }
-                        let tree = capture(&witness, &paths, policy)?;
-                        if !witness.validate_in(self.cwd, control)? {
-                            return Ok(None);
-                        }
-                        // Borrow the captured streams rather than duplicate large translations.
-                        #[derive(Serialize)]
-                        struct Publication<'a> {
-                            witness: &'a ProbeWitness,
-                            tree: TreeId,
-                            paths: &'a DiscoveryPaths,
-                            #[serde(with = "serde_bytes")]
-                            stdout: &'a [u8],
-                            #[serde(with = "serde_bytes")]
-                            stderr: &'a [u8],
-                            writes: BTreeMap<PathBuf, Vec<u8>>,
-                            destination: Option<OutputDestination>,
-                        }
-                        let file = probe_artifact::encode(&Publication {
-                            witness: &witness,
-                            tree,
-                            paths: &paths,
-                            stdout: &output.stdout,
-                            stderr: &output.stderr,
-                            writes,
-                            destination,
-                        })?;
-                        paths.proof = Some(std::sync::Arc::new(witness));
-                        Ok(Some(file))
-                    })();
-                    let update = match publication {
-                        Ok(Some(file)) => ArtifactUpdate::Publish(file),
-                        Ok(None) => ArtifactUpdate::Discard,
-                        Err(error) => {
-                            debug!("source preprocessing observation not retained: {error:#}");
-                            ArtifactUpdate::Discard
-                        }
-                    };
-                    Ok(((output, paths), update))
+                    self.cold(policy, control)
                 })
             })
         }

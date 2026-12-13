@@ -6,7 +6,7 @@ pub mod digests;
 mod executor;
 mod peer;
 #[cfg(feature = "dist-client")]
-pub(crate) mod probe_artifact;
+pub mod probe_artifact;
 #[cfg(feature = "dist-client")]
 pub mod probe_store;
 pub use peer::Peer;

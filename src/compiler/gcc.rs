@@ -1149,8 +1149,10 @@ pub(super) fn trace_source_preprocessing(
     cwd: &Path,
     environment: &[(OsString, OsString)],
     stdin: Option<&[u8]>,
-    phase: crate::server::activity::IntervalKind,
-    policy: Option<&super::source_preprocessing::Policy>,
+    proof: (
+        crate::server::activity::IntervalKind,
+        Option<&super::source_preprocessing::Policy>,
+    ),
 ) -> Result<(process::Output, super::discovery::DiscoveryPaths)> {
     let arguments = preprocess_arguments(
         parsed_args,
@@ -1178,8 +1180,8 @@ pub(super) fn trace_source_preprocessing(
     let depfile = parsed_args
         .dependency_args
         .windows(2)
-        .filter_map(|pair| (pair[0] == "-MF").then(|| cwd.join(&pair[1])))
-        .last();
+        .rfind(|pair| pair[0] == "-MF")
+        .map(|pair| cwd.join(&pair[1]));
     let (output, mut paths) = super::source_preprocessing::Query {
         executable,
         arguments: &arguments,
@@ -1188,10 +1190,10 @@ pub(super) fn trace_source_preprocessing(
         private: private.path(),
         excluded: &excluded,
         stdin,
-        phase,
+        phase: proof.0,
         depfile,
     }
-    .run(policy)?;
+    .run(proof.1)?;
     for output in parsed_args.outputs.values() {
         paths.files.remove(&cwd.join(&output.path));
     }

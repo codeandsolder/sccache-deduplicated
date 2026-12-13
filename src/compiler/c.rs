@@ -2336,8 +2336,10 @@ where
                     &directory,
                     &query_environment,
                     stdin.as_deref(),
-                    crate::server::activity::IntervalKind::CPreprocessor,
-                    proof.as_ref(),
+                    (
+                        crate::server::activity::IntervalKind::CPreprocessor,
+                        proof.as_ref(),
+                    ),
                 )
             })
             .await??;
@@ -2402,8 +2404,7 @@ where
                                     &directory,
                                     candidate,
                                     stdin.as_deref(),
-                                    crate::server::activity::IntervalKind::CAlternateClockPreprocessor,
-                                    proof.as_ref(),
+                                    (crate::server::activity::IntervalKind::CAlternateClockPreprocessor, proof.as_ref()),
                                 )?;
                             Ok(candidate_output.status == output.status
                                 && candidate_output.stdout == output.stdout
@@ -2577,8 +2578,7 @@ where
                     &directory,
                     &query_environment,
                     stdin.as_deref(),
-                    crate::server::activity::IntervalKind::CPreprocessor,
-                    None,
+                    (crate::server::activity::IntervalKind::CPreprocessor, None),
                 )
             })
             .await??;
@@ -3317,8 +3317,10 @@ where
                         &directory,
                         &environment,
                         None,
-                        crate::server::activity::IntervalKind::CTokenlessPreprocessor,
-                        proof.as_ref(),
+                        (
+                            crate::server::activity::IntervalKind::CTokenlessPreprocessor,
+                            proof.as_ref(),
+                        ),
                     )
                 })
                 .await?;

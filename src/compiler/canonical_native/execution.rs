@@ -607,6 +607,26 @@ impl ExecutionProjection {
         Ok(inputs)
     }
 
+    fn probe_mapping(
+        &self,
+        paths: &super::super::discovery::DiscoveryPaths,
+        additional: &[PathBuf],
+        physical_cwd: &Path,
+    ) -> Result<crate::build_runtime::MappedTree> {
+        let mut inputs = self.source_inputs(paths, additional)?;
+        inputs.directory(physical_cwd)?;
+        verify_file_placements(
+            &mut inputs,
+            paths
+                .files
+                .iter()
+                .chain(additional)
+                .chain(&paths.executed_files)
+                .chain(&paths.interpreter_files),
+        )?;
+        inputs.into_native_mapping()
+    }
+
     /// Qualify the original-source replay using its complete captured
     /// content identity before and after the probe. The actual action must
     /// consume the same tree. This follows the mapped-tree quiescence
@@ -620,7 +640,6 @@ impl ExecutionProjection {
         expected: &[u8],
         preparation: &super::super::native::NativePreparation,
     ) -> Result<Self> {
-        use crate::build_runtime::sandbox::SandboxInvocation;
         let capture = || {
             preparation.prepare_mapping(
                 self.source_inputs(paths, additional)?
@@ -628,43 +647,8 @@ impl ExecutionProjection {
             )
         };
         let before = capture()?;
-        let mut inputs = self.source_inputs(paths, additional)?;
-        inputs.directory(physical_cwd)?;
-        verify_file_placements(
-            &mut inputs,
-            paths
-                .files
-                .iter()
-                .chain(additional)
-                .chain(&paths.executed_files)
-                .chain(&paths.interpreter_files),
-        )?;
-        let mut arguments = Vec::new();
-        for argument in ArgsIter::new(
-            command.arguments.iter().map(OsString::from),
-            (gcc::ARGS, clang::ARGS),
-        )
-        .with_double_dashes()
-        {
-            let argument = argument?;
-            match argument.flag_str() {
-                Some("-c") => arguments.push("-E".into()),
-                Some("-o" | "-fmodule-output") => {}
-                _ => arguments.extend(argument.iter_os_strings()),
-            }
-        }
-        let invocation = SandboxInvocation::new(
-            command.executable.clone().into(),
-            arguments,
-            Path::new(&command.cwd),
-            command
-                .env_vars
-                .iter()
-                .map(|(name, value)| (name.into(), value.into())),
-            0o022,
-        )?
-        .with_argv0(command.argv0.clone())?;
-        let mapping = inputs.into_native_mapping()?;
+        let mapping = self.probe_mapping(paths, additional, physical_cwd)?;
+        let invocation = preprocessing_invocation(command)?;
         let verify = |mapping: crate::build_runtime::MappedTree,
                       control: &crate::build_runtime::QueryControl<'_>| {
             let _interval = crate::server::activity::TraceInterval::new(
@@ -748,6 +732,37 @@ impl ExecutionProjection {
         self.verified_tree = Some(verified);
         Ok(self)
     }
+}
+
+fn preprocessing_invocation(
+    command: &NativeCommand,
+) -> Result<crate::build_runtime::sandbox::SandboxInvocation> {
+    use crate::build_runtime::sandbox::SandboxInvocation;
+    let mut arguments = Vec::new();
+    for argument in ArgsIter::new(
+        command.arguments.iter().map(OsString::from),
+        (gcc::ARGS, clang::ARGS),
+    )
+    .with_double_dashes()
+    {
+        let argument = argument?;
+        match argument.flag_str() {
+            Some("-c") => arguments.push("-E".into()),
+            Some("-o" | "-fmodule-output") => {}
+            _ => arguments.extend(argument.iter_os_strings()),
+        }
+    }
+    SandboxInvocation::new(
+        command.executable.clone().into(),
+        arguments,
+        Path::new(&command.cwd),
+        command
+            .env_vars
+            .iter()
+            .map(|(name, value)| (name.into(), value.into())),
+        0o022,
+    )?
+    .with_argv0(command.argv0.clone())
 }
 
 /// Qualify inode equivalence against actual normalized input placements.
@@ -1130,6 +1145,7 @@ mod tests {
                     ],
                     debug_only,
                     explicit_prefix_maps: false,
+                    fixed_ast_base: false,
                 };
                 let original = paths.compiler_options().collect::<Vec<_>>();
                 let projection = ExecutionProjection::new(&paths);
