@@ -1900,15 +1900,32 @@ fn package_discovery_pins_only_the_receiver_selected_exact_archive_owner() -> Re
         peer: test_peer(2),
         job: 17,
     };
-    let ticket = service
-        .register_tree_delivery(
-            Ticket([0; 32]),
-            receiver,
-            test_peer(3),
-            InputManifest::new(manifest)?,
-            None,
-        )?
-        .ticket;
+    let mut req = request()?;
+    req.root = ExecutionRoot {
+        id,
+        recipe: TreeRecipe::union(manifest.root, [id]),
+    };
+    req.input_trees = BTreeSet::from([id]);
+    let NativeAdmission::Compile { ticket: parent } = service.admit(
+        None,
+        req.clone(),
+        Publisher::Client,
+        ActionMode::Reuse,
+        BTreeMap::from([(id, manifest)]),
+    )?
+    else {
+        bail!("missing package receiver action");
+    };
+    service.schedule(parent, &req, test_peer(3), selection(), |_, _| {
+        Ok(ScheduleReply::Assigned(WorkerAllocation {
+            worker_name: Some("package receiver".into()),
+            peer: test_peer(2),
+            job: 17,
+            routes: sccache_peer_identity::RouteSet::new("127.0.0.1:12345".parse()?, []),
+            auth: "test".into(),
+        }))
+    })?;
+    let ticket = service.open_tree(id, receiver, parent)?.ticket;
     let archive = BlobRef {
         id: ContentId::of(&archive_bytes),
         size: u64::try_from(archive_bytes.len())?,
