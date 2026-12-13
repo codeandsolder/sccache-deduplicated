@@ -3313,9 +3313,22 @@ fn record_compiler_stage(
 
 fn requires_physical_replay(
     result: &Result<(NativeBuildResult, crate::build_runtime::ActionKey)>,
+    direct_link: bool,
 ) -> bool {
     match result {
-        Ok((result, _)) => !result.output.status.success(),
+        Ok((result, _)) => {
+            !result.output.status.success()
+                || (direct_link
+                    && [&result.output.stdout, &result.output.stderr]
+                        .into_iter()
+                        .any(|bytes| {
+                            memchr::memmem::find(
+                                bytes,
+                                link_inputs::relocation::LOGICAL_ROOT.as_bytes(),
+                            )
+                            .is_some()
+                        }))
+        }
         Err(error) => error.is::<super::artifact_relocation::RelocationFailure>(),
     }
 }
@@ -3416,7 +3429,7 @@ pub(super) async fn compile(
             .execute(plan, mode, BTreeSet::new(), pool)
             .await;
         if let Some((replay, original_key)) = physical_replay
-            && requires_physical_replay(&result)
+            && requires_physical_replay(&result, direct_link)
         {
             let key = original_key.unwrap_or_else(|| {
                 if relocate_split_dwarf {

@@ -19,7 +19,7 @@ const DEP_TARGET: &str = "__sccache_compound_input__";
 const DEP_PREFIX: [&str; 5] = ["-M", "-MF", "-", "-MT", DEP_TARGET];
 
 mod projection;
-pub(super) use projection::{SourceObservation, SourceProbe};
+pub(super) use projection::{ProjectedSource, SourceObservation, SourceProbe};
 
 #[derive(Default)]
 pub(super) struct CompileGraph {

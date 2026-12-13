@@ -1424,40 +1424,8 @@ impl LinkInputs {
         // The verified loader closure replaces the caller's search path, and
         // ordinary driver execution does not retain orchestration variables.
         let mut environment = execution_environment(capture, &tools, preserve_search);
-        let source = if relocate_relative.is_some()
-            && driver.native_elf_linker
-            && !driver.opaque_driver
-            && !closure.information_exit
-            && let Some(probe) = &driver.compilation.source_probe
-        {
-            match probe.observe(
-                &driver.executable,
-                &capture.cwd,
-                &environment,
-                &driver.compilation.generated,
-            ) {
-                Ok((source, paths)) => {
-                    driver.compilation.inputs.extend(
-                        paths
-                            .files
-                            .into_iter()
-                            .chain(paths.executed_files)
-                            .chain(paths.interpreter_files)
-                            .filter(|path| {
-                                path.is_file() && !driver.compilation.generated.contains(path)
-                            }),
-                    );
-                    driver.compilation.directories.extend(paths.directories);
-                    Some(source)
-                }
-                Err(error) => {
-                    debug!("compound source observation rejected: {error:#}");
-                    None
-                }
-            }
-        } else {
-            None
-        };
+        let source = relocate_relative
+            .and_then(|_| observe_compound_source(&mut driver, &closure, capture, &environment));
         let mut relative_root = relocate_relative.and_then(|_| {
             self.relative_link_root(
                 &driver,
@@ -1510,38 +1478,15 @@ impl LinkInputs {
             .as_ref()
             .map(|sources| inputs.selected_native_files(sources))
             .transpose()?;
-        let (inputs, compound_replay, projected_arguments) =
-            if let (Some(projected), Some(root), Some(native)) =
-                (compound, &relative_root, relocate_relative)
-            {
-                let physical = inputs.clone().into_native_mapping()?;
-                let candidate = inputs
-                    .with_root_mapping(root.clone(), PathBuf::from(relocation::LOGICAL_ROOT))
-                    .and_then(pkg::ToolchainPackageBuilder::into_native_mapping)
-                    .and_then(|candidate| {
-                        projected
-                            .verify(&candidate, &tools, native)
-                            .map(|verified| (candidate, verified))
-                    });
-                match candidate {
-                    Ok((candidate, verified)) => {
-                        let replay = CompoundReplay {
-                            inputs: physical,
-                            arguments: capture.arguments.clone(),
-                            environment: std::mem::replace(&mut environment, projected.environment),
-                            verified,
-                        };
-                        (candidate, Some(replay), Some(projected.arguments))
-                    }
-                    Err(error) => {
-                        debug!("compound source proof rejected: {error:#}");
-                        relative_root = None;
-                        (physical, None, None)
-                    }
-                }
-            } else {
-                (inputs.into_native_mapping()?, None, None)
-            };
+        let (inputs, compound_replay, projected_arguments) = finish_compound_mapping(
+            inputs,
+            compound,
+            &mut relative_root,
+            relocate_relative,
+            &tools,
+            capture,
+            &mut environment,
+        )?;
         Ok(DirectDriverPlan {
             tools,
             inputs,
@@ -1559,5 +1504,80 @@ impl LinkInputs {
             archive_projection,
             environment,
         })
+    }
+}
+
+fn observe_compound_source(
+    driver: &mut driver::DriverPlan,
+    closure: &closure::LinkClosure,
+    capture: &super::link_capture::CapturedInvocation,
+    environment: &BTreeMap<OsString, OsString>,
+) -> Option<compile::SourceObservation> {
+    if !driver.native_elf_linker || driver.opaque_driver || closure.information_exit {
+        return None;
+    }
+    let probe = driver.compilation.source_probe.as_ref()?;
+    match probe.observe(
+        &driver.executable,
+        &capture.cwd,
+        environment,
+        &driver.compilation.generated,
+    ) {
+        Ok((source, paths)) => {
+            driver.compilation.inputs.extend(
+                paths
+                    .files
+                    .into_iter()
+                    .chain(paths.executed_files)
+                    .chain(paths.interpreter_files)
+                    .filter(|path| path.is_file() && !driver.compilation.generated.contains(path)),
+            );
+            driver.compilation.directories.extend(paths.directories);
+            Some(source)
+        }
+        Err(error) => {
+            debug!("compound source observation rejected: {error:#}");
+            None
+        }
+    }
+}
+
+fn finish_compound_mapping(
+    inputs: pkg::ToolchainPackageBuilder,
+    compound: Option<compile::ProjectedSource>,
+    relative_root: &mut Option<PathBuf>,
+    native: Option<&super::NativePreparation>,
+    tools: &pkg::NativeToolchain,
+    capture: &super::link_capture::CapturedInvocation,
+    environment: &mut BTreeMap<OsString, OsString>,
+) -> Result<(MappedTree, Option<CompoundReplay>, Option<Vec<OsString>>)> {
+    let (Some(projected), Some(root), Some(native)) = (compound, relative_root.as_ref(), native)
+    else {
+        return Ok((inputs.into_native_mapping()?, None, None));
+    };
+    let physical = inputs.clone().into_native_mapping()?;
+    let candidate = inputs
+        .with_root_mapping(root.clone(), PathBuf::from(relocation::LOGICAL_ROOT))
+        .and_then(pkg::ToolchainPackageBuilder::into_native_mapping)
+        .and_then(|candidate| {
+            projected
+                .verify(&candidate, tools, native)
+                .map(|verified| (candidate, verified))
+        });
+    match candidate {
+        Ok((candidate, verified)) => {
+            let replay = CompoundReplay {
+                inputs: physical,
+                arguments: capture.arguments.clone(),
+                environment: std::mem::replace(environment, projected.environment),
+                verified,
+            };
+            Ok((candidate, Some(replay), Some(projected.arguments)))
+        }
+        Err(error) => {
+            debug!("compound source proof rejected: {error:#}");
+            *relative_root = None;
+            Ok((physical, None, None))
+        }
     }
 }

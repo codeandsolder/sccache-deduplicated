@@ -5861,12 +5861,20 @@ fn native_staged_linker_runtime() -> Result<()> {
             native_gcc_lto_subprocess_closure,
         ),
         (
-            "Clang compound LTO thread retirement",
-            native_clang_lto_compound_link,
-        ),
-        (
             "Rust SDK driver search environment",
             native_rust_sdk_driver_search_environment,
+        ),
+    ])
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
+fn native_staged_compound_lto_coordinates() -> Result<()> {
+    direct_compiler_stages(&[
+        ("GCC compound LTO coordinates", native_gcc_lto_compound_link),
+        (
+            "Clang compound LTO coordinates",
+            native_clang_lto_compound_link,
         ),
     ])
 }
@@ -6563,32 +6571,79 @@ fn lto_link_and_replay(
 }
 
 fn native_clang_lto_compound_link(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
-    let clang = Path::new("/usr/bin/clang");
-    fs::write(fixture.cwd.join("dep.c"), b"int dep(void){return 73;}\n")?;
-    fs::write(
-        fixture.cwd.join("main.c"),
-        b"extern int dep(void); int main(void){return dep()!=73;}\n",
-    )?;
-    fixture.run(
-        clang,
-        &["-O2", "-g", "-flto", "-c", "dep.c", "-o", "clang-dep.o"],
+    verify_compound_lto_projection(fixture, "clang", &["-flto", "-fuse-ld=lld"])
+}
+
+fn native_gcc_lto_compound_link(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    verify_compound_lto_projection(fixture, "gcc", &["-flto=1"])
+}
+
+/// A compound source/link action must share both its execution key and its
+/// independently generated executable, not merely one cached output.
+fn verify_compound_lto_projection(
+    fixture: &DirectCompilerFixture<'_>,
+    compiler: &str,
+    flags: &[&str],
+) -> Result<()> {
+    let compiler = PathBuf::from("/usr/bin").join(compiler);
+    let roots = [
+        fixture.cwd.join("first"),
+        fixture.cwd.join("other/deep/second"),
+    ];
+    for root in &roots {
+        for directory in ["src", "include", "build"] {
+            fs::create_dir_all(root.join(directory))?;
+        }
+        fs::write(
+            root.join("src/main.c"),
+            concat!(
+                "#include <value.h>\n",
+                "extern int dep(void);\n",
+                "int main(void) { return dep() + VALUE; }\n",
+            ),
+        )?;
+        fs::write(root.join("include/value.h"), "#define VALUE 13\n")?;
+    }
+    fs::write(roots[0].join("src/dep.c"), "int dep(void) { return 29; }\n")?;
+    fixture.run_configured(
+        &compiler,
+        &["-g", "-O2", "-flto", "-c", "../src/dep.c", "-o", "dep.o"],
         None,
+        |command| {
+            command.current_dir(roots[0].join("build"));
+        },
     )?;
-    lto_link_and_replay(
-        fixture,
-        clang,
-        &[
-            "-O2",
-            "-g",
-            "-flto",
-            "-fuse-ld=lld",
-            "main.c",
-            "clang-dep.o",
-            "-o",
-            "clang-program",
-        ],
-        "clang-program",
-    )
+    fs::copy(roots[0].join("build/dep.o"), roots[1].join("build/dep.o"))?;
+    let link = |root: &Path, refresh: bool| {
+        let mut args = vec!["-g", "-O2"];
+        args.extend_from_slice(flags);
+        args.extend(["-I../include", "../src/main.c", "dep.o", "-o", "program"]);
+        fixture.run_configured(&compiler, &args, None, |command| {
+            command.current_dir(root.join("build"));
+            if refresh {
+                command.env("SCCACHE_RECACHE", "1");
+            }
+        })
+    };
+    let (key, origin) = action_report(&link(&roots[0], false)?)?;
+    assert_eq!(origin, "worker");
+    let baseline = fs::read(roots[0].join("build/program"))?;
+    let program = roots[1].join("build/program");
+    for refresh in [false, true] {
+        assert_eq!(
+            action_report(&link(&roots[1], refresh)?)?,
+            (key.clone(), if refresh { "worker" } else { "hit" }.into())
+        );
+        assert_eq!(fs::read(&program)?, baseline);
+        assert_eq!(Command::new(&program).status()?.code(), Some(42));
+    }
+    fs::write(roots[1].join("include/value.h"), "#define VALUE 14\n")?;
+    let (changed, origin) = action_report(&link(&roots[1], false)?)?;
+    assert_ne!(changed, key);
+    assert_eq!(origin, "worker");
+    assert_ne!(fs::read(&program)?, baseline);
+    assert_eq!(Command::new(&program).status()?.code(), Some(43));
+    Ok(())
 }
 
 /// GCC's linker plugin must discover its late compiler subprocesses even

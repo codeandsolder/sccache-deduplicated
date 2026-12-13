@@ -61,6 +61,7 @@ fn ast_or_invocation_contract(arg: &OsStr) -> bool {
             | b"-emit-header-unit"
             | b"-fcanon-prefix-map"
             | b"-frecord-gcc-switches"
+            | b"-grecord-gcc-switches"
             | b"-frecord-command-line"
             | b"-grecord-command-line"
             | b"-gcodeview-command-line"
@@ -70,6 +71,8 @@ fn ast_or_invocation_contract(arg: &OsStr) -> bool {
     ) || [
         b"-fmodule-file".as_slice(),
         b"-fmodule-map-file",
+        b"-fmodule-header",
+        b"-fmodule-mapper",
         b"-fmodules-cache-path",
         b"-fmodule-output",
         b"-include-pch",

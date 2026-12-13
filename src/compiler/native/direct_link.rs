@@ -214,10 +214,11 @@ impl<T: CommandCreatorSync> CompilerHasher<T> for LinkHasher {
         &mut self,
         context: GenerateHashKeyContext<'_, T>,
     ) -> Result<HashResult> {
-        let native = match context.intent {
-            crate::compiler::DiscoveryIntent::Native(native) => native,
-            #[cfg(test)]
-            _ => anyhow::bail!("native scheduler is required for linking"),
+        #[cfg(not(test))]
+        let crate::compiler::DiscoveryIntent::Native(native) = context.intent;
+        #[cfg(test)]
+        let crate::compiler::DiscoveryIntent::Native(native) = context.intent else {
+            anyhow::bail!("native scheduler is required for linking");
         };
         let executable = self.executable.clone();
         let arguments = self.arguments.clone();
@@ -284,7 +285,7 @@ impl Compilation for LinkCompilation {
         let original = self.compound_replay.as_ref()?;
         let mut replay = self.clone();
         replay.inputs = original.inputs.clone();
-        replay.arguments = original.arguments.clone();
+        replay.arguments.clone_from(&original.arguments);
         replay.environment = original
             .environment
             .iter()
