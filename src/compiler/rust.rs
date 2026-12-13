@@ -1339,6 +1339,15 @@ fn native_unstable_permission<'a>(
     }
 }
 
+/// The same ordered compiler closure already used by the compilation key.
+fn cpu_query_identity(digests: &[ContentId]) -> ContentId {
+    let mut hash = blake3::Hasher::new_derive_key("sccache rust CPU query compiler v1");
+    for digest in digests {
+        hash.update(digest.as_bytes());
+    }
+    ContentId(*hash.finalize().as_bytes())
+}
+
 /// Keep compiler and loader inputs, not per-crate Cargo metadata or
 /// orchestration, in the identity of synthetic host CPU queries.
 fn cpu_query_environment(env: &[(OsString, OsString)]) -> Vec<(OsString, OsString)> {
@@ -2181,17 +2190,25 @@ impl CompilerQuery<'_> {
         &self,
         creator: T,
         cpu: Option<&str>,
+        identity: ContentId,
     ) -> Result<String> {
-        parse_native_profile(&self.query(creator, cpu, CpuQueryKind::Profile).await?)
+        parse_native_profile(
+            &self
+                .query(creator, cpu, identity, CpuQueryKind::Profile)
+                .await?,
+        )
     }
 
     async fn features<T: CommandCreatorSync>(
         &self,
         creator: T,
         cpu: Option<&str>,
+        identity: ContentId,
     ) -> Result<BTreeSet<String>> {
         Ok(parse_cfg_target_features(
-            &self.query(creator, cpu, CpuQueryKind::Features).await?,
+            &self
+                .query(creator, cpu, identity, CpuQueryKind::Features)
+                .await?,
         ))
     }
 
@@ -2199,6 +2216,7 @@ impl CompilerQuery<'_> {
         &self,
         creator: T,
         cpu: Option<&str>,
+        identity: ContentId,
         kind: CpuQueryKind,
     ) -> Result<String> {
         let (arguments, source): (&[&str], Option<&[u8]>) = match kind {
@@ -2228,7 +2246,7 @@ impl CompilerQuery<'_> {
                 source.map(<[u8]>::to_vec),
                 // The caller's CPU capabilities are stable for the lifetime
                 // of the host-local daemon memo, including native queries.
-                Reuse::Verified,
+                Reuse::Immutable(identity),
             )
             .await?;
         String::from_utf8(output.stdout).context("Rust CPU probe output was not UTF-8")
@@ -3713,6 +3731,7 @@ where
 
         // Synthetic CPU queries do not compile caller source or execute its
         // macros. Cargo package metadata and orchestration are not inputs.
+        let cpu_identity = cpu_query_identity(&compiler_shlibs_digests);
         let cpu_environment = cpu_query_environment(&env_vars);
         let cpu_queries = CompilerQuery {
             executable: &self.executable,
@@ -3725,7 +3744,7 @@ where
                 profile.clone()
             } else {
                 match cpu_queries
-                    .profile((*creator).clone(), Some("native"))
+                    .profile((*creator).clone(), Some("native"), cpu_identity)
                     .await
                 {
                     Ok(profile) => profile,
@@ -3758,15 +3777,17 @@ where
             {
                 if native_target {
                     let native_features = cpu_queries
-                        .features((*creator).clone(), Some("native"))
+                        .features((*creator).clone(), Some("native"), cpu_identity)
                         .await;
-                    let baseline_profile = cpu_queries.profile((*creator).clone(), None).await;
+                    let baseline_profile = cpu_queries
+                        .profile((*creator).clone(), None, cpu_identity)
+                        .await;
                     match (native_features, baseline_profile) {
                         (Ok(native_features), Ok(baseline_profile)) => {
                             if let Some((baseline_cpu, _)) = native_profile_parts(&baseline_profile)
                             {
                                 match cpu_queries
-                                    .features((*creator).clone(), Some(baseline_cpu))
+                                    .features((*creator).clone(), Some(baseline_cpu), cpu_identity)
                                     .await
                                 {
                                     Ok(baseline_features) => {
@@ -7491,21 +7512,47 @@ mod test {
             environment: &environment,
             pool: &pool,
         };
-        // Let the freshly created directory pass the filesystem witness's
-        // timestamp window before collecting the first observation.
-        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+        let identity = cpu_query_identity(&[ContentId::of(b"installed compiler fixture")]);
+        let other_directory = tempfile::tempdir()?;
+        let other_query = CompilerQuery {
+            cwd: other_directory.path(),
+            ..query
+        };
         admission
             .scope(async {
-                let profile = query.profile(creator.clone(), Some("native")).await?;
-                let features = query.features(creator.clone(), Some("native")).await?;
+                let profile = query
+                    .profile(creator.clone(), Some("native"), identity)
+                    .await?;
+                let features = query
+                    .features(creator.clone(), Some("native"), identity)
+                    .await?;
                 assert!(native_profile_parts(&profile).is_some());
                 let hits = memo.hits();
                 assert_eq!(
-                    query.profile(creator.clone(), Some("native")).await?,
+                    other_query
+                        .profile(creator.clone(), Some("native"), identity)
+                        .await?,
                     profile
                 );
-                assert_eq!(query.features(creator, Some("native")).await?, features);
+                assert_eq!(
+                    other_query
+                        .features(creator.clone(), Some("native"), identity)
+                        .await?,
+                    features
+                );
                 assert_eq!(memo.hits() - hits, 2, "native CPU probes executed again");
+                let changed_identity = cpu_query_identity(&[ContentId::of(b"another compiler")]);
+                assert_eq!(
+                    other_query
+                        .profile(creator, Some("native"), changed_identity)
+                        .await?,
+                    profile
+                );
+                assert_eq!(
+                    memo.hits() - hits,
+                    2,
+                    "changed compiler identity reused old result"
+                );
                 Ok(())
             })
             .await

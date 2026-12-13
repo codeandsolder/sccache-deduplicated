@@ -1,6 +1,6 @@
 //! Cache observations of explicit compiler queries, never constructed
-//! compiler/proxy objects. Every reuse verifies the actual filesystem inputs
-//! (including absent lookups and selected executable/interpreter images).
+//! compiler/proxy objects. Filesystem-dependent queries validate their lookup
+//! witness; synthetic queries of an identified compiler reuse host-local results.
 use crate::build_runtime::ContentId;
 use crate::build_runtime::{DiscoveryMode, QueryControl, discovery::ProbeWitness};
 use crate::server::shared::{
@@ -395,7 +395,7 @@ impl ProbeMemo {
             {
                 return Ok((None, Update::Keep));
             }
-            self.query_retained(invocation, candidate, control)
+            Self::query_record(invocation, candidate, control)
                 .map(|(output, update)| (Some(output), update))
         })?;
         control.check()?;
@@ -403,26 +403,57 @@ impl ProbeMemo {
             return Ok(output);
         }
         let output = self.transact(invocation.key(), |candidate| {
-            self.query_retained(invocation, candidate.and_then(Record::decode), control)
+            Self::query_record(invocation, candidate.and_then(Record::decode), control)
         })?;
         control.check()?;
         Ok(output)
     }
 
-    fn query_retained(
+    /// Synthetic queries depend on the identified compiler, explicit query
+    /// operands and stable host capabilities, not the crate's filesystem.
+    /// The supervisor memo is host-local and is reset when it restarts.
+    pub(super) fn run_immutable(
         &self,
         invocation: &Invocation,
-        candidate: Option<Record>,
-        control: &QueryControl<'_>,
-    ) -> Result<(Output, Update)> {
-        #[cfg(test)]
-        let observed = matches!(&candidate, Some(Record::Observed(_)));
-        let result = Self::query_record(invocation, candidate, control)?;
-        #[cfg(test)]
-        if observed && matches!(&result.1, Update::Keep) {
-            self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        Ok(result)
+        identity: ContentId,
+    ) -> Result<Output> {
+        let mut hash = blake3::Hasher::new_derive_key("sccache immutable compiler query v1");
+        hash.update(identity.as_bytes());
+        hash.update(&invocation.shared_key().0);
+        let key = ProbeKey(*hash.finalize().as_bytes());
+        super::preparation::with_discovery_control(|control| {
+            control.check()?;
+            self.transact(key, |candidate| {
+                if let Some((stdout, stderr)) =
+                    candidate.and_then(|bytes| crate::ipc::decode::<(Vec<u8>, Vec<u8>)>(bytes).ok())
+                {
+                    ensure!(
+                        stdout.len().saturating_add(stderr.len()) as u64 <= control.output_limit,
+                        "compiler discovery output exceeded its budget"
+                    );
+                    control.check()?;
+                    #[cfg(test)]
+                    self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    trace!("immutable compiler query memo hit");
+                    return Ok((
+                        Output {
+                            status: std::process::ExitStatus::from_raw(0),
+                            stdout,
+                            stderr,
+                        },
+                        Update::Keep,
+                    ));
+                }
+                let (output, _) = invocation.execute(DiscoveryMode::CaptureOnly, control)?;
+                control.check()?;
+                let update = if Record::eligible(&output) {
+                    Update::Publish(crate::ipc::encode(&(&output.stdout, &output.stderr))?)
+                } else {
+                    Update::Discard
+                };
+                Ok((output, update))
+            })
+        })
     }
 
     #[cfg(test)]

@@ -17,6 +17,8 @@ use crate::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Reuse {
     Verified,
+    /// A synthetic query of an already identified compiler on this host.
+    Immutable(crate::build_runtime::ContentId),
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     VerifiedTokenlessSyntax,
     CaptureOnly,
@@ -134,7 +136,10 @@ pub(super) fn run_sync(
             )
             .capture_only(reuse == Reuse::CaptureOnly)
             .interval(reuse.interval());
-            return memo.run_sync(&invocation);
+            return match reuse {
+                Reuse::Immutable(identity) => memo.run_immutable(&invocation, identity),
+                _ => memo.run_sync(&invocation),
+            };
         }
     }
     let mut command = crate::compiler::process_command(executable);
