@@ -51,7 +51,7 @@ case "$tier" in
       execution::tests::concurrent_namespace_operations_preserve_observation_order
       execution::tests::process_aliases_resolve_through_caller_symlinks_without_importing_procfs
       execution::tests::descriptor_aliases_preserve_unnamed_and_unlinked_inodes
-      execution::tests::source_loader_and_opaque_reads_of_same_inode_remain_distinct
+      compiler::native::tests::native_observed_rust_cross_edit_reuses_verified_work_products
       execution::tests::distinct_roots_execute_their_own_source_bytes_via_cached_file_overlays
       compiler::native::tests::native_substituted_assembler_observation_replays_and_invalidates
       compiler::native::tests::native_runtime_loader_bootstrap_executes_once
@@ -69,6 +69,7 @@ case "$tier" in
       compiler::probe_memo::tests::mature_compiler_probe_contracts
       compiler::rust::test::native_rust_compiler_files_include_actual_versioned_libraries
       compiler::rust::test::target_facts_reuse_across_crates_and_workspaces
+      compiler::rust::test::root_metadata_reuses_content_across_roots_and_stdin
       compiler::rust::outputs::tests::exact_output_contract_retains_names_and_tracks_source_changes
       discovery::cancellation_stops_detached_descendants_after_pipes_close
       discovery::cancelled_discovery_does_not_launch_a_process

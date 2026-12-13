@@ -171,7 +171,11 @@ impl Integrity {
         self.digest_bytes.fetch_add(blob.size, Ordering::Relaxed);
         #[cfg(not(test))]
         let _ = self;
-        verify_open_inode(reader, blob, version)
+        let verdict = verify_open_inode(reader, blob, version)?;
+        if verdict == Verification::Valid {
+            log::trace!(target: "native_digest_read", "cas bytes={} blob={}", blob.size, blake3::Hash::from_bytes(blob.id.0).to_hex());
+        }
+        Ok(verdict)
     }
 
     #[cfg(test)]

@@ -875,22 +875,18 @@ where
         environment: env_vars,
         pool: &tokio::runtime::Handle::current(),
     }
-    .run_rust(
-        creator,
-        &arguments,
-        stdin,
-        identity.map_or(Reuse::CaptureOnly, Reuse::Immutable),
-    )
+    .source_fact(creator, &arguments, stdin, identity, |stdout| {
+        let output = std::str::from_utf8(stdout).context("Error parsing rustc output")?;
+        Ok(output.lines().map(str::to_owned).collect::<Vec<_>>())
+    })
     .await?;
-
-    let outstr = String::from_utf8(outputs.stdout).context("Error parsing rustc output")?;
     if log_enabled!(Trace) {
         trace!(
-            "get_compiler_outputs in {}: {outstr:?}",
+            "get_compiler_outputs in {}: {outputs:?}",
             fmt_duration_as_secs(&start.elapsed())
         );
     }
-    Ok(outstr.lines().map(std::borrow::ToOwned::to_owned).collect())
+    Ok(outputs)
 }
 
 const STATIC_ARCHIVE_PROBE_NAME: &str = "sccache_native_archive_probe";
@@ -1345,6 +1341,43 @@ fn compiler_query_identity(digests: &[ContentId]) -> ContentId {
         hash.update(digest.as_bytes());
     }
     ContentId(*hash.finalize().as_bytes())
+}
+
+/// Root-parser queries consume the root input and selected target, not the
+/// expanded module graph. Physical locations are used only to read those
+/// inputs; the original query arguments and content identities select the fact.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+fn root_metadata_paths(
+    arguments: &[Argument<ArgData>],
+    stdin: Option<&[u8]>,
+    cwd: &Path,
+    target_spec: Option<&Path>,
+) -> Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    if stdin.is_none() {
+        let source = arguments
+            .iter()
+            .find_map(|argument| match argument {
+                Argument::Raw(path) if path != "--" => Some(cwd.join(path)),
+                _ => None,
+            })
+            .context("missing Rust root input")?;
+        paths.push(source);
+    }
+    paths.extend(target_spec.map(Path::to_owned));
+    Ok(paths)
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+fn root_metadata_identity(
+    compiler: ContentId,
+    digests: &[ContentId],
+    stdin: Option<&[u8]>,
+) -> Result<ContentId> {
+    Ok(ContentId(sccache_binary_codec::encoding().digest(
+        b"rust-root-metadata-inputs-v1",
+        &(compiler, digests, stdin.map(ContentId::of)),
+    )?))
 }
 
 /// Keep compiler and loader inputs, not per-crate Cargo metadata or
@@ -2227,6 +2260,91 @@ impl CompilerQuery<'_> {
         trace!("rustc query: {:?}", prepared.args);
         self.run_checked(creator, prepared, stdin.map(<[u8]>::to_vec), reuse)
             .await
+    }
+
+    /// Reuse a parsed source-dependent fact, not the raw compiler output.
+    /// Key the original arguments before creating any private response file.
+    async fn source_fact<T, V>(
+        &self,
+        creator: &T,
+        arguments: &[OsString],
+        stdin: Option<&[u8]>,
+        identity: Option<ContentId>,
+        decode: impl FnOnce(&[u8]) -> Result<V> + Send + 'static,
+    ) -> Result<V>
+    where
+        T: CommandCreatorSync,
+        V: Serialize + serde::de::DeserializeOwned + Send + 'static,
+    {
+        #[cfg(all(
+            feature = "dist-client",
+            target_os = "linux",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        if let Some(identity) = identity
+            && let Some(memo) = super::preparation::probe_memo()
+        {
+            let key = sccache_binary_codec::encoding().digest(
+                b"rust-source-fact-v1",
+                &(
+                    identity,
+                    self.executable,
+                    super::invocation_argv0(self.executable.as_os_str()),
+                    self.environment,
+                    arguments,
+                ),
+            )?;
+            let executable = self.executable.to_owned();
+            let cwd = self.cwd.to_owned();
+            let environment = self.environment.to_vec();
+            let arguments = arguments.to_vec();
+            let stdin = stdin.map(<[u8]>::to_vec);
+            return super::preparation::blocking(self.pool, move || {
+                memo.memo_value(key, || {
+                    let prepared = super::rust_response::prepare(&executable, &arguments)?;
+                    let output = crate::util::successful_output(super::compiler_query::run_sync(
+                        &executable,
+                        &cwd,
+                        environment,
+                        prepared.args.to_vec(),
+                        stdin,
+                        Reuse::CaptureOnly,
+                    )?)?;
+                    decode(&output.stdout)
+                })
+            })
+            .await?;
+        }
+        let _ = identity;
+        let output = self
+            .run_rust(creator, arguments, stdin, Reuse::CaptureOnly)
+            .await?;
+        decode(&output.stdout)
+    }
+
+    async fn crate_name<T: CommandCreatorSync>(
+        &self,
+        creator: &T,
+        arguments: &[Argument<ArgData>],
+        stdin: Option<&[u8]>,
+        identity: Option<ContentId>,
+    ) -> Result<String> {
+        let mut arguments = arguments
+            .iter()
+            .flat_map(Argument::iter_os_strings)
+            .collect::<Vec<_>>();
+        let position = arguments
+            .iter()
+            .position(|arg| arg == "--")
+            .unwrap_or(arguments.len());
+        arguments.insert(position, "--print=crate-name".into());
+        self.source_fact(creator, &arguments, stdin, identity, |stdout| {
+            let name = std::str::from_utf8(stdout)?.trim();
+            anyhow::ensure!(!name.is_empty(), "rustc did not report a crate name");
+            Ok(name.to_owned())
+        })
+        .await
     }
 
     pub(super) async fn target_fact<T: CommandCreatorSync>(
@@ -3639,37 +3757,6 @@ where
             "missing or unexpected captured Rust stdin"
         );
         let env_vars = effective_environment(env_vars);
-        if self.parsed_args.crate_name.is_empty() {
-            let mut arguments = self
-                .parsed_args
-                .arguments
-                .iter()
-                .flat_map(Argument::iter_os_strings)
-                .collect::<Vec<_>>();
-            arguments.push("--print=crate-name".into());
-            let name = CompilerQuery {
-                executable: &self.executable,
-                cwd: &cwd,
-                environment: &env_vars,
-                pool,
-            }
-            .run_rust(
-                creator,
-                &arguments,
-                self.stdin.as_deref(),
-                Reuse::CaptureOnly,
-            )
-            .await?;
-            std::str::from_utf8(&name.stdout)?
-                .trim()
-                .clone_into(&mut self.parsed_args.crate_name);
-            anyhow::ensure!(
-                !self.parsed_args.crate_name.is_empty(),
-                "rustc did not report a crate name"
-            );
-        }
-        trace!("[{}]: generate_hash_key", self.parsed_args.crate_name);
-
         #[cfg(all(
             feature = "dist-client",
             target_os = "linux",
@@ -3795,6 +3882,46 @@ where
         let target_spec = explicit_target
             .as_ref()
             .or_else(|| named_target.as_ref().map(|spec| &spec.path));
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let root_identity = if let Some(native) = native
+            && (self.parsed_args.crate_name.is_empty()
+                || (self.parsed_args.link_mode != RustLinkMode::None
+                    && crate_types::requires_root(&effective_arguments)))
+        {
+            let paths = root_metadata_paths(
+                &effective_arguments,
+                self.stdin.as_deref(),
+                &cwd,
+                target_spec.map(PathBuf::as_path),
+            )?;
+            let digests = native.hash_files(&paths, pool).await?;
+            Some(root_metadata_identity(
+                compiler_identity,
+                &digests,
+                self.stdin.as_deref(),
+            )?)
+        } else {
+            None
+        };
+        #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+        let root_identity = None;
+        if self.parsed_args.crate_name.is_empty() {
+            self.parsed_args.crate_name = CompilerQuery {
+                executable: &self.executable,
+                cwd: &cwd,
+                environment: &env_vars,
+                pool,
+            }
+            .crate_name(
+                creator,
+                &self.parsed_args.arguments,
+                self.stdin.as_deref(),
+                root_identity,
+            )
+            .await?;
+        }
+        trace!("[{}]: generate_hash_key", self.parsed_args.crate_name);
+
         let target_key = if explicit_target.is_some() {
             Some(OsString::from(format!("{target}.json")))
         } else if target != self.host {
@@ -3979,6 +4106,7 @@ where
                         pool,
                     },
                     (target_spec.is_none()).then_some(compiler_identity),
+                    root_identity,
                 )
                 .await?;
                 self.parsed_args.crate_types = types.archives();
@@ -6923,7 +7051,6 @@ impl RustRuntimeSearch {
         sysroot: &Path,
         canonical: bool,
         opaque: bool,
-        source_driver: Option<&Path>,
     ) -> Result<()> {
         use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
@@ -6935,7 +7062,6 @@ impl RustRuntimeSearch {
         let executables = std::iter::once(rustc)
             .chain(std::iter::once(self.executable.clone()))
             .chain(cargo)
-            .chain(source_driver.map(Path::to_owned))
             .collect::<Vec<_>>();
         if opaque || self.preserve_libraries {
             for executable in executables {
@@ -7172,7 +7298,7 @@ fn test_native_toolchain_contains_only_required_installed_targets() -> Result<()
     fs::copy("/bin/true", bin.join("sccache-clippy-driver"))?;
     fs::copy("/bin/true", bin.join("unrelated-tool"))?;
     let tree = fixture_rust_toolchain(&sysroot, host, target, bin.join("sccache-clippy-driver"))
-        .package_builder(RustToolchainScope::Compiler, None)?
+        .package_builder(RustToolchainScope::Compiler)?
         .into_native_toolchain()?
         .mapping
         .prepare()?;
@@ -7234,123 +7360,12 @@ impl RustToolchainPackager {
         Ok(true)
     }
 
-    pub(super) fn managed_source_driver(
-        &self,
-        command: &crate::build_runtime::CommandSpec,
-        environment: &crate::server::shared::installations::ManagedEnvironment,
-    ) -> Result<Option<crate::build_runtime::BuildPath>> {
-        use crate::build_runtime::CompilerDriver;
-        use std::os::unix::ffi::OsStrExt;
-        if !self.virtual_source_locations
-            && command
-                .arguments
-                .first()
-                .is_none_or(|arg| arg != crate::build_runtime::RUST_INCREMENTAL_ARGUMENT.as_bytes())
-        {
-            return Ok(None);
-        }
-        let stock = self.sysroot.join(BINS_DIR).join("rustc");
-        if self.runtime.executable != stock {
-            return Ok(None);
-        }
-        let companion =
-            stock.with_file_name(crate::build_runtime::runtime_receipt::SOURCE_COMPANION_NAME);
-        if environment.file(&companion)?.is_none() {
-            return Ok(None);
-        }
-        let compiler = environment
-            .compiler(&stock)?
-            .context("missing managed Rust compiler")?;
-        let source = environment
-            .compiler(&companion)?
-            .context("missing managed source companion descriptor")?;
-        let (
-            CompilerDriver::Rust {
-                verbose_version: stock,
-                ..
-            },
-            CompilerDriver::Rust {
-                verbose_version: source,
-                ..
-            },
-        ) = (compiler.driver, source.driver)
-        else {
-            bail!("managed Rust source companion has an incompatible compiler role");
-        };
-        anyhow::ensure!(
-            stock == source,
-            "managed Rust source companion version mismatch"
-        );
-        Ok(Some(crate::build_runtime::BuildPath::new(
-            companion.as_os_str().as_bytes().to_vec(),
-        )?))
-    }
-
-    /// Select only the installed companion of the exact stock compiler.
-    /// Both capability and version are queried through the managed native
-    /// probe path; no local codegen is performed.
-    pub(super) fn source_driver(
-        &self,
-        command: &crate::build_runtime::CommandSpec,
-    ) -> Result<Option<PathBuf>> {
-        if !self.virtual_source_locations
-            && command
-                .arguments
-                .first()
-                .is_none_or(|arg| arg != crate::build_runtime::RUST_INCREMENTAL_ARGUMENT.as_bytes())
-        {
-            return Ok(None);
-        }
-        let stock = self.sysroot.join(BINS_DIR).join("rustc");
-        if self.runtime.executable.canonicalize()? != stock.canonicalize()? {
-            return Ok(None);
-        }
-        let companion =
-            stock.with_file_name(crate::build_runtime::runtime_receipt::SOURCE_COMPANION_NAME);
-        match fs::symlink_metadata(&companion) {
-            Ok(metadata) if metadata.is_file() => {}
-            Ok(_) => bail!("Rust provenance companion is not a regular file"),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
-        }
-        let query = |path: &Path, argument: &str| -> Result<Vec<u8>> {
-            let output = super::compiler_query::run_sync(
-                path,
-                &self.runtime.cwd,
-                self.runtime.environment.clone(),
-                vec![argument.into()],
-                None,
-                super::compiler_query::Reuse::Verified,
-            )?;
-            anyhow::ensure!(
-                output.status.success(),
-                "Rust provenance query failed: {}",
-                path.display()
-            );
-            Ok(output.stdout)
-        };
-        let capability = query(&companion, "--sccache-source-access-version")?;
-        anyhow::ensure!(
-            capability.strip_suffix(b"\n")
-                == Some(
-                    crate::build_runtime::runtime_receipt::source_protocol::CAPABILITY.as_bytes()
-                ),
-            "unsupported Rust provenance companion ABI"
-        );
-        anyhow::ensure!(
-            query(&companion, "-vV")? == query(&stock, "-vV")?,
-            "Rust provenance companion version mismatch"
-        );
-        Ok(Some(companion))
-    }
-
     pub(super) fn package_builder(
         self,
         scope: RustToolchainScope,
-        source_driver: Option<&Path>,
     ) -> Result<pkg::ToolchainPackageBuilder> {
         let alias = self.installation_alias();
-        let mut builder = self.runtime_builder(scope, source_driver, alias.as_deref(), None)?;
+        let mut builder = self.runtime_builder(scope, alias.as_deref(), None)?;
         self.add_libraries(scope, &self.target, &mut builder, |_, _| {})?;
         Ok(builder)
     }
@@ -7383,7 +7398,6 @@ impl RustToolchainPackager {
     fn runtime_builder(
         &self,
         scope: RustToolchainScope,
-        source_driver: Option<&Path>,
         alias: Option<&Path>,
         installed: Option<(&[crate::build_runtime::PreparedTree], &pkg::InstalledFiles)>,
     ) -> Result<pkg::ToolchainPackageBuilder> {
@@ -7397,7 +7411,6 @@ impl RustToolchainPackager {
             &self.sysroot,
             self.canonical,
             scope == RustToolchainScope::Opaque,
-            source_driver,
         )?;
         if scope == RustToolchainScope::Opaque {
             for executable in [
@@ -7474,7 +7487,6 @@ impl RustToolchainPackager {
     pub(super) fn prepare_package(
         self,
         scope: RustToolchainScope,
-        source_driver: Option<&Path>,
         native: Option<&super::native::NativePreparation>,
     ) -> Result<(
         pkg::NativeToolchain,
@@ -7488,7 +7500,7 @@ impl RustToolchainPackager {
                     self.managed_libraries(scope, alias.as_deref(), &root, |mapping| {
                         native.prepare_toolchain_mapping(mapping)
                     })?;
-                let builder = self.runtime_builder(scope, source_driver, alias.as_deref(), None)?;
+                let builder = self.runtime_builder(scope, alias.as_deref(), None)?;
                 root.prefetch(builder.reference_sources())?;
                 let runtime =
                     builder.into_native_toolchain_with(|file, mapping, destination| {
@@ -7503,20 +7515,14 @@ impl RustToolchainPackager {
             }
             let (installed, files) = self.installed_libraries(scope, alias.as_deref(), native)?;
             let runtime = self
-                .runtime_builder(
-                    scope,
-                    source_driver,
-                    alias.as_deref(),
-                    Some((&installed, &files)),
-                )?
+                .runtime_builder(scope, alias.as_deref(), Some((&installed, &files)))?
                 .into_native_toolchain()?;
             return Ok((runtime, installed));
         }
         #[cfg(not(target_env = "gnu"))]
         let _ = native;
         Ok((
-            self.package_builder(scope, source_driver)?
-                .into_native_toolchain()?,
+            self.package_builder(scope)?.into_native_toolchain()?,
             Vec::new(),
         ))
     }
@@ -7555,7 +7561,7 @@ fn native_target_selection_does_not_require_installed_host_std() -> Result<()> {
         target,
         bins.join("rustc"),
     )
-    .package_builder(RustToolchainScope::Compiler, None)?
+    .package_builder(RustToolchainScope::Compiler)?
     .into_native_toolchain()?
     .mapping
     .prepare()?;
@@ -7611,7 +7617,7 @@ fn test_native_rust_toolchain_ignores_only_installation_ledger() -> Result<()> {
     fs::copy("/bin/true", bins.join("rustdoc"))?;
     let tree = |scope| -> Result<_> {
         fixture_rust_toolchain(sysroot, host, host, bins.join("rustc"))
-            .package_builder(scope, None)?
+            .package_builder(scope)?
             .into_native_toolchain()?
             .mapping
             .prepare()
@@ -7623,7 +7629,7 @@ fn test_native_rust_toolchain_ignores_only_installation_ledger() -> Result<()> {
         packager.virtual_source_locations = true;
         packager.declared_inputs = declared_inputs;
         packager
-            .package_builder(scope, None)?
+            .package_builder(scope)?
             .into_native_toolchain()?
             .mapping
             .prepare()
@@ -7890,6 +7896,7 @@ mod test {
                         &creator,
                         &query(),
                         Some(identity),
+                        None,
                     )
                     .await?;
                     assert!(types.archives().staticlib);
@@ -7912,6 +7919,92 @@ mod test {
                         Some(archive.canonicalize()?)
                     );
                     assert_eq!(memo.hits(), if name == "first" { 0 } else { 3 });
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    #[cfg(all(
+        feature = "dist-client",
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[tokio::test]
+    #[ignore = "requires installed rustc and Linux ptrace"]
+    async fn root_metadata_reuses_content_across_roots_and_stdin() -> Result<()> {
+        let rustc = process::Command::new("rustup")
+            .args(["which", "rustc"])
+            .output()?;
+        anyhow::ensure!(rustc.status.success(), "rustc not installed");
+        let rustc = PathBuf::from(std::str::from_utf8(&rustc.stdout)?.trim());
+        let pool = tokio::runtime::Handle::current();
+        let creator = new_creator();
+        let memo = Arc::new(super::super::probe_memo::ProbeMemo::default());
+        let admission =
+            super::super::preparation::Admission::default().with_probes(Arc::clone(&memo));
+        let environment = [("RUSTC_BOOTSTRAP".into(), "1".into())];
+        let compiler = ContentId::of(b"installed compiler fixture");
+        admission
+            .scope(async {
+                for (name, kind, from_stdin, expected_hits) in [
+                    ("first", "rlib", false, 0),
+                    ("first", "rlib", false, 3),
+                    ("second", "staticlib", false, 1),
+                    ("second", "staticlib", false, 3),
+                    ("first", "rlib", true, 1),
+                    ("first", "rlib", true, 3),
+                    ("second", "staticlib", true, 1),
+                    ("second", "staticlib", true, 3),
+                ] {
+                    let root = tempfile::tempdir()?;
+                    let cwd = root.path();
+                    let source = format!(
+                        "#![crate_name = \"{name}\"]\n#![crate_type = \"{kind}\"]\npub fn f() {{}}"
+                    );
+                    let stdin = from_stdin.then_some(source.as_bytes());
+                    let operand = if from_stdin { "-" } else { "lib.rs" };
+                    if !from_stdin {
+                        fs::write(cwd.join(operand), &source)?;
+                    }
+                    let CompilerArguments::Ok(parsed) =
+                        parse_arguments(&[OsString::from(operand)], cwd, NativeLinkPolicy::Split)
+                    else {
+                        bail!("root metadata fixture not parsed");
+                    };
+                    let paths = root_metadata_paths(&parsed.arguments, stdin, cwd, None)?;
+                    let digests = hash_all(&paths, &pool).await?;
+                    let identity = Some(root_metadata_identity(compiler, &digests, stdin)?);
+                    let query = CompilerQuery {
+                        executable: &rustc,
+                        cwd,
+                        environment: &environment,
+                        pool: &pool,
+                    };
+                    let before = memo.hits();
+                    assert_eq!(
+                        query
+                            .crate_name(&creator, &parsed.arguments, stdin, identity)
+                            .await?,
+                        name
+                    );
+                    let types = crate_types::discover(
+                        &parsed.arguments,
+                        stdin,
+                        &creator,
+                        &query,
+                        Some(compiler),
+                        identity,
+                    )
+                    .await?;
+                    assert_eq!(types.archives().rlib, kind == "rlib");
+                    assert_eq!(types.archives().staticlib, kind == "staticlib");
+                    assert_eq!(
+                        memo.hits() - before,
+                        expected_hits,
+                        "source {name} via {operand}"
+                    );
                 }
                 Ok(())
             })

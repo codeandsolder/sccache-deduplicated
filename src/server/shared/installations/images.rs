@@ -274,7 +274,7 @@ for compiler in /opt/sccache-rustup/toolchains/*/bin/rustc; do
     release=${version%% *}
     verbose=$(printf 'rustc %s\nbinary: rustc\nhost: %s\nrelease: %s\n' "$version" "$host" "$release")
     printf '%s\0%s\0%s\0' rust "$compiler" "$verbose"
-    for name in clippy-driver sccache-clippy-driver sccache-rustc-provenance-v3; do
+    for name in clippy-driver sccache-clippy-driver; do
         path=${compiler%/*}/$name
         [ -x "$path" ] || continue
         role=rust
