@@ -132,6 +132,7 @@ impl NativeSessions {
                     }
                     match session.phase {
                         Phase::Admitting(_) => status.admitting += 1,
+                        Phase::TreeOpening(_) => status.pending += 1,
                         Phase::Pending(_) => status.pending += 1,
                         Phase::Publishing(_) => status.publishing += 1,
                         Phase::Ready(_) => status.ready += 1,

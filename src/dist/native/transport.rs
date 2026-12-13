@@ -1385,7 +1385,10 @@ mod tests {
         let control = super::super::action::ActionControl::new(Duration::from_secs(60))?;
         let client = client.for_action(control.clone());
         let ticket = crate::build_runtime::wire::Ticket([7; 32]);
-        let guard = super::super::TreeReadGuard { client, ticket };
+        let guard = super::super::TreeReadGuard {
+            client,
+            ticket: Some(ticket),
+        };
         control.cancellation().cancel();
         drop(guard);
         let body = tokio::time::timeout(Duration::from_secs(5), seen.recv())
@@ -1393,7 +1396,7 @@ mod tests {
             .context("cancelled tree ticket was not closed")?;
         assert_eq!(body.job, None);
         assert!(
-            matches!(body.operation, ActionLifecycle::Close { ticket: closed, delivery: None } if closed == ticket)
+            matches!(body.operation, ActionLifecycle::CloseTreeDelivery(closed) if closed == ticket)
         );
         Ok(())
     }

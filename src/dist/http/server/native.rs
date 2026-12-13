@@ -37,7 +37,7 @@ use crate::{
     },
     config::scheduler::NativeCacheConfig,
     dist::native::{
-        BlobSourceRequest, CommitRequest, InputPrefetchRequest, ManifestRequest, OpenTreeRequest,
+        BlobSourceRequest, CommitRequest, InputPrefetchRequest, ManifestRequest,
         PackageAcquisition, PackageDiscoverRequest, PackageLocator, PackagePinRequest,
         PackageUpstreams, RetainRequest, ScheduleRequest, StatusRequest, codec,
         ingress::{receive_blob, receive_package},
@@ -2222,8 +2222,8 @@ fn dispatch(
             encode(&plans, limit)
         }
         "tree_open" if matches!(publisher, Publisher::Worker { .. }) => {
-            let OpenTreeRequest { action, tree } = metadata(request, limit)?;
-            encode(&sessions.open_tree(tree, publisher, action)?, limit)
+            let ticket = metadata(request, limit)?;
+            encode(&sessions.open_tree(ticket, publisher)?, limit)
         }
         "begin" if matches!(publisher, Publisher::Worker { .. }) => {
             let ManifestRequest { ticket, manifest } = metadata(request, limit)?;

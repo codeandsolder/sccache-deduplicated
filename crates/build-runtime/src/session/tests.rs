@@ -205,6 +205,29 @@ where
 }
 
 impl TestService {
+    fn open_tree(&self, id: TreeId, reader: Publisher, action: Ticket) -> Result<TreeRead> {
+        let ticket =
+            self.reserve_tree_delivery(action, reader, TreeDeliveryTarget::Required(id))?;
+        let result = self.sessions.open_tree(ticket, reader);
+        if result.is_err() {
+            self.close_tree_delivery(ticket, reader)?;
+        }
+        result
+    }
+
+    async fn open_incremental(
+        &self,
+        action: Ticket,
+        reader: Publisher,
+    ) -> Result<Option<TreeRead>> {
+        let ticket = self.reserve_tree_delivery(action, reader, TreeDeliveryTarget::Incremental)?;
+        let result = self.sessions.open_incremental(ticket, reader).await;
+        if !matches!(result, Ok(Some(_))) {
+            self.close_tree_delivery(ticket, reader)?;
+        }
+        result
+    }
+
     fn admit(
         &self,
         trace: Option<crate::wire::TraceContext>,
@@ -2104,6 +2127,18 @@ fn verify_worker_tree_fetch(
         assert!(run(service.incremental_predecessors(ticket, wrong)).is_err());
     }
     let read = service.open_tree(id, worker, ticket)?;
+    let replay = service.sessions.open_tree(read.ticket, worker)?;
+    assert_eq!(replay.ticket, read.ticket);
+    assert_eq!(replay.manifest.id()?, id);
+    service.abandon_tree_delivery(read.ticket, worker)?;
+    assert_eq!(
+        service
+            .sessions
+            .open_tree(read.ticket, worker)?
+            .manifest
+            .id()?,
+        id
+    );
     verify_package_plan_authorization(service, read.ticket, worker, blob)?;
     assert_eq!(
         service.authorize_blob_sources(read.ticket, worker, &[blob])?,
@@ -3865,6 +3900,10 @@ fn incremental_delivery_pins_verified_remote_head_and_scopes_sources() -> Result
     sender.remember_incremental(identity, sender.begin_incremental()?, replacement)?;
     assert!(sender.lookup_tree(id)?.is_none());
     sender.collect_garbage(32)?;
+    let replay = run(service.sessions.open_incremental(read.ticket, worker))?
+        .context("lost seed reply must replay the original selection")?;
+    assert_eq!(replay.ticket, read.ticket);
+    assert_eq!(replay.manifest.id()?, id);
     // Owner leases pin the content closure, not the advisory index root.
     let source = sender
         .open_available_blob(blob)?

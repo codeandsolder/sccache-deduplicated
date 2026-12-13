@@ -2195,7 +2195,7 @@ fn verify_projected_worker_input(
             .len(),
         0
     );
-    worker.close(read.ticket)?;
+    worker.close_tree_delivery(read.ticket)?;
     client.close(ticket)?;
     Ok(())
 }
@@ -4160,7 +4160,7 @@ fn lazy_admission_prefetch_and_origin_backfill_over_http() -> Result<()> {
             "scheduler received input payload"
         );
         assert!(url.worker_store.open_available_blob(unused)?.is_none());
-        worker.close(read.ticket)?;
+        worker.close_tree_delivery(read.ticket)?;
         assert!(client.inputs_staged(ticket).is_err());
         assert!(
             make_client(url, "worker-token")?
@@ -4257,7 +4257,7 @@ fn origin_supply_reopens_only_after_observing_replacement_offer() -> Result<()> 
             .context("missing backfilled content")?
             .read_to_end(&mut actual)?;
         assert_eq!(actual, bytes);
-        worker.close(read.ticket)?;
+        worker.close_tree_delivery(read.ticket)?;
         client.close(ticket)?;
         Ok(())
     })
