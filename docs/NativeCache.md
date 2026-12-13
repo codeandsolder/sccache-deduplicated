@@ -627,7 +627,7 @@ When trace collection is enabled, workers export:
   of old retained allocation observed by either population in this generation.
 - `native_cas_reclamation`: one maintenance observation when work or pressure
   occurred or a healthy pass took at least 100 ms, with planned roots/groups and unique predicted allocation,
-  committed root/group counts, invalidated-plan status, compacted singleton roots,
+  committed root/batch counts (including bounded partial-owner batches), invalidated-plan status, compacted singleton roots,
   monotonic phase timings (preparation, planning, root retirement, garbage
   collection, compaction, and total), collected blob counts and
   allocation removed after successful unlink/sync, failed collection attempts,

@@ -1228,11 +1228,7 @@ fn pressure_report_distinguishes_committed_groups_from_interrupted_plan() -> Res
     let b = publish(&store, "independent content B")?;
     let plan = store.plan_evictions(2)?;
     assert_eq!(plan.report.selected_groups, 2);
-    let remaining = if plan.targets[0].root() == result_usage(&store, a)? {
-        b
-    } else {
-        a
-    };
+    let a_root = result_usage(&store, a)?;
     let mut limits = policy();
     limits.max_evictions_per_pass = 2;
     limits.max_resident_bytes = Some(store.stats()?.allocated_bytes);
@@ -1244,7 +1240,8 @@ fn pressure_report_distinguishes_committed_groups_from_interrupted_plan() -> Res
         || Ok(forecast(0)),
         incoming_forecast(0),
         || Ok(100_000),
-        |_| {
+        |event| {
+            let remaining = if event.target.root() == a_root { b } else { a };
             pin = Some(store.lookup(remaining));
         },
     )?;
@@ -1282,6 +1279,7 @@ fn oversized_owner_group_makes_bounded_progress_and_preserves_a_pinned_owner() -
     drop(pin);
     let plan = store.plan_evictions(2)?;
     assert_eq!(plan.targets.len(), 2);
+    assert_eq!(plan.report.selected_groups, 2);
     assert_eq!(plan.report.oversized_group_allocated_bytes, bytes);
     assert_eq!(plan.report.predicted_allocated_bytes, 0);
     for target in plan.targets {

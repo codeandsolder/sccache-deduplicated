@@ -260,7 +260,7 @@ pub struct SpaceReport {
     /// Allocated live and pending-GC content; excludes staging forecasts.
     pub resident_bytes: u64,
     pub evicted_roots: usize,
-    /// Whole owner-set selections committed during this pass.
+    /// Atomic retirement batches committed during this pass, including partial-owner selections.
     pub evicted_groups: usize,
     /// A planned group was no longer claimable; remaining groups were not applied.
     pub plan_invalidated: bool,

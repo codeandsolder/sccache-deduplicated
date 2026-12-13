@@ -25,6 +25,7 @@ use crate::{
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct ReclamationPlan {
     pub selected_roots: usize,
+    /// Atomic retirement batches, including bounded partial-owner selections.
     pub selected_groups: usize,
     pub predicted_allocated_bytes: u64,
     pub predicted_shared_allocated_bytes: u64,
@@ -286,7 +287,6 @@ impl OwnerIndex {
             if needed == 0 || needed > limit - targets.len() {
                 continue;
             }
-            report.selected_groups += 1;
             for &root in group {
                 if !selected[root] {
                     selected[root] = true;
@@ -338,6 +338,7 @@ impl OwnerIndex {
             }
         }
         report.selected_roots = targets.len();
+        report.selected_groups = batch_ends.len();
         EvictionPlan {
             targets,
             batch_ends,
