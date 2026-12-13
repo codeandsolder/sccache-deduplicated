@@ -5521,7 +5521,6 @@ where
             && !native_coverage_enabled(&arguments)
             && native_normalizes_cwd(&arguments)
             && !operands::requires_physical_layout(&arguments);
-        let mut env_vars = env_vars;
         if !opaque
             && !custom_backend
             && self.parsed_args.link_mode != RustLinkMode::Whole
