@@ -98,7 +98,7 @@ impl RecentHits {
 struct ReceiptHeader {
     sequence: u64,
     result: ResultId,
-    producer: Option<PeerId>,
+    producer: PeerId,
 }
 
 struct Receipt<'a> {
@@ -112,21 +112,12 @@ impl<'a> Receipt<'a> {
             bytes.len() as u64 <= sccache_binary_codec::MAX_METADATA_BYTES,
             "oversize result receipt"
         );
-        let (prefix, rest) = bytes
-            .split_first_chunk::<41>()
+        let (prefix, payload) = bytes
+            .split_first_chunk::<72>()
             .context("truncated receipt header")?;
         let sequence = u64::from_le_bytes(prefix[..8].try_into()?);
         let result = ResultId(prefix[8..40].try_into()?);
-        let (producer, payload) = match prefix[40] {
-            0 => (None, rest),
-            1 => {
-                let (peer, payload) = rest
-                    .split_first_chunk::<32>()
-                    .context("truncated receipt producer")?;
-                (Some(PeerId::from_digest(*peer)), payload)
-            }
-            _ => anyhow::bail!("invalid receipt producer tag"),
-        };
+        let producer = PeerId::from_digest(prefix[40..].try_into()?);
         ensure!(!payload.is_empty(), "missing receipt manifest");
         Ok(Self {
             header: ReceiptHeader {
@@ -153,10 +144,7 @@ impl ReceiptHeader {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&self.sequence.to_le_bytes());
         bytes.extend_from_slice(&self.result.0);
-        bytes.push(u8::from(self.producer.is_some()));
-        if let Some(producer) = self.producer {
-            bytes.extend_from_slice(producer.digest());
-        }
+        bytes.extend_from_slice(self.producer.digest());
         encoding()
             .with_limit(sccache_binary_codec::MAX_METADATA_BYTES - bytes.len() as u64)
             .encode_append(&mut bytes, manifest)?;
@@ -232,7 +220,7 @@ pub(super) fn initialize(write: &WriteTransaction, kind: HistoryKind) -> Result<
             let header = ReceiptHeader {
                 sequence: receipt.sequence,
                 result: receipt.manifest.id()?,
-                producer: receipt.producer,
+                producer: receipt.producer.context("missing result producer")?,
             };
             let encoded = header.encode(&receipt.manifest)?;
             total = total
@@ -377,7 +365,6 @@ fn trim(
 pub(super) fn remember_evicted<M: std::borrow::Borrow<ResultManifest>>(
     write: &WriteTransaction,
     action: ActionKey,
-    result: ResultId,
     limit: u64,
     manifest: impl FnOnce() -> Result<M>,
 ) -> Result<()> {
@@ -387,11 +374,7 @@ pub(super) fn remember_evicted<M: std::borrow::Borrow<ResultManifest>>(
         remember(
             write,
             action,
-            &ReceiptSource {
-                result,
-                manifest: manifest()?.borrow(),
-                producer: None,
-            },
+            &ReceiptSource::Worker(manifest()?.borrow()),
             limit,
             None,
             None,
@@ -400,10 +383,42 @@ pub(super) fn remember_evicted<M: std::borrow::Borrow<ResultManifest>>(
     Ok(())
 }
 
-struct ReceiptSource<'a> {
-    result: ResultId,
-    manifest: &'a ResultManifest,
-    producer: Option<PeerId>,
+enum ReceiptSource<'a> {
+    Worker(&'a ResultManifest),
+    Catalog {
+        result: ResultId,
+        manifest: &'a ResultManifest,
+        producer: PeerId,
+    },
+}
+
+impl ReceiptSource<'_> {
+    const fn kind(&self) -> HistoryKind {
+        match self {
+            Self::Worker(_) => HistoryKind::Worker,
+            Self::Catalog { .. } => HistoryKind::Catalog,
+        }
+    }
+
+    fn encode(&self, sequence: u64) -> Result<Vec<u8>> {
+        match self {
+            Self::Worker(manifest) => Ok(encoding().encode(&WorkerReceipt {
+                sequence,
+                manifest,
+                producer: None,
+            })?),
+            Self::Catalog {
+                result,
+                manifest,
+                producer,
+            } => ReceiptHeader {
+                sequence,
+                result: *result,
+                producer: *producer,
+            }
+            .encode(manifest),
+        }
+    }
 }
 
 fn remember(
@@ -417,30 +432,14 @@ fn remember(
     if limit == 0 {
         return Ok(false);
     }
-    let kind = if source.producer.is_some() {
-        HistoryKind::Catalog
-    } else {
-        HistoryKind::Worker
-    };
+    let kind = source.kind();
     forget_receipt(write, kind, action)?;
     let mut state = write.open_table(STATE)?;
     let sequence = state
         .get(NEXT)?
         .context("missing result history sequence")?
         .value();
-    let bytes = match kind {
-        HistoryKind::Worker => encoding().encode(&WorkerReceipt {
-            sequence,
-            manifest: source.manifest,
-            producer: None,
-        })?,
-        HistoryKind::Catalog => ReceiptHeader {
-            sequence,
-            result: source.result,
-            producer: source.producer,
-        }
-        .encode(source.manifest)?,
-    };
+    let bytes = source.encode(sequence)?;
     let added = charge(bytes.len())?;
     let total_added = added
         .checked_add(group.map_or(0, |_| discovery::INDEX_CHARGE))
@@ -667,7 +666,7 @@ impl ResultCatalog {
     fn materialize_receipt(&self, receipt: &Receipt<'_>) -> Result<ResultReceipt> {
         Ok(ResultReceipt {
             generation: receipt.header.sequence,
-            producer: receipt.header.producer.context("missing result producer")?,
+            producer: receipt.header.producer,
             manifest: self.verified.load(receipt.header.result, receipt.payload)?,
         })
     }
@@ -676,12 +675,7 @@ impl ResultCatalog {
     // or a decoded closure. Publication still verifies the previous receipt.
     pub(crate) fn previous(&self, action: ActionKey) -> Result<Option<ResultId>> {
         let read = self.db.begin_read()?;
-        lookup_header(&read.open_table(MANIFESTS)?, action)?
-            .map(|header| {
-                header.producer.context("missing result producer")?;
-                Ok(header.result)
-            })
-            .transpose()
+        Ok(lookup_header(&read.open_table(MANIFESTS)?, action)?.map(|header| header.result))
     }
 
     /// Select the newest eligible generation before loading its manifest.
@@ -838,7 +832,7 @@ impl ResultCatalog {
                     Ok(DuplicateReceipt {
                         action,
                         generation: prior.sequence,
-                        producer: prior.producer.context("missing duplicate producer")?,
+                        producer: prior.producer,
                     })
                 };
                 let output_match = keys.output.map(receipt).transpose()?;
@@ -862,10 +856,10 @@ impl ResultCatalog {
             remember(
                 &write,
                 action,
-                &ReceiptSource {
+                &ReceiptSource::Catalog {
                     result,
                     manifest,
-                    producer: Some(producer)
+                    producer,
                 },
                 self.limit,
                 Some(&self.recent_hits),
@@ -890,13 +884,13 @@ impl ResultCatalog {
                 return Ok(());
             };
             let receipt = Receipt::parse(value.value())?;
-            let old = receipt.header.producer.context("missing result producer")?;
+            let old = receipt.header.producer;
             self.verified.load(receipt.header.result, receipt.payload)?;
             if receipt.header.result != expected || old == producer {
                 return Ok(());
             }
             let mut bytes = value.value().to_vec();
-            bytes[41..73].copy_from_slice(producer.digest());
+            bytes[40..72].copy_from_slice(producer.digest());
             drop(value);
             manifests.insert(&action.0, bytes.as_slice())?;
         }
@@ -1160,7 +1154,7 @@ mod tests {
                 ReceiptHeader {
                     sequence: generation,
                     result: manifest.id(),
-                    producer: Some(peer(1))
+                    producer: peer(1)
                 }
                 .encode(manifest.manifest())?
                 .len()

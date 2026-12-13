@@ -3169,7 +3169,7 @@ impl NativeStore {
                 "missing eviction action"
             );
             let limit = self.inner.result_history_limit.load(Ordering::Acquire);
-            history::remember_evicted(&write, action, record.result, limit, || {
+            history::remember_evicted(&write, action, limit, || {
                 let manifest = results
                     .get(&record.result.0)?
                     .context("missing indexed result")?;
@@ -3234,7 +3234,7 @@ impl NativeStore {
                     .context("missing eviction action")?;
                 let record: ActionRecord = encoding().decode(record.value())?;
                 ensure!(record.result == result, "inconsistent result reverse index");
-                history::remember_evicted(write, action, result, limit, || Ok(&manifest))?;
+                history::remember_evicted(write, action, limit, || Ok(&manifest))?;
             }
             (manifest, count)
         };
