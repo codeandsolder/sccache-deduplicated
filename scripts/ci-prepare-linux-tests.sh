@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
 # Prepare only disposable CI runners for the native namespace tests.
 set -euo pipefail
-sudo apt-get update -qq -o APT::Update::Error-Mode=any
 packages=(gcc g++ clang lld strace bubblewrap ripgrep fuse3 xz-utils)
 if [[ ${1:-} != --routine ]]; then
   packages+=(binutils-mingw-w64-x86-64 llvm gdb)
   # Exercise the exact stable compiler used by the Kbuild reproduction.
   rustup toolchain install "$(cat tests/fixtures/kbuild-rust-toolchain)" --profile minimal
 fi
-sudo apt-get install -y --no-install-recommends "${packages[@]}"
+bash "$(dirname "${BASH_SOURCE[0]}")/ci-install-ubuntu-packages.sh" "${packages[@]}"
 # Canonical Rust integration tests execute the bundled compiler through
 # bwrap, just like the managed Linux hosts.
 command -v bwrap
