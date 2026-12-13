@@ -3705,8 +3705,9 @@ mod space;
 use crate::SpacePolicy;
 pub use space::StagingReservation;
 pub use space::{
-    CacheAnalyticsSampler, EvictionObservation, EvictionTarget, ReclamationPlan, SpaceReport,
-    SpaceStatus, StageBudget, StageSpaceExhausted, StageSpaceTooLarge,
+    CacheAnalyticsSampler, EvictionObservation, EvictionTarget, ReclamationPlan,
+    SpaceMaintenanceTiming, SpaceReport, SpaceStatus, StageBudget, StageSpaceExhausted,
+    StageSpaceTooLarge,
 };
 mod audit;
 mod seed;

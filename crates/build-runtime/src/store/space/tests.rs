@@ -1211,10 +1211,51 @@ fn pressure_reclaims_cold_overlapping_roots_before_hot_exclusive_content() -> Re
         |_| {},
     )?;
     assert_eq!(report.evicted_roots, 2);
+    assert_eq!(report.evicted_groups, 1);
+    assert!(!report.plan_invalidated);
     assert!(report.target_satisfied);
     assert!(store.lookup_tree(singleton)?.is_none());
     assert!(store.lookup_tree(ordinary)?.is_none());
     assert!(store.lookup(hot)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn pressure_report_distinguishes_committed_groups_from_interrupted_plan() -> Result<()> {
+    let directory = crate::store::immediate_allocation_tempdir()?;
+    let store = NativeStore::open(directory.path())?;
+    let a = publish(&store, "independent content A")?;
+    let b = publish(&store, "independent content B")?;
+    let plan = store.plan_evictions(2)?;
+    assert_eq!(plan.report.selected_groups, 2);
+    let remaining = if plan.targets[0].root() == result_usage(&store, a)? {
+        b
+    } else {
+        a
+    };
+    let mut limits = policy();
+    limits.max_evictions_per_pass = 2;
+    limits.max_resident_bytes = Some(store.stats()?.allocated_bytes);
+    limits.target_resident_bytes = Some(0);
+    let mut pin = None;
+    let report = store.reclaim(
+        limits,
+        || Ok(forecast(0)),
+        incoming_forecast(0),
+        || Ok(100_000),
+        |_| {
+            pin = Some(store.lookup(remaining));
+        },
+    )?;
+    let _lease = pin
+        .context("expected one committed group")??
+        .context("remaining result missing")?;
+    assert_eq!(report.evicted_roots, 1);
+    assert_eq!(report.evicted_groups, 1);
+    assert!(report.plan_invalidated);
+    assert!(!report.target_satisfied);
+    assert_eq!(report.collected_blobs, 1);
+    assert_eq!(store.stats()?.actions, 1);
     Ok(())
 }
 

@@ -637,7 +637,8 @@ fn trace_reclamation(report: SpaceReport, started: u64) {
         || (report.reclamation.is_none()
             && report.compacted_retention_roots == 0
             && report.collected_blobs == 0
-            && report.collection_failures == 0)
+            && report.collection_failures == 0
+            && report.timing.total < std::time::Duration::from_millis(100))
     {
         return;
     }
@@ -653,6 +654,11 @@ fn trace_reclamation(report: SpaceReport, started: u64) {
             report.compacted_retention_roots.to_string(),
         ),
         ("sccache.evicted_roots", report.evicted_roots.to_string()),
+        ("sccache.evicted_groups", report.evicted_groups.to_string()),
+        (
+            "sccache.plan_invalidated",
+            report.plan_invalidated.to_string(),
+        ),
         (
             "sccache.collected_blobs",
             report.collected_blobs.to_string(),
@@ -686,6 +692,18 @@ fn trace_reclamation(report: SpaceReport, started: u64) {
             report.target_satisfied.to_string(),
         ),
     ];
+    let timing = report.timing;
+    span.attributes.extend(
+        [
+            ("sccache.maintenance_total_ns", timing.total),
+            ("sccache.maintenance_preparation_ns", timing.preparation),
+            ("sccache.reclamation_planning_ns", timing.planning),
+            ("sccache.root_retirement_ns", timing.retirement),
+            ("sccache.garbage_collection_ns", timing.garbage_collection),
+            ("sccache.retention_compaction_ns", timing.compaction),
+        ]
+        .map(|(key, duration)| (key, duration.as_nanos().to_string())),
+    );
     if let Some(plan) = report.reclamation {
         span.attributes.extend([
             ("sccache.planned_roots", plan.selected_roots.to_string()),

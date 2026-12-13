@@ -626,8 +626,10 @@ When trace collection is enabled, workers export:
   source-delivery cohorts (including unknown demand), and the distinct union
   of old retained allocation observed by either population in this generation.
 - `native_cas_reclamation`: one maintenance observation when work or pressure
-  occurred, with planned roots/groups and unique predicted allocation,
-  committed evictions and compacted singleton roots, collected blob counts and
+  occurred or a healthy pass took at least 100 ms, with planned roots/groups and unique predicted allocation,
+  committed root/group counts, invalidated-plan status, compacted singleton roots,
+  monotonic phase timings (preparation, planning, root retirement, garbage
+  collection, compaction, and total), collected blob counts and
   allocation removed after successful unlink/sync, failed collection attempts,
   and post-pass resident/available bytes. Predictions are advisory, not
   observed deletion; ledger allocation removed is not physical pool free space.
