@@ -98,16 +98,56 @@ struct PrefixMap {
     canonical: String,
 }
 
-/// A named module with an explicit cwd-relative home uses the reader's
-/// cwd as its serialized source base. PCH relocation is a different
-/// compiler contract: its reader uses the sysroot, and older writers do
-/// not realize that base. Do not equate the two policies.
-fn module_home_is_cwd(args: &ParsedArguments) -> bool {
-    super::clang::frontend_options(args).is_some_and(|options| {
-        options
-            .iter()
-            .any(|arg| arg.flag_str() == Some("-fmodule-file-home-is-cwd"))
-    })
+/// The base used by the compiler's serialized AST reader. A module uses
+/// the consumer's cwd; a relocatable PCH uses its sysroot. These are
+/// compiler-declared contracts, not interchangeable debug path mappings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AstCoordinateBase {
+    WorkingDirectory,
+    Sysroot,
+}
+
+impl AstCoordinateBase {
+    fn discover(
+        version: Option<&str>,
+        args: &ParsedArguments,
+        cwd: &Path,
+    ) -> Option<(Self, std::path::PathBuf)> {
+        let options = super::clang::frontend_options(args)?;
+        if args.language == Language::CxxModule
+            && options
+                .iter()
+                .any(|arg| arg.flag_str() == Some("-fmodule-file-home-is-cwd"))
+        {
+            return Some((Self::WorkingDirectory, cwd.to_owned()));
+        }
+        // Clang 21 and 22 set the relocatable metadata bit, but their
+        // ASTWriter leaves BaseDirectory empty for PCH. Clang 23 fixes
+        // the writer's sysroot-relative path serialization.
+        if !args.language.is_c_like_header()
+            || compiler_major(version).is_none_or(|major| major < 23)
+            || !options
+                .iter()
+                .any(|arg| arg.flag_str() == Some("-relocatable-pch"))
+            || options
+                .iter()
+                .any(|arg| arg.flag_str() == Some("-include-pch"))
+        {
+            return None;
+        }
+        // The driver-level --sysroot also selects toolchain installations;
+        // it cannot be lowered by the AST-only coordinate policy.
+        let root = options.iter().rev().find_map(|arg| {
+            if arg.flag_str() == Some("-isysroot")
+                && let Some(super::gcc::ArgData::PreprocessorArgumentPath(path)) = arg.get_data()
+            {
+                Some(cwd.join(path))
+            } else {
+                None
+            }
+        })?;
+        Some((Self::Sysroot, root))
+    }
 }
 
 #[derive(Debug)]
@@ -121,7 +161,7 @@ pub(super) struct NativeSourcePaths {
     /// Explicit debug/file prefix maps belong to the caller. For serialized
     /// IR, discover execution roots without injecting a competing debug map.
     explicit_prefix_maps: bool,
-    fixed_ast_base: bool,
+    ast_base: Option<AstCoordinateBase>,
 }
 
 impl NativeSourcePaths {
@@ -181,7 +221,7 @@ impl NativeSourcePaths {
             maps: Vec::new(),
             debug_only: false,
             explicit_prefix_maps: false,
-            fixed_ast_base: false,
+            ast_base: None,
         };
         // Per-package OUT_DIR is the most specific stable identity, including
         // generated sources copied there by a build script. It deliberately
@@ -260,7 +300,7 @@ impl NativeSourcePaths {
             maps: Vec::new(),
             debug_only: true,
             explicit_prefix_maps: false,
-            fixed_ast_base: false,
+            ast_base: None,
         };
         let mut roots = Vec::new();
         for arg in args.common_args.iter().chain(&args.preprocessor_args) {
@@ -338,16 +378,22 @@ impl NativeSourcePaths {
             return None;
         }
         if kind != CCompilerKind::Clang
-            || args.language != Language::CxxModule
+            || !(args.language == Language::CxxModule || args.language.is_c_like_header())
             || args.profile_generate
             || observes_invocation(args)
             || args
                 .outputs
                 .keys()
                 .any(|name| !matches!(*name, "obj" | "module" | "d"))
-            || !project_coordinate(cwd)
-            || cwd.components().count() <= 2
-            || !module_home_is_cwd(args)
+        {
+            return None;
+        }
+        let (base, root) = AstCoordinateBase::discover(version, args, cwd)?;
+        let resolved = root.canonicalize().ok()?;
+        if !project_coordinate(&root)
+            || !project_coordinate(&resolved)
+            || resolved.components().count() <= 2
+            || !resolved.is_dir()
         {
             return None;
         }
@@ -366,15 +412,15 @@ impl NativeSourcePaths {
             maps: Vec::new(),
             debug_only: true,
             explicit_prefix_maps,
-            fixed_ast_base: true,
+            ast_base: Some(base),
         };
-        paths.add(cwd, "/__sccache/native/ast", true);
+        paths.add(&root, "/__sccache/native/ast", true);
         (!paths.maps.is_empty()).then_some(paths)
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     pub(super) const fn declared_ast_projection(&self) -> bool {
-        self.fixed_ast_base
+        self.ast_base.is_some()
     }
 
     fn covers(&self, path: &Path) -> bool {
@@ -1513,7 +1559,7 @@ mod tests {
             language: Language::C,
             debug_only: true,
             explicit_prefix_maps: false,
-            fixed_ast_base: false,
+            ast_base: None,
             maps: vec![
                 PrefixMap {
                     physical: "/physical/a\\nb".into(),
@@ -1562,7 +1608,7 @@ const char *literal = "/physical/a\nb/file.c";
             language: Language::C,
             debug_only: false,
             explicit_prefix_maps: false,
-            fixed_ast_base: false,
+            ast_base: None,
             maps: vec![PrefixMap {
                 physical: "/tmp/physical".into(),
                 canonical: "/stable".into(),
@@ -1642,7 +1688,7 @@ char ch = 'a';
             language: Language::C,
             debug_only: false,
             explicit_prefix_maps: false,
-            fixed_ast_base: false,
+            ast_base: None,
             maps: vec![PrefixMap {
                 physical: "/physical".into(),
                 canonical: "/stable".into(),
@@ -1693,7 +1739,7 @@ const char *raw = u8R"raw(
             language: Language::C,
             debug_only: false,
             explicit_prefix_maps: false,
-            fixed_ast_base: false,
+            ast_base: None,
             maps: vec![PrefixMap {
                 physical: "/physical".into(),
                 canonical: "/stable".into(),
@@ -1841,7 +1887,7 @@ const char *raw = u8R"raw(
             language: Language::C,
             debug_only: false,
             explicit_prefix_maps: false,
-            fixed_ast_base: false,
+            ast_base: None,
             maps: vec![PrefixMap {
                 physical: "/tmp/lease".into(),
                 canonical: "/stable".into(),

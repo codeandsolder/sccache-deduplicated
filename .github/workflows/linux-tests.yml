@@ -183,6 +183,25 @@ jobs:
           echo "TEST_CROSS_GCC_WRAPPER=$fixture/wave7-gcc" >> "$GITHUB_ENV"
           echo "TEST_CROSS_GCC_STAGING=$fixture/staging" >> "$GITHUB_ENV"
 
+      - name: Provision Clang 23 PCH writer qualification fixture
+        if: inputs.tier == 'release-core' || (github.event_name == 'workflow_dispatch' && inputs.test_binary == 'native_dist' && contains(inputs.test_filter, 'native_staged_relocatable_pch_coordinates'))
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Clang 21/22 (including the default Ubuntu compiler) have the
+          # relocatable-PCH writer defect. Keep them installed for the
+          # legacy contract; exercise the corrected writer separately.
+          key="$(mktemp "$RUNNER_TEMP/llvm-signing-key.XXXXXXXX")"
+          trap 'rm -f -- "$key"' EXIT
+          curl --fail --silent --show-error --location https://apt.llvm.org/llvm-snapshot.gpg.key --output "$key"
+          fingerprint="$(gpg --batch --show-keys --with-colons "$key" | awk -F: '$1=="pub"{primary=1} primary && $1=="fpr"{print $10; primary=0}')"
+          [[ "$fingerprint" == 6084F3CF814B57C1CF12EFD515CF4D18AF4F7421 ]]
+          sudo install -m 0644 "$key" /usr/share/keyrings/sccache-llvm-fixture.asc
+          echo 'deb [signed-by=/usr/share/keyrings/sccache-llvm-fixture.asc] https://apt.llvm.org/resolute/ llvm-toolchain-resolute-23 main' | sudo tee /etc/apt/sources.list.d/sccache-llvm-fixture.list
+          sudo apt-get update -qq -o APT::Update::Error-Mode=any
+          sudo apt-get install -y --no-install-recommends 'clang-23=1:23.1.8~++20261201073802+07d1eed783f3-1~exp1~20261201193827.102'
+          /usr/bin/clang-23 --version
+
       - name: Run selected test tier without coverage collection
         shell: bash
         env:

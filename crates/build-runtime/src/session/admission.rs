@@ -561,7 +561,7 @@ impl NativeSessions {
                 })?;
             if missing.is_empty() {
                 let inputs =
-                    sessions.validate_action_inputs(&request, partial.inputs, |_| Ok(()))?;
+                    sessions.validate_action_inputs(&request, partial.inputs, false, |_| Ok(()))?;
                 let mut charge = partial.charge;
                 let capacity = match Arc::clone(&sessions.session_slots).try_acquire_owned() {
                     Ok(capacity) => Some(capacity),
@@ -596,15 +596,14 @@ impl NativeSessions {
         let (request, policy, resolution) = prepared;
         let (reply, reason) = match resolution {
             Ok((inputs, charge, reserved_capacity)) => {
-                let capacity = match reserved_capacity {
-                    Some(capacity) => capacity,
-                    None => Arc::clone(&claim.session_slots).acquire_owned().await?,
-                };
                 claim.publish_with_capacity(
                     pending_action(request, inputs, *permit, None, None),
                     None,
                     None,
-                    capacity,
+                    match reserved_capacity {
+                        Some(capacity) => capacity,
+                        None => Arc::clone(&claim.session_slots).acquire_owned().await?,
+                    },
                 )?;
                 drop(charge);
                 (

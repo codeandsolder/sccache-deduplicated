@@ -1701,11 +1701,7 @@ impl NativeCacheClient {
                 Some(InputPoll::Dependency(demand)) => {
                     recovery.clear();
                     let resolution = inputs.resolve_dependency(&demand)?;
-                    let active = initial_inputs
-                        .iter()
-                        .copied()
-                        .chain(resolution.root.recipe.layers.iter().map(|layer| layer.tree))
-                        .collect::<BTreeSet<_>>();
+                    let active = resolution.active_inputs(initial_inputs);
                     let mut manifests = BTreeMap::new();
                     for id in active.difference(&input_trees) {
                         let manifest = inputs.manifest(*id)?;

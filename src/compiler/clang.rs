@@ -171,34 +171,69 @@ pub(super) fn frontend_options(
     Some(direct)
 }
 
-/// The preprocessor-only frontend does not load an AST. Its implicit
-/// include of `ORIGINAL_FILE` is not equivalent to the PCH reader's source
-/// resolution, in particular for a relocatable PCH and consumer sysroot.
+/// Recognize a typed explicit AST input, not a raw filename or macro
+/// replacement that happens to resemble an option.
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
-pub(super) fn explicit_pch_reader_query(args: &ParsedArguments) -> bool {
+pub(super) fn explicit_ast_input(arg: &super::args::Argument<gcc::ArgData>) -> bool {
+    arg.flag_str() == Some("-include-pch")
+        || matches!(arg.get_data(), Some(ExtraHashFileClangModuleFile(_)))
+}
+
+/// The actual reader selected by a Clang driver action. A forced textual
+/// include can select an adjacent PCH; only the real driver can determine
+/// that selection, and a launcher can introduce either kind of AST input.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AstReaderSelection {
+    Preprocessor,
+    Explicit,
+    Driver,
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) fn ast_reader_selection(args: &ParsedArguments) -> AstReaderSelection {
+    use AstReaderSelection::{Driver, Explicit, Preprocessor};
     if args.compilation_flag != "-c"
-        // Parsed long option operands are normalized to separated form.
-        // Avoid allocating an option inventory for ordinary compilations.
-        || !args.preprocessor_args.iter().any(|arg| arg == "-include-pch")
         || !matches!(
             args.language,
             Language::C | Language::Cxx | Language::ObjectiveC | Language::ObjectiveCxx
         )
+        // Avoid allocating an option inventory for ordinary compilations.
+        || !args.preprocessor_args.iter().chain(&args.common_args).any(|arg| {
+            arg == "-include-pch" || arg == "-include"
+                || arg.as_encoded_bytes().starts_with(b"-fmodule-file=")
+        })
     {
-        return false;
+        return Preprocessor;
     }
     let Some(options) = frontend_options(args) else {
-        return false;
+        return Preprocessor;
     };
-    options
-        .iter()
-        .any(|arg| arg.flag_str() == Some("-include-pch"))
-        && !options.iter().any(|arg| {
-            matches!(
-                arg.flag_str(),
-                Some("-emit-pch" | "-verify-pch" | "-fmodule-output")
-            )
-        })
+    if options.iter().any(|arg| {
+        matches!(
+            arg.flag_str(),
+            Some("-emit-pch" | "-verify-pch" | "-fmodule-output")
+        )
+    }) {
+        Preprocessor
+    } else if options.iter().any(explicit_ast_input) {
+        Explicit
+    } else if options.iter().any(|arg| arg.flag_str() == Some("-include")) {
+        Driver
+    } else {
+        Preprocessor
+    }
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) fn selected_ast_reader(stages: &[super::driver_plan::DriverCommand]) -> bool {
+    use super::args::ArgsIter;
+    stages.iter().any(|(_, args)| {
+        args.first().is_some_and(|arg| arg == "-cc1")
+            && ArgsIter::new(args.iter().cloned(), (gcc::ARGS, ARGS))
+                .with_double_dashes()
+                .any(|arg| arg.is_ok_and(|arg| explicit_ast_input(&arg)))
+    })
 }
 
 /// Clang normally copies the raw driver argv into its command-line and DWARF
@@ -1828,21 +1863,27 @@ mod test {
         );
     }
 
-    // The path part is hashed, while the complete argument remains part of the
-    // compiler command. Named and unnamed modules share these invariants.
-    fn assert_module_file_path(flag: &str, expected_path: &str) {
+    // Eager unnamed module files and lazy named mappings retain their
+    // separate dependency contracts, without losing the complete option.
+    fn assert_module_file_path(flag: &str, expected_path: &str, named: bool) {
         let parsed = parses!("-c", "foo.cpp", "-o", "foo.o", flag);
         assert_eq!(Some("foo.cpp"), parsed.input.to_str());
         assert_eq!(ovec![flag], parsed.common_args);
+        let (actual, other) = if named {
+            (parsed.named_module_files, parsed.extra_hash_files)
+        } else {
+            (parsed.extra_hash_files, parsed.named_module_files)
+        };
         assert_eq!(
             vec![std::env::current_dir().unwrap().join(expected_path)],
-            parsed.extra_hash_files
+            actual
         );
+        assert_eq!(other, [] as [PathBuf; 0]);
     }
 
     #[test]
     fn test_parse_arguments_cxx20_module_fmodule_file() {
-        assert_module_file_path("-fmodule-file=mymodule.pcm", "mymodule.pcm");
+        assert_module_file_path("-fmodule-file=mymodule.pcm", "mymodule.pcm", false);
     }
 
     #[test]
@@ -1850,6 +1891,7 @@ mod test {
         assert_module_file_path(
             "-fmodule-file=mymodule=path/to/mymodule.pcm",
             "path/to/mymodule.pcm",
+            true,
         );
     }
 
@@ -1858,6 +1900,7 @@ mod test {
         assert_module_file_path(
             "-fmodule-file=mymodule=path/mod=foo.pcm",
             "path/mod=foo.pcm",
+            true,
         );
     }
 
@@ -1888,7 +1931,8 @@ mod test {
             let CompilerArguments::Ok(parsed) = parsed else {
                 panic!("failed to parse non-Unicode module file argument: {parsed:?}");
             };
-            assert_eq!(parsed.extra_hash_files, vec![cwd.join(&raw_path)]);
+            assert_eq!(parsed.named_module_files, vec![cwd.join(&raw_path)]);
+            assert_eq!(parsed.extra_hash_files, [] as [PathBuf; 0]);
         }
     }
 
@@ -1989,8 +2033,9 @@ mod test {
                 std::env::current_dir().unwrap().join("mymodule.pcm"),
                 std::env::current_dir().unwrap().join("other.pcm"),
             ],
-            a.extra_hash_files
+            a.named_module_files
         );
+        assert_eq!(a.extra_hash_files, [] as [PathBuf; 0]);
     }
 
     #[test]

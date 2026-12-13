@@ -2529,23 +2529,7 @@ fn request_traces_follow_real_worker_and_cache_hit() -> Result<()> {
         );
         fs::remove_file(root.join("probe.o"))?;
     }
-    let spans = collector.collect(|spans| {
-        spans
-            .iter()
-            .filter(|span| span.name == "compile" && span.parent_span_id.is_empty())
-            .count()
-            >= 2
-            && spans.iter().any(|span| span.name == "worker_job")
-            && spans.iter().any(|span| span.name == "allocate_worker")
-            && spans
-                .iter()
-                .filter(|span| {
-                    trace_attribute(span, "sccache.key.kind").as_deref()
-                        == Some("c-input-details-v4")
-                })
-                .count()
-                >= 2
-    })?;
+    let spans = collector.collect(complete_trace_pair)?;
     let worker_name = fixture_worker_name(root)?;
     verify_trace_pair(&spans, &worker_name, fleet.worker_id)?;
     assert_eq!(
@@ -2597,6 +2581,27 @@ fn request_traces_follow_real_worker_and_cache_hit() -> Result<()> {
     Ok(())
 }
 
+fn complete_trace_pair(spans: &[opentelemetry_proto::tonic::trace::v1::Span]) -> bool {
+    spans
+        .iter()
+        .filter(|span| span.name == "compile" && span.parent_span_id.is_empty())
+        .count()
+        >= 2
+        && spans.iter().any(|span| span.name == "worker_job")
+        && spans.iter().any(|span| span.name == "allocate_worker")
+        && spans
+            .iter()
+            .filter(|span| {
+                trace_attribute(span, "sccache.key.kind").as_deref() == Some("c-input-details-v4")
+            })
+            .count()
+            >= 2
+        && spans
+            .iter()
+            .filter(|span| span.name == "compile" && span.parent_span_id.is_empty())
+            .all(|root| realized_argument_span(spans, root).is_some())
+}
+
 fn trace_attribute(
     span: &opentelemetry_proto::tonic::trace::v1::Span,
     key: &str,
@@ -2610,6 +2615,44 @@ fn trace_attribute(
             Some(Value::StringValue(value)) => Some(value.clone()),
             _ => None,
         })
+}
+
+fn realized_argument_span<'a>(
+    spans: &'a [opentelemetry_proto::tonic::trace::v1::Span],
+    root: &opentelemetry_proto::tonic::trace::v1::Span,
+) -> Option<&'a opentelemetry_proto::tonic::trace::v1::Span> {
+    let stage = spans
+        .iter()
+        .find(|span| span.name == "native_stage" && span.trace_id == root.trace_id)?;
+    let key = trace_attribute(stage, "sccache.action_key")?;
+    spans
+        .iter()
+        .filter(|span| {
+            span.trace_id == root.trace_id
+                && trace_attribute(span, "sccache.key.kind").as_deref()
+                    == Some("native-command-arguments-v1")
+                && trace_attribute(span, "sccache.key.digest").as_deref() == Some(key.as_str())
+        })
+        .max_by_key(|span| span.end_time_unix_nano)
+}
+
+fn realized_argument_fields(
+    spans: &[opentelemetry_proto::tonic::trace::v1::Span],
+    root: &opentelemetry_proto::tonic::trace::v1::Span,
+) -> Result<BTreeMap<String, String>> {
+    let span =
+        realized_argument_span(spans, root).context("missing realized argv for completed stage")?;
+    let fields = serde_json::from_str::<Vec<(String, String)>>(
+        &trace_attribute(span, "sccache.key.components")
+            .context("missing native argv components")?,
+    )?
+    .into_iter()
+    .collect::<BTreeMap<_, _>>();
+    assert!(fields.contains_key("command/arguments"));
+    assert!(fields.contains_key("option/-O"));
+    assert!(fields.contains_key("argument/00000000"));
+    assert!(fields.keys().any(|key| key.starts_with("token/")));
+    Ok(fields)
 }
 
 fn verify_trace_pair(
@@ -2689,6 +2732,11 @@ fn verify_trace_pair(
         Ok(fields)
     };
     assert_eq!(evidence(miss)?, evidence(hit)?);
+    assert_eq!(
+        realized_argument_fields(spans, miss)?,
+        realized_argument_fields(spans, hit)?
+    );
+
     for name in [
         "allocate_worker",
         "worker_job",
@@ -5294,6 +5342,8 @@ pub fn value() -> u32 { 42 }
             "probe.rs",
         ];
         let compile = |expected: &[u8], refresh: bool| -> Result<(String, String)> {
+            let scheduler_offset = fs::metadata(fixture.root.join("scheduler.log"))?.len();
+            let worker_offset = fs::metadata(fixture.root.join("server.log"))?.len();
             let output = fixture.run_configured(&fixture.rustc, &args, None, |command| {
                 if refresh {
                     command.env("SCCACHE_RECACHE", "1");
@@ -5306,7 +5356,11 @@ pub fn value() -> u32 { 42 }
                     .any(|part| part == expected)
             );
             fs::remove_file(artifact)?;
-            action_report(&output)
+            let report = action_report(&output)?;
+            if report.1 == "worker" {
+                assert_verified_continuation_work(fixture.root, scheduler_offset, worker_offset)?;
+            }
+            Ok(report)
         };
         let (key, origin) = compile(b"rust-global-asm-original", false)?;
         assert_eq!(origin, "worker");
@@ -5404,6 +5458,58 @@ fn log_since(path: &Path, offset: u64) -> Result<String> {
     Ok(text)
 }
 
+// These are real operation traces, not a reconstruction from decision types.
+fn assert_verified_continuation_work(
+    root: &Path,
+    scheduler_offset: u64,
+    worker_offset: u64,
+) -> Result<()> {
+    let scheduler = log_since(&root.join("scheduler.log"), scheduler_offset)?;
+    let worker = log_since(&root.join("server.log"), worker_offset)?;
+    let mut verified = 0;
+    for segment in scheduler.split("scheduler dependency resolution ").skip(1) {
+        if segment
+            .lines()
+            .next()
+            .is_some_and(|line| line.ends_with(": verified"))
+        {
+            verified += 1;
+            assert_eq!(
+                segment
+                    .matches("scheduler continuation root composition")
+                    .count(),
+                0,
+                "{segment}"
+            );
+            assert_eq!(
+                segment
+                    .matches("scheduler continuation root identity and blob closure")
+                    .count(),
+                0,
+                "{segment}"
+            );
+        }
+    }
+    assert!(
+        verified > 0,
+        "missing verified scheduler decision: {scheduler}"
+    );
+    let mut worker_verified = 0;
+    for segment in worker.split("worker verified continuation begin").skip(1) {
+        let (operations, _) = segment
+            .split_once("worker verified continuation end")
+            .context("worker verified continuation did not finish")?;
+        assert_eq!(
+            operations.matches("worker inputs staged RPC").count(),
+            0,
+            "{operations}"
+        );
+        worker_verified += 1;
+    }
+    assert_eq!(worker_verified, verified, "{worker}");
+    Ok(())
+}
+
 fn assert_runtime_attempts(path: &Path, offset: u64, attempts: usize) -> Result<()> {
     let text = log_since(path, offset)?;
     assert_eq!(
@@ -5455,11 +5561,15 @@ void payload(void) {
                expected_attempts: Option<usize>|
      -> Result<(String, String)> {
         let before = fs::metadata(&worker_log)?.len();
+        let scheduler_offset = fs::metadata(fixture.root.join("scheduler.log"))?.len();
         let report = action_report(&fixture.run_configured(compiler, &args, None, |command| {
             if refresh {
                 command.env("SCCACHE_RECACHE", "1");
             }
         })?)?;
+        if report.1 == "worker" {
+            assert_verified_continuation_work(fixture.root, scheduler_offset, before)?;
+        }
         if let Some(expected) = expected_attempts {
             assert_runtime_attempts(&worker_log, before, expected)?;
         }
@@ -6023,6 +6133,7 @@ fn native_staged_serialized_driver_outputs() -> Result<()> {
     direct_compiler_stages_with_inputs(
         FixtureInputs::DiscoveredOnDemand,
         &[
+            ("wrapped Clang PCH reader", native_wrapped_clang_pch_reader),
             ("wrapped GCC PCH output", native_wrapped_gcc_pch_output),
             (
                 "wrapped Clang module companion",
@@ -6063,6 +6174,18 @@ fn native_staged_relocatable_module_coordinates() -> Result<()> {
         "Clang cwd-relative module",
         native_relocatable_module_coordinates,
     )])
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, Clang 23 and native distributed test fleet"]
+fn native_staged_relocatable_pch_coordinates() -> Result<()> {
+    direct_compiler_stages(&[
+        (
+            "Clang relocatable PCH sysroot",
+            native_relocatable_pch_coordinates,
+        ),
+        ("legacy Clang PCH writer", native_legacy_pch_coordinates),
+    ])
 }
 
 #[test]
@@ -7196,6 +7319,109 @@ fn native_wrapped_gcc_pch_output(fixture: &DirectCompilerFixture<'_>) -> Result<
     consume(43)
 }
 
+fn native_wrapped_clang_pch_reader(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let compiler = Path::new("/usr/bin/clang");
+    let cwd = fixture.cwd;
+    let driver = serialized_output_driver(cwd, "clang")?;
+    fs::write(
+        cwd.join("pch.h"),
+        "#if __INCLUDE_LEVEL__ != 0\n#error PCH must not be re-included\n#endif\n#include \"value.h\"\nstatic inline int value(void) { return VALUE; }\n",
+    )?;
+    fs::write(cwd.join("value.h"), "#define VALUE 42\n")?;
+    let header_time = fs::metadata(cwd.join("value.h"))?.modified()?;
+    fs::write(
+        cwd.join("main.c"),
+        "extern int other(void); int main(void) { return other(); }\n",
+    )?;
+    fs::write(cwd.join("other.c"), "int other(void) { return value(); }\n")?;
+    let produce = || {
+        fixture.run(
+            compiler,
+            &["-O2", "-x", "c-header", "-c", "pch.h", "-o", "pch.h.pch"],
+            None,
+        )
+    };
+    let common = [
+        "-O2",
+        "-Werror",
+        "-include-pch",
+        "pch.h.pch",
+        "-fpch-validate-input-files-content",
+        "-Xclang",
+        "-fmodules-validate-system-headers",
+    ];
+    let mut compile = common.to_vec();
+    compile.extend(["-c", "other.c", "-o", "other.o", "-MD", "-MF", "other.d"]);
+    let mut link = common.to_vec();
+    link.extend(["main.c", "other.c", "-o", "program"]);
+    let execute = |expected| -> Result<()> {
+        assert_eq!(
+            Command::new(cwd.join("program")).status()?.code(),
+            Some(expected)
+        );
+        Ok(())
+    };
+    produce()?;
+    let mut implicit = compile.clone();
+    let include = implicit
+        .iter()
+        .position(|arg| *arg == "-include-pch")
+        .context("missing fixture include")?;
+    implicit[include] = "-include";
+    implicit[include + 1] = "pch.h";
+    let key = verify_pch_reader_object(fixture, &driver, &compile)?;
+    let implicit_key = verify_pch_reader_object(fixture, compiler, &implicit)?;
+    let (link_key, _) = action_report(&fixture.run(&driver, &link, None)?)?;
+    execute(42)?;
+    fs::write(cwd.join("value.h"), "#define VALUE 43\n")?;
+    File::open(cwd.join("value.h"))?.set_times(fs::FileTimes::new().set_modified(header_time))?;
+    for (consumer, args) in [(driver.as_path(), &compile), (compiler, &implicit)] {
+        let stale = fixture.run_raw(consumer, args, None, |_| {})?;
+        assert!(
+            !stale.status.success(),
+            "stale PCH accepted by actual reader"
+        );
+    }
+    produce()?;
+    assert_ne!(
+        action_report(&fixture.run(&driver, &compile, None)?)?.0,
+        key
+    );
+    assert_ne!(
+        action_report(&fixture.run(compiler, &implicit, None)?)?.0,
+        implicit_key
+    );
+    assert_ne!(
+        action_report(&fixture.run(&driver, &link, None)?)?.0,
+        link_key
+    );
+    execute(43)
+}
+
+fn verify_pch_reader_object(
+    fixture: &DirectCompilerFixture<'_>,
+    compiler: &Path,
+    arguments: &[&str],
+) -> Result<String> {
+    let cwd = fixture.cwd;
+    let (key, origin) = action_report(&fixture.run(compiler, arguments, None)?)?;
+    assert_eq!(origin, "worker");
+    let object = fs::read(cwd.join("other.o"))?;
+    let deps = fs::read_to_string(cwd.join("other.d"))?;
+    for dependency in ["pch.h", "value.h", "other.c"] {
+        assert!(deps.contains(dependency), "missing {dependency}: {deps}");
+    }
+    fs::remove_file(cwd.join("other.o"))?;
+    fs::remove_file(cwd.join("other.d"))?;
+    assert_eq!(
+        action_report(&fixture.run(compiler, arguments, None)?)?,
+        (key.clone(), "hit".into())
+    );
+    assert_eq!(fs::read(cwd.join("other.o"))?, object);
+    assert_eq!(fs::read_to_string(cwd.join("other.d"))?, deps);
+    Ok(key)
+}
+
 fn native_wrapped_clang_module_output(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
     let compiler = Path::new("/usr/bin/clang++");
     let cwd = fixture.cwd;
@@ -7238,31 +7464,315 @@ fn native_wrapped_clang_module_output(fixture: &DirectCompilerFixture<'_>) -> Re
     for (path, expected) in artifacts.iter().zip(&bytes) {
         assert_eq!(&fs::read(path)?, expected);
     }
-    let consume = |expected| -> Result<()> {
-        fixture.run(
-            compiler,
-            &[
-                "-std=c++20",
-                "-O2",
-                "-fmodule-file=math=math.pcm",
-                "-c",
-                "main.cpp",
-                "-o",
-                "main.o",
-            ],
-            None,
-        )?;
+    let consume = |expected| -> Result<Vec<(String, String)>> {
+        let mut reports = Vec::new();
+        for consumer in [compiler, driver.as_path()] {
+            reports.push(action_report(&fixture.run(
+                consumer,
+                &[
+                    "-std=c++20",
+                    "-O2",
+                    "-Werror",
+                    "-fmodule-file=math=math.pcm",
+                    "-fmodule-file=unused=unused.pcm",
+                    "-c",
+                    "main.cpp",
+                    "-o",
+                    "main.o",
+                ],
+                None,
+            )?)?);
+        }
         fixture.run(compiler, &["main.o", "math.o", "-o", "program"], None)?;
         assert_eq!(
             Command::new(cwd.join("program")).status()?.code(),
             Some(expected)
         );
-        Ok(())
+        Ok(reports)
     };
     consume(42)?;
     fs::write(cwd.join("value.h"), "#define VALUE 43\n")?;
     assert_ne!(action_report(&produce()?)?.0, key);
-    consume(43)
+    consume(43)?;
+    fs::remove_file(cwd.join("math.cppm"))?;
+    fs::remove_file(cwd.join("value.h"))?;
+    let reports = consume(43)?;
+    // The unused named mapping is legal even when its destination does
+    // not exist. Its bytes cannot affect either actual AST reader.
+    fs::write(cwd.join("unused.pcm"), b"not a selected module")?;
+    for ((key, _), actual) in reports.into_iter().zip(consume(43)?) {
+        assert_eq!(actual, (key, "hit".into()));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum PchSourceSpelling {
+    Relative,
+    MappedAbsolute,
+    Absolute,
+}
+
+impl PchSourceSpelling {
+    fn source(self, root: &Path) -> PathBuf {
+        match self {
+            Self::Relative => PathBuf::from("../include/pch.h"),
+            Self::MappedAbsolute | Self::Absolute => root.join("include/pch.h"),
+        }
+    }
+
+    fn filename(self, root: &Path) -> PathBuf {
+        match self {
+            Self::MappedAbsolute => PathBuf::from("/probe/include/pch.h"),
+            _ => self.source(root),
+        }
+    }
+
+    fn arguments(self, root: &Path, producer: bool) -> Vec<String> {
+        let mut args = vec!["-O2".into(), "-g".into()];
+        let root_arg = root.display().to_string();
+        if matches!(self, Self::MappedAbsolute) {
+            args.extend([
+                "-Xclang".into(),
+                "-isysroot".into(),
+                "-Xclang".into(),
+                root_arg.clone(),
+            ]);
+            args.push(format!("-ffile-prefix-map={root_arg}=/probe"));
+        } else {
+            args.extend(["-isysroot".into(), root_arg]);
+        }
+        args.extend(["-isystem".into(), "../include".into()]);
+        if producer {
+            args.extend([
+                "-relocatable-pch".into(),
+                "-x".into(),
+                "c-header".into(),
+                "-c".into(),
+                self.source(root).display().to_string(),
+                "-o".into(),
+                "pch.pch".into(),
+                "-MD".into(),
+                "-MF".into(),
+                "producer.d".into(),
+            ]);
+        } else {
+            args.extend([
+                "-include-pch".into(),
+                "pch.pch".into(),
+                "-c".into(),
+                "main.c".into(),
+                "-o".into(),
+                "main.o".into(),
+                "-MD".into(),
+                "-MF".into(),
+                "consumer.d".into(),
+            ]);
+        }
+        args
+    }
+}
+
+fn write_pch_coordinate_header(root: &Path, value: u32) -> Result<()> {
+    let path = root.join("include/value.h");
+    fs::write(&path, format!("#define VALUE {value}\n"))?;
+    fs::File::options().write(true).open(path)?.set_times(
+        std::fs::FileTimes::new()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(12_345_678)),
+    )?;
+    Ok(())
+}
+
+fn pch_coordinate_roots(directory: &Path) -> Result<[PathBuf; 2]> {
+    let roots = [directory.join("first"), directory.join("other/deep/second")];
+    for root in &roots {
+        fs::create_dir_all(root.join("include"))?;
+        fs::create_dir_all(root.join("build"))?;
+        write_pch_coordinate_header(root, 42)?;
+        fs::write(
+            root.join("include/pch.h"),
+            "#if __INCLUDE_LEVEL__ != 0\n#error PCH root must not be re-included\n#endif\n#include <value.h>\nstatic inline int value(void) { return VALUE; }\nstatic inline const char *name(void) { return __FILE__; }\nstatic inline const char *builtin_name(void) { return __builtin_FILE(); }\n",
+        )?;
+        fs::write(
+            root.join("build/main.c"),
+            "extern int puts(const char *); int main(void) { puts(name()); puts(builtin_name()); return value(); }\n",
+        )?;
+    }
+    Ok(roots)
+}
+
+struct PchCoordinates<'a, 'f> {
+    fixture: &'a DirectCompilerFixture<'f>,
+    compiler: &'a Path,
+    spelling: PchSourceSpelling,
+}
+
+impl PchCoordinates<'_, '_> {
+    fn run(&self, root: &Path, producer: bool, refresh: bool) -> Result<std::process::Output> {
+        let args = self.spelling.arguments(root, producer);
+        let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+        let output = self
+            .fixture
+            .run_configured(self.compiler, &args, None, |command| {
+                command.current_dir(root.join("build"));
+                if refresh {
+                    command.env("SCCACHE_RECACHE", "1");
+                }
+            })?;
+        let depfile = fs::read_to_string(root.join("build").join(if producer {
+            "producer.d"
+        } else {
+            "consumer.d"
+        }))?;
+        for input in ["pch.h", "value.h"] {
+            assert!(
+                depfile.contains(input),
+                "missing PCH dependency {input}: {depfile}"
+            );
+        }
+        assert!(
+            !depfile.contains("/__sccache/native/ast"),
+            "virtual path in caller dependency file: {depfile}"
+        );
+        Ok(output)
+    }
+
+    fn consume(&self, root: &Path, expected: i32) -> Result<Vec<u8>> {
+        self.run(root, false, false)?;
+        let cwd = root.join("build");
+        self.fixture.run_configured(
+            self.compiler,
+            &["main.o", "-o", "program"],
+            None,
+            |command| {
+                command.current_dir(&cwd);
+            },
+        )?;
+        let result = Command::new(cwd.join("program")).output()?;
+        assert_eq!(result.status.code(), Some(expected));
+        let name = self.spelling.filename(root);
+        assert!(
+            result
+                .stdout
+                .starts_with(format!("{}\n", name.display()).as_bytes()),
+            "unexpected PCH filename value: {}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+        Ok(result.stdout)
+    }
+
+    fn reject_stale(&self, root: &Path) -> Result<()> {
+        let args = self.spelling.arguments(root, false);
+        let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+        let output = self
+            .fixture
+            .run_raw(self.compiler, &args, None, |command| {
+                command.current_dir(root.join("build"));
+            })?;
+        assert!(
+            !output.status.success(),
+            "stale PCH accepted after same-size same-mtime header change"
+        );
+        Ok(())
+    }
+}
+
+fn verify_pch_coordinates(
+    fixture: &DirectCompilerFixture<'_>,
+    compiler: &Path,
+    name: &str,
+    spelling: PchSourceSpelling,
+    portable: bool,
+) -> Result<()> {
+    let roots = pch_coordinate_roots(&fixture.cwd.join(name))?;
+    let case = PchCoordinates {
+        fixture,
+        compiler,
+        spelling,
+    };
+    let (key, origin) = action_report(&case.run(&roots[0], true, false)?)?;
+    assert_eq!(origin, "worker");
+    let bytes = fs::read(roots[0].join("build/pch.pch"))?;
+    let (second, origin) = action_report(&case.run(&roots[1], true, false)?)?;
+    let second_path = roots[1].join("build/pch.pch");
+    if portable {
+        assert_eq!(second, key);
+        assert_eq!(origin, "hit");
+        assert_eq!(fs::read(&second_path)?, bytes);
+    } else {
+        assert_ne!(second, key);
+        assert_eq!(origin, "worker");
+        assert_ne!(fs::read(&second_path)?, bytes);
+    }
+    case.consume(&roots[0], 42)?;
+    fs::remove_dir_all(&roots[0])?;
+    let reused_names = case.consume(&roots[1], 42)?;
+    let own_bytes = fs::read(&second_path)?;
+    assert_eq!(
+        action_report(&case.run(&roots[1], true, true)?)?,
+        (second.clone(), "worker".into())
+    );
+    assert_eq!(fs::read(&second_path)?, own_bytes);
+    assert_eq!(case.consume(&roots[1], 42)?, reused_names);
+    write_pch_coordinate_header(&roots[1], 43)?;
+    case.reject_stale(&roots[1])?;
+    assert_ne!(action_report(&case.run(&roots[1], true, false)?)?.0, second);
+    assert_ne!(fs::read(&second_path)?, own_bytes);
+    assert_eq!(case.consume(&roots[1], 43)?, reused_names);
+    Ok(())
+}
+
+fn native_relocatable_pch_coordinates(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let compiler = Path::new("/usr/bin/clang-23");
+    verify_pch_coordinates(
+        fixture,
+        compiler,
+        "relative",
+        PchSourceSpelling::Relative,
+        true,
+    )?;
+    verify_pch_coordinates(
+        fixture,
+        compiler,
+        "mapped",
+        PchSourceSpelling::MappedAbsolute,
+        true,
+    )?;
+    verify_pch_coordinates(
+        fixture,
+        compiler,
+        "absolute",
+        PchSourceSpelling::Absolute,
+        false,
+    )
+}
+
+fn native_legacy_pch_coordinates(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let compiler = Path::new("/usr/bin/clang");
+    let version = Command::new(compiler).arg("--version").output()?;
+    ensure!(
+        version.status.success(),
+        "cannot discover legacy Clang version"
+    );
+    let version = String::from_utf8(version.stdout)?;
+    let major = version
+        .split_once("clang version ")
+        .context("unknown Clang version")?
+        .1
+        .split('.')
+        .next()
+        .context("missing Clang major")?
+        .parse::<u32>()?;
+    if major < 23 {
+        verify_pch_coordinates(
+            fixture,
+            compiler,
+            "legacy",
+            PchSourceSpelling::Relative,
+            false,
+        )?;
+    }
+    Ok(())
 }
 
 /// GCC's linker plugin must discover its late compiler subprocesses even
