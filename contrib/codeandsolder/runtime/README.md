@@ -16,15 +16,21 @@ image label.
 
 ## Build and distribute
 
-Install the intended complete Rustup toolchain on the image-building host
-using the normal verified installation process, with all selected targets
-and components. Do not modify that installation during the image build.
-The base starts with an explicitly pinned Debian 13 slim image and includes
-GCC/G++, Clang/LLD, CMake, Ninja, Git, Rustup, bubblewrap and FUSE. The
-resolved Debian package inventory is stored inside the image at
-`/usr/share/sccache-runtime/packages.txt`. A later build can select newer
-apt packages; the resulting image must be treated as a new immutable
-runtime, not as the same environment.
+The builder acquires the exact selected Rustup toolchain and required
+Clippy/rustfmt components when absent, preserving the existing selected
+targets and installed components. It does not interrogate rustc to select
+its sysroot. The checked-in bootstrap digest is the tested amd64 image;
+a different host architecture needs its own pinned bootstrap generation.
+The base starts with a pinned Debian 13 bootstrap, then installs the
+selected stable upstream toolchains using the signed December 2026
+archive snapshots in `stable.sources` and `stable.preferences`.
+The base includes GCC 16.2.0, LLVM/Clang/LLD/libc++ 23.1.7, binutils 2.47,
+glibc 2.44, and the matching GCC runtime and standard library.
+The full dependency closure, including common tools, is selected from
+these fixed snapshots and stored at `/usr/share/sccache-runtime/packages.txt`.
+Change the generation files deliberately for upgrades. Derived runtime
+profiles use those same snapshots and cannot change any installed base
+package; they can only add dependencies.
 
 ```sh
 channel=$(scripts/repository-rust-toolchain)
@@ -51,8 +57,8 @@ chmod 0644 /etc/sccache/runtime-image
 ```
 
 The runner accepts an explicit `--image sha256:...` as the first option
-for testing a different local image. It never pulls an image during a
-build. This initial implementation is for Linux rootful Docker and the
+for testing a different local image. A missing configured base is recovered automatically from the existing
+profile authority, as are missing approved derived images. This initial implementation is for Linux rootful Docker and the
 existing shared Unix-socket daemon. A remapped user namespace is not
 supported.
 
@@ -330,10 +336,9 @@ PTY, agent forwarding and user RC disabled. Do not configure unrestricted
 root SSH for the broker. The authority accepts only `resolve` and `export`
 operations on the configured base digest and a bounded manifest via stdin.
 
-The immutable image itself is the resolved lock. No package removal or
-downgrade is permitted; dependency-required upgrades are recorded in
-`/usr/share/sccache-runtime/profile-replaced-packages.txt`, and the complete
-installed inventory in `packages.txt`. A new base or explicit coordinated
+The immutable image itself is the resolved lock. No base package removal,
+downgrade or upgrade is permitted in a derived profile. The complete
+installed inventory is recorded in `packages.txt`. A new base or explicit coordinated
 catalog rotation is required to re-resolve an existing set. The current
 transport streams a zstd-compressed Docker image archive, not a local
 rebuild; Docker deduplicates shared layers on disk.

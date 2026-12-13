@@ -599,22 +599,13 @@ impl CompileGraph {
     fn record_module_query(
         &mut self,
         modules: &gcc_modules::ModuleAction<'_>,
-        query: Vec<OsString>,
-        result: std::process::Output,
+        result: &std::process::Output,
         cwd: &Path,
         opened_files: &BTreeSet<PathBuf>,
     ) -> Result<()> {
         let coordinates = modules.record(&result.stdout, cwd, opened_files, self)?;
-        if !result.stderr.is_empty() {
-            self.source_probe = None;
-        }
         if let Some(probe) = self.source_probe.as_mut() {
-            probe.record_module_query(
-                query,
-                result.stdout,
-                coordinates,
-                &self.auxiliary.create_parent_files,
-            );
+            probe.record_module_query(coordinates, &self.auxiliary.create_parent_files);
         }
         Ok(())
     }
@@ -717,13 +708,7 @@ impl CompileGraph {
                     "compound dependency discovery produced no dependency rule"
                 );
                 if let Some(modules) = &modules {
-                    graph.record_module_query(
-                        modules,
-                        query,
-                        result,
-                        cwd,
-                        &observed.opened_files,
-                    )?;
+                    graph.record_module_query(modules, &result, cwd, &observed.opened_files)?;
                 } else {
                     graph.inputs.extend(
                         make_dependencies(&result.stdout)?

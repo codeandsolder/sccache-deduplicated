@@ -17,10 +17,10 @@ use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 
 use super::{BLOB_LAYOUTS, BLOBS, PENDING_DELETIONS, memo};
-use crate::{BlobEncoding, BlobReader, BlobRef, ContentId, FileVersion, blob_codec};
+use crate::{BlobEncoding, BlobReader, BlobRef, ContentId, FileVersion, MetadataClock, blob_codec};
 
 pub(super) const ATTESTATIONS: TableDefinition<'static, &[u8; 32], &[u8]> =
-    TableDefinition::new("blob_verified_versions_v1");
+    TableDefinition::new("blob_verified_versions_v2");
 
 const CAPACITY: NonZeroUsize = NonZeroUsize::MIN.saturating_add(16_383);
 const CHECKPOINT_BATCH: usize = 4096;
@@ -37,8 +37,18 @@ pub(super) enum Verification {
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct Attestation {
     version: FileVersion,
+    clock: MetadataClock,
     size: u64,
     encoding: u8,
+}
+
+impl Attestation {
+    fn matches(self, previous: Self) -> bool {
+        self.version == previous.version
+            && self.size == previous.size
+            && self.encoding == previous.encoding
+            && self.clock.accepts(previous.clock)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -66,6 +76,10 @@ pub(super) struct Integrity {
     state: Mutex<State>,
     pending_count: AtomicUsize,
     flights: memo::Slots<ContentId, Mutex<()>>,
+    #[cfg(target_os = "linux")]
+    leases: super::read_leases::StoreLeases,
+    #[cfg(test)]
+    digest_bytes: std::sync::atomic::AtomicU64,
 }
 
 impl Integrity {
@@ -77,7 +91,7 @@ impl Integrity {
         Ok(state
             .observed
             .get(&id)
-            .filter(|entry| entry.attestation == attestation)
+            .filter(|entry| attestation.matches(entry.attestation))
             .map(|entry| entry.valid))
     }
 
@@ -107,6 +121,68 @@ impl Integrity {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn protect_staged(
+        &self,
+        stage: &super::StagedBlob,
+    ) -> Option<super::read_leases::PendingReadLease> {
+        self.leases.protect(
+            stage.open_file().ok()?,
+            stage.reference,
+            stage.encoding,
+            FileVersion::from(&stage.metadata),
+        )
+    }
+
+    pub(super) fn forget_lease(&self, id: ContentId) {
+        #[cfg(target_os = "linux")]
+        self.leases.forget(id);
+        #[cfg(not(target_os = "linux"))]
+        let _ = id;
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn forget_replaced(&self, id: ContentId, version: FileVersion) {
+        self.leases.forget_replaced(id, version.inode_identity());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn leased_verdict(
+        &self,
+        reader: &BlobReader,
+        blob: BlobRef,
+        encoding: BlobEncoding,
+        version: FileVersion,
+    ) -> Result<Option<Verification>> {
+        let Some(lease) = self.leases.hit(blob, encoding, version) else {
+            return Ok(None);
+        };
+        let verdict = observed_verdict(reader, version, true)?;
+        Ok(lease.current().then_some(verdict))
+    }
+
+    fn digest(
+        &self,
+        reader: &mut BlobReader,
+        blob: BlobRef,
+        version: FileVersion,
+    ) -> Result<Verification> {
+        #[cfg(test)]
+        self.digest_bytes.fetch_add(blob.size, Ordering::Relaxed);
+        #[cfg(not(test))]
+        let _ = self;
+        let verdict = verify_open_inode(reader, blob, version)?;
+        if verdict == Verification::Valid {
+            log::trace!(target: "native_digest_read", "cas bytes={} blob={}", blob.size, blake3::Hash::from_bytes(blob.id.0).to_hex());
+        }
+        Ok(verdict)
+    }
+
+    #[cfg(test)]
+    pub(super) fn take_digest_bytes(&self) -> u64 {
+        self.digest_bytes.swap(0, Ordering::Relaxed)
+    }
+
     pub(super) fn verify(
         &self,
         db: &Database,
@@ -115,30 +191,43 @@ impl Integrity {
         encoding: BlobEncoding,
         version: FileVersion,
     ) -> Result<Verification> {
-        // Fresh observations must never age into a memo hit. A same-tick
-        // rewrite on ZFS can preserve both timestamps and the inode number.
-        if !version.is_mature() {
-            return verify_open_inode(reader, blob, version);
+        // A fresh unleased hash must never age into a metadata attestation.
+        let attestation = version
+            .is_mature()
+            .then(MetadataClock::capture)
+            .flatten()
+            .map(|clock| Attestation {
+                version,
+                clock,
+                size: blob.size,
+                encoding: encoding as u8,
+            });
+        if let Some(attestation) = attestation
+            && let Some(verdict) = self.cached_verdict(reader, blob, attestation)?
+        {
+            return Ok(verdict);
         }
-        let attestation = Attestation {
-            version,
-            size: blob.size,
-            encoding: encoding as u8,
-        };
-        if let Some(valid) = self.cached(blob.id, attestation)? {
-            return observed_verdict(reader, version, valid);
+        #[cfg(target_os = "linux")]
+        if let Some(verdict) = self.leased_verdict(reader, blob, encoding, version)? {
+            if let Some(attestation) = attestation
+                && verdict == Verification::Valid
+                && attestation.clock.is_current()
+            {
+                self.observe(blob.id, attestation, true, true)?;
+                self.leases.forget(blob.id);
+            }
+            return Ok(verdict);
         }
-        // Only concurrent misses for the same content identity serialize.
-        // Neither the state mutex nor the database writer is held while hashing.
         let slot = self.flights.slot(blob.id, |_| false)?;
         let _flight = slot
             .lock()
             .map_err(|_| anyhow::anyhow!("CAS verification slot poisoned"))?;
-        if !version.is_mature() {
-            return verify_open_inode(reader, blob, version);
-        }
-        if let Some(valid) = self.cached(blob.id, attestation)? {
-            return observed_verdict(reader, version, valid);
+        let Some(attestation) = attestation.filter(|a| a.clock.is_current() && version.is_mature())
+        else {
+            return self.verify_unattested(reader, blob, encoding, version);
+        };
+        if let Some(verdict) = self.cached_verdict(reader, blob, attestation)? {
+            return Ok(verdict);
         }
         let persisted = {
             let read = db.begin_read()?;
@@ -148,19 +237,67 @@ impl Integrity {
                 .map(|entry| attestation_encoding().decode::<Attestation>(entry.value()))
                 .transpose()?
         };
-        if persisted == Some(attestation) {
+        if persisted.is_some_and(|previous| attestation.matches(previous)) {
             let verdict = observed_verdict(reader, version, true)?;
-            if verdict == Verification::Valid {
-                self.observe(blob.id, attestation, true, false)?;
+            if attestation.clock.is_current() {
+                if verdict == Verification::Valid {
+                    self.observe(blob.id, attestation, true, false)?;
+                }
+                return Ok(verdict);
             }
-            return Ok(verdict);
         }
-        let verdict = verify_open_inode(reader, blob, version)?;
-        if version.is_mature() && verdict != Verification::Changed {
+        let verdict = self.digest(reader, blob, version)?;
+        if version.is_mature() && attestation.clock.is_current() && verdict != Verification::Changed
+        {
             let valid = verdict == Verification::Valid;
             self.observe(blob.id, attestation, valid, valid)?;
         }
         Ok(verdict)
+    }
+
+    fn cached_verdict(
+        &self,
+        reader: &BlobReader,
+        blob: BlobRef,
+        attestation: Attestation,
+    ) -> Result<Option<Verification>> {
+        let Some(valid) = self.cached(blob.id, attestation)? else {
+            return Ok(None);
+        };
+        let verdict = observed_verdict(reader, attestation.version, valid)?;
+        Ok(attestation.clock.is_current().then_some(verdict))
+    }
+
+    fn verify_unattested(
+        &self,
+        reader: &mut BlobReader,
+        blob: BlobRef,
+        encoding: BlobEncoding,
+        version: FileVersion,
+    ) -> Result<Verification> {
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(verdict) = self.leased_verdict(reader, blob, encoding, version)? {
+                return Ok(verdict);
+            }
+            let pending = reader
+                .physical_file()
+                .try_clone()
+                .ok()
+                .and_then(|file| self.leases.protect(file, blob, encoding, version));
+            let verdict = self.digest(reader, blob, version)?;
+            if verdict == Verification::Valid
+                && let Some(pending) = pending
+            {
+                pending.commit();
+            }
+            Ok(verdict)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = encoding;
+            self.digest(reader, blob, version)
+        }
     }
 
     pub(super) fn checkpoint_due(&self, maintenance: bool) -> bool {
@@ -230,8 +367,8 @@ impl Integrity {
 
 const fn attestation_encoding() -> sccache_binary_codec::Codec {
     // FileVersion has ten i128 fields (at most 19 bytes each), plus
-    // the logical u64 size and one physical encoding byte.
-    super::encoding().with_limit(10 * 19 + 10 + 1)
+    // the logical u64 size, encoding byte and four 64-bit clock fields.
+    super::encoding().with_limit(10 * 19 + 10 + 1 + 4 * 10)
 }
 
 fn observed_verdict(

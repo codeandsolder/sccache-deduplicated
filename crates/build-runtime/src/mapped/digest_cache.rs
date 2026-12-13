@@ -22,7 +22,7 @@ use super::{
     regular_source_stat,
 };
 use crate::{
-    BlobRef, ContentId, MAX_DESCRIPTOR_BATCH,
+    BlobRef, ContentId, MAX_DESCRIPTOR_BATCH, MetadataClock,
     source::{FileVersion, unchanged, version_is_mature},
 };
 
@@ -52,6 +52,7 @@ pub(super) struct DigestInput<'a> {
 struct BoundedEntries<K, V> {
     values: HashMap<K, V>,
     order: VecDeque<K>,
+    clock: Option<MetadataClock>,
 }
 
 impl<K, V> Default for BoundedEntries<K, V> {
@@ -59,11 +60,24 @@ impl<K, V> Default for BoundedEntries<K, V> {
         Self {
             values: HashMap::new(),
             order: VecDeque::new(),
+            clock: None,
         }
     }
 }
 
 impl<K: Eq + Hash + Clone, V> BoundedEntries<K, V> {
+    fn synchronize(&mut self, clock: Option<MetadataClock>) {
+        if self
+            .clock
+            .zip(clock)
+            .is_none_or(|(previous, current)| !current.accepts(previous))
+        {
+            self.values.clear();
+            self.order.clear();
+            self.clock = clock;
+        }
+    }
+
     fn insert_new(&mut self, key: K, value: V, capacity: NonZeroUsize) -> Result<()> {
         anyhow::ensure!(
             !self.values.contains_key(&key),
@@ -263,14 +277,16 @@ impl SourceDigestCache {
         // Reuse observations from identity discovery when preparing the
         // actual installed tree. Each descriptor must still match its
         // mature observed version; fresh files never seed this memo.
+        let clock = MetadataClock::capture();
         let mut output = vec![None; inputs.len()];
         let mut pending = Vec::new();
         let mut probes = Vec::new();
         for (index, input) in inputs.iter().enumerate() {
-            let (probe, previous) = invocation.memo.probe_version(
+            let (probe, previous) = invocation.memo.probe_version_at(
                 InvocationDigests::SCOPE,
                 input.version,
                 version_is_mature(input.version),
+                clock,
             )?;
             if let Some(blob) = previous {
                 unchanged(input.version, &fstat(input.file)?)?;
@@ -283,9 +299,17 @@ impl SourceDigestCache {
             }
         }
         let digests = self.digest_many(&pending, Some(invocation))?;
+        let now = MetadataClock::capture();
         for ((index, probe), blob) in probes.into_iter().zip(digests) {
-            invocation.memo.remember(&probe, inputs[index].file, blob)?;
+            unchanged(&probe.version, &regular_source_stat(inputs[index].file)?)?;
+            invocation.memo.remember_verified_at(&probe, blob, now)?;
             output[index] = Some(blob);
+        }
+        if clock.is_some_and(|clock| !now.is_some_and(|now| now.accepts(clock))) {
+            return inputs
+                .iter()
+                .map(|input| hash_open_source(input.file, input.version))
+                .collect();
         }
         output
             .into_iter()
@@ -321,12 +345,14 @@ impl SourceDigestCache {
     fn reserve_slots(
         &self,
         groups: BTreeMap<FileVersion, Vec<usize>>,
+        clock: Option<MetadataClock>,
     ) -> Result<Vec<VersionGroup>> {
         let mut entries = self
             .entries
             .lock()
             .map_err(|_| anyhow::anyhow!("source digest index poisoned"))?;
-        groups
+        entries.synchronize(clock);
+        let result = groups
             .into_iter()
             .map(|(version, indices)| {
                 let slot = if let Some(slot) = entries.values.get(&version) {
@@ -338,7 +364,9 @@ impl SourceDigestCache {
                 };
                 Ok((version, indices, slot))
             })
-            .collect()
+            .collect();
+        drop(entries);
+        result
     }
 
     fn digest_batch(
@@ -346,11 +374,12 @@ impl SourceDigestCache {
         inputs: &[DigestInput<'_>],
         invocation: Option<&InvocationDigests>,
     ) -> Result<Vec<BlobRef>> {
+        let clock = MetadataClock::capture();
         let mut output = vec![None; inputs.len()];
-        let groups = self.group_inputs(inputs, invocation, &mut output)?;
+        let groups = self.group_inputs(inputs, invocation, &mut output, clock.is_some())?;
         // One lock per distinct mature inode version, in globally stable order.
         // Names are still catalog labels, not content identity.
-        let slots = self.reserve_slots(groups)?;
+        let slots = self.reserve_slots(groups, clock)?;
         let mut guards = slots
             .iter()
             .map(|(_, _, slot)| {
@@ -382,6 +411,12 @@ impl SourceDigestCache {
             }
         }
         drop(guards);
+        if clock.is_some_and(|clock| !clock.is_current()) {
+            return inputs
+                .iter()
+                .map(|input| hash_open_source(input.file, input.version))
+                .collect();
+        }
         output
             .into_iter()
             .map(|blob| blob.context("missing descriptor digest"))
@@ -393,11 +428,12 @@ impl SourceDigestCache {
         inputs: &[DigestInput<'_>],
         invocation: Option<&InvocationDigests>,
         output: &mut [Option<BlobRef>],
+        reusable_clock: bool,
     ) -> Result<BTreeMap<FileVersion, Vec<usize>>> {
         let mut groups = BTreeMap::<FileVersion, Vec<usize>>::new();
         for (index, input) in inputs.iter().enumerate() {
             let version = FileVersion::from(input.version);
-            if !version_is_mature(input.version) {
+            if !reusable_clock || !version_is_mature(input.version) {
                 // A fresh version must never age into a memoized hit. A clock
                 // correction can also make a previously mature version fresh.
                 let slot = self
@@ -482,7 +518,9 @@ fn merge_catalog(
 ) -> Result<()> {
     for (path, record) in &incoming {
         anyhow::ensure!(
-            attested.get(path).is_none_or(|previous| previous == record),
+            attested
+                .get(path)
+                .is_none_or(|previous| previous.equivalent(*record)),
             "conflicting installed file attestations"
         );
     }
@@ -532,15 +570,17 @@ pub struct DescriptorProbe {
     key: DescriptorKey,
     version: Stat,
     mature: bool,
+    clock: Option<MetadataClock>,
     conflicted: bool,
 }
 
 impl DescriptorProbe {
-    fn new(scope: ContentId, version: &Stat, mature: bool) -> Self {
+    fn new(scope: ContentId, version: &Stat, mature: bool, clock: Option<MetadataClock>) -> Self {
         Self {
             key: (scope, FileVersion::from(version)),
             version: *version,
-            mature,
+            mature: mature && clock.is_some(),
+            clock,
             conflicted: false,
         }
     }
@@ -611,21 +651,25 @@ impl DescriptorMemo {
             files.len() <= MAX_DESCRIPTOR_BATCH,
             "descriptor probe batch too large"
         );
+        let clock = MetadataClock::capture();
         let mut probes = files
             .iter()
             .map(|file| {
                 let version = regular_source_stat(file)?;
-                let probe = DescriptorProbe::new(scope, &version, version_is_mature(&version));
+                let probe =
+                    DescriptorProbe::new(scope, &version, version_is_mature(&version), clock);
                 Ok((probe, None))
             })
             .collect::<Vec<ProbeResult>>();
-        let entries = self
+        let mut entries = self
             .entries
             .lock()
             .map_err(|_| anyhow::anyhow!("descriptor memo poisoned"))?;
+        entries.synchronize(clock);
         for (probe, value) in probes.iter_mut().filter_map(|entry| entry.as_mut().ok()) {
             *value = probe.lookup(&entries);
         }
+        drop(entries);
         Ok(probes)
     }
 
@@ -635,13 +679,26 @@ impl DescriptorMemo {
         version: &Stat,
         mature: bool,
     ) -> Result<(DescriptorProbe, Option<BlobRef>)> {
-        let mut probe = DescriptorProbe::new(scope, version, mature);
-        let value = if mature {
-            let entries = self
+        self.probe_version_at(scope, version, mature, MetadataClock::capture())
+    }
+
+    fn probe_version_at(
+        &self,
+        scope: ContentId,
+        version: &Stat,
+        mature: bool,
+        clock: Option<MetadataClock>,
+    ) -> Result<(DescriptorProbe, Option<BlobRef>)> {
+        let mut probe = DescriptorProbe::new(scope, version, mature, clock);
+        let value = if probe.mature {
+            let mut entries = self
                 .entries
                 .lock()
                 .map_err(|_| anyhow::anyhow!("descriptor memo poisoned"))?;
-            probe.lookup(&entries)
+            entries.synchronize(clock);
+            let value = probe.lookup(&entries);
+            drop(entries);
+            value
         } else {
             None
         };
@@ -660,14 +717,28 @@ impl DescriptorMemo {
     // Only called after validation of the version on the pinned inode or
     // its verified readable descriptor.
     fn remember_verified(&self, probe: &DescriptorProbe, blob: BlobRef) -> Result<()> {
+        self.remember_verified_at(probe, blob, MetadataClock::capture())
+    }
+
+    fn remember_verified_at(
+        &self,
+        probe: &DescriptorProbe,
+        blob: BlobRef,
+        clock: Option<MetadataClock>,
+    ) -> Result<()> {
         verify_digest_size(&probe.version, blob)?;
-        if !probe.mature {
+        if !probe.mature
+            || !clock
+                .zip(probe.clock)
+                .is_some_and(|(current, previous)| current.accepts(previous))
+        {
             return Ok(());
         }
         let mut entries = self
             .entries
             .lock()
             .map_err(|_| anyhow::anyhow!("descriptor memo poisoned"))?;
+        entries.synchronize(clock);
         if let Some(previous) = entries.values.get_mut(&probe.key) {
             if *previous != Some(blob) {
                 *previous = None;
@@ -685,22 +756,6 @@ impl Default for DescriptorMemo {
     }
 }
 
-/// Exact content identities from a previously captured tree. Retention and
-/// authorization belong to the enclosing observation, not to this index.
-#[derive(Default, serde::Serialize, serde::Deserialize)]
-pub struct FileDigestEvidence {
-    versions: BTreeMap<FileVersion, BlobRef>,
-}
-
-impl FileDigestEvidence {
-    pub(super) fn record(&mut self, version: FileVersion, blob: BlobRef) -> Result<()> {
-        if let Some(previous) = self.versions.insert(version, blob) {
-            anyhow::ensure!(previous == blob, "conflicting captured file identities");
-        }
-        Ok(())
-    }
-}
-
 /// Bounded source observations belonging to one compiler invocation.
 /// Unlike the supervisor's installed-toolchain memo this is never shared
 /// across compile requests.
@@ -714,56 +769,25 @@ pub struct InvocationDigests {
 impl InvocationDigests {
     const SCOPE: ContentId = ContentId([0; 32]);
 
-    /// Admit authenticated tree identities into this invocation only.
-    ///
-    /// Actual pinned descriptors must still match the full mature version
-    /// when consumed. Never import an unverified artifact or a standalone
-    /// path/mtime cache.
-    ///
-    /// # Errors
-    /// Conflicting identities or an inconsistent bounded memo.
-    pub fn restore_tree_evidence(&self, evidence: &FileDigestEvidence) -> Result<()> {
-        let mut entries = self
-            .memo
-            .entries
-            .lock()
-            .map_err(|_| anyhow::anyhow!("source digest memo poisoned"))?;
-        // A contradictory artifact must not partly replace live identities.
-        for (&version, &blob) in &evidence.versions {
-            if version.is_mature()
-                && let Some(previous) = entries.values.get(&(Self::SCOPE, version))
-            {
-                anyhow::ensure!(
-                    *previous == Some(blob),
-                    "conflicting retained source identity"
-                );
-            }
-        }
-        for (&version, &blob) in &evidence.versions {
-            if version.is_mature() {
-                let key = (Self::SCOPE, version);
-                if !entries.values.contains_key(&key) {
-                    entries.insert_new(key, Some(blob), self.memo.capacity)?;
-                }
-            }
-        }
-        drop(entries);
-        Ok(())
-    }
-
     /// Reuse a mature, already-observed regular inode within the current
     /// preparation. Fresh versions are always read, even on repeated calls.
     /// # Errors
     /// Returns an error for changed, inaccessible or nonregular sources.
     pub fn digest_input(&self, input: &PinnedInput) -> Result<BlobRef> {
+        let clock = MetadataClock::capture();
+        let mature = clock
+            .zip(input.mature)
+            .is_some_and(|(current, previous)| current.accepts(previous));
         let (probe, previous) =
             self.memo
-                .probe_version(Self::SCOPE, &input.version, input.mature)?;
+                .probe_version_at(Self::SCOPE, &input.version, mature, clock)?;
         if let Some(blob) = previous {
             input.verify()?;
             verify_digest_size(&input.version, blob)?;
-            self.record_reuse(blob);
-            return Ok(blob);
+            if clock.is_some_and(MetadataClock::is_current) {
+                self.record_reuse(blob);
+                return Ok(blob);
+            }
         }
         let data = input.open_data()?;
         let blob = hash_open_source(&data, &probe.version)?;
@@ -816,7 +840,6 @@ mod tests {
         let shared_observations = prepare_shared_observations(root.path())?;
         let private_namespace = prepare_private_namespace(root.path())?;
         let version_invalidation = prepare_version_invalidation(root.path())?;
-        let tree_evidence = prepare_retained_tree_evidence(root.path())?;
         std::thread::sleep(std::time::Duration::from_secs(3));
         scope_version_capacity().context("scope version capacity")?;
         batch_isolation().context("batch isolation")?;
@@ -826,57 +849,7 @@ mod tests {
         shared_observations().context("shared observations")?;
         private_namespace().context("private namespace")?;
         version_invalidation().context("version invalidation")?;
-        tree_evidence().context("retained tree evidence")?;
         Ok(())
-    }
-
-    fn prepare_retained_tree_evidence(root: &Path) -> Result<impl FnOnce() -> Result<()> + use<>> {
-        use crate::{MappedMetadata, MappedTree, TreeMetadata, TreePath};
-        let path = root.join("tree-evidence-source");
-        fs::write(&path, b"before")?;
-        let mut mapping = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
-        mapping.add_file(
-            TreePath::new(b"source".to_vec())?,
-            path.clone(),
-            MappedMetadata::Preserve,
-        )?;
-        let fresh = mapping.clone().prepare()?.file_digest_evidence()?;
-        Ok(move || {
-            let fresh_memo = InvocationDigests::default();
-            fresh_memo.restore_tree_evidence(&fresh)?;
-            let input = PinnedInput::open(&path, false)?;
-            assert_eq!(
-                fresh_memo.digest_input(&input)?.id,
-                ContentId::of(b"before")
-            );
-            assert_eq!(
-                fresh_memo.reuse().0,
-                0,
-                "fresh capture must not age into reuse"
-            );
-            let previous = mapping.clone().prepare()?;
-            let evidence = previous.file_digest_evidence()?;
-            let memo = InvocationDigests::default();
-            memo.restore_tree_evidence(&evidence)?;
-            let current = mapping
-                .clone()
-                .prepare_with_references(&|_, _| Ok(None), Some(&memo))?;
-            assert_eq!(current.id(), previous.id());
-            assert_eq!(
-                memo.reuse(),
-                (1, 6),
-                "matching captured inode should avoid a new read"
-            );
-            fs::write(&path, b"after!")?;
-            let changed = mapping.prepare_with_references(&|_, _| Ok(None), Some(&memo))?;
-            assert_ne!(
-                changed.id(),
-                previous.id(),
-                "same-size rewrite must not reuse retained content"
-            );
-            assert_eq!(memo.reuse(), (1, 6));
-            Ok(())
-        })
     }
 
     #[test]

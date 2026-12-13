@@ -146,19 +146,6 @@ pub(super) fn map_paths(
                 *value = mapped;
             }
         }
-        Argument::WithValue(_, ArgData::Unstable(option), _)
-            if option_is(&option.key, "ignore-directory-in-diagnostics-source-blocks") =>
-        {
-            if let Some(value) = &mut option.value {
-                let path = Path::new(value);
-                if path.is_absolute() {
-                    *value = map(Role::Prefix, path)?
-                        .into_os_string()
-                        .into_string()
-                        .ok()?;
-                }
-            }
-        }
         _ => {}
     }
     Some(())

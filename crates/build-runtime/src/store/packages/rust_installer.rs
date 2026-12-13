@@ -264,6 +264,91 @@ mod tests {
     }
 
     #[test]
+    fn generic_toolchain_recipe_carries_compiler_roles_and_projects_original_bytes() -> Result<()> {
+        use crate::{CompilerDriver, InstallationRecipe, InstalledComponent};
+        let scratch = tempfile::tempdir()?;
+        let store = NativeStore::open(scratch.path())?;
+        let (package, _) = import(&store, &fixture(b"file:bin/rustc\ndir:lib\n")?)?;
+        let source = TreePath::new(b"release/compiler".to_vec())?;
+        let excluded = BTreeSet::from([TreePath::new(b"manifest.in".to_vec())?]);
+        let component = store.publish_toolchain_component(&package, Some(&source), &excluded)?;
+        let manifest = &component.components["toolchain"];
+        assert!(!manifest.entries.contains_key(b"manifest.in".as_slice()));
+        let path = TreePath::new(b"bin/rustc".to_vec())?;
+        let TreeEntry::File { blob, metadata } = manifest.entries[&path] else {
+            anyhow::bail!("projected compiler missing")
+        };
+        assert_eq!(blob.id, crate::ContentId::of(b"compiler"));
+        assert_eq!(metadata, TreeMetadata::compiler_file(0o755));
+        let identity = package.source().identity;
+        let mut recipe = InstallationRecipe {
+            release: "pinned-release".into(),
+            packages: BTreeMap::from([(identity, component)]),
+            components: BTreeMap::from([(
+                "compiler".into(),
+                InstalledComponent {
+                    package: identity,
+                    component: "toolchain".into(),
+                },
+            )]),
+            compilers: BTreeMap::from([(
+                path,
+                CompilerDriver::Gcc {
+                    version: "16.2.1".into(),
+                    cxx: false,
+                },
+            )]),
+        };
+        let mut bytes = Vec::new();
+        recipe.write(&mut bytes)?;
+        assert_eq!(InstallationRecipe::read(bytes.as_slice())?, recipe);
+        let mut bytes = Vec::new();
+        crate::write_compiler_descriptors(&mut bytes, &recipe.compilers)?;
+        assert_eq!(
+            crate::read_compiler_descriptors(bytes.as_slice())?,
+            recipe.compilers
+        );
+        let environment = store.publish_installation(&recipe)?;
+        assert!(environment.is_indexed());
+        assert_eq!(
+            store
+                .lookup_tree(environment.id())?
+                .context("published environment missing")?
+                .id(),
+            environment.id()
+        );
+        assert_eq!(store.publish_installation(&recipe)?.id(), environment.id());
+        let metadata = environment
+            .manifest()
+            .entries
+            .get(crate::COMPILER_METADATA_PATH.as_bytes())
+            .context("missing environment role table")?;
+        let TreeEntry::File { blob, .. } = metadata else {
+            anyhow::bail!("environment role table is not a file");
+        };
+        let (file, encoding) = environment.open_physical(blob.id)?;
+        assert_eq!(
+            crate::read_compiler_descriptors(crate::BlobReader::open(file, encoding)?)?,
+            recipe.compilers
+        );
+        let role = recipe
+            .compilers
+            .get_mut(b"bin/rustc".as_slice())
+            .context("compiler role missing")?;
+        *role = CompilerDriver::Gcc {
+            version: "16.2.2".into(),
+            cxx: false,
+        };
+        assert_ne!(store.publish_installation(&recipe)?.id(), environment.id());
+        recipe.compilers.insert(
+            TreePath::new(b"bin/missing".to_vec())?,
+            CompilerDriver::TaskingVx,
+        );
+        assert!(recipe.tree_recipe().is_err());
+        Ok(())
+    }
+
+    #[test]
     fn projects_declared_payload_without_copying_blobs() -> Result<()> {
         let scratch = tempfile::tempdir()?;
         let store = NativeStore::open(scratch.path())?;

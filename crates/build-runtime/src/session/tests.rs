@@ -272,6 +272,10 @@ where
 }
 
 impl TestService {
+    fn poll_initial_input(&self, ticket: Ticket, sender: crate::PeerId) -> Result<InputPoll> {
+        run(self.sessions.poll_input(InputWatch::new(ticket), sender))
+    }
+
     fn open_tree(&self, id: TreeId, reader: Publisher, action: Ticket) -> Result<TreeRead> {
         let ticket =
             self.reserve_tree_delivery(action, reader, TreeDeliveryTarget::Required(id))?;
@@ -571,6 +575,7 @@ fn request() -> Result<ActionRequest> {
         late_link: None,
         runtime_dependencies: crate::wire::RuntimeDependencies::Static,
         incremental: None,
+        working_producer: None,
         early_outputs: BTreeSet::new(),
         result_fingerprint: None,
         fingerprint: ActionFingerprint {
@@ -3060,9 +3065,12 @@ fn verify_worker_tree_fetch(
             )
             .is_err()
     );
-    assert_eq!(run(service.poll_input(ticket, sender))?, InputPoll::Waiting);
+    assert_eq!(
+        service.poll_initial_input(ticket, sender)?,
+        InputPoll::Waiting
+    );
     service.request_inputs(read.ticket, worker, vec![blob])?;
-    let InputPoll::Demand { input, offer } = run(service.poll_input(ticket, sender))? else {
+    let InputPoll::Demand { input, offer } = service.poll_initial_input(ticket, sender)? else {
         bail!("missing routed input offer");
     };
     assert_eq!(input, InputDemand { tree: id, blob });
@@ -3076,7 +3084,10 @@ fn verify_worker_tree_fetch(
         .context("missing worker input")?;
     assert_eq!(service.worker.evict_tree(retention)?, Eviction::Pinned);
     service.input_received(read.ticket, worker, blob)?;
-    assert_eq!(run(service.poll_input(ticket, sender))?, InputPoll::Waiting);
+    assert_eq!(
+        service.poll_initial_input(ticket, sender)?,
+        InputPoll::Waiting
+    );
     service.close(read.ticket, worker)?;
     service.fail(ticket, worker)?;
     drop(lease);
@@ -3460,7 +3471,7 @@ fn await_shared_input_handoff(
     release: impl FnOnce() -> Result<()> + Send,
 ) -> Result<InputPoll> {
     run(async {
-        let waiting = service.wait_input(b, sender_b);
+        let waiting = service.wait_input(InputWatch::new(b), sender_b);
         tokio::pin!(waiting);
         tokio::select! {
             result = &mut waiting => bail!("claimed input unexpectedly available: {result:?}"),
@@ -3492,7 +3503,7 @@ fn replace_expired_origin_offer(
     let InputPoll::Demand {
         input: replacement_demand,
         offer: replacement,
-    } = run(service.poll_input(ticket, sender))?
+    } = service.poll_initial_input(ticket, sender)?
     else {
         bail!("missing replacement offer")
     };
@@ -3566,12 +3577,12 @@ fn routed_origin_inputs_share_a_receiving_worker_and_replay_staged_bytes() -> Re
     assert!(service.request_inputs(ta, worker_b, vec![blob]).is_err());
     service.request_inputs(ta, worker_a, vec![blob])?;
     service.request_inputs(tb, worker_b, vec![blob])?;
-    let InputPoll::Demand { input, offer } = run(service.poll_input(a, sender_a))? else {
+    let InputPoll::Demand { input, offer } = service.poll_initial_input(a, sender_a)? else {
         bail!("missing first offer")
     };
     assert_eq!(input, InputDemand { tree: id, blob });
-    assert_eq!(run(service.poll_input(b, sender_b))?, InputPoll::Waiting);
-    assert!(run(service.poll_input(a, sender_b)).is_err());
+    assert_eq!(service.poll_initial_input(b, sender_b)?, InputPoll::Waiting);
+    assert!(service.poll_initial_input(a, sender_b).is_err());
     assert!(run(service.complete_input(a, sender_a, input, Ticket([0; 32]))).is_err());
     assert!(run(service.renew_input(a, sender_a, input, offer.ticket))?.valid_for > Duration::ZERO);
     assert!(upload_encoded(&service.ingress, offer.ticket, sender_b, blob, bytes).is_err());
@@ -3593,7 +3604,7 @@ fn routed_origin_inputs_share_a_receiving_worker_and_replay_staged_bytes() -> Re
     };
     let offer = replace_expired_origin_offer(&service, b, sender_b, input, &offer, bytes)?;
     upload_encoded(&service.ingress, offer.ticket, sender_b, blob, bytes)?;
-    let InputPoll::Demand { offer: replay, .. } = run(service.poll_input(b, sender_b))? else {
+    let InputPoll::Demand { offer: replay, .. } = service.poll_initial_input(b, sender_b)? else {
         bail!("missing replay")
     };
     assert_eq!(replay.ticket, offer.ticket);
@@ -3607,7 +3618,7 @@ fn routed_origin_inputs_share_a_receiving_worker_and_replay_staged_bytes() -> Re
     assert_eq!(service.worker.evict_tree(id)?, Eviction::Pinned);
     service.input_received(tb, worker_b, blob)?;
     service.input_received(ta, worker_a, blob)?;
-    assert_eq!(run(service.poll_input(b, sender_b))?, InputPoll::Waiting);
+    assert_eq!(service.poll_initial_input(b, sender_b)?, InputPoll::Waiting);
     drop(lease);
     service.close(ta, worker_a)?;
     service.close(tb, worker_b)?;
@@ -3850,7 +3861,7 @@ fn backfill_alternate_sources_cancellation_and_receivers_are_independent() -> Re
     let (input, original) = a.wait(&service)?;
     assert_eq!(input.tree, first_id);
     assert_eq!(
-        run(service.poll_input(b.ticket, b.sender))?,
+        service.poll_initial_input(b.ticket, b.sender)?,
         InputPoll::Waiting
     );
     let (other_input, other_offer) = c.wait(&service)?;
@@ -3915,7 +3926,7 @@ impl BackfillOrigin {
         require_input_offer(run(async {
             tokio::time::timeout(
                 Duration::from_secs(10),
-                service.wait_input(self.ticket, self.sender),
+                service.wait_input(InputWatch::new(self.ticket), self.sender),
             )
             .await?
         })?)
@@ -3925,13 +3936,13 @@ impl BackfillOrigin {
         &self,
         service: &TestService,
     ) -> Result<(InputDemand, Box<crate::wire::RoutedTreeOffer>)> {
-        require_input_offer(run(service.poll_input(self.ticket, self.sender))?)
+        require_input_offer(service.poll_initial_input(self.ticket, self.sender)?)
     }
 
     fn finish(&self, service: &TestService) -> Result<()> {
         assert!(service.inputs_staged(self.ticket, self.worker)?);
         assert_eq!(
-            run(service.wait_input(self.ticket, self.sender))?,
+            run(service.wait_input(InputWatch::new(self.ticket), self.sender))?,
             InputPoll::Complete
         );
         service.fail(self.ticket, self.worker)
@@ -4008,7 +4019,11 @@ fn backfill_wait_hands_off_expired_claim_without_periodic_reap() -> Result<()> {
         tokio::time::sleep(lifetime / 2).await;
         // Keep the action alive, not its abandoned content claim.
         service.renew(first.ticket, first.worker)?;
-        tokio::time::timeout(lifetime, service.wait_input(second.ticket, second.sender)).await?
+        tokio::time::timeout(
+            lifetime,
+            service.wait_input(InputWatch::new(second.ticket), second.sender),
+        )
+        .await?
     })?;
     let (transferred, replacement) = require_input_offer(result)?;
     assert_eq!(transferred, input);
@@ -4052,7 +4067,7 @@ fn backfill_delayed_offer_cannot_revive_concurrently_received_content() -> Resul
         .lock()
         .map_err(|_| anyhow!("test routes poisoned"))? = Some(Arc::clone(&pause));
     run(async {
-        let response = service.poll_input(first.ticket, first.sender);
+        let response = service.poll_input(InputWatch::new(first.ticket), first.sender);
         tokio::pin!(response);
         tokio::select! {
             result = &mut response => bail!("input offer was not delayed: {result:?}"),
@@ -4073,11 +4088,15 @@ fn backfill_delayed_offer_cannot_revive_concurrently_received_content() -> Resul
             InputPoll::Waiting
         );
         assert_eq!(
-            service.poll_input(first.ticket, first.sender).await?,
+            service
+                .poll_input(InputWatch::new(first.ticket), first.sender)
+                .await?,
             InputPoll::Waiting
         );
         assert_eq!(
-            service.poll_input(second.ticket, second.sender).await?,
+            service
+                .poll_input(InputWatch::new(second.ticket), second.sender)
+                .await?,
             InputPoll::Waiting
         );
         Ok::<_, anyhow::Error>(())
@@ -4101,7 +4120,7 @@ fn backfill_receipt_before_claim_suppresses_other_origin() -> Result<()> {
     service.input_received(first.read, first.worker, blob)?;
     for origin in [first, second] {
         assert_eq!(
-            run(service.poll_input(origin.ticket, origin.sender))?,
+            service.poll_initial_input(origin.ticket, origin.sender)?,
             InputPoll::Waiting
         );
         service.input_received(origin.read, origin.worker, blob)?;
@@ -4629,7 +4648,7 @@ fn stage_saturated_input(
     assert!(service.worker.open_available_physical(blob)?.is_none());
     service.request_inputs(read.ticket, worker, vec![blob])?;
     let origin = test_peer(3);
-    let InputPoll::Demand { input, offer } = run(service.poll_input(action, origin))? else {
+    let InputPoll::Demand { input, offer } = service.poll_initial_input(action, origin)? else {
         bail!("cold input never requested")
     };
     assert_eq!(input, InputDemand { tree, blob });
@@ -6792,7 +6811,7 @@ fn runtime_incremental_preflight_authorizes_only_matching_seed() -> Result<()> {
         );
         requests.push(final_demand.request);
         drop(service);
-        let discovery = DependencyDiscovery::from_execution(requests, &initial.root, |id| {
+        let discovery = DependencyDiscovery::from_execution(requests, &initial.root, None, |id| {
             ensure!(id == initial.root.id, "unexpected manifest");
             // No runtime extension layers in this fixture.
             bail!("unexpected manifest request")
@@ -7082,7 +7101,7 @@ fn runtime_refinement_releases_removed_tree_authority() -> Result<()> {
         &refined,
         BTreeMap::new(),
     )?;
-    let discovery = DependencyDiscovery::from_execution(requests, &refined, |id| {
+    let discovery = DependencyDiscovery::from_execution(requests, &refined, None, |id| {
         packages.get(&id).copied().context("missing test manifest")
     })?;
     let DependencyDiscovery::Runtime(replay) = &discovery else {
@@ -7415,10 +7434,27 @@ fn dependency_publication(observed: bool, add_tree: bool) -> Result<()> {
             .dependency_request(ticket, worker, demand.clone())
             .is_err()
     );
-    service.inputs_staged(ticket, worker)?;
     run(async {
         use std::{future::poll_fn, task::Poll};
-        let mut waiting = Box::pin(service.wait_input(ticket, sender));
+        let watch = InputWatch::new(ticket);
+        let mut staging = Box::pin(service.wait_input(watch, sender));
+        poll_fn(|cx| {
+            assert!(staging.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        service.inputs_staged(ticket, worker)?;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), staging).await??,
+            InputPoll::InitialStagingComplete
+        );
+        let mut waiting = Box::pin(service.wait_input(
+            InputWatch {
+                initial_staging_seen: true,
+                ..watch
+            },
+            sender,
+        ));
         poll_fn(|cx| {
             assert!(waiting.as_mut().poll(cx).is_pending());
             Poll::Ready(())
@@ -7669,7 +7705,7 @@ fn dependency_publication(observed: bool, add_tree: bool) -> Result<()> {
     } else {
         None
     };
-    let discovery = DependencyDiscovery::from_execution(requests, &root, |id| {
+    let discovery = DependencyDiscovery::from_execution(requests, &root, None, |id| {
         ensure!(id == extension_id, "unexpected runtime seed input");
         Ok(&extension)
     })?;

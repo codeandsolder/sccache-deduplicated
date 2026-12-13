@@ -79,7 +79,7 @@ pub struct NativeSearchEnvironment {
 }
 
 /// Ordered source identity prefix substitutions: compiler-realized maps
-/// and checkout-relative paths whose diagnostic spellings are separately keyed.
+/// and checkout-relative source paths.
 #[cfg(target_os = "linux")]
 pub type SourcePrefixMaps = Vec<(Vec<u8>, Vec<u8>)>;
 
@@ -91,8 +91,6 @@ pub struct NativeInputPlan {
     pub link_metadata: std::collections::BTreeSet<crate::build_runtime::TreePath>,
     pub link_archives: std::collections::BTreeSet<crate::build_runtime::TreePath>,
     pub source_prefix_maps: Option<SourcePrefixMaps>,
-    /// The compiler qualified exactly this source tree in its projected namespace.
-    pub verified_tree: Option<crate::build_runtime::TreeId>,
     pub compiler_projected_dirs: std::collections::BTreeSet<crate::build_runtime::BuildPath>,
 }
 

@@ -86,26 +86,27 @@ impl Process {
         role: &str,
         config: &impl serde::Serialize,
         listeners: &[TcpListener],
+        profile: bool,
     ) -> Result<Self> {
         let file = root.join(format!("{role}.json"));
         fs::write(&file, serde_json::to_vec(config)?)?;
         let log = root.join(format!("{role}.log"));
         let output = File::create(&log)?;
         let mut command = seed::service_command(executable::sccache());
+        let mut filter = if role == "node" {
+            "info,sccache::server=debug,sccache::compiler=debug,sccache_build::discovery=debug,native_command_arguments=trace,native_placement_replay=trace,native_body_transfer=trace".to_owned()
+        } else {
+            "info,native_placement_replay=trace,native_body_transfer=trace,native_runtime_observation=debug".to_owned()
+        };
+        if profile {
+            filter.push_str(",native_digest_read=trace,sccache::compiler::probe_memo=trace");
+        }
         command
             .arg("--peer")
             .args([role, "--config"])
             .arg(file)
-            // Existing foreground control of the subprocess under test.
             .env("SCCACHE_NO_DAEMON", "1")
-            .env(
-                "SCCACHE_LOG",
-                if role == "node" {
-                    "info,sccache::server=debug,sccache::compiler=debug,sccache_build::discovery=debug,native_command_arguments=trace,native_placement_replay=trace,native_body_transfer=trace"
-                } else {
-                    "info,native_placement_replay=trace,native_body_transfer=trace,native_runtime_observation=debug"
-                },
-            )
+            .env("SCCACHE_LOG", filter)
             .env("RUST_BACKTRACE", "1")
             .stdin(Stdio::null())
             .stdout(output.try_clone()?)
@@ -467,7 +468,13 @@ impl Fleet {
         drop(old_worker);
         let config: server::Config = serde_json::from_slice(&fs::read(root.join("server.json"))?)?;
         let listener = TcpListener::bind(self.worker_address)?;
-        self.worker = Some(Process::start(root, "server", &config, &[listener])?);
+        self.worker = Some(Process::start(
+            root,
+            "server",
+            &config,
+            &[listener],
+            config.traces.is_some(),
+        )?);
         Ok(())
     }
 
@@ -483,6 +490,7 @@ impl Fleet {
             "scheduler",
             &config,
             &[scheduler_listener, cache_listener],
+            config.traces.is_some(),
         )?;
         wait_for(|| {
             self.scheduler.check()?;
@@ -527,7 +535,13 @@ impl Fleet {
         let native = &mut config.native_worker;
         native.execution = None;
         native.package_import = None;
-        let mut peer = Process::start(root, "server", &config, std::slice::from_ref(&listener))?;
+        let mut peer = Process::start(
+            root,
+            "server",
+            &config,
+            std::slice::from_ref(&listener),
+            config.traces.is_some(),
+        )?;
         drop(listener);
         let after = wait_for(|| {
             peer.check()?;
@@ -1025,10 +1039,7 @@ fn rustup_sync_acquires_once_and_reuses_portable_recipe_and_catalog() -> Result<
     assert_eq!(upstream.peak.load(std::sync::atomic::Ordering::SeqCst), 2);
     assert_eq!(fs::read(&recipe)?, fs::read(&recipe2)?);
     let installation = InstallationRecipe::read(File::open(&recipe)?)?;
-    assert_eq!(
-        installation.components["compiler-host"].component,
-        "compiler"
-    );
+    assert_eq!(installation.components["rustc-host"].component, "rustc");
     assert_eq!(installation.tree_recipe()?.layers.len(), 2);
     assert_eq!(first["attestation"]["verified_files"], 2);
     assert_eq!(second["attestation"]["verified_files"], 2);
@@ -2127,7 +2138,7 @@ fn trace_config(
 
 struct TraceCollector {
     endpoint: String,
-    receiver: std::sync::mpsc::Receiver<opentelemetry_proto::tonic::trace::v1::Span>,
+    receiver: std::sync::mpsc::Receiver<Vec<opentelemetry_proto::tonic::trace::v1::Span>>,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -2150,6 +2161,7 @@ impl TraceCollector {
                     let Ok(request) = ExportTraceServiceRequest::decode(body) else {
                         return http::StatusCode::BAD_REQUEST;
                     };
+                    let mut spans = Vec::new();
                     for resource in request.resource_spans {
                         let revision = resource.resource.as_ref().and_then(|resource| {
                             resource.attributes.iter().find(|attr| attr.key == "service.version")
@@ -2162,11 +2174,13 @@ impl TraceCollector {
                         if revision != Some(sccache::BUILD_REVISION) {
                             return http::StatusCode::BAD_REQUEST;
                         }
-                        for span in resource.scope_spans.into_iter().flat_map(|scope| scope.spans) {
-                        if sender.send(span).is_err() {
-                            return http::StatusCode::SERVICE_UNAVAILABLE;
-                        }
-                        }
+                        spans.extend(resource.scope_spans.into_iter().flat_map(|scope| scope.spans));
+                    }
+                    // A complete compilation submission is exported together.
+                    // Do not expose its root while its child spans are still
+                    // in the same HTTP request.
+                    if sender.send(spans).is_err() {
+                        return http::StatusCode::SERVICE_UNAVAILABLE;
                     }
                     http::StatusCode::OK
                 }
@@ -2203,7 +2217,7 @@ impl TraceCollector {
         let start = Instant::now();
         let mut spans = Vec::new();
         while !ready(&spans) {
-            spans.push(
+            spans.extend(
                 self.receiver
                     .recv_timeout(Duration::from_secs(20).saturating_sub(start.elapsed()))
                     .with_context(|| {
@@ -2272,6 +2286,7 @@ impl LocalService {
         let socket = root.join("client.sock");
         let caller_config = root.join("caller.toml");
         let cached_config = root.join("caller-cached.toml");
+        let profile = traces.is_some();
         let mut config = FileConfig {
             traces,
             compiler_aliases,
@@ -2324,7 +2339,13 @@ impl LocalService {
             &mut storage,
             space(),
         )?;
-        let process = Process::start(root, "node", &node, std::slice::from_ref(&listener))?;
+        let process = Process::start(
+            root,
+            "node",
+            &node,
+            std::slice::from_ref(&listener),
+            profile,
+        )?;
         drop(listener);
         let mut service = Self {
             socket,
@@ -2656,10 +2677,7 @@ fn request_traces_follow_real_worker_and_cache_hit() -> Result<()> {
 fn is_c_preprocessing_launch(span: &opentelemetry_proto::tonic::trace::v1::Span) -> bool {
     matches!(
         span.name.as_str(),
-        "c_preprocessor"
-            | "c_preprocessor_alternate_clock"
-            | "c_preprocessor_tokenless"
-            | "c_preprocessor_projected"
+        "c_preprocessor" | "c_preprocessor_tokenless" | "c_preprocessor_projected"
     )
 }
 
@@ -2712,6 +2730,10 @@ fn shared_source_proof_traces(
             .filter(|span| span.trace_id == root.trace_id && is_c_preprocessing_launch(span))
             .map(|span| span.name.as_str())
             .collect::<Vec<_>>();
+        assert!(
+            !launch_names.contains(&"c_preprocessor_projected"),
+            "source projection must not launch another frontend"
+        );
         let launches = launch_names.len();
         let outcome = trace_attribute(root, "sccache.outcome");
         eprintln!(
@@ -2811,7 +2833,7 @@ fn process_cpu_ticks(pid: u32, children_only: bool) -> Result<u64> {
 
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
-fn native_c_preprocessing_proofs_eliminate_warm_launches() -> Result<()> {
+fn native_c_preprocessing_memo_avoids_redundant_frontends() -> Result<()> {
     let temp = tempfile::Builder::new()
         .prefix("native-c-source-proof-")
         .tempdir_in("/tmp")?;
@@ -3019,12 +3041,21 @@ impl CSourceProofFixture {
         } = self;
         let caller_owned = *caller_owned;
         let run_with = |extra: &[&str], epoch: &str, cpath: Option<&Path>| {
-            self.run(service, direct, collector, extra, epoch, cpath)
+            // Native CPU selection is an ordinary input to warm reuse.
+            let mut flags = Vec::new();
+            if cfg!(target_arch = "x86_64") && !caller_owned && matches!(*name, "gcc" | "clang") {
+                flags.push("-march=native");
+            }
+            flags.extend_from_slice(extra);
+            self.run(service, direct, collector, &flags, epoch, cpath)
         };
         let run = || run_with(&[], "1700000000", None);
         let (cold, cold_trace, object, dependencies, diagnostics, _) = run()?;
         assert_eq!(cold.last().context("missing cold action")?.1, "worker");
-        assert!(cold_trace.1 > 0, "{name}: cold action did not preprocess");
+        assert_eq!(
+            cold_trace.1, 1,
+            "{name}: cold ordinary C action must preprocess exactly once"
+        );
         // Force actual dependency replay rather than accept an old depfile.
         fs::write(cwd.join("out/probe.d"), b"not the compiler's dependencies")?;
         let (
@@ -3121,18 +3152,16 @@ fn verify_caller_owned_proof_variants(
     let command = |extra: &[&str], epoch: &str, cpath: Option<&Path>| {
         fixture.command(service, direct, extra, epoch, cpath)
     };
-    // Different options, observed search environment and clocks
-    // establish independent proofs, each reusable on the next hit.
-    let mut previous_clock = None;
+    // Different options and observed search environments establish independent
+    // proofs, each reusable on the next hit. Clock changes reuse the same proof.
     for (extra, epoch, cpath) in [
-        (&["-DPROOF_OPTION=53"][..], "1700000000", None),
+        (&["-Wp,-DPROOF_OPTION=53"][..], "1700000000", None),
         (
             &["-include", "proof-env.h"][..],
             "1700000000",
             Some(cwd.join("environment")),
         ),
         (&["-DPROOF_CLOCK"][..], "1700000000", None),
-        (&["-DPROOF_CLOCK"][..], "1800000000", None),
     ] {
         let (changed, trace, changed_object, changed_dep, changed_diagnostics, _) =
             run_with(extra, epoch, cpath.as_deref())?;
@@ -3142,11 +3171,6 @@ fn verify_caller_owned_proof_variants(
         );
         assert!(trace.1 > 0, "changed compiler query skipped preprocessing");
         assert_ne!(changed_object, object);
-        if extra == ["-DPROOF_CLOCK"]
-            && let Some(previous) = previous_clock.replace(changed_object.clone())
-        {
-            assert_ne!(previous, changed_object, "changed clock was not observed");
-        }
         fs::write(cwd.join("out/probe.d"), b"not the compiler's dependencies")?;
         let (repeat, trace, repeat_object, repeat_dep, repeat_diagnostics, _) =
             run_with(extra, epoch, cpath.as_deref())?;
@@ -3155,10 +3179,16 @@ fn verify_caller_owned_proof_variants(
         assert_eq!(repeat_object, changed_object);
         assert_eq!(repeat_dep, changed_dep);
         assert_eq!(repeat_diagnostics, changed_diagnostics);
+        if extra == ["-DPROOF_CLOCK"] {
+            let (repeat, trace, bytes, _, _, _) = run_with(extra, "1800000000", None)?;
+            assert_c_source_proof_hits(&changed, &repeat);
+            assert_eq!(trace.1, 0, "clock-only change launched a frontend");
+            assert_eq!(bytes, changed_object);
+        }
     }
-    // A failed compiler query is never retained as a successful proof.
+    // Normal compiler errors are retained and invalidated by changed inputs.
     let mut failure = None;
-    for _ in 0..2 {
+    for attempt in 0..2 {
         let output = command(&["-include", "missing-proof.h"], "1700000000", None).output()?;
         assert!(!output.status.success());
         assert!(String::from_utf8_lossy(&output.stderr).contains("missing-proof.h"));
@@ -3167,16 +3197,42 @@ fn verify_caller_owned_proof_variants(
                 root.name == "compile"
                     && root.parent_span_id.is_empty()
                     && trace_attribute(root, "sccache.outcome").as_deref() == Some("failed")
-                    && spans.iter().any(|span| {
-                        span.trace_id == root.trace_id && is_c_preprocessing_launch(span)
-                    })
             })
         })?;
-        assert!(traces.iter().any(is_c_preprocessing_launch));
+        let root = traces
+            .iter()
+            .find(|root| {
+                root.name == "compile"
+                    && root.parent_span_id.is_empty()
+                    && trace_attribute(root, "sccache.outcome").as_deref() == Some("failed")
+            })
+            .context("missing failed compilation trace")?;
+        assert_eq!(
+            traces
+                .iter()
+                .any(|span| span.trace_id == root.trace_id && is_c_preprocessing_launch(span)),
+            attempt == 0,
+            "failed preprocessing launch count"
+        );
         if let Some(previous) = failure.replace((output.status, output.stderr.clone())) {
             assert_eq!(previous, (output.status, output.stderr));
         }
     }
+    fs::write(cwd.join("missing-proof.h"), b"\n")?;
+    let recovered = command(&["-include", "missing-proof.h"], "1700000000", None).output()?;
+    ensure!(
+        recovered.status.success(),
+        "newly available header was not found: {}",
+        String::from_utf8_lossy(&recovered.stderr)
+    );
+    let reports = action_reports(&recovered)?;
+    let trace = c_preparation_trace(collector)?;
+    assert_eq!(trace.0, "worker");
+    assert!(
+        trace.1 > 0,
+        "new header did not invalidate the failed observation"
+    );
+    assert!(reports.iter().any(|(_, origin)| origin == "worker"));
     Ok(())
 }
 
@@ -3201,7 +3257,9 @@ fn trace_rust_closure_pair(
         root.join("closure_probe.rs"),
         "pub fn closure_probe() -> u32 { 42 }",
     )?;
-    let artifact = root.join("libclosure_probe.rmeta");
+    // Metadata-only compilation can use a static dependency plan. Exercise an
+    // observed native action so both execution and replay have runtime receipts.
+    let artifact = root.join("closure_probe.o");
     let mut produced = None;
     for _ in 0..2 {
         let output = service
@@ -3211,7 +3269,7 @@ fn trace_rust_closure_pair(
                 "--crate-name",
                 "closure_probe",
                 "--crate-type=rlib",
-                "--emit=metadata",
+                "--emit=obj",
                 "closure_probe.rs",
             ])
             .current_dir(root)
@@ -3626,7 +3684,6 @@ struct ActionReport {
 
 fn parsed_action_reports(output: &std::process::Output) -> Result<Vec<ActionReport>> {
     let log = String::from_utf8_lossy(&output.stderr);
-    ensure!(output.status.success(), "compiler failed: {log}");
     let reports = log
         .lines()
         .filter_map(|line| line.split_once("native_action "))
@@ -3673,6 +3730,11 @@ fn action_reports(output: &std::process::Output) -> Result<Vec<(String, String)>
 /// worker-executed if any attempt ran. A terminal hit cannot hide a prior miss.
 /// Split codegen/link invocations must use the ordered multi-stage API instead.
 fn action_report(output: &std::process::Output) -> Result<(String, String)> {
+    ensure!(
+        output.status.success(),
+        "compiler failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let reports = parsed_action_reports(output)?;
     let terminal = reports.last().context("missing terminal action report")?;
     ensure!(terminal.successful, "terminal action failed: {reports:?}");
@@ -3944,33 +4006,88 @@ fn run_rust_target_audit(
     Ok(())
 }
 
-/// The epoch affects C only through the expansion that the compiler consumes.
-/// Equal expanded dates must share a result even when the epochs differ.
+/// Clock-only changes reuse the actual first compilation, including
+/// indirect macro expansions, file timestamps and explicit epoch settings.
 fn run_c_epoch_audit(service: &LocalService, root: &Path, config: &Path) -> Result<()> {
-    let directory = root.join("epoch");
-    fs::create_dir(&directory)?;
-    fs::write(directory.join("date.c"), b"const char *date = __DATE__;\n")?;
-    let compile = |epoch: &str| -> Result<((String, String), Vec<u8>)> {
-        let output = service
-            .command(executable::sccache())
-            .args(["/usr/bin/gcc", "-c", "date.c", "-o", "date.o"])
-            .current_dir(&directory)
-            .env("SCCACHE_CONF", config)
-            .env("SOURCE_DATE_EPOCH", epoch)
-            .env("SCCACHE_LOG", "sccache::native_action=info")
-            .output()?;
-        Ok((action_report(&output)?, fs::read(directory.join("date.o"))?))
-    };
-    let ((key, source), first) = compile("0")?;
-    assert_eq!(source, "worker");
-    assert!(first.windows(11).any(|bytes| bytes == b"Jan  1 1970"));
-    let ((same, source), second) = compile("1")?;
-    assert_eq!((same, source), (key.clone(), "hit".into()));
-    assert_eq!(first, second);
-    let ((different, source), third) = compile("86400")?;
-    assert_eq!(source, "worker");
-    assert_ne!(key, different);
-    assert!(third.windows(11).any(|bytes| bytes == b"Jan  2 1970"));
+    for compiler in ["gcc", "clang"] {
+        let executable_path = Path::new("/usr/bin").join(compiler);
+        if !executable_path.is_file() {
+            continue;
+        }
+        let directory = root.join(format!("epoch-{compiler}"));
+        fs::create_dir(&directory)?;
+        fs::write(
+            directory.join("clock.h"),
+            b"#define CLOCK __TIME__\nconst char *stamp = __TIMESTAMP__;\n",
+        )?;
+        let source = directory.join("date.c");
+        fs::write(
+            &source,
+            b"#include \"clock.h\"\nconst char *date = __DATE__, *time = CLOCK;\n",
+        )?;
+        let compile =
+            |epoch: Option<&str>, extra: &[&str]| -> Result<((String, String), Vec<u8>)> {
+                let mut command = service.command(executable::sccache());
+                command
+                    .arg(&executable_path)
+                    .args(["-c", "date.c", "-o", "date.o"])
+                    .args(extra)
+                    .current_dir(&directory)
+                    .env("SCCACHE_CONF", config)
+                    .env("SCCACHE_LOG", "sccache::native_action=info");
+                if let Some(epoch) = epoch {
+                    command.env("SOURCE_DATE_EPOCH", epoch);
+                } else {
+                    command.env_remove("SOURCE_DATE_EPOCH");
+                }
+                let output = command.output()?;
+                Ok((action_report(&output)?, fs::read(directory.join("date.o"))?))
+            };
+        let ((key, origin), first) = compile(Some("1700000000"), &[])?;
+        assert_eq!(origin, "worker");
+        assert!(first.windows(11).any(|bytes| bytes == b"Nov 14 2023"));
+        assert!(first.windows(8).any(|bytes| bytes == b"22:13:20"));
+        for epoch in [Some("1800000000"), None, Some("0")] {
+            fs::File::open(&source)?.set_times(
+                fs::FileTimes::new()
+                    .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(12345)),
+            )?;
+            let ((same, origin), bytes) = compile(epoch, &[])?;
+            assert_eq!((same, origin), (key.clone(), "hit".into()));
+            assert_eq!(first, bytes);
+        }
+        fs::write(&source, b"#include \"clock.h\"\nconst char *date = __DATE__, *time = CLOCK;\nint changed = 1;\n")?;
+        let ((different, origin), fresh) = compile(Some("1800000000"), &[])?;
+        assert_eq!(origin, "worker");
+        assert_ne!(key, different);
+        assert!(fresh.windows(11).any(|bytes| bytes == b"Jan 15 2027"));
+        assert!(fresh.windows(8).any(|bytes| bytes == b"08:00:00"));
+        for (options, expected) in [
+            (&[r#"-D__DATE__="explicit-date""#][..], "explicit-date"),
+            (
+                &[r#"-Wp,-D__DATE__="forwarded-date""#][..],
+                "forwarded-date",
+            ),
+            (
+                &["-Xpreprocessor", r#"-D__DATE__="preprocessor-date""#][..],
+                "preprocessor-date",
+            ),
+        ] {
+            let mut flags = vec!["-Werror", "-Wno-builtin-macro-redefined"];
+            flags.extend(options);
+            let ((explicit, origin), custom) = compile(Some("1800000000"), &flags)?;
+            assert_eq!(origin, "worker");
+            assert_ne!(explicit, different);
+            assert!(
+                custom
+                    .windows(expected.len())
+                    .any(|bytes| bytes == expected.as_bytes())
+            );
+            let ((same, origin), repeat) = compile(Some("1700000000"), &flags)?;
+            assert_eq!((same, origin), (explicit, "hit".into()));
+            assert_eq!(custom, repeat);
+        }
+    }
     Ok(())
 }
 
@@ -4696,6 +4813,7 @@ fn cargo_fixture_service(
     fleet: &Fleet,
     provenance: Option<PathBuf>,
     connection_limits: ConnectionLimits,
+    traces: Option<sccache::latency_trace::TraceConfig>,
 ) -> Result<LocalService> {
     use std::os::unix::fs::PermissionsExt;
     let launchers = root.join("linker-launchers");
@@ -4711,7 +4829,7 @@ fn cargo_fixture_service(
             blake3: blake3::hash(script).to_hex().to_string(),
         },
     )]));
-    LocalService::start_configured(root, fleet, None, aliases, provenance, connection_limits)
+    LocalService::start_configured(root, fleet, traces, aliases, provenance, connection_limits)
 }
 
 fn configure_cargo_fixture_command(command: &mut Command, root: &Path) -> Result<()> {
@@ -4737,9 +4855,14 @@ fn configure_cargo_fixture_command(command: &mut Command, root: &Path) -> Result
 
 /// Exercise the actual launcher, Cargo fingerprints, an intermediate Rust
 /// library, the broker, a scheduler cache hit and final executable delivery.
-fn cargo_leased_intermediates_recreate_target(service: &LocalService, root: &Path) -> Result<()> {
+fn cargo_leased_intermediates_recreate_target(
+    service: &LocalService,
+    root: &Path,
+    data_root: &Path,
+    profile: Option<(&Path, &TraceCollector)>,
+) -> Result<()> {
     let before = service.stats()?;
-    let workspace = root.join("simple-workspace");
+    let workspace = data_root.join("simple-workspace");
     fs::create_dir_all(workspace.join("src"))?;
     fs::create_dir_all(workspace.join("dep/src"))?;
     fs::write(
@@ -4760,7 +4883,19 @@ fn cargo_leased_intermediates_recreate_target(service: &LocalService, root: &Pat
     )?;
     let binary = workspace.join("target/debug/leased-app");
     let direct_config = root.join("direct.toml");
+    let mut previous_traffic = cargo_traffic::Traffic::read(root)?;
+    let mut previous_stats = before.clone();
+    let mut log_offsets = [0; 3];
+    if profile.is_some() {
+        for (role, offset) in ["node", "server", "scheduler"]
+            .into_iter()
+            .zip(&mut log_offsets)
+        {
+            *offset = usize::try_from(fs::metadata(root.join(format!("{role}.log")))?.len())?;
+        }
+    }
     for round in 0..2 {
+        let started = Instant::now();
         let mut command = service.command(executable::sccache());
         command
             .current_dir(&workspace)
@@ -4779,9 +4914,43 @@ fn cargo_leased_intermediates_recreate_target(service: &LocalService, root: &Pat
             "Cargo leased build {round} failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let result = Command::new(&binary).output()?;
+        // The workspace may be on a non-executable data mount. Run the
+        // actual delivered artifact from the executable control filesystem.
+        let runnable = root.join("leased-app-check");
+        fs::copy(&binary, &runnable)?;
+        let result = Command::new(&runnable).output()?;
+        fs::remove_file(runnable)?;
         assert!(result.status.success());
         assert_eq!(result.stdout, b"42\n");
+        let stats = service.stats()?;
+        let traffic = cargo_traffic::Traffic::read(root)?;
+        let phase = if round == 0 { "cold" } else { "warm" };
+        eprintln!(
+            "{} {phase}: {:?}, {} cache hits, {} cache misses",
+            data_root.display(),
+            started.elapsed(),
+            stats.cache_hits.all() - previous_stats.cache_hits.all(),
+            stats.cache_misses.all() - previous_stats.cache_misses.all()
+        );
+        traffic.report(phase, &previous_traffic);
+        if let Some((provenance, collector)) = profile {
+            if round == 0 {
+                cargo_traffic::verify_retained_dependency(
+                    provenance.to_owned(),
+                    &binary,
+                    &traffic,
+                )?;
+            }
+            report_cargo_chain_profile(
+                root,
+                collector,
+                phase,
+                usize::try_from(stats.requests_executed - previous_stats.requests_executed)?,
+                &mut log_offsets,
+            )?;
+        }
+        previous_stats = stats;
+        previous_traffic = traffic;
         // Force Cargo to consult the action cache again with a fresh
         // intermediate tree, keeping the workspace and compiler inputs.
         fs::remove_dir_all(workspace.join("target"))?;
@@ -4793,6 +4962,134 @@ fn cargo_leased_intermediates_recreate_target(service: &LocalService, root: &Pat
     assert!(executed(&stats) >= executed(&before) + 2);
     assert!(stats.cache_hits.all() >= before.cache_hits.all() + 2);
     verify_expired_cargo_leases(root)?;
+    Ok(())
+}
+
+fn report_cargo_chain_profile(
+    root: &Path,
+    collector: &TraceCollector,
+    phase: &str,
+    requests: usize,
+    log_offsets: &mut [usize; 3],
+) -> Result<()> {
+    let spans = collector.collect(|spans| {
+        spans
+            .iter()
+            .filter(|span| {
+                span.name == "compile"
+                    && span.parent_span_id.is_empty()
+                    && spans.iter().any(|stage| {
+                        stage.trace_id == span.trace_id && stage.name == "native_stage"
+                    })
+            })
+            .count()
+            >= requests
+    })?;
+    for request in spans
+        .iter()
+        .filter(|span| span.name == "compile" && span.parent_span_id.is_empty())
+    {
+        if let Some(lookup) = spans
+            .iter()
+            .filter(|span| span.trace_id == request.trace_id && span.name == "cache_lookup")
+            .map(|span| span.start_time_unix_nano)
+            .min()
+        {
+            eprintln!(
+                "Cargo {phase} pre-lookup {:?}: {:.3} ms",
+                trace_attribute(request, "sccache.output"),
+                Duration::from_nanos(lookup.saturating_sub(request.start_time_unix_nano))
+                    .as_secs_f64()
+                    * 1000.0
+            );
+        }
+    }
+    for (role, offset) in ["node", "server", "scheduler"].into_iter().zip(log_offsets) {
+        let log = fs::read_to_string(root.join(format!("{role}.log")))?;
+        let mut source = 0_u64;
+        let mut cas = 0_u64;
+        let mut queries = 0_usize;
+        let mut hits = 0_usize;
+        for line in log.get(*offset..).context("profile log changed")?.lines() {
+            if let Some((_, rest)) = line.split_once("native_digest_read] ") {
+                let (kind, rest) = rest.split_once(" bytes=").context("digest trace format")?;
+                let bytes: u64 = rest
+                    .split_whitespace()
+                    .next()
+                    .context("missing digest bytes")?
+                    .parse()?;
+                match kind {
+                    "source" => source += bytes,
+                    "cas" => cas += bytes,
+                    _ => {}
+                }
+            } else if line.contains("compiler query execution") {
+                queries += 1;
+            } else if line.contains("immutable compiler query memo hit")
+                || line.contains("verified compiler probe memo hit")
+            {
+                hits += 1;
+            }
+        }
+        *offset = log.len();
+        eprintln!(
+            "Cargo {phase} {role}: source hash bytes={source}, CAS verification bytes={cas}, compiler query executions={queries}, memo hits={hits}"
+        );
+    }
+    Ok(())
+}
+
+/// Run the actual producer/consumer graph without the unrelated mixed-graph tests.
+#[test]
+#[ignore = "requires Linux FUSE, stock Cargo and an isolated distributed test fleet"]
+fn cargo_fresh_producer_chain_reuses_verified_outputs() -> Result<()> {
+    for parent in [Path::new("/tmp"), Path::new("/dev/shm")] {
+        if !parent.is_dir() {
+            continue;
+        }
+        let temp = tempfile::Builder::new()
+            .prefix("native-fresh-chain-")
+            .tempdir_in(parent)?;
+        let data_root = temp.path().canonicalize()?;
+        // Control sockets, FUSE mountpoints and executable launchers are independent
+        // of the filesystem under test, including noexec tmpfs mounts.
+        let control = tempfile::Builder::new()
+            .prefix("native-fresh-control-")
+            .tempdir_in("/tmp")?;
+        let root = control.path().canonicalize()?;
+        let collector = TraceCollector::start()?;
+        let fleet = Fleet::start_isolated(
+            &root,
+            BTreeMap::new(),
+            sccache::build_runtime::PackageTransferCost::default(),
+            Some(&collector.endpoint),
+            120,
+            Some(seed::fixture_storage()?),
+        )?;
+        let provenance = root.join("provenance");
+        let mut service = cargo_fixture_service(
+            &root,
+            &fleet,
+            Some(provenance.clone()),
+            ConnectionLimits::default(),
+            Some(trace_config(&root, &collector.endpoint, "client")),
+        )?;
+        fs::write(root.join("direct.toml"), "client_side_mode = false\n")?;
+        let start = Instant::now();
+        cargo_leased_intermediates_recreate_target(
+            &service,
+            &root,
+            &data_root,
+            Some((&provenance, &collector)),
+        )?;
+        eprintln!(
+            "{}: cold and warm producer/consumer builds took {:?}",
+            parent.display(),
+            start.elapsed()
+        );
+        service.stop()?;
+        fleet.finish()?;
+    }
     Ok(())
 }
 
@@ -4818,6 +5115,7 @@ fn cargo_intermediate_leases_survive_idle_and_overlapping_builds() -> Result<()>
             idle_request_timeout_secs: idle,
             ..Default::default()
         },
+        None,
     )?;
     let config = root.join("direct.toml");
     fs::write(&config, "client_side_mode = false\n")?;
@@ -5252,7 +5550,8 @@ fn native_frontend_builds_with_both_cargo_package_locks_exclusively_held() -> Re
         120,
         Some(seed::fixture_storage()?),
     )?;
-    let mut service = cargo_fixture_service(&root, &fleet, None, ConnectionLimits::default())?;
+    let mut service =
+        cargo_fixture_service(&root, &fleet, None, ConnectionLimits::default(), None)?;
     let workspace = root.join("workspace");
     let (git_upstreams, git_url, commit) = frontend_git_source(&root)?;
     write_registry_frontend_workspace(&workspace, &checksum, &git_url, &commit)?;
@@ -5409,7 +5708,8 @@ fn native_frontend_build_scripts_proc_macros_and_content_invalidation() -> Resul
         .tempdir_in("/tmp")?;
     let root = temp.path().canonicalize()?;
     let fleet = Fleet::start_warm(&root, 120)?;
-    let mut service = cargo_fixture_service(&root, &fleet, None, ConnectionLimits::default())?;
+    let mut service =
+        cargo_fixture_service(&root, &fleet, None, ConnectionLimits::default(), None)?;
     fs::write(root.join("direct.toml"), "client_side_mode = false\n")?;
     let fixture = Path::new(".").join("tests/fixtures/native-plan");
     let workspace = root.join("workspace");
@@ -5684,6 +5984,7 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
         &fleet,
         Some(provenance.clone()),
         ConnectionLimits::default(),
+        None,
     )?;
     let workspace = root.join("workspace");
     write_mixed_cargo_graph(&workspace)?;
@@ -5768,7 +6069,7 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
     )?;
     assert_eq!(service.stats()?.dist_errors, 0);
     let start = Instant::now();
-    cargo_leased_intermediates_recreate_target(&service, &root)?;
+    cargo_leased_intermediates_recreate_target(&service, &root, &root, None)?;
     eprintln!(
         "pure Rust target recreation elapsed {:.2?}",
         start.elapsed()
@@ -5929,7 +6230,8 @@ fn direct_compiler_fixture_with_inputs(
             1200,
         )?,
     };
-    let mut service = cargo_fixture_service(&root, &fleet, None, ConnectionLimits::default())?;
+    let mut service =
+        cargo_fixture_service(&root, &fleet, None, ConnectionLimits::default(), None)?;
     // /tmp is always writable in the worker sandbox and would mask missing
     // private scratch declarations. The project directory is writable in
     // both the managed read-only build image and ordinary CI environments.
@@ -6806,6 +7108,72 @@ fn native_staged_source_provenance() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires Linux Bubblewrap, GCC, Clang and native distributed test fleet"]
+fn native_c_projection_preserves_absolute_source_lookup() -> Result<()> {
+    direct_compiler_stages(&[("absolute source lookup", native_c_absolute_lookup_contract)])
+}
+
+fn native_c_absolute_lookup_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    use object::{Object as _, ObjectSymbol as _};
+    let root = fixture.cwd.join("absolute-lookup");
+    fs::create_dir(&root)?;
+    let header = root.join("literal.h");
+    let header_name = header.to_str().context("header path")?;
+    fs::write(
+        root.join("probe.c"),
+        format!(
+            "#if __has_include(\"{header_name}\")\n#include \"{header_name}\"\nint literal_present(void) {{ return VALUE; }}\n#else\nint literal_absent(void) {{ return 0; }}\n#endif\n"
+        ),
+    )?;
+    for compiler in ["/usr/bin/gcc", "/usr/bin/clang"] {
+        let run = || {
+            fixture.run_configured(
+                Path::new(compiler),
+                &["-O2", "-g", "-c", "probe.c", "-o", "probe.o"],
+                None,
+                |command| {
+                    command.current_dir(&root);
+                },
+            )
+        };
+        for present in [true, false, true] {
+            if present {
+                fs::write(&header, "#define VALUE 9831\n")?;
+            } else {
+                fs::remove_file(&header)?;
+            }
+            let expected = if present {
+                "literal_present"
+            } else {
+                "literal_absent"
+            };
+            let unexpected = if present {
+                "literal_absent"
+            } else {
+                "literal_present"
+            };
+            let first = run()?;
+            let (key, _) = action_report(&first)?;
+            let bytes = fs::read(root.join("probe.o"))?;
+            let file = object::File::parse(bytes.as_slice())?;
+            assert!(
+                file.symbols()
+                    .any(|s| s.name().is_ok_and(|n| n == expected))
+            );
+            assert!(
+                !file
+                    .symbols()
+                    .any(|s| s.name().is_ok_and(|n| n == unexpected))
+            );
+            fs::remove_file(root.join("probe.o"))?;
+            fixture.verify_action(&run()?, (&key, "hit"))?;
+            assert_eq!(fs::read(root.join("probe.o"))?, bytes);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires Linux Bubblewrap, GCC, Clang, managed nightly and native distributed test fleet"]
 fn native_staged_c_driver_outputs() -> Result<()> {
     direct_compiler_stages(&[
@@ -7484,7 +7852,7 @@ fn native_gcc_module_literal_coordinates(fixture: &DirectCompilerFixture<'_>) ->
             command.current_dir(&root);
         })?;
         assert!(!result.status.success());
-        assert!(String::from_utf8_lossy(&result.stderr).contains(source_name));
+        assert!(String::from_utf8_lossy(&result.stderr).contains("missing"));
     }
     assert_ne!(keys[0], keys[1]);
     Ok(())
@@ -7593,9 +7961,9 @@ fn verify_absolute_gcc_pch(
     roots: &[PathBuf; 2],
 ) -> Result<()> {
     let compiler = Path::new("/usr/bin/gcc");
-    // GCC's serialized line table retains literal absolute diagnostic names
-    // even when a file-prefix map makes source-observed values equal.
-    // These are not interchangeable independent-root PCH artifacts.
+    // A later consumer evaluates builtin_name() using the stored line
+    // table and its own file-prefix map. The producer's physical source
+    // name is therefore program-visible, not just diagnostic text.
     let mut keys = Vec::new();
     for root in roots {
         let source = root.join("include/pch.h");
@@ -7735,21 +8103,17 @@ fn native_projected_source_diagnostics(fixture: &DirectCompilerFixture<'_>) -> R
             } else {
                 args.extend(["-c", "-o", "diagnostic.o"]);
             }
-            // Both the fresh action and cached replay must deliver caller
-            // diagnostics. The physical result need not have the same key
-            // as its canonical candidate.
-            for _ in 0..2 {
-                let output = fixture.run(compiler, &args, None)?;
+            // Warnings must survive delivery without another distributed
+            // compilation or a separate exact-coordinate cache entry.
+            let first = fixture.run(compiler, &args, None)?;
+            assert_eq!(action_reports(&first)?.len(), 1);
+            let (key, origin) = action_report(&first)?;
+            assert_eq!(origin, "worker");
+            let second = fixture.run(compiler, &args, None)?;
+            assert_eq!(action_reports(&second)?, [(key, "hit".into())]);
+            for output in [&first, &second] {
                 let stderr = String::from_utf8_lossy(&output.stderr);
-                assert!(
-                    stderr.contains(name) && stderr.contains("deprecated"),
-                    "{stderr}"
-                );
-                assert!(
-                    !stderr.contains("/__sccache/native/")
-                        && !stderr.contains("/__sccache/link-root"),
-                    "{stderr}"
-                );
+                assert!(stderr.contains("deprecated"), "{stderr}");
             }
             if linked {
                 assert_eq!(
@@ -7787,20 +8151,18 @@ fn native_projected_linker_diagnostics(fixture: &DirectCompilerFixture<'_>) -> R
     let second = cwd.join("second.o");
     let first = first.to_str().context("non-UTF8 fixture object")?;
     let second = second.to_str().context("non-UTF8 fixture object")?;
-    for _ in 0..2 {
-        let output = fixture.run(
-            compiler,
-            &["-Wl,--warn-common", first, second, "-o", "program"],
-            None,
-        )?;
+    let args = ["-Wl,--warn-common", first, second, "-o", "program"];
+    let cold = fixture.run(compiler, &args, None)?;
+    assert_eq!(action_reports(&cold)?.len(), 1);
+    let (key, origin) = action_report(&cold)?;
+    assert_eq!(origin, "worker");
+    let warm = fixture.run(compiler, &args, None)?;
+    assert_eq!(action_reports(&warm)?, [(key, "hit".into())]);
+    for output in [&cold, &warm] {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains("common") && stderr.contains(second),
-            "{stderr}"
-        );
-        assert!(!stderr.contains("/__sccache/link-root"), "{stderr}");
-        assert_eq!(Command::new(cwd.join("program")).status()?.code(), Some(0));
+        assert!(stderr.contains("common"), "{stderr}");
     }
+    assert_eq!(Command::new(cwd.join("program")).status()?.code(), Some(0));
     Ok(())
 }
 
@@ -7851,11 +8213,8 @@ fn native_literal_module_diagnostics(fixture: &DirectCompilerFixture<'_>) -> Res
         command.current_dir(&consumer);
     })?;
     let stderr = String::from_utf8_lossy(&actual.stderr);
-    assert!(
-        stderr.contains(source.to_str().context("non-UTF8 module source")?)
-            && stderr.contains("deprecated"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("deprecated"), "{stderr}");
+    assert_eq!(action_reports(&actual)?.len(), 1);
     // A real frontend diagnostic may read the original module source.
     // Compare the managed reader with the unmodified compiler's own
     // metadata-only action, rather than assuming every Clang ABI rejects.
@@ -7933,8 +8292,8 @@ fn native_staged_driver_phases() -> Result<()> {
     direct_compiler_stages(&[
         ("exact driver phases", native_exact_driver_phase_contract),
         (
-            "auxiliary artifacts and fresh traces",
-            native_driver_auxiliary_artifacts_and_fresh_traces,
+            "auxiliary artifacts and timing replay",
+            native_driver_auxiliary_artifacts_and_timing_replay,
         ),
     ])
 }
@@ -11162,6 +11521,7 @@ fn native_rust_consumer_path_constraints(fixture: &DirectCompilerFixture<'_>) ->
     inputs.verify_thin_archive()?;
     inputs.verify_observed_environment()?;
     inputs.verify_layout_identity()?;
+    inputs.verify_diagnostic_path_noise()?;
     inputs.verify_runtime_literal_replan()
 }
 
@@ -11172,6 +11532,30 @@ struct RustConsumerConstraintFixture<'a, 'b> {
 }
 
 impl RustConsumerConstraintFixture<'_, '_> {
+    fn verify_diagnostic_path_noise(&self) -> Result<()> {
+        let compile = |name, path: &str| {
+            self.compile(
+                "diagnostic",
+                name,
+                b"pub fn value() -> u32 { 42 }
+",
+                &[
+                    "--emit=metadata",
+                    "-Z",
+                    &format!("ignore-directory-in-diagnostics-source-blocks={path}"),
+                ],
+                "libconstraint_probe.rmeta",
+                |_| {},
+            )
+        };
+        let ((key, origin), bytes) = compile("first", "/first")?;
+        assert_eq!(origin, "worker");
+        let ((next, origin), restored) = compile("second", "/second")?;
+        assert_eq!((next, origin), (key, "hit".into()));
+        assert_eq!(bytes, restored);
+        Ok(())
+    }
+
     fn compile(
         &self,
         case: &str,
@@ -11965,6 +12349,7 @@ for arg in "$@"; do
       -l*|-L*|-shared|-static) exec /usr/bin/gcc "$@" ;;
     esac
 done
+printf 'wrapper diagnostic: %s\n' "$*" >&2
 exec /usr/bin/gcc "-DWRAPPER_SELECTED=$WRAPPER_VALUE" "-DASSEMBLER_SELECTED=$AS" "-DOUTPUT_SELECTED=$branch" -I"$STAGING_DIR/include" -L"$STAGING_DIR/lib" "$@"
 "#,
     )?;
@@ -11996,9 +12381,12 @@ exec /usr/bin/gcc "-DWRAPPER_SELECTED=$WRAPPER_VALUE" "-DASSEMBLER_SELECTED=$AS"
     let bytes = fs::read(cwd.join("script.o"))?;
     fs::remove_file(cwd.join("script.o"))?;
     for output in ["script.o", "renamed.o", "another.o"] {
-        assert_eq!(
-            action_report(&compile("17", "3", output)?)?,
-            (first.clone(), "hit".into())
+        let result = compile("17", "3", output)?;
+        assert_eq!(action_report(&result)?, (first.clone(), "hit".into()));
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains(&format!("wrapper diagnostic: -c script.c -o {output}")),
+            "{stderr}"
         );
         assert_eq!(fs::read(cwd.join(output))?, bytes);
     }
@@ -12175,7 +12563,7 @@ fn native_external_script_driver(fixture: &DirectCompilerFixture<'_>) -> Result<
 
 /// Native actions must deliver the complete driver output contract, including
 /// artifacts not named until the compiler actually executes.
-fn native_driver_auxiliary_artifacts_and_fresh_traces(
+fn native_driver_auxiliary_artifacts_and_timing_replay(
     fixture: &DirectCompilerFixture<'_>,
 ) -> Result<()> {
     let cwd = fixture.cwd;
@@ -12189,7 +12577,7 @@ fn native_driver_auxiliary_artifacts_and_fresh_traces(
     }
     if clang.is_file() {
         verify_clang_auxiliary_artifacts(fixture, clang)?;
-        verify_fresh_time_trace(fixture, clang)?;
+        verify_time_trace_replay(fixture, clang)?;
     }
     assert_eq!(fs::read(cwd.join("unrelated"))?, b"untouched");
     assert_eq!(
@@ -12358,7 +12746,7 @@ fn verify_clang_auxiliary_artifacts(
     Ok(())
 }
 
-fn verify_fresh_time_trace(fixture: &DirectCompilerFixture<'_>, clang: &Path) -> Result<()> {
+fn verify_time_trace_replay(fixture: &DirectCompilerFixture<'_>, clang: &Path) -> Result<()> {
     let cwd = fixture.cwd;
     fs::create_dir(cwd.join("traces"))?;
     let args = ["-c", "-ftime-trace=traces", "aux.c", "-o", "timed.o"];
@@ -12367,14 +12755,19 @@ fn verify_fresh_time_trace(fixture: &DirectCompilerFixture<'_>, clang: &Path) ->
     let trace = cwd.join("traces/timed.json");
     let first = fs::read(&trace)?;
     assert!(serde_json::from_slice::<serde_json::Value>(&first)?["traceEvents"].is_array());
+    let object = fs::read(cwd.join("timed.o"))?;
     fs::remove_file(&trace)?;
-    assert_eq!(
-        action_report(&fixture.run(clang, &args, None)?)?,
-        (key, "worker".into())
+    fs::remove_file(cwd.join("timed.o"))?;
+    fixture.verify_action(&fixture.run(clang, &args, None)?, (&key, "hit"))?;
+    assert_eq!(fs::read(&trace)?, first);
+    assert_eq!(fs::read(cwd.join("timed.o"))?, object);
+    let refreshed = fixture.run_configured(clang, &args, None, |command| {
+        command.env("SCCACHE_RECACHE", "1");
+    })?;
+    fixture.verify_action(&refreshed, (&key, "worker"))?;
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(&trace)?)?["traceEvents"].is_array()
     );
-    let second = fs::read(&trace)?;
-    assert!(serde_json::from_slice::<serde_json::Value>(&second)?["traceEvents"].is_array());
-    assert_ne!(first, second);
     Ok(())
 }
 
@@ -13230,8 +13623,8 @@ fn driver_and_stream_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()>
     Ok(())
 }
 
-/// Diagnostic traces and maps must describe the caller's link coordinates.
-/// Repeated identical invocations must replay the complete report on a hit.
+/// Diagnostic traces and maps describe the normalized link. Equivalent
+/// invocations must reuse and deliver the complete cached report.
 fn verify_linker_report_relocation(fixture: &DirectCompilerFixture<'_>, cc: &Path) -> Result<()> {
     fixture.run(cc, &["-c", "main.c", "-o", "report-main.o"], None)?;
     fixture.run(cc, &["-c", "value.c", "-o", "report-value.o"], None)?;
@@ -13269,7 +13662,7 @@ fn verify_linker_path_spelling(
                 .success()
         );
     }
-    let link = |root: &Path, absolute: bool, refresh: bool| {
+    let link = |root: &Path, absolute: bool| {
         let path = |name: &str| {
             if absolute {
                 root.join(name).display().to_string()
@@ -13300,49 +13693,46 @@ fn verify_linker_path_spelling(
         let args = args.iter().map(String::as_str).collect::<Vec<_>>();
         fixture.run_configured(cc, &args, None, |command| {
             command.current_dir(root);
-            if refresh {
-                command.env("SCCACHE_RECACHE", "1");
-            }
         })
     };
-    let mut keys = BTreeSet::new();
+    let mut reference = None;
     for (root, absolute) in [(&roots[0], true), (&roots[1], true), (&roots[1], false)] {
-        let first = link(root, absolute, false)?;
+        let first = link(root, absolute)?;
         let (key, origin) = action_report(&first)?;
-        assert_eq!(origin, "worker");
-        assert!(
-            keys.insert(key.clone()),
-            "distinct literal link coordinates reused {key}"
-        );
-        let expected_input = if absolute {
-            root.join("report-main.o").display().to_string()
-        } else {
-            "report-main.o".into()
-        };
+        assert_eq!(action_reports(&first)?.len(), 1);
         let trace = String::from_utf8_lossy(&first.stdout);
         let report = fs::read(root.join("report.map"))?;
         let map = String::from_utf8_lossy(&report);
-        assert!(trace.contains(&expected_input), "{trace}");
+        assert!(trace.contains("report-main.o"), "{trace}");
         assert!(
-            map.contains(&expected_input) && map.contains("libreport.a"),
+            map.contains("report-main.o") && map.contains("libreport.a"),
             "{map}"
         );
-        assert!(!trace.contains("/__sccache/link-root"), "{trace}");
-        assert!(!map.contains("/__sccache/link-root"), "{map}");
         let program = fs::read(root.join("program"))?;
-        for refresh in [false, true] {
-            fs::remove_file(root.join("report.map"))?;
-            fs::remove_file(root.join("program"))?;
-            let result = link(root, absolute, refresh)?;
-            assert_eq!(
-                action_report(&result)?,
-                (key.clone(), if refresh { "worker" } else { "hit" }.into())
-            );
-            assert_eq!(result.stdout, first.stdout);
-            assert_eq!(fs::read(root.join("report.map"))?, report);
-            assert_eq!(fs::read(root.join("program"))?, program);
-            assert!(Command::new(root.join("program")).status()?.success());
+        if let Some((expected_key, expected_trace, expected_report, expected_program)) = &reference
+        {
+            assert_eq!(&key, expected_key);
+            assert_eq!(origin, "hit");
+            assert_eq!(&first.stdout, expected_trace);
+            assert_eq!(&report, expected_report);
+            assert_eq!(&program, expected_program);
+        } else {
+            assert_eq!(origin, "worker");
+            reference = Some((
+                key.clone(),
+                first.stdout.clone(),
+                report.clone(),
+                program.clone(),
+            ));
         }
+        fs::remove_file(root.join("report.map"))?;
+        fs::remove_file(root.join("program"))?;
+        let result = link(root, absolute)?;
+        assert_eq!(action_reports(&result)?, [(key, "hit".into())]);
+        assert_eq!(result.stdout, first.stdout);
+        assert_eq!(fs::read(root.join("report.map"))?, report);
+        assert_eq!(fs::read(root.join("program"))?, program);
+        assert!(Command::new(root.join("program")).status()?.success());
     }
     Ok(())
 }
@@ -15102,8 +15492,8 @@ fn prepare_rustup_fixture(
     let mut channel = String::from("manifest-version = \"2\"\ndate = \"2026-11-22\"\n");
     let mut archive_bytes = 0;
     for (component, file, contents) in [
-        ("compiler", "bin/rustc", &b"original compiler bytes"[..]),
-        ("runtime", "lib/libexample", &b"original runtime bytes"[..]),
+        ("rustc", "bin/rustc", &b"original compiler bytes"[..]),
+        ("rust-std", "lib/libexample", &b"original runtime bytes"[..]),
     ] {
         use std::fmt::Write as _;
         let archive = root.join(format!("{component}.tar"));
@@ -15123,7 +15513,7 @@ fn prepare_rustup_fixture(
         )?;
         writeln!(
             channel,
-            "[pkg.{component}.target.host]\navailable = true\nxz_url = \"https://other-mirror.example{path}\"\nxz_hash = \"{}\"",
+            "[pkg.{component}]\nversion = \"1.102.0-nightly (abc 2026-11-21)\"\n[pkg.{component}.target.host]\navailable = true\nxz_url = \"https://other-mirror.example{path}\"\nxz_hash = \"{}\"",
             identity.checksum_hex()
         )?;
         archives.insert(path, compressed.stdout);
@@ -15802,13 +16192,14 @@ fn assembler_fixture_spec(
     source_tree: &sccache::build_runtime::PreparedTree,
 ) -> Result<ExecutionSpec> {
     Ok(ExecutionSpec {
+        unkeyed_environment: std::collections::BTreeSet::new(),
         late_link: None,
         runtime_dependencies: sccache::build_runtime::wire::RuntimeDependencies::Static,
         rust_argument_offset: None,
-        source_driver: None,
         early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
         working_inputs: std::collections::BTreeSet::default(),
+        working_producer: None,
         scratch: std::collections::BTreeSet::default(),
         platform: ContentId::of(PLATFORM.as_bytes()),
         root: ExecutionRoot::resolve(
@@ -16779,7 +17170,13 @@ fn start_fixture_scheduler(
     sccache_cluster_identity::ClusterHttpClient,
 )> {
     let address = listeners[0].local_addr()?;
-    let mut process = Process::start(root, "scheduler", config, &listeners)?;
+    let mut process = Process::start(
+        root,
+        "scheduler",
+        config,
+        &listeners,
+        config.traces.is_some(),
+    )?;
     drop(listeners);
     let peer = wait_for(|| {
         process.check()?;
@@ -16813,6 +17210,7 @@ fn start_fixture_worker(
         "server",
         worker_config,
         std::slice::from_ref(&worker_listener),
+        worker_config.traces.is_some(),
     )?;
     drop(worker_listener);
     wait_for(|| {

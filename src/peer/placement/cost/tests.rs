@@ -7,13 +7,14 @@ use std::collections::BTreeMap;
 fn spec(args: &[&str]) -> anyhow::Result<ExecutionSpec> {
     let root = TreeId([0; 32]);
     Ok(ExecutionSpec {
+        unkeyed_environment: std::collections::BTreeSet::new(),
         late_link: None,
         runtime_dependencies: sccache_build::wire::RuntimeDependencies::Static,
         rust_argument_offset: None,
-        source_driver: None,
         early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
         working_inputs: std::collections::BTreeSet::new(),
+        working_producer: None,
         scratch: std::collections::BTreeSet::new(),
         platform: ContentId::of(b"platform"),
         root: ExecutionRoot {

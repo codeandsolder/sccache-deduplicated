@@ -82,7 +82,6 @@ struct LinkCompilation {
     generated_dirs: BTreeSet<PathBuf>,
     append_files: BTreeSet<PathBuf>,
     create_parent_files: BTreeSet<PathBuf>,
-    fresh: bool,
     links: bool,
     relative_root: Option<PathBuf>,
     independent_output: bool,
@@ -195,7 +194,6 @@ impl LinkCompilation {
             generated_dirs: outputs.generated_dirs,
             create_parent_files: outputs.create_parent_files,
             append_files,
-            fresh: outputs.fresh,
             links,
             relative_root,
             independent_output,
@@ -298,10 +296,6 @@ impl Compilation for LinkCompilation {
         self.independent_output
     }
 
-    fn native_requires_refresh(&self) -> bool {
-        self.fresh
-    }
-
     fn native_append_files(&self) -> BTreeSet<PathBuf> {
         self.append_files.clone()
     }
@@ -378,7 +372,6 @@ impl Compilation for LinkCompilation {
             tools,
             inputs,
             links,
-            coordinate_replay,
             ..
         } = *self;
         let stage = if links {
@@ -386,12 +379,7 @@ impl Compilation for LinkCompilation {
         } else {
             DirectDriverStage::Compile
         };
-        Ok(NativePackaging::direct_driver(
-            inputs,
-            tools,
-            stage,
-            coordinate_replay.and_then(|replay| replay.verified),
-        ))
+        Ok(NativePackaging::direct_driver(inputs, tools, stage))
     }
     fn outputs(&self) -> Box<dyn Iterator<Item = FileObjectSource> + '_> {
         Box::new(self.outputs.iter().cloned())

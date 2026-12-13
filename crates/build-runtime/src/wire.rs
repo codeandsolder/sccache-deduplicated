@@ -22,7 +22,8 @@ pub use dependency::{
     DependencyInputTransition, DependencyLimits, DependencyRequest, DependencyResolution,
     DependencySupply, EarlyArtifactProof, IncrementalProof, LinkContinuation, LinkOutputs,
     LinkProbe, LinkProbeKind, LinkProbeOutcome, LinkRequest, LinkResponse, LinkResponseSnapshot,
-    RuntimeDependencies, RuntimeReplay, RuntimeSeed, link_output_name,
+    RuntimeDependencies, RuntimeReplay, RuntimeSeed, WorkingProducer, WorkingRuntimeReplay,
+    link_output_name,
 };
 
 /// Correlation only; never included in an action fingerprint or execution spec.
@@ -340,6 +341,7 @@ pub struct ActionRequest {
     pub(crate) late_link: Option<LinkContinuation>,
     pub(crate) runtime_dependencies: RuntimeDependencies,
     pub incremental: Option<crate::IncrementalIdentity>,
+    pub working_producer: Option<WorkingProducer>,
     pub early_outputs: BTreeSet<String>,
     pub(crate) result_fingerprint: Option<ActionFingerprint>,
     pub(crate) fingerprint: ActionFingerprint,
@@ -490,6 +492,7 @@ impl ActionRequest {
             &self.root,
         )?;
         self.bind_runtime_identity(&mut fingerprint)?;
+        let opaque = self.bind_working_producer_identity(&mut fingerprint)?;
         self.dependency_limits()?;
         self.root.recipe.validate()?;
         ensure!(
@@ -503,7 +506,8 @@ impl ActionRequest {
         // An observed execution uses the exact root for admission and
         // attempt approval. A completed receipt instead binds the
         // selected namespace, including metadata and negative witnesses.
-        if self.result_fingerprint.is_none()
+        if !opaque
+            && self.result_fingerprint.is_none()
             && !matches!(
                 self.runtime_dependencies,
                 RuntimeDependencies::Verified { .. }
@@ -518,6 +522,50 @@ impl ActionRequest {
             );
         }
         Ok(fingerprint)
+    }
+
+    fn bind_working_producer_identity(&self, fingerprint: &mut ActionFingerprint) -> Result<bool> {
+        Ok(if let Some(producer) = &self.working_producer {
+            ensure!(
+                self.result_fingerprint.is_none()
+                    && self.runtime_dependencies != RuntimeDependencies::Static,
+                "opaque working producer requires observed exact execution"
+            );
+            let layers = producer.layers(&self.root)?;
+            ensure!(
+                fingerprint.components.get("output/working-inputs")
+                    == Some(&ContentId(typed_digest(
+                        b"native-working-inputs-v1\0",
+                        &layers
+                    )?)),
+                "working producer does not match the exact working layers"
+            );
+            fingerprint.components.insert(
+                "input/working-producer".into(),
+                ContentId(typed_digest(b"native-working-producer-v1\0", producer)?),
+            );
+            if self.discovers_dependencies() {
+                // A discovery hit revalidates the original coherent producer
+                // tree; a worker reservation still carries the exact declaration.
+                fingerprint.components.remove("output/working-inputs");
+                let mut base = self.root.recipe.clone();
+                base.layers.retain(|layer| {
+                    !layer
+                        .destination
+                        .as_ref()
+                        .is_some_and(|path| producer.roots.contains(path))
+                });
+                fingerprint.components.insert(
+                    "root/working-base".into(),
+                    ContentId(typed_digest(b"native-working-base-v1\0", &base)?),
+                );
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        })
     }
 
     fn bind_runtime_identity(&self, fingerprint: &mut ActionFingerprint) -> Result<()> {
@@ -782,10 +830,30 @@ pub struct DependencyWatch {
     pub sequence: u32,
 }
 
-/// Input observation ends as soon as the executor has pinned every input.
+/// Observe transfers and dependency requests for one action. Acknowledging
+/// initial staging keeps subsequent watches blocked until real new work.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct InputWatch {
+    pub ticket: Ticket,
+    pub initial_staging_seen: bool,
+}
+
+impl InputWatch {
+    #[must_use = "the watch tracks the staging milestone across polls"]
+    pub const fn new(ticket: Ticket) -> Self {
+        Self {
+            ticket,
+            initial_staging_seen: false,
+        }
+    }
+}
+
+/// Input observation continues through execution when live dependencies are
+/// required, independently of the initial staging milestone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InputPoll {
     Waiting,
+    InitialStagingComplete,
     Dependency(Box<DependencyDemand>),
     Demand {
         input: InputDemand,

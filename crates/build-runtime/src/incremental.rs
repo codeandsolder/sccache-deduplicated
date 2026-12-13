@@ -360,10 +360,7 @@ impl ExecutionSpec {
             matches!(
                 driver,
                 b"rustc" | b"clippy-driver" | b"sccache-clippy-driver"
-            ) || self
-                .source_driver
-                .as_ref()
-                .is_some_and(|driver| driver.path == command.executable),
+            ),
             "private incremental session requires a Rust compiler"
         );
         let directory = RUST_INCREMENTAL_DIRECTORY.as_bytes();
@@ -406,7 +403,11 @@ impl ExecutionSpec {
             family
         };
         let disambiguator = ContentId(typed_digest(
-            b"sccache-rust-incremental-disambiguator-v4\0",
+            if self.runtime_dependencies == crate::wire::RuntimeDependencies::Static {
+                b"sccache-rust-incremental-disambiguator-v4\0"
+            } else {
+                b"sccache-rust-incremental-disambiguator-v5\0"
+            },
             &(
                 toolchain.tree,
                 stable.metadata,
@@ -414,15 +415,6 @@ impl ExecutionSpec {
                 self.runtime_dependencies != crate::wire::RuntimeDependencies::Static,
             ),
         )?);
-        let disambiguator = if self.runtime_dependencies == crate::wire::RuntimeDependencies::Static
-        {
-            disambiguator
-        } else {
-            ContentId(typed_digest(
-                b"sccache-rust-incremental-observed-source-proof-v2\0",
-                &(disambiguator, &self.source_driver),
-            )?)
-        };
         Ok(Some(IncrementalIdentity {
             family,
             disambiguator,

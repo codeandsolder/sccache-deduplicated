@@ -118,6 +118,74 @@ impl FileVersion {
     }
 }
 
+/// A reusable filesystem observation.
+///
+/// Mutable metadata and immutable producer attachments establish the same
+/// local identity. The attachment generation never enters an action key.
+#[cfg(all(
+    target_os = "linux",
+    any(feature = "mapping", feature = "normalized-discovery")
+))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileObservation {
+    version: FileVersion,
+    #[cfg(feature = "store")]
+    attachment: Option<[u8; 16]>,
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(feature = "mapping", feature = "normalized-discovery")
+))]
+impl FileObservation {
+    /// Observe the exact selected inode, without reading its contents.
+    /// A retained attachment is immediately reusable; ordinary metadata
+    /// observations still require the mutable-file race window.
+    /// # Errors
+    /// The reference changed during observation or could not be inspected.
+    pub fn capture(
+        path: &std::path::Path,
+        version: FileVersion,
+        follow: bool,
+    ) -> anyhow::Result<Option<Self>> {
+        #[cfg(feature = "store")]
+        let attachment = if version.mode & i128::from(libc::S_IFMT) == i128::from(libc::S_IFREG) {
+            match crate::intermediate_fs::intermediate_path_observation(path, follow)? {
+                Some((actual, reference)) => {
+                    anyhow::ensure!(
+                        actual == version,
+                        "retained inode changed during observation"
+                    );
+                    Some(reference.generation())
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        #[cfg(not(feature = "store"))]
+        let _ = (path, follow);
+        #[cfg(feature = "store")]
+        if attachment.is_some() {
+            return Ok(Some(Self {
+                version,
+                attachment,
+            }));
+        }
+        Ok(version.is_mature().then_some(Self {
+            version,
+            #[cfg(feature = "store")]
+            attachment: None,
+        }))
+    }
+
+    /// The physical inode metadata, including observable mode and link count.
+    #[must_use = "physical metadata is part of the observed identity"]
+    pub const fn version(self) -> FileVersion {
+        self.version
+    }
+}
+
 /// Metadata digests cannot safely be memoized while a write can share the
 /// same filesystem timestamp tick. ZFS and other Linux filesystems may report
 /// equal ctime/mtime for two different same-size writes within one tick.

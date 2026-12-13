@@ -49,13 +49,25 @@ target = "host"
         let prefix = if codec == "xz" { "xz_" } else { "" };
         writeln!(
             channel,
-            "[pkg.{name}.target.\"{target}\"]\navailable = true\n{prefix}url = \"https://static.rust-lang.org/dist/2026-11-22/{name}.tar.{codec}\"\n{prefix}hash = \"{}\"\n",
+            "[pkg.{name}]\nversion = \"1.102.0-nightly (abc 2026-11-21)\"\n[pkg.{name}.target.\"{target}\"]\navailable = true\n{prefix}url = \"https://static.rust-lang.org/dist/2026-11-22/{name}.tar.{codec}\"\n{prefix}hash = \"{}\"\n",
             "11".repeat(32)
         )?;
     }
     fs::write(rustlib.join("multirust-channel-manifest.toml"), &channel)?;
     let plan = Inventory::read(temp.path(), false)?;
     assert_eq!(plan.selected.len(), 3);
+    let Some(CompilerDriver::Rust {
+        verbose_version,
+        clippy_metadata,
+    }) = plan.compilers.get(b"bin/rustc".as_slice())
+    else {
+        anyhow::bail!("missing provisioned Rust compiler role")
+    };
+    assert_eq!(
+        verbose_version,
+        "rustc 1.102.0-nightly (abc 2026-11-21)\nbinary: rustc\nhost: host\nrelease: 1.102.0-nightly\n"
+    );
+    assert!(clippy_metadata.is_none());
     assert_eq!(plan.skipped, BTreeSet::from(["rust-docs-host".into()]));
     assert_eq!(
         plan.selected["rust-src"].locator.identity.compression,

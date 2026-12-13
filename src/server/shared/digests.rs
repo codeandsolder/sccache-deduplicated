@@ -9,7 +9,7 @@ use super::{
 use crate::build_runtime::descriptor_wire::{self, Mode};
 use crate::build_runtime::{
     BlobRef, ContentId, DescriptorDigestProvider, DescriptorMemo, DescriptorMiss, FileVersion,
-    MAX_DESCRIPTOR_BATCH, SourceDigestCache,
+    MAX_DESCRIPTOR_BATCH, MetadataClock, SourceDigestCache,
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -43,6 +43,7 @@ impl CatalogVersion {
 }
 
 struct CatalogSnapshot {
+    clock: MetadataClock,
     versions: Vec<CatalogVersion>,
     cache: Arc<SourceDigestCache>,
 }
@@ -75,6 +76,7 @@ impl Catalogs {
             .current
             .lock()
             .map_err(|_| anyhow::anyhow!("catalog snapshot lock poisoned"))?;
+        let clock = MetadataClock::capture();
         let (versions, files): (Vec<_>, Vec<_>) = self
             .paths
             .iter()
@@ -94,16 +96,21 @@ impl Catalogs {
         // metadata memo, even if a later observation would make it mature.
         let reusable = versions.iter().all(|version| version.inode.is_mature());
         if reusable
+            && let Some(clock) = clock
             && let Some(snapshot) = current.as_ref()
+            && clock.accepts(snapshot.clock)
             && snapshot.versions == versions
         {
             return Ok(Arc::clone(&snapshot.cache));
         }
         let cache = Arc::new(SourceDigestCache::default().with_catalog_files(files));
-        *current = reusable.then(|| CatalogSnapshot {
-            versions,
-            cache: Arc::clone(&cache),
-        });
+        *current = clock
+            .filter(|clock| reusable && clock.is_current())
+            .map(|clock| CatalogSnapshot {
+                clock,
+                versions,
+                cache: Arc::clone(&cache),
+            });
         drop(current);
         Ok(cache)
     }
@@ -411,7 +418,7 @@ pub(super) fn serve(
                     lease.complete(update)
                 } else if let Some(lease) = artifacts.remove(&ticket) {
                     ensure!(
-                        !matches!(update, Update::Publish(_)),
+                        !matches!(update, Update::Publish(_) | Update::PublishImmutable(_)),
                         "inline publication for artifact ticket"
                     );
                     lease.complete(update)
@@ -474,7 +481,7 @@ fn offer_installation(
 ) -> Result<()> {
     let root = receive_artifact_file(stream)?;
     let generation = super::installations::identity(&root)?;
-    if let Some(mounted) = probes.installations.get(generation) {
+    if let Some(mounted) = probes.installations.admit(&root, probes.artifact_store())? {
         admitted.insert(generation);
         reply(stream, Ok(Some(generation)))?;
         send_descriptors(stream, &[mounted.encoded()])
@@ -483,19 +490,18 @@ fn offer_installation(
     }
 }
 
-fn admitted_installation<'a>(
-    probes: &'a ProbeStore,
+fn admitted_installation(
+    probes: &ProbeStore,
     admitted: &std::collections::BTreeSet<super::installations::Generation>,
     generation: super::installations::Generation,
-) -> Result<&'a super::installations::Mounted> {
+) -> Result<Arc<super::installations::Mounted>> {
     ensure!(
         admitted.contains(&generation),
         "installation generation not admitted on this connection"
     );
     probes
         .installations
-        .get(generation)
-        .map(Arc::as_ref)
+        .get(generation)?
         .context("installation generation expired")
 }
 
@@ -558,19 +564,21 @@ fn send_installation_libraries(
     generation: super::installations::Generation,
     trees: &[crate::build_runtime::TreeId],
 ) -> Result<()> {
-    let result = (|| {
-        let mount = admitted_installation(probes, admitted, generation)?;
+    let result = admitted_installation(probes, admitted, generation).and_then(|mount| {
         ensure!(
             !trees.is_empty() && trees.len() <= MAX_DESCRIPTOR_BATCH,
             "invalid installation library batch"
         );
-        mount.library_files(trees)
-    })();
+        Ok(mount)
+    });
     match result {
-        Ok(files) => {
-            reply(stream, Ok(()))?;
-            send_descriptors(stream, &files)
-        }
+        Ok(mount) => match mount.library_files(trees) {
+            Ok(files) => {
+                reply(stream, Ok(()))?;
+                send_descriptors(stream, &files)
+            }
+            Err(error) => reply::<()>(stream, Err(error)),
+        },
         Err(error) => reply::<()>(stream, Err(error)),
     }
 }

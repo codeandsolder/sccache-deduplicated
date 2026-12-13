@@ -24,6 +24,13 @@ pub(super) struct ProcessState {
     limits: Vec<u8>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DescriptorAccess {
+    Read,
+    PrivatePipe,
+    Write,
+}
+
 #[derive(PartialEq, Eq)]
 struct DescriptorState {
     link: PathBuf,
@@ -110,7 +117,7 @@ impl ProcessState {
     /// read-only regular files/directories, and descriptor passing is not
     /// admitted. Thus an anonymous pipe not present at launch belongs
     /// entirely to this probe, even after dup or fork moves it onto stdio.
-    fn descriptor_access(&self, pid: Pid, fd: i32, pipe_only: bool) -> Result<bool> {
+    fn descriptor_access(&self, pid: Pid, fd: i32, access: DescriptorAccess) -> Result<bool> {
         let path = PathBuf::from(format!("/proc/{pid}/fd/{fd}"));
         let metadata = match fs::metadata(&path) {
             Ok(metadata) => metadata,
@@ -119,19 +126,21 @@ impl ProcessState {
             Err(error) => return Err(error.into()),
         };
         let identity = (metadata.dev(), metadata.ino());
-        if self
-            .descriptors
-            .values()
-            .any(|entry| entry.identity == identity)
-        {
-            return Ok(false);
-        }
         let pipe = metadata.file_type().is_fifo()
             && fs::read_link(path)?
                 .as_os_str()
                 .as_encoded_bytes()
                 .starts_with(b"pipe:[");
-        Ok(pipe || (!pipe_only && (metadata.is_file() || metadata.is_dir())))
+        if let Some((number, _)) = self
+            .descriptors
+            .iter()
+            .find(|(_, entry)| entry.identity == identity)
+        {
+            // stdout/stderr are private capture pipes installed by the
+            // tracer. Writing them has no caller filesystem effect.
+            return Ok(access == DescriptorAccess::Write && pipe && matches!(number, 1 | 2));
+        }
+        Ok(pipe || (access == DescriptorAccess::Read && (metadata.is_file() || metadata.is_dir())))
     }
 }
 
@@ -652,7 +661,7 @@ fn private_poll(state: &ProcessState, pid: Pid, address: u64, count: u64) -> Res
         let events = i16::from_ne_bytes(bytes[4..6].try_into()?);
         if fd >= 0
             && !(events == 0 && (0..=2).contains(&fd))
-            && !state.descriptor_access(pid, fd, false)?
+            && !state.descriptor_access(pid, fd, DescriptorAccess::Read)?
         {
             return Ok(false);
         }
@@ -660,7 +669,7 @@ fn private_poll(state: &ProcessState, pid: Pid, address: u64, count: u64) -> Res
     Ok(true)
 }
 
-/// Only private descriptor effects and read-only observations are admitted.
+/// Only private descriptor effects, captured output and read-only observations are admitted.
 /// Unknown syscalls stop the probe before entry, rather than fabricating a
 /// failed operation that could cause the launcher to choose a different path.
 pub(super) fn permit_syscall(
@@ -687,16 +696,20 @@ pub(super) fn permit_syscall(
         | libc::SYS_pread64
         | libc::SYS_preadv
         | libc::SYS_getdents64
-        | libc::SYS_lseek => state.descriptor_access(pid, fd, false),
-        libc::SYS_write | libc::SYS_writev => state.descriptor_access(pid, fd, true),
+        | libc::SYS_lseek => state.descriptor_access(pid, fd, DescriptorAccess::Read),
+        libc::SYS_write | libc::SYS_writev => {
+            state.descriptor_access(pid, fd, DescriptorAccess::Write)
+        }
         libc::SYS_fcntl => match descriptor(args[1]) {
             libc::F_GETFD
             | libc::F_GETFL
             | libc::F_DUPFD
             | libc::F_DUPFD_CLOEXEC
             | libc::F_SETFD => Ok(true),
-            libc::F_GETPIPE_SZ | libc::F_SETPIPE_SZ => state.descriptor_access(pid, fd, true),
-            libc::F_SETFL => state.descriptor_access(pid, fd, false),
+            libc::F_GETPIPE_SZ | libc::F_SETPIPE_SZ => {
+                state.descriptor_access(pid, fd, DescriptorAccess::PrivatePipe)
+            }
+            libc::F_SETFL => state.descriptor_access(pid, fd, DescriptorAccess::Read),
             _ => Ok(false),
         },
         libc::SYS_mmap => {
@@ -706,7 +719,7 @@ pub(super) fn permit_syscall(
             // when shared by its private children. File-backed shared
             // writable mappings could mutate an external inode.
             Ok(anonymous
-                || (state.descriptor_access(pid, descriptor(args[4]), false)?
+                || (state.descriptor_access(pid, descriptor(args[4]), DescriptorAccess::Read)?
                     && (private || args[2] & libc::PROT_WRITE as u64 == 0)))
         }
         _ => Ok(ordinary_syscall(number, args)),

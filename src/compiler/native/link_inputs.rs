@@ -15,7 +15,7 @@ mod elf;
 pub(super) mod relocation;
 
 use crate::{
-    build_runtime::{MappedTree, PreparedTree, SourceDigestCache, TreeId, TreePath},
+    build_runtime::{MappedTree, PreparedTree, SourceDigestCache, TreePath},
     dist::{PathTransformer, pkg},
 };
 
@@ -256,12 +256,92 @@ printf '%s' '{"linker-flavor":"gnu-lld","os":"linux","arch":"x86_64"}'
     Ok(())
 }
 
+#[test]
+#[ignore = "requires installed GCC and Linux filesystem tracing"]
+fn gcc_link_plugin_selection_reuses_captured_driver_plan() -> Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let cwd = scratch.path().canonicalize()?;
+    let gcc = which::which("gcc")?;
+    let environment = BTreeMap::from([
+        (
+            "PATH".into(),
+            std::env::var_os("PATH").context("missing PATH")?,
+        ),
+        ("LC_ALL".into(), "C".into()),
+    ]);
+    let transformer = PathTransformer::new();
+    // Rust has already selected GCC as the linker. The original Rust
+    // compiler must never be invoked to determine GCC's installed plugin.
+    let mut input = LinkInputs::new(
+        cwd.join("unavailable-rustc"),
+        cwd.clone(),
+        environment.clone().into_iter().collect(),
+        &transformer,
+    );
+    input.rust_target = Some(RustLinkTarget {
+        name: gcc.into_os_string(),
+        flavor: "gnu-cc".into(),
+        native: true,
+        expected: 1,
+    });
+    let object = cwd.join("worker.o");
+    let generated = BTreeSet::from([object.clone()]);
+    let mut capture = super::link_capture::CapturedInvocation {
+        arguments: vec![
+            "-fuse-ld=bfd".into(),
+            object.into_os_string(),
+            "-o".into(),
+            "program".into(),
+        ],
+        cwd,
+        environment,
+        responses: BTreeMap::new(),
+        live: None,
+        existing_paths: BTreeMap::new(),
+    };
+    let plan = driver::DriverPlan::discover(&input, &capture, &generated)?;
+    let mut closure =
+        input.discover_link_closure(&plan, &capture, plan.search.clone(), &|path| {
+            generated.contains(path)
+        })?;
+    assert_eq!(closure.plugins.len(), 1);
+    let implicit = closure.plugins[0].clone();
+    assert!(LinkInputs::relocatable_plugin_selection(&plan, &closure));
+    // Repeated relocation checks consume the existing plan, even when
+    // the original compiler cannot execute a query.
+    assert!(LinkInputs::relocatable_plugin_selection(&plan, &closure));
+    closure.plugins.push(implicit.clone());
+    assert!(!LinkInputs::relocatable_plugin_selection(&plan, &closure));
+    closure.plugins = vec!["/other/liblto_plugin.so".into()];
+    assert!(!LinkInputs::relocatable_plugin_selection(&plan, &closure));
+
+    // Explicit injection is not an implicit driver role, even for the
+    // same DSO. Disabling GCC's own plugin leaves exactly this request.
+    capture.arguments.extend([
+        "-fno-use-linker-plugin".into(),
+        "-Xlinker".into(),
+        "-plugin".into(),
+        "-Xlinker".into(),
+        implicit.clone(),
+    ]);
+    let explicit = driver::DriverPlan::discover(&input, &capture, &generated)?;
+    let closure =
+        input.discover_link_closure(&explicit, &capture, explicit.search.clone(), &|path| {
+            generated.contains(path)
+        })?;
+    assert_eq!(closure.plugins, [implicit]);
+    assert!(!LinkInputs::relocatable_plugin_selection(
+        &explicit, &closure
+    ));
+    assert!(!capture.cwd.join("program").exists());
+    Ok(())
+}
+
 #[derive(Clone)]
 pub(super) struct DirectDriverReplay {
     pub inputs: MappedTree,
     pub arguments: Vec<OsString>,
     pub environment: BTreeMap<OsString, OsString>,
-    pub verified: Option<(TreeId, TreeId)>,
 }
 
 pub(super) struct DirectDriverPlan {
@@ -414,6 +494,29 @@ fn information_exit_keeps_possible_side_outputs_and_required_compile_outputs() {
 }
 
 /// The same normalized assignments drive relocation and actual execution.
+fn managed_driver_environment(
+    driver: &driver::DriverPlan,
+    native: Option<&super::NativePreparation>,
+) -> Result<bool> {
+    let environment = native
+        .map(super::NativePreparation::managed_environment)
+        .transpose()?
+        .flatten();
+    Ok(if let Some(environment) = &environment {
+        // Compound source projection still needs its discovery sandbox.
+        let mut covered = driver.compilation.tools.is_empty()
+            && driver.compilation.generated.is_empty()
+            && driver.compilation.inputs.is_empty()
+            && environment.file(&driver.executable)?.is_some();
+        for tool in &driver.tools {
+            covered &= environment.file(tool)?.is_some();
+        }
+        covered
+    } else {
+        false
+    })
+}
+
 fn execution_environment(
     capture: &super::link_capture::CapturedInvocation,
     tools: &pkg::NativeToolchain,
@@ -468,7 +571,6 @@ fn independent_output_arguments(
         || !driver.compilation.outputs.is_empty()
         || !driver.compilation.auxiliary.files.is_empty()
         || !driver.compilation.auxiliary.generated_dirs.is_empty()
-        || driver.compilation.auxiliary.fresh
         || !ordinary_inputs()
     {
         return None;
@@ -720,7 +822,14 @@ impl LinkInputs {
             archive_projection,
             environment,
             ..
-        } = self.prepare_mappings(driver, capture, generated_paths, true, None, projection)?;
+        } = self.prepare_mappings(
+            driver,
+            capture,
+            generated_paths,
+            true,
+            (native, false),
+            projection,
+        )?;
         let inputs = if let Some(native) = native {
             native.prepare_mapping(inputs)?
         } else {
@@ -752,9 +861,11 @@ impl LinkInputs {
     ) -> Result<(DirectDriverPlan, Vec<OsString>)> {
         let driver = driver::DriverPlan::discover_direct(self, capture, stdin)?;
         let preserve_search = self.preserve_direct_search(&driver, capture)?;
+        let managed = native.managed_environment()?.is_some();
         let relocate = stdin.is_none() && !preserve_search;
         let normalized_capture;
         let (driver, capture) = if relocate
+            && !managed
             && let Some((candidate, effective_capture)) =
                 self.canonical_direct_search(&driver, capture)
         {
@@ -787,7 +898,7 @@ impl LinkInputs {
             capture,
             &BTreeSet::new(),
             preserve_search,
-            relocate.then_some(native),
+            (Some(native), relocate),
             ProjectionRequest::default(),
         )?;
         let arguments = plan
@@ -812,10 +923,6 @@ impl LinkInputs {
             || !driver.compilation.inputs.is_empty()
             || !driver.compilation.generated.is_empty()
             || !driver.compilation.auxiliary.files.is_empty()
-            || capture
-                .arguments
-                .iter()
-                .any(|arg| arg == "-v" || arg == "--verbose")
         {
             return None;
         }
@@ -834,7 +941,7 @@ impl LinkInputs {
         if closure.information_exit
             || closure.paths.opaque
             || !self.ordinary_link_inputs(&closure)
-            || !self.relocatable_plugin_selection(driver, &closure, capture)
+            || !Self::relocatable_plugin_selection(driver, &closure)
         {
             return None;
         }
@@ -910,7 +1017,7 @@ impl LinkInputs {
             candidate,
             &BTreeSet::new(),
             false,
-            Some(native),
+            (Some(native), true),
             ProjectionRequest::default(),
         )?;
         if let Some(replay) = &mut plan.coordinate_replay {
@@ -967,11 +1074,21 @@ impl LinkInputs {
         closure: &closure::LinkClosure,
         preserve_search: bool,
         generated: &dyn Fn(&Path) -> bool,
+        native: Option<&super::NativePreparation>,
     ) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
         let mut normalized = BTreeMap::new();
         if !preserve_search && !closure.paths.preserve_archive_bytes && !closure.archives.is_empty()
         {
+            let environment = native
+                .map(super::NativePreparation::managed_environment)
+                .transpose()?
+                .flatten();
             for path in self.exclusive_archives(driver, closure, generated)? {
+                if let Some(environment) = &environment
+                    && environment.file(&path)?.is_some()
+                {
+                    continue;
+                }
                 if let Some(bytes) = super::super::native_archive::normalized_link_archive(&path)? {
                     normalized.insert(path, bytes);
                 }
@@ -1073,61 +1190,25 @@ impl LinkInputs {
         }
     }
 
-    /// GCC's implicit LTO plugin can participate in the ordinary ELF proof
-    /// only when it is the driver's own selected installed plugin. Arbitrary
-    /// explicit extensions and unknown host plugins retain their namespace.
+    /// The actual GCC driver already selected its implicit plugin in the
+    /// collect2 plan. Explicit plugin extensions remain in their namespace.
+    /// No secondary compiler query (or filesystem revalidation) is needed.
     fn relocatable_plugin_selection(
-        &self,
         driver: &driver::DriverPlan,
         closure: &closure::LinkClosure,
-        capture: &super::link_capture::CapturedInvocation,
     ) -> bool {
-        use std::os::unix::ffi::OsStrExt;
         if closure.plugins.is_empty() || driver.plugin_loader == driver::PluginLoader::Ignored {
             return true;
         }
         let [plugin] = closure.plugins.as_slice() else {
             return false;
         };
-        let Ok(path) = self.physical(Path::new(plugin)) else {
-            return false;
-        };
-        if !path.is_absolute()
-            || !path.is_file()
-            || driver.plugin_loader == driver::PluginLoader::Deferred
-        {
-            return false;
-        }
-        let Ok(cwd) = self.physical(&capture.cwd) else {
-            return false;
-        };
-        let Ok(environment) = driver::environment(self, capture) else {
-            return false;
-        };
-        let arguments = driver::driver_search_arguments(&capture.arguments)
-            .into_iter()
-            .chain(std::iter::once(OsString::from(
-                "-print-file-name=liblto_plugin.so",
-            )))
-            .collect();
-        let Ok(output) = super::super::compiler_query::run_sync(
-            &self.compiler,
-            &cwd,
-            environment,
-            arguments,
-            None,
-            super::super::compiler_query::Reuse::CaptureOnly,
-        ) else {
-            return false;
-        };
-        if !output.status.success() {
-            return false;
-        }
-        let selected = Path::new(OsStr::from_bytes(output.stdout.trim_ascii()));
-        selected.is_absolute()
-            && selected
-                .canonicalize()
-                .is_ok_and(|selected| path.canonicalize().is_ok_and(|path| path == selected))
+        !driver.opaque_driver
+            && driver.plugin_loader != driver::PluginLoader::Deferred
+            && driver
+                .gcc_lto
+                .as_ref()
+                .is_some_and(|lto| lto.selects_plugin(plugin))
     }
 
     fn relative_link_root(
@@ -1142,8 +1223,7 @@ impl LinkInputs {
         // Auxiliary reports can embed paths, unlike ordinary ELF output.
         if !driver.compilation.auxiliary.files.is_empty()
             || !driver.compilation.auxiliary.generated_dirs.is_empty()
-            || driver.compilation.auxiliary.fresh
-            || !self.relocatable_plugin_selection(driver, closure, capture)
+            || !Self::relocatable_plugin_selection(driver, closure)
         {
             return None;
         }
@@ -1256,7 +1336,6 @@ impl LinkInputs {
     /// arbitrary files. Only project it after a recognized driver/linker
     /// selection; the complete captured file closure always takes priority.
     fn metadata_projection_allowed(
-        &self,
         driver: &driver::DriverPlan,
         closure: &closure::LinkClosure,
         capture: &super::link_capture::CapturedInvocation,
@@ -1286,7 +1365,7 @@ impl LinkInputs {
                         .any(|tool| tool.canonicalize().is_ok_and(|tool| path == tool))
                 })
             })
-            && self.relocatable_plugin_selection(driver, closure, capture)
+            && Self::relocatable_plugin_selection(driver, closure)
     }
 
     fn ordinary_link_inputs(&self, closure: &closure::LinkClosure) -> bool {
@@ -1326,7 +1405,6 @@ impl LinkInputs {
             && closure.paths.archive_projection
             && driver.compilation.auxiliary.files.is_empty()
             && driver.compilation.auxiliary.generated_dirs.is_empty()
-            && !driver.compilation.auxiliary.fresh
         {
             self.exclusive_archives(driver, closure, generated)
                 .map(Some)
@@ -1457,15 +1535,37 @@ impl LinkInputs {
         Ok(())
     }
 
+    fn prepare_selected_link_toolchain(
+        &self,
+        managed: bool,
+        driver: &driver::DriverPlan,
+        closure: &closure::LinkClosure,
+        capture: &super::link_capture::CapturedInvocation,
+        generated: &dyn Fn(&Path) -> bool,
+        preserve_search: bool,
+    ) -> Result<pkg::NativeToolchain> {
+        if managed {
+            self.package_builder().into_native_toolchain()
+        } else {
+            self.prepare_link_toolchain(driver, closure, capture, generated, preserve_search)
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one driver planning transaction shares its selected closure and coordinate state"
+    )]
     fn prepare_mappings(
         &self,
         mut driver: driver::DriverPlan,
         capture: &super::link_capture::CapturedInvocation,
         generated_paths: &BTreeSet<PathBuf>,
         preserve_search: bool,
-        relocate_relative: Option<&super::NativePreparation>,
+        (native, relocate): (Option<&super::NativePreparation>, bool),
         projection: ProjectionRequest,
     ) -> Result<DirectDriverPlan> {
+        let managed = managed_driver_environment(&driver, native)?;
+        let relocate_relative = native.filter(|_| relocate);
         // Captured generated paths are created by rustc itself in the final
         // action. All other paths have to be resolved in the caller's view.
         let generated = |path: &Path| {
@@ -1477,25 +1577,33 @@ impl LinkInputs {
         // archive need not be inspected twice just to classify the inputs.
         let ordinary = std::cell::OnceCell::new();
         let ordinary_inputs = || *ordinary.get_or_init(|| self.ordinary_link_inputs(&closure));
-        self.extend_deferred_lto(
-            &mut driver,
-            &closure,
-            capture,
-            !generated_paths.is_empty(),
-            &ordinary_inputs,
-        )?;
+        if !managed {
+            self.extend_deferred_lto(
+                &mut driver,
+                &closure,
+                capture,
+                !generated_paths.is_empty(),
+                &ordinary_inputs,
+            )?;
+        }
         let generated = |path: &Path| {
             generated_paths.contains(path) || driver.compilation.generated.contains(path)
         };
         let compatible = (projection.metadata || projection.archives)
-            && self.metadata_projection_allowed(&driver, &closure, capture);
+            && Self::metadata_projection_allowed(&driver, &closure, capture);
         let metadata_projection = projection.metadata && compatible;
-        let tools =
-            self.prepare_link_toolchain(&driver, &closure, capture, &generated, preserve_search)?;
+        let tools = self.prepare_selected_link_toolchain(
+            managed,
+            &driver,
+            &closure,
+            capture,
+            &generated,
+            preserve_search,
+        )?;
         // Decide relocation using exactly the worker's effective environment.
         // The verified loader closure replaces the caller's search path, and
         // ordinary driver execution does not retain orchestration variables.
-        let mut environment = execution_environment(capture, &tools, preserve_search);
+        let mut environment = execution_environment(capture, &tools, preserve_search || managed);
         let (mut relative_root, compound) = relocate_relative.map_or((None, None), |_| {
             self.select_driver_coordinates(
                 &mut driver,
@@ -1527,7 +1635,8 @@ impl LinkInputs {
             &generated,
             projection.archives && compatible,
         )?;
-        let normalized = self.normalize_archives(&driver, &closure, preserve_search, &generated)?;
+        let normalized =
+            self.normalize_archives(&driver, &closure, preserve_search, &generated, native)?;
         self.add_selected_link_inputs(
             &mut inputs,
             &mut driver,
@@ -1544,8 +1653,6 @@ impl LinkInputs {
             inputs,
             compound,
             &mut relative_root,
-            relocate_relative,
-            &tools,
             capture,
             &mut environment,
         )?;
@@ -1622,8 +1729,6 @@ fn finish_driver_mapping(
     inputs: pkg::ToolchainPackageBuilder,
     compound: Option<compile::ProjectedSource>,
     relative_root: &mut Option<PathBuf>,
-    native: Option<&super::NativePreparation>,
-    tools: &pkg::NativeToolchain,
     capture: &super::link_capture::CapturedInvocation,
     environment: &mut BTreeMap<OsString, OsString>,
 ) -> Result<(
@@ -1639,20 +1744,13 @@ fn finish_driver_mapping(
         .with_root_mapping(root.clone(), PathBuf::from(relocation::LOGICAL_ROOT))
         .and_then(pkg::ToolchainPackageBuilder::into_native_mapping)
         .and_then(|mut candidate| {
-            let verified = if let Some(projected) = &compound {
+            if let Some(projected) = &compound {
                 projected.prepare_generated_parents(&mut candidate)?;
-                Some(projected.verify(
-                    &candidate,
-                    tools,
-                    native.context("missing source proof context")?,
-                )?)
-            } else {
-                None
-            };
-            Ok((candidate, verified))
+            }
+            Ok(candidate)
         });
     match candidate {
-        Ok((candidate, verified)) => {
+        Ok(candidate) => {
             let (arguments, original_environment) = if let Some(projected) = compound {
                 (
                     Some(projected.arguments),
@@ -1665,12 +1763,11 @@ fn finish_driver_mapping(
                 inputs: physical,
                 arguments: capture.arguments.clone(),
                 environment: original_environment,
-                verified,
             };
             Ok((candidate, Some(replay), arguments))
         }
         Err(error) => {
-            debug!("driver coordinate proof rejected: {error:#}");
+            debug!("driver coordinate mapping unavailable: {error:#}");
             *relative_root = None;
             Ok((physical, None, None))
         }

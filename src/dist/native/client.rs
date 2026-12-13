@@ -1103,10 +1103,20 @@ impl NativeCacheClient {
         let discovery = DependencyDiscovery::decode(&bytes, limits)?;
         drop(delivery);
         match discovery {
-            DependencyDiscovery::Runtime(replay) => {
+            discovery @ (DependencyDiscovery::Runtime(_)
+            | DependencyDiscovery::WorkingRuntime(_)) => {
+                let request = match discovery {
+                    DependencyDiscovery::Runtime(replay) => {
+                        crate::build_runtime::wire::DependencyRequest::Replay(replay)
+                    }
+                    DependencyDiscovery::WorkingRuntime(replay) => {
+                        crate::build_runtime::wire::DependencyRequest::ReplayWorking(replay)
+                    }
+                    DependencyDiscovery::Link(_) => unreachable!(),
+                };
                 let demand = DependencyDemand {
                     sequence: 0,
-                    request: crate::build_runtime::wire::DependencyRequest::Replay(replay),
+                    request,
                 };
                 let resolution = inputs.resolve_dependency(&demand)?;
                 let DependencyDecision::Verified { evidence, .. } = resolution.decision else {
@@ -1674,6 +1684,7 @@ impl NativeCacheClient {
         let mut input_trees = initial_inputs.clone();
         let mut recovery = InputRecovery::default();
         let mut early_done = false;
+        let mut watch = crate::build_runtime::wire::InputWatch::new(ticket);
         while !finished.is_cancelled() {
             self.check_action()?;
             let deadline = super::transport::RequestDeadline::new(
@@ -1683,7 +1694,7 @@ impl NativeCacheClient {
                 tokio::select! {
                     biased;
                     () = finished.cancelled() => Ok(std::ops::ControlFlow::Break(None)),
-                    result = self.watch_input(ticket, deadline) => result.map(|poll| std::ops::ControlFlow::Break(Some(poll))),
+                    result = self.watch_input(watch, deadline) => result.map(|poll| std::ops::ControlFlow::Break(Some(poll))),
                     receipt = early.next(), if !early_done => Ok(std::ops::ControlFlow::Continue(receipt)),
                 }
             }))?;
@@ -1700,6 +1711,10 @@ impl NativeCacheClient {
                 Some(InputPoll::Complete) => {
                     inputs.progress(NativeProgress::Phase(Phase::RunDistributed))?;
                     break;
+                }
+                Some(InputPoll::InitialStagingComplete) => {
+                    watch.initial_staging_seen = true;
+                    inputs.progress(NativeProgress::Phase(Phase::RunDistributed))?;
                 }
                 Some(InputPoll::Waiting) => {
                     bail!("mesh input observation returned a nonterminal wait")
@@ -2280,13 +2295,14 @@ mod result_tests {
         }
         let intermediate = intermediate.prepare()?;
         let spec = ExecutionSpec {
+            unkeyed_environment: std::collections::BTreeSet::new(),
             late_link: None,
             runtime_dependencies: crate::build_runtime::wire::RuntimeDependencies::Static,
             rust_argument_offset: None,
-            source_driver: None,
             early_outputs: std::collections::BTreeSet::new(),
             compiler_result: None,
             working_inputs: std::collections::BTreeSet::new(),
+            working_producer: None,
             scratch: std::collections::BTreeSet::new(),
             platform: ContentId::of(b"platform"),
             root: ExecutionRoot::resolve(

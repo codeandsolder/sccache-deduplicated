@@ -4,7 +4,7 @@ use super::{
     rust::{RustInputsPackager, RustToolchainPackager},
 };
 use crate::{
-    build_runtime::{CompilerResultIdentity, ContentId, MappedTree, TreeId},
+    build_runtime::{CompilerResultIdentity, ContentId, MappedTree},
     dist::pkg::{NativeInputPlan, NativeToolchain},
     errors::Result,
 };
@@ -68,8 +68,6 @@ pub(super) struct SelectedToolchain {
     pub(super) package: NativeToolchain,
     pub(super) preprocessed_c: bool,
     pub(super) additional_code: Vec<std::path::PathBuf>,
-    pub(super) source_driver: Option<crate::build_runtime::BuildPath>,
-    pub(super) verified_tree: Option<TreeId>,
     pub(super) installed: Vec<crate::build_runtime::PreparedTree>,
 }
 
@@ -80,18 +78,13 @@ pub struct NativePackaging(CompilerInventory);
 enum CompilerInventory {
     C(CInputsPackager, CToolchainPackager, CPackagingPolicy, bool),
     Rust(RustInputsPackager, RustToolchainPackager, RustResultPolicy),
-    DirectDriver(
-        MappedTree,
-        NativeToolchain,
-        DirectDriverStage,
-        Option<(TreeId, TreeId)>,
-    ),
+    DirectDriver(MappedTree, NativeToolchain, DirectDriverStage),
 }
 
 pub(super) enum DeferredToolchain {
     C(CToolchainPackager, CPackagingPolicy),
     Rust(RustToolchainPackager, RustResultPolicy),
-    DirectDriver(NativeToolchain, Option<TreeId>),
+    DirectDriver(NativeToolchain),
 }
 
 impl NativePackaging {
@@ -116,17 +109,14 @@ impl NativePackaging {
         inputs: MappedTree,
         toolchain: NativeToolchain,
         stage: DirectDriverStage,
-        verified: Option<(TreeId, TreeId)>,
     ) -> Self {
-        Self(CompilerInventory::DirectDriver(
-            inputs, toolchain, stage, verified,
-        ))
+        Self(CompilerInventory::DirectDriver(inputs, toolchain, stage))
     }
 
     pub(super) const fn is_direct_link(&self) -> bool {
         matches!(
             self.0,
-            CompilerInventory::DirectDriver(_, _, DirectDriverStage::Link, _)
+            CompilerInventory::DirectDriver(_, _, DirectDriverStage::Link)
         )
     }
 
@@ -149,29 +139,77 @@ impl NativePackaging {
                 inputs.native_mapping()?,
                 DeferredToolchain::Rust(toolchain, policy),
             ),
-            CompilerInventory::DirectDriver(mapping, toolchain, _, verified) => (
+            CompilerInventory::DirectDriver(mapping, toolchain, _) => (
                 NativeInputPlan {
                     mapping,
                     codegen_only: std::collections::BTreeSet::new(),
                     link_metadata: std::collections::BTreeSet::new(),
                     link_archives: std::collections::BTreeSet::new(),
                     source_prefix_maps: None,
-                    verified_tree: verified.map(|(inputs, _)| inputs),
                     compiler_projected_dirs: std::collections::BTreeSet::new(),
                 },
-                DeferredToolchain::DirectDriver(toolchain, verified.map(|(_, tools)| tools)),
+                DeferredToolchain::DirectDriver(toolchain),
             ),
         })
     }
 }
 
 impl DeferredToolchain {
+    pub(super) fn managed_executable(&self) -> Option<&std::path::Path> {
+        match self {
+            Self::C(toolchain, _) => Some(toolchain.executable()),
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            Self::Rust(toolchain, _) => Some(toolchain.managed_executable()),
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+            Self::Rust(..) => None,
+            Self::DirectDriver(..) => None,
+        }
+    }
+
+    pub(super) fn managed_covers_inputs(
+        &self,
+        environment: &crate::server::shared::installations::ManagedEnvironment,
+    ) -> Result<bool> {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if let Self::Rust(toolchain, _) = self {
+            return toolchain.managed_covers_inputs(environment);
+        }
+        let _ = environment;
+        Ok(true)
+    }
+
+    pub(super) const fn preprocessed_c(&self, opaque: bool) -> bool {
+        matches!(
+            self,
+            Self::C(
+                _,
+                CPackagingPolicy::SourceReplay
+                    | CPackagingPolicy::ExactSourceReplay
+                    | CPackagingPolicy::ProjectedSourceReplay(_)
+            )
+        ) || (!opaque
+            && matches!(
+                self,
+                Self::C(
+                    _,
+                    CPackagingPolicy::Preprocessed | CPackagingPolicy::ProjectedPreprocessed(_)
+                )
+            ))
+    }
+
     pub(super) const fn gnu_driver_arguments(&self) -> bool {
         matches!(self, Self::C(toolchain, _) if toolchain.gnu_driver_arguments())
     }
 
     pub(super) const fn uses_opaque_scope(&self) -> bool {
         matches!(self, Self::Rust(..) | Self::C(..))
+    }
+
+    pub(super) const fn source_clock_is_unkeyed(&self) -> bool {
+        matches!(self, Self::C(toolchain,
+            CPackagingPolicy::SourceReplay | CPackagingPolicy::ExactSourceReplay
+            | CPackagingPolicy::ProjectedSourceReplay(_)
+        ) if toolchain.gnu_driver_arguments())
     }
 
     pub(super) const fn preserves_environment(&self) -> bool {
@@ -215,11 +253,7 @@ impl DeferredToolchain {
         command: &crate::build_runtime::CommandSpec,
         native: Option<&super::native::NativePreparation>,
     ) -> Result<SelectedToolchain> {
-        let verified_tree = match &self {
-            Self::DirectDriver(_, verified) => *verified,
-            _ => None,
-        };
-        let (package, preprocessed_c, additional_code, source_driver, installed) = match self {
+        let (package, preprocessed_c, additional_code, installed) = match self {
             Self::C(toolchain, policy) => {
                 let preprocessed = matches!(
                     policy,
@@ -256,40 +290,23 @@ impl DeferredToolchain {
                     !preprocessed || package.search.is_some(),
                     "C toolchain did not establish its execution environment"
                 );
-                (package, preprocessed, additional_code, None, Vec::new())
+                (package, preprocessed, additional_code, Vec::new())
             }
-            Self::Rust(toolchain, policy) => {
+            Self::Rust(toolchain, _) => {
                 let scope = if opaque {
                     RustToolchainScope::Opaque
                 } else {
                     RustToolchainScope::Compiler
                 };
-                let driver = if policy.observes_runtime() {
-                    toolchain.source_driver(command)?
-                } else {
-                    None
-                };
-                let (package, installed) =
-                    toolchain.prepare_package(scope, driver.as_deref(), native)?;
-                let source_driver = driver
-                    .map(|physical| -> Result<_> {
-                        use std::os::unix::ffi::OsStrExt;
-                        let logical = package.coordinates.runtime_logical_path(&physical);
-                        crate::build_runtime::BuildPath::new(
-                            logical.as_os_str().as_bytes().to_vec(),
-                        )
-                    })
-                    .transpose()?;
-                (package, false, Vec::new(), source_driver, installed)
+                let (package, installed) = toolchain.prepare_package(scope, native)?;
+                (package, false, Vec::new(), installed)
             }
-            Self::DirectDriver(toolchain, _) => (toolchain, false, Vec::new(), None, Vec::new()),
+            Self::DirectDriver(toolchain) => (toolchain, false, Vec::new(), Vec::new()),
         };
         Ok(SelectedToolchain {
             package,
             preprocessed_c,
             additional_code,
-            source_driver,
-            verified_tree,
             installed,
         })
     }
@@ -314,7 +331,6 @@ mod tests {
                     runtime_bootstrap: std::collections::BTreeSet::new(),
                 },
                 stage,
-                None,
             );
             assert_eq!(packaging.is_direct_link(), stage == DirectDriverStage::Link);
             let (_, toolchain) = packaging.discover_inputs()?;
@@ -354,7 +370,6 @@ mod tests {
                 }),
             },
             DirectDriverStage::Link,
-            None,
         )
         .discover_inputs()?;
         assert_eq!(inputs.mapping.prepare()?.id(), expected_input);

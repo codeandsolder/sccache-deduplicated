@@ -15,6 +15,7 @@ Usage: sccache-runtime-profile manifest PROJECT_DIRECTORY
        sccache-runtime-profile provision BASE_IMAGE_ID CATALOG_DIR MANIFEST...
        sccache-runtime-profile register BASE_IMAGE_ID MANIFEST IMAGE_ID CATALOG_DIR
        sccache-runtime-profile select BASE_IMAGE_ID MANIFEST CATALOG_DIR
+       sccache-runtime-profile environment IMAGE_ID CATALOG_DIR SOCKET
        sccache-runtime-profile verify IMAGE_ID MANIFEST
 EOF
     exit 64
@@ -225,8 +226,15 @@ ensure_image() (
     valid_image "$base"
     if [[ -e $manifest || -L $manifest ]]; then request=$(normalize "$manifest"); fi
     if [[ -z $request ]]; then
-        actual=$(inspect_runtime_image "$base")
-        printf '%s|%s\n' "$base" "${actual%%|*}"
+        if ! metadata=$(read_image_metadata "$base" 2>/dev/null); then
+            [[ -S $socket ]] || fail "Runtime profile broker is unavailable: $socket"
+            reply=$(printf '%s\n' "$base" | socat -t 3600 - "UNIX-CONNECT:$socket")
+            [[ $reply == "$base" ]] || fail "Runtime base provisioning failed: $reply"
+            metadata=$(read_image_metadata "$base")
+        fi
+        actual=$(validate_image_metadata "$base" "$metadata")
+        [[ -z ${actual%%|*} ]] || fail 'Configured runtime base is a derived profile'
+        printf '%s|\n' "$base"
         return
     fi
     key=$(request_key "$request")
@@ -260,6 +268,21 @@ ensure_image() (
     verify_image "$image" "$key" "$base"
     printf '%s|%s\n' "$image" "$key"
 )
+
+# Fast path: the broker has already registered this exact image. Only the
+# first selection needs the privileged provisioning transaction.
+ensure_environment() {
+    local image=$1 catalog=$2 socket=$3 directory reply
+    valid_image "$image"
+    directory=$catalog/${image#sha256:}
+    if [[ ! -f $directory/image || $(<"$directory/image") != "$image" ]]; then
+        [[ -S $socket ]] || fail "Runtime profile broker is unavailable: $socket"
+        reply=$(printf 'environment %s\n' "$image" | socat -t 3600 - "UNIX-CONNECT:$socket")
+        [[ $reply == "$image" && -f $directory/image && $(<"$directory/image") == "$image" ]] ||
+            fail "Runtime environment provisioning failed: $reply"
+    fi
+    printf '%s\n' "$directory"
+}
 
 explicit_image() {
     local image=$1 manifest=$2 request='' actual key
@@ -308,6 +331,7 @@ case ${1:-} in
     register) [[ $# == 5 ]] || usage; register_image "$2" "$3" "$4" "$5" ;;
     build) [[ $# == 3 ]] || usage; build_image "$2" "$3" ;;
     provision) [[ $# -ge 4 ]] || usage; provision_images "${@:2}" ;;
+    environment) [[ $# == 4 ]] || usage; ensure_environment "$2" "$3" "$4" ;;
     verify) [[ $# == 3 ]] || usage; explicit_image "$2" "$3" ;;
     *) usage ;;
 esac

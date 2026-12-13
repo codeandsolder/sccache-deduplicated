@@ -227,9 +227,25 @@ impl Coordinates<'_> {
     }
 
     fn parent_conflict(&self, from: &BuildPath, to: &BuildPath) -> Option<PathBuf> {
+        let from = host_path(from);
+        let to = host_path(to);
+        // Toolchain packages own their declared virtual topology. A source
+        // layout can also map the same installation, but a parent lookup
+        // from the packaged root must use the worker's parent, not the
+        // unrelated caller installation directory.
+        let fixed = |depth| {
+            self.0.iter().any(|layout| {
+                layout
+                    .runtime_candidates(from)
+                    .into_iter()
+                    .any(|(candidate, physical)| {
+                        candidate >= depth && !layout.replannable_root_moves(&physical)
+                    })
+            })
+        };
         self.0
             .iter()
-            .find_map(|layout| layout.projection_parent_conflict(host_path(from), host_path(to)))
+            .find_map(|layout| layout.projection_parent_conflict(from, to, fixed))
     }
 
     fn logical(&self, physical: &Path) -> Result<PathBuf> {
@@ -482,11 +498,7 @@ struct Capture<'a> {
     content_paths: BTreeSet<BuildPath>,
     directories: BTreeMap<BuildPath, Vec<Vec<u8>>>,
     used_content: BTreeSet<BuildPath>,
-    compiler_source_content: BTreeSet<BuildPath>,
-    analyzed_source_content: BTreeSet<BuildPath>,
-    opaque_content: BTreeSet<BuildPath>,
     used_metadata: BTreeSet<BuildPath>,
-    opaque_metadata: BTreeSet<BuildPath>,
     used_topology: BTreeSet<BuildPath>,
     negative: BTreeSet<BuildPath>,
 }
@@ -555,11 +567,7 @@ impl<'a> Capture<'a> {
             content_paths: BTreeSet::new(),
             directories: BTreeMap::new(),
             used_content: BTreeSet::new(),
-            compiler_source_content: BTreeSet::new(),
-            analyzed_source_content: BTreeSet::new(),
-            opaque_content: BTreeSet::new(),
             used_metadata: BTreeSet::new(),
-            opaque_metadata: BTreeSet::new(),
             used_topology: BTreeSet::new(),
             negative: BTreeSet::new(),
         }
@@ -729,31 +737,13 @@ impl CallerNamespace for Capture<'_> {
     fn used(&mut self, path: &BuildPath, content: bool) {
         if content {
             self.used_content.insert(path.clone());
-            self.opaque_content.insert(path.clone());
         } else {
             self.used_topology.insert(path.clone());
         }
     }
 
-    fn used_compiler_source(&mut self, path: &BuildPath, analyzed: bool) {
-        self.used_content.insert(path.clone());
-        self.compiler_source_content.insert(path.clone());
-        if analyzed {
-            self.analyzed_source_content.insert(path.clone());
-        } else {
-            // A loader call alone is not evidence that rustc owns
-            // invalidation of the resulting bytes.
-            self.opaque_content.insert(path.clone());
-        }
-    }
-
     fn used_metadata(&mut self, path: &BuildPath) {
         self.used_metadata.insert(path.clone());
-    }
-
-    fn used_opaque_metadata(&mut self, path: &BuildPath) {
-        self.used_metadata(path);
-        self.opaque_metadata.insert(path.clone());
     }
 
     fn negative_witnesses(&mut self, paths: &BTreeSet<BuildPath>) {
@@ -1134,23 +1124,8 @@ pub(super) fn restore_seed(
 #[derive(serde::Serialize)]
 enum RuntimeInputEvidence<'a> {
     Content(&'a TreeEntry),
-    Metadata {
-        size: u64,
-        attributes: TreeMetadata,
-    },
+    Metadata { size: u64, attributes: TreeMetadata },
     Member,
-    /// Retain the inode's declared attributes and topology; the compiler
-    /// owns invalidation of the source contents and their length.
-    CompilerSource {
-        attributes: TreeMetadata,
-    },
-}
-
-/// The source graph can own bytes independently of explicit metadata use.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SourceProjection {
-    CompilerOwned,
-    MetadataObserved,
 }
 
 struct RuntimeProjection<'a> {
@@ -1159,17 +1134,12 @@ struct RuntimeProjection<'a> {
     negative: ContentId,
     live_links: &'a [ContentId],
     mount_layout: Option<ContentId>,
-    external: bool,
 }
 
 impl RuntimeProjection<'_> {
     fn identity(&self) -> Result<ContentId> {
         let mut digest = crate::util::CompilerKeyHasher::new();
-        if self.external {
-            digest.delimiter(b"native-observed-external-closure-v1");
-        } else {
-            digest.delimiter(b"native-observed-runtime-closure-v4");
-        }
+        digest.delimiter(b"native-observed-runtime-closure-v4");
         digest.update(self.negative.as_bytes());
         if let Some(layout) = self.mount_layout {
             digest.delimiter(b"observed-mount-layout");
@@ -1214,7 +1184,6 @@ impl RuntimeProjection<'_> {
                 RuntimeInputEvidence::Content(_) => "topology",
                 RuntimeInputEvidence::Metadata { .. } => "metadata",
                 RuntimeInputEvidence::Member => "member",
-                RuntimeInputEvidence::CompilerSource { .. } => "compiler-source",
             };
             let value = ContentId::of(&codec.encode(entry)?);
             let digest = roles.entry(role).or_default();
@@ -1340,7 +1309,6 @@ fn projected_runtime_evidence<'a>(
     negative: ContentId,
     live_links: &'a [ContentId],
     mount_layout: Option<ContentId>,
-    sources: Option<&BTreeMap<TreePath, SourceProjection>>,
 ) -> Result<RuntimeProjection<'a>> {
     let mut content = content
         .iter()
@@ -1365,34 +1333,11 @@ fn projected_runtime_evidence<'a>(
     // geometry, not on unrelated regular-file bytes. No additional caller
     // directory is inventoried for this identity.
     for (path, entry) in &root.entries {
-        let source = sources.and_then(|sources| sources.get(path));
-        let entry = match (entry, source) {
-            (
-                TreeEntry::File {
-                    metadata: attributes,
-                    ..
-                },
-                Some(SourceProjection::CompilerOwned),
-            ) => RuntimeInputEvidence::CompilerSource {
-                attributes: *attributes,
-            },
-            (
-                TreeEntry::File {
-                    blob,
-                    metadata: attributes,
-                },
-                Some(SourceProjection::MetadataObserved),
-            ) => RuntimeInputEvidence::Metadata {
-                size: blob.size,
-                attributes: *attributes,
-            },
-            (
-                TreeEntry::File {
-                    blob,
-                    metadata: attributes,
-                },
-                _,
-            ) if !content.contains(path) => {
+        let entry = match entry {
+            TreeEntry::File {
+                blob,
+                metadata: attributes,
+            } if !content.contains(path) => {
                 if metadata.contains(path) {
                     RuntimeInputEvidence::Metadata {
                         size: blob.size,
@@ -1412,94 +1357,43 @@ fn projected_runtime_evidence<'a>(
         negative,
         live_links,
         mount_layout,
-        external: sources.is_some(),
     })
 }
 
-/// Candidate compiler-owned file projection. Use the canonical inode, not
-/// the source spelling: an independent byte or metadata read through any
-/// hardlink member is a dependency of the same regular file.
-fn source_projection(
+/// Rustc owns the invalidation of its declared inputs. The native runtime
+/// only needs to invalidate a session when inputs discovered outside that
+/// declaration change (e.g. assembler or native linker inputs). Hash the
+/// composed runtime entries, not the action key or the shape of the layers.
+fn incremental_guard(
+    plan: &CompilerPlan,
     root: &TreeManifest,
-    analyzed: &BTreeSet<BuildPath>,
-    opaque_content: &BTreeSet<BuildPath>,
-    opaque_metadata: &BTreeSet<BuildPath>,
-) -> Result<BTreeMap<TreePath, SourceProjection>> {
-    let canonical = |paths: &BTreeSet<BuildPath>| -> Result<BTreeSet<TreePath>> {
-        let mut inodes = BTreeSet::new();
-        for path in paths {
-            if path.as_bytes() == b"/" {
-                continue;
-            }
-            let path = TreePath::new(path.as_bytes()[1..].to_vec())?;
-            match root.entries.get(&path) {
-                Some(TreeEntry::File { .. }) => {
-                    inodes.insert(path);
-                }
-                Some(TreeEntry::Hardlink(target))
-                    if matches!(root.entries.get(target), Some(TreeEntry::File { .. })) =>
-                {
-                    inodes.insert(target.clone());
-                }
-                _ => {}
+    full: ContentId,
+) -> Result<ContentId> {
+    let Some(family) = plan.spec.rust_incremental_family()? else {
+        return Ok(full);
+    };
+    let mut external = BTreeMap::new();
+    for layer in &plan.spec.root.recipe.layers {
+        if layer.kind != crate::build_runtime::TreeLayerKind::RuntimeContent {
+            continue;
+        }
+        let tree = plan
+            .inputs
+            .iter()
+            .find(|tree| tree.id() == layer.tree)
+            .context("missing runtime input layer")?;
+        for path in tree.manifest().entries.keys() {
+            if let Some(entry) = root.entries.get(path)
+                && !matches!(entry, TreeEntry::Directory(_))
+            {
+                external.insert(path, entry);
             }
         }
-        Ok(inodes)
-    };
-    let analyzed = canonical(analyzed)?;
-    let external = canonical(opaque_content)?;
-    let metadata = canonical(opaque_metadata)?;
-    Ok(analyzed
-        .difference(&external)
-        .map(|path| {
-            (
-                path.clone(),
-                if metadata.contains(path) {
-                    SourceProjection::MetadataObserved
-                } else {
-                    SourceProjection::CompilerOwned
-                },
-            )
-        })
-        .collect())
-}
-
-/// A dep-info entry describes a compiler input, not every use of that
-/// input by a reused work product. In particular the assembler can consume
-/// an ordinary Rust source dependency independently. Until the compiler can
-/// provide a work-product-level dependency proof, bind a retained observed
-/// session to the complete verified action, including its command context.
-fn incremental_evidence(
-    spec: &ExecutionSpec,
-    evidence: crate::build_runtime::ContentId,
-) -> Result<crate::build_runtime::ContentId> {
-    let mut resolved = spec.clone();
-    resolved.resolve_dependencies(Some(evidence))?;
-    let key = resolved.action_request()?.action_fingerprint()?.key()?;
+    }
     let mut digest = crate::util::CompilerKeyHasher::new();
-    digest.delimiter(b"native-observed-incremental-approval-v2");
-    digest.update(&key.0);
-    Ok(digest.finish())
-}
-
-/// Bind the exact execution context separately from compiler-owned source
-/// contents. The toolchain is immutable, including the admitted driver.
-fn external_guard(spec: &ExecutionSpec, external: ContentId) -> Result<ContentId> {
-    let mut resolved = spec.clone();
-    resolved.compiler_result = None;
-    resolved.resolve_dependencies(Some(external))?;
-    let key = resolved.action_request()?.action_fingerprint()?.key()?;
-    let toolchain = spec
-        .root
-        .recipe
-        .layers
-        .first()
-        .context("missing incremental toolchain")?
-        .tree;
-    let mut digest = crate::util::CompilerKeyHasher::new();
-    digest.delimiter(b"native-observed-incremental-external-v1");
-    digest.update(&key.0);
-    digest.update(&toolchain.0);
+    digest.delimiter(b"native-rust-incremental-runtime-inputs-v1");
+    digest.update(family.as_bytes());
+    digest.update(&sccache_binary_codec::encoding().encode(&external)?);
     Ok(digest.finish())
 }
 
@@ -1664,14 +1558,9 @@ pub(super) fn resolve_early(
     DependencyDecision::EarlyArtifact { approved: false }
 }
 
-/// Separate the reusable external proof from complete current result evidence.
-/// Preflight replays the cold receipt against current source bytes. Its full
-/// evidence must still describe the union of cold and warm accesses.
-/// This allows retaining one replay without losing newly observed inputs or
-/// incorrectly publishing a result under the old source identity.
+/// Exact current result evidence, independent of rustc's retained session.
 struct ReplayEvidence {
     full: ContentId,
-    external: Option<ContentId>,
     audit: Option<ClosureAudit>,
 }
 
@@ -1679,7 +1568,6 @@ impl ReplayEvidence {
     fn capture(
         capture: &Capture<'_>,
         namespace: &RuntimeNamespace,
-        receipt: &RuntimeReceipt,
         live_links: &[ContentId],
         mount_layout: ContentId,
         audit: bool,
@@ -1698,7 +1586,6 @@ impl ReplayEvidence {
             negative,
             live_links,
             Some(mount_layout),
-            None,
         )?;
         let full = projection.identity()?;
         if log::log_enabled!(log::Level::Debug) {
@@ -1737,44 +1624,7 @@ impl ReplayEvidence {
         } else {
             None
         };
-        let external =
-            if capture.spec.source_driver.is_some() && receipt.analyzed_sources().is_some() {
-                let sources = source_projection(
-                    root,
-                    &capture.analyzed_source_content,
-                    &capture.opaque_content,
-                    &capture.opaque_metadata,
-                )?;
-                Some(
-                    projected_runtime_evidence(
-                        root,
-                        &namespace.inodes,
-                        roles,
-                        negative,
-                        live_links,
-                        Some(mount_layout),
-                        Some(&sources),
-                    )?
-                    .identity()?,
-                )
-            } else {
-                None
-            };
-        Ok(Self {
-            full,
-            external,
-            audit,
-        })
-    }
-
-    fn guard(&self, spec: &ExecutionSpec) -> Result<ContentId> {
-        if spec.rust_incremental_family()?.is_none() {
-            return Ok(self.full);
-        }
-        self.external.map_or_else(
-            || incremental_evidence(spec, self.full),
-            |external| external_guard(spec, external),
-        )
+        Ok(Self { full, audit })
     }
 }
 
@@ -1819,13 +1669,6 @@ fn resolve_attempt(
     receipt: &RuntimeReceipt,
     scope: ValidationScope,
 ) -> Result<DependencyDecision> {
-    receipt.validate_source_authority(plan.spec.source_driver.is_some())?;
-    if scope == ValidationScope::Early
-        && receipt.incremental_guard.is_some()
-        && plan.spec.source_driver.is_some()
-    {
-        return Ok(DependencyDecision::EarlyArtifact { approved: false });
-    }
     let immutable = plan.runtime_namespace()?;
     let evidence_root = immutable.prepared.manifest();
     let response = crate::build_runtime::runtime_response_tree(&plan.spec, evidence_root)?;
@@ -1884,12 +1727,11 @@ fn resolve_attempt(
         let proof = ReplayEvidence::capture(
             &capture,
             &immutable,
-            receipt,
             link_contexts,
             mount_layout,
             scope == ValidationScope::Complete && plan.runtime_closure_audit.enabled(),
         )?;
-        let incremental_guard = proof.guard(&plan.spec)?;
+        let incremental_guard = incremental_guard(plan, evidence_root, proof.full)?;
         if retained.is_some_and(|prior| prior.evidence != proof.full) {
             debug!(
                 "warm dependency closure differs from the current preflight replay; retrying cold"
@@ -2041,7 +1883,6 @@ mod tests {
                 negative,
                 &[],
                 None,
-                None,
             )?
             .identity()
         };
@@ -2111,7 +1952,6 @@ mod tests {
                 absence_identity(absent)?,
                 links,
                 Some(layout),
-                None,
             )?;
             Ok((
                 projection.identity()?,
@@ -2201,7 +2041,6 @@ mod tests {
                 absence_identity(&absent)?,
                 &[],
                 None,
-                None,
             )?;
             Ok(projection
                 .trace_fields(&absent)?
@@ -2244,71 +2083,6 @@ mod tests {
     }
 
     #[test]
-    fn projected_external_closure_retains_dual_role_inode_dependencies() -> Result<()> {
-        let file = |bytes: &[u8]| TreeEntry::File {
-            blob: crate::build_runtime::BlobRef {
-                id: ContentId::of(bytes),
-                size: bytes.len() as u64,
-            },
-            metadata: TreeMetadata::compiler_file(0o644),
-        };
-        let path = |name: &[u8]| TreePath::new(name.to_vec());
-        let absolute = |name: &[u8]| BuildPath::new([b"/", name].concat());
-        let source = path(b"source")?;
-        let alias = path(b"alias")?;
-        let mut root = TreeManifest {
-            root: TreeMetadata::COMPILER_DIRECTORY,
-            entries: BTreeMap::from([
-                (source.clone(), file(b"old")),
-                (alias.clone(), TreeEntry::Hardlink(source.clone())),
-                (path(b"external")?, file(b"outside")),
-            ]),
-        };
-        let analyzed = BTreeSet::from([absolute(b"source")?]);
-        let external = BTreeSet::from([absolute(b"external")?]);
-        let content = analyzed.union(&external).cloned().collect::<BTreeSet<_>>();
-        let topology = BTreeSet::from([absolute(b"alias")?]);
-        let digest = |root: &TreeManifest,
-                      opaque: &BTreeSet<BuildPath>,
-                      explicit_metadata: &BTreeSet<BuildPath>|
-         -> Result<ContentId> {
-            let sources = source_projection(root, &analyzed, opaque, explicit_metadata)?;
-            projected_runtime_evidence(
-                root,
-                &ObservableInodes::new(root),
-                [&content, &content, &topology],
-                ContentId::of(b"absence"),
-                &[],
-                None,
-                Some(&sources),
-            )?
-            .identity()
-        };
-        let no_metadata = BTreeSet::new();
-        let alias_metadata = BTreeSet::from([absolute(b"alias")?]);
-        let alias_content = external
-            .union(&alias_metadata)
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        let original = digest(&root, &external, &no_metadata)?;
-        let metadata_guard = digest(&root, &external, &alias_metadata)?;
-        let content_guard = digest(&root, &alias_content, &no_metadata)?;
-        root.entries.insert(source.clone(), file(b"new"));
-        assert_eq!(original, digest(&root, &external, &no_metadata)?);
-        assert_eq!(metadata_guard, digest(&root, &external, &alias_metadata)?);
-        assert_ne!(content_guard, digest(&root, &alias_content, &no_metadata)?);
-        root.entries.insert(source, file(b"longer source"));
-        assert_eq!(original, digest(&root, &external, &no_metadata)?);
-        assert_ne!(metadata_guard, digest(&root, &external, &alias_metadata)?);
-        root.entries.insert(path(b"external")?, file(b"changed"));
-        assert_ne!(original, digest(&root, &external, &no_metadata)?);
-        root.entries.insert(path(b"external")?, file(b"outside"));
-        root.entries.insert(alias, file(b"longer source"));
-        assert_ne!(original, digest(&root, &external, &no_metadata)?);
-        Ok(())
-    }
-
-    #[test]
     fn linker_output_parent_follows_actual_namespace_traversal() -> Result<()> {
         let mut root = TreeManifest {
             root: TreeMetadata::COMPILER_DIRECTORY,
@@ -2345,6 +2119,57 @@ mod tests {
                 .context("missing resolved output")?;
             assert_eq!(path.as_bytes(), expected.as_bytes());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn virtual_toolchain_parent_is_not_a_caller_installation_parent() -> Result<()> {
+        use crate::build_runtime::runtime_receipt::{
+            ObservedPath,
+            namespace::{NamespaceLookup, ResolutionPolicy, resolve_path_with_parent},
+        };
+        let rust = PathBuf::from("/install/toolchains/nightly");
+        let project = PathBuf::from("/checkout/project");
+        let mut source = crate::dist::PathTransformer::new();
+        source.add_replannable_root_mapping(rust.clone(), "/rust");
+        source.add_replannable_root_mapping(PathBuf::from("/install/alias"), "/rust");
+        source.add_replannable_root_mapping(project.clone(), "/project");
+        let mut toolchain = crate::dist::PathTransformer::new();
+        toolchain.add_root_mapping(rust.clone(), "/rust");
+        let layouts = [source.into_layout(), toolchain.into_layout()];
+        let coordinates = Coordinates(&layouts);
+        let lookup = |operand: &[u8]| {
+            resolve_path_with_parent(
+                &ObservedPath::new(operand.to_vec())?,
+                ResolutionPolicy::ordinary(true),
+                |path, from| {
+                    if let Some(from) = from
+                        && let Some(conflict) = coordinates.parent_conflict(from, path)
+                    {
+                        return Err(super::super::RuntimeLiteralConflict(conflict).into());
+                    }
+                    Ok(match path.as_bytes() {
+                        b"/" | b"/rust" | b"/project" => Some(PathKind::Directory),
+                        b"/config" => Some(PathKind::File),
+                        _ => None,
+                    })
+                },
+            )
+        };
+        assert!(matches!(
+            lookup(b"/rust/../config")?,
+            NamespaceLookup::Present { path, .. } if path.as_bytes() == b"/config"
+        ));
+        let error = lookup(b"/project/../config").expect_err("source parent must be preserved");
+        assert_eq!(
+            error
+                .downcast_ref::<super::super::RuntimeLiteralConflict>()
+                .map(|conflict| &conflict.0),
+            Some(&project)
+        );
+        // A literal caller-side reference into the installation is still
+        // different from a traversal of the packaged virtual root.
+        assert!(coordinates.moved_literal(&rust.join("lib/input")));
         Ok(())
     }
 

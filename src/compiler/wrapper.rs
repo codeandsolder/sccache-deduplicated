@@ -161,10 +161,11 @@ pub struct LoweredInvocation {
     pub arguments: Vec<OsString>,
     pub cwd: PathBuf,
     pub environment: Vec<(OsString, OsString)>,
+    pub output: (Vec<u8>, Vec<u8>),
 }
 
 impl LoweredInvocation {
-    fn from_boundary(boundary: ExecBoundary) -> Result<Self> {
+    fn from_boundary(boundary: ExecBoundary, output: (Vec<u8>, Vec<u8>)) -> Result<Self> {
         let ExecBoundary {
             invoked,
             image,
@@ -226,6 +227,7 @@ impl LoweredInvocation {
             arguments: arguments.collect(),
             cwd,
             environment: variables.into_iter().collect(),
+            output,
         })
     }
 }
@@ -268,15 +270,13 @@ pub async fn select(
             output.status
         );
         ensure!(
-            output.status.signal() == Some(libc::SIGKILL)
-                && output.stdout.is_empty()
-                && output.stderr.is_empty(),
-            "launcher did not reach a silent terminal exec"
+            output.status.signal() == Some(libc::SIGKILL),
+            "launcher did not reach a terminal exec"
         );
         let boundary = observations
             .exec_boundary
             .context("launcher did not select a compiler")?;
-        LoweredInvocation::from_boundary(boundary).map(Some)
+        LoweredInvocation::from_boundary(boundary, (output.stdout, output.stderr)).map(Some)
     })
     .await?
 }

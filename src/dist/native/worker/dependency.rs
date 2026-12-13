@@ -74,7 +74,7 @@ impl<'a> DependencyExecution<'a> {
             DependencyRequest::LinkResponse(_) => "link_response",
             DependencyRequest::Runtime(_) => "runtime",
             DependencyRequest::EarlyArtifact(_) => "early_artifact",
-            DependencyRequest::Replay(_) => "replay",
+            DependencyRequest::Replay(_) | DependencyRequest::ReplayWorking(_) => "replay",
         });
         let resolution =
             crate::http_client::io_runtime()?.block_on(super::super::wait_for_worker_phase(
@@ -283,14 +283,23 @@ impl<'a> DependencyExecution<'a> {
         self,
         evidence: Option<crate::build_runtime::ContentId>,
     ) -> Result<CompletedDiscovery> {
-        let discovery = DependencyDiscovery::from_execution(self.requests, &self.root, |id| {
-            Ok(self
-                .leases
-                .iter()
-                .find(|lease| lease.id() == id)
-                .context("missing discovery input lease")?
-                .manifest())
-        })?;
+        let discovery = DependencyDiscovery::from_execution(
+            self.requests,
+            &self.root,
+            self.context
+                .spec
+                .action_request()?
+                .working_producer
+                .as_ref(),
+            |id| {
+                Ok(self
+                    .leases
+                    .iter()
+                    .find(|lease| lease.id() == id)
+                    .context("missing discovery input lease")?
+                    .manifest())
+            },
+        )?;
         let mut final_spec = self.context.spec.with_link_outputs(&self.outputs)?;
         final_spec.root = self.root;
         final_spec.resolve_dependencies(evidence)?;

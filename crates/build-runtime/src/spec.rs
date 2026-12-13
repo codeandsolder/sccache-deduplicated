@@ -287,13 +287,13 @@ pub struct CompilerResultIdentity {
 /// #     };
 /// #     let id = root.id()?;
 /// #     Ok(ExecutionSpec {
+/// #         unkeyed_environment: BTreeSet::new(),
 /// #         late_link: None,
 /// #         runtime_dependencies: sccache_build::wire::RuntimeDependencies::Static,
 /// #         rust_argument_offset: None,
-/// #         source_driver: None,
 /// #         early_outputs: std::collections::BTreeSet::new(),
 /// #         compiler_result: None,
-/// #         working_inputs: BTreeSet::new(), scratch: BTreeSet::new(),
+/// #         working_inputs: BTreeSet::new(), working_producer: None, scratch: BTreeSet::new(),
 /// #         platform: ContentId::of(b"example-linux-runtime-v1"),
 /// #         root: ExecutionRoot::resolve(
 /// #             TreeRecipe::union(TreeMetadata::COMPILER_DIRECTORY, [id]),
@@ -327,11 +327,12 @@ pub struct CompilerResultIdentity {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionSpec {
+    /// Execution-only environment inputs, whose values do not invalidate cached results.
+    pub unkeyed_environment: BTreeSet<Vec<u8>>,
     pub late_link: Option<crate::wire::LinkContinuation>,
     pub runtime_dependencies: crate::wire::RuntimeDependencies,
     /// Offset of the logical Rust argv in the command (including wrapped compilers).
     pub rust_argument_offset: Option<usize>,
-    pub source_driver: Option<SourceDriver>,
     /// Required immutable file outputs eligible for verified early delivery.
     pub early_outputs: BTreeSet<String>,
     pub compiler_result: Option<CompilerResultIdentity>,
@@ -339,6 +340,8 @@ pub struct ExecutionSpec {
     /// action's generated output tree. Other input files remain immutable
     /// except at independently declared replacement-file output paths.
     pub working_inputs: BTreeSet<TreePath>,
+    /// Verified logical action that produced this coherent working input set.
+    pub working_producer: Option<crate::ActionKey>,
     /// Existing directories made privately writable but never captured as results.
     pub scratch: BTreeSet<BuildPath>,
     pub platform: ContentId,
@@ -346,13 +349,6 @@ pub struct ExecutionSpec {
     pub mounts: BTreeMap<BuildPath, TreeId>,
     pub command: CommandSpec,
     pub outputs: BTreeMap<String, OutputSpec>,
-}
-
-/// Explicit authority for source-access markers from a verified compiler.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SourceDriver {
-    pub path: BuildPath,
-    pub content: ContentId,
 }
 
 impl ExecutionSpec {
@@ -398,6 +394,13 @@ impl ExecutionSpec {
 
     fn action_input_components(&self) -> Result<BTreeMap<String, ContentId>> {
         let mut components = self.command.input_components()?;
+        for name in &self.unkeyed_environment {
+            components.remove(&format!("environment/{}", name.escape_ascii()));
+            components.insert(
+                format!("environment-unkeyed/{}", name.escape_ascii()),
+                ContentId::of(b"execution-only-environment-v1"),
+            );
+        }
         components.insert("platform".into(), self.platform);
         components.insert(
             "execution/logical-filesystem".into(),
@@ -406,13 +409,7 @@ impl ExecutionSpec {
         if self.runtime_dependencies != crate::wire::RuntimeDependencies::Static {
             components.insert(
                 "execution/runtime-receipt".into(),
-                ContentId::of(b"source-provenance-v2"),
-            );
-        }
-        if let Some(driver) = &self.source_driver {
-            components.insert(
-                "compiler/source-driver".into(),
-                ContentId(typed_digest(b"native-source-driver-v1\0", driver)?),
+                ContentId::of(b"runtime-observation-v4"),
             );
         }
         if let Some(offset) = self.rust_response_offset() {
@@ -430,14 +427,8 @@ impl ExecutionSpec {
     /// Returns an error for invalid topology or process/output declarations.
     pub fn validate(&self) -> Result<()> {
         self.command.validate()?;
-        if let Some(driver) = &self.source_driver {
-            driver.path.validate()?;
-            ensure!(
-                driver.path.as_bytes() != b"/"
-                    && self.rust_argument_offset.is_some()
-                    && self.runtime_dependencies != crate::wire::RuntimeDependencies::Static,
-                "source driver requires observed Rust execution"
-            );
+        for name in &self.unkeyed_environment {
+            validate_environment_entry(name, b"")?;
         }
         if let Some(offset) = self.rust_argument_offset {
             ensure!(
@@ -554,6 +545,12 @@ impl ExecutionSpec {
     }
 
     fn validate_working_inputs(&self) -> Result<()> {
+        ensure!(
+            self.working_producer.is_none()
+                || (!self.working_inputs.is_empty()
+                    && self.runtime_dependencies != crate::wire::RuntimeDependencies::Static),
+            "opaque working producer requires observed working inputs"
+        );
         if !self.working_inputs.is_empty() {
             ensure!(
                 self.compiler_result.is_none(),
@@ -701,8 +698,8 @@ impl ExecutionSpec {
         }
         if self.rust_incremental_split_link() {
             components.insert(
-                "output/rust-link-normalization".into(),
-                ContentId::of(b"rustc-incremental-rlink-v1"),
+                "output/rust-link-opaque".into(),
+                ContentId::of(b"rustc-incremental-opaque-tree-v1"),
             );
         }
         components
@@ -748,12 +745,15 @@ impl ExecutionSpec {
             if let Some(scratch) = components.get("output/private-scratch") {
                 result_components.insert("output/private-scratch".into(), *scratch);
             }
-            if let Some(driver) = components.get("compiler/source-driver") {
-                result_components.insert("compiler/source-driver".into(), *driver);
-            }
             if let Some(stdin) = components.get("command/stdin") {
                 result_components.insert("command/stdin".into(), *stdin);
             }
+            result_components.extend(
+                components
+                    .iter()
+                    .filter(|(name, _)| name.starts_with("environment-unkeyed/"))
+                    .map(|(name, digest)| (name.clone(), *digest)),
+            );
             result_components.extend(output_identity);
             // A generated tree is not an independent relocatable file:
             // rustc's rlink contains logical paths to its generated objects.
@@ -837,6 +837,12 @@ impl ExecutionSpec {
             late_link: self.late_link.clone(),
             runtime_dependencies: self.runtime_dependencies,
             incremental: self.rust_incremental_identity()?,
+            working_producer: self
+                .working_producer
+                .map(|action| crate::wire::WorkingProducer {
+                    action,
+                    roots: self.working_inputs.clone(),
+                }),
             early_outputs: self.early_outputs.clone(),
             result_fingerprint,
             fingerprint: ActionFingerprint {
@@ -859,13 +865,14 @@ mod tests {
 
     fn spec() -> Result<ExecutionSpec> {
         Ok(ExecutionSpec {
+            unkeyed_environment: std::collections::BTreeSet::new(),
             late_link: None,
             runtime_dependencies: crate::wire::RuntimeDependencies::Static,
             rust_argument_offset: None,
-            source_driver: None,
             early_outputs: std::collections::BTreeSet::new(),
             compiler_result: None,
             working_inputs: std::collections::BTreeSet::new(),
+            working_producer: None,
             scratch: std::collections::BTreeSet::new(),
             platform: ContentId::of(b"platform"),
             root: ExecutionRoot {
@@ -901,6 +908,65 @@ mod tests {
                 },
             )]),
         })
+    }
+
+    #[test]
+    fn execution_only_environment_changes_execution_but_not_cache_identity() -> Result<()> {
+        use crate::wire::RuntimeDependencies;
+        let mut first = spec()?;
+        let epoch = b"SOURCE_DATE_EPOCH".to_vec();
+        first.unkeyed_environment.insert(epoch.clone());
+        first
+            .command
+            .environment
+            .insert(epoch.clone(), b"1700000000".to_vec());
+        let mut second = first.clone();
+        second
+            .command
+            .environment
+            .insert(epoch.clone(), b"1800000000".to_vec());
+        let mut absent = second.clone();
+        absent.command.environment.remove(&epoch);
+        for semantic in [
+            None,
+            Some(CompilerResultIdentity {
+                semantic: ContentId::of(b"same source"),
+            }),
+        ] {
+            first.compiler_result = semantic;
+            second.compiler_result = semantic;
+            absent.compiler_result = semantic;
+            let key = |spec: &ExecutionSpec| spec.action_request()?.action_fingerprint()?.key();
+            assert_ne!(first.command, second.command);
+            assert_ne!(first.command, absent.command);
+            for runtime in [
+                RuntimeDependencies::Static,
+                RuntimeDependencies::Observe { max_attempts: 2 },
+                RuntimeDependencies::Verified {
+                    evidence: ContentId::of(b"selected files"),
+                },
+            ] {
+                first.runtime_dependencies = runtime;
+                second.runtime_dependencies = runtime;
+                absent.runtime_dependencies = runtime;
+                assert_eq!(key(&first)?, key(&second)?);
+                assert_eq!(key(&first)?, key(&absent)?);
+                let mut changed = second.clone();
+                changed
+                    .command
+                    .environment
+                    .insert(b"LANG".to_vec(), b"C".to_vec());
+                // Static semantic actions delegate environment identity
+                // to the compiler frontend; observed actions also bind context.
+                if semantic.is_none() || runtime != RuntimeDependencies::Static {
+                    assert_ne!(key(&first)?, key(&changed)?);
+                }
+                changed = second.clone();
+                changed.unkeyed_environment.clear();
+                assert_ne!(key(&second)?, key(&changed)?);
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -948,6 +1014,50 @@ mod tests {
     }
 
     #[test]
+    fn opaque_working_inputs_share_discovery_but_not_execution_identity() -> Result<()> {
+        let mut a = spec()?;
+        a.runtime_dependencies = crate::wire::RuntimeDependencies::Observe { max_attempts: 4 };
+        a.scratch.insert(BuildPath::new(b"/work".to_vec())?);
+        let placement = TreePath::new(b"work".to_vec())?;
+        a.working_inputs.insert(placement.clone());
+        a.working_producer = Some(crate::ActionKey([8; 32]));
+        a.root.recipe.layers.push(crate::TreeLayer {
+            tree: TreeId([3; 32]),
+            kind: crate::TreeLayerKind::Immutable,
+            source: None,
+            destination: Some(placement),
+        });
+        let mut b = a.clone();
+        b.root.id = TreeId([4; 32]);
+        b.root.recipe.layers[1].tree = TreeId([5; 32]);
+        let request_a = a.action_request()?;
+        let request_b = b.action_request()?;
+        let key = |spec: &ExecutionSpec| spec.action_request()?.action_fingerprint()?.key();
+        assert_eq!(key(&a)?, key(&b)?);
+        assert_ne!(
+            request_a.declaration_digest()?,
+            request_b.declaration_digest()?
+        );
+        let mut changed = b.clone();
+        changed.working_producer = Some(crate::ActionKey([9; 32]));
+        assert_ne!(key(&a)?, key(&changed)?);
+        changed = b.clone();
+        changed.root.recipe.layers[0].tree = TreeId([6; 32]);
+        assert_ne!(key(&a)?, key(&changed)?);
+        changed = b.clone();
+        changed
+            .command
+            .arguments
+            .push(b"--changed-link-option".to_vec());
+        assert_ne!(key(&a)?, key(&changed)?);
+        let evidence = Some(ContentId::of(b"validated external observations"));
+        a.resolve_dependencies(evidence)?;
+        b.resolve_dependencies(evidence)?;
+        assert_ne!(key(&a)?, key(&b)?);
+        Ok(())
+    }
+
+    #[test]
     fn incremental_split_link_versions_the_generated_result_contract() -> Result<()> {
         let mut action = spec()?;
         action.command.executable = BuildPath::new(b"/bin/rustc".to_vec())?;
@@ -964,7 +1074,7 @@ mod tests {
         let output = action.outputs.get_mut("object").context("test output")?;
         output.kind = OutputKind::GeneratedTree;
         let split = action.action_request()?;
-        let key = "output/rust-link-normalization";
+        let key = "output/rust-link-opaque";
         assert!(split.fingerprint.components.contains_key(key));
         assert!(split.action_fingerprint()?.components.contains_key(key));
         let mut legacy = split.clone();

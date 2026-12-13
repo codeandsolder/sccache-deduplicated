@@ -14,9 +14,14 @@ Successful `statfs` and `fstatfs` calls on those logical objects expose a consis
 
 Admitted tree ownership is established by the fixed sandbox UID/GID; modes, link counts and explicit access/modification timestamp updates retain their kernel semantics. Logical change time is the canonical compiler timestamp, because physical ctime cannot be materialized portably. Birth time and filesystem-specific statx extensions (direct I/O alignment, subvolume and atomic write capabilities) are not supported by the logical filesystem. Mount-root status remains visible. Implicit access/modification time updates of writable files still use the execution clock; this is a separate clock contract, not part of backing filesystem identity.
 
-### Observed Rust incremental work products
+### Rust incremental work products
 
-An observed Rust compilation may retain compiler work products across ordinary source edits when the matching pinned provenance companion is installed. Its qualified source-loader receipts distinguish graph-owned source reads from independent native content and metadata observations, including hardlink aliases and descriptor metadata. The retained external guard binds the exact execution context and all independent obligations. The full action key always binds the current verified source contents. Preflight replays the retained receipt against the current caller; final warm approval requires the union of retained and current observations to reproduce that full current evidence and the same external guard. A changed external dependency or unrepresentable new closure establishes a cold proof. Source provenance does not authorize an incomplete warm early artifact. See `contrib/codeandsolder/native-rust-provenance/README.md` for the pinned companion and installation contract.
+Stock rustc owns incremental dependency invalidation. An exact result is
+keyed by current compilation inputs, independently of the retained native
+incremental session. Compatible sessions survive ordinary source and extern
+revision changes. Runtime-discovered inputs outside the compiler declaration
+remain a separate invalidation boundary, and historical runtime observations
+are used only to account for inputs omitted from a warm execution.
 
 ## Content identity and lookup contract
 
@@ -379,9 +384,13 @@ Native compiler actions instead use a reproducible compilation contract:
 source, generated and toolchain input snapshots have deterministic timestamps
 and canonical permissions (0644 for non-executable files, 0755 for executable
 files). Worker compiler umask is 0022. Native C driver environments use the C
-locale, UTC, private temporary storage, and a canonical SOURCE_DATE_EPOCH
-(default 0); explicitly supplied valid epochs are retained in canonical decimal
-form. Rust compiler environments normalize the epoch unless the source observes
+locale, UTC and private temporary storage. For native GCC/Clang source replay,
+the key query uses a fixed epoch and canonical source metadata (including
+anonymous stdin). Compiler builtins and user macro definitions are not
+redefined. SOURCE_DATE_EPOCH is an execution-only environment input. A miss runs the compiler with the
+caller's actual epoch (or the real clock if absent); a hit returns the prior
+artifact regardless of elapsed time. Driver-only actions retain their
+deterministic default epoch. Rust compiler environments normalize the epoch unless the source observes
 its original value through env!/option_env!. Driver response files are expanded
 before constructing the execution action, rather than keyed by their incidental
 filename or quoting. Extension-loading arguments retain the environment needed
@@ -399,7 +408,7 @@ statistics and map displays may report the logical worker namespace.
 
 For standalone and preprocessed assembly, target switches are reduced only
 when the actual compiler driver selects the same assembler executable, full
-stage arguments and diagnostic policy. The original source preprocessing and
+stage arguments. Diagnostic wording is not a qualification criterion. The original source preprocessing and
 its output remain unchanged, so target-defined macros still affect identity.
 Verified driver queries use the existing probe memo rather than a second cache.
 
@@ -409,19 +418,19 @@ display switches collapse to their last effective setting. Warning severity
 and enabled diagnostic categories remain part of the compilation. Clang
 command and DWARF recording use logical paths in the metadata supplied to its
 frontend; preprocessed assembly line markers are normalized in the actual
-worker input as well as its identity. Cached diagnostic streams never trigger
-an exact-identity recompilation merely because they contain messages; they
-may contain the original producer's diagnostic location.
+worker input as well as its identity. Diagnostic path spelling and informational reports are incidental output,
+not grounds for cache-key fragmentation, projection rejection or replay.
+Cached diagnostics may contain canonical paths or the original producer's
+locations. Compiler exit status, actual input selection and output delivery
+remain authoritative.
 Named tool lookups omit unrelated frontend/diagnostic arguments and build
 orchestration environment, and ELF loader list queries use their loader
 inputs instead of arbitrary environment. Both execute the reduced command,
 not just a reduced key, and retain witnesses for selected and missing files.
 
-This policy must also be realized during dependency discovery, not merely in
-the cache key. In particular, GCC's client-side __TIMESTAMP__ expansion still
-observes source mtime despite SOURCE_DATE_EPOCH, and opaque Rust procedural
-macros can observe caller metadata during discovery. These paths require
-consistent normalized discovery before deploying the complete contract.
+The synthetic epoch applies to source-key discovery and its projected query,
+not to compilation. Opaque Rust procedural macros can observe caller metadata
+during discovery; that remains a separate concern.
 Compiler randomness and other arbitrary extension behavior are not yet
 universally normalized.
 
@@ -934,8 +943,8 @@ Literal serialized source coordinates retain physical execution identity.
 Compiler-selected CMI files carry an explicit parent-creation contract:
 exact execution preserves observed directory topology and permits GCC to
 create missing parents inside the worker's writable ancestor. Projected
-execution uses stable repository directories qualified by preprocessing and
-the actual AST reader, including diagnostic silence. The caller
+execution uses stable repository directories selected from the observed
+preprocessing and module dependency graph. The caller
 does not create directories during discovery or result verification.
 Publication creates missing parents only after all selected bytes have
 been verified, without replacing the repository or unrelated modules.
@@ -1040,12 +1049,13 @@ sccache --peer native-audit --index /path/to/index.redb \
 ```
 
 Repeat `--without` to evaluate a group jointly. The report counts pairs of
-distinct actions whose remaining components coincide, distinguishing identical
-complete result manifests from conflicting results. The inventory reports
+distinct actions whose remaining components coincide. Compiler actions
+compare produced artifacts and output metadata, ignoring diagnostic streams;
+explicit command actions compare complete result manifests. The inventory reports
 schema and component coverage. The comparison does not ignore components in
 actual admission, change the cache, or justify discarding a component on its
-own: inputs that have never varied provide no evidence. The report includes
-diagnostics and output metadata in the result identity. The audit deliberately
+own: inputs that have never varied provide no evidence. The exact stored
+result identity still includes its diagnostics. The audit deliberately
 uses a read-only offline index rather than adding an expensive enumeration
 endpoint to the scheduler's compilation listener.
 
@@ -2274,7 +2284,7 @@ Redundant direct target selectors are removed from both the semantic key and
 worker arguments when the compiler selects the same effective stages. GCC
 assembly compares the selected assembler command; Clang source compilation
 compares the complete driver-selected compilation and caller preprocessing
-commands, including diagnostics. Driver-generated command-recording metadata
+commands, excluding diagnostic text. Driver-generated command-recording metadata
 is regenerated from the reduced invocation. Reuse the witnessed driver query
 memo; never assume a host's default ISA or equate different feature tests just
 because an empty translation unit produced the same artifact.
@@ -2372,6 +2382,89 @@ sccache-runtime --host-toolchain --bind /opt/sccache/toolchains/example -- \
 ```
 
 The underlying FUSE mount is intrinsically read-only even through a bind.
+
+Compiler roles and release metadata are part of the portable installation
+recipe. Rustup provisioning obtains the Rust compiler release and host from
+the selected channel/package metadata. The daemon obtains the declared role
+and executable CAS identity from the admitted mount, not from compiler
+version, sysroot, vendor preprocessing or proxy queries. The mount also
+exposes the small immutable `.sccache-compilers` table to the native Rust
+planner. Native Clippy companions must declare the matching Rust release and
+metadata capability explicitly; a stock Clippy driver is not a native
+companion.
+
+For other managed toolchains, acquire the exact original package archives
+into the local worker store, then compose an installation from a release
+specification while that store is offline:
+
+```sh
+sccache --peer native-compose-installation --store /path/to/worker-store \
+  --specification /path/to/toolchain.json --output /path/to/toolchain.recipe
+```
+
+The JSON specification selects exact archive identities, optional
+archive-relative payload roots, explicit exclusions, and installation-relative
+driver paths. For example (substitute the real trusted package checksums):
+
+```json
+{
+  "release": "gcc-16.2.1",
+  "packages": {
+    "gcc": {
+      "sha256": "<64 hexadecimal characters>",
+      "compression": "zstd",
+      "exclude": [".PKGINFO", ".BUILDINFO", ".MTREE", ".INSTALL"]
+    }
+  },
+  "compilers": {
+    "usr/bin/gcc": {"gcc": {"version": "16.2.1", "cxx": false}},
+    "usr/bin/g++": {"gcc": {"version": "16.2.1", "cxx": true}}
+  }
+}
+```
+
+Add the actual required runtime and cross-toolchain packages to the
+specification; package selection is not a dependency resolver. Archives
+whose payload lives beneath a release directory may specify `source`.
+The compose command prints the complete installation generation's BLAKE3
+tree ID after publishing it in the local CAS. The compiler role table is
+part of this tree, so changing a role changes the generation even when its
+executable bytes are identical. Daemon mounts retain that same indexed tree;
+the existing immutable generation broker serves its complete manifest as
+well as the smaller selected library trees.
+
+Automatic native compilation uses the environment for the exact OCI image
+selected by the runtime launcher. The existing profile broker automatically
+registers the configured base and each approved derived image under
+`/etc/sccache/runtime-environments/<image-digest>`. The launcher exposes its
+registration read-only at `/run/sccache-environment`; the shared daemon
+imports the image's static compiler filesystem directly into CAS on first
+use, publishes its compiler role table, and records the resulting tree ID.
+Subsequent builds and daemon restarts reuse the resident tree. If it has
+been evicted, the same image is imported again. No manual registration,
+second cache daemon, full exported tar file or compiler invocation per
+compilation is needed. Mutable project data and session account/host
+configuration are not part of this image generation.
+
+A declared native action can specify `"environment_root": "/path/to/managed-mount"`
+to use this tree as its read-only sandbox root layer. Its usual project
+mounts, explicit output and scratch directories, and stdin remain separate
+action inputs. The base selection path is not a cache input: the actual
+immutable tree is. The caller does not capture or hash its installed files.
+The mount must have been provisioned and admitted by the managed daemon.
+Automatic compiler actions also use the selected fixed environment.
+
+Payload projection uses the already verified file blobs and preserves
+hardlinks; it does not execute package installation scripts. Driver
+declarations support Rust/Clippy, GCC/G++, Clang/Clang++, Clang-CL/MSVC, CUDA
+driver/frontend/optimizer/assembler, NVHPC and embedded compiler roles.
+Aliases with different invocation grammars require their own role entries.
+A managed compiler not declared by the installation is an error, not a
+request to probe an arbitrary compiler. Mutable unregistered installations
+are not immutable toolchain generations; they remain on the existing external
+compiler path. The recipe format has changed; regenerate existing recipes
+with the matching provisioning binary.
+
 
 The compiler obtains a proof only by transferring the actual root
 descriptor over the authenticated local memo channel. An unrelated FUSE

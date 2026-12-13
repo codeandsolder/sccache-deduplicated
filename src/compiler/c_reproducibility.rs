@@ -498,38 +498,6 @@ mod target {
         .await
     }
 
-    /// A target switch is not an assembler input merely because it was a
-    /// driver input. Compare the entire selected assembler stage and driver
-    /// diagnostics. GCC's printed copy of the original argv is provenance.
-    fn assembler_plan(output: &std::process::Output) -> Option<Vec<&[u8]>> {
-        if !output.status.success() {
-            return None;
-        }
-        let (link, stages) = super::super::driver_plan::dry_commands(&output.stderr).ok()?;
-        let [(program, arguments)] = stages.as_slice() else {
-            return None;
-        };
-        let assembler = program.file_name()?.to_str()?;
-        if link.is_some()
-            || !(assembler == "as"
-                || assembler.ends_with("-as")
-                || arguments.first().is_some_and(|arg| arg == "-cc1as"))
-        {
-            return None;
-        }
-        Some(
-            super::super::driver_transcript::records(&output.stderr)
-                .collect::<Result<Vec<_>, _>>()
-                .ok()?
-                .into_iter()
-                .filter(|record| {
-                    record.kind != super::super::driver_transcript::RecordKind::CollectOptions
-                })
-                .map(|record| record.bytes)
-                .collect(),
-        )
-    }
-
     /// Identify direct target selectors rather than their forwarded operands.
     /// Keep a whole option family together, including its negative spelling.
     struct TargetArgument {
@@ -593,15 +561,41 @@ mod target {
         Ok(())
     }
 
+    #[test]
+    fn target_plan_ignores_diagnostic_paths() -> anyhow::Result<()> {
+        use std::os::unix::process::ExitStatusExt;
+        let plan = |diagnostic: &str, assembler: &str| {
+            target_plan(
+                &std::process::Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: Vec::new(),
+                    stderr: format!(
+                        "gcc: warning: {diagnostic}
+ {assembler} -o /out/object.o /dev/null
+"
+                    )
+                    .into_bytes(),
+                },
+                &[],
+                super::CCompilerKind::Gcc,
+                true,
+            )
+            .ok_or_else(|| anyhow::anyhow!("could not parse assembler selection"))
+        };
+        let original = plan("/first/source.c", "/usr/bin/as")?;
+        assert!(original == plan("/second/source.c", "/usr/bin/as")?);
+        assert!(original != plan("/second/source.c", "/usr/bin/other-as")?);
+        Ok(())
+    }
+
     #[derive(PartialEq, Eq)]
     struct TargetPlan {
-        stdout: Vec<u8>,
-        diagnostics: Vec<Vec<u8>>,
         stages: Vec<super::super::driver_plan::DriverCommand>,
+        search: std::collections::BTreeMap<OsString, OsString>,
     }
 
     fn target_plan(
-        output: std::process::Output,
+        output: &std::process::Output,
         arguments: &[OsString],
         kind: super::CCompilerKind,
         assembler: bool,
@@ -609,29 +603,27 @@ mod target {
         if !output.status.success() {
             return None;
         }
-        if kind == super::CCompilerKind::Gcc {
-            if !assembler {
-                return gcc_cpu_plan(output);
-            }
-            let diagnostics = assembler_plan(&output)?
-                .into_iter()
-                .map(<[u8]>::to_vec)
-                .collect();
-            return Some(TargetPlan {
-                stdout: output.stdout,
-                diagnostics,
-                stages: Vec::new(),
-            });
-        }
-        if assembler {
-            assembler_plan(&output)?;
+        if kind == super::CCompilerKind::Gcc && !assembler {
+            return gcc_cpu_plan(output);
         }
         let (link, mut stages) = super::super::driver_plan::dry_commands(&output.stderr).ok()?;
-        if link.is_some()
-            || (!assembler
-                && stages
-                    .first()
-                    .is_none_or(|(_, args)| args.first().is_none_or(|arg| arg != "-cc1")))
+        if link.is_some() {
+            return None;
+        }
+        if assembler {
+            let [(program, arguments)] = stages.as_slice() else {
+                return None;
+            };
+            let name = program.file_name()?.to_str()?;
+            if !(name == "as"
+                || name.ends_with("-as")
+                || arguments.first().is_some_and(|arg| arg == "-cc1as"))
+            {
+                return None;
+            }
+        } else if stages
+            .first()
+            .is_none_or(|(_, args)| args.first().is_none_or(|arg| arg != "-cc1"))
         {
             return None;
         }
@@ -659,17 +651,9 @@ mod target {
                 );
             }
         }
-        let diagnostics = super::super::driver_transcript::records(&output.stderr)
-            .collect::<Result<Vec<_>, _>>()
-            .ok()?
-            .into_iter()
-            .filter(|record| record.kind != super::super::driver_transcript::RecordKind::Stage)
-            .map(|record| record.bytes.to_vec())
-            .collect();
         Some(TargetPlan {
-            stdout: output.stdout,
-            diagnostics,
             stages,
+            search: super::super::driver_transcript::collect_environment(&output.stderr).ok()?,
         })
     }
 
@@ -732,13 +716,13 @@ mod target {
             )
             .await
             .ok()?;
-            target_plan(output, &arguments, self.kind, !self.source)
+            target_plan(&output, &arguments, self.kind, !self.source)
         }
     }
 
     /// Reduce direct target option families only when the compiler selects
-    /// identical effective stages and emits the same driver diagnostics. For
-    /// assembly this is the post-preprocessing worker command; for Clang
+    /// identical effective stages. For assembly this is the post-preprocessing
+    /// worker command; for Clang
     /// source compilation also prove equivalence of the caller preprocessor.
     pub(in crate::compiler) async fn normalize_driver_target<T: CommandCreatorSync>(
         creator: &T,
@@ -1124,10 +1108,10 @@ mod target {
             Some(vec![stage])
         }
 
-        async fn gcc_syntax(&self, args: &ParsedArguments) -> Option<std::process::Output> {
+        async fn validate_gcc(&self) -> Option<Vec<u8>> {
             // Validate through the driver as it can reject options that
             // never reach cc1, including target-specific driver settings.
-            let mut syntax = self.command(args)?;
+            let mut syntax = self.command(self.original)?;
             let action = syntax.iter_mut().find(|arg| *arg == "-c")?;
             *action = "-fsyntax-only".into();
             let output = run_query(
@@ -1141,21 +1125,7 @@ mod target {
             )
             .await
             .ok()?;
-            (output.status.success() && output.stdout.is_empty()).then_some(output)
-        }
-
-        async fn validate_gcc(&self) -> Option<Vec<u8>> {
-            let (original, candidate) = tokio::join!(
-                self.gcc_syntax(self.original),
-                self.gcc_syntax(self.candidate),
-            );
-            let (original, candidate) = (original?, candidate?);
-            // The independently proven codegen/assembler identity is above.
-            // Here the *delivery contract* must also agree: GCC driver
-            // warnings (e.g. missing STAGING_DIR in OpenWrt) are already
-            // returned by the shared worker action. Do not duplicate them
-            // or silently substitute different request-specific diagnostics.
-            (original.stderr == candidate.stderr).then(Vec::new)
+            output.status.success().then_some(Vec::new())
         }
 
         /// The actual frontend validates the request's options and warning
@@ -1204,7 +1174,7 @@ mod target {
             )
             .await
             .ok()?;
-            (output.status.success() && output.stdout.is_empty()).then_some(output.stderr)
+            output.status.success().then_some(output.stderr)
         }
     }
 
@@ -1252,8 +1222,8 @@ mod target {
         (!removed.is_empty()).then(|| without(&removed))
     }
 
-    fn gcc_cpu_plan(output: std::process::Output) -> Option<TargetPlan> {
-        if !output.status.success() || !output.stdout.is_empty() {
+    fn gcc_cpu_plan(output: &std::process::Output) -> Option<TargetPlan> {
+        if !output.status.success() {
             return None;
         }
         let (None, stages) = super::super::driver_plan::dry_commands(&output.stderr).ok()? else {
@@ -1274,19 +1244,9 @@ mod target {
             })
             .flat_map(|argument| argument.tokens)
             .collect();
-        // Keep driver-level diagnostics and the actual tool search results.
-        // COLLECT_GCC_OPTIONS is just the textual description of the query.
-        let diagnostics = super::super::driver_transcript::records(&output.stderr)
-            .collect::<Result<Vec<_>, _>>()
-            .ok()?
-            .into_iter()
-            .filter(|record| record.kind == super::super::driver_transcript::RecordKind::Other)
-            .map(|record| record.bytes.to_vec())
-            .collect();
         Some(TargetPlan {
-            stdout: output.stdout,
             stages,
-            diagnostics,
+            search: super::super::driver_transcript::collect_environment(&output.stderr).ok()?,
         })
     }
 
@@ -1395,8 +1355,8 @@ mod target {
     /// Compare compiler-observed state rather than a hard-coded architecture
     /// name. An explicit selector can suppress a driver-injected default
     /// (e.g. -mtune=generic) while leaving the actual target state unchanged.
-    /// Require equivalent frontend options, macros, selected stages, and
-    /// diagnostics before executing and hashing the reduced invocation.
+    /// Require equivalent frontend options, macros and selected stages
+    /// before executing and hashing the reduced invocation.
     pub(in crate::compiler) async fn normalize_gcc_cpu<T: CommandCreatorSync>(
         creator: &T,
         executable: &Path,
@@ -1443,7 +1403,7 @@ mod target {
                 let Some(table) = query.table(&common).await else {
                     return false;
                 };
-                if table.stdout != original.stdout || table.stderr != original.stderr {
+                if table.stdout != original.stdout {
                     return false;
                 }
                 // Compare built-in preprocessor state and the actual selected
@@ -1459,9 +1419,7 @@ mod target {
                 else {
                     return false;
                 };
-                macros.stdout == candidate_macros.stdout
-                    && macros.stderr == candidate_macros.stderr
-                    && *plan == candidate_plan
+                macros.stdout == candidate_macros.stdout && *plan == candidate_plan
             }
         };
         if let Some(reduced) = reduce_target_groups(&groups, families, matches).await {

@@ -138,7 +138,10 @@ mod package;
 mod placement_class;
 pub use owner_ranking::ranked_worker_routes;
 pub mod provenance;
-pub use installation::{InstallationManifest, InstallationRecipe, InstalledComponent};
+pub use installation::{
+    COMPILER_METADATA_PATH, CompilerDescriptors, CompilerDriver, CudaHost, InstallationManifest,
+    InstallationRecipe, InstalledComponent, read_compiler_descriptors, write_compiler_descriptors,
+};
 pub use package::{
     ArchiveLength, OriginRouteCosts, PackageArchive, PackageCatalog, PackageCompression,
     PackageDeliveryLimits, PackageIdentity, PackageOffer, PackageOrigin, PackageReceipt,
@@ -158,7 +161,7 @@ pub use recipe::{PreparedComposition, PreparedNamespace, PreparedPathLookup};
 pub use recipe::{TreeLayer, TreeLayerKind, TreeRecipe};
 pub use spec::{
     AddressSpaceLayout, BuildPath, CommandInput, CommandSpec, CompilerResultIdentity,
-    ExecutionRoot, ExecutionSpec, OutputSpec, SourceDriver,
+    ExecutionRoot, ExecutionSpec, OutputSpec,
 };
 mod tree;
 pub mod wire;
@@ -286,8 +289,29 @@ mod tree_fs;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 pub use tree_fs::{MaterializationStats, MaterializedTree, TreeStaging, materialize_tree};
 
+#[cfg(any(
+    all(unix, feature = "store"),
+    all(
+        target_os = "linux",
+        any(feature = "mapping", feature = "normalized-discovery")
+    )
+))]
+mod metadata_clock;
+#[cfg(any(
+    all(unix, feature = "store"),
+    all(
+        target_os = "linux",
+        any(feature = "mapping", feature = "normalized-discovery")
+    )
+))]
+pub use metadata_clock::MetadataClock;
 #[cfg(any(target_os = "linux", all(unix, feature = "store")))]
 mod file_version;
+#[cfg(all(
+    target_os = "linux",
+    any(feature = "mapping", feature = "normalized-discovery")
+))]
+pub use file_version::FileObservation;
 #[cfg(any(target_os = "linux", all(unix, feature = "store")))]
 pub use file_version::FileVersion;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
@@ -296,7 +320,7 @@ mod mapped;
 mod source;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 pub use mapped::{
-    DescriptorDigestProvider, DescriptorMemo, DescriptorMiss, FileDigestEvidence,
+    DescriptorDigestProvider, DescriptorMemo, DescriptorMiss, DiscoveryFileIdentity,
     InstallationCatalog, InstallationReport, InstalledTreeRecord, InvocationDigests,
     MappedMetadata, MappedTree, OpenedBlob, PinnedInput, PreparedScriptResult, PreparedTree,
     ReferenceBlobProvider, ReferenceReplacement, ReferenceResolver, SourceDigestCache,

@@ -861,6 +861,7 @@ async fn get_compiler_outputs<T>(
     arguments: Vec<OsString>,
     cwd: &Path,
     env_vars: &[(OsString, OsString)],
+    identity: Option<ContentId>,
 ) -> Result<Vec<String>>
 where
     T: Clone + CommandCreatorSync,
@@ -874,20 +875,21 @@ where
         environment: env_vars,
         pool: &tokio::runtime::Handle::current(),
     }
-    .run_rust(creator, &arguments, stdin, Reuse::CaptureOnly)
+    .source_fact(creator, &arguments, stdin, identity, |stdout| {
+        let output = std::str::from_utf8(stdout).context("Error parsing rustc output")?;
+        Ok(output.lines().map(str::to_owned).collect::<Vec<_>>())
+    })
     .await?;
-
-    let outstr = String::from_utf8(outputs.stdout).context("Error parsing rustc output")?;
     if log_enabled!(Trace) {
         trace!(
-            "get_compiler_outputs in {}: {outstr:?}",
+            "get_compiler_outputs in {}: {outputs:?}",
             fmt_duration_as_secs(&start.elapsed())
         );
     }
-    Ok(outstr.lines().map(std::borrow::ToOwned::to_owned).collect())
+    Ok(outputs)
 }
 
-const STATIC_ARCHIVE_PROBE_SUFFIX: &str = "-sccache_native_archive_probe";
+const STATIC_ARCHIVE_PROBE_NAME: &str = "sccache_native_archive_probe";
 
 #[derive(Debug)]
 struct StaticArchiveNaming {
@@ -975,6 +977,7 @@ impl ParsedArguments {
         cwd: &Path,
         env: &[(OsString, OsString)],
         requests: &[ArchiveRequest],
+        builtin_identity: Option<ContentId>,
     ) -> Result<Vec<Option<SelectedArchive>>> {
         if requests.is_empty() {
             return Ok(Vec::new());
@@ -985,34 +988,26 @@ impl ParsedArguments {
             "--print".into(),
             "target-libdir".into(),
             "--crate-name".into(),
-            self.crate_name.clone().into(),
-            format!("-Cextra-filename={STATIC_ARCHIVE_PROBE_SUFFIX}").into(),
+            STATIC_ARCHIVE_PROBE_NAME.into(),
             "--crate-type".into(),
             "staticlib".into(),
             "-".into(),
         ];
-        arguments.extend(
-            self.arguments
-                .iter()
-                .filter(|argument| match argument.get_data() {
-                    Some(Target(_) | Sysroot(_)) => true,
-                    Some(Unstable(ArgAssignment { key: opt, .. })) => {
-                        option_is(opt, "unstable-options")
-                    }
-                    _ => false,
-                })
-                .flat_map(|argument| argument.iter_os_strings()),
-        );
+        arguments.extend(target_fact_arguments(&self.arguments, cwd));
+        if self.arguments.iter().any(|argument| {
+            matches!(argument.get_data(), Some(Unstable(ArgAssignment { key: opt, .. })) if option_is(opt, "unstable-options"))
+        }) {
+            arguments.push("-Zunstable-options".into());
+        }
         let output = CompilerQuery {
             executable,
             cwd,
             environment: env,
             pool: &tokio::runtime::Handle::current(),
         }
-        .run_rust(creator, &arguments, Some(&[]), Reuse::Verified)
+        .target_fact(creator, &arguments, Some(&[]), builtin_identity)
         .await?;
-        let probe_name = format!("{}{STATIC_ARCHIVE_PROBE_SUFFIX}", self.crate_name);
-        let naming = StaticArchiveNaming::parse(&output.stdout, &probe_name)?;
+        let naming = StaticArchiveNaming::parse(&output.stdout, STATIC_ARCHIVE_PROBE_NAME)?;
         Ok(requests
             .iter()
             .map(|request| {
@@ -1337,6 +1332,120 @@ fn native_unstable_permission<'a>(
         Some(names) => NativeLinkPolicy::Named(names),
         None => NativeLinkPolicy::Whole,
     }
+}
+
+/// The same ordered compiler closure already used by the compilation key.
+fn compiler_query_identity(digests: &[ContentId]) -> ContentId {
+    let mut hash = blake3::Hasher::new_derive_key("sccache rust CPU query compiler v1");
+    for digest in digests {
+        hash.update(digest.as_bytes());
+    }
+    ContentId(*hash.finalize().as_bytes())
+}
+
+/// Root-parser queries consume the root input and selected target, not the
+/// expanded module graph. Physical locations are used only to read those
+/// inputs; the original query arguments and content identities select the fact.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+fn root_metadata_paths(
+    arguments: &[Argument<ArgData>],
+    stdin: Option<&[u8]>,
+    cwd: &Path,
+    target_spec: Option<&Path>,
+) -> Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    if stdin.is_none() {
+        let source = arguments
+            .iter()
+            .find_map(|argument| match argument {
+                Argument::Raw(path) if path != "--" => Some(cwd.join(path)),
+                _ => None,
+            })
+            .context("missing Rust root input")?;
+        paths.push(source);
+    }
+    paths.extend(target_spec.map(Path::to_owned));
+    Ok(paths)
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+fn root_metadata_identity(
+    compiler: ContentId,
+    digests: &[ContentId],
+    stdin: Option<&[u8]>,
+) -> Result<ContentId> {
+    Ok(ContentId(sccache_binary_codec::encoding().digest(
+        b"rust-root-metadata-inputs-v1",
+        &(compiler, digests, stdin.map(ContentId::of)),
+    )?))
+}
+
+/// Keep compiler and loader inputs, not per-crate Cargo metadata or
+/// orchestration, in the identity of synthetic host CPU queries.
+fn cpu_query_environment(env: &[(OsString, OsString)]) -> Vec<(OsString, OsString)> {
+    env.iter()
+        .filter(|(name, _)| {
+            !compiler_control_environment(name)
+                && !name.starts_with("CARGO_")
+                && !matches!(
+                    name.to_str(),
+                    Some(
+                        "OUT_DIR"
+                            | "NUM_JOBS"
+                            | "OPT_LEVEL"
+                            | "PROFILE"
+                            | "DEBUG"
+                            | "HOST"
+                            | "TARGET"
+                    )
+                )
+        })
+        .cloned()
+        .collect()
+}
+
+/// Target facts use only the last effective target and sysroot, with path
+/// operands anchored before a query can be reused across directories.
+fn target_fact_arguments(arguments: &[Argument<ArgData>], cwd: &Path) -> Vec<OsString> {
+    let target = arguments.iter().rev().find_map(|arg| match arg.get_data() {
+        Some(Target(ArgTarget::Name(target))) => Some(OsString::from(target)),
+        Some(Target(ArgTarget::Path(path))) => Some(cwd.join(path).into_os_string()),
+        _ => None,
+    });
+    let sysroot = arguments.iter().rev().find_map(|arg| match arg.get_data() {
+        Some(Sysroot(path)) => Some(cwd.join(path).into_os_string()),
+        _ => None,
+    });
+    [("--target", target), ("--sysroot", sysroot)]
+        .into_iter()
+        .filter_map(|(flag, value)| Some([OsString::from(flag), value?]))
+        .flatten()
+        .collect()
+}
+
+/// Target facts do not observe Cargo metadata, caller source or arbitrary
+/// project-defined environment. Preserve the loader and custom-target context.
+fn synthetic_query_environment(
+    env: &[(OsString, OsString)],
+    custom: bool,
+) -> Vec<(OsString, OsString)> {
+    let mut result = env
+        .iter()
+        .filter(|(name, _)| {
+            name.starts_with("LD_")
+                || matches!(
+                    name.to_str(),
+                    Some(
+                        "PATH" | "DYLD_LIBRARY_PATH" | "DYLD_FALLBACK_LIBRARY_PATH" | "CLIPPY_ARGS"
+                    )
+                )
+                || (custom && name == "RUST_TARGET_PATH")
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    // This is private compiler introspection, not the caller's compilation.
+    result.push(("RUSTC_BOOTSTRAP".into(), "1".into()));
+    result
 }
 
 /// Internal compiler introspection may use unstable print-only options.
@@ -2153,21 +2262,136 @@ impl CompilerQuery<'_> {
             .await
     }
 
+    /// Reuse a parsed source-dependent fact, not the raw compiler output.
+    /// Key the original arguments before creating any private response file.
+    async fn source_fact<T, V>(
+        &self,
+        creator: &T,
+        arguments: &[OsString],
+        stdin: Option<&[u8]>,
+        identity: Option<ContentId>,
+        decode: impl FnOnce(&[u8]) -> Result<V> + Send + 'static,
+    ) -> Result<V>
+    where
+        T: CommandCreatorSync,
+        V: Serialize + serde::de::DeserializeOwned + Send + 'static,
+    {
+        #[cfg(all(
+            feature = "dist-client",
+            target_os = "linux",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        if let Some(identity) = identity
+            && let Some(memo) = super::preparation::probe_memo()
+        {
+            let key = sccache_binary_codec::encoding().digest(
+                b"rust-source-fact-v1",
+                &(
+                    identity,
+                    self.executable,
+                    super::invocation_argv0(self.executable.as_os_str()),
+                    self.environment,
+                    arguments,
+                ),
+            )?;
+            let executable = self.executable.to_owned();
+            let cwd = self.cwd.to_owned();
+            let environment = self.environment.to_vec();
+            let arguments = arguments.to_vec();
+            let stdin = stdin.map(<[u8]>::to_vec);
+            return super::preparation::blocking(self.pool, move || {
+                memo.memo_value(key, || {
+                    let prepared = super::rust_response::prepare(&executable, &arguments)?;
+                    let output = crate::util::successful_output(super::compiler_query::run_sync(
+                        &executable,
+                        &cwd,
+                        environment,
+                        prepared.args.to_vec(),
+                        stdin,
+                        Reuse::CaptureOnly,
+                    )?)?;
+                    decode(&output.stdout)
+                })
+            })
+            .await?;
+        }
+        let _ = identity;
+        let output = self
+            .run_rust(creator, arguments, stdin, Reuse::CaptureOnly)
+            .await?;
+        decode(&output.stdout)
+    }
+
+    async fn crate_name<T: CommandCreatorSync>(
+        &self,
+        creator: &T,
+        arguments: &[Argument<ArgData>],
+        stdin: Option<&[u8]>,
+        identity: Option<ContentId>,
+    ) -> Result<String> {
+        let mut arguments = arguments
+            .iter()
+            .flat_map(Argument::iter_os_strings)
+            .collect::<Vec<_>>();
+        let position = arguments
+            .iter()
+            .position(|arg| arg == "--")
+            .unwrap_or(arguments.len());
+        arguments.insert(position, "--print=crate-name".into());
+        self.source_fact(creator, &arguments, stdin, identity, |stdout| {
+            let name = std::str::from_utf8(stdout)?.trim();
+            anyhow::ensure!(!name.is_empty(), "rustc did not report a crate name");
+            Ok(name.to_owned())
+        })
+        .await
+    }
+
+    pub(super) async fn target_fact<T: CommandCreatorSync>(
+        &self,
+        creator: &T,
+        arguments: &[OsString],
+        stdin: Option<&[u8]>,
+        builtin_identity: Option<ContentId>,
+    ) -> Result<process::Output> {
+        let environment = synthetic_query_environment(self.environment, builtin_identity.is_none());
+        let query = CompilerQuery {
+            environment: &environment,
+            ..*self
+        };
+        query
+            .run_rust(
+                creator,
+                arguments,
+                stdin,
+                builtin_identity.map_or(Reuse::Verified, Reuse::Immutable),
+            )
+            .await
+    }
+
     async fn profile<T: CommandCreatorSync>(
         &self,
         creator: T,
         cpu: Option<&str>,
+        identity: ContentId,
     ) -> Result<String> {
-        parse_native_profile(&self.query(creator, cpu, CpuQueryKind::Profile).await?)
+        parse_native_profile(
+            &self
+                .query(creator, cpu, identity, CpuQueryKind::Profile)
+                .await?,
+        )
     }
 
     async fn features<T: CommandCreatorSync>(
         &self,
         creator: T,
         cpu: Option<&str>,
+        identity: ContentId,
     ) -> Result<BTreeSet<String>> {
         Ok(parse_cfg_target_features(
-            &self.query(creator, cpu, CpuQueryKind::Features).await?,
+            &self
+                .query(creator, cpu, identity, CpuQueryKind::Features)
+                .await?,
         ))
     }
 
@@ -2175,6 +2399,7 @@ impl CompilerQuery<'_> {
         &self,
         creator: T,
         cpu: Option<&str>,
+        identity: ContentId,
         kind: CpuQueryKind,
     ) -> Result<String> {
         let (arguments, source): (&[&str], Option<&[u8]>) = match kind {
@@ -2202,11 +2427,9 @@ impl CompilerQuery<'_> {
                 &creator,
                 arguments,
                 source.map(<[u8]>::to_vec),
-                if cpu == Some("native") {
-                    Reuse::CaptureOnly
-                } else {
-                    Reuse::Verified
-                },
+                // The caller's CPU capabilities are stable for the lifetime
+                // of the host-local daemon memo, including native queries.
+                Reuse::Immutable(identity),
             )
             .await?;
         String::from_utf8(output.stdout).context("Rust CPU probe output was not UTF-8")
@@ -2264,6 +2487,31 @@ fn native_rust_compiler_files(
 }
 
 impl Rust {
+    #[cfg(all(
+        feature = "dist-client",
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(super) fn from_installation(
+        executable: PathBuf,
+        sysroot: PathBuf,
+        version: String,
+    ) -> Result<Self> {
+        let host = version
+            .lines()
+            .find_map(|line| line.strip_prefix("host: "))
+            .context("managed compiler metadata has no host triple")?
+            .to_owned();
+        Ok(Self {
+            executable,
+            host,
+            version,
+            sysroot,
+            compiler_shlibs_digests: Vec::new(),
+        })
+    }
+
     /// Construct a resolved Rust compiler. Native results resolve their actual
     /// loaded compiler libraries per invocation; other discovery uses its
     /// installed toolchain inventory.
@@ -3509,68 +3757,56 @@ where
             "missing or unexpected captured Rust stdin"
         );
         let env_vars = effective_environment(env_vars);
-        if self.parsed_args.crate_name.is_empty() {
-            let mut arguments = self
-                .parsed_args
-                .arguments
-                .iter()
-                .flat_map(Argument::iter_os_strings)
-                .collect::<Vec<_>>();
-            arguments.push("--print=crate-name".into());
-            let name = CompilerQuery {
-                executable: &self.executable,
-                cwd: &cwd,
-                environment: &env_vars,
-                pool,
-            }
-            .run_rust(
-                creator,
-                &arguments,
-                self.stdin.as_deref(),
-                Reuse::CaptureOnly,
-            )
-            .await?;
-            std::str::from_utf8(&name.stdout)?
-                .trim()
-                .clone_into(&mut self.parsed_args.crate_name);
-            anyhow::ensure!(
-                !self.parsed_args.crate_name.is_empty(),
-                "rustc did not report a crate name"
-            );
-        }
-        trace!("[{}]: generate_hash_key", self.parsed_args.crate_name);
-
         #[cfg(all(
             feature = "dist-client",
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        let compiler_shlibs_digests: Cow<'_, [ContentId]> = if let Some(native) = &native {
-            let executable = self.executable.clone();
-            let sysroot = self.sysroot.clone();
-            let directory = cwd.clone();
-            let environment = compiler_execution_environment(
-                &env_vars,
-                &HashSet::new(),
-                &self.parsed_args.crate_name,
-                is_clippy_driver(&executable),
-            );
-            let files = {
-                use crate::server::activity::{IntervalKind, TraceInterval};
-                let _interval = TraceInterval::new(IntervalKind::RustCompilerClosure);
-                super::preparation::blocking(pool, move || {
-                    native_rust_compiler_files(&executable, &sysroot, &directory, &environment)
-                })
-                .await??
+        let managed_generation = native
+            .map(|preparation| preparation.managed_compiler(&self.executable))
+            .transpose()?
+            .flatten();
+        #[cfg(all(
+            feature = "dist-client",
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        let compiler_shlibs_digests: Cow<'_, [ContentId]> =
+            if let Some(generation) = managed_generation {
+                let environment = native
+                    .context("managed Rust environment")?
+                    .managed_environment()?
+                    .context("managed Rust environment")?;
+                let compiler = environment
+                    .compiler(&self.executable)?
+                    .context("managed Rust compiler")?;
+                Cow::Owned(vec![generation, compiler.digest])
+            } else if let Some(native) = &native {
+                let executable = self.executable.clone();
+                let sysroot = self.sysroot.clone();
+                let directory = cwd.clone();
+                let environment = compiler_execution_environment(
+                    &env_vars,
+                    &HashSet::new(),
+                    &self.parsed_args.crate_name,
+                    is_clippy_driver(&executable),
+                );
+                let files = {
+                    use crate::server::activity::{IntervalKind, TraceInterval};
+                    let _interval = TraceInterval::new(IntervalKind::RustCompilerClosure);
+                    super::preparation::blocking(pool, move || {
+                        native_rust_compiler_files(&executable, &sysroot, &directory, &environment)
+                    })
+                    .await??
+                };
+                let digests = native
+                    .hash_compiler_inputs(&files, &self.sysroot, pool)
+                    .await?;
+                crate::server::activity::compiler_libraries(&files, &digests);
+                Cow::Owned(digests)
+            } else {
+                Cow::Borrowed(self.compiler_shlibs_digests.as_slice())
             };
-            let digests = native
-                .hash_compiler_inputs(&files, &self.sysroot, pool)
-                .await?;
-            crate::server::activity::compiler_libraries(&files, &digests);
-            Cow::Owned(digests)
-        } else {
-            Cow::Borrowed(self.compiler_shlibs_digests.as_slice())
-        };
         #[cfg(not(all(
             feature = "dist-client",
             target_os = "linux",
@@ -3619,6 +3855,7 @@ where
                 });
         let target = compilation_target(&effective_arguments, &self.host, &cwd)?;
         crate::server::activity::compiler_details(&self.version, &self.host, &target);
+        let compiler_identity = compiler_query_identity(&compiler_shlibs_digests);
         let named_target = if explicit_target.is_none() && target != self.host {
             let unstable_options = effective_arguments.iter().any(|arg| {
                 matches!(arg.get_data(), Some(Unstable(ArgAssignment { key: opt, .. })) if opt == "unstable-options")
@@ -3631,6 +3868,7 @@ where
                     environment: &env_vars,
                     pool,
                 },
+                compiler_identity,
                 target: &target,
                 sysroot: explicit_sysroot.as_deref(),
                 crate_name: &self.parsed_args.crate_name,
@@ -3644,6 +3882,46 @@ where
         let target_spec = explicit_target
             .as_ref()
             .or_else(|| named_target.as_ref().map(|spec| &spec.path));
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let root_identity = if let Some(native) = native
+            && (self.parsed_args.crate_name.is_empty()
+                || (self.parsed_args.link_mode != RustLinkMode::None
+                    && crate_types::requires_root(&effective_arguments)))
+        {
+            let paths = root_metadata_paths(
+                &effective_arguments,
+                self.stdin.as_deref(),
+                &cwd,
+                target_spec.map(PathBuf::as_path),
+            )?;
+            let digests = native.hash_files(&paths, pool).await?;
+            Some(root_metadata_identity(
+                compiler_identity,
+                &digests,
+                self.stdin.as_deref(),
+            )?)
+        } else {
+            None
+        };
+        #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+        let root_identity = None;
+        if self.parsed_args.crate_name.is_empty() {
+            self.parsed_args.crate_name = CompilerQuery {
+                executable: &self.executable,
+                cwd: &cwd,
+                environment: &env_vars,
+                pool,
+            }
+            .crate_name(
+                creator,
+                &self.parsed_args.arguments,
+                self.stdin.as_deref(),
+                root_identity,
+            )
+            .await?;
+        }
+        trace!("[{}]: generate_hash_key", self.parsed_args.crate_name);
+
         let target_key = if explicit_target.is_some() {
             Some(OsString::from(format!("{target}.json")))
         } else if target != self.host {
@@ -3689,10 +3967,14 @@ where
             }
         };
 
+        // Synthetic CPU queries do not compile caller source or execute its
+        // macros. Cargo package metadata and orchestration are not inputs.
+        let cpu_identity = compiler_identity;
+        let cpu_environment = cpu_query_environment(&env_vars);
         let cpu_queries = CompilerQuery {
             executable: &self.executable,
             cwd: &cwd,
-            environment: &env_vars,
+            environment: &cpu_environment,
             pool,
         };
         let resolved_native_profile = if native_requested {
@@ -3700,7 +3982,7 @@ where
                 profile.clone()
             } else {
                 match cpu_queries
-                    .profile((*creator).clone(), Some("native"))
+                    .profile((*creator).clone(), Some("native"), cpu_identity)
                     .await
                 {
                     Ok(profile) => profile,
@@ -3733,15 +4015,17 @@ where
             {
                 if native_target {
                     let native_features = cpu_queries
-                        .features((*creator).clone(), Some("native"))
+                        .features((*creator).clone(), Some("native"), cpu_identity)
                         .await;
-                    let baseline_profile = cpu_queries.profile((*creator).clone(), None).await;
+                    let baseline_profile = cpu_queries
+                        .profile((*creator).clone(), None, cpu_identity)
+                        .await;
                     match (native_features, baseline_profile) {
                         (Ok(native_features), Ok(baseline_profile)) => {
                             if let Some((baseline_cpu, _)) = native_profile_parts(&baseline_profile)
                             {
                                 match cpu_queries
-                                    .features((*creator).clone(), Some(baseline_cpu))
+                                    .features((*creator).clone(), Some(baseline_cpu), cpu_identity)
                                     .await
                                 {
                                     Ok(baseline_features) => {
@@ -3805,6 +4089,13 @@ where
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let native_backend = false;
         let native_discovery = native_backend && eligibility.is_ready();
+        if native_discovery {
+            effective_arguments.retain(|argument| {
+                !matches!(argument.get_data(), Some(Unstable(option))
+                    if option_is(&option.key, "ignore-directory-in-diagnostics-source-blocks"))
+            });
+        }
+
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let external_linkers =
             if native_discovery && self.parsed_args.link_mode != RustLinkMode::None {
@@ -3821,6 +4112,8 @@ where
                         environment: &query_env,
                         pool,
                     },
+                    (target_spec.is_none()).then_some(compiler_identity),
+                    root_identity,
                 )
                 .await?;
                 self.parsed_args.crate_types = types.archives();
@@ -3888,6 +4181,14 @@ where
         if native_discovery && let Some(paths) = canonical_paths.as_mut() {
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             paths.register_compiler_alias(&self.executable);
+            #[cfg(all(
+                feature = "dist-client",
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            if managed_generation.is_some() {
+                paths.preserve_toolchain_placement();
+            }
             if native_coverage_enabled(&effective_arguments) {
                 paths.preserve_coverage_source_roots();
             } else {
@@ -4378,41 +4679,56 @@ where
         // Reuse the initial link-aware dep-info targets when available. Other
         // output contracts still require their own compiler query in the original
         // namespace, before selecting a canonical input layout.
-        let outputs = async {
-            if link_names.is_some() {
-                return Ok(None);
-            }
-            if self.parsed_args.exact_outputs {
-                let query_env = compiler_query_environment(&env_vars, unstable_options);
-                return outputs::discover(
-                    &self.parsed_args,
-                    self.stdin.as_deref(),
+        let discover_outputs = |identity: Option<[u8; 32]>| {
+            let parsed = &self.parsed_args;
+            let stdin = self.stdin.as_deref();
+            let executable = &self.executable;
+            let cwd = &cwd;
+            let env_vars = &env_vars;
+            let arguments = &prepass_os_string_arguments;
+            async move {
+                if link_names.is_some() {
+                    return Ok(None);
+                }
+                if parsed.exact_outputs {
+                    let query_env = compiler_query_environment(env_vars, unstable_options);
+                    return outputs::discover(
+                        parsed, stdin, creator, executable, cwd, &query_env, identity,
+                    )
+                    .await
+                    .map(Some);
+                }
+                if let Some(metadata) = &parsed.metadata_only_output {
+                    return Ok(Some(vec![metadata.clone()]));
+                }
+                let arguments = arguments
+                    .iter()
+                    .flat_map(|(arg, val)| iter::once(arg).chain(val.as_ref()))
+                    .cloned()
+                    .collect();
+                get_compiler_outputs(
+                    stdin,
                     creator,
-                    &self.executable,
-                    &cwd,
-                    &query_env,
+                    executable,
+                    arguments,
+                    cwd,
+                    env_vars,
+                    identity.map(ContentId),
                 )
                 .await
-                .map(Some);
+                .map(Some)
             }
-            if let Some(metadata) = &self.parsed_args.metadata_only_output {
-                return Ok(Some(vec![metadata.clone()]));
+        };
+
+        // Foreign actions already have a source dependency pass. Reuse its
+        // actual content identities instead of independently witnessing a
+        // second output-discovery query on every hit.
+        let outputs = async {
+            if native_discovery {
+                Ok(None)
+            } else {
+                discover_outputs(None).await
             }
-            let arguments = prepass_os_string_arguments
-                .iter()
-                .flat_map(|(arg, val)| iter::once(arg).chain(val.as_ref()))
-                .cloned()
-                .collect();
-            get_compiler_outputs(
-                self.stdin.as_deref(),
-                creator,
-                &self.executable,
-                arguments,
-                &cwd,
-                &env_vars,
-            )
-            .await
-            .map(Some)
         };
 
         // Perform all hashing operations on the files.
@@ -4440,6 +4756,38 @@ where
             target_json_hash,
             outputs
         )?;
+        let outputs = if native_discovery
+            && linked_outputs.is_none()
+            && link_names.is_none()
+            && (self.parsed_args.exact_outputs || self.parsed_args.metadata_only_output.is_none())
+        {
+            // Include the complete discovered source/extern/target closure
+            // and the original effective invocation. Output paths are the
+            // caller's real destinations, never the temporary query roots.
+            let identity = sccache_binary_codec::encoding().digest(
+                b"sccache rust output contract v1",
+                &(
+                    compiler_identity,
+                    &cwd,
+                    &prepass_os_string_arguments,
+                    self.parsed_args
+                        .arguments
+                        .iter()
+                        .flat_map(Argument::iter_os_strings)
+                        .collect::<Vec<_>>(),
+                    &env_vars,
+                    self.stdin.as_deref().map(ContentId::of),
+                    (&source_files, &source_hashes),
+                    (&abs_externs, &extern_hashes),
+                    (&target_json_files, &target_json_hash),
+                ),
+            )?;
+            discover_outputs(Some(identity)).await?
+        } else if native_discovery && linked_outputs.is_none() {
+            discover_outputs(None).await?
+        } else {
+            outputs
+        };
         let mut outputs = linked_outputs
             .or(outputs)
             .context("missing rustc output names")?;
@@ -4466,6 +4814,7 @@ where
                 &cwd,
                 &env_vars,
                 &archive_requests,
+                (target_spec.is_none()).then_some(compiler_identity),
             )
             .await?;
         let archive_inputs = selected_staticlibs
@@ -6709,7 +7058,6 @@ impl RustRuntimeSearch {
         sysroot: &Path,
         canonical: bool,
         opaque: bool,
-        source_driver: Option<&Path>,
     ) -> Result<()> {
         use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
@@ -6721,7 +7069,6 @@ impl RustRuntimeSearch {
         let executables = std::iter::once(rustc)
             .chain(std::iter::once(self.executable.clone()))
             .chain(cargo)
-            .chain(source_driver.map(Path::to_owned))
             .collect::<Vec<_>>();
         if opaque || self.preserve_libraries {
             for executable in executables {
@@ -6958,7 +7305,7 @@ fn test_native_toolchain_contains_only_required_installed_targets() -> Result<()
     fs::copy("/bin/true", bin.join("sccache-clippy-driver"))?;
     fs::copy("/bin/true", bin.join("unrelated-tool"))?;
     let tree = fixture_rust_toolchain(&sysroot, host, target, bin.join("sccache-clippy-driver"))
-        .package_builder(RustToolchainScope::Compiler, None)?
+        .package_builder(RustToolchainScope::Compiler)?
         .into_native_toolchain()?
         .mapping
         .prepare()?;
@@ -6994,69 +7341,38 @@ fn test_native_toolchain_contains_only_required_installed_targets() -> Result<()
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 impl RustToolchainPackager {
-    /// Select only the installed companion of the exact stock compiler.
-    /// Both capability and version are queried through the managed native
-    /// probe path; no local codegen is performed.
-    pub(super) fn source_driver(
+    pub(super) fn managed_executable(&self) -> &Path {
+        &self.runtime.executable
+    }
+
+    pub(super) fn managed_covers_inputs(
         &self,
-        command: &crate::build_runtime::CommandSpec,
-    ) -> Result<Option<PathBuf>> {
-        if command
-            .arguments
-            .first()
-            .is_none_or(|arg| arg != crate::build_runtime::RUST_INCREMENTAL_ARGUMENT.as_bytes())
-        {
-            return Ok(None);
+        environment: &crate::server::shared::installations::ManagedEnvironment,
+    ) -> Result<bool> {
+        use std::os::unix::ffi::OsStrExt;
+        let tree = environment.tree()?;
+        for dependency in self.dlltool_files.iter().chain(&self.declared_inputs) {
+            let Ok(path) = dependency.strip_prefix("/") else {
+                return Ok(false);
+            };
+            if !tree
+                .manifest()
+                .entries
+                .contains_key(path.as_os_str().as_bytes())
+                && environment.file(dependency)?.is_none()
+            {
+                return Ok(false);
+            }
         }
-        let stock = self.sysroot.join(BINS_DIR).join("rustc");
-        if self.runtime.executable.canonicalize()? != stock.canonicalize()? {
-            return Ok(None);
-        }
-        let companion = stock.with_file_name("sccache-rustc-provenance");
-        match fs::symlink_metadata(&companion) {
-            Ok(metadata) if metadata.is_file() => {}
-            Ok(_) => bail!("Rust provenance companion is not a regular file"),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
-        }
-        let query = |path: &Path, argument: &str| -> Result<Vec<u8>> {
-            let output = super::compiler_query::run_sync(
-                path,
-                &self.runtime.cwd,
-                self.runtime.environment.clone(),
-                vec![argument.into()],
-                None,
-                super::compiler_query::Reuse::Verified,
-            )?;
-            anyhow::ensure!(
-                output.status.success(),
-                "Rust provenance query failed: {}",
-                path.display()
-            );
-            Ok(output.stdout)
-        };
-        let capability = query(&companion, "--sccache-source-access-version")?;
-        anyhow::ensure!(
-            capability.strip_suffix(b"\n")
-                == Some(
-                    crate::build_runtime::runtime_receipt::source_protocol::CAPABILITY.as_bytes()
-                ),
-            "unsupported Rust provenance companion ABI"
-        );
-        anyhow::ensure!(
-            query(&companion, "-vV")? == query(&stock, "-vV")?,
-            "Rust provenance companion version mismatch"
-        );
-        Ok(Some(companion))
+        Ok(true)
     }
 
     pub(super) fn package_builder(
         self,
         scope: RustToolchainScope,
-        source_driver: Option<&Path>,
     ) -> Result<pkg::ToolchainPackageBuilder> {
         let alias = self.installation_alias();
-        let mut builder = self.runtime_builder(scope, source_driver, alias.as_deref(), None)?;
+        let mut builder = self.runtime_builder(scope, alias.as_deref(), None)?;
         self.add_libraries(scope, &self.target, &mut builder, |_, _| {})?;
         Ok(builder)
     }
@@ -7089,7 +7405,6 @@ impl RustToolchainPackager {
     fn runtime_builder(
         &self,
         scope: RustToolchainScope,
-        source_driver: Option<&Path>,
         alias: Option<&Path>,
         installed: Option<(&[crate::build_runtime::PreparedTree], &pkg::InstalledFiles)>,
     ) -> Result<pkg::ToolchainPackageBuilder> {
@@ -7103,7 +7418,6 @@ impl RustToolchainPackager {
             &self.sysroot,
             self.canonical,
             scope == RustToolchainScope::Opaque,
-            source_driver,
         )?;
         if scope == RustToolchainScope::Opaque {
             for executable in [
@@ -7180,7 +7494,6 @@ impl RustToolchainPackager {
     pub(super) fn prepare_package(
         self,
         scope: RustToolchainScope,
-        source_driver: Option<&Path>,
         native: Option<&super::native::NativePreparation>,
     ) -> Result<(
         pkg::NativeToolchain,
@@ -7194,7 +7507,7 @@ impl RustToolchainPackager {
                     self.managed_libraries(scope, alias.as_deref(), &root, |mapping| {
                         native.prepare_toolchain_mapping(mapping)
                     })?;
-                let builder = self.runtime_builder(scope, source_driver, alias.as_deref(), None)?;
+                let builder = self.runtime_builder(scope, alias.as_deref(), None)?;
                 root.prefetch(builder.reference_sources())?;
                 let runtime =
                     builder.into_native_toolchain_with(|file, mapping, destination| {
@@ -7209,20 +7522,14 @@ impl RustToolchainPackager {
             }
             let (installed, files) = self.installed_libraries(scope, alias.as_deref(), native)?;
             let runtime = self
-                .runtime_builder(
-                    scope,
-                    source_driver,
-                    alias.as_deref(),
-                    Some((&installed, &files)),
-                )?
+                .runtime_builder(scope, alias.as_deref(), Some((&installed, &files)))?
                 .into_native_toolchain()?;
             return Ok((runtime, installed));
         }
         #[cfg(not(target_env = "gnu"))]
         let _ = native;
         Ok((
-            self.package_builder(scope, source_driver)?
-                .into_native_toolchain()?,
+            self.package_builder(scope)?.into_native_toolchain()?,
             Vec::new(),
         ))
     }
@@ -7261,7 +7568,7 @@ fn native_target_selection_does_not_require_installed_host_std() -> Result<()> {
         target,
         bins.join("rustc"),
     )
-    .package_builder(RustToolchainScope::Compiler, None)?
+    .package_builder(RustToolchainScope::Compiler)?
     .into_native_toolchain()?
     .mapping
     .prepare()?;
@@ -7317,7 +7624,7 @@ fn test_native_rust_toolchain_ignores_only_installation_ledger() -> Result<()> {
     fs::copy("/bin/true", bins.join("rustdoc"))?;
     let tree = |scope| -> Result<_> {
         fixture_rust_toolchain(sysroot, host, host, bins.join("rustc"))
-            .package_builder(scope, None)?
+            .package_builder(scope)?
             .into_native_toolchain()?
             .mapping
             .prepare()
@@ -7329,7 +7636,7 @@ fn test_native_rust_toolchain_ignores_only_installation_ledger() -> Result<()> {
         packager.virtual_source_locations = true;
         packager.declared_inputs = declared_inputs;
         packager
-            .package_builder(scope, None)?
+            .package_builder(scope)?
             .into_native_toolchain()?
             .mapping
             .prepare()
@@ -7415,26 +7722,300 @@ mod test {
     }
 
     #[test]
-    fn native_cpu_queries_do_not_reuse_unverified_process_global_observations() -> Result<()> {
-        let fixture = TestFixture::new();
-        let creator = new_creator();
-        let runtime = single_threaded_runtime();
-        let query = CompilerQuery {
-            executable: Path::new("rustc"),
-            cwd: fixture.tempdir.path(),
-            environment: &[],
-            pool: runtime.handle(),
+    fn native_cpu_query_environment_ignores_crate_metadata() {
+        let environment = |name: &str, path: &str| {
+            [
+                ("CARGO_PKG_NAME".into(), name.into()),
+                ("CARGO_MANIFEST_DIR".into(), path.into()),
+                ("OUT_DIR".into(), path.into()),
+                ("LD_LIBRARY_PATH".into(), "/compiler/lib".into()),
+                ("CLIPPY_ARGS".into(), "--cap-lints=allow".into()),
+            ]
         };
-        for cpu in ["znver2", "znver5"] {
-            let ir = format!(r#"attributes #0 = {{ "target-cpu"="{cpu}" }}"#);
-            next_command(
-                &creator,
-                Ok(MockChild::new(exit_status(0), ir.as_str(), "")),
-            );
-            let result = runtime.block_on(query.profile(creator.clone(), Some("native")))?;
-            assert_eq!(result, format!("{cpu}|"));
-        }
-        Ok(())
+        let first = cpu_query_environment(&environment("first", "/first"));
+        assert_eq!(
+            first,
+            cpu_query_environment(&environment("second", "/second"))
+        );
+        assert_eq!(
+            first,
+            [
+                ("LD_LIBRARY_PATH".into(), "/compiler/lib".into()),
+                ("CLIPPY_ARGS".into(), "--cap-lints=allow".into()),
+            ]
+        );
+    }
+
+    #[cfg(all(
+        feature = "dist-client",
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[tokio::test]
+    #[ignore = "requires installed rustc and Linux ptrace"]
+    async fn native_cpu_queries_reuse_actual_compiler_results() -> Result<()> {
+        let output = process::Command::new("rustup")
+            .args(["which", "rustc"])
+            .output()?;
+        assert!(output.status.success());
+        let rustc = PathBuf::from(std::str::from_utf8(&output.stdout)?.trim());
+        let directory = tempfile::tempdir()?;
+        let creator = new_creator();
+        let pool = tokio::runtime::Handle::current();
+        let memo = Arc::new(super::super::probe_memo::ProbeMemo::default());
+        let admission =
+            super::super::preparation::Admission::default().with_probes(Arc::clone(&memo));
+        let environment = [("PATH".into(), "/usr/bin:/bin".into())];
+        let query = CompilerQuery {
+            executable: &rustc,
+            cwd: directory.path(),
+            environment: &environment,
+            pool: &pool,
+        };
+        let identity = compiler_query_identity(&[ContentId::of(b"installed compiler fixture")]);
+        let other_directory = tempfile::tempdir()?;
+        let other_query = CompilerQuery {
+            cwd: other_directory.path(),
+            ..query
+        };
+        admission
+            .scope(async {
+                let profile = query
+                    .profile(creator.clone(), Some("native"), identity)
+                    .await?;
+                let features = query
+                    .features(creator.clone(), Some("native"), identity)
+                    .await?;
+                assert!(native_profile_parts(&profile).is_some());
+                let hits = memo.hits();
+                assert_eq!(
+                    other_query
+                        .profile(creator.clone(), Some("native"), identity)
+                        .await?,
+                    profile
+                );
+                assert_eq!(
+                    other_query
+                        .features(creator.clone(), Some("native"), identity)
+                        .await?,
+                    features
+                );
+                assert_eq!(memo.hits() - hits, 2, "native CPU probes executed again");
+                let changed_identity =
+                    compiler_query_identity(&[ContentId::of(b"another compiler")]);
+                assert_eq!(
+                    other_query
+                        .profile(creator, Some("native"), changed_identity)
+                        .await?,
+                    profile
+                );
+                assert_eq!(
+                    memo.hits() - hits,
+                    2,
+                    "changed compiler identity reused old result"
+                );
+                Ok(())
+            })
+            .await
+    }
+
+    #[cfg(all(
+        feature = "dist-client",
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[tokio::test]
+    #[ignore = "requires installed rustc and Linux ptrace"]
+    async fn target_facts_reuse_across_crates_and_workspaces() -> Result<()> {
+        let rustc = process::Command::new("rustup")
+            .args(["which", "rustc"])
+            .output()?;
+        assert!(rustc.status.success());
+        let rustc = PathBuf::from(std::str::from_utf8(&rustc.stdout)?.trim());
+        let creator = new_creator();
+        let pool = tokio::runtime::Handle::current();
+        let memo = Arc::new(super::super::probe_memo::ProbeMemo::default());
+        let admission =
+            super::super::preparation::Admission::default().with_probes(Arc::clone(&memo));
+        let identity = ContentId::of(b"installed compiler fixture");
+        let target = "x86_64-unknown-linux-gnu";
+        admission
+            .scope(async {
+                for (name, opt) in [("first", "0"), ("second", "3")] {
+                    let root = tempfile::tempdir()?;
+                    let cwd = root.path();
+                    // Built-in targets take precedence over a same-named local spec.
+                    fs::write(cwd.join(format!("{target}.json")), b"not a target spec")?;
+                    let archive = cwd.join("libprobe.a");
+                    fs::write(&archive, b"archive")?;
+                    let env = [("CARGO_PKG_NAME".into(), name.into())];
+                    let query = || CompilerQuery {
+                        executable: &rustc,
+                        cwd,
+                        environment: &env,
+                        pool: &pool,
+                    };
+                    let parsed = parse_arguments(
+                        &[
+                            "--crate-name",
+                            name,
+                            "--crate-type",
+                            "staticlib",
+                            "--target",
+                            target,
+                            "-C",
+                            &format!("opt-level={opt}"),
+                            "--emit=link",
+                            "--out-dir",
+                            "out",
+                            "-L",
+                            "native=.",
+                            "-l",
+                            "static=probe",
+                            "lib.rs",
+                        ]
+                        .map(OsString::from),
+                        cwd,
+                        NativeLinkPolicy::Split,
+                    );
+                    let CompilerArguments::Ok(parsed) = parsed else {
+                        anyhow::bail!("fixture compilation was not parsed");
+                    };
+                    assert!(
+                        super::super::rust_target::TargetQuery {
+                            creator: &creator,
+                            query: query(),
+                            compiler_identity: identity,
+                            target,
+                            sysroot: None,
+                            crate_name: name,
+                            unstable_options: false,
+                        }
+                        .discover()
+                        .await?
+                        .is_none()
+                    );
+                    let types = crate_types::discover(
+                        &parsed.arguments,
+                        None,
+                        &creator,
+                        &query(),
+                        Some(identity),
+                        None,
+                    )
+                    .await?;
+                    assert!(types.archives().staticlib);
+                    let selected = parsed
+                        .selected_staticlibs(
+                            &creator,
+                            &rustc,
+                            cwd,
+                            &env,
+                            &parsed.archive_requests(Vec::new()),
+                            Some(identity),
+                        )
+                        .await?;
+                    assert_eq!(
+                        selected
+                            .first()
+                            .and_then(Option::as_ref)
+                            .map(|archive| archive.path.canonicalize())
+                            .transpose()?,
+                        Some(archive.canonicalize()?)
+                    );
+                    assert_eq!(memo.hits(), if name == "first" { 0 } else { 3 });
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    #[cfg(all(
+        feature = "dist-client",
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[tokio::test]
+    #[ignore = "requires installed rustc and Linux ptrace"]
+    async fn root_metadata_reuses_content_across_roots_and_stdin() -> Result<()> {
+        let rustc = process::Command::new("rustup")
+            .args(["which", "rustc"])
+            .output()?;
+        anyhow::ensure!(rustc.status.success(), "rustc not installed");
+        let rustc = PathBuf::from(std::str::from_utf8(&rustc.stdout)?.trim());
+        let pool = tokio::runtime::Handle::current();
+        let creator = new_creator();
+        let memo = Arc::new(super::super::probe_memo::ProbeMemo::default());
+        let admission =
+            super::super::preparation::Admission::default().with_probes(Arc::clone(&memo));
+        let environment = [("RUSTC_BOOTSTRAP".into(), "1".into())];
+        let compiler = ContentId::of(b"installed compiler fixture");
+        admission
+            .scope(async {
+                for (name, kind, from_stdin, expected_hits) in [
+                    ("first", "rlib", false, 0),
+                    ("first", "rlib", false, 3),
+                    ("second", "staticlib", false, 1),
+                    ("second", "staticlib", false, 3),
+                    ("first", "rlib", true, 1),
+                    ("first", "rlib", true, 3),
+                    ("second", "staticlib", true, 1),
+                    ("second", "staticlib", true, 3),
+                ] {
+                    let root = tempfile::tempdir()?;
+                    let cwd = root.path();
+                    let source = format!(
+                        "#![crate_name = \"{name}\"]\n#![crate_type = \"{kind}\"]\npub fn f() {{}}"
+                    );
+                    let stdin = from_stdin.then_some(source.as_bytes());
+                    let operand = if from_stdin { "-" } else { "lib.rs" };
+                    if !from_stdin {
+                        fs::write(cwd.join(operand), &source)?;
+                    }
+                    let CompilerArguments::Ok(parsed) =
+                        parse_arguments(&[OsString::from(operand)], cwd, NativeLinkPolicy::Split)
+                    else {
+                        bail!("root metadata fixture not parsed");
+                    };
+                    let paths = root_metadata_paths(&parsed.arguments, stdin, cwd, None)?;
+                    let digests = hash_all(&paths, &pool).await?;
+                    let identity = Some(root_metadata_identity(compiler, &digests, stdin)?);
+                    let query = CompilerQuery {
+                        executable: &rustc,
+                        cwd,
+                        environment: &environment,
+                        pool: &pool,
+                    };
+                    let before = memo.hits();
+                    assert_eq!(
+                        query
+                            .crate_name(&creator, &parsed.arguments, stdin, identity)
+                            .await?,
+                        name
+                    );
+                    let types = crate_types::discover(
+                        &parsed.arguments,
+                        stdin,
+                        &creator,
+                        &query,
+                        Some(compiler),
+                        identity,
+                    )
+                    .await?;
+                    assert_eq!(types.archives().rlib, kind == "rlib");
+                    assert_eq!(types.archives().staticlib, kind == "staticlib");
+                    assert_eq!(
+                        memo.hits() - before,
+                        expected_hits,
+                        "source {name} via {operand}"
+                    );
+                }
+                Ok(())
+            })
+            .await
     }
 
     #[test]
@@ -8590,8 +9171,8 @@ LLVM version: 15.0.2
             fs::write(root.join(file), b"archive")?;
         }
         let naming = StaticArchiveNaming::parse(
-            format!("foo{STATIC_ARCHIVE_PROBE_SUFFIX}.lib\ntarget\n").as_bytes(),
-            &format!("foo{STATIC_ARCHIVE_PROBE_SUFFIX}"),
+            format!("{STATIC_ARCHIVE_PROBE_NAME}.lib\ntarget\n").as_bytes(),
+            STATIC_ARCHIVE_PROBE_NAME,
         )?;
         let request = ArchiveRequest {
             name: "probe".into(),
@@ -8921,6 +9502,7 @@ LLVM version: 15.0.2
             ovec!("a", "b"),
             "cwd".as_ref(),
             &[],
+            None,
         )
         .wait()
         .unwrap();
@@ -8938,7 +9520,8 @@ LLVM version: 15.0.2
                 "rustc".as_ref(),
                 ovec!("a", "b"),
                 "cwd".as_ref(),
-                &[]
+                &[],
+                None
             )
             .wait()
             .is_err()
@@ -10173,10 +10756,7 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             mock_file_names(
                 &creator,
                 &[
-                    &format!(
-                        "lib{}{STATIC_ARCHIVE_PROBE_SUFFIX}.a",
-                        hasher.parsed_args.crate_name
-                    ),
+                    &format!("lib{STATIC_ARCHIVE_PROBE_NAME}.a"),
                     "/toolchain/lib",
                 ],
             );

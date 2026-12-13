@@ -366,16 +366,13 @@ impl BfdScriptDirectory {
         if let Some(selected) = self.selected.get() {
             return Ok(selected.as_deref());
         }
-        let private = tempfile::Builder::new()
-            .prefix("sccache-bfd-script-probe-")
-            .tempdir()?;
-        let absent = private.path().join("absent.ld");
-        // An absolute nonexistent name is first attempted literally, then
-        // concatenated to the built-in directory by BFD. It cannot reach
-        // linker execution. Force only the diagnostic locale; preserve
-        // the loader environment and working directory of the real tool.
-        let mut environment = self.environment.clone();
-        environment.insert("LC_ALL".into(), "C".into());
+        // The executable itself is not a directory. Using a stable child
+        // coordinate gives the shared query memo the same negative lookup
+        // across plans, without creating an ephemeral filesystem witness.
+        let absent = self.linker.join("sccache-bfd-script-probe.ld");
+        // BFD tries the absolute operand, then appends it to its built-in
+        // script directory. No user linker script or input is involved.
+        let environment = bfd_information_environment(&self.environment);
         let output = query_information(
             &self.linker,
             &self.cwd,
@@ -407,6 +404,22 @@ impl BfdScriptDirectory {
         );
         Ok(selected.as_deref())
     }
+}
+
+/// These queries report the installed BFD configuration, not a user link.
+/// Keep its loader and emulation inputs, not build-system orchestration.
+fn bfd_information_environment(
+    environment: &BTreeMap<OsString, OsString>,
+) -> BTreeMap<OsString, OsString> {
+    let mut selected =
+        super::super::super::dynamic_dependencies::loader_probe_environment(environment);
+    for name in ["GNUTARGET", "LDEMULATION"] {
+        if let Some(value) = environment.get(OsStr::new(name)) {
+            selected.insert(name.into(), value.clone());
+        }
+    }
+    selected.insert("LC_ALL".into(), "C".into());
+    selected
 }
 
 fn script_probe_directory(stdout: &[u8], absent: &Path) -> Result<Option<PathBuf>> {
@@ -945,11 +958,12 @@ struct ResolvedDriver {
     discovery: DiscoveryPaths,
 }
 
-/// A collect2 dry run identifies the wrapper, but not the compiler and
-/// assembler it will launch after the linker plugin claims an IR object.
+/// A collect2 dry run identifies the installed plugin and wrapper, but not
+/// the compiler and assembler they will launch after claiming an IR object.
 pub(super) struct GccLtoPlan {
     driver: OsString,
     wrapper: OsString,
+    plugin: Option<OsString>,
     search_arguments: Vec<OsString>,
     collect_environment: BTreeMap<OsString, OsString>,
 }
@@ -960,13 +974,33 @@ impl GccLtoPlan {
         collect_environment: &BTreeMap<OsString, OsString>,
         driver_arguments: &[OsString],
     ) -> Option<Self> {
+        // collect2's command is the driver's actual selection, not a
+        // hypothetical second search for liblto_plugin.so. Keep its logical
+        // operand alongside the LTO wrapper; the link closure will consume
+        // precisely this path.
+        let plugin = command.iter().enumerate().find_map(|(index, arg)| {
+            let bytes = arg.as_bytes();
+            let operand = match bytes {
+                b"-plugin" | b"--plugin" => command.get(index + 1)?.as_os_str(),
+                _ => OsStr::from_bytes(
+                    bytes
+                        .strip_prefix(b"-plugin=")
+                        .or_else(|| bytes.strip_prefix(b"--plugin="))?,
+                ),
+            };
+            let path = Path::new(operand);
+            (path.is_absolute() && path.file_name() == Some(OsStr::new("liblto_plugin.so")))
+                .then(|| operand.to_owned())
+        });
         // With the ordinary GCC plugin the wrapper may run even when the
         // link command has no -flto: the inputs themselves carry the IR.
-        if !command.iter().any(|arg| {
-            arg == "-plugin"
-                || arg.as_bytes().starts_with(b"-plugin=")
-                || arg.as_bytes().starts_with(b"-flto")
-        }) {
+        if plugin.is_none()
+            && !command.iter().any(|arg| {
+                arg == "-plugin"
+                    || arg.as_bytes().starts_with(b"-plugin=")
+                    || arg.as_bytes().starts_with(b"-flto")
+            })
+        {
             return None;
         }
         Some(Self {
@@ -978,9 +1012,14 @@ impl GccLtoPlan {
                 .get(OsStr::new("COLLECT_LTO_WRAPPER"))
                 .filter(|value| !value.is_empty())?
                 .clone(),
+            plugin,
             search_arguments: driver_search_arguments(driver_arguments),
             collect_environment: collect_environment.clone(),
         })
+    }
+
+    pub(super) fn selects_plugin(&self, plugin: &OsStr) -> bool {
+        self.plugin.as_deref() == Some(plugin)
     }
 
     pub(super) fn extend_tools(
@@ -1262,9 +1301,14 @@ fn resolve_driver(
         };
         let program = locate(program.as_os_str(), cwd, environment, input)?;
         tools.insert(program.clone());
+        let logical = |path: &Path| operands.logical(input, path);
+        let link_arguments = command
+            .iter()
+            .map(|arg| translate_argument(arg, &logical))
+            .collect::<Result<Vec<_>>>()?;
         let linker = if program.file_name() == Some(OsStr::new("collect2")) {
             let collect_environment = collect_environment(&output.stderr)?;
-            gcc_lto = GccLtoPlan::discover(&command, &collect_environment, &arguments);
+            gcc_lto = GccLtoPlan::discover(&link_arguments, &collect_environment, &arguments);
             collect2_linker(
                 &program,
                 &command,
@@ -1276,12 +1320,7 @@ fn resolve_driver(
         } else {
             program
         };
-        let logical = |path: &Path| operands.logical(input, path);
-        let arguments = command
-            .iter()
-            .map(|arg| translate_argument(arg, &logical))
-            .collect::<Result<Vec<_>>>()?;
-        (linker, arguments)
+        (linker, link_arguments)
     } else {
         (executable.to_owned(), expanded)
     };
@@ -1672,7 +1711,12 @@ fn configured_bfd_sysroot(
     environment: &BTreeMap<OsString, OsString>,
     paths: &crate::dist::PathTransformer,
 ) -> Result<Option<PathBuf>> {
-    let output = query_information(linker, cwd, environment, vec!["--print-sysroot".into()])?;
+    let output = query_information(
+        linker,
+        cwd,
+        &bfd_information_environment(environment),
+        vec!["--print-sysroot".into()],
+    )?;
     ensure!(output.status.success(), "query configured GNU ld sysroot");
     let Some(root) = parse_bfd_sysroot(&output.stdout)? else {
         return Ok(None);
@@ -1752,7 +1796,12 @@ fn gnu_linker_defaults(
             query.push("-EL".into());
         }
     }
-    let output = query_information(linker, cwd, environment, query)?;
+    let output = query_information(
+        linker,
+        cwd,
+        &bfd_information_environment(environment),
+        query,
+    )?;
     ensure!(output.status.success(), "query GNU ld search directories");
     let name = if selection.format.is_some() {
         selection.format
@@ -1878,12 +1927,13 @@ mod tests {
 
     #[test]
     fn bfd_script_directory_trace_preserves_raw_paths_and_absence() -> Result<()> {
-        let absent = Path::new("/tmp/private-probe/absent.ld");
-        let prefix = b"GNU ld test\ncannot find script file /tmp/private-probe/absent.ld\n";
+        let absent = Path::new("/usr/bin/ld/sccache-bfd-script-probe.ld");
+        let prefix =
+            b"GNU ld test\ncannot find script file /usr/bin/ld/sccache-bfd-script-probe.ld\n";
         assert_eq!(script_probe_directory(prefix, absent)?, None);
         let output = [
             prefix.as_slice(),
-            b"cannot find script file /custom path/line\nbreak//tmp/private-probe/absent.ld\n",
+            b"cannot find script file /custom path/line\nbreak//usr/bin/ld/sccache-bfd-script-probe.ld\n",
         ]
         .concat();
         assert_eq!(

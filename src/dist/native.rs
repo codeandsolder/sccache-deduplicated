@@ -14,8 +14,8 @@ use crate::build_runtime::{
     ActionMode, BlobEncoding, BlobRef, ContentId, ExecutionSpec, ResultManifest, TreeId,
     TreeManifest, copy_verified,
     wire::{
-        ActionLifecycle, InputDemand, InputPoll, NativeAdmission, NativeStatus, ReservationControl,
-        RoutedTreeOffer, ScheduleReply, Ticket, TreeDeliveryTarget, TreeRead,
+        ActionLifecycle, InputDemand, InputPoll, InputWatch, NativeAdmission, NativeStatus,
+        ReservationControl, RoutedTreeOffer, ScheduleReply, Ticket, TreeDeliveryTarget, TreeRead,
     },
 };
 use crate::dist::JobId;
@@ -661,13 +661,13 @@ impl NativeCacheClient {
 
     #[cfg(all(test, feature = "dist-server"))]
     pub(super) fn poll_input(&self, ticket: Ticket) -> Result<InputPoll> {
-        self.control("poll_input", &ticket)
+        self.control("poll_input", &InputWatch::new(ticket))
     }
 
     #[cfg(all(target_os = "linux", feature = "dist-client"))]
     async fn watch_input(
         &self,
-        ticket: Ticket,
+        request: InputWatch,
         deadline: transport::RequestDeadline,
     ) -> Result<InputPoll> {
         let result: std::result::Result<_, crate::build_runtime::wire::LeaseRenewalFailure> = self
@@ -676,7 +676,7 @@ impl NativeCacheClient {
                 sccache_cluster_identity::Role::Scheduler,
                 &self.cache_routes(),
                 crate::build_runtime::wire::MESH_WAIT_INPUT,
-                &ticket,
+                &request,
                 deadline,
             )
             .await?;
@@ -691,7 +691,8 @@ impl NativeCacheClient {
     ))]
     pub(super) fn wait_input_for_test(&self, ticket: Ticket) -> Result<InputPoll> {
         let deadline = transport::RequestDeadline::new(self.timeout)?;
-        crate::http_client::io_runtime()?.block_on(self.watch_input(ticket, deadline))
+        crate::http_client::io_runtime()?
+            .block_on(self.watch_input(InputWatch::new(ticket), deadline))
     }
 
     #[cfg(all(test, feature = "dist-server"))]

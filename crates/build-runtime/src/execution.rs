@@ -43,7 +43,6 @@ mod late_inputs;
 mod link_probe;
 mod link_relay;
 mod response;
-mod rust_link;
 pub use cgroup::CompilerCgroup;
 pub use link_relay::{LinkExit, LinkReply, LinkRequest};
 pub use response::runtime_response_tree;
@@ -738,12 +737,6 @@ struct PreparedBuild {
     writable: BTreeSet<BuildPath>,
     incremental: Option<IncrementalWorkspace>,
     observed: bool,
-    #[cfg(all(
-        feature = "normalized-discovery",
-        target_env = "gnu",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    source_driver: Option<BuildPath>,
 }
 
 fn host_path(bytes: &[u8]) -> &Path {
@@ -1130,28 +1123,6 @@ impl PreparedBuild {
         } else {
             overlay_capacity(&invocation, &leases, &writable, incremental.is_some())
         };
-        #[cfg(all(feature = "normalized-discovery", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))]
-        let source_driver = spec.source_driver.as_ref().map(|driver| {
-            let (point, lease) = backing(&leases, &driver.path)?;
-            let relative = relative(&driver.path, point)?.as_os_str().as_bytes();
-            ensure!(
-                matches!(lease.manifest().entries.get(relative), Some(TreeEntry::File { blob, .. }) if blob.id == driver.content),
-                "source driver does not identify an admitted regular file"
-            );
-            ensure!(!writable.iter().any(|root| driver.path.within(root.as_bytes())), "source driver is writable");
-            // Hardlinks could expose the admitted inode through a writable
-            // alias, despite the driver itself residing outside a bind.
-            for (path, entry) in &lease.manifest().entries {
-                if matches!(entry, TreeEntry::Hardlink(target) if target.as_bytes() == relative) {
-                    let mut absolute = point.as_bytes().to_vec();
-                    if absolute != b"/" { absolute.push(b'/'); }
-                    absolute.extend_from_slice(path.as_bytes());
-                    let alias = BuildPath::new(absolute)?;
-                    ensure!(!writable.iter().any(|root| alias.within(root.as_bytes())), "source driver has writable alias");
-                }
-            }
-            Ok(driver.path.clone())
-        }).transpose()?;
         let mut views =
             mount_input_views(spec, store, scratch, leases, &writable, capacity, check)?;
         for path in &writable {
@@ -1185,12 +1156,6 @@ impl PreparedBuild {
             writable,
             incremental,
             observed,
-            #[cfg(all(
-                feature = "normalized-discovery",
-                target_env = "gnu",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
-            source_driver,
         })
     }
 }
@@ -2099,9 +2064,6 @@ fn prepare_observation(
             &namespace,
         )
     }?;
-    if let Some(driver) = &build.source_driver {
-        session.authorize_source_driver(driver.clone())?;
-    }
     Ok(session)
 }
 
@@ -2498,7 +2460,7 @@ fn capture_process_result(
         early::strip_artifact_messages(&stderr, check)?;
     }
     let stderr = capture.diagnostic(stderr, check)?;
-    let (mut outputs, early_leases) = if status.success() {
+    let (outputs, early_leases) = if status.success() {
         let verified = early
             .map(|early| early.finish(&mut capture, check))
             .transpose()?
@@ -2510,24 +2472,11 @@ fn capture_process_result(
     } else {
         (BTreeMap::new(), Vec::new())
     };
-    let replaced = if status.success() {
-        capture.normalize_rust_link(spec, locations, &mut outputs, check)?
-    } else {
-        None
-    };
     let manifest = ResultManifest {
         outputs,
         stdout,
         stderr,
     };
-    // Structured normalization may replace a captured blob. Preserve it if
-    // another artifact or diagnostic actually references the original bytes.
-    if let Some(id) = replaced
-        && !manifest.blobs()?.contains_key(&id)
-    {
-        capture.files.remove(&id);
-        capture.staged.remove(&id);
-    }
     Ok(CapturedExecution {
         status,
         timings: ExecutionTimings::default(),

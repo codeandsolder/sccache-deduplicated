@@ -210,13 +210,14 @@ fn shell_output_fixture(
     script: &[u8],
 ) -> Result<(ExecutionSpec, ExecutionPolicy)> {
     let spec = ExecutionSpec {
+        unkeyed_environment: std::collections::BTreeSet::new(),
         late_link: None,
         runtime_dependencies: crate::wire::RuntimeDependencies::Static,
         rust_argument_offset: None,
-        source_driver: None,
         early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
         working_inputs: std::collections::BTreeSet::new(),
+        working_producer: None,
         scratch: std::collections::BTreeSet::new(),
         platform,
         root: ExecutionRoot {
@@ -712,13 +713,14 @@ fn executes_from_content_addressed_inputs_and_captures_outputs_without_archives(
     let src = store.publish_tree(&original_manifest, vec![input])?;
     let platform = ContentId::of(b"test platform");
     let mut spec = ExecutionSpec {
+        unkeyed_environment: std::collections::BTreeSet::new(),
         late_link: None,
         runtime_dependencies: crate::wire::RuntimeDependencies::Static,
         rust_argument_offset: None,
-        source_driver: None,
         early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
         working_inputs: std::collections::BTreeSet::new(),
+        working_producer: None,
         scratch: std::collections::BTreeSet::new(),
         platform, root: ExecutionRoot { id: root, recipe: TreeRecipe::union(metadata(0o755), [root]) },
         mounts: BTreeMap::from([(BuildPath::new(b"/src".to_vec())?, src)]),
@@ -945,13 +947,14 @@ fn rejects_symlink_and_fifo_outputs_without_following_or_blocking() -> Result<()
         scratch: dir.path().to_path_buf(),
     };
     let spec = ExecutionSpec {
+        unkeyed_environment: std::collections::BTreeSet::new(),
         late_link: None,
         runtime_dependencies: crate::wire::RuntimeDependencies::Static,
         rust_argument_offset: None,
-        source_driver: None,
         early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
         working_inputs: std::collections::BTreeSet::new(),
+        working_producer: None,
         scratch: std::collections::BTreeSet::new(),
         platform: ContentId::of(b"platform"),
         root: ExecutionRoot {
@@ -1011,15 +1014,16 @@ fn rejects_symlink_and_fifo_outputs_without_following_or_blocking() -> Result<()
 fn generated_identity_spec() -> Result<ExecutionSpec> {
     use crate::{CompilerResultIdentity, OutputKind};
     Ok(ExecutionSpec {
+        unkeyed_environment: std::collections::BTreeSet::new(),
         late_link: None,
         runtime_dependencies: crate::wire::RuntimeDependencies::Static,
         rust_argument_offset: None,
-        source_driver: None,
         early_outputs: std::collections::BTreeSet::new(),
         compiler_result: Some(CompilerResultIdentity {
             semantic: ContentId::of(b"compiler"),
         }),
         working_inputs: std::collections::BTreeSet::new(),
+        working_producer: None,
         scratch: std::collections::BTreeSet::new(),
         platform: ContentId::of(b"platform"),
         root: ExecutionRoot {
@@ -1160,6 +1164,22 @@ fn main() {{
             .successful_result()
             .context("missing generated result")?;
         self.spec.validate_result(manifest, None)?;
+        let Artifact::GeneratedTree(tree) = &manifest.outputs["generated"] else {
+            anyhow::bail!("missing generated tree");
+        };
+        for (path, entry) in &tree.entries {
+            if let TreeEntry::File { blob, .. } = entry {
+                assert_eq!(
+                    blob.id,
+                    ContentId::of(&fs::read(
+                        self.root
+                            .path()
+                            .join("out")
+                            .join(host_path(path.as_bytes()))
+                    )?)
+                );
+            }
+        }
         assert_eq!(
             result.files.keys().copied().collect::<BTreeSet<_>>(),
             manifest.blobs()?.into_keys().collect()
@@ -1212,8 +1232,8 @@ fn main() {{
 }
 
 #[test]
-#[ignore = "requires qualified nightly rustc and host linker"]
-fn incremental_split_link_capture_has_identical_complete_results() -> Result<()> {
+#[ignore = "requires nightly rustc and host linker"]
+fn incremental_split_link_capture_replays_opaque_results() -> Result<()> {
     let fixture = SplitLinkCaptureFixture::new()?;
     fixture.source(42)?;
     let first = fixture.codegen(None)?;
@@ -1223,14 +1243,13 @@ fn incremental_split_link_capture_has_identical_complete_results() -> Result<()>
     let warm_link = fixture.replay(&warm)?;
     fs::remove_dir_all(fixture.root.path().join("state"))?;
     let cold = fixture.codegen(None)?;
-    assert_eq!(warm.successful_result(), cold.successful_result());
     assert_ne!(first.successful_result(), warm.successful_result());
     assert_eq!(warm_link, fixture.replay(&cold)?);
     Ok(())
 }
 
 #[test]
-#[ignore = "requires qualified nightly rustc and host linker"]
+#[ignore = "requires nightly rustc and host linker"]
 fn incremental_split_link_capture_preserves_explicit_auxiliary_outputs() -> Result<()> {
     let mut fixture = SplitLinkCaptureFixture::new()?;
     for arg in &mut fixture.spec.command.arguments {
@@ -1263,28 +1282,17 @@ fn incremental_split_link_capture_preserves_explicit_auxiliary_outputs() -> Resu
     let warm_link = fixture.replay(&warm)?;
     fs::remove_dir_all(fixture.root.path().join("state"))?;
     let cold = fixture.codegen(None)?;
-    assert_eq!(warm.successful_result(), cold.successful_result());
     assert_eq!(warm_link, fixture.replay(&cold)?);
     Ok(())
 }
 
 #[test]
-#[ignore = "requires qualified nightly rustc and host linker"]
+#[ignore = "requires nightly rustc and host linker"]
 fn split_link_capture_preserves_colliding_immutable_input() -> Result<()> {
     let fixture = SplitLinkCaptureFixture::new()?;
     fixture.source(43)?;
-    let normalized = fixture.codegen(None)?;
-    let manifest = normalized
-        .successful_result()
-        .context("missing generated result")?;
-    let Artifact::GeneratedTree(tree) = &manifest.outputs["generated"] else {
-        anyhow::bail!("missing generated tree");
-    };
-    let path = tree
-        .entries
-        .keys()
-        .find(|path| path.as_bytes().ends_with(b".0000000.rcgu.o"))
-        .context("missing canonical compiler temporary")?;
+    let reference = fixture.codegen(None)?;
+    let path = crate::TreePath::new(b"unrelated.0000000.rcgu.o".to_vec())?;
     fixture.clear_output()?;
     let output = fixture.root.path().join("out");
     let file = output.join(host_path(path.as_bytes()));
@@ -1306,10 +1314,9 @@ fn split_link_capture_preserves_colliding_immutable_input() -> Result<()> {
     let Artifact::GeneratedTree(actual) = &result.outputs["generated"] else {
         anyhow::bail!("missing generated tree");
     };
-    assert!(!actual.entries.contains_key(path));
+    assert!(!actual.entries.contains_key(&path));
     assert_eq!(fs::read(file)?, bytes);
-    assert_ne!(manifest, result);
-    assert_eq!(fixture.replay(&captured)?, fixture.replay(&normalized)?);
+    assert_eq!(fixture.replay(&captured)?, fixture.replay(&reference)?);
     Ok(())
 }
 
@@ -3932,344 +3939,5 @@ fn process_aliases_resolve_through_caller_symlinks_without_importing_procfs() ->
             assert_eq!(bytes, b"alias-selected");
         }
     }
-    Ok(())
-}
-
-#[cfg(all(
-    feature = "normalized-discovery",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-#[test]
-#[ignore = "requires Linux Bubblewrap, ptrace, GCC and ldd"]
-fn source_loader_and_opaque_reads_of_same_inode_remain_distinct() -> Result<()> {
-    use crate::runtime_receipt::namespace::ManifestNamespace;
-    let dir = tempfile::tempdir()?;
-    let source = dir.path().join("source-provenance.c");
-    let helper = dir.path().join("source-provenance");
-    fs::write(
-        &source,
-        include_bytes!("../../tests/fixtures/source_provenance.c"),
-    )?;
-    let built = Command::new("/usr/bin/gcc")
-        .arg(&source)
-        .arg("-o")
-        .arg(&helper)
-        .output()?;
-    ensure!(
-        built.status.success(),
-        "source provenance fixture: {}",
-        String::from_utf8_lossy(&built.stderr)
-    );
-    let store = NativeStore::open(&dir.path().join("store"))?;
-    let (mut manifest, _) = shell_with_immutable_file(
-        &store,
-        b"src/source.rs",
-        b"x",
-        &[helper.to_str().context("fixture path")?],
-    )?;
-    let driver = manifest
-        .entries
-        .get(&TreePath::new(helper.as_os_str().as_bytes()[1..].to_vec())?)
-        .context("missing driver")?
-        .clone();
-    let TreeEntry::File { blob, .. } = driver else {
-        anyhow::bail!("fixture is not regular");
-    };
-    let path = BuildPath::new(b"/bin/source-provenance".to_vec())?;
-    manifest
-        .entries
-        .insert(TreePath::new(b"bin/source-provenance".to_vec())?, driver);
-    manifest.entries.insert(
-        TreePath::new(b"src/alias".to_vec())?,
-        TreeEntry::Hardlink(TreePath::new(b"src/source.rs".to_vec())?),
-    );
-    let input = manifest.entries[&TreePath::new(b"src/source.rs".to_vec())?].clone();
-    for name in [b"src/probe.rs".as_slice(), b"src/named.rs", b"src/plain.rs"] {
-        manifest
-            .entries
-            .insert(TreePath::new(name.to_vec())?, input.clone());
-    }
-    let root = store.publish_tree(&manifest, Vec::new())?;
-    let (mut spec, policy) =
-        shell_output_fixture(dir.path(), root, ContentId::of(b"source provenance"), b"")?;
-    spec.command.executable = path.clone();
-    spec.command.arguments.clear();
-    spec.rust_argument_offset = Some(0);
-    spec.runtime_dependencies = crate::wire::RuntimeDependencies::Observe { max_attempts: 2 };
-    let leases = acquire_execution_inputs(&spec, &store)?;
-    for qualified in [false, true] {
-        spec.source_driver = qualified.then(|| crate::SourceDriver {
-            path: path.clone(),
-            content: blob.id,
-        });
-        let namespace =
-            ManifestNamespace::new(&manifest, BTreeMap::new())?.with_execution_layout(&spec)?;
-        let result = execute_observed(
-            &spec,
-            &store,
-            &policy,
-            &leases,
-            || Ok(()),
-            |_| {},
-            ObservationAttempt {
-                early: None,
-                approve_early: None,
-                metadata_limit: 8 << 20,
-                incremental_seed: None,
-                linker: None,
-                approve: &mut |status, receipt, _| {
-                    ensure!(
-                        status.success(),
-                        "source provenance fixture failed: {status}"
-                    );
-                    verify_source_roles(&namespace, &receipt, qualified)?;
-                    Ok(Some(ContentId::of(b"source provenance fixture")))
-                },
-            },
-        )?
-        .context("missing approved source provenance result")?;
-        assert_eq!(
-            result
-                .successful_result()
-                .context("missing output")?
-                .outputs["object"]
-                .test_file_blob()
-                .id,
-            ContentId::of(b"ok")
-        );
-    }
-    Ok(())
-}
-
-#[cfg(all(
-    feature = "normalized-discovery",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-#[derive(Default)]
-struct SourceRoles {
-    source: BTreeSet<BuildPath>,
-    analyzed: BTreeSet<BuildPath>,
-    opaque: BTreeSet<BuildPath>,
-    metadata: BTreeSet<BuildPath>,
-    opaque_metadata: BTreeSet<BuildPath>,
-}
-#[cfg(all(
-    feature = "normalized-discovery",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-impl crate::runtime_receipt::validation::CallerNamespace for SourceRoles {
-    fn used(&mut self, path: &BuildPath, content: bool) {
-        if content {
-            self.opaque.insert(path.clone());
-        }
-    }
-    fn used_compiler_source(&mut self, path: &BuildPath, analyzed: bool) {
-        self.source.insert(path.clone());
-        if analyzed {
-            self.analyzed.insert(path.clone());
-        } else {
-            self.opaque.insert(path.clone());
-        }
-    }
-    fn used_metadata(&mut self, path: &BuildPath) {
-        self.metadata.insert(path.clone());
-    }
-    fn used_opaque_metadata(&mut self, path: &BuildPath) {
-        self.used_metadata(path);
-        self.opaque_metadata.insert(path.clone());
-    }
-    fn discover(
-        &mut self,
-        _: &BuildPath,
-    ) -> Result<crate::runtime_receipt::validation::CallerEntry> {
-        Ok(crate::runtime_receipt::validation::CallerEntry::Absent)
-    }
-    fn children(&mut self, _: &BuildPath) -> Result<Vec<Vec<u8>>> {
-        Ok(Vec::new())
-    }
-}
-
-#[cfg(all(
-    feature = "normalized-discovery",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-fn verify_source_roles(
-    namespace: &crate::runtime_receipt::namespace::ManifestNamespace<'_>,
-    receipt: &crate::runtime_receipt::RuntimeReceipt,
-    qualified: bool,
-) -> Result<()> {
-    use crate::runtime_receipt::{
-        LookupKind, LookupOutcome, RuntimeObservation,
-        source_protocol::SourceAccess,
-        validation::{Validation, reconcile},
-    };
-    let roles: Vec<_> = receipt
-        .observations
-        .iter()
-        .filter_map(|entry| match entry {
-            RuntimeObservation::Lookup {
-                path,
-                kind: LookupKind::Open { .. },
-                source_access,
-                outcome: LookupOutcome::Success { .. },
-                ..
-            } if path.as_bytes() == b"/src/source.rs" => Some(*source_access),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        roles,
-        if qualified {
-            vec![Some(SourceAccess::Text), None]
-        } else {
-            vec![None, None]
-        }
-    );
-    assert_eq!(
-        receipt.analyzed_sources().map(|paths| paths
-            .into_iter()
-            .map(crate::runtime_receipt::ObservedPath::as_bytes)
-            .collect::<Vec<_>>()),
-        qualified.then_some(vec![
-            b"/src/named.rs".as_slice(),
-            b"/src/plain.rs",
-            b"/src/probe.rs",
-            b"/src/source.rs"
-        ])
-    );
-    let mut caller = SourceRoles::default();
-    assert!(matches!(
-        reconcile(
-            namespace,
-            &mut caller,
-            receipt,
-            &BTreeSet::new(),
-            &BTreeSet::new()
-        )?,
-        Validation::Verified(_)
-    ));
-    let source = BuildPath::new(b"/src/source.rs".to_vec())?;
-    assert!(caller.opaque.contains(&source));
-    assert_eq!(caller.source.contains(&source), qualified);
-    assert_eq!(caller.analyzed.contains(&source), qualified);
-    let probe = BuildPath::new(b"/src/probe.rs".to_vec())?;
-    let named = BuildPath::new(b"/src/named.rs".to_vec())?;
-    let plain = BuildPath::new(b"/src/plain.rs".to_vec())?;
-    assert!(caller.opaque_metadata.contains(&named));
-    if qualified {
-        assert!(caller.opaque_metadata.contains(&probe));
-        assert!(!caller.opaque_metadata.contains(&plain));
-        for path in [&probe, &named, &plain] {
-            assert!(caller.analyzed.contains(path));
-            assert!(!caller.opaque.contains(path), "opaque contents: {path:?}");
-            assert!(caller.metadata.contains(path));
-        }
-    }
-    // Early receipts have not certified a completed compiler inventory.
-    let mut prefix = receipt.clone();
-    prefix
-        .observations
-        .retain(|entry| !matches!(entry, RuntimeObservation::CompilationComplete));
-    let mut early = SourceRoles::default();
-    assert!(matches!(
-        reconcile(
-            namespace,
-            &mut early,
-            &prefix,
-            &BTreeSet::new(),
-            &BTreeSet::new()
-        )?,
-        Validation::Verified(_)
-    ));
-    assert!(early.analyzed.is_empty());
-    assert!(early.opaque.contains(&source));
-    Ok(())
-}
-
-#[cfg(all(
-    feature = "normalized-discovery",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-#[test]
-#[ignore = "requires installed pinned source provenance driver, Linux Bubblewrap, ptrace and ldd"]
-fn rustc_analysis_inventory_describes_actual_loaded_sources() -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let store = NativeStore::open(&temp.path().join("store"))?;
-    let (mut spec, policy) = incremental_rustc_fixture(
-        temp.path(),
-        &store,
-        "sccache-rustc-provenance",
-        &[
-            "--crate-name=source_inventory",
-            "--emit=link=/out/nested/object",
-        ],
-    )?;
-    let lease = store
-        .lookup_tree(spec.root.id)?
-        .context("missing driver root")?;
-    let path = spec.command.executable.clone();
-    let TreeEntry::File { blob, .. } = &lease.manifest().entries[path
-        .as_bytes()
-        .strip_prefix(b"/")
-        .context("driver coordinate")?]
-    else {
-        anyhow::bail!("missing regular provenance driver");
-    };
-    spec.source_driver = Some(crate::SourceDriver {
-        path,
-        content: blob.id,
-    });
-    spec.rust_argument_offset = Some(0);
-    spec.runtime_dependencies = crate::wire::RuntimeDependencies::Observe { max_attempts: 2 };
-    let source = temp.path().join("source");
-    fs::create_dir(&source)?;
-    fs::write(source.join("source.rs"), b"#![no_std]\nmod child;\npub fn value() -> u32 { child::value() }\npub static DATA: &[u8] = include_bytes!(\"data.bin\");\n")?;
-    fs::write(source.join("child.rs"), b"pub fn value() -> u32 { 42 }\n")?;
-    fs::write(source.join("data.bin"), [0xff, 0x80, 0, 0x42])?;
-    fs::write(source.join("unused.rs"), b"compile_error!(\"not loaded\");")?;
-    let source_tree = store.capture_tree(&source)?;
-    spec.mounts
-        .insert(BuildPath::new(b"/src".to_vec())?, source_tree.id());
-    let leases = acquire_execution_inputs(&spec, &store)?;
-    let result = execute_observed(
-        &spec,
-        &store,
-        &policy,
-        &leases,
-        || Ok(()),
-        |_| {},
-        ObservationAttempt {
-            early: None,
-            approve_early: None,
-            metadata_limit: 64 << 20,
-            incremental_seed: None,
-            linker: None,
-            approve: &mut |status, receipt, _| {
-                ensure!(status.success(), "observed compiler failed: {status}");
-                let paths = receipt
-                    .analyzed_sources()
-                    .context("missing completed analysis inventory")?
-                    .into_iter()
-                    .map(crate::runtime_receipt::ObservedPath::as_bytes)
-                    .collect::<BTreeSet<_>>();
-                assert_eq!(
-                    paths,
-                    BTreeSet::from([
-                        b"/src/source.rs".as_slice(),
-                        b"/src/child.rs".as_slice(),
-                        b"/src/data.bin".as_slice(),
-                    ])
-                );
-                Ok(Some(ContentId::of(b"compiler analysis fixture")))
-            },
-        },
-    )?
-    .context("missing successful compiler result")?;
-    assert!(result.successful_result().is_some());
     Ok(())
 }

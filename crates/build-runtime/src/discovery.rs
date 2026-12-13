@@ -1216,13 +1216,6 @@ fn filter(mode: DiscoveryMode, runtime: bool) -> Result<Vec<libc::sock_filter>> 
     }
     #[cfg(feature = "mapping")]
     if runtime {
-        let mut select = equal(u32::try_from(libc::SYS_prctl)?);
-        select.jf = 4;
-        rules.push(select);
-        rules.push(statement(load, 16));
-        rules.push(equal(crate::runtime_receipt::source_protocol::SOURCE_PRCTL));
-        rules.push(statement(ret, libc::SECCOMP_RET_TRACE));
-        rules.push(statement(load, 0));
         calls.extend(runtime::additional_syscalls());
     }
     #[cfg(not(feature = "mapping"))]
@@ -1501,10 +1494,6 @@ impl<'a> Tracees<'a> {
         let event = unsafe { info.u.seccomp };
         #[cfg(feature = "mapping")]
         if let Some(receipt) = &observations.runtime {
-            if event.nr == libc::SYS_prctl.cast_unsigned() {
-                receipt.source_marker(pid, info.instruction_pointer, event.args)?;
-                return self.resume(pid, None, false);
-            }
             if event.nr == libc::SYS_lseek.cast_unsigned()
                 && !fs::metadata(format!(
                     "/proc/{pid}/fd/{}",
@@ -1704,7 +1693,13 @@ impl<'a> Tracees<'a> {
         arguments: [u64; 6],
     ) {
         observations.descriptor_origins.syscall(number, arguments);
-        if observations.mode == DiscoveryMode::NormalizeAndWitness {
+        if observations.mode == DiscoveryMode::NormalizeAndWitness
+            && observations
+                .paths
+                .probe_witness
+                .as_ref()
+                .is_some_and(ProbeWitness::viable)
+        {
             observations.output_syscall_entry(pid, number, arguments);
         }
         if let Some(operation) = Operation::decode(number, arguments) {
@@ -1847,13 +1842,6 @@ impl<'a> Tracees<'a> {
         };
         #[cfg(feature = "mapping")]
         let permit = self.runtime_queue.take(old);
-        #[cfg(feature = "mapping")]
-        if let Some(receipt) = &observations.runtime {
-            receipt.source_task_ended(old)?;
-            if old != pid {
-                receipt.source_task_ended(pid)?;
-            }
-        }
         let pending = self.pending.remove(&old);
         ensure!(
             pending
@@ -2260,7 +2248,6 @@ impl Observations<'_> {
     }
 
     fn output_syscall_entry(&mut self, pid: Pid, number: u64, arguments: [u64; 6]) {
-        const MAX_OUTPUT: usize = 16 * 1024 * 1024;
         let Ok(number) = libc::c_long::try_from(number) else {
             return;
         };
@@ -2335,8 +2322,9 @@ impl Observations<'_> {
         if number == libc::SYS_write {
             let count = usize::try_from(arguments[2]).ok();
             let size = self.paths.output_writes.get(&path).map_or(0, Vec::len);
-            let Some(count) = count.filter(|count| size.saturating_add(*count) <= MAX_OUTPUT)
-            else {
+            let Some(count) = count.filter(|count| {
+                size.saturating_add(*count) as u64 <= sccache_binary_codec::MAX_METADATA_BYTES
+            }) else {
                 self.invalidate_witness();
                 return;
             };
@@ -2869,15 +2857,7 @@ fn start_trace(
     Ok(())
 }
 
-fn tracee_exited(
-    pid: Pid,
-    observations: &mut Observations<'_>,
-    tracees: &mut Tracees<'_>,
-) -> Result<()> {
-    #[cfg(feature = "mapping")]
-    if let Some(receipt) = &observations.runtime {
-        receipt.source_task_ended(pid)?;
-    }
+fn tracee_exited(pid: Pid, observations: &mut Observations<'_>, tracees: &mut Tracees<'_>) {
     #[cfg(feature = "mapping")]
     if observations.runtime.is_some()
         && let Some(pending) = tracees.pending.remove(&pid)
@@ -2896,7 +2876,6 @@ fn tracee_exited(
             .retain(|(owner, _), _| *owner != pid);
     }
     tracees.remove(pid);
-    Ok(())
 }
 
 fn tracee_forked(
@@ -2966,13 +2945,13 @@ fn trace(
         tracees.validate_wait(status)?;
         match status {
             WaitStatus::Exited(pid, code) => {
-                tracee_exited(pid, observations, tracees)?;
+                tracee_exited(pid, observations, tracees);
                 if pid == root {
                     root_status = Some(std::process::ExitStatus::from_raw(code << 8));
                 }
             }
             WaitStatus::Signaled(pid, signal, core) => {
-                tracee_exited(pid, observations, tracees)?;
+                tracee_exited(pid, observations, tracees);
                 if pid == root {
                     root_status = Some(std::process::ExitStatus::from_raw(
                         signal as i32 | if core { 128 } else { 0 },
@@ -3029,7 +3008,7 @@ fn trace(
     // lost nonleader-exec event may leave a formerly valid numeric TID
     // in the map; it is no longer a live process or cancellation target.
     for pid in std::mem::take(&mut tracees.live) {
-        tracee_exited(pid, observations, tracees)?;
+        tracee_exited(pid, observations, tracees);
     }
     tracees.completed = true;
     Ok(status)
@@ -3217,11 +3196,7 @@ fn query_observations<'a>(
     mode: DiscoveryMode,
 ) -> Result<Observations<'a>> {
     let probe_witness = mode.witnesses().then(|| {
-        let mut witness = if mode == DiscoveryMode::NormalizeAndWitness {
-            ProbeWitness::source()
-        } else {
-            ProbeWitness::default()
-        };
+        let mut witness = ProbeWitness::default();
         if let Some(cwd) = command.get_current_dir() {
             witness.bind_launch(Path::new(command.get_program()), cwd);
             if mode == DiscoveryMode::NormalizeAndWitness {
@@ -3274,7 +3249,7 @@ fn query_on_tracer(
 ) -> Result<(Output, DiscoveryPaths)> {
     control.check()?;
     let monitor = QueryMonitor::new()?;
-    crate::process_capture::prepare_stdin(&mut command, stdin, Some(private))?;
+    crate::process_capture::prepare_stdin(&mut command, stdin, Some(private), mode.normalizes())?;
     let private = private.canonicalize()?;
     let mut observations = query_observations(&command, &private, excluded, mode)?;
     observations.projected_metadata = projected_metadata;
@@ -3948,6 +3923,51 @@ fn normalized_metadata_is_observed_by_gcc_and_child_processes() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires GCC, Clang and Linux ptrace"]
+fn normalized_stdin_clock_uses_immutable_source_timestamp() -> Result<()> {
+    let private = tempfile::tempdir()?;
+    let stdin = b"__DATE__ __TIME__ __TIMESTAMP__\n";
+    for (compiler, stamp) in [
+        ("/usr/bin/gcc", "Mon Jul 24 01:21:28 2006"),
+        ("/usr/bin/clang", "Thu Jan  1 00:00:00 1970"),
+    ] {
+        if !Path::new(compiler).is_file() {
+            continue;
+        }
+        let mut command = Command::new(compiler);
+        command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("LC_ALL", "C")
+            .env("TZ", "UTC")
+            .env("SOURCE_DATE_EPOCH", "0")
+            .args(["-E", "-P", "-Werror", "-x", "c", "-"]);
+        let (output, _) = test_query(
+            command,
+            private.path(),
+            &BTreeSet::new(),
+            Some(stdin),
+            DiscoveryMode::NormalizeAndObserve,
+        )?;
+        assert!(output.status.success(), "{output:?}");
+        let result = String::from_utf8(output.stdout)?;
+        assert!(result.contains("Jan  1 1970"), "{result}");
+        assert!(result.contains("00:00:00"), "{result}");
+        // Clang's ctime formatting uses a single blank before Jan's day
+        // on some versions. Compare the actual fields instead of spacing.
+        assert!(
+            result
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .contains(&stamp.split_whitespace().collect::<Vec<_>>().join(" ")),
+            "{result}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires Linux ptrace and seccomp support"]
 fn normalization_only_preserves_writable_and_excluded_metadata() -> Result<()> {
     use std::{
@@ -4323,16 +4343,25 @@ exec /bin/sh -c 'printf executed > "$MARKER"' selected "$SELECTED" "$FLAG" "$@"
     assert!(!marker.exists(), "selected image executed");
 
     for body in [
+        "printf diagnostic >&2; exec /usr/bin/true",
+        "exec 9>&2; printf diagnostic >&9; exec 9>&-; exec /usr/bin/true",
+        "/bin/sh -c 'printf diagnostic >&2'; exec /usr/bin/true",
+    ] {
+        let (output, observed) = run(body, &[])?;
+        assert_eq!(output.status.signal(), Some(libc::SIGKILL));
+        assert_eq!(output.stderr, b"diagnostic");
+        assert!(observed.exec_boundary.is_some());
+    }
+
+    for body in [
         r#"printf modified > "$MARKER"; exec /usr/bin/true"#,
         r#"/usr/bin/true; printf continued > "$MARKER""#,
-        "printf diagnostic >&2; exec /usr/bin/true",
         "exec 3<input; exec /usr/bin/true",
         "trap '' INT; exec /usr/bin/true",
         "umask 077; exec /usr/bin/true",
         "read value; exec /usr/bin/true",
         "exec 9>&2; printf leak >&9; exec /usr/bin/true",
         "exec 9<&0; read value <&9; exec /usr/bin/true",
-        "/bin/sh -c 'printf leak >&2'; exec /usr/bin/true",
         r#"/bin/sh -c 'printf modified > "$MARKER"'; exec /usr/bin/true"#,
     ] {
         assert!(run(body, &[]).is_err(), "guard admitted {body}");

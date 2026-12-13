@@ -27,9 +27,10 @@ use crate::{
 };
 use digest_cache::DigestInput;
 pub use digest_cache::{
-    DescriptorDigestProvider, DescriptorMemo, DescriptorMiss, FileDigestEvidence,
-    InvocationDigests, SourceDigestCache, hash_descriptor,
+    DescriptorDigestProvider, DescriptorMemo, DescriptorMiss, InvocationDigests, SourceDigestCache,
+    hash_descriptor,
 };
+pub use discovery::DiscoveryFileIdentity;
 pub use installation::{InstallationCatalog, InstallationReport};
 pub use installed_tree::InstalledTreeRecord;
 pub use projection::ReferenceReplacement;
@@ -159,6 +160,51 @@ impl MappedTree {
             }
         }
         Ok(())
+    }
+
+    /// Omit inputs already present at their unchanged coordinates in the
+    /// immutable environment. The environment is an independent root layer.
+    /// Generated replacements and relocated sources remain explicit inputs.
+    pub fn omit_environment(&mut self, environment: &TreeManifest) {
+        self.entries.retain(|destination, source| {
+            let Some(entry) = environment.entries.get(destination) else {
+                return true;
+            };
+            !match (&*source, entry) {
+                (Source::Directory(metadata), TreeEntry::Directory(base)) => metadata == base,
+                (
+                    Source::File {
+                        path,
+                        metadata: MappedMetadata::Normalize(_),
+                    },
+                    TreeEntry::File { .. } | TreeEntry::Hardlink(_),
+                ) => path.as_os_str().as_bytes().strip_prefix(b"/") == Some(destination.as_bytes()),
+                (
+                    Source::Symlink {
+                        target, modified, ..
+                    },
+                    TreeEntry::Symlink {
+                        target: base,
+                        modified: base_modified,
+                    },
+                ) => target == base && modified == base_modified,
+                (
+                    Source::Bytes { data, metadata },
+                    TreeEntry::File {
+                        blob,
+                        metadata: base_metadata,
+                    },
+                ) => metadata == base_metadata && ContentId::of(data) == blob.id,
+                (
+                    Source::Reference { blob, metadata, .. },
+                    TreeEntry::File {
+                        blob: base,
+                        metadata: base_metadata,
+                    },
+                ) => blob == base && metadata == base_metadata,
+                _ => false,
+            }
+        });
     }
 
     /// Add a directory with the mapping's directory metadata.
@@ -362,6 +408,19 @@ impl MappedTree {
         self.prepare_inner(None, Some(resolver), observed, &mut || Ok(()))
     }
 
+    /// Capture installed files in batches while retaining immutable producer
+    /// references without opening their bytes.
+    /// # Errors
+    /// Invalid inputs, lost references, or unavailable installed content.
+    pub fn prepare_with_cache_and_references(
+        self,
+        cache: &SourceDigestCache,
+        resolver: &ReferenceResolver<'_>,
+        observed: Option<&InvocationDigests>,
+    ) -> Result<PreparedTree> {
+        self.prepare_inner(Some(cache), Some(resolver), observed, &mut || Ok(()))
+    }
+
     fn prepare_inner(
         mut self,
         cache: Option<&SourceDigestCache>,
@@ -413,7 +472,9 @@ impl MappedTree {
                     path: source,
                     metadata: policy,
                 } => {
-                    if let Some(cache) = cache {
+                    if let Some(cache) = cache
+                        && !has_retained_input(&source, resolver)?
+                    {
                         cached_files.push((path, source, policy));
                         if cached_files.len() == MAX_DESCRIPTOR_BATCH {
                             prepare_cached_files(
@@ -467,6 +528,18 @@ impl MappedTree {
     }
 }
 
+fn has_retained_input(path: &Path, resolver: Option<&ReferenceResolver<'_>>) -> Result<bool> {
+    #[cfg(feature = "store")]
+    {
+        Ok(resolver.is_some() && crate::intermediate_fs::reference_candidate(path, false)?)
+    }
+    #[cfg(not(feature = "store"))]
+    {
+        let _ = (path, resolver);
+        Ok(false)
+    }
+}
+
 fn hardlink_version(stat: &Stat) -> Option<FileVersion> {
     (stat.st_nlink > 1).then(|| FileVersion::from(stat))
 }
@@ -486,11 +559,12 @@ fn prepare_cached_files(
     if pending.is_empty() {
         return Ok(());
     }
+    let clock = crate::MetadataClock::capture();
     let opened = pending
         .drain(..)
         .map(|(destination, path, policy)| {
             let (file, stat) = open_source(&path)?;
-            let mature = crate::source::version_is_mature(&stat);
+            let mature = clock.filter(|_| crate::source::version_is_mature(&stat));
             Ok((destination, policy, path, stat, mature, file))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -588,12 +662,14 @@ fn regular_source_stat(file: &File) -> Result<Stat> {
 pub struct PinnedInput {
     file: File,
     version: Stat,
-    mature: bool,
+    mature: Option<crate::MetadataClock>,
 }
 
 impl PinnedInput {
     fn from_observation(file: File, version: Stat) -> Self {
-        let mature = crate::source::version_is_mature(&version);
+        let mature = crate::source::version_is_mature(&version)
+            .then(crate::MetadataClock::capture)
+            .flatten();
         Self {
             file,
             version,
@@ -670,11 +746,16 @@ enum FileLocator {
 struct PreparedFile {
     locator: FileLocator,
     stat: Stat,
-    mature: bool,
+    mature: Option<crate::MetadataClock>,
 }
 
 impl PreparedFile {
-    const fn path(path: PathBuf, root: Option<Arc<File>>, stat: Stat, mature: bool) -> Self {
+    const fn path(
+        path: PathBuf,
+        root: Option<Arc<File>>,
+        stat: Stat,
+        mature: Option<crate::MetadataClock>,
+    ) -> Self {
         Self {
             locator: FileLocator::Path { path, root },
             stat,
@@ -690,9 +771,13 @@ impl PreparedFile {
         }
     }
 
-    fn installation_path(&self) -> Option<&Path> {
+    fn installation_path(&self, current: crate::MetadataClock) -> Option<&Path> {
         match &self.locator {
-            FileLocator::Path { path, root: None } if self.mature => Some(path),
+            FileLocator::Path { path, root: None }
+                if self.mature.is_some_and(|stamp| current.accepts(stamp)) =>
+            {
+                Some(path)
+            }
             _ => None,
         }
     }
@@ -900,33 +985,6 @@ impl ContentSources {
 struct PreparedContent(Arc<BTreeMap<ContentId, PreparedBlob>>);
 
 impl PreparedTree {
-    /// Extract mature regular inode observations from this content capture.
-    ///
-    /// Generated bytes and leased reference inputs have no reusable local
-    /// inode observation here.
-    ///
-    /// # Errors
-    /// One physical version has contradictory content identities.
-    pub fn file_digest_evidence(&self) -> Result<FileDigestEvidence> {
-        let mut evidence = FileDigestEvidence::default();
-        for (&id, blob) in self.content.0.iter() {
-            if let Some(PreparedSource::File(files)) = &blob.local {
-                for file in std::iter::once(&files.primary).chain(&files.alternatives) {
-                    if file.mature {
-                        evidence.record(
-                            FileVersion::from(&file.stat),
-                            BlobRef {
-                                id,
-                                size: blob.size,
-                            },
-                        )?;
-                    }
-                }
-            }
-        }
-        Ok(evidence)
-    }
-
     /// Capture the exact topology and metadata of a quiescent directory.
     /// The original directory remains pinned; only missing content is reopened
     /// beneath it for transfer. The resolver may supply independently
@@ -1346,6 +1404,65 @@ mod tests {
         io::Read,
         os::unix::fs::{PermissionsExt, symlink},
     };
+
+    #[test]
+    fn environment_omission_preserves_generated_and_relocated_inputs() -> Result<()> {
+        let metadata = TreeMetadata::COMPILER_DIRECTORY;
+        let file_metadata = TreeMetadata::compiler_file(0o644);
+        let path = |name: &str| TreePath::new(name.as_bytes().to_vec());
+        let mut base = MappedTree::new(metadata);
+        base.add_bytes(
+            path("usr/lib/managed-only")?,
+            b"base".to_vec(),
+            file_metadata,
+        )?;
+        base.add_bytes(
+            path("usr/lib/generated")?,
+            b"original".to_vec(),
+            file_metadata,
+        )?;
+        let base = base.prepare()?;
+        let temp = tempfile::tempdir()?;
+        let physical = temp.path().join("relocated");
+        fs::write(&physical, b"project")?;
+        let mut inputs = MappedTree::new(metadata);
+        inputs.add_file(
+            path("usr/lib/managed-only")?,
+            PathBuf::from("/usr/lib/managed-only"),
+            MappedMetadata::Normalize(file_metadata.modified),
+        )?;
+        inputs.add_bytes(
+            path("usr/lib/generated")?,
+            b"replacement".to_vec(),
+            file_metadata,
+        )?;
+        inputs.add_file(
+            path("project/relocated")?,
+            physical,
+            MappedMetadata::Preserve,
+        )?;
+        inputs.omit_environment(base.manifest());
+        let inputs = inputs.prepare()?;
+        assert!(
+            !inputs
+                .manifest()
+                .entries
+                .contains_key(b"usr/lib/managed-only".as_slice())
+        );
+        assert!(
+            inputs
+                .manifest()
+                .entries
+                .contains_key(b"usr/lib/generated".as_slice())
+        );
+        assert!(
+            inputs
+                .manifest()
+                .entries
+                .contains_key(b"project/relocated".as_slice())
+        );
+        Ok(())
+    }
 
     #[test]
     fn covering_projection_retains_ancestors_and_aliases() -> Result<()> {

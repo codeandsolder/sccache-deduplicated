@@ -725,7 +725,7 @@ pub(super) fn lower_direct_native_target(
             environment.iter().cloned(),
             arguments,
             None,
-            super::compiler_query::Reuse::CaptureOnly,
+            super::compiler_query::Reuse::Verified,
         )
     };
     let output = crate::util::successful_output(dry_run(&parsed.original)?)?;
@@ -1123,7 +1123,7 @@ where
         creator,
         arguments,
         Some(Vec::new()),
-        super::compiler_query::Reuse::CaptureOnly,
+        super::compiler_query::Reuse::Verified,
     )
     .await?;
     let mut driver_line = None;
@@ -1446,7 +1446,22 @@ where
         let script_driver =
             crate::build_runtime::executable::script_interpreter(&executable)?.is_some();
 
-        Ok(Self {
+        Ok(Self::with_identity(
+            compiler,
+            executable,
+            digest,
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            script_driver,
+        ))
+    }
+
+    pub(super) fn with_identity(
+        compiler: I,
+        executable: PathBuf,
+        digest: ContentId,
+        #[cfg(all(feature = "dist-client", target_os = "linux"))] script_driver: bool,
+    ) -> Self {
+        Self {
             executable,
             executable_digest: compiler.version().map_or(digest, |version| {
                 let mut m = CompilerKeyHasher::new();
@@ -1457,7 +1472,7 @@ where
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             script_driver,
             compiler,
-        })
+        }
     }
 
     fn extract_rocm_arg(args: &ParsedArguments, flag: &str) -> Option<PathBuf> {
@@ -2225,11 +2240,29 @@ where
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        let native_toolchain = if let Some(preparation) = native.clone()
+        let managed_generation = native
+            .as_ref()
+            .map(|preparation| preparation.managed_compiler(&self.executable))
+            .transpose()?
+            .flatten();
+        #[cfg(all(
+            feature = "dist-client",
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        let native_toolchain = if let Some(generation) = managed_generation {
+            Some(CCompilerIdentity {
+                executables: HashSet::new(),
+                driver: self.executable_digest,
+                implementation: vec![generation],
+                assembler: None,
+            })
+        } else if let Some(preparation) = native.clone()
             && matches!(
                 self.compiler.native_toolchain_kind(),
                 CCompilerKind::Gcc | CCompilerKind::Clang
-            ) {
+            )
+        {
             let packager = CToolchainPackager {
                 executable: self.executable.clone(),
                 kind: self.compiler.native_toolchain_kind(),
@@ -2333,19 +2366,19 @@ where
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let native_source = false;
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let source_proof = native.as_ref().zip(known_executables.as_ref()).and_then(
-            |(preparation, executables)| {
-                (!super::canonical_native::serialized_compiler_paths(&parsed_args)
-                    && !super::canonical_native::observes_invocation(&parsed_args)
-                    && !super::c_driver_environment::opaque_driver_extension(
+        let source_memo =
+            native
+                .as_ref()
+                .zip(known_executables.as_ref())
+                .and_then(|(_, executables)| {
+                    (!super::c_driver_environment::opaque_driver_extension(
                         &self.original_arguments,
                     ))
-                .then(|| super::source_preprocessing::Policy {
-                    preparation: preparation.clone(),
-                    executables: executables.clone(),
-                })
-            },
-        );
+                    .then(|| super::source_preprocessing::Policy {
+                        executables: executables.clone(),
+                        native_target: native_resolution.as_ref().map(|target| target.fingerprint),
+                    })
+                });
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let (source_result, source_observation, env_vars, source_query) = if native_source {
             let arguments = parsed_args
@@ -2364,7 +2397,7 @@ where
             let directory = cwd.clone();
             let query_environment = environment.clone();
             let stdin = self.stdin.clone();
-            let proof = source_proof.clone();
+            let memo = source_memo.clone();
             let (output, paths, query) = super::preparation::blocking(pool, move || {
                 super::gcc::trace_source_preprocessing(
                     kind,
@@ -2374,8 +2407,9 @@ where
                     &query_environment,
                     stdin.as_deref(),
                     (
+                        true,
                         crate::server::activity::IntervalKind::CPreprocessor,
-                        proof.as_ref(),
+                        memo.as_ref(),
                     ),
                 )
             })
@@ -2386,77 +2420,27 @@ where
                         .map_or(true, |path| !known.contains(&path))
                 })
             });
-            let environment = super::c_driver_environment::link_environment(
+            let mut environment = super::c_driver_environment::link_environment(
                 &arguments,
                 environment,
                 opaque_executable,
             );
+            // No caller epoch means the real compiler should use its clock.
+            // Only the key query receives a synthetic epoch.
+            environment.retain(|(name, _)| name != "SOURCE_DATE_EPOCH");
+            if let Some(epoch) = original_environment.as_ref().and_then(|env| {
+                env.iter()
+                    .rev()
+                    .find(|(name, _)| name == "SOURCE_DATE_EPOCH")
+            }) {
+                environment.push(epoch.clone());
+            }
+            environment.sort_unstable_by(|a, b| a.0.cmp(&b.0));
             // Only ordinary compiler source discovery can use relative
             // semantic coordinates. User extensions and unexpected helpers
             // can observe the entire physical namespace.
             let ast_reader = query == super::gcc::SourceQuery::AstReader;
             let absolute_identity = opaque || opaque_executable || ast_reader;
-            // The ordinary source compiler consumes the reproducible
-            // clock during preprocessing. Qualify equivalent epochs by
-            // asking that compiler, then execute with the same canonical
-            // representative. Arbitrary helpers and serialized compiler
-            // state retain their exact execution environment.
-            let (output, paths, environment) = if !absolute_identity
-                && known_executables.is_some()
-                && output.status.success()
-                && relocatable_object(&parsed_args)
-                && !super::canonical_native::serialized_compiler_paths(&parsed_args)
-                && !super::canonical_native::observes_invocation(&parsed_args)
-                && !super::c_driver_environment::opaque_driver_extension(&self.original_arguments)
-                && !self.original_arguments.iter().any(|arg| {
-                    let bytes = arg.as_encoded_bytes();
-                    bytes.starts_with(b"-B")
-                        || bytes.starts_with(b"-Xclang")
-                        || bytes.starts_with(b"-Xassembler")
-                        || bytes.starts_with(b"-mllvm")
-                })
-                && !environment.iter().any(|(name, value)| {
-                    !value.is_empty()
-                        && matches!(
-                            name.to_str(),
-                            Some("CCC_OVERRIDE_OPTIONS" | "GCC_EXEC_PREFIX" | "COMPILER_PATH")
-                        )
-                })
-                && validate_automatic_c_toolchain(&self.executable, &environment).is_ok()
-                && super::c_driver_environment::source_epoch_candidates(&environment).is_some()
-            {
-                let executable = self.executable.clone();
-                let args = parsed_args.clone();
-                let directory = cwd.clone();
-                let stdin = self.stdin.clone();
-                let proof = source_proof.clone();
-                super::preparation::blocking(pool, move || {
-                    let environment = super::c_driver_environment::qualify_source_epoch(
-                        environment,
-                        |candidate| {
-                            let (candidate_output, candidate_paths, candidate_query) =
-                                super::gcc::trace_source_preprocessing(
-                                    kind,
-                                    &executable,
-                                    &args,
-                                    &directory,
-                                    candidate,
-                                    stdin.as_deref(),
-                                    (crate::server::activity::IntervalKind::CAlternateClockPreprocessor, proof.as_ref()),
-                                )?;
-                            Ok(candidate_query == query
-                                && candidate_output.status == output.status
-                                && candidate_output.stdout == output.stdout
-                                && candidate_output.stderr == output.stderr
-                                && candidate_paths == paths)
-                        },
-                    );
-                    (output, paths, environment)
-                })
-                .await?
-            } else {
-                (output, paths, environment)
-            };
             // The original preprocessing and executable closure have already
             // been observed. Canonical macro spelling is used in the replay
             // argv, key, recorded metadata and verbose diagnostics alike.
@@ -2518,7 +2502,7 @@ where
             digest.audit_field("options/environment");
             for (name, value) in &environment {
                 if matches!(name.to_str(), Some("PATH" | "LD_LIBRARY_PATH" | "TMPDIR"))
-                    || (!absolute_identity && name == "SOURCE_DATE_EPOCH")
+                    || name == "SOURCE_DATE_EPOCH"
                 {
                     continue;
                 }
@@ -2619,7 +2603,11 @@ where
                     &directory,
                     &query_environment,
                     stdin.as_deref(),
-                    (crate::server::activity::IntervalKind::CPreprocessor, None),
+                    (
+                        false,
+                        crate::server::activity::IntervalKind::CPreprocessor,
+                        None,
+                    ),
                 )
             })
             .await??;
@@ -2983,9 +2971,9 @@ where
         }
 
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        // Observe the actual normalized execution namespace, not merely a
-        // hash of normalized source paths. Reuse the same compiler-qualified
-        // projection for ordinary relocatable objects and serialized IR.
+        // Construct the normalized execution namespace from the observed
+        // source closure and typed command operands. Do not execute a second
+        // frontend to qualify the transformation.
         let projection = if (gcov_candidate
             || canonical_native
                 .as_ref()
@@ -3000,7 +2988,7 @@ where
                 &preprocessor_output,
             )
             && let Some(paths) = &canonical_native
-            && let Some(preparation) = &native
+            && native.is_some()
             && let Some((_, observed, false)) = &source_observation
             && let Some(projection) = super::canonical_native::ExecutionProjection::new(paths)
                 .with_relative_geometry(
@@ -3056,39 +3044,27 @@ where
                     );
                     Ok(command)
                 });
-            match candidate {
-                Ok(command) => {
+            let candidate = match candidate {
+                Ok(_) => {
                     let observed = observed.clone();
-                    let directory = cwd.clone();
-                    let preparation = preparation.clone();
                     let additional = parsed_args
                         .extra_hash_files
                         .iter()
                         .chain(&parsed_args.extra_dist_files)
                         .cloned()
                         .collect::<Vec<_>>();
-                    let expected = projection.expected_preprocessing(&preprocessor_output);
-                    match super::preparation::blocking(pool, move || {
-                        projection.verify(
-                            &observed,
-                            &additional,
-                            &directory,
-                            &command,
-                            (source_query, &expected),
-                            &preparation,
-                        )
+                    super::preparation::blocking(pool, move || {
+                        projection.validate_placements(&observed, additional)?;
+                        Ok(projection)
                     })
                     .await?
-                    {
-                        Ok(projection) => Some(projection),
-                        Err(error) => {
-                            debug!("Canonical source projection rejected: {error:#}");
-                            None
-                        }
-                    }
                 }
+                Err(error) => Err(error),
+            };
+            match candidate {
+                Ok(projection) => Some(projection),
                 Err(error) => {
-                    debug!("Canonical source command rejected: {error:#}");
+                    debug!("Canonical source command unavailable: {error:#}");
                     None
                 }
             }
@@ -3328,8 +3304,6 @@ where
                     || flag.starts_with(b"-R")
                     || flag.starts_with(b"-Wno-error")
                     || flag.starts_with(b"-mllvm")
-                    || flag.starts_with(b"-fdiagnostics-")
-                    || flag == b"-v"
             })
             && parsed_args.common_args.iter().any(|arg| arg == "-Werror")
             && super::canonical_native::tokenless_translation_unit(&preprocessor_output)
@@ -3369,7 +3343,7 @@ where
                 let candidate = candidate.clone();
                 let directory = cwd.clone();
                 let environment = env_vars.clone();
-                let proof = source_proof.clone();
+                let memo = source_memo.clone();
                 let observed = super::preparation::blocking(pool, move || {
                     super::gcc::trace_source_preprocessing(
                         kind,
@@ -3379,8 +3353,9 @@ where
                         &environment,
                         None,
                         (
+                            true,
                             crate::server::activity::IntervalKind::CTokenlessPreprocessor,
-                            proof.as_ref(),
+                            memo.as_ref(),
                         ),
                     )
                 })
@@ -3399,63 +3374,8 @@ where
             } else {
                 None
             };
-            // The projected original and the canonical candidate are different
-            // commands. Qualify the candidate in the same execution geometry
-            // before reusing the original tree proof. The physical replay
-            // retains its original arguments and the already qualified tree.
-            let candidate_input = match (candidate_input, &replay.projection) {
-                (Some(input), Some(projection)) => {
-                    let mut transformer = dist::PathTransformer::new();
-                    projection.configure(&mut transformer);
-                    let command = self
-                        .compiler
-                        .generate_native_command(CCompileContext {
-                            path_transformer: &mut transformer,
-                            executable: &self.executable,
-                            parsed_args: &candidate,
-                            cwd: &cwd,
-                            env_vars: &env_vars,
-                            native_resolution: None,
-                            native_source: true,
-                        })
-                        .and_then(|mut command| {
-                            projection.command(&mut command)?;
-                            Ok(command)
-                        });
-                    if let (Ok(command), Some(preparation)) = (command, native.as_ref()) {
-                        let projection = projection.clone();
-                        let expected_tree = projection.verified_tree();
-                        let expected = projection.expected_preprocessing(&input);
-                        let paths = replay.paths.clone();
-                        let additional = candidate
-                            .extra_hash_files
-                            .iter()
-                            .chain(&candidate.extra_dist_files)
-                            .cloned()
-                            .collect::<Vec<_>>();
-                        let directory = cwd.clone();
-                        let preparation = preparation.clone();
-                        let verified = super::preparation::blocking(pool, move || {
-                            projection.verify(
-                                &paths,
-                                &additional,
-                                &directory,
-                                &command,
-                                (super::gcc::SourceQuery::Preprocessor, &expected),
-                                &preparation,
-                            )
-                        })
-                        .await?;
-                        match verified {
-                            Ok(proof) if proof.verified_tree() == expected_tree => Some(input),
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    }
-                }
-                (input, _) => input,
-            };
+            // The candidate has the same observed source closure and execution
+            // geometry; its actual preprocessed stream supplies the cache key.
             if let (Some(diagnostics), Some(input)) = (validation, candidate_input) {
                 let canonical_input =
                     PreprocessedAnalysis::new(&input, canonical_native.as_ref(), relative);
@@ -4687,7 +4607,6 @@ impl CInputsPackager {
         let mut inputs = pkg::CompilerInputs::new(path_transformer);
         let mut canonical = None;
         let mut source_prefix_maps = None;
-        let mut verified_tree = None;
         match source {
             CSourceInput::File { path, bytes, .. } => {
                 if super::discovery::sandbox_null_input(&path)? {
@@ -4703,7 +4622,6 @@ impl CInputsPackager {
                 files,
                 directories,
                 prefix_maps,
-                projection,
                 ..
             } => {
                 for directory in directories {
@@ -4713,13 +4631,6 @@ impl CInputsPackager {
                     inputs.file(&file, None)?;
                 }
                 source_prefix_maps = prefix_maps;
-                if let Some(projection) = projection {
-                    verified_tree = Some(
-                        projection
-                            .verified_tree()
-                            .context("missing source projection proof")?,
-                    );
-                }
             }
             CSourceInput::CanonicalAssembly(bytes) => canonical = Some(bytes),
             CSourceInput::Stdin(_) => {}
@@ -4729,7 +4640,6 @@ impl CInputsPackager {
         }
         let mut plan = inputs.into_native_input_plan()?;
         plan.source_prefix_maps = source_prefix_maps;
-        plan.verified_tree = verified_tree;
         if let Some(assembly) = canonical {
             use crate::build_runtime::{TreeMetadata, TreePath};
             plan.mapping.add_bytes(
@@ -4767,6 +4677,10 @@ pub(super) struct CToolchainPackager {
 
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
 impl CToolchainPackager {
+    pub(super) fn executable(&self) -> &Path {
+        &self.executable
+    }
+
     pub(super) const fn gnu_driver_arguments(&self) -> bool {
         matches!(self.kind, CCompilerKind::Gcc | CCompilerKind::Clang)
     }

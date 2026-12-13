@@ -21,12 +21,14 @@ pub(super) fn records(mut bytes: &[u8]) -> impl Iterator<Item = Result<Record<'_
         }
         let line_end = memchr::memchr(b'\n', bytes).unwrap_or(bytes.len());
         let line = &bytes[..line_end];
+        // GCC and Clang prefix printed commands with exactly one space.
+        // Indented diagnostic excerpts are not shell-quoted stage records.
         let kind = if line.starts_with(b"COLLECT_GCC_OPTIONS=") {
             RecordKind::CollectOptions
-        } else if line.first().is_some_and(u8::is_ascii_whitespace)
-            && !line.trim_ascii().is_empty()
-            && line.trim_ascii() != b"(in-process)"
-        {
+        } else if line.strip_prefix(b" ").is_some_and(|body| {
+            body.first().is_some_and(|byte| !byte.is_ascii_whitespace())
+                && body.trim_ascii_end() != b"(in-process)"
+        }) {
             RecordKind::Stage
         } else {
             RecordKind::Other

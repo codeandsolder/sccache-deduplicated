@@ -449,7 +449,9 @@ impl DependencySequence {
                 self.links = 0;
                 self.early = 0;
             }
-            DependencyRequest::Replay(_) => anyhow::bail!("origin replay is not a worker request"),
+            DependencyRequest::Replay(_) | DependencyRequest::ReplayWorking(_) => {
+                anyhow::bail!("origin replay is not a worker request")
+            }
         }
         Ok(self)
     }
@@ -489,6 +491,7 @@ pub enum DependencyRequest {
     EarlyArtifact(Box<EarlyArtifactProof>),
     /// Cache lookup only; never accepted from an executing worker.
     Replay(Box<RuntimeReplay>),
+    ReplayWorking(Box<WorkingRuntimeReplay>),
 }
 
 impl DependencyRequest {
@@ -513,7 +516,9 @@ impl DependencyRequest {
             Self::LinkResponse(response) => response.validate(),
             Self::Runtime(receipt) => receipt.validate(),
             Self::EarlyArtifact(prefix) => prefix.validate(),
-            Self::Replay(_) => anyhow::bail!("origin replay is not a worker request"),
+            Self::Replay(_) | Self::ReplayWorking(_) => {
+                anyhow::bail!("origin replay is not a worker request")
+            }
         }
     }
 }
@@ -857,6 +862,69 @@ impl RuntimeSeed {
     }
 }
 
+/// The producer action and all placement roots identify one opaque working set.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkingProducer {
+    pub action: crate::ActionKey,
+    pub roots: BTreeSet<TreePath>,
+}
+
+impl WorkingProducer {
+    /// Return the exact immutable layers making up this producer's result.
+    /// # Errors
+    /// Missing, duplicate or invalid working layer.
+    pub fn layers<'a>(&self, root: &'a ExecutionRoot) -> Result<Vec<&'a crate::TreeLayer>> {
+        ensure!(!self.roots.is_empty(), "empty working producer");
+        self.roots
+            .iter()
+            .map(|path| {
+                path.validate()?;
+                let mut matching = root
+                    .recipe
+                    .layers
+                    .iter()
+                    .filter(|layer| layer.destination.as_ref() == Some(path));
+                let layer = matching.next().context("missing producer layer")?;
+                ensure!(
+                    matching.next().is_none()
+                        && layer.source.is_none()
+                        && layer.kind == crate::TreeLayerKind::Immutable,
+                    "invalid producer layer"
+                );
+                Ok(layer)
+            })
+            .collect()
+    }
+}
+
+/// A historical coherent tree is a metadata witness for cache lookup, never
+/// an alternative set of execution inputs. External observations are replayed
+/// against this witness exactly as they were captured.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkingRuntimeReplay {
+    pub producer: WorkingProducer,
+    pub trees: BTreeMap<TreePath, TreeManifest>,
+    pub runtime: RuntimeReplay,
+}
+
+impl WorkingRuntimeReplay {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.trees.is_empty() && self.trees.keys().eq(self.producer.roots.iter()),
+            "incomplete working producer witness"
+        );
+        for (path, tree) in &self.trees {
+            path.validate()?;
+            tree.validate()?;
+        }
+        ensure!(
+            self.runtime.receipt.incremental_guard.is_none(),
+            "working replay must be a complete observation"
+        );
+        self.runtime.validate()
+    }
+}
+
 /// Only the approved attempt is used for runtime replay.
 ///
 /// Only the linker invocations in that attempt establish preflight
@@ -914,6 +982,7 @@ impl IncrementalProof {
 pub enum DependencyDiscovery {
     Link(Vec<LinkRequest>),
     Runtime(Box<RuntimeReplay>),
+    WorkingRuntime(Box<WorkingRuntimeReplay>),
 }
 
 impl DependencyDiscovery {
@@ -941,7 +1010,8 @@ impl DependencyDiscovery {
     pub fn from_execution<'a>(
         requests: impl IntoIterator<Item = DependencyRequest>,
         root: &ExecutionRoot,
-        manifest: impl FnMut(TreeId) -> Result<&'a TreeManifest>,
+        working: Option<&WorkingProducer>,
+        mut manifest: impl FnMut(TreeId) -> Result<&'a TreeManifest>,
     ) -> Result<Self> {
         let mut links = Vec::new();
         let mut receipt = None;
@@ -976,7 +1046,7 @@ impl DependencyDiscovery {
                         links.clear();
                     }
                 }
-                DependencyRequest::Replay(_) => {
+                DependencyRequest::Replay(_) | DependencyRequest::ReplayWorking(_) => {
                     anyhow::bail!("origin replay is not an execution receipt")
                 }
             }
@@ -997,11 +1067,38 @@ impl DependencyDiscovery {
                 // current bytes; no old result key or receipt chain survives.
                 return Ok(Self::Runtime(Box::new(proof.replay)));
             }
-            Self::Runtime(Box::new(RuntimeReplay {
+            let runtime = RuntimeReplay {
                 links,
-                seed: RuntimeSeed::from_root(root, manifest)?,
+                seed: RuntimeSeed::from_root(root, &mut manifest)?,
                 receipt: *receipt,
-            }))
+            };
+            if let Some(producer) = working {
+                let trees = producer
+                    .layers(root)?
+                    .into_iter()
+                    .map(|layer| {
+                        let tree = manifest(layer.tree)?;
+                        ensure!(
+                            tree.id()? == layer.tree,
+                            "working witness identity mismatch"
+                        );
+                        Ok((
+                            layer
+                                .destination
+                                .clone()
+                                .context("missing working destination")?,
+                            tree.clone(),
+                        ))
+                    })
+                    .collect::<Result<_>>()?;
+                Self::WorkingRuntime(Box::new(WorkingRuntimeReplay {
+                    producer: producer.clone(),
+                    trees,
+                    runtime,
+                }))
+            } else {
+                Self::Runtime(Box::new(runtime))
+            }
         } else {
             Self::Link(links)
         };
@@ -1016,6 +1113,7 @@ impl DependencyDiscovery {
                 links
             }
             Self::Runtime(replay) => return replay.validate(),
+            Self::WorkingRuntime(replay) => return replay.validate(),
         };
         for link in links {
             link.validate()?;
@@ -1045,6 +1143,11 @@ impl DependencyDiscovery {
                 limits.runtime_attempts > 0
                     && u32::try_from(replay.links.len())? <= limits.links_per_attempt,
                 "unexpected runtime discovery"
+            ),
+            Self::WorkingRuntime(replay) => ensure!(
+                limits.runtime_attempts > 0
+                    && u32::try_from(replay.runtime.links.len())? <= limits.links_per_attempt,
+                "unexpected working runtime discovery"
             ),
         }
         Ok(discovery)

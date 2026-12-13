@@ -15,6 +15,8 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(feature = "dist-server")]
+mod images;
 mod libraries;
 use libraries::Groups;
 pub use libraries::LibraryGroup;
@@ -32,9 +34,11 @@ pub(super) fn identity(file: &File) -> Result<Generation> {
 // Deeper paths are looked up exactly in the same live generation.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Index {
+    pub tree: TreeId,
     entries: BTreeMap<TreePath, TreeEntry>,
     linked: BTreeSet<TreePath>,
     pub targets: BTreeSet<String>,
+    pub compilers: BTreeMap<TreePath, crate::build_runtime::CompilerDriver>,
     pub libraries: BTreeMap<TreePath, LibraryGroup>,
 }
 
@@ -49,11 +53,14 @@ fn shallow(path: &[u8]) -> bool {
 impl Index {
     #[cfg(any(feature = "dist-server", test))]
     fn new(
+        id: TreeId,
         tree: &TreeManifest,
         targets: BTreeSet<String>,
+        compilers: BTreeMap<TreePath, crate::build_runtime::CompilerDriver>,
         libraries: BTreeMap<TreePath, LibraryGroup>,
     ) -> Self {
         Self {
+            tree: id,
             entries: tree
                 .entries
                 .iter()
@@ -69,6 +76,7 @@ impl Index {
                 })
                 .collect(),
             targets,
+            compilers,
             libraries,
         }
     }
@@ -127,11 +135,31 @@ fn subtree(entries: &Entries, path: &[u8], direct: bool) -> Entries {
 }
 
 pub(super) struct Mounted {
-    mount: InstallationMount,
+    source: InstallationSource,
     index: Index,
     encoded: File,
+    root_manifest: File,
     blobs: BTreeMap<crate::build_runtime::ContentId, u64>,
     groups: Groups,
+}
+
+enum InstallationSource {
+    Mount(InstallationMount),
+    #[cfg(feature = "dist-server")]
+    Image {
+        _root: File,
+        lease: crate::build_runtime::TreeLease,
+    },
+}
+
+impl InstallationSource {
+    fn lease(&self) -> &crate::build_runtime::TreeLease {
+        match self {
+            Self::Mount(mount) => mount.lease(),
+            #[cfg(feature = "dist-server")]
+            Self::Image { lease, .. } => lease,
+        }
+    }
 }
 
 impl Mounted {
@@ -144,18 +172,24 @@ impl Mounted {
             self.blobs.get(&blob.id) == Some(&blob.size),
             "blob is outside installation generation"
         );
-        self.mount.lease().open_physical(blob.id)
+        self.source.lease().open_physical(blob.id)
     }
 
     pub(super) fn library_files(&self, trees: &[TreeId]) -> Result<Vec<&File>> {
         trees
             .iter()
-            .map(|id| Ok(&self.groups.get(id)?.encoded))
+            .map(|id| {
+                if *id == self.index.tree {
+                    Ok(&self.root_manifest)
+                } else {
+                    Ok(&self.groups.get(id)?.encoded)
+                }
+            })
             .collect()
     }
 
     pub(super) fn entries(&self, paths: &[TreePath]) -> Vec<Option<TreeEntry>> {
-        let entries = &self.mount.lease().manifest().entries;
+        let entries = &self.source.lease().manifest().entries;
         paths
             .iter()
             .map(|path| entries.get(path).cloned())
@@ -164,7 +198,7 @@ impl Mounted {
 
     pub(super) fn subtree(&self, root: &TreePath, direct: bool) -> Entries {
         subtree(
-            &self.mount.lease().manifest().entries,
+            &self.source.lease().manifest().entries,
             root.as_bytes(),
             direct,
         )
@@ -182,7 +216,13 @@ impl Mounted {
             libraries: Arc::new(move |trees| {
                 trees
                     .iter()
-                    .map(|id| Ok(libraries.groups.get(id)?.manifest.clone()))
+                    .map(|id| {
+                        if *id == libraries.index.tree {
+                            Ok(libraries.source.lease().manifest().clone())
+                        } else {
+                            Ok(libraries.groups.get(id)?.manifest.clone())
+                        }
+                    })
                     .collect()
             }),
             provider: ReferenceBlobProvider::new(move |blob| {
@@ -196,7 +236,11 @@ impl Mounted {
 }
 
 #[derive(Default)]
-pub struct Installations(BTreeMap<Generation, Arc<Mounted>>);
+pub struct Installations {
+    fixed: BTreeMap<Generation, Arc<Mounted>>,
+    #[cfg(feature = "dist-server")]
+    images: images::Images,
+}
 
 impl Installations {
     #[cfg(feature = "dist-server")]
@@ -222,9 +266,9 @@ impl Installations {
             let (_, file) = super::digests::open_trusted_catalog(&config.recipe)?;
             let recipe = crate::build_runtime::InstallationRecipe::read(file)?;
             let lease = store
-                .lease_recipe(&recipe.tree_recipe()?)
+                .publish_installation(&recipe)
                 .context("installation component trees must be resident in the local CAS")?;
-            let tree = lease.manifest().clone();
+            let tree = lease.manifest();
             // The configured mount is explicitly public. Its blob broker
             // must not bypass private permissions on any component entry.
             ensure!(
@@ -244,9 +288,12 @@ impl Installations {
                 .filter_map(|name| name.strip_prefix("rust-std-").map(str::to_owned))
                 .collect();
             let mount = InstallationMount::new(lease, &config.root, true)?;
-            Self::insert(&mut generations, mount, targets)?;
+            Self::insert(&mut generations, mount, targets, recipe.compilers)?;
         }
-        Ok(Self(generations))
+        Ok(Self {
+            fixed: generations,
+            ..Self::default()
+        })
     }
 
     #[cfg(any(feature = "dist-server", test))]
@@ -254,44 +301,97 @@ impl Installations {
         generations: &mut BTreeMap<Generation, Arc<Mounted>>,
         mount: InstallationMount,
         targets: BTreeSet<String>,
+        compilers: BTreeMap<TreePath, crate::build_runtime::CompilerDriver>,
     ) -> Result<()> {
-        let tree = mount.lease().manifest();
-        let blobs = tree.blobs()?;
-        let mut groups = Groups::new(tree)?;
-        let index = Index::new(tree, targets, std::mem::take(&mut groups.selections));
-        let encoded = super::probe_artifact::encode(&index)?;
         let generation = identity(mount.root())?;
+        let mounted = Self::describe(InstallationSource::Mount(mount), targets, compilers)?;
         ensure!(
-            generations
-                .insert(
-                    generation,
-                    Arc::new(Mounted {
-                        mount,
-                        index,
-                        encoded,
-                        blobs,
-                        groups,
-                    })
-                )
-                .is_none(),
+            generations.insert(generation, mounted).is_none(),
             "duplicate installation generation"
         );
         Ok(())
     }
 
+    #[cfg(any(feature = "dist-server", test))]
+    fn describe(
+        source: InstallationSource,
+        targets: BTreeSet<String>,
+        compilers: crate::build_runtime::CompilerDescriptors,
+    ) -> Result<Arc<Mounted>> {
+        let tree = source.lease().manifest();
+        let blobs = tree.blobs()?;
+        let mut groups = Groups::new(tree)?;
+        let index = Index::new(
+            source.lease().id(),
+            tree,
+            targets,
+            compilers,
+            std::mem::take(&mut groups.selections),
+        );
+        let encoded = super::probe_artifact::encode(&index)?;
+        let root_manifest = super::probe_artifact::encode(tree)?;
+        Ok(Arc::new(Mounted {
+            source,
+            index,
+            encoded,
+            root_manifest,
+            blobs,
+            groups,
+        }))
+    }
+
     #[cfg(test)]
     pub(crate) fn fixture(mount: InstallationMount, targets: BTreeSet<String>) -> Result<Self> {
+        Self::fixture_with_compilers(mount, targets, BTreeMap::new())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_with_compilers(
+        mount: InstallationMount,
+        targets: BTreeSet<String>,
+        compilers: crate::build_runtime::CompilerDescriptors,
+    ) -> Result<Self> {
         let mut generations = BTreeMap::new();
-        Self::insert(&mut generations, mount, targets)?;
-        Ok(Self(generations))
+        Self::insert(&mut generations, mount, targets, compilers)?;
+        Ok(Self {
+            fixed: generations,
+            ..Self::default()
+        })
     }
 
-    pub(super) fn get(&self, generation: Generation) -> Option<&Arc<Mounted>> {
-        self.0.get(&generation)
+    pub(super) fn get(&self, generation: Generation) -> Result<Option<Arc<Mounted>>> {
+        if let Some(mounted) = self.fixed.get(&generation) {
+            return Ok(Some(Arc::clone(mounted)));
+        }
+        #[cfg(feature = "dist-server")]
+        return self.images.get(generation);
+        #[cfg(not(feature = "dist-server"))]
+        Ok(None)
     }
 
-    pub(super) fn local(&self, root: &File) -> Result<Option<Proof>> {
-        Ok(self.get(identity(root)?).map(Mounted::proof))
+    pub(super) fn admit(
+        &self,
+        root: &File,
+        store: Option<&crate::build_runtime::NativeStore>,
+    ) -> Result<Option<Arc<Mounted>>> {
+        let generation = identity(root)?;
+        if let Some(mounted) = self.get(generation)? {
+            return Ok(Some(mounted));
+        }
+        #[cfg(feature = "dist-server")]
+        if let Some(store) = store {
+            return self.images.admit(root, generation, store);
+        }
+        let _ = store;
+        Ok(None)
+    }
+
+    pub(super) fn local(
+        &self,
+        root: &File,
+        store: Option<&crate::build_runtime::NativeStore>,
+    ) -> Result<Option<Proof>> {
+        Ok(self.admit(root, store)?.as_ref().map(Mounted::proof))
     }
 }
 
@@ -313,6 +413,200 @@ pub fn unobscured(root: &Path) -> Result<bool> {
         }
     }
     Ok(true)
+}
+
+/// The release's compiler role and exact executable selected by the caller.
+pub struct ManagedCompiler {
+    pub executable: std::path::PathBuf,
+    pub root: std::path::PathBuf,
+    pub driver: crate::build_runtime::CompilerDriver,
+    pub digest: crate::build_runtime::ContentId,
+}
+
+/// Select the descriptor by the actual immutable mount and invoked path.
+pub fn compiler_descriptor(
+    executable: &Path,
+    mut admit: impl FnMut(&File) -> Result<Option<Proof>>,
+) -> Result<Option<ManagedCompiler>> {
+    use std::os::unix::ffi::OsStrExt;
+    let parent = executable.parent().context("compiler path has no parent")?;
+    // The usual system binary and ordinary Rustup directory are not
+    // managed mounts. Avoid canonicalization and broker calls in that case.
+    if rustix::fs::statfs(parent)?.f_type != libc::FUSE_SUPER_MAGIC {
+        return Ok(None);
+    }
+    let parent = parent.canonicalize()?;
+    let invoked = parent.join(
+        executable
+            .file_name()
+            .context("compiler path has no filename")?,
+    );
+    let physical = invoked.canonicalize()?;
+    for root in parent.ancestors() {
+        let file = File::open(root)?;
+        if rustix::fs::fstatfs(&file)?.f_type != libc::FUSE_SUPER_MAGIC {
+            break;
+        }
+        let Some(proof) = admit(&file)? else {
+            continue;
+        };
+        let verified = VerifiedRoot::new(root.to_owned(), file, proof)?;
+        let relative = invoked.strip_prefix(root)?;
+        let key = TreePath::new(relative.as_os_str().as_bytes().to_vec())?;
+        let driver = verified
+            .proof
+            .index
+            .compilers
+            .get(&key)
+            .context("compiler is not declared by its managed installation")?
+            .clone();
+        let physical = physical
+            .strip_prefix(root)
+            .context("compiler escapes managed installation")?;
+        let entry = verified
+            .entry(physical.as_os_str().as_bytes())?
+            .context("managed compiler executable missing")?;
+        let entry = match entry {
+            TreeEntry::Hardlink(target) => verified
+                .entry(target.as_bytes())?
+                .context("managed compiler hardlink target missing")?,
+            entry => entry,
+        };
+        let TreeEntry::File { blob, metadata } = entry else {
+            anyhow::bail!("managed compiler must resolve to a regular executable");
+        };
+        ensure!(
+            metadata.mode & 0o100 != 0,
+            "managed compiler is not executable"
+        );
+        return Ok(Some(ManagedCompiler {
+            executable: invoked,
+            root: root.to_owned(),
+            driver,
+            digest: blob.id,
+        }));
+    }
+    Ok(None)
+}
+
+/// The runtime launcher exposes the selected immutable build base here.
+/// Its contents and logical paths are the same as the caller runtime image.
+pub const ENVIRONMENT_ROOT: &str = "/run/sccache-environment";
+
+/// A complete immutable build environment, not a mutable compiler inventory.
+pub struct ManagedEnvironment {
+    proof: Proof,
+    tree: std::sync::OnceLock<crate::build_runtime::PreparedTree>,
+}
+
+impl ManagedEnvironment {
+    pub fn select(
+        root: &Path,
+        admit: impl FnOnce(&File) -> Result<Option<Proof>>,
+    ) -> Result<Option<Self>> {
+        let descriptor = match File::open(root) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let proof = admit(&descriptor)?.context("selected build environment is not admitted")?;
+        Ok(Some(Self {
+            proof,
+            tree: std::sync::OnceLock::new(),
+        }))
+    }
+
+    pub const fn id(&self) -> TreeId {
+        self.proof.index.tree
+    }
+
+    pub fn tree(&self) -> Result<crate::build_runtime::PreparedTree> {
+        if let Some(tree) = self.tree.get() {
+            return Ok(tree.clone());
+        }
+        let tree = prepare_generation(&self.proof)?;
+        // A concurrent consumer can only publish the same generation.
+        Ok(self.tree.get_or_init(|| tree).clone())
+    }
+
+    /// The invocation name, not the symlink's target basename, selects
+    /// compiler grammar (gcc/g++, clang/clang++, etc.).
+    pub fn compiler(&self, executable: &Path) -> Result<Option<ManagedCompiler>> {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(relative) = executable.strip_prefix("/") else {
+            return Ok(None);
+        };
+        let key = relative.as_os_str().as_bytes();
+        let Some(driver) = self.proof.index.compilers.get(key).cloned() else {
+            return Ok(None);
+        };
+        let blob = self
+            .file(executable)?
+            .context("declared compiler missing from environment")?;
+        let root = executable
+            .parent()
+            .and_then(Path::parent)
+            .context("compiler has no installation directory")?
+            .to_owned();
+        Ok(Some(ManagedCompiler {
+            executable: executable.to_owned(),
+            root,
+            driver,
+            digest: blob.id,
+        }))
+    }
+
+    /// Resolve regular files using the immutable namespace, including its
+    /// symlink/hardlink topology. No installed file is opened or hashed.
+    pub fn file(&self, path: &Path) -> Result<Option<BlobRef>> {
+        use crate::build_runtime::runtime_receipt::{
+            ObservedPath,
+            namespace::{ManifestNamespace, ManifestObject, NamespaceLookup},
+        };
+        use std::os::unix::ffi::OsStrExt;
+        if !path.is_absolute() {
+            return Ok(None);
+        }
+        let tree = self.tree()?;
+        let namespace = ManifestNamespace::new(tree.manifest(), BTreeMap::new())?;
+        Ok(
+            match namespace.resolve(
+                &ObservedPath::new(path.as_os_str().as_bytes().to_vec())?,
+                true,
+            )? {
+                NamespaceLookup::Present {
+                    object: ManifestObject::Entry(TreeEntry::File { blob, .. }),
+                    ..
+                } => Some(*blob),
+                _ => None,
+            },
+        )
+    }
+}
+
+/// Obtain a complete installation tree through its existing generation
+/// lease, without enumerating or reading installed files in the caller.
+#[cfg(all(
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub fn prepared_installation(
+    root: &Path,
+    admit: impl FnOnce(&File) -> Result<Option<Proof>>,
+) -> Result<crate::build_runtime::PreparedTree> {
+    let descriptor = File::open(root)?;
+    let proof = admit(&descriptor)?.context("managed installation is not mounted")?;
+    prepare_generation(&proof)
+}
+
+fn prepare_generation(proof: &Proof) -> Result<crate::build_runtime::PreparedTree> {
+    let id = proof.index.tree;
+    let mut manifests = (proof.libraries)(&[id])?;
+    ensure!(manifests.len() == 1, "invalid installation tree response");
+    let manifest = manifests.pop().context("missing installation manifest")?;
+    let tree = crate::build_runtime::PreparedTree::from_references(manifest, &proof.provider)?;
+    ensure!(tree.id() == id, "installation tree identity mismatch");
+    Ok(tree)
 }
 
 /// Executor-local admission. This is a live root, not an assertion about

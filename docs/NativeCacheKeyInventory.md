@@ -43,9 +43,10 @@ operation, not a distinct result identity.
 
 Do not hash native debug compilation directories, directory spellings in line
 markers, debug/file/macro prefix-map operands, or independent output destinations.
-Actual expanded string literals remain inputs, including date/time macro
-expansions from `SOURCE_DATE_EPOCH`. That setting is not a separate result
-fingerprint for ordinary preprocessed C and is not passed to its worker. Ordinary single-object outputs
+Actual expanded string literals remain inputs except compiler-provided clock
+macros in native GCC/Clang source-key preprocessing. `SOURCE_DATE_EPOCH` is
+execution-only for those source-replay actions; real compilation retains the
+caller setting and a hit retains the original artifact timestamps. Ordinary single-object outputs
 use the same execution destination. Multi-artifact output relationships and
 runtime profiling destinations remain meaningful inputs. Source-replay builds
 also retain the original source bytes required for macro-spelling and comment
@@ -64,8 +65,9 @@ Dependency files are generated in the receiving checkout from the discovery
 records. The compiler action does not emit them. `--emit=dep-info`, the
 `-Zdep-info-omit-d-target` delivery policy and the `artifacts` JSON notification
 flag do not contribute to native result identity. Generate artifact notifications
-for the actual receiving paths on hits and misses; preserve other diagnostic
-controls. Parse rustc's unambiguous per-file prerequisite rules and validate
+for the actual receiving paths on hits and misses. Diagnostic-only directory
+spelling is excluded from native compiler result identity; preserve controls
+that affect compilation semantics. Parse rustc's unambiguous per-file prerequisite rules and validate
 the combined target rule rather than splitting on ambiguous escaped spaces.
 Native nightly dep-info reports binary dependencies; stable compilers and
 proc-macro compilations discover successful file reads in the dependency probe,

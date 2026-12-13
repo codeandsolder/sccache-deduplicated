@@ -32,7 +32,7 @@ const TALLY_STARTS: [u8; 4] = [TOTAL, PAYLOAD, ZERO_BYTE, NO_ARTIFACTS];
 
 #[derive(Clone, Copy)]
 pub(super) struct OutputIdentity {
-    digest: [u8; 32],
+    pub(super) digest: [u8; 32],
     class: DuplicateOutputClass,
 }
 
