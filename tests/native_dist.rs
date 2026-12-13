@@ -2529,27 +2529,7 @@ fn request_traces_follow_real_worker_and_cache_hit() -> Result<()> {
         );
         fs::remove_file(root.join("probe.o"))?;
     }
-    let spans = collector.collect(|spans| {
-        spans
-            .iter()
-            .filter(|span| span.name == "compile" && span.parent_span_id.is_empty())
-            .count()
-            >= 2
-            && spans.iter().any(|span| span.name == "worker_job")
-            && spans.iter().any(|span| span.name == "allocate_worker")
-            && spans
-                .iter()
-                .filter(|span| {
-                    trace_attribute(span, "sccache.key.kind").as_deref()
-                        == Some("c-input-details-v4")
-                })
-                .count()
-                >= 2
-            && spans
-                .iter()
-                .filter(|span| span.name == "compile" && span.parent_span_id.is_empty())
-                .all(|root| realized_argument_span(spans, root).is_some())
-    })?;
+    let spans = collector.collect(complete_trace_pair)?;
     let worker_name = fixture_worker_name(root)?;
     verify_trace_pair(&spans, &worker_name, fleet.worker_id)?;
     assert_eq!(
@@ -2599,6 +2579,27 @@ fn request_traces_follow_real_worker_and_cache_hit() -> Result<()> {
     service.stop()?;
     fleet.finish()?;
     Ok(())
+}
+
+fn complete_trace_pair(spans: &[opentelemetry_proto::tonic::trace::v1::Span]) -> bool {
+    spans
+        .iter()
+        .filter(|span| span.name == "compile" && span.parent_span_id.is_empty())
+        .count()
+        >= 2
+        && spans.iter().any(|span| span.name == "worker_job")
+        && spans.iter().any(|span| span.name == "allocate_worker")
+        && spans
+            .iter()
+            .filter(|span| {
+                trace_attribute(span, "sccache.key.kind").as_deref() == Some("c-input-details-v4")
+            })
+            .count()
+            >= 2
+        && spans
+            .iter()
+            .filter(|span| span.name == "compile" && span.parent_span_id.is_empty())
+            .all(|root| realized_argument_span(spans, root).is_some())
 }
 
 fn trace_attribute(
