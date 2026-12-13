@@ -2343,6 +2343,7 @@ where
                 .then(|| super::source_preprocessing::Policy {
                     preparation: preparation.clone(),
                     executables: executables.clone(),
+                    native_target: native_resolution.as_ref().map(|target| target.fingerprint),
                 })
             },
         );

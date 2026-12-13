@@ -17,6 +17,7 @@ use std::{
 pub(super) struct Policy {
     pub(super) preparation: NativePreparation,
     pub(super) executables: HashSet<PathBuf>,
+    pub(super) native_target: Option<crate::build_runtime::ContentId>,
 }
 
 pub(super) struct Query<'a> {
@@ -273,14 +274,6 @@ mod retained {
 
         let mut arguments = arguments.iter();
         while let Some(argument) = arguments.next() {
-            // The physical preprocessor still sees the original native
-            // target flag. A file witness cannot establish that the next
-            // process runs with the same CPU features (e.g. heterogeneous
-            // cores or a changed affinity mask). The existing backend
-            // target resolution is not an observation of this process.
-            if super::super::c::is_native_codegen_arg(argument) {
-                return false;
-            }
             let option = argument.as_encoded_bytes();
             if option == b"-Xclang" {
                 if !arguments
@@ -339,9 +332,6 @@ mod retained {
             &["-fmodules"],
             &["-Xclang"],
             &["-ftime-report"],
-            &["-march=native"],
-            &["-mcpu=native"],
-            &["-mtune=native"],
             &["-v"],
         ] {
             assert!(!witnessable_options(&options(args)));
@@ -594,6 +584,7 @@ mod retained {
                     self.executable,
                     super::super::invocation_argv0(self.executable.as_os_str()),
                     self.arguments,
+                    policy.native_target,
                     self.cwd,
                     self.environment,
                     self.stdin.map(ContentId::of),

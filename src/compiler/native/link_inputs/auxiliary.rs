@@ -26,7 +26,6 @@ pub(in crate::compiler::native) struct AuxiliaryOutputs {
     pub files: BTreeMap<PathBuf, AuxiliaryFile>,
     pub generated_dirs: BTreeSet<PathBuf>,
     pub create_parent_files: BTreeSet<PathBuf>,
-    pub fresh: bool,
 }
 
 impl AuxiliaryOutputs {
@@ -69,7 +68,6 @@ impl AuxiliaryOutputs {
         }
         self.generated_dirs.extend(other.generated_dirs);
         self.create_parent_files.extend(other.create_parent_files);
-        self.fresh |= other.fresh;
     }
 }
 
@@ -272,7 +270,6 @@ impl GccSidecars {
             b"-fno-save-optimization-record" => {
                 self.enabled.remove(&OptimizationRecord);
             }
-            b"-ftime-report" | b"-ftime-report-details" => outputs.fresh = true,
             // These are modifiers, not requests to produce a dump file.
             b"-fdump-passes"
             | b"-fdump-noaddr"
@@ -391,7 +388,6 @@ fn clang_outputs(args: &[OsString], outputs: &mut AuxiliaryOutputs) -> Result<()
                 );
             }
             b"-ftime-trace" | b"-stats-file" => {
-                outputs.fresh = true;
                 outputs.file(
                     PathBuf::from(
                         args.next()
@@ -399,9 +395,6 @@ fn clang_outputs(args: &[OsString], outputs: &mut AuxiliaryOutputs) -> Result<()
                     ),
                     false,
                 );
-            }
-            b"-ftime-report" | b"-ftime-report=per-pass" | b"-ftime-report=per-pass-run" => {
-                outputs.fresh = true;
             }
             b"-o" | b"-D" | b"-U" | b"-I" | b"-include" | b"-imacros" | b"-isystem"
             | b"-iquote" | b"-idirafter" | b"-dependency-file" | b"-MT" | b"-MQ" | b"-triple"
@@ -413,7 +406,6 @@ fn clang_outputs(args: &[OsString], outputs: &mut AuxiliaryOutputs) -> Result<()
                     .strip_prefix(b"-ftime-trace=")
                     .or_else(|| flag.strip_prefix(b"-stats-file="))
                 {
-                    outputs.fresh = true;
                     outputs.file(PathBuf::from(OsStr::from_bytes(path)), true);
                 } else if let Some(path) = flag
                     .strip_prefix(b"-coverage-notes-file=")
@@ -580,7 +572,6 @@ mod tests {
                 ))
                 .collect()
         );
-        assert!(outputs.fresh);
         Ok(())
     }
     #[test]

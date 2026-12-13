@@ -3016,7 +3016,13 @@ impl CSourceProofFixture {
         } = self;
         let caller_owned = *caller_owned;
         let run_with = |extra: &[&str], epoch: &str, cpath: Option<&Path>| {
-            self.run(service, direct, collector, extra, epoch, cpath)
+            // Native CPU selection is an ordinary input to warm reuse.
+            let mut flags = Vec::new();
+            if cfg!(target_arch = "x86_64") && !caller_owned && matches!(*name, "gcc" | "clang") {
+                flags.push("-march=native");
+            }
+            flags.extend_from_slice(extra);
+            self.run(service, direct, collector, &flags, epoch, cpath)
         };
         let run = || run_with(&[], "1700000000", None);
         let (cold, cold_trace, object, dependencies, diagnostics, _) = run()?;
@@ -7830,8 +7836,8 @@ fn native_staged_driver_phases() -> Result<()> {
     direct_compiler_stages(&[
         ("exact driver phases", native_exact_driver_phase_contract),
         (
-            "auxiliary artifacts and fresh traces",
-            native_driver_auxiliary_artifacts_and_fresh_traces,
+            "auxiliary artifacts and timing replay",
+            native_driver_auxiliary_artifacts_and_timing_replay,
         ),
     ])
 }
@@ -12072,7 +12078,7 @@ fn native_external_script_driver(fixture: &DirectCompilerFixture<'_>) -> Result<
 
 /// Native actions must deliver the complete driver output contract, including
 /// artifacts not named until the compiler actually executes.
-fn native_driver_auxiliary_artifacts_and_fresh_traces(
+fn native_driver_auxiliary_artifacts_and_timing_replay(
     fixture: &DirectCompilerFixture<'_>,
 ) -> Result<()> {
     let cwd = fixture.cwd;
@@ -12086,7 +12092,7 @@ fn native_driver_auxiliary_artifacts_and_fresh_traces(
     }
     if clang.is_file() {
         verify_clang_auxiliary_artifacts(fixture, clang)?;
-        verify_fresh_time_trace(fixture, clang)?;
+        verify_time_trace_replay(fixture, clang)?;
     }
     assert_eq!(fs::read(cwd.join("unrelated"))?, b"untouched");
     assert_eq!(
@@ -12255,7 +12261,7 @@ fn verify_clang_auxiliary_artifacts(
     Ok(())
 }
 
-fn verify_fresh_time_trace(fixture: &DirectCompilerFixture<'_>, clang: &Path) -> Result<()> {
+fn verify_time_trace_replay(fixture: &DirectCompilerFixture<'_>, clang: &Path) -> Result<()> {
     let cwd = fixture.cwd;
     fs::create_dir(cwd.join("traces"))?;
     let args = ["-c", "-ftime-trace=traces", "aux.c", "-o", "timed.o"];
@@ -12264,14 +12270,19 @@ fn verify_fresh_time_trace(fixture: &DirectCompilerFixture<'_>, clang: &Path) ->
     let trace = cwd.join("traces/timed.json");
     let first = fs::read(&trace)?;
     assert!(serde_json::from_slice::<serde_json::Value>(&first)?["traceEvents"].is_array());
+    let object = fs::read(cwd.join("timed.o"))?;
     fs::remove_file(&trace)?;
-    assert_eq!(
-        action_report(&fixture.run(clang, &args, None)?)?,
-        (key, "worker".into())
+    fs::remove_file(cwd.join("timed.o"))?;
+    fixture.verify_action(&fixture.run(clang, &args, None)?, (&key, "hit"))?;
+    assert_eq!(fs::read(&trace)?, first);
+    assert_eq!(fs::read(cwd.join("timed.o"))?, object);
+    let refreshed = fixture.run_configured(clang, &args, None, |command| {
+        command.env("SCCACHE_RECACHE", "1");
+    })?;
+    fixture.verify_action(&refreshed, (&key, "worker"))?;
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(&trace)?)?["traceEvents"].is_array()
     );
-    let second = fs::read(&trace)?;
-    assert!(serde_json::from_slice::<serde_json::Value>(&second)?["traceEvents"].is_array());
-    assert_ne!(first, second);
     Ok(())
 }
 
