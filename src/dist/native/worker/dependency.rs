@@ -72,7 +72,7 @@ impl<'a> DependencyExecution<'a> {
         self.root = resolution.root;
         if matches!(
             resolution.decision,
-            DependencyDecision::Incremental { .. }
+            DependencyDecision::Preflight { .. }
                 | DependencyDecision::Retry
                 | DependencyDecision::RetryCold
         ) {
@@ -324,15 +324,13 @@ impl<'a> DependencyExecution<'a> {
                 None
             }
         };
-        if let Some(seed) = &seed {
-            let DependencyDecision::Incremental { reuse } = self.resolve(
-                DependencyRequest::Incremental(Box::new(seed.proof().clone())),
-            )?
-            else {
-                anyhow::bail!("incremental preflight received an execution decision");
-            };
-            self.reuse_incremental = reuse;
-        }
+        let DependencyDecision::Preflight { reuse } = self.resolve(
+            DependencyRequest::Preflight(seed.as_ref().map(|seed| Box::new(seed.proof().clone()))),
+        )?
+        else {
+            anyhow::bail!("runtime preflight received an execution decision");
+        };
+        self.reuse_incremental = reuse;
         for _ in 0..max_attempts {
             spec.root = self.root.clone();
             let authorized = seed.as_ref().filter(|_| self.reuse_incremental);
@@ -424,7 +422,7 @@ impl<'a> DependencyExecution<'a> {
                         Ok(Some(incremental_guard))
                     }
                     DependencyDecision::EarlyArtifact { .. }
-                    | DependencyDecision::Incremental { .. }
+                    | DependencyDecision::Preflight { .. }
                     | DependencyDecision::Link(_)
                     | DependencyDecision::LinkSnapshot(_) => {
                         anyhow::bail!("runtime receipt received a linker decision")

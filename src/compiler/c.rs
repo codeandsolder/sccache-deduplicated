@@ -5134,7 +5134,7 @@ impl CToolchainPackager {
                     &self.cwd,
                 )?;
                 additional.observe(&executable, &libraries)?;
-                builder.add_resolved_executable(&executable, &libraries)?;
+                builder.add_resolved_executable(&executable, &libraries, &self.cwd)?;
             }
         } else {
             for executable in inventory.executables {
