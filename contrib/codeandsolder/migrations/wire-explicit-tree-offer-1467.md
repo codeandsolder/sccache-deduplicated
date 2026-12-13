@@ -10,3 +10,5 @@ previous peers.
 Drain unfinished actions and transition scheduler, workers and clients
 together. Rollback likewise requires a coordinated fleet transition.
 Persistent CAS, result identity, catalog data and cache epoch are unchanged.
+
+Schema-change: 07851444f4bf6bff278108d40948d0be7e37a6e2feed575b92259e5142194292
