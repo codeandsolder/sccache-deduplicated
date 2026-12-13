@@ -1138,6 +1138,39 @@ impl LinkInputs {
         relocation::discover(driver, closure, capture, environment, &relocatable, source)
     }
 
+    /// Select a namespace for the complete driver invocation, including
+    /// frontend observations when the driver generates its own link inputs.
+    fn select_driver_coordinates(
+        &self,
+        driver: &mut driver::DriverPlan,
+        closure: &closure::LinkClosure,
+        capture: &super::link_capture::CapturedInvocation,
+        environment: &BTreeMap<OsString, OsString>,
+        ordinary_inputs: &dyn Fn() -> bool,
+    ) -> (Option<PathBuf>, Option<compile::ProjectedSource>) {
+        let source = observe_compound_source(driver, closure, capture, environment);
+        let Some(root) = self.relative_link_root(
+            driver,
+            closure,
+            capture,
+            environment,
+            ordinary_inputs,
+            source.as_ref(),
+        ) else {
+            return (None, None);
+        };
+        let Some(source) = source else {
+            return (Some(root), None);
+        };
+        match source.project(&driver.executable, capture, environment, &root) {
+            Ok(projected) => (Some(root), Some(projected)),
+            Err(error) => {
+                debug!("compound source coordinates rejected: {error:#}");
+                (None, None)
+            }
+        }
+    }
+
     fn prepare_link_toolchain(
         &self,
         driver: &driver::DriverPlan,
@@ -1424,36 +1457,18 @@ impl LinkInputs {
         // The verified loader closure replaces the caller's search path, and
         // ordinary driver execution does not retain orchestration variables.
         let mut environment = execution_environment(capture, &tools, preserve_search);
-        let source = relocate_relative
-            .and_then(|_| observe_compound_source(&mut driver, &closure, capture, &environment));
-        let generated = |path: &Path| {
-            generated_paths.contains(path) || driver.compilation.generated.contains(path)
-        };
-        let mut relative_root = relocate_relative.and_then(|_| {
-            self.relative_link_root(
-                &driver,
+        let (mut relative_root, compound) = relocate_relative.map_or((None, None), |_| {
+            self.select_driver_coordinates(
+                &mut driver,
                 &closure,
                 capture,
                 &environment,
                 &ordinary_inputs,
-                source.as_ref(),
             )
         });
-        let compound = relative_root
-            .as_ref()
-            .zip(source.as_ref())
-            .and_then(|(root, source)| {
-                match source.project(&driver.executable, capture, &environment, root) {
-                    Ok(projected) => Some(projected),
-                    Err(error) => {
-                        debug!("compound source coordinates rejected: {error:#}");
-                        None
-                    }
-                }
-            });
-        if source.is_some() && compound.is_none() {
-            relative_root = None;
-        }
+        let generated = |path: &Path| {
+            generated_paths.contains(path) || driver.compilation.generated.contains(path)
+        };
         let independent_output_arguments = relative_root.as_ref().and_then(|_| {
             independent_output_arguments(&driver, &closure, capture, &ordinary_inputs)
         });

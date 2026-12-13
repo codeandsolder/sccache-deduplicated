@@ -1,7 +1,7 @@
 //! Metadata-only compiler queries use the same path inventory as execution.
-use super::{MappedMetadata, MappedTree, Source};
+use super::{MappedMetadata, MappedTree, Source, mapped_file_metadata};
 use crate::{
-    FileVersion, TreeMetadata,
+    FileVersion,
     sandbox::{MountAccess, SandboxPath, SandboxPlan},
 };
 use anyhow::{Context, Result, ensure};
@@ -33,17 +33,7 @@ impl RestrictedProbeInputs {
             source,
             rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
         )?;
-        let normalized = match policy {
-            MappedMetadata::Preserve => crate::source::metadata(&stat)?,
-            MappedMetadata::NormalizeTimestamp(modified) => TreeMetadata {
-                modified,
-                ..crate::source::metadata(&stat)?
-            },
-            MappedMetadata::Normalize(modified) => TreeMetadata {
-                modified,
-                ..TreeMetadata::compiler_file(metadata.mode())
-            },
-        };
+        let normalized = mapped_file_metadata(&stat, policy)?;
         let public = normalized.mode & 0o005;
         if metadata.mode() & public == public {
             OpenOptions::new()
