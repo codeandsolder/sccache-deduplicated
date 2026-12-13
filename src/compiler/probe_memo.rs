@@ -401,15 +401,14 @@ impl ProbeMemo {
         work: impl FnOnce(bool) -> Result<(T, bool)>,
     ) -> Result<T> {
         self.transact(ProbeKey(key), |candidate| {
-            let (result, retain) = work(candidate == Some(&[1]))?;
-            Ok((
-                result,
-                if retain {
-                    Update::Publish(vec![1])
-                } else {
-                    Update::Discard
-                },
-            ))
+            let present = candidate == Some(&[1]);
+            let (result, retain) = work(present)?;
+            let update = match (present, retain) {
+                (true, true) => Update::Keep,
+                (false, true) => Update::Publish(vec![1]),
+                (_, false) => Update::Discard,
+            };
+            Ok((result, update))
         })
     }
 

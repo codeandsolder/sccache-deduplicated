@@ -214,12 +214,22 @@ mod retained {
         preparation: &NativePreparation,
     ) -> Result<PreparedTree> {
         let mut inputs = CompilerInputs::new(PathTransformer::new());
-        for path in witness
+        // The syscall witness includes the successful content observations
+        // as well as negative lookups. Inventory each spelling once rather
+        // than repeatedly walking the same symlink chain for each role.
+        let required = paths
+            .files
+            .iter()
+            .chain(&paths.executed_files)
+            .chain(&paths.interpreter_files)
+            .chain(&paths.directories)
+            .map(PathBuf::as_path)
+            .collect::<std::collections::BTreeSet<_>>();
+        let observed = witness
             .observed_paths()
-            .chain(paths.files.iter().map(PathBuf::as_path))
-            .chain(paths.executed_files.iter().map(PathBuf::as_path))
-            .chain(paths.interpreter_files.iter().map(PathBuf::as_path))
-        {
+            .chain(required.iter().copied())
+            .collect::<std::collections::BTreeSet<_>>();
+        for path in observed {
             match fs::metadata(path) {
                 Ok(metadata) if metadata.is_file() => inputs.file(path, None)?,
                 Ok(metadata) if metadata.is_dir() => {
@@ -229,13 +239,9 @@ mod retained {
                 }
                 Ok(_) => anyhow::bail!("unsupported source input {}", path.display()),
                 Err(error)
-                    if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => {}
+                    if !required.contains(path)
+                        && matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => {}
                 Err(error) => return Err(error.into()),
-            }
-        }
-        for directory in &paths.directories {
-            if directory != Path::new("/") {
-                inputs.directory(directory)?;
             }
         }
         preparation.prepare_mapping(inputs.into_native_mapping()?)
