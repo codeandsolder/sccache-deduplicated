@@ -1269,10 +1269,6 @@ impl ClosureAudit {
         key: crate::build_runtime::ActionKey,
     ) {
         let Self::Verified { identity, fields } = self else {
-            debug!(
-                "closure audit diagnostic: no verified audit for {key:?}, enabled={}",
-                self.enabled()
-            );
             return;
         };
         if dependencies
@@ -1303,11 +1299,6 @@ impl ClosureAudit {
                 .collect(),
             64,
         ));
-        debug!(
-            "closure audit diagnostic: final {key:?} evidence {identity:?}, {} fields; context {}",
-            fields.len(),
-            crate::server::activity::trace_context().is_some()
-        );
         crate::compiler::input_evidence::emit(
             crate::server::activity::NATIVE_CLOSURE_EVIDENCE_KIND,
             ContentId(key.0),
@@ -1686,21 +1677,10 @@ impl ReplayEvidence {
         let full = projection.identity()?;
         let audit = if audit {
             match projection.trace_fields(&capture.negative) {
-                Ok(fields) => {
-                    let aggregate = fields
-                        .iter()
-                        .filter(|(name, _)| name.starts_with("closure/"))
-                        .map(|(name, id)| (name, id.to_hex()))
-                        .collect::<BTreeMap<_, _>>();
-                    debug!(
-                        "closure audit diagnostic: capture {} {aggregate:?}",
-                        full.to_hex()
-                    );
-                    Some(ClosureAudit::Verified {
-                        identity: full,
-                        fields,
-                    })
-                }
+                Ok(fields) => Some(ClosureAudit::Verified {
+                    identity: full,
+                    fields,
+                }),
                 Err(error) => {
                     debug!("Could not audit verified runtime closure: {error:#}");
                     None

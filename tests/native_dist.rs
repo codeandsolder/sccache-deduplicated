@@ -2209,22 +2209,13 @@ impl TraceCollector {
                     .with_context(|| {
                         format!(
                             "trace collection timed out: {:?}",
-                            spans
-                                .iter()
-                                .filter(|span| matches!(
-                                    span.name.as_str(),
-                                    "compile" | "native_stage" | "cache_key_components"
-                                ))
+                            spans.iter().filter(|span| span.name == "compile" || span.name == "native_stage")
                                 .map(|span| (
                                     &span.name,
                                     trace_attribute(span, "sccache.action_key"),
                                     trace_attribute(span, "sccache.outcome"),
                                     trace_attribute(span, "sccache.output"),
-                                    trace_attribute(span, "sccache.compiler"),
-                                    trace_attribute(span, "sccache.key.kind"),
-                                    trace_attribute(span, "sccache.key.digest"),
-                                ))
-                                .collect::<Vec<_>>()
+                                )).collect::<Vec<_>>()
                         )
                     })?,
             );
@@ -2653,14 +2644,7 @@ fn request_traces_follow_real_worker_and_cache_hit() -> Result<()> {
         };
         collector.collect(|spans| spans.iter().any(matches_failure))?;
     }
-    trace_rust_closure_pair(root, &service, &collector).with_context(|| {
-        let log = fs::read_to_string(root.join("node.log")).unwrap_or_default();
-        let relevant = log
-            .lines()
-            .filter(|line| line.contains("closure audit diagnostic"))
-            .collect::<Vec<_>>();
-        format!("closure audit diagnostic: {relevant:?}")
-    })?;
+    trace_rust_closure_pair(root, &service, &collector)?;
     service.stop()?;
     fleet.finish()?;
     Ok(())
@@ -3217,7 +3201,9 @@ fn trace_rust_closure_pair(
         root.join("closure_probe.rs"),
         "pub fn closure_probe() -> u32 { 42 }",
     )?;
-    let artifact = root.join("libclosure_probe.rmeta");
+    // Metadata-only compilation can use a static dependency plan. Exercise an
+    // observed native action so both execution and replay have runtime receipts.
+    let artifact = root.join("closure_probe.o");
     let mut produced = None;
     for _ in 0..2 {
         let output = service
@@ -3227,7 +3213,7 @@ fn trace_rust_closure_pair(
                 "--crate-name",
                 "closure_probe",
                 "--crate-type=rlib",
-                "--emit=metadata",
+                "--emit=obj",
                 "closure_probe.rs",
             ])
             .current_dir(root)
