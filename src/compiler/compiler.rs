@@ -509,47 +509,59 @@ where
                 "[{out_pretty}]: native compilation ({} arguments)",
                 arguments.len()
             );
-            let preparation = native.acquire_preparation().await?;
             let invocation = super::native::NativePreparation::new(Arc::clone(native));
             #[cfg(all(
                 target_env = "gnu",
                 any(target_arch = "x86_64", target_arch = "aarch64")
             ))]
             let invocation = invocation.with_selected_driver(selected_driver)?;
-            let start = Instant::now();
-            activity::phase(Phase::HashInputs);
-            let result = preparation
-                .scope(self.generate_hash_key(GenerateHashKeyContext {
-                    intent: DiscoveryIntent::Native(invocation.clone()),
-                    creator: &creator,
-                    cwd: cwd.clone(),
-                    env_vars,
-                    pool: &pool,
-                    session,
-                }))
+            let mut invocation = invocation;
+            loop {
+                let preparation = native.acquire_preparation().await?;
+                let start = Instant::now();
+                activity::phase(Phase::HashInputs);
+                let result = preparation
+                    .scope(self.generate_hash_key(GenerateHashKeyContext {
+                        intent: DiscoveryIntent::Native(invocation.clone()),
+                        creator: &creator,
+                        cwd: cwd.clone(),
+                        env_vars: env_vars.clone(),
+                        pool: &pool,
+                        session: Arc::clone(&session),
+                    }))
+                    .await;
+                debug!(
+                    "[{out_pretty}]: generate_hash_key took {}",
+                    fmt_duration_as_secs(&start.elapsed())
+                );
+                let HashResult { key, compilation } = match result {
+                    Ok(result) => result,
+                    Err(error) => {
+                        return match error.downcast::<ProcessError>() {
+                            Ok(ProcessError(output)) => Ok((CompileResult::Error, output)),
+                            Err(error) => Err(error),
+                        };
+                    }
+                };
+                let result = Box::pin(super::native::compile(
+                    invocation.clone(),
+                    preparation,
+                    cwd.clone(),
+                    compilation,
+                    (mode, &key),
+                    &pool,
+                ))
                 .await;
-            debug!(
-                "[{out_pretty}]: generate_hash_key took {}",
-                fmt_duration_as_secs(&start.elapsed())
-            );
-            let HashResult { key, compilation } = match result {
-                Ok(result) => result,
-                Err(error) => {
-                    return match error.downcast::<ProcessError>() {
-                        Ok(ProcessError(output)) => Ok((CompileResult::Error, output)),
-                        Err(error) => Err(error),
-                    };
+                if let Err(error) = &result
+                    && let Some(conflict) =
+                        error.downcast_ref::<super::native::RuntimeLiteralConflict>()
+                    && invocation.constrain_literal_path(conflict.0.clone())
+                {
+                    debug!("[{out_pretty}]: replanning Rust namespace for {conflict}");
+                    continue;
                 }
-            };
-            Box::pin(super::native::compile(
-                invocation,
-                preparation,
-                cwd,
-                compilation,
-                (mode, &key),
-                &pool,
-            ))
-            .await
+                return result;
+            }
         }
     }
 

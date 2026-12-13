@@ -7788,7 +7788,8 @@ fn native_rust_consumer_path_constraints(fixture: &DirectCompilerFixture<'_>) ->
     inputs.verify_explicit_target_alias()?;
     inputs.verify_thin_archive()?;
     inputs.verify_observed_environment()?;
-    inputs.verify_layout_identity()
+    inputs.verify_layout_identity()?;
+    inputs.verify_runtime_literal_replan()
 }
 
 struct RustConsumerConstraintFixture<'a, 'b> {
@@ -8008,6 +8009,41 @@ impl RustConsumerConstraintFixture<'_, '_> {
         assert_ne!(bytes, changed);
         Ok(())
     }
+    /// The caller can reference a literal absolute path into a root otherwise
+    /// eligible for relocation. The final action must preserve that root
+    /// without pinning independent source and target directories.
+    fn verify_runtime_literal_replan(&self) -> Result<()> {
+        let data = self.cargo_home.join("literal-runtime.txt");
+        fs::write(&data, b"runtime-first")?;
+        for (case, emit, artifact) in [
+            (
+                "runtime-metadata",
+                "--emit=metadata",
+                "libconstraint_probe.rmeta",
+            ),
+            ("runtime-codegen", "--emit=link", "libconstraint_probe.rlib"),
+        ] {
+            let source = format!(
+                "pub const DATA: &str = include_str!({:?}); pub const CASE: &str = {case:?};",
+                data.to_str().context("literal runtime path")?
+            );
+            let run =
+                |lease| self.compile(case, lease, source.as_bytes(), &[emit], artifact, |_| {});
+            let ((first, origin), bytes) = run("first")?;
+            assert_eq!(origin, "worker", "{case}");
+            let ((second, origin), restored) = run("second")?;
+            assert_eq!((second, origin), (first.clone(), "hit".into()), "{case}");
+            assert_eq!(bytes, restored, "{case}");
+            fs::write(&data, b"runtime-changed")?;
+            let ((different, origin), changed) = run("third")?;
+            assert_ne!(different, first, "{case}");
+            assert_eq!(origin, "worker", "{case}");
+            assert_ne!(bytes, changed, "{case}");
+            fs::write(&data, b"runtime-first")?;
+        }
+        Ok(())
+    }
+
     /// A remap of the complete physical namespace prevents independent root
     /// relocation. Enabling the planner does not change the actual result.
     fn verify_layout_identity(&self) -> Result<()> {

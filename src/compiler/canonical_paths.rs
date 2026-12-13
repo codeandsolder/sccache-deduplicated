@@ -760,6 +760,15 @@ impl CanonicalRustPaths {
         }
     }
 
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    pub(super) fn relocates_inputs(&self) -> bool {
+        self.roots.iter().any(|root| {
+            root.aliases
+                .iter()
+                .any(|alias| self.to_canonical(alias) != *alias)
+        })
+    }
+
     /// Keep exact topology without discarding unrelated relocation roots.
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     pub(super) fn preserve_literal_namespaces<'a>(
@@ -1246,6 +1255,10 @@ impl CanonicalRustPaths {
     pub(crate) fn add_to_transformer(&self, transformer: &mut dist::PathTransformer) {
         for root in self.roots.iter() {
             for alias in &root.aliases {
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                transformer
+                    .add_replannable_root_mapping(alias.clone(), &root.canonical.to_string_lossy());
+                #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
                 transformer.add_root_mapping(alias.clone(), &root.canonical.to_string_lossy());
             }
         }

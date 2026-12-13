@@ -222,17 +222,13 @@ impl Coordinates<'_> {
     fn moved_literal(&self, logical: &Path) -> bool {
         self.0
             .iter()
-            .any(|layout| layout.source_projection_moves(logical))
+            .any(|layout| layout.replannable_root_moves(logical))
     }
 
-    fn parent_step(&self, from: &BuildPath, to: &BuildPath) -> Result<()> {
-        if self.0.iter().all(|layout| {
-            layout.source_projection_parent_compatible(host_path(from), host_path(to))
-        }) {
-            return Ok(());
-        }
-        Err(crate::compiler::artifact_relocation::RelocationFailure::SourceProjection)
-            .with_context(|| format!("runtime parent step {from:?} -> {to:?}"))
+    fn parent_conflict(&self, from: &BuildPath, to: &BuildPath) -> Option<PathBuf> {
+        self.0
+            .iter()
+            .find_map(|layout| layout.projection_parent_conflict(host_path(from), host_path(to)))
     }
 
     fn logical(&self, physical: &Path) -> Result<PathBuf> {
@@ -498,6 +494,14 @@ impl<'a> Capture<'a> {
             || path.within(b"/dev")
     }
 
+    fn literal_conflict(&self, physical: PathBuf) -> anyhow::Error {
+        if self.spec.rust_argument_offset.is_some() {
+            super::RuntimeLiteralConflict(physical).into()
+        } else {
+            crate::compiler::artifact_relocation::RelocationFailure::SourceProjection.into()
+        }
+    }
+
     fn candidate(&self, path: &BuildPath) -> Result<Candidate> {
         if self.private(path) {
             return Ok(Candidate::Private);
@@ -509,10 +513,8 @@ impl<'a> Capture<'a> {
             // second artificial inode; execute the physical namespace.
             if self.coordinates.moved_literal(host_path(path)) {
                 return match fs::symlink_metadata(host_path(path)) {
-                    Ok(_) => Err(
-                        crate::compiler::artifact_relocation::RelocationFailure::SourceProjection,
-                    )
-                    .with_context(|| format!("runtime literal source path {path:?}")),
+                    Ok(_) => Err(self.literal_conflict(host_path(path).to_owned()))
+                        .with_context(|| format!("runtime literal caller path {path:?}")),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                         Ok(Candidate::Absent)
                     }
@@ -665,7 +667,11 @@ impl CallerNamespace for Capture<'_> {
     }
 
     fn parent_step(&mut self, from: &BuildPath, to: &BuildPath) -> Result<()> {
-        self.coordinates.parent_step(from, to)
+        if let Some(physical) = self.coordinates.parent_conflict(from, to) {
+            return Err(self.literal_conflict(physical))
+                .with_context(|| format!("runtime parent step {from:?} -> {to:?}"));
+        }
+        Ok(())
     }
 
     fn discover(&mut self, path: &BuildPath) -> Result<CallerEntry> {
