@@ -4829,9 +4829,14 @@ fn configure_cargo_fixture_command(command: &mut Command, root: &Path) -> Result
 
 /// Exercise the actual launcher, Cargo fingerprints, an intermediate Rust
 /// library, the broker, a scheduler cache hit and final executable delivery.
-fn cargo_leased_intermediates_recreate_target(service: &LocalService, root: &Path) -> Result<()> {
+fn cargo_leased_intermediates_recreate_target(
+    service: &LocalService,
+    root: &Path,
+    data_root: &Path,
+    provenance: Option<&Path>,
+) -> Result<()> {
     let before = service.stats()?;
-    let workspace = root.join("simple-workspace");
+    let workspace = data_root.join("simple-workspace");
     fs::create_dir_all(workspace.join("src"))?;
     fs::create_dir_all(workspace.join("dep/src"))?;
     fs::write(
@@ -4852,7 +4857,10 @@ fn cargo_leased_intermediates_recreate_target(service: &LocalService, root: &Pat
     )?;
     let binary = workspace.join("target/debug/leased-app");
     let direct_config = root.join("direct.toml");
+    let mut previous_traffic = cargo_traffic::Traffic::read(root)?;
+    let mut previous_stats = service.stats()?;
     for round in 0..2 {
+        let started = Instant::now();
         let mut command = service.command(executable::sccache());
         command
             .current_dir(&workspace)
@@ -4861,7 +4869,7 @@ fn cargo_leased_intermediates_recreate_target(service: &LocalService, root: &Pat
             .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
             .env("RUSTC_WRAPPER", executable::sccache())
             .env("CARGO_TARGET_DIR", workspace.join("target"))
-            .env("TMPDIR", root);
+            .env("TMPDIR", data_root);
         // CI installs the pinned toolchain using rustup. Preserve only the
         // toolchain discovery environment, never its compiler-cache socket.
         configure_cargo_fixture_command(&mut command, root)?;
@@ -4871,9 +4879,32 @@ fn cargo_leased_intermediates_recreate_target(service: &LocalService, root: &Pat
             "Cargo leased build {round} failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let result = Command::new(&binary).output()?;
+        // The workspace may be on a non-executable data mount. Run the
+        // actual delivered artifact from the executable control filesystem.
+        let runnable = root.join("leased-app-check");
+        fs::copy(&binary, &runnable)?;
+        let result = Command::new(&runnable).output()?;
+        fs::remove_file(runnable)?;
         assert!(result.status.success());
         assert_eq!(result.stdout, b"42\n");
+        let stats = service.stats()?;
+        let traffic = cargo_traffic::Traffic::read(root)?;
+        let phase = if round == 0 { "cold" } else { "warm" };
+        eprintln!(
+            "{} {phase}: {:?}, {} cache hits, {} cache misses",
+            data_root.display(),
+            started.elapsed(),
+            stats.cache_hits.all() - previous_stats.cache_hits.all(),
+            stats.cache_misses.all() - previous_stats.cache_misses.all()
+        );
+        traffic.report(phase, &previous_traffic);
+        if round == 0
+            && let Some(provenance) = provenance
+        {
+            cargo_traffic::verify_retained_dependency(provenance.to_owned(), &binary, &traffic)?;
+        }
+        previous_stats = stats;
+        previous_traffic = traffic;
         // Force Cargo to consult the action cache again with a fresh
         // intermediate tree, keeping the workspace and compiler inputs.
         fs::remove_dir_all(workspace.join("target"))?;
@@ -4884,7 +4915,7 @@ fn cargo_leased_intermediates_recreate_target(service: &LocalService, root: &Pat
         |stats: &sccache::server::ServerStats| stats.dist_compiles.values().sum::<usize>();
     assert!(executed(&stats) >= executed(&before) + 2);
     assert!(stats.cache_hits.all() >= before.cache_hits.all() + 2);
-    verify_expired_cargo_leases(root)?;
+    verify_expired_cargo_leases(data_root)?;
     Ok(())
 }
 
@@ -4899,14 +4930,24 @@ fn cargo_fresh_producer_chain_reuses_verified_outputs() -> Result<()> {
         let temp = tempfile::Builder::new()
             .prefix("native-fresh-chain-")
             .tempdir_in(parent)?;
-        let root = temp.path().canonicalize()?;
+        let data_root = temp.path().canonicalize()?;
+        // Control sockets and executable launcher scripts are independent
+        // of the filesystem under test, including noexec tmpfs mounts.
+        let control = tempfile::Builder::new()
+            .prefix("native-fresh-control-")
+            .tempdir_in("/tmp")?;
+        let root = control.path().canonicalize()?;
         let fleet = Fleet::start_warm(&root, 120)?;
         let provenance = root.join("provenance");
-        let mut service =
-            cargo_fixture_service(&root, &fleet, Some(provenance), ConnectionLimits::default())?;
+        let mut service = cargo_fixture_service(
+            &root,
+            &fleet,
+            Some(provenance.clone()),
+            ConnectionLimits::default(),
+        )?;
         fs::write(root.join("direct.toml"), "client_side_mode = false\n")?;
         let start = Instant::now();
-        cargo_leased_intermediates_recreate_target(&service, &root)?;
+        cargo_leased_intermediates_recreate_target(&service, &root, &data_root, Some(&provenance))?;
         eprintln!(
             "{}: cold and warm producer/consumer builds took {:?}",
             parent.display(),
@@ -5890,7 +5931,7 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
     )?;
     assert_eq!(service.stats()?.dist_errors, 0);
     let start = Instant::now();
-    cargo_leased_intermediates_recreate_target(&service, &root)?;
+    cargo_leased_intermediates_recreate_target(&service, &root, &root, None)?;
     eprintln!(
         "pure Rust target recreation elapsed {:.2?}",
         start.elapsed()
