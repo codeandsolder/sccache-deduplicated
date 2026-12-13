@@ -1,6 +1,6 @@
 //! Scheduler-side exact worker closure leases and owner discovery.
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fmt,
     future::Future,
     pin::Pin,
@@ -62,19 +62,43 @@ mod sealed {
 /// Implementations are closed to canonical immutable objects.
 pub trait OwnerManifest: sealed::Sealed + Clone + Send + Sync + 'static {
     type Id: Copy + fmt::Debug + Eq + Send + Sync + 'static;
+    type Summary: fmt::Debug + Eq + Send + Sync + 'static;
     /// # Errors
     /// Malformed manifest or inconsistent content references.
     fn verified_identity(&self) -> Result<(Self::Id, BTreeMap<ContentId, u64>)>;
+    /// Derive the immutable type-specific accounting from the verified closure.
+    /// # Errors
+    /// The materialized or distinct byte count overflows.
+    fn summarize(&self, blobs: &BTreeMap<ContentId, u64>) -> Result<Self::Summary>;
     fn object(manifest: Arc<Self>, id: Self::Id) -> OwnerObject;
     /// Content-affinity key used only for discovery order.
     fn placement_key(id: Self::Id) -> [u8; 32];
 }
 
+/// Byte accounting for a verified immutable result.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ResultSizes {
+    logical: u64,
+    distinct: u64,
+}
+
 impl OwnerManifest for ResultManifest {
     type Id = ResultId;
+    type Summary = ResultSizes;
 
     fn verified_identity(&self) -> Result<(Self::Id, BTreeMap<ContentId, u64>)> {
         Ok((self.id()?, self.blobs()?))
+    }
+
+    fn summarize(&self, blobs: &BTreeMap<ContentId, u64>) -> Result<Self::Summary> {
+        Ok(ResultSizes {
+            logical: self.logical_bytes()?,
+            distinct: blobs
+                .values()
+                .copied()
+                .try_fold(0_u64, u64::checked_add)
+                .context("native result distinct size overflow")?,
+        })
     }
 
     fn object(manifest: Arc<Self>, id: Self::Id) -> OwnerObject {
@@ -88,6 +112,11 @@ impl OwnerManifest for ResultManifest {
 
 impl OwnerManifest for TreeManifest {
     type Id = TreeId;
+    type Summary = ();
+
+    fn summarize(&self, _: &BTreeMap<ContentId, u64>) -> Result<Self::Summary> {
+        Ok(())
+    }
 
     fn verified_identity(&self) -> Result<(Self::Id, BTreeMap<ContentId, u64>)> {
         self.identity_and_blobs()
@@ -104,6 +133,11 @@ impl OwnerManifest for TreeManifest {
 
 impl OwnerManifest for RetainedPackage {
     type Id = PackageIdentity;
+    type Summary = ();
+
+    fn summarize(&self, _: &BTreeMap<ContentId, u64>) -> Result<Self::Summary> {
+        Ok(())
+    }
 
     fn verified_identity(&self) -> Result<(Self::Id, BTreeMap<ContentId, u64>)> {
         let identity = self.receipt.source.identity;
@@ -126,6 +160,7 @@ pub struct VerifiedOwnerManifest<M: OwnerManifest> {
     manifest: Arc<M>,
     id: M::Id,
     blobs: Arc<BTreeMap<ContentId, u64>>,
+    summary: M::Summary,
 }
 
 impl<M: OwnerManifest> VerifiedOwnerManifest<M> {
@@ -133,10 +168,12 @@ impl<M: OwnerManifest> VerifiedOwnerManifest<M> {
     /// Malformed manifest or inconsistent content references.
     pub fn new(manifest: M) -> Result<Arc<Self>> {
         let (id, blobs) = manifest.verified_identity()?;
+        let summary = manifest.summarize(&blobs)?;
         Ok(Arc::new(Self {
             manifest: Arc::new(manifest),
             id,
             blobs: Arc::new(blobs),
+            summary,
         }))
     }
 
@@ -163,6 +200,35 @@ impl<M: OwnerManifest> VerifiedOwnerManifest<M> {
 
     pub(crate) fn shared_blobs(&self) -> Arc<BTreeMap<ContentId, u64>> {
         Arc::clone(&self.blobs)
+    }
+}
+
+impl VerifiedOwnerManifest<ResultManifest> {
+    pub(crate) const fn logical_bytes(&self) -> u64 {
+        self.summary.logical
+    }
+
+    pub(crate) const fn distinct_bytes(&self) -> u64 {
+        self.summary.distinct
+    }
+
+    /// The complete closure was already validated, including aliases across
+    /// outputs. Selection needs only the requested content, never another
+    /// tree validation or a rebuild of the entire result closure.
+    pub(crate) fn selected_content(&self, selected: &BTreeSet<String>) -> (usize, u64) {
+        let manifest = self.manifest();
+        if manifest.outputs.keys().all(|name| selected.contains(name)) {
+            return (self.blobs.len(), self.distinct_bytes());
+        }
+        let blobs: BTreeMap<_, _> = selected
+            .iter()
+            .filter_map(|name| manifest.outputs.get(name))
+            .flat_map(crate::Artifact::file_blobs)
+            .chain(manifest.stdout)
+            .chain(manifest.stderr)
+            .map(|blob| (blob.id, blob.size))
+            .collect();
+        (blobs.len(), blobs.values().sum())
     }
 }
 
