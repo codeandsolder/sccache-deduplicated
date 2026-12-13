@@ -41,28 +41,54 @@ pub(in crate::dist) async fn compute<T: Send + 'static>(
         .context(BlobDestinationError)?
 }
 
-/// Shared immutable-source body adapter for uploads and downloads. With no
-/// configured executor, retain the current demand-driven CPU path.
+/// A raw file supports positional completion I/O; a logical reader owns
+/// its cursor and can project compressed CAS content without materialization.
+#[cfg(unix)]
+pub(in crate::dist) enum WireSource {
+    File(std::sync::Arc<std::fs::File>),
+    Logical(Box<dyn std::io::Read + Send>),
+}
+
+/// Demand-driven wire encoding for immutable sources.
 #[cfg(unix)]
 pub(in crate::dist) struct WireFrames {
+    source: WireSource,
     wire: crate::build_runtime::BlobWireEncoder,
     codec: Option<std::sync::Arc<crate::build_runtime::CasCodec>>,
     window: Option<crate::build_runtime::EncodedWindow>,
+    offset: u64,
     deadline: Option<std::time::Instant>,
 }
 
 #[cfg(unix)]
 impl WireFrames {
     pub(in crate::dist) fn new(
+        source: WireSource,
         size: u64,
         deadline: Option<std::time::Instant>,
+    ) -> Result<(Self, [u8; 32])> {
+        Self::with_codec(
+            source,
+            size,
+            deadline,
+            crate::build_runtime::configured_cas_codec(),
+        )
+    }
+
+    fn with_codec(
+        source: WireSource,
+        size: u64,
+        deadline: Option<std::time::Instant>,
+        codec: Option<std::sync::Arc<crate::build_runtime::CasCodec>>,
     ) -> Result<(Self, [u8; 32])> {
         let (wire, header) = crate::build_runtime::BlobWireEncoder::new(size)?;
         Ok((
             Self {
+                source,
                 wire,
-                codec: crate::build_runtime::configured_cas_codec(),
+                codec,
                 window: None,
+                offset: 0,
                 deadline,
             },
             header,
@@ -71,92 +97,124 @@ impl WireFrames {
 
     pub(in crate::dist) async fn next_frame<T: Send + 'static>(
         mut self,
-        file: std::sync::Arc<std::fs::File>,
-        offset: u64,
         retained: T,
     ) -> Result<Option<(Vec<u8>, usize, Self)>> {
         if let Some(window) = &mut self.window
             && let Some((frame, width)) = window.next_frame().await?
         {
-            return Ok(Some((frame, width, self)));
+            return Ok(Some(self.emitted(frame, width)?));
         }
-        self.window = None;
         let width = self.wire.next_frame_size();
         if width == 0 {
             return Ok(None);
         }
-        if let Some(codec) = &self.codec {
-            self.window = Some(
-                codec
-                    .read_window(&mut self.wire, file, offset, retained, self.deadline)
-                    .await?,
-            );
-            let (frame, width) = self
-                .window
-                .as_mut()
-                .context("missing CAS read-ahead window")?
+        let Self {
+            source,
+            mut wire,
+            codec,
+            offset,
+            deadline,
+            ..
+        } = self;
+        let (source, frame, width, wire, window) = if let Some(executor) = &codec {
+            let (source, mut window) = source
+                .read_window(executor, &mut wire, offset, retained, deadline)
+                .await?;
+            let (frame, width) = window
                 .next_frame()
                 .await?
                 .context("empty CAS read-ahead window")?;
-            return Ok(Some((frame, width, self)));
-        }
-        let (bytes, retained) =
-            crate::build_runtime::read_file_at(file, offset, width, retained).await?;
-        let (frame, wire) = compute(move || {
-            let _retained = retained;
-            let frame = self.wire.frame(&bytes)?;
-            Ok((frame, self.wire))
-        })
-        .await?;
-        self.wire = wire;
-        Ok(Some((frame, width, self)))
+            (source, frame, width, wire, Some(window))
+        } else {
+            let (source, bytes, retained) = source.read_frame(offset, width, retained).await?;
+            let (frame, wire) = compute(move || {
+                let _retained = retained;
+                let frame = wire.frame(&bytes)?;
+                Ok((frame, wire))
+            })
+            .await?;
+            (source, frame, width, wire, None)
+        };
+        Ok(Some(
+            Self {
+                source,
+                wire,
+                codec,
+                window,
+                offset,
+                deadline,
+            }
+            .emitted(frame, width)?,
+        ))
     }
 
-    /// The same bounded encoder for a logical source that is not backed by a
-    /// contiguous raw file. No temporary file or whole-blob buffer is needed.
-    pub(in crate::dist) async fn next_reader_frame<
-        R: std::io::Read + Send + 'static,
-        T: Send + 'static,
-    >(
-        mut self,
-        mut reader: R,
+    fn emitted(mut self, frame: Vec<u8>, width: usize) -> Result<(Vec<u8>, usize, Self)> {
+        self.offset = self
+            .offset
+            .checked_add(u64::try_from(width)?)
+            .context("CAS frame offset overflow")?;
+        Ok((frame, width, self))
+    }
+}
+
+#[cfg(unix)]
+impl WireSource {
+    async fn read_window<T: Send + 'static>(
+        self,
+        codec: &crate::build_runtime::CasCodec,
+        wire: &mut crate::build_runtime::BlobWireEncoder,
+        offset: u64,
         retained: T,
-    ) -> Result<Option<(Vec<u8>, R, Self)>> {
-        if let Some(window) = &mut self.window
-            && let Some((frame, _)) = window.next_frame().await?
-        {
-            return Ok(Some((frame, reader, self)));
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(Self, crate::build_runtime::EncodedWindow)> {
+        match self {
+            Self::File(file) => {
+                let window = codec
+                    .read_window(
+                        wire,
+                        std::sync::Arc::clone(&file),
+                        offset,
+                        retained,
+                        deadline,
+                    )
+                    .await?;
+                Ok((Self::File(file), window))
+            }
+            Self::Logical(reader) => {
+                let (window, reader) = codec
+                    .read_reader_window(wire, reader, retained, deadline)
+                    .await?;
+                Ok((Self::Logical(reader), window))
+            }
         }
-        self.window = None;
-        let width = self.wire.next_frame_size();
-        if width == 0 {
-            return Ok(None);
-        }
-        if let Some(codec) = &self.codec {
-            let (mut window, reader) = codec
-                .read_reader_window(&mut self.wire, reader, retained, self.deadline)
+    }
+
+    async fn read_frame<T: Send + 'static>(
+        self,
+        offset: u64,
+        width: usize,
+        retained: T,
+    ) -> Result<(Self, Vec<u8>, T)> {
+        match self {
+            Self::File(file) => {
+                let (bytes, retained) = crate::build_runtime::read_file_at(
+                    std::sync::Arc::clone(&file),
+                    offset,
+                    width,
+                    retained,
+                )
                 .await?;
-            let (frame, _) = window
-                .next_frame()
+                Ok((Self::File(file), bytes, retained))
+            }
+            Self::Logical(mut reader) => {
+                tokio::task::spawn_blocking(move || {
+                    let mut bytes = vec![0; width];
+                    reader.read_exact(&mut bytes)?;
+                    Ok((Self::Logical(reader), bytes, retained))
+                })
                 .await?
-                .context("empty logical CAS read-ahead window")?;
-            self.window = Some(window);
-            return Ok(Some((frame, reader, self)));
+            }
         }
-        let (reader, bytes, retained) = tokio::task::spawn_blocking(move || -> Result<_> {
-            let mut bytes = vec![0; width];
-            reader.read_exact(&mut bytes)?;
-            Ok((reader, bytes, retained))
-        })
-        .await??;
-        let (frame, wire) = compute(move || {
-            let _retained = retained;
-            let frame = self.wire.frame(&bytes)?;
-            Ok((frame, self.wire))
-        })
-        .await?;
-        self.wire = wire;
-        Ok(Some((frame, reader, self)))
     }
 }
 
@@ -322,4 +380,82 @@ pub(in crate::dist) async fn receive_package<T: Send + 'static>(
     let package =
         tokio::task::spawn_blocking(move || upload.finish(&std::env::current_exe()?)).await??;
     Ok((package, downloaded))
+}
+
+#[cfg(all(test, unix))]
+mod wire_frame_tests {
+    use super::*;
+    use crate::build_runtime::{BlobReader, CasCodec, CasCodecConfig};
+    use std::{
+        io::{Cursor, Read as _, Seek as _, Write as _},
+        sync::Arc,
+    };
+
+    async fn encode_source(
+        source: WireSource,
+        size: u64,
+        codec: Option<Arc<CasCodec>>,
+    ) -> Result<Vec<u8>> {
+        let (mut encoder, header) = WireFrames::with_codec(source, size, None, codec)?;
+        let mut encoded = tempfile::tempfile()?;
+        encoded.write_all(&header)?;
+        let mut emitted = 0;
+        while let Some((frame, width, next)) = encoder.next_frame(()).await? {
+            encoded.write_all(&frame)?;
+            emitted += u64::try_from(width)?;
+            encoder = next;
+        }
+        assert_eq!(emitted, size);
+        encoded.rewind()?;
+        let mut decoded = Vec::new();
+        BlobReader::open(encoded, BlobEncoding::ZstdChunks)?.read_to_end(&mut decoded)?;
+        Ok(decoded)
+    }
+
+    #[tokio::test]
+    async fn positional_and_logical_sources_preserve_wire_content_with_or_without_read_ahead()
+    -> Result<()> {
+        let (wire, _) = crate::build_runtime::BlobWireEncoder::new(1024 * 1024)?;
+        let chunk = wire.next_frame_size();
+        let config: CasCodecConfig = serde_json::from_value(serde_json::json!({
+            "cpu_workers": 2,
+            "queue_frames": 3,
+            "read_ahead_frames": 2,
+            "cpu": [{"frames": 1, "frame_bytes": chunk, "service_us": 1000}]
+        }))?;
+        let codec = Arc::new(CasCodec::new(&config).await?);
+        let mut data = vec![0; 2 * chunk + 17];
+        blake3::Hasher::new()
+            .finalize_xof()
+            .fill(&mut data[..chunk]);
+        let mut file = tempfile::tempfile()?;
+        file.write_all(&data)?;
+        file.seek(std::io::SeekFrom::Start(123))?;
+        let file = Arc::new(file);
+        let size = u64::try_from(data.len())?;
+        for codec in [None, Some(codec)] {
+            let raw =
+                encode_source(WireSource::File(Arc::clone(&file)), size, codec.clone()).await?;
+            let logical = encode_source(
+                WireSource::Logical(Box::new(Cursor::new(data.clone()))),
+                size,
+                codec.clone(),
+            )
+            .await?;
+            assert_eq!(raw, data);
+            assert_eq!(logical, data);
+            assert_eq!((&*file).stream_position()?, 123);
+            let short = WireSource::Logical(Box::new(Cursor::new(vec![1])));
+            let (encoder, _) = WireFrames::with_codec(short, size, None, codec.clone())?;
+            assert!(encoder.next_frame(()).await.is_err());
+            let empty = encode_source(
+                WireSource::Logical(Box::new(Cursor::new(Vec::<u8>::new()))),
+                0,
+                codec,
+            )
+            .await?;
+            assert_eq!(empty, []);
+        }
+        Ok(())
+    }
 }
