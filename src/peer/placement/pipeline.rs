@@ -260,8 +260,42 @@ struct Pipeline {
     execution: Duration,
     output: Duration,
     scaling: f64,
-    ready: Vec<(Duration, bool, JobId, Duration, Duration)>,
-    publish: Vec<(Duration, bool, JobId, Duration)>,
+    ready: Vec<(QueueArrival, Duration, Duration)>,
+    publish: Vec<(QueueArrival, Duration)>,
+}
+
+/// FIFO order within a phase is determined by arrival, not assignment ID.
+/// Already waiting jobs arrived before the forecast origin; retain their
+/// relative phase ages even though all are eligible at time zero.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct QueueArrival {
+    ready_at: Duration,
+    candidate: bool,
+    age: Reverse<u64>,
+    id: JobId,
+}
+
+impl QueueArrival {
+    fn observed(job: Pending<'_>) -> Self {
+        Self {
+            ready_at: Duration::ZERO,
+            candidate: false,
+            age: Reverse(
+                job.progress
+                    .map_or(0, |progress| progress.phase_nanoseconds),
+            ),
+            id: job.id,
+        }
+    }
+
+    const fn forecast(ready_at: Duration, candidate: bool, id: JobId) -> Self {
+        Self {
+            ready_at,
+            candidate,
+            age: Reverse(0),
+            id,
+        }
+    }
 }
 
 impl Pipeline {
@@ -307,17 +341,18 @@ impl Pipeline {
                     .reserve(Duration::ZERO, remaining(output, job.progress));
             }
             NativeJobPhase::AwaitingPublication => {
-                self.publish.push((Duration::ZERO, false, job.id, output));
+                self.publish.push((QueueArrival::observed(job), output));
             }
             NativeJobPhase::Executing => {
                 let done = self
                     .compiler
                     .reserve(Duration::ZERO, remaining(execution, job.progress));
-                self.publish.push((done, false, job.id, output));
+                self.publish
+                    .push((QueueArrival::forecast(done, false, job.id), output));
             }
             NativeJobPhase::Ready => {
                 self.ready
-                    .push((Duration::ZERO, false, job.id, execution, output));
+                    .push((QueueArrival::observed(job), execution, output));
             }
             NativeJobPhase::Assigned
             | NativeJobPhase::Queued
@@ -332,19 +367,25 @@ impl Pipeline {
         execution: Duration,
         output: Duration,
     ) -> Duration {
-        self.ready
-            .push((candidate_ready, true, JobId(0), execution, output));
+        self.ready.push((
+            QueueArrival::forecast(candidate_ready, true, JobId(0)),
+            execution,
+            output,
+        ));
         self.ready.sort_unstable();
-        for (ready, candidate, id, execution, output) in self.ready {
-            let done = self.compiler.reserve(ready, execution);
-            self.publish.push((done, candidate, id, output));
+        for (arrival, execution, output) in self.ready {
+            let done = self.compiler.reserve(arrival.ready_at, execution);
+            self.publish.push((
+                QueueArrival::forecast(done, arrival.candidate, arrival.id),
+                output,
+            ));
         }
         self.publish.sort_unstable();
-        for (ready, candidate, _, output) in self.publish {
-            if candidate {
-                return self.publication.available().max(ready);
+        for (arrival, output) in self.publish {
+            if arrival.candidate {
+                return self.publication.available().max(arrival.ready_at);
             }
-            self.publication.reserve(ready, output);
+            self.publication.reserve(arrival.ready_at, output);
         }
         candidate_ready.saturating_add(execution)
     }
@@ -453,9 +494,11 @@ pub(super) fn publication_forecast(
             job.inputs.and_then(|job| job.local_write_rate),
         );
         let (execution, output) = pipeline.service(job.inputs.and_then(|job| job.cost));
-        pipeline
-            .ready
-            .push((ready, false, job.id, execution, output));
+        pipeline.ready.push((
+            QueueArrival::forecast(ready, false, job.id),
+            execution,
+            output,
+        ));
     }
     let ready = timeline.stage(
         Some(requested.iter()),

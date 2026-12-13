@@ -524,3 +524,61 @@ fn queued_local_inputs_keep_local_cost_for_remote_candidates() {
     assert_eq!(result.traffic.wire_bytes, 500);
     assert_eq!(result.traffic.wire_time, Duration::from_secs(5));
 }
+
+#[test]
+fn native_pipeline_forecasts_fifo_by_phase_arrival_not_assignment_order() {
+    let inputs = NativeInputBlobs::new();
+    for phase in [NativeJobPhase::Ready, NativeJobPhase::AwaitingPublication] {
+        let mut placement = placement();
+        // Two independent slots. In assignment order, jobs of 2s and 3s
+        // run first, followed by the 8s job. In actual arrival order the
+        // 8s job came first, so the two smaller jobs share the other slot.
+        placement.queue.compiler_slots = 2;
+        placement.queue.publication_slots = 2;
+        let mut assigned = phase_assignments(
+            &mut placement,
+            &inputs,
+            [(JobId(1), phase), (JobId(2), phase), (JobId(3), phase)],
+        );
+        for (id, seconds) in [(JobId(1), 2), (JobId(2), 3), (JobId(3), 8)] {
+            let ns = seconds * 1_000_000_000;
+            assigned.get_mut(&id).unwrap().cost = Some(ActionCost {
+                phase: super::super::cost::PhaseCost {
+                    publication: if phase == NativeJobPhase::AwaitingPublication {
+                        ns
+                    } else {
+                        0
+                    },
+                    ..Default::default()
+                },
+                execution_nanoseconds: ns,
+                result_bytes: 0,
+            });
+        }
+        let candidate_execution = if phase == NativeJobPhase::Ready {
+            1.0
+        } else {
+            0.0
+        };
+        assert_eq!(
+            start(&placement, &assigned, &inputs, 2.0),
+            3.0 + candidate_execution
+        );
+        placement
+            .queue
+            .jobs
+            .get_mut(&JobId(3))
+            .unwrap()
+            .phase_nanoseconds = 2_000_000_000;
+        placement
+            .queue
+            .jobs
+            .get_mut(&JobId(1))
+            .unwrap()
+            .phase_nanoseconds = 1_000_000_000;
+        assert_eq!(
+            start(&placement, &assigned, &inputs, 2.0),
+            5.0 + candidate_execution
+        );
+    }
+}
