@@ -105,19 +105,9 @@ mod code_grant_pkce {
     use sha2::{Digest, Sha256};
     use std::collections::HashMap;
     use std::time::Instant;
-    use url::Url;
 
     use crate::errors::{Context, Result, bail};
 
-    // Code request - https://tools.ietf.org/html/rfc7636#section-4.3
-    const CLIENT_ID_PARAM: &str = "client_id";
-    const CODE_CHALLENGE_PARAM: &str = "code_challenge";
-    const CODE_CHALLENGE_METHOD_PARAM: &str = "code_challenge_method";
-    const CODE_CHALLENGE_METHOD_VALUE: &str = "S256";
-    const REDIRECT_PARAM: &str = "redirect_uri";
-    const RESPONSE_TYPE_PARAM: &str = "response_type";
-    const RESPONSE_TYPE_PARAM_VALUE: &str = "code";
-    const STATE_PARAM: &str = "state";
     // Code response - https://tools.ietf.org/html/rfc6749#section-4.1.2
     const CODE_RESULT_PARAM: &str = "code";
     const STATE_RESULT_PARAM: &str = "state";
@@ -151,22 +141,6 @@ mod code_grant_pkce {
         hasher.update(&code_verifier);
         let code_challenge = BASE64_URL_SAFE_ENGINE.encode(hasher.finalize());
         (code_verifier, code_challenge)
-    }
-
-    pub fn finish_url(
-        client_id: &str,
-        url: &mut Url,
-        redirect_uri: &str,
-        state: &str,
-        code_challenge: &str,
-    ) {
-        url.query_pairs_mut()
-            .append_pair(CLIENT_ID_PARAM, client_id)
-            .append_pair(CODE_CHALLENGE_PARAM, code_challenge)
-            .append_pair(CODE_CHALLENGE_METHOD_PARAM, CODE_CHALLENGE_METHOD_VALUE)
-            .append_pair(REDIRECT_PARAM, redirect_uri)
-            .append_pair(RESPONSE_TYPE_PARAM, RESPONSE_TYPE_PARAM_VALUE)
-            .append_pair(STATE_PARAM, state);
     }
 
     pub(super) fn handle_code_response(
@@ -239,29 +213,14 @@ mod implicit {
     use super::bearer_expiry;
     use std::collections::HashMap;
     use std::time::Instant;
-    use url::Url;
 
     use crate::errors::{Context, Result, anyhow};
 
-    // Request - https://tools.ietf.org/html/rfc6749#section-4.2.1
-    const CLIENT_ID_PARAM: &str = "client_id";
-    const REDIRECT_PARAM: &str = "redirect_uri";
-    const RESPONSE_TYPE_PARAM: &str = "response_type";
-    const RESPONSE_TYPE_PARAM_VALUE: &str = "token";
-    const STATE_PARAM: &str = "state";
     // Response - https://tools.ietf.org/html/rfc6749#section-4.2.2
     const TOKEN_RESULT_PARAM: &str = "access_token";
     const TOKEN_TYPE_RESULT_PARAM: &str = "token_type";
     const EXPIRES_IN_RESULT_PARAM: &str = "expires_in"; // Technically not required by the spec
     const STATE_RESULT_PARAM: &str = "state";
-
-    pub fn finish_url(client_id: &str, url: &mut Url, redirect_uri: &str, state: &str) {
-        url.query_pairs_mut()
-            .append_pair(CLIENT_ID_PARAM, client_id)
-            .append_pair(REDIRECT_PARAM, redirect_uri)
-            .append_pair(RESPONSE_TYPE_PARAM, RESPONSE_TYPE_PARAM_VALUE)
-            .append_pair(STATE_PARAM, state);
-    }
 
     pub(super) fn handle_response(
         params: &HashMap<String, String>,
@@ -504,17 +463,67 @@ async fn try_bind() -> Result<TcpListener> {
     bail!("Could not bind to any valid port: ({VALID_PORTS:?})")
 }
 
+// The local callback identity and request parameters are chosen together.
+// Provider-specific query fields survive, but stale copies of the fields
+// controlled by this transaction must not create ambiguous authorization.
+fn configure_authorization(
+    url: &mut Url,
+    client_id: &str,
+    redirect_uri: &str,
+    state: &str,
+    challenge: Option<&str>,
+) -> CallbackFlow {
+    let retained = url
+        .query_pairs()
+        .filter(|(key, _)| {
+            !matches!(
+                key.as_ref(),
+                "client_id"
+                    | "redirect_uri"
+                    | "state"
+                    | "response_type"
+                    | "code_challenge"
+                    | "code_challenge_method"
+            )
+        })
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect::<Vec<_>>();
+    let mut query = url.query_pairs_mut();
+    query
+        .clear()
+        .extend_pairs(retained)
+        .append_pair("client_id", client_id)
+        .append_pair("redirect_uri", redirect_uri)
+        .append_pair("state", state);
+    if let Some(challenge) = challenge {
+        query
+            .append_pair("response_type", "code")
+            .append_pair("code_challenge", challenge)
+            .append_pair("code_challenge_method", "S256");
+        CallbackFlow::Code
+    } else {
+        query.append_pair("response_type", "token");
+        CallbackFlow::Implicit
+    }
+}
+
 fn run_callback(
-    flow: CallbackFlow,
+    client_id: &str,
     mut auth_url: Url,
-    configure: impl FnOnce(&mut Url, &str, &str),
+    challenge: Option<&str>,
 ) -> Result<(String, String)> {
     let runtime = new_client_runtime()?;
     let server = runtime.block_on(try_bind())?;
     let port = server.local_addr()?.port();
     let redirect_uri = format!("http://localhost:{port}/redirect");
     let expected_state = Uuid::new_v4().as_simple().to_string();
-    configure(&mut auth_url, &redirect_uri, &expected_state);
+    let flow = configure_authorization(
+        &mut auth_url,
+        client_id,
+        &redirect_uri,
+        &expected_state,
+        challenge,
+    );
 
     let (sender, receiver) = oneshot::channel();
     let session = Arc::new(CallbackSession {
@@ -543,10 +552,7 @@ pub fn get_token_oauth2_code_grant_pkce(
     token_url: &str,
 ) -> Result<String> {
     let (verifier, challenge) = code_grant_pkce::generate_verifier_and_challenge();
-    let (code, redirect_uri) =
-        run_callback(CallbackFlow::Code, auth_url, |url, redirect, state| {
-            code_grant_pkce::finish_url(client_id, url, redirect, state, &challenge);
-        })?;
+    let (code, redirect_uri) = run_callback(client_id, auth_url, Some(&challenge))?;
     info!("Server finished, using code to request token");
     code_grant_pkce::code_to_token(token_url, client_id, &verifier, &code, &redirect_uri)
         .context("Failed to convert oauth2 code into a token")
@@ -561,9 +567,7 @@ pub fn get_token_oauth2_code_grant_pkce(
 ///
 /// <https://auth0.com/docs/api-auth/tutorials/implicit-grant>
 pub fn get_token_oauth2_implicit(client_id: &str, auth_url: Url) -> Result<String> {
-    let (token, _) = run_callback(CallbackFlow::Implicit, auth_url, |url, redirect, state| {
-        implicit::finish_url(client_id, url, redirect, state);
-    })?;
+    let (token, _) = run_callback(client_id, auth_url, None)?;
     info!("Server finished, returning token");
     Ok(token)
 }
@@ -605,6 +609,47 @@ mod tests {
                     .body(Body::empty())?,
             )
             .await?)
+    }
+
+    #[test]
+    fn authorization_parameters_match_callback_flow_and_replace_stale_coordinates() -> Result<()> {
+        let provider = Url::parse(
+            "https://example.invalid/authorize?scope=openid+profile&audience=one&audience=two&client_id=old&state=old&state=older&redirect_uri=old&response_type=old&code_challenge=old&code_challenge_method=plain",
+        )?;
+        let redirect = "http://localhost:12731/redirect";
+        let client = "client+&value";
+        let state = "generated&state=1";
+        for challenge in [Some("challenge"), None] {
+            let mut url = provider.clone();
+            let flow = configure_authorization(&mut url, client, redirect, state, challenge);
+            let mut expected = vec![
+                ("scope", "openid profile"),
+                ("audience", "one"),
+                ("audience", "two"),
+                ("client_id", client),
+                ("redirect_uri", redirect),
+                ("state", state),
+            ];
+            if let Some(challenge) = challenge {
+                assert!(matches!(flow, CallbackFlow::Code));
+                expected.extend([
+                    ("response_type", "code"),
+                    ("code_challenge", challenge),
+                    ("code_challenge_method", "S256"),
+                ]);
+            } else {
+                assert!(matches!(flow, CallbackFlow::Implicit));
+                expected.push(("response_type", "token"));
+            }
+            assert_eq!(
+                url.query_pairs().into_owned().collect::<Vec<_>>(),
+                expected
+                    .into_iter()
+                    .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                    .collect::<Vec<_>>()
+            );
+        }
+        Ok(())
     }
 
     #[test]

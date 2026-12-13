@@ -53,6 +53,56 @@ async fn invoke(mesh: &Arc<Mesh>, peer: RemotePeer, request: Invoke) -> Result<E
 }
 
 #[tokio::test]
+async fn registered_methods_cannot_cross_transport_execution_modes() -> Result<()> {
+    let mesh = mesh();
+    let owner = peer(2)?;
+    let count = Arc::new(AtomicUsize::new(0));
+    let ordinary = mesh.register_control(18, {
+        let count = Arc::clone(&count);
+        move |_, body| {
+            count.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Ok(body))
+        }
+    })?;
+    let reliable = mesh.register_reliable(19, POLICY, {
+        let count = Arc::clone(&count);
+        move |_, body: Vec<u8>| {
+            count.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Ok(body))
+        }
+    })?;
+    assert!(mesh.handler(19, false).is_none());
+    assert!(mesh.handler(18, true).is_none());
+    let transport = u16::MAX - 2;
+    assert!(mesh.handler(transport, false).is_some());
+    assert!(mesh.handler(transport, true).is_none());
+    assert!(
+        mesh.register(transport, |_, body| std::future::ready(Ok(body)))
+            .is_err()
+    );
+    let session = mesh
+        .reliable
+        .server
+        .open(&mesh, owner, [4; 16], Lane::Control)?;
+    let mut invalid = request(session, 0, vec![7]);
+    invalid.method = 18;
+    assert!(matches!(
+        invoke(&mesh, owner, invalid).await?,
+        ExchangeReply::Rejected(_)
+    ));
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    assert!(
+        matches!(invoke(&mesh, owner, request(session, 1, vec![7])).await?, ExchangeReply::Complete(bytes) if bytes == [7])
+    );
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    drop(ordinary);
+    drop(reliable);
+    assert!(mesh.handler(18, false).is_none());
+    assert!(mesh.handler(19, true).is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn duplicates_join_one_execution_and_do_not_cross_principals() -> Result<()> {
     let mesh = mesh();
     let owner = peer(2)?;

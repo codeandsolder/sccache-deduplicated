@@ -58,7 +58,7 @@ pub(in crate::dist) use linux::{
     Activity, Snapshot, activity, binding, extend_bound_routes, report, snapshot,
 };
 #[cfg(all(target_os = "linux", feature = "dist-server"))]
-pub(in crate::dist) use linux::{MeterSampler, advertised_addresses};
+pub(in crate::dist) use linux::{MeterSampler, advertised_routes};
 
 #[cfg(not(target_os = "linux"))]
 pub(in crate::dist) struct Activity;

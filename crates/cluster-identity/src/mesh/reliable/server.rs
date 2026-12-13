@@ -439,7 +439,7 @@ impl Server {
                 Entry::Retired => Err(ExchangeReply::Retired),
             };
         }
-        let Some(service) = mesh.reliable_handler(request.method) else {
+        let Some(service) = mesh.handler(request.method, true) else {
             window.entries.insert(number, Entry::Retired);
             return Err(ExchangeReply::Rejected(
                 "unknown reliable RPC method".into(),

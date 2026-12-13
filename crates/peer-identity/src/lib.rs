@@ -251,8 +251,38 @@ impl RouteSet {
                 let _ = family.pop_last();
             }
         }
-        let mut ipv4 = v4.into_iter();
-        let mut ipv6 = v6.into_iter();
+        Self::balanced(primary, v4.into_iter(), v6.into_iter())
+    }
+
+    /// Select from locally ranked endpoints, keeping the best available
+    /// candidates of each family. Wire order is canonical regardless of rank.
+    #[must_use = "the canonical route set must be used"]
+    pub fn from_ranked(
+        primary: std::net::SocketAddr,
+        candidates: impl IntoIterator<Item = std::net::SocketAddr>,
+    ) -> Self {
+        let mut v4 = Vec::with_capacity(Self::MAX_ALTERNATIVES);
+        let mut v6 = Vec::with_capacity(Self::MAX_ALTERNATIVES);
+        for address in candidates {
+            if address == primary || !Self::eligible(address) {
+                continue;
+            }
+            let family = if address.is_ipv4() { &mut v4 } else { &mut v6 };
+            if family.len() < Self::MAX_ALTERNATIVES && !family.contains(&address) {
+                family.push(address);
+            }
+            if v4.len() == Self::MAX_ALTERNATIVES && v6.len() == Self::MAX_ALTERNATIVES {
+                break;
+            }
+        }
+        Self::balanced(primary, v4.into_iter(), v6.into_iter())
+    }
+
+    fn balanced(
+        primary: std::net::SocketAddr,
+        mut ipv4: impl Iterator<Item = std::net::SocketAddr>,
+        mut ipv6: impl Iterator<Item = std::net::SocketAddr>,
+    ) -> Self {
         let mut alternatives = Vec::with_capacity(Self::MAX_ALTERNATIVES);
         while alternatives.len() < Self::MAX_ALTERNATIVES {
             let next = if alternatives.len().is_multiple_of(2) {
@@ -294,6 +324,27 @@ impl RouteSet {
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    #[test]
+    fn ranked_advertisement_retains_best_distinct_endpoints_per_family() {
+        let primary = SocketAddr::from(([100, 64, 0, 1], 10501));
+        let v4 = |last| SocketAddr::new(Ipv4Addr::new(192, 168, 0, last).into(), 10501);
+        let v6 =
+            |last| SocketAddr::new(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, last).into(), 10501);
+        let invalid = SocketAddr::from(([0, 0, 0, 0], 10501));
+        let candidates = [primary, invalid, v4(10), v4(10)]
+            .into_iter()
+            .chain((1..=10).rev().map(v4))
+            .chain((1..=10).rev().map(v6));
+        let routes = RouteSet::from_ranked(primary, candidates);
+        assert!(routes.valid());
+        assert_eq!(
+            routes.alternatives,
+            (7..=10).map(v4).chain((7..=10).map(v6)).collect::<Vec<_>>()
+        );
+        let routes = RouteSet::from_ranked(primary, (1..=10).rev().map(v4));
+        assert_eq!(routes.alternatives, (3..=10).map(v4).collect::<Vec<_>>());
+    }
 
     #[test]
     fn late_candidates_displace_higher_addresses_and_validation_requires_canonical_order() {

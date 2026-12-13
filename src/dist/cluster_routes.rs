@@ -1105,51 +1105,77 @@ pub(super) fn advertise(
 
 /// Discover only addresses covered by the actual listener. No DNS or
 /// multicast infrastructure is required; the configured address is retained.
-#[cfg(all(feature = "dist-server", target_os = "linux"))]
+#[cfg(feature = "dist-server")]
 pub fn discover(primary: SocketAddr, bind: SocketAddr) -> RouteSet {
     if !bind.ip().is_unspecified() {
         return RouteSet::new(primary, [bind]);
     }
-    RouteSet::new(primary, interface::advertised_addresses(primary, bind))
-}
-
-#[cfg(all(feature = "dist-server", target_os = "freebsd"))]
-pub fn discover(primary: SocketAddr, bind: SocketAddr) -> RouteSet {
-    use nix::{ifaddrs::getifaddrs, net::if_::InterfaceFlags};
-    use std::net::{IpAddr, SocketAddrV6};
-    if !bind.ip().is_unspecified() {
-        return RouteSet::new(primary, [bind]);
+    #[cfg(target_os = "linux")]
+    {
+        interface::advertised_routes(primary, bind)
     }
-    let candidates = getifaddrs()
-        .into_iter()
-        .flatten()
-        .filter_map(|interface| {
-            if !interface.flags.contains(InterfaceFlags::IFF_UP) {
-                return None;
-            }
-            let address = interface.address?;
-            if let Some(v4) = address.as_sockaddr_in() {
-                Some(SocketAddr::new(IpAddr::V4(v4.ip()), bind.port()))
-            } else {
-                let v6 = address.as_sockaddr_in6()?;
-                Some(SocketAddr::V6(SocketAddrV6::new(
-                    v6.ip(),
-                    bind.port(),
-                    0,
-                    v6.scope_id(),
-                )))
-            }
-        })
-        .filter(|address| bind.is_ipv6() || address.is_ipv4());
-    RouteSet::new(primary, candidates)
+    #[cfg(target_os = "freebsd")]
+    {
+        freebsd_routes(primary, bind)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    {
+        RouteSet::new(primary, [bind])
+    }
 }
 
 #[cfg(all(
     feature = "dist-server",
-    not(any(target_os = "linux", target_os = "freebsd"))
+    any(target_os = "linux", target_os = "freebsd")
 ))]
-pub fn discover(primary: SocketAddr, bind: SocketAddr) -> RouteSet {
-    RouteSet::new(primary, [bind])
+fn ranked_interface_routes<N: Ord + Clone>(
+    primary: SocketAddr,
+    bind: SocketAddr,
+    addresses: impl IntoIterator<Item = (SocketAddr, N, u8)>,
+) -> RouteSet {
+    use std::collections::BTreeSet;
+    let mut candidates = addresses
+        .into_iter()
+        .filter(|(socket, _, _)| {
+            *socket != primary
+                && (bind.is_ipv6() || socket.is_ipv4())
+                && RouteSet::eligible(*socket)
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_unstable_by(|(a, an, ap), (b, bn, bp)| (ap, an, a).cmp(&(bp, bn, b)));
+    // Give each interface/family one slot before considering its additional
+    // addresses. Duplicate endpoints must not consume the bounded budget.
+    let mut endpoints = BTreeSet::new();
+    candidates.retain(|(socket, _, _)| endpoints.insert(*socket));
+    let mut seen = BTreeSet::new();
+    let (first, rest): (Vec<_>, Vec<_>) = candidates
+        .into_iter()
+        .partition(|(socket, name, _)| seen.insert((name.clone(), socket.is_ipv4())));
+    RouteSet::from_ranked(
+        primary,
+        first.into_iter().chain(rest).map(|(socket, _, _)| socket),
+    )
+}
+
+#[cfg(all(feature = "dist-server", target_os = "freebsd"))]
+fn freebsd_routes(primary: SocketAddr, bind: SocketAddr) -> RouteSet {
+    use nix::{ifaddrs::getifaddrs, net::if_::InterfaceFlags};
+    use std::net::SocketAddrV6;
+    let candidates = getifaddrs().into_iter().flatten().filter_map(|interface| {
+        if !interface.flags.contains(InterfaceFlags::IFF_UP) {
+            return None;
+        }
+        let address = interface.address?;
+        let socket = if let Some(v4) = address.as_sockaddr_in() {
+            SocketAddr::new(IpAddr::V4(v4.ip()), bind.port())
+        } else {
+            let v6 = address.as_sockaddr_in6()?;
+            SocketAddr::V6(SocketAddrV6::new(v6.ip(), bind.port(), 0, v6.scope_id()))
+        };
+        // FreeBSD has no local physical-device priority measurement here.
+        Some((socket, interface.interface_name, 0))
+    });
+    ranked_interface_routes(primary, bind, candidates)
 }
 
 #[cfg(test)]
@@ -1254,6 +1280,53 @@ mod tests {
     }
 
     #[cfg(feature = "dist-server")]
+    #[cfg(all(
+        feature = "dist-server",
+        any(target_os = "linux", target_os = "freebsd")
+    ))]
+    #[test]
+    fn interface_advertisement_balances_families_and_prefers_distinct_interfaces()
+    -> anyhow::Result<()> {
+        let primary = "198.51.100.1:10501".parse()?;
+        let v4 = |last| SocketAddr::from(([192, 0, 2, last], 10501));
+        let v6 = |last| {
+            SocketAddr::new(
+                std::net::Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, last).into(),
+                10501,
+            )
+        };
+        let addresses = (1..=10)
+            .map(|last| (v4(last), "eth0", 0))
+            .chain((1..=10).map(|last| (v6(last), "eth0", 0)))
+            .chain([
+                (v4(20), "eth1", 0),
+                (v4(30), "wlan0", 1),
+                (v4(40), "vpn0", 2),
+                (v6(20), "eth1", 0),
+                (v6(30), "wlan0", 1),
+                (v6(40), "vpn0", 2),
+                (v4(1), "duplicate", 3),
+                (primary, "eth2", 0),
+                ("[fe80::1%1]:10501".parse()?, "eth3", 0),
+            ])
+            .collect::<Vec<_>>();
+        let routes =
+            ranked_interface_routes(primary, "[::]:10501".parse()?, addresses.iter().copied());
+        assert!(routes.valid());
+        assert_eq!(
+            routes.alternatives,
+            [v4(1), v4(20), v4(30), v4(40), v6(1), v6(20), v6(30), v6(40)]
+        );
+        let ipv4 = ranked_interface_routes(primary, "0.0.0.0:10501".parse()?, addresses);
+        assert_eq!(
+            ipv4.alternatives,
+            [v4(1), v4(2), v4(3), v4(4), v4(5), v4(20), v4(30), v4(40)]
+        );
+        let bound = v4(55);
+        assert_eq!(discover(primary, bound), RouteSet::new(primary, [bound]));
+        Ok(())
+    }
+
     #[test]
     fn externally_forwarded_routes_override_listener_discovery() -> anyhow::Result<()> {
         let primary = "100.64.0.1:10501".parse()?;
