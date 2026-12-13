@@ -1628,11 +1628,16 @@ fn test_system_native_output_contracts() -> anyhow::Result<()> {
             "serialized compiler source coordinates",
             verify_native_serialized_coordinates,
         ),
-        (
-            "content-validated Clang PCH",
-            verify_clang_pch_content_validation,
-        ),
     ])
+}
+
+#[test]
+#[serial]
+fn test_system_native_pch_contracts() -> anyhow::Result<()> {
+    run_warm_regressions(&[(
+        "content-validated Clang PCH",
+        verify_clang_pch_content_validation,
+    )])
 }
 
 #[test]
@@ -4831,7 +4836,7 @@ fn verify_clang_pch_content_validation(fixture: &mut WarmDistFixture) -> anyhow:
     fs::create_dir(cwd.join("system"))?;
     fs::write(
         cwd.join("pch.h"),
-        "#include <system.h>\n#include \"user.h\"\n",
+        "#if __INCLUDE_LEVEL__ != 0\n#error PCH root must not be re-included\n#endif\n#include <system.h>\n#include \"user.h\"\n",
     )?;
     fs::write(
         cwd.join("consumer.c"),
@@ -4871,11 +4876,21 @@ fn verify_clang_pch_content_validation(fixture: &mut WarmDistFixture) -> anyhow:
             "consumer.c",
             "-o",
             "consumer.o",
+            "-MD",
+            "-MF",
+            "consumer.d",
         ]);
         command
     };
     let run_consumer = |expected| -> anyhow::Result<()> {
         consumer().assert().success();
+        let depfile = fs::read_to_string(cwd.join("consumer.d"))?;
+        for input in ["pch.h", "system.h", "user.h", "consumer.c"] {
+            assert!(
+                depfile.contains(input),
+                "missing PCH dependency {input}: {depfile}"
+            );
+        }
         Command::new(&compiler)
             .current_dir(cwd)
             .args(["consumer.o", "-o", "consumer"])
