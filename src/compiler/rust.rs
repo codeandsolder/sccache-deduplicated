@@ -7167,11 +7167,12 @@ impl RustToolchainPackager {
         let libs_path = self.sysroot.join(LIBS_DIR);
         let rustlib = libs_path.join("rustlib");
         let mut other_targets = BTreeSet::new();
-        observe(&libs_path, None);
+        observe(&libs_path, Some(fs::metadata(&libs_path)?.file_type()));
         for entry in fs::read_dir(&libs_path)? {
             let path = entry?.path();
             observe(&path, None);
             let entries = if path == rustlib && path.is_dir() {
+                observe(&rustlib, Some(fs::metadata(&rustlib)?.file_type()));
                 let (entries, excluded) = rustlib_entries_for_target(
                     &rustlib,
                     &self.host,

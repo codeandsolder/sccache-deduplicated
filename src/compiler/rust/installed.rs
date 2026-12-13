@@ -76,7 +76,7 @@ impl RustToolchainPackager {
     ) -> Result<[u8; 32]> {
         let resolved = self.sysroot.canonicalize()?;
         Ok(sccache_binary_codec::encoding().digest(
-            b"sccache-selected-rust-installation-v4\0",
+            b"sccache-selected-rust-installation-v5\0",
             &(
                 self.sysroot.as_os_str().as_encoded_bytes(),
                 resolved.as_os_str().as_encoded_bytes(),
@@ -279,9 +279,8 @@ impl RustToolchainPackager {
         let _memo = TraceInterval::new(IntervalKind::InstalledToolchainMemo);
         let mut common = ManagedLibrarySelection::new(self.base_builder(alias), root);
         let mut target = ManagedLibrarySelection::new(self.base_builder(alias), root);
-        let lib = self.sysroot.join(LIBS_DIR);
-        common.builder.add_dir(&lib)?;
-        let lib = lib.canonicalize()?;
+        let lexical_lib = self.sysroot.join(LIBS_DIR);
+        let lib = lexical_lib.canonicalize()?;
         if !lib.starts_with(root.path()) {
             // A symlink out of the installation is not an immutable input.
             // Keep its ordinary dependency semantics.
@@ -289,8 +288,8 @@ impl RustToolchainPackager {
         } else {
             for path in common.children(&lib)? {
                 if path.file_name() == Some(OsStr::new("rustlib")) && path.is_dir() {
-                    common.builder.add_dir(&path)?;
                     let rustlib = path.canonicalize()?;
+                    let common_before = common.selection_count();
                     if !rustlib.starts_with(root.path()) {
                         let (entries, _) = rustlib_entries_for_target(
                             &rustlib,
@@ -301,6 +300,9 @@ impl RustToolchainPackager {
                         )?;
                         for entry in entries {
                             common.select_root(&entry)?;
+                        }
+                        if common.selection_count() != common_before {
+                            common.builder.add_dir(&path)?;
                         }
                         continue;
                     }
@@ -321,20 +323,31 @@ impl RustToolchainPackager {
                             && name != self.host.as_str()
                         {
                             if name == self.target.as_str() {
-                                target.builder.add_dir(&path)?;
                                 target.select_root(&entry)?;
+                                if target.selected() {
+                                    target.builder.add_dir(&path)?;
+                                }
                             }
                         } else {
                             common.select_root(&entry)?;
                         }
+                    }
+                    if common.selection_count() != common_before {
+                        common.builder.add_dir(&path)?;
                     }
                 } else {
                     common.select_root(&path)?;
                 }
             }
         }
+        if common.selected() {
+            common.builder.add_dir(&lexical_lib)?;
+        }
+        if target.selected() {
+            target.builder.add_dir(&lexical_lib)?;
+        }
         let mut trees = vec![common.prepare(&mut prepare)?];
-        if !target.files.is_empty() || target.special {
+        if target.selected() {
             trees.push(target.prepare(&mut prepare)?);
             trees[0].validate_installation_overlap(&trees[1])?;
         }
@@ -350,7 +363,7 @@ struct ManagedLibrarySelection<'a> {
     builder: pkg::ToolchainPackageBuilder,
     root: &'a crate::server::shared::installations::VerifiedRoot,
     files: BTreeSet<PathBuf>,
-    special: bool,
+    special: usize,
 }
 
 impl<'a> ManagedLibrarySelection<'a> {
@@ -362,14 +375,31 @@ impl<'a> ManagedLibrarySelection<'a> {
             builder,
             root,
             files: BTreeSet::new(),
-            special: false,
+            special: 0,
         }
     }
 
     fn entries_below(
-        &self,
+        root: &'a crate::server::shared::installations::VerifiedRoot,
         path: &Path,
-    ) -> Result<Vec<(PathBuf, crate::build_runtime::TreeEntry)>> {
+    ) -> Result<impl Iterator<Item = (PathBuf, &'a crate::build_runtime::TreeEntry)>> {
+        use std::{ops::Bound, os::unix::ffi::OsStrExt};
+        let relative = path.strip_prefix(root.path())?;
+        let mut prefix = relative.as_os_str().as_bytes().to_vec();
+        if !prefix.is_empty() {
+            prefix.push(b'/');
+        }
+        let entries = &root.proof.manifest.tree.entries;
+        Ok(entries
+            .range::<[u8], _>((Bound::Included(prefix.as_slice()), Bound::Unbounded))
+            .map_while(move |(path, entry)| {
+                path.as_bytes()
+                    .starts_with(&prefix)
+                    .then(|| (root.path().join(OsStr::from_bytes(path.as_bytes())), entry))
+            }))
+    }
+
+    fn children(&self, path: &Path) -> Result<Vec<PathBuf>> {
         use std::{ops::Bound, os::unix::ffi::OsStrExt};
         let relative = path.strip_prefix(self.root.path())?;
         let mut prefix = relative.as_os_str().as_bytes().to_vec();
@@ -377,72 +407,106 @@ impl<'a> ManagedLibrarySelection<'a> {
             prefix.push(b'/');
         }
         let entries = &self.root.proof.manifest.tree.entries;
-        Ok(entries
-            .range::<[u8], _>((Bound::Included(prefix.as_slice()), Bound::Unbounded))
-            .take_while(|(path, _)| path.as_bytes().starts_with(&prefix))
-            .map(|(path, entry)| {
-                (
-                    self.root.path().join(OsStr::from_bytes(path.as_bytes())),
-                    entry.clone(),
-                )
-            })
-            .collect())
+        let mut cursor = prefix.clone();
+        let mut children = Vec::new();
+        // Direct children and their subtrees are not necessarily adjacent:
+        // "custom-extra" sorts before "custom/file". Seek over a subtree
+        // only after encountering its first descendant.
+        while let Some((key, _)) = entries
+            .range::<[u8], _>((Bound::Included(cursor.as_slice()), Bound::Unbounded))
+            .next()
+        {
+            let Some(name) = key.as_bytes().strip_prefix(prefix.as_slice()) else {
+                break;
+            };
+            if let Some(slash) = name.iter().position(|byte| *byte == b'/') {
+                cursor.truncate(0);
+                cursor.extend_from_slice(&prefix);
+                cursor.extend_from_slice(&name[..slash]);
+                cursor.push(b'/' + 1);
+            } else {
+                children.push(self.root.path().join(OsStr::from_bytes(key.as_bytes())));
+                cursor.clear();
+                cursor.extend_from_slice(key.as_bytes());
+                // NUL is excluded by TreePath; this is the next lower bound.
+                cursor.push(0);
+            }
+        }
+        Ok(children)
     }
 
-    fn children(&self, path: &Path) -> Result<Vec<PathBuf>> {
-        Ok(self
-            .entries_below(path)?
-            .into_iter()
-            .filter_map(|(child, _)| (child.parent() == Some(path)).then_some(child))
-            .collect())
+    fn entry(&self, path: &Path) -> Option<&crate::build_runtime::TreeEntry> {
+        use std::os::unix::ffi::OsStrExt;
+        self.root.proof.manifest.tree.entries.get(
+            path.strip_prefix(self.root.path())
+                .ok()?
+                .as_os_str()
+                .as_bytes(),
+        )
     }
 
     fn select_root(&mut self, path: &Path) -> Result<()> {
         use crate::build_runtime::TreeEntry;
-        if path.is_dir() {
-            let resolved = path.canonicalize()?;
-            if !resolved.starts_with(self.root.path()) {
-                self.builder.add_dir_contents(path)?;
-                self.special = true;
-                return Ok(());
+        let entries = &self.root.proof.manifest.tree.entries;
+        match self.entry(path) {
+            Some(TreeEntry::File { .. }) => {
+                self.files.insert(path.to_owned());
             }
-            if resolved != path {
-                self.builder.add_dir(path)?;
-                self.special = true;
+            Some(TreeEntry::Hardlink(target))
+                if matches!(entries.get(target), Some(TreeEntry::File { .. })) =>
+            {
+                self.files.insert(path.to_owned());
             }
-            for (file, entry) in self.entries_below(&resolved)? {
-                match entry {
-                    TreeEntry::Directory(_) => {}
-                    TreeEntry::File { .. } => {
-                        self.files.insert(file);
-                    }
-                    TreeEntry::Hardlink(target) => {
-                        if matches!(
-                            self.root.proof.manifest.tree.entries.get(&target),
-                            Some(TreeEntry::File { .. })
-                        ) {
+            Some(TreeEntry::Directory(_)) => {
+                for (file, entry) in Self::entries_below(self.root, path)? {
+                    match entry {
+                        TreeEntry::Directory(_) => {}
+                        TreeEntry::File { .. } => {
                             self.files.insert(file);
-                        } else if file.is_file() {
-                            self.builder.add_file(file)?;
-                            self.special = true;
                         }
-                    }
-                    TreeEntry::Symlink { .. } => {
-                        // Match the ordinary non-following directory walk:
-                        // a nested link to a directory is not selected.
-                        if std::fs::metadata(&file)?.is_file() {
-                            self.builder.add_file(file)?;
-                            self.special = true;
+                        TreeEntry::Hardlink(target)
+                            if matches!(entries.get(target), Some(TreeEntry::File { .. })) =>
+                        {
+                            self.files.insert(file);
+                        }
+                        TreeEntry::Hardlink(_) | TreeEntry::Symlink { .. } => {
+                            // Match WalkDir's non-following nested links.
+                            // Broken targets remain errors, not omitted inputs.
+                            if std::fs::metadata(&file)?.is_file() {
+                                self.builder.add_file(file)?;
+                                self.special += 1;
+                            }
                         }
                     }
                 }
             }
-        } else if path.is_file() {
-            // The top-level entry may itself be a symlink.
-            self.builder.add_file(path.to_owned())?;
-            self.special = true;
+            _ => {
+                // A symlink at the walk root or an external directory needs
+                // ordinary path resolution and traversal. Regular files
+                // resolved inside the managed root still use CAS references.
+                if path.is_dir() {
+                    let mut selected = 0;
+                    self.builder.add_dir_contents_observed(path, |path, kind| {
+                        if kind.is_file() || (kind.is_symlink() && path.is_file()) {
+                            selected += 1;
+                        }
+                    })?;
+                    self.special += selected;
+                } else if path.is_file() {
+                    self.builder.add_file(path.to_owned())?;
+                    self.special += 1;
+                }
+            }
         }
         Ok(())
+    }
+
+    fn selection_count(&self) -> usize {
+        self.files.len() + self.special
+    }
+
+    fn selected(&self) -> bool {
+        self.selection_count() != 0
     }
 
     fn prepare(

@@ -1326,6 +1326,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "dist-server")]
     #[test]
     fn externally_forwarded_routes_override_listener_discovery() -> anyhow::Result<()> {
         let primary = "100.64.0.1:10501".parse()?;

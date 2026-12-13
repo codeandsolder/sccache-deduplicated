@@ -4,7 +4,7 @@
 //! lexical links, followed targets and absent selection probes.
 use crate::build_runtime::FileVersion;
 use rustix::{
-    fs::{FileType, lstat, stat},
+    fs::{Access, AtFlags, CWD, FileType, accessat, lstat, stat},
     io::Errno,
 };
 use serde::{Deserialize, Serialize};
@@ -62,6 +62,7 @@ impl Lookup {
 pub(crate) struct InventoryWitness {
     lookups: BTreeMap<Vec<u8>, Lookup>,
     ancestors: BTreeSet<Vec<u8>>,
+    enumerated: BTreeSet<Vec<u8>>,
     volatile: bool,
 }
 
@@ -82,11 +83,31 @@ impl InventoryWitness {
         }
     }
 
+    /// Membership discovery also requires the ability to enumerate the
+    /// directory under the current credentials and mount namespace.
+    pub(crate) fn observe_directory(&mut self, path: &Path) {
+        self.observe(path);
+        if accessat(
+            CWD,
+            path,
+            Access::READ_OK | Access::EXEC_OK,
+            AtFlags::EACCESS,
+        )
+        .is_ok()
+        {
+            self.enumerated.insert(path.as_os_str().as_bytes().to_vec());
+        } else {
+            self.volatile = true;
+        }
+    }
+
     /// The walker includes every visited directory, even empty ones, and
     /// ignored non-regular entries. A selected ordinary file is verified by
     /// the prepared tree's exact source locator instead.
     pub(crate) fn walk_entry(&mut self, path: &Path, kind: std::fs::FileType) {
-        if !kind.is_file() {
+        if kind.is_dir() {
+            self.observe_directory(path);
+        } else if !kind.is_file() {
             self.observe(path);
         }
     }
@@ -119,7 +140,16 @@ impl InventoryWitness {
             && self.ancestors.iter().all(|name| {
                 lstat(path(name)).is_ok_and(|metadata| {
                     FileType::from_raw_mode(metadata.st_mode) == FileType::Directory
-                })
+                }) && accessat(CWD, path(name), Access::EXEC_OK, AtFlags::EACCESS).is_ok()
+            })
+            && self.enumerated.iter().all(|name| {
+                accessat(
+                    CWD,
+                    path(name),
+                    Access::READ_OK | Access::EXEC_OK,
+                    AtFlags::EACCESS,
+                )
+                .is_ok()
             })
     }
 }
