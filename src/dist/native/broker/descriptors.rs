@@ -12,12 +12,12 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use rustix::{
-    fs::{OFlags, fcntl_getfl},
-    net::{RecvFlags, SendFlags},
-};
+use rustix::fs::{OFlags, fcntl_getfl};
 
-use crate::build_runtime::BlobRef;
+use crate::build_runtime::{
+    BlobRef,
+    descriptor_wire::{self, Mode},
+};
 use sccache_build::process_spawn::ProtectedFile;
 
 /// A descriptor grants access to an open kernel file, not to the
@@ -64,22 +64,19 @@ impl NativeDescriptors {
             })
             .ok()
             .context("native descriptor sequence exhausted")?;
-        crate::server::shared::descriptor_wire::send(
+        descriptor_wire::send(
             &self.socket,
             &token.to_le_bytes(),
             descriptors,
-            SendFlags::DONTWAIT,
+            Mode::Nonblocking,
         )?;
         Ok(token)
     }
 
     fn receive_files(&self, token: u64, count: usize) -> Result<Vec<File>> {
         let mut marker = [0; 8];
-        let (bytes, files) = crate::server::shared::descriptor_wire::receive(
-            &self.socket,
-            &mut marker,
-            RecvFlags::DONTWAIT,
-        )?;
+        let (bytes, files) =
+            descriptor_wire::receive(&self.socket, &mut marker, Mode::Nonblocking)?;
         ensure!(
             bytes == marker.len() && token != 0 && u64::from_le_bytes(marker) == token,
             "unexpected native descriptor token"

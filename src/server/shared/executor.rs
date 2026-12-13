@@ -1,8 +1,8 @@
 //! The single-threaded trusted entry point drops privileges before decoding
 //! the user's compile request or running any compiler-related code.
 use super::{
-    BROKER_FD, Credentials, ExecutorEvent, Job, MOUNT_FD, Operation, PERMIT_FD, PIDNS_FD, ROOT_FD,
-    STDIN_FD, frame, read_sync_frame, retry_interrupted,
+    Credentials, ExecutorEvent, Job, Operation, bootstrap::Bootstrap, frame, read_sync_frame,
+    retry_interrupted,
 };
 use crate::client::{ServerConnection, connection_task};
 use crate::jobserver::Client;
@@ -12,7 +12,7 @@ use crate::server::{SccacheService, ServiceSettings, WaitUntilZero, activity};
 use crate::session::IpcSession;
 use anyhow::{Context, Result, bail, ensure};
 use std::io::{self, Write};
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 #[cfg(feature = "dist-client")]
 use std::os::unix::net::UnixDatagram;
 use std::os::unix::net::UnixStream;
@@ -26,14 +26,6 @@ fn checked(result: libc::c_int) -> io::Result<()> {
     } else {
         Ok(())
     }
-}
-
-fn inherited(fd: RawFd) -> io::Result<OwnedFd> {
-    // SAFETY: fcntl validates the inherited descriptor and prevents
-    // accidental inheritance by any compiler or linker.
-    checked(unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) })?;
-    // SAFETY: the private launcher owns these fixed descriptors.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 fn open_pidfd(pid: libc::pid_t) -> Result<OwnedFd> {
@@ -333,19 +325,22 @@ pub(super) fn run() -> Result<()> {
         unsafe { libc::geteuid() == 0 && libc::getuid() == 0 },
         "shared executor must be launched by root daemon"
     );
-    let broker = inherited(BROKER_FD)?;
-    let permit = inherited(PERMIT_FD)?;
-    let mount = inherited(MOUNT_FD)?;
-    let root = inherited(ROOT_FD)?;
-    let pid_namespace = inherited(PIDNS_FD)?;
-    let stdin = inherited(STDIN_FD)?;
-    #[cfg(feature = "dist-client")]
-    let digest = inherited(super::DIGEST_FD)?;
-    #[cfg(feature = "dist-client")]
-    let preparation = inherited(super::PREPARATION_FD)?;
-    #[cfg(feature = "dist-client")]
-    let native_descriptors = inherited(super::NATIVE_DESCRIPTORS_FD)?;
-    let mut input = io::stdin().lock();
+    let input = io::stdin();
+    let Bootstrap {
+        broker,
+        mount,
+        root,
+        stdin,
+        permit,
+        pid_namespace,
+        #[cfg(feature = "dist-client")]
+        digest,
+        #[cfg(feature = "dist-client")]
+        preparation,
+        #[cfg(feature = "dist-client")]
+        native_descriptors,
+    } = Bootstrap::receive(&input)?;
+    let mut input = input.lock();
     let credentials: Credentials = read_sync_frame(&mut input)?;
     let supervisor = enter_pid_namespace(&credentials, &pid_namespace)?;
     drop(pid_namespace);

@@ -1,7 +1,6 @@
 //! Root-owned shared daemon; compiler work is delegated to a private child
 //! which enters the peer's filesystem and irreversibly assumes its credentials.
-#[cfg(feature = "dist-client")]
-pub mod descriptor_wire;
+mod bootstrap;
 #[cfg(feature = "dist-client")]
 pub mod digests;
 mod executor;
@@ -22,7 +21,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, chown};
 #[cfg(feature = "dist-client")]
 use std::os::unix::net::UnixDatagram;
@@ -37,18 +36,6 @@ const HELPER_ARG: &str = "--internal-shared-executor";
 #[cfg(test)]
 use crate::ipc::MAX_FRAME_BYTES as MAX_FRAME;
 use crate::ipc::{frame, read_sync as read_sync_frame};
-const BROKER_FD: libc::c_int = 3;
-const MOUNT_FD: libc::c_int = 4;
-const ROOT_FD: libc::c_int = 5;
-const STDIN_FD: libc::c_int = 6;
-const PIDNS_FD: libc::c_int = 8;
-const PERMIT_FD: libc::c_int = 9;
-#[cfg(feature = "dist-client")]
-const PREPARATION_FD: libc::c_int = 10;
-#[cfg(feature = "dist-client")]
-const NATIVE_DESCRIPTORS_FD: libc::c_int = 11;
-#[cfg(feature = "dist-client")]
-const DIGEST_FD: libc::c_int = 7;
 
 #[derive(Serialize, Deserialize)]
 struct Credentials {
@@ -200,18 +187,6 @@ fn retry_interrupted<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Res
             result => return result,
         }
     }
-}
-
-fn duplicate_high(fd: BorrowedFd<'_>) -> io::Result<OwnedFd> {
-    retry_interrupted(|| {
-        // SAFETY: fd is live; F_DUPFD_CLOEXEC returns a new descriptor.
-        let result = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 12) };
-        if result < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: successful fcntl returned an owned descriptor.
-        Ok(unsafe { OwnedFd::from_raw_fd(result) })
-    })
 }
 
 async fn read_result(
@@ -397,26 +372,25 @@ impl SharedExecutor {
         let (preparation_broker, preparation_helper) = UnixStream::pair()?;
         #[cfg(feature = "dist-client")]
         let (result_broker, result_helper) = UnixDatagram::pair()?;
-        let descriptors = [
-            (duplicate_high(helper.as_fd())?, BROKER_FD),
-            (duplicate_high(peer.mount.as_fd())?, MOUNT_FD),
-            (duplicate_high(peer.root.as_fd())?, ROOT_FD),
-            (duplicate_high(peer.stdin.as_fd())?, STDIN_FD),
-            (duplicate_high(permit_helper.as_fd())?, PERMIT_FD),
-            (duplicate_high(peer.pid_namespace.as_fd())?, PIDNS_FD),
-            #[cfg(feature = "dist-client")]
-            (duplicate_high(digest_helper.as_fd())?, DIGEST_FD),
-            #[cfg(feature = "dist-client")]
-            (duplicate_high(preparation_helper.as_fd())?, PREPARATION_FD),
-            #[cfg(feature = "dist-client")]
-            (
-                duplicate_high(result_helper.as_fd())?,
-                NATIVE_DESCRIPTORS_FD,
-            ),
-        ];
-        let mut child = spawn_executor(descriptors)?;
+        let (bootstrap, executor_input) = UnixStream::pair()?;
+        let mut child = spawn_executor(executor_input)?;
         let pid = i32::try_from(child.id().context("missing executor PID")?)?;
         let mut group = GroupGuard(Some(pid));
+        bootstrap::Bootstrap {
+            broker: helper.as_fd(),
+            mount: peer.mount.as_fd(),
+            root: peer.root.as_fd(),
+            stdin: peer.stdin.as_fd(),
+            permit: permit_helper.as_fd(),
+            pid_namespace: peer.pid_namespace.as_fd(),
+            #[cfg(feature = "dist-client")]
+            digest: digest_helper.as_fd(),
+            #[cfg(feature = "dist-client")]
+            preparation: preparation_helper.as_fd(),
+            #[cfg(feature = "dist-client")]
+            native_descriptors: result_helper.as_fd(),
+        }
+        .send(&bootstrap)?;
         drop(helper);
         drop(permit_helper);
         let permit_task = crate::util::spawn(crate::jobserver::remote::serve(
@@ -451,7 +425,8 @@ impl SharedExecutor {
             },
         ));
 
-        let mut input = child.stdin.take().context("missing executor input")?;
+        bootstrap.set_nonblocking(true)?;
+        let mut input = tokio::net::UnixStream::from_std(bootstrap)?;
         let job = Job {
             timeouts: sccache_timing::timeouts().clone(),
             activity_id: activity.snapshot().id,
@@ -478,15 +453,13 @@ impl SharedExecutor {
     }
 }
 
-fn spawn_executor<const N: usize>(
-    descriptors: [(OwnedFd, libc::c_int); N],
-) -> Result<tokio::process::Child> {
+fn spawn_executor(input: UnixStream) -> Result<tokio::process::Child> {
     let mut command = std::process::Command::new("/proc/self/exe");
     command
         .arg(HELPER_ARG)
         .current_dir("/")
         .env_clear()
-        .stdin(Stdio::piped())
+        .stdin(Stdio::from(OwnedFd::from(input)))
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .process_group(0);
@@ -496,20 +469,11 @@ fn spawn_executor<const N: usize>(
     if let Some(filter) = std::env::var_os(crate::LOGGING_ENV) {
         command.env(crate::LOGGING_ENV, filter);
     }
+    // Private descriptors arrive after exec. The normal launch can use
+    // posix_spawn rather than copying the daemon's large address space.
+    // The publication writer guard may still need a child-side close hook.
     Ok(sccache_build::process_spawn::launch(|guard| {
         guard.prepare(&mut command);
-        // SAFETY: the closure runs after fork in the child, using only dup2
-        // on live descriptors with disjoint source and destination numbers.
-        unsafe {
-            command.pre_exec(move || {
-                for (source, target) in &descriptors {
-                    if libc::dup2(source.as_raw_fd(), *target) < 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                }
-                Ok(())
-            });
-        }
         tokio::process::Command::from(command)
             .kill_on_drop(true)
             .spawn()
