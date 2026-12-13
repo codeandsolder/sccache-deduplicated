@@ -13366,7 +13366,7 @@ fn verify_linker_path_spelling(
         fs::remove_file(root.join("report.map"))?;
         fs::remove_file(root.join("program"))?;
         let result = link(root, absolute)?;
-        assert_eq!(action_reports(&result)?, [(key.clone(), "hit".into())]);
+        assert_eq!(action_reports(&result)?, [(key, "hit".into())]);
         assert_eq!(result.stdout, first.stdout);
         assert_eq!(fs::read(root.join("report.map"))?, report);
         assert_eq!(fs::read(root.join("program"))?, program);
