@@ -875,9 +875,6 @@ fn fixture_native_router(
     let source_plan = fixture_source_plan(sources, worker_state);
     let prefetch_requests = Arc::clone(&worker_state.prefetch_requests);
     let tree_open_fault = Arc::clone(&worker_state.tree_open_fault);
-    let tree_offer_fault = Arc::clone(&worker_state.tree_offer_fault);
-    let fault_ingress = Arc::clone(&worker_state.ingress);
-    let fault_store = worker_state.store.clone();
     let commit_routes = CommitRoutes {
         sessions: Arc::clone(&sessions),
         worker_name: Arc::new(move |peer| (peer == worker).then(|| "fixture-worker".into())),
@@ -885,7 +882,7 @@ fn fixture_native_router(
         source_plan: Arc::clone(&source_plan),
         replicate: None,
     };
-    native_router(
+    let router = native_router(
         move |request, role, operation| {
             if operation == "input_prefetch" {
                 prefetch_requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -955,8 +952,15 @@ fn fixture_native_router(
         },
         &commit_routes,
         1024 * 1024,
-    )
-    .layer(axum::middleware::from_fn(
+    );
+    inject_tree_offer_fault(router, worker_state)
+}
+
+fn inject_tree_offer_fault(router: Router, worker_state: &FixtureWorkerState) -> Router {
+    let tree_offer_fault = Arc::clone(&worker_state.tree_offer_fault);
+    let fault_ingress = Arc::clone(&worker_state.ingress);
+    let fault_store = worker_state.store.clone();
+    router.layer(axum::middleware::from_fn(
         move |request: axum::extract::Request, next: axum::middleware::Next| {
             let fault = Arc::clone(&tree_offer_fault);
             let ingress = Arc::clone(&fault_ingress);
