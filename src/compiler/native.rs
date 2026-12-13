@@ -808,10 +808,8 @@ impl NativePreparation {
                 .into_iter()
                 .zip(self.installed_file_identities(&toolchain)?)
             {
-                digests[position] = Some(match reference {
-                    Some(reference) => InputIdentity::Retained(reference),
-                    None => InputIdentity::Digest(blob.id),
-                });
+                digests[position] =
+                    Some(reference.map_or(InputIdentity::Digest(blob.id), InputIdentity::Retained));
             }
             return digests
                 .into_iter()
