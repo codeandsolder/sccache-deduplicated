@@ -2733,19 +2733,17 @@ impl CompilerPlan {
     fn prepare(
         command: crate::compiler::NativeCommand,
         cwd: &Path,
-        outputs: (Vec<NativeOutput>, Vec<PathBuf>),
+        (outputs, scratch_directories): (Vec<NativeOutput>, Vec<PathBuf>),
         transformer: dist::PathTransformer,
         packagers: NativePackaging,
         identity: (ContentId, &ContentId),
-        preparation: (&SourceDigestCache, Option<&NativePreparation>),
+        (toolchain_digests, native): (&SourceDigestCache, Option<&NativePreparation>),
     ) -> Result<Self> {
-        let (toolchain_digests, native) = preparation;
         let coordinates =
             capture_coordinates(native.map(|native| native.client.as_ref()), &transformer)?;
         let source_coordinates = transformer.fork_layout().into_layout();
         let mut layout = pkg::CompilerInputs::new(transformer);
         layout.directory(cwd)?;
-        let (outputs, scratch_directories) = outputs;
         let PreparedOutputLayout {
             paths,
             destinations,
@@ -2781,7 +2779,7 @@ impl CompilerPlan {
             normalized_environment,
             rust_argument_offset.is_some(),
         );
-        let (inputs, prepared_namespace) = prepare_execution_layout(
+        let (inputs, root, runtime_namespace) = prepare_execution_layout(
             layout,
             &mut scratch,
             (&paths, &private_roots),
@@ -2797,15 +2795,6 @@ impl CompilerPlan {
             inputs[1].manifest(),
             toolchain.additional_identity,
         )?;
-        let root = prepared_namespace.root().clone();
-        let runtime_namespace = if observes_runtime {
-            Some(CachedRuntimeNamespace {
-                namespace: Arc::new(RuntimeNamespace::new(prepared_namespace)?),
-                hardlinks_bound: true,
-            })
-        } else {
-            None
-        };
         let spec = ExecutionSpec {
             late_link: None,
             runtime_dependencies: runtime_dependencies::policy(observes_runtime),
@@ -2858,7 +2847,11 @@ fn prepare_execution_layout(
     observes_runtime: bool,
     toolchain: PreparedTree,
     inputs: PreparedTree,
-) -> Result<(Vec<PreparedTree>, PreparedNamespace)> {
+) -> Result<(
+    Vec<PreparedTree>,
+    crate::build_runtime::ExecutionRoot,
+    Option<CachedRuntimeNamespace>,
+)> {
     let (paths, private_roots) = outputs;
     let mut layout = layout.into_native_mapping()?;
     if observes_runtime && runtime_dependencies::private_temp(command) {
@@ -2897,8 +2890,17 @@ fn prepare_execution_layout(
     if observes_runtime {
         recipe.capture_hardlinks(&inputs)?;
     }
-    let namespace = PreparedComposition::new(recipe, &inputs)?.finish_namespace()?;
-    Ok((inputs, namespace))
+    let prepared_namespace = PreparedComposition::new(recipe, &inputs)?.finish_namespace()?;
+    let root = prepared_namespace.root().clone();
+    let runtime_namespace = if observes_runtime {
+        Some(CachedRuntimeNamespace {
+            namespace: Arc::new(RuntimeNamespace::new(prepared_namespace)?),
+            hardlinks_bound: true,
+        })
+    } else {
+        None
+    };
+    Ok((inputs, root, runtime_namespace))
 }
 
 fn prepare_verified_inputs(

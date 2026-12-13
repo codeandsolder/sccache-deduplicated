@@ -873,7 +873,7 @@ fn refine(
     content.extend(plan.runtime_link_required.iter().cloned());
     let topology = relative(topology)?;
     namespace.inodes.retain(&mut content, &topology);
-    let mut recipe = plan.spec.root.recipe.clone();
+    let recipe = plan.spec.root.recipe.clone();
     let mut layers = Vec::new();
     let mut added = Vec::<PreparedTree>::new();
     let mut marker = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
@@ -930,6 +930,15 @@ fn refine(
         });
         added.push(marker);
     }
+    commit_refinement(plan, recipe, layers, added)
+}
+
+fn commit_refinement(
+    plan: &mut CompilerPlan,
+    mut recipe: crate::build_runtime::TreeRecipe,
+    layers: Vec<TreeLayer>,
+    added: Vec<PreparedTree>,
+) -> Result<bool> {
     if layers == recipe.layers
         && plan
             .current_namespace()

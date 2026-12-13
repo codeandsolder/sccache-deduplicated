@@ -1214,7 +1214,7 @@ mod tests {
             root: metadata,
             entries: BTreeMap::from([
                 (path(b"keep")?, member.clone()),
-                (path(b"promote")?, member.clone()),
+                (path(b"promote")?, member),
             ]),
         })?;
         let layer = |tree, kind| TreeLayer {
@@ -1242,10 +1242,7 @@ mod tests {
 
         let extension = prepared(TreeManifest {
             root: metadata,
-            entries: BTreeMap::from([
-                (path(b"a")?, file.clone()),
-                (path(b"promote")?, file.clone()),
-            ]),
+            entries: BTreeMap::from([(path(b"a")?, file.clone()), (path(b"promote")?, file)]),
         })?;
         let additional = layer(extension.id(), TreeLayerKind::RuntimeContent);
         let mut hardlinks = recipe.hardlinks.clone();
@@ -1282,10 +1279,18 @@ mod tests {
                 .is_err()
         );
 
+        assert_membership_recipe_identity(&snapshot, &packages)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "mapping"))]
+    fn assert_membership_recipe_identity(
+        snapshot: &PreparedNamespace,
+        packages: &[crate::PreparedTree],
+    ) -> Result<()> {
         // Membership is a property of the recipe, not its manifest digest.
         let mut content_recipe = snapshot.root().recipe.clone();
         content_recipe.layers[1].kind = TreeLayerKind::RuntimeContent;
-        let content = PreparedComposition::new(content_recipe, &packages)?.finish_namespace()?;
+        let content = PreparedComposition::new(content_recipe, packages)?.finish_namespace()?;
         assert_eq!(content.root().id, snapshot.root().id);
         assert!(content.members().is_empty());
         assert_ne!(content.root(), snapshot.root());
