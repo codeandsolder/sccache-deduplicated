@@ -152,15 +152,8 @@ impl CompilerInputs {
         invocation: &crate::build_runtime::sandbox::SandboxInvocation,
         control: &crate::build_runtime::QueryControl<'_>,
     ) -> Result<std::process::Output> {
-        control.check()?;
-        let scratch = tempfile::tempdir()?;
-        let root = scratch.path().join("root");
-        fs::create_dir(&root)?;
-        self.discovery_sandbox(&root)?.discovery_output(
-            Path::new("/usr/bin/bwrap"),
-            invocation,
-            control,
-        )
+        self.into_native_mapping()?
+            .projected_discovery(invocation, control)
     }
 
     #[cfg(target_os = "linux")]

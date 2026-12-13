@@ -405,6 +405,27 @@ impl ProbeMemo {
         Ok(output)
     }
 
+    /// Reuse a positive qualification only within the same scoped memo.
+    /// The caller validates the exact immutable input and physical witness
+    /// on both sides of the actual qualification.
+    pub(super) fn qualify_projection<T>(
+        &self,
+        key: [u8; 32],
+        work: impl FnOnce(bool) -> Result<(T, bool)>,
+    ) -> Result<T> {
+        self.transact(ProbeKey(key), |candidate| {
+            let (result, retain) = work(candidate == Some(&[1]))?;
+            Ok((
+                result,
+                if retain {
+                    Update::Publish(vec![1])
+                } else {
+                    Update::Discard
+                },
+            ))
+        })
+    }
+
     fn transact<T>(
         &self,
         key: ProbeKey,

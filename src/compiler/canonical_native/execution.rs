@@ -664,23 +664,88 @@ impl ExecutionProjection {
             0o022,
         )?
         .with_argv0(command.argv0.clone())?;
-        let output = super::super::preparation::with_discovery_control(|control| {
+        let mapping = inputs.into_native_mapping()?;
+        let verify = |mapping: crate::build_runtime::MappedTree,
+                      control: &crate::build_runtime::QueryControl<'_>| {
             let _interval = crate::server::activity::TraceInterval::new(
                 crate::server::activity::IntervalKind::CProjectedPreprocessor,
             );
-            inputs.projected_discovery(&invocation, control)
-        })
-        .context("projected preprocessing failed")?;
-        ensure!(
-            output.stdout == expected,
-            "projected preprocessing changed compiler-observed source"
-        );
-        let after = capture()?;
-        ensure!(
-            before.id() == after.id(),
-            "projected source tree changed during verification"
-        );
-        self.verified_tree = Some(after.id());
+            let output = mapping
+                .projected_discovery(&invocation, control)
+                .context("projected preprocessing failed")?;
+            ensure!(
+                output.stdout == expected,
+                "projected preprocessing changed compiler-observed source"
+            );
+            Ok(())
+        };
+        let verified = super::super::preparation::with_discovery_control(|control| {
+            #[cfg(all(
+                target_env = "gnu",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            if let Some(witness) = &paths.proof
+                && let Some(memo) = super::super::preparation::probe_memo()
+                && witness.validate_in(physical_cwd, control)?
+            {
+                use crate::build_runtime::{ContentId, FileVersion};
+                let qualify = (|| -> Result<_> {
+                    let versions = mapping.discovery_versions()?;
+                    let tree = preparation.prepare_mapping(mapping.clone())?.id();
+                    let launcher = Path::new("/usr/bin/bwrap");
+                    let launcher_version = FileVersion::from(&std::fs::metadata(launcher)?);
+                    ensure!(launcher_version.is_mature(), "unsettled sandbox launcher");
+                    let launcher_content = ContentId::of(&std::fs::read(launcher)?);
+                    let key = sccache_binary_codec::encoding().digest(
+                        b"c-projected-preprocessing-proof-v1",
+                        &(
+                            before.id(),
+                            tree,
+                            &versions,
+                            launcher_version,
+                            launcher_content,
+                            &command.executable,
+                            &command.argv0,
+                            &command.arguments,
+                            &command.cwd,
+                            &command.env_vars,
+                            ContentId::of(expected),
+                        ),
+                    )?;
+                    Ok((key, tree, versions, launcher_version))
+                })();
+                if let Ok((key, tree, versions, launcher_version)) = qualify {
+                    return memo.qualify_projection(key, |candidate| {
+                        let current = || -> Result<bool> {
+                            Ok(witness.validate_in(physical_cwd, control)?
+                                && mapping.discovery_versions()? == versions
+                                && FileVersion::from(&std::fs::metadata("/usr/bin/bwrap")?)
+                                    == launcher_version
+                                && preparation.prepare_mapping(mapping.clone())?.id() == tree)
+                        };
+                        if candidate && current().unwrap_or(false) {
+                            control.check()?;
+                            return Ok((before.id(), true));
+                        }
+                        verify(mapping.clone(), control)?;
+                        let after = capture()?.id();
+                        ensure!(
+                            before.id() == after,
+                            "projected source tree changed during verification"
+                        );
+                        Ok((after, current().unwrap_or(false)))
+                    });
+                }
+            }
+            verify(mapping, control)?;
+            let after = capture()?.id();
+            ensure!(
+                before.id() == after,
+                "projected source tree changed during verification"
+            );
+            Ok(after)
+        })?;
+        self.verified_tree = Some(verified);
         Ok(self)
     }
 }

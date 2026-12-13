@@ -266,7 +266,7 @@ mod retained {
                 memo.artifact(key, |candidate| {
                     if let Some(candidate) = candidate {
                         let hit = (|| -> Result<Option<_>> {
-                            let proof: Proof = candidate.decode()?;
+                            let mut proof: Proof = candidate.decode()?;
                             if !self.current(&proof, policy, control)? {
                                 return Ok(None);
                             }
@@ -274,6 +274,7 @@ mod retained {
                             for (path, bytes) in &proof.writes {
                                 replay(path, bytes)?;
                             }
+                            proof.paths.proof = Some(std::sync::Arc::new(proof.witness));
                             Ok(Some((
                                 Output {
                                     status: std::process::ExitStatus::from_raw(0),
@@ -313,7 +314,7 @@ mod retained {
                     };
                     let witness = observed.probe_witness.take();
                     let writes = std::mem::take(&mut observed.output_writes);
-                    let paths = DiscoveryPaths::from_runtime(observed);
+                    let mut paths = DiscoveryPaths::from_runtime(observed);
                     let publication = (|| -> Result<Option<_>> {
                         let Some(witness) = witness else {
                             return Ok(None);
@@ -338,7 +339,7 @@ mod retained {
                         // Borrow the captured streams rather than duplicate large translations.
                         #[derive(Serialize)]
                         struct Publication<'a> {
-                            witness: ProbeWitness,
+                            witness: &'a ProbeWitness,
                             tree: TreeId,
                             paths: &'a DiscoveryPaths,
                             #[serde(with = "serde_bytes")]
@@ -347,14 +348,16 @@ mod retained {
                             stderr: &'a [u8],
                             writes: BTreeMap<PathBuf, Vec<u8>>,
                         }
-                        Ok(Some(probe_artifact::encode(&Publication {
-                            witness,
+                        let file = probe_artifact::encode(&Publication {
+                            witness: &witness,
                             tree,
                             paths: &paths,
                             stdout: &output.stdout,
                             stderr: &output.stderr,
                             writes,
-                        })?))
+                        })?;
+                        paths.proof = Some(std::sync::Arc::new(witness));
+                        Ok(Some(file))
                     })();
                     let update = match publication {
                         Ok(Some(file)) => ArtifactUpdate::Publish(file),

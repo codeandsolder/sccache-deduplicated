@@ -101,6 +101,41 @@ impl MappedTree {
         Ok(self)
     }
 
+    /// Physical metadata exposed by discovery-only bind mounts. The
+    /// normalized tree ID alone does not identify this metadata.
+    pub fn discovery_versions(&self) -> Result<BTreeMap<crate::TreePath, FileVersion>> {
+        let mut versions = BTreeMap::new();
+        for (destination, source) in &self.entries {
+            if let Source::File { path, .. } = source {
+                let metadata = fs::symlink_metadata(path)?;
+                let version = FileVersion::from(&metadata);
+                ensure!(
+                    metadata.is_file() && version.is_mature(),
+                    "unsettled probe input"
+                );
+                versions.insert(destination.clone(), version);
+            }
+        }
+        Ok(versions)
+    }
+
+    /// Execute discovery using exactly this input placement.
+    pub fn projected_discovery(
+        self,
+        invocation: &crate::sandbox::SandboxInvocation,
+        control: &crate::QueryControl<'_>,
+    ) -> Result<std::process::Output> {
+        control.check()?;
+        let scratch = tempfile::tempdir()?;
+        let root = scratch.path().join("root");
+        fs::create_dir(&root)?;
+        self.discovery_sandbox(&root)?.discovery_output(
+            Path::new("/usr/bin/bwrap"),
+            invocation,
+            control,
+        )
+    }
+
     /// Build a restricted probe namespace from the actual mapped tree.
     /// Public files are read-only bindings, so an installed toolchain is
     /// not recopied on every query. Callers must verify the input tree

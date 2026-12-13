@@ -2186,6 +2186,46 @@ impl Observations<'_> {
         {
             self.invalidate_witness();
         }
+        // A dup into an output descriptor can replace the stream even if
+        // its source is not an output. It cannot be replayed as one truncation.
+        #[cfg(target_arch = "x86_64")]
+        let dup_to = number == libc::SYS_dup2 || number == libc::SYS_dup3;
+        #[cfg(not(target_arch = "x86_64"))]
+        let dup_to = number == libc::SYS_dup3;
+        if dup_to
+            && self
+                .output_descriptors
+                .contains_key(&(pid, SyscallArguments(arguments).descriptor(1)))
+        {
+            self.invalidate_witness();
+        }
+        // Unrelated address, PID and flags arguments can happen to have
+        // the same numeric value as an open descriptor.
+        if !matches!(
+            number,
+            libc::SYS_write
+                | libc::SYS_writev
+                | libc::SYS_pwrite64
+                | libc::SYS_read
+                | libc::SYS_readv
+                | libc::SYS_pread64
+                | libc::SYS_lseek
+                | libc::SYS_ftruncate
+                | libc::SYS_fchmod
+                | libc::SYS_fchown
+                | libc::SYS_fcntl
+                | libc::SYS_ioctl
+                | libc::SYS_dup
+                | libc::SYS_dup3
+                | libc::SYS_fstat
+                | libc::SYS_newfstatat
+                | libc::SYS_statx
+                | libc::SYS_fsync
+                | libc::SYS_fdatasync
+        ) && !dup_to
+        {
+            return;
+        }
         let Some(path) = path else { return };
         if number == libc::SYS_write {
             let count = usize::try_from(arguments[2]).ok();
