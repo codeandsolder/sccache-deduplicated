@@ -5663,12 +5663,15 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
         &cold_target,
         "--cargo-final",
         None,
-        &["test", "nextest"],
+        // The parallel warm session exercises Nextest against this graph;
+        // the full-export session exercises it again. A third execution
+        // here cannot establish a distinct reuse or lease contract.
+        &["test"],
     )?;
     let cold = service.stats()?;
     let cold_evidence = cargo_traffic::ExecutionEvidence::read(&provenance)?;
     let cold_traffic = cargo_traffic::Traffic::read(&root)?;
-    cold_traffic.report("cold test and nextest", &cold_build_traffic);
+    cold_traffic.report("cold test", &cold_build_traffic);
     assert_eq!(cold.dist_errors, 0);
     assert!(cold.dist_compiles.values().sum::<usize>() >= 3);
     run_parallel_warm_cargo(&service, &workspace, &root)?;

@@ -34,9 +34,9 @@ priority = 50
 # Start the long, indivisible contracts first, leaving shorter tests to fill
 # the tail. The filter changes order only, not the selected inventory.
 [[profile.ci-isolated.overrides]]
-filter = 'test(=cargo_leased_intermediates_support_parallel_mixed_graphs) | test(=native_compiler_cli_direct_and_networkless_namespace) | test(=test_sccache_command) | test(=dashboard_package_and_browser)'
+filter = 'test(=cargo_leased_intermediates_support_parallel_mixed_graphs) | test(=native_compiler_cli_direct_and_networkless_namespace) | test(=test_sccache_command) | test(=dashboard_package_and_browser) | test(=test_rust_cargo_staged_build_contracts)'
 priority = 100
 [[profile.ci-isolated.overrides]]
-filter = 'binary(=native_dist) | binary(=dist) | binary(=sccache_cargo) | binary(=system) | binary(=cache_hit_rate) | binary(=dashboard_browser)'
+filter = 'binary(=native_dist) | binary(=dist) | binary(=sccache_cargo) | binary(=system) | binary(=dashboard_browser)'
 test-group = "native-fleets"
 priority = 10
