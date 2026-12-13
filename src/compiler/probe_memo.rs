@@ -558,6 +558,71 @@ impl ProbeMemo {
         })
     }
 
+    /// Retain a typed, already identified compiler fact. Small values use
+    /// inline metadata, large values use the same scoped CAS as observations.
+    /// The caller supplies the complete input identity; no second compiler
+    /// run or filesystem witness is needed.
+    pub(super) fn memo_value<T: Serialize + serde::de::DeserializeOwned>(
+        &self,
+        key: [u8; 32],
+        compute: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        self.transact(ProbeKey(key), |previous| {
+            match previous.and_then(|bytes| crate::ipc::decode::<Option<T>>(bytes).ok()) {
+                Some(Some(value)) => {
+                    #[cfg(test)]
+                    self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return Ok((value, Update::Keep));
+                }
+                Some(None) => {
+                    return self.artifact(key, |offer| {
+                        let available = matches!(&offer, Offer::Retained(_));
+                        if let Offer::Retained(Some(artifact)) = offer
+                            && let Ok(value) =
+                                artifact.decode::<T>(&mut super::preparation::checkpoint)
+                        {
+                            #[cfg(test)]
+                            self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            return Ok(((value, Update::Keep), ArtifactUpdate::Keep));
+                        }
+                        let value = compute()?;
+                        let publication = if available {
+                            probe_artifact::encode(&value)
+                                .map_or(ArtifactUpdate::Discard, ArtifactUpdate::Publish)
+                        } else {
+                            ArtifactUpdate::Discard
+                        };
+                        Ok(((value, Update::Keep), publication))
+                    });
+                }
+                None => {}
+            }
+            let value = compute()?;
+            let inline = sccache_binary_codec::encoding()
+                .with_limit(MAX_ENTRY_BYTES as u64)
+                .encoded_size(&Some(&value))
+                .ok()
+                .and_then(|_| crate::ipc::encode(&Some(&value)).ok());
+            let update = match inline {
+                Some(bytes) if bytes.len() <= MAX_ENTRY_BYTES => Update::Publish(bytes),
+                _ => self.artifact(key, |offer| {
+                    let update = if matches!(offer, Offer::Unavailable) {
+                        (Update::Discard, ArtifactUpdate::Discard)
+                    } else if let Ok(file) = probe_artifact::encode(&value) {
+                        (
+                            Update::Publish(crate::ipc::encode(&None::<T>)?),
+                            ArtifactUpdate::Publish(file),
+                        )
+                    } else {
+                        (Update::Discard, ArtifactUpdate::Discard)
+                    };
+                    Ok(update)
+                })?,
+            };
+            Ok((value, update))
+        })
+    }
+
     /// Reuse the same bounded, caller-scoped store for installed tree
     /// observations. Keys are independently domain-separated by the caller.
     pub(super) fn installed_tree<T>(
