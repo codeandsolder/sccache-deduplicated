@@ -248,6 +248,7 @@ fn normalize_clang_ast_metadata(args: &mut ParsedArguments) {
         return;
     }
     let producer = args.language.is_c_like_header()
+        || args.language == Language::CxxModule
         || args
             .common_args
             .windows(2)

@@ -5895,6 +5895,21 @@ fn native_staged_cmake_scratch_links() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires Linux Bubblewrap, Clang and native distributed test fleet"]
+fn native_staged_relocatable_pch_coordinates() -> Result<()> {
+    direct_compiler_stages(&[("Clang relocatable PCH", native_relocatable_pch_coordinates)])
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, Clang and native distributed test fleet"]
+fn native_staged_relocatable_module_coordinates() -> Result<()> {
+    direct_compiler_stages(&[(
+        "Clang cwd-relative module",
+        native_relocatable_module_coordinates,
+    )])
+}
+
+#[test]
 #[ignore = "requires Linux Bubblewrap, GCC, Clang, managed nightly and native distributed test fleet"]
 fn native_staged_driver_phases() -> Result<()> {
     direct_compiler_stages(&[
@@ -6838,6 +6853,219 @@ fn verify_cmake_scratch_links(
         }
     }
     Ok(())
+}
+
+/// A relocatable PCH's reader must validate the current physical sysroot,
+/// not the producer's original root or a cached copy of its headers.
+fn native_relocatable_pch_coordinates(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let compiler = Path::new("/usr/bin/clang");
+    let roots = [
+        fixture.cwd.join("first"),
+        fixture.cwd.join("other/deep/second"),
+    ];
+    let fixed = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(12_345_678);
+    let write = |path: &Path, body: &str| -> Result<()> {
+        fs::write(path, body)?;
+        fs::File::options()
+            .write(true)
+            .open(path)?
+            .set_times(std::fs::FileTimes::new().set_modified(fixed))?;
+        Ok(())
+    };
+    for root in &roots {
+        fs::create_dir_all(root.join("include"))?;
+        fs::create_dir_all(root.join("build"))?;
+        fs::write(
+            root.join("include/pch.h"),
+            "#include <value.h>\nstatic inline int answer(void) { return VALUE; }\n",
+        )?;
+        write(&root.join("include/value.h"), "#define VALUE 42\n")?;
+        fs::write(
+            root.join("build/main.c"),
+            "int main(void) { return answer(); }\n",
+        )?;
+    }
+    let run = |root: &Path, producer: bool, refresh: bool| -> Result<_> {
+        let root_arg = root.to_str().context("non-UTF8 PCH root")?;
+        let mut args = vec!["-O2", "-g", "-isysroot", root_arg, "-isystem", "../include"];
+        if producer {
+            args.extend([
+                "-relocatable-pch",
+                "-x",
+                "c-header",
+                "-c",
+                "../include/pch.h",
+                "-o",
+                "pch.pch",
+            ]);
+        } else {
+            args.extend(["-include-pch", "pch.pch", "-c", "main.c", "-o", "main.o"]);
+        }
+        fixture.run_configured(compiler, &args, None, |command| {
+            command.current_dir(root.join("build"));
+            if refresh {
+                command.env("SCCACHE_RECACHE", "1");
+            }
+        })
+    };
+    let (key, origin) = action_report(&run(&roots[0], true, false)?)?;
+    assert_eq!(origin, "worker");
+    let pch = fs::read(roots[0].join("build/pch.pch"))?;
+    for refresh in [false, true] {
+        assert_eq!(
+            action_report(&run(&roots[1], true, refresh)?)?,
+            (key.clone(), if refresh { "worker" } else { "hit" }.into())
+        );
+        assert_eq!(fs::read(roots[1].join("build/pch.pch"))?, pch);
+    }
+    let (consumer, origin) = action_report(&run(&roots[0], false, false)?)?;
+    assert_eq!(origin, "worker");
+    assert_eq!(
+        action_report(&run(&roots[1], false, false)?)?,
+        (consumer, "hit".into())
+    );
+    let execute = |root: &Path, expected| -> Result<()> {
+        let cwd = root.join("build");
+        fixture.run_configured(compiler, &["main.o", "-o", "program"], None, |command| {
+            command.current_dir(&cwd);
+        })?;
+        assert_eq!(
+            Command::new(cwd.join("program")).status()?.code(),
+            Some(expected)
+        );
+        Ok(())
+    };
+    execute(&roots[1], 42)?;
+    write(&roots[1].join("include/value.h"), "#define VALUE 43\n")?;
+    let root_arg = roots[1].to_str().context("non-UTF8 PCH root")?;
+    let stale = fixture.run_raw(
+        compiler,
+        &[
+            "-O2",
+            "-g",
+            "-isysroot",
+            root_arg,
+            "-isystem",
+            "../include",
+            "-include-pch",
+            "pch.pch",
+            "-c",
+            "main.c",
+            "-o",
+            "main.o",
+        ],
+        None,
+        |command| {
+            command.current_dir(roots[1].join("build"));
+        },
+    )?;
+    assert!(
+        !stale.status.success(),
+        "stale PCH accepted after same-size, same-mtime header change"
+    );
+    assert_ne!(action_report(&run(&roots[1], true, false)?)?.0, key);
+    run(&roots[1], false, false)?;
+    execute(&roots[1], 43)
+}
+
+/// The explicit compiler module-home contract permits a consumer in an
+/// equivalent cwd to resolve module source filenames without an absolute
+/// producer root. Validate both the PCM and its companion native object.
+fn native_relocatable_module_coordinates(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let compiler = Path::new("/usr/bin/clang++");
+    let roots = [
+        fixture.cwd.join("first"),
+        fixture.cwd.join("other/deep/second"),
+    ];
+    for root in &roots {
+        fs::create_dir_all(root)?;
+        fs::write(root.join("value.h"), "#define VALUE 42\n")?;
+        fs::write(
+            root.join("math.cppm"),
+            "module;\n#include \"value.h\"\nexport module math;\nexport inline int answer() { return VALUE; }\nexport inline const char *name() { return __FILE__; }\n",
+        )?;
+        fs::write(
+            root.join("main.cpp"),
+            "#include <cstring>\nimport math;\nint main() { return answer() + (std::strcmp(name(), \"math.cppm\") != 0); }\n",
+        )?;
+    }
+    let produce = |root: &Path, refresh: bool| -> Result<_> {
+        fixture.run_configured(
+            compiler,
+            &[
+                "-std=c++20",
+                "-g",
+                "-O2",
+                "-c",
+                "math.cppm",
+                "-fmodule-output=math.pcm",
+                "-Xclang",
+                "-fmodule-file-home-is-cwd",
+                "-o",
+                "math.o",
+            ],
+            None,
+            |command| {
+                command.current_dir(root);
+                if refresh {
+                    command.env("SCCACHE_RECACHE", "1");
+                }
+            },
+        )
+    };
+    let (key, origin) = action_report(&produce(&roots[0], false)?)?;
+    assert_eq!(origin, "worker");
+    let artifacts = [
+        fs::read(roots[0].join("math.pcm"))?,
+        fs::read(roots[0].join("math.o"))?,
+    ];
+    for refresh in [false, true] {
+        assert_eq!(
+            action_report(&produce(&roots[1], refresh)?)?,
+            (key.clone(), if refresh { "worker" } else { "hit" }.into())
+        );
+        assert_eq!(fs::read(roots[1].join("math.pcm"))?, artifacts[0]);
+        assert_eq!(fs::read(roots[1].join("math.o"))?, artifacts[1]);
+    }
+    let consume = |expected| -> Result<()> {
+        let cwd = &roots[1];
+        fixture.run_configured(
+            compiler,
+            &[
+                "-std=c++20",
+                "-g",
+                "-O2",
+                "-fmodule-file=math=math.pcm",
+                "-c",
+                "main.cpp",
+                "-o",
+                "main.o",
+            ],
+            None,
+            |command| {
+                command.current_dir(cwd);
+            },
+        )?;
+        fixture.run_configured(
+            compiler,
+            &["main.o", "math.o", "-o", "program"],
+            None,
+            |command| {
+                command.current_dir(cwd);
+            },
+        )?;
+        assert_eq!(
+            Command::new(cwd.join("program")).status()?.code(),
+            Some(expected)
+        );
+        Ok(())
+    };
+    fs::remove_dir_all(&roots[0])?;
+    consume(42)?;
+    fs::write(roots[1].join("value.h"), "#define VALUE 43\n")?;
+    assert_ne!(action_report(&produce(&roots[1], false)?)?.0, key);
+    assert_ne!(fs::read(roots[1].join("math.pcm"))?, artifacts[0]);
+    consume(43)
 }
 
 /// GCC's linker plugin must discover its late compiler subprocesses even
