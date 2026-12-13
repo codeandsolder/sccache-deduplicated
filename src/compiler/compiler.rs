@@ -2894,7 +2894,7 @@ LLVM version: 6.0",
         for (name, driver, _) in &drivers {
             let path = source.join("bin").join(name);
             fs::write(&path, name.as_bytes())?;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+            fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
             descriptors.insert(
                 TreePath::new(format!("bin/{name}").into_bytes())?,
                 driver.clone(),
