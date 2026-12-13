@@ -374,6 +374,14 @@ impl RuntimeReceipt {
     }
 
     fn validate_private_mounts(&self) -> Result<()> {
+        ensure!(
+            self.incremental_guard.is_none()
+                || self
+                    .private_mounts
+                    .keys()
+                    .any(|path| path.as_bytes() == crate::RUST_INCREMENTAL_DIRECTORY.as_bytes()),
+            "incremental guard without a private incremental mount"
+        );
         for (path, manifest) in &self.private_mounts {
             ensure!(
                 path.as_bytes() != b"/"
@@ -397,14 +405,6 @@ impl RuntimeReceipt {
         self.validate_private_mounts()?;
         self.validate_analysis_inventory()?;
         self.validate_startup()?;
-        ensure!(
-            self.incremental_guard.is_none()
-                || self
-                    .private_mounts
-                    .keys()
-                    .any(|path| path.as_bytes() == crate::RUST_INCREMENTAL_DIRECTORY.as_bytes()),
-            "incremental guard without a private incremental mount"
-        );
         let mut executed = false;
         let mut descriptors = std::collections::BTreeSet::new();
         for observation in &self.observations {
