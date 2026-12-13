@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs::File};
 
 #[derive(Clone, Serialize, Deserialize)]
-pub(crate) struct LibraryGroup {
+pub struct LibraryGroup {
     pub tree: Option<TreeId>,
     pub linked: Vec<TreePath>,
     pub symlinks: Vec<TreePath>,
@@ -33,7 +33,7 @@ pub(super) struct Groups {
 impl Groups {
     #[cfg(any(feature = "dist-server", test))]
     pub fn new(installation: &TreeManifest) -> Result<Self> {
-        use std::{collections::BTreeSet, os::unix::ffi::OsStrExt};
+        use std::collections::BTreeSet;
 
         struct Pending {
             manifest: TreeManifest,
@@ -58,48 +58,17 @@ impl Groups {
             Some(TreeEntry::Directory(_))
         );
         for (path, entry) in entries {
-            let bytes = path.as_bytes();
-            let Some(tail) = bytes.strip_prefix(b"lib/") else {
+            let Some(group) = group_path(entries, path, rustlib_directory)? else {
                 continue;
             };
-            let group_prefix = if rustlib_directory {
-                if tail == b"rustlib" {
-                    continue;
-                }
-                tail.strip_prefix(b"rustlib/")
-                    .map_or(b"lib/".len(), |_| b"lib/rustlib/".len())
-            } else {
-                b"lib/".len()
-            };
-            let group_end = bytes[group_prefix..]
-                .iter()
-                .position(|&byte| byte == b'/')
-                .map_or(bytes.len(), |index| group_prefix + index);
-            let group = &bytes[..group_end];
-            if group_prefix == b"lib/rustlib/".len()
-                && crate::dist::pkg::rustlib_ignored_entry(std::ffi::OsStr::from_bytes(
-                    &bytes[group_prefix..group_end],
-                ))
-            {
-                continue;
-            }
-            let root = entries.get(group).context("missing library group root")?;
-            if !matches!(root, TreeEntry::Directory(_) | TreeEntry::File { .. })
-                && !matches!(root, TreeEntry::Hardlink(target)
-                    if matches!(entries.get(target), Some(TreeEntry::File { .. })))
-            {
-                continue;
-            }
-            let group = pending
-                .entry(TreePath::new(group.to_vec())?)
-                .or_insert_with(|| Pending {
-                    manifest: TreeManifest {
-                        root: TreeMetadata::COMPILER_DIRECTORY,
-                        entries: BTreeMap::new(),
-                    },
-                    linked: Vec::new(),
-                    symlinks: Vec::new(),
-                });
+            let group = pending.entry(group).or_insert_with(|| Pending {
+                manifest: TreeManifest {
+                    root: TreeMetadata::COMPILER_DIRECTORY,
+                    entries: BTreeMap::new(),
+                },
+                linked: Vec::new(),
+                symlinks: Vec::new(),
+            });
             match entry {
                 TreeEntry::Directory(_) => {}
                 TreeEntry::File { .. } if linked.contains(path) => group.linked.push(path.clone()),
@@ -109,10 +78,10 @@ impl Groups {
                     group.linked.push(path.clone());
                 }
                 TreeEntry::Hardlink(_) | TreeEntry::Symlink { .. } => {
-                    group.symlinks.push(path.clone())
+                    group.symlinks.push(path.clone());
                 }
                 TreeEntry::File { blob, metadata } => {
-                    let placed = [b"rust/".as_slice(), bytes].concat();
+                    let placed = [b"rust/".as_slice(), path.as_bytes()].concat();
                     // Only parents of selected regular files are included;
                     // empty directories are not captured by the ordinary walker.
                     for (index, _) in placed.iter().enumerate().filter(|(_, byte)| **byte == b'/') {
@@ -172,4 +141,46 @@ impl Groups {
             .get(id)
             .context("tree is outside installation library selection")
     }
+}
+
+#[cfg(any(feature = "dist-server", test))]
+fn group_path(
+    entries: &BTreeMap<TreePath, TreeEntry>,
+    path: &TreePath,
+    rustlib_directory: bool,
+) -> Result<Option<TreePath>> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_bytes();
+    let Some(tail) = bytes.strip_prefix(b"lib/") else {
+        return Ok(None);
+    };
+    let group_prefix = if rustlib_directory {
+        if tail == b"rustlib" {
+            return Ok(None);
+        }
+        tail.strip_prefix(b"rustlib/")
+            .map_or(b"lib/".len(), |_| b"lib/rustlib/".len())
+    } else {
+        b"lib/".len()
+    };
+    let group_end = bytes[group_prefix..]
+        .iter()
+        .position(|&byte| byte == b'/')
+        .map_or(bytes.len(), |index| group_prefix + index);
+    let group = &bytes[..group_end];
+    if group_prefix == b"lib/rustlib/".len()
+        && crate::dist::pkg::rustlib_ignored_entry(std::ffi::OsStr::from_bytes(
+            &bytes[group_prefix..group_end],
+        ))
+    {
+        return Ok(None);
+    }
+    let root = entries.get(group).context("missing library group root")?;
+    if !matches!(root, TreeEntry::Directory(_) | TreeEntry::File { .. })
+        && !matches!(root, TreeEntry::Hardlink(target)
+            if matches!(entries.get(target), Some(TreeEntry::File { .. })))
+    {
+        return Ok(None);
+    }
+    Ok(Some(TreePath::new(group.to_vec())?))
 }

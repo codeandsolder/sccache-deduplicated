@@ -2,7 +2,7 @@
 //! The mutable host toolchain is not made immutable by a read-only bind.
 //! Selection witnesses and mature file versions are checked in the current
 //! caller namespace; all other loader and explicit dependencies stay fresh.
-use super::*;
+use super::{LIBS_DIR, RustToolchainPackager, RustToolchainScope, pkg, rustlib_entries_for_target};
 use crate::{
     build_runtime::{InstalledTreeRecord, MappedTree, PreparedTree},
     compiler::{native::NativePreparation, probe_memo::ProbeMemo},
@@ -14,7 +14,14 @@ use crate::{
         },
     },
 };
+use anyhow::{Context, Result};
 use serde::Deserialize;
+use serde::Serialize;
+use std::{
+    collections::BTreeSet,
+    ffi::OsStr,
+    path::{Path, PathBuf},
+};
 
 // The inline encoding always starts with the IPC frame tag. A separate
 // marker selects the scoped CAS observation protocol for larger inventories.
@@ -151,13 +158,15 @@ impl RustToolchainPackager {
                     // invalidates the observation, not the compiler request.
                     let (layer, record) =
                         self.capture_layer(scope, alias, target_layer, prepare)?;
-                    let (inline, artifact) = match record {
-                        Some(record) => record.inline().map_or_else(
-                            || record.publish_artifact(available),
-                            |bytes| (Update::Publish(bytes), ArtifactUpdate::Discard),
-                        ),
-                        None => (Update::Discard, ArtifactUpdate::Discard),
-                    };
+                    let (inline, artifact) = record.map_or_else(
+                        || (Update::Discard, ArtifactUpdate::Discard),
+                        |record| {
+                            record.inline().map_or_else(
+                                || record.publish_artifact(available),
+                                |bytes| (Update::Publish(bytes), ArtifactUpdate::Discard),
+                            )
+                        },
+                    );
                     Ok(((layer, inline), artifact))
                 });
             }
@@ -199,7 +208,7 @@ impl RustToolchainPackager {
                 let path = self.sysroot.join(LIBS_DIR).join("rustlib").join(target);
                 witness.observe(&path);
                 builder.add_dir_contents_observed(&path, |path, kind| {
-                    witness.observe_entry(path, kind)
+                    witness.observe_entry(path, kind);
                 })?;
                 BTreeSet::new()
             } else {
@@ -277,11 +286,7 @@ impl RustToolchainPackager {
         let mut target = ManagedLibrarySelection::new(self.base_builder(alias), root);
         let lexical_lib = self.sysroot.join(LIBS_DIR);
         let lib = lexical_lib.canonicalize()?;
-        if !lib.starts_with(root.path()) {
-            // A symlink out of the installation is not an immutable input.
-            // Keep its ordinary dependency semantics.
-            self.add_libraries(scope, &self.target, &mut common.builder, |_, _| {})?;
-        } else {
+        if lib.starts_with(root.path()) {
             for path in common.children(&lib)? {
                 if path.file_name() == Some(OsStr::new("rustlib")) && path.is_dir() {
                     let rustlib = path.canonicalize()?;
@@ -334,6 +339,10 @@ impl RustToolchainPackager {
                     common.select_root(&path)?;
                 }
             }
+        } else {
+            // A symlink out of the installation is not an immutable input.
+            // Keep its ordinary dependency semantics.
+            self.add_libraries(scope, &self.target, &mut common.builder, |_, _| {})?;
         }
         if common.selected() {
             common.builder.add_dir(&lexical_lib)?;
@@ -370,7 +379,7 @@ struct ManagedLibrarySelection<'a> {
 }
 
 impl<'a> ManagedLibrarySelection<'a> {
-    fn new(
+    const fn new(
         builder: pkg::ToolchainPackageBuilder,
         root: &'a crate::server::shared::installations::VerifiedRoot,
     ) -> Self {
@@ -424,7 +433,7 @@ impl<'a> ManagedLibrarySelection<'a> {
                 break;
             };
             if let Some(slash) = name.iter().position(|byte| *byte == b'/') {
-                cursor.truncate(0);
+                cursor.clear();
                 cursor.extend_from_slice(&prefix);
                 cursor.extend_from_slice(&name[..slash]);
                 cursor.push(b'/' + 1);
@@ -535,11 +544,11 @@ impl<'a> ManagedLibrarySelection<'a> {
         Ok(())
     }
 
-    fn selection_count(&self) -> usize {
+    const fn selection_count(&self) -> usize {
         self.files.len() + self.trees.len() + self.special
     }
 
-    fn selected(&self) -> bool {
+    const fn selected(&self) -> bool {
         self.selection_count() != 0
     }
 

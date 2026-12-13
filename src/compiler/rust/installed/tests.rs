@@ -1,16 +1,27 @@
+use super::super::fixture_rust_toolchain;
 use super::*;
 use crate::{
     build_runtime::{
-        SourceDigestCache, TreeEntry, TreeManifest, TreeMetadata, TreePath, TreeRecipe,
+        ContentId, InstallationMount, NativeStore, SourceDigestCache, TreeEntry, TreeManifest,
+        TreeMetadata, TreePath, TreeRecipe,
     },
-    server::shared::{digests::test_transport, probe_store::ProbeStore},
+    server::shared::{
+        digests::{MemoTransport, test_transport},
+        installations::{Installations, VerifiedRoot},
+        probe_store::ProbeStore,
+    },
 };
+use anyhow::bail;
+use fs_err as fs;
 use std::{
+    ffi::OsString,
     num::NonZeroUsize,
     os::unix::{
         ffi::OsStringExt,
         fs::{PermissionsExt, symlink},
     },
+    process,
+    sync::Arc,
     sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
@@ -371,7 +382,7 @@ fn installed_rust_tree_rechecks_freshly_selected_overlap() -> Result<()> {
 
 #[test]
 fn installed_rust_tree_retains_large_inventory_in_managed_cas() -> Result<()> {
-    use crate::build_runtime::{BlobRef, NativeStore};
+    use crate::build_runtime::BlobRef;
     use std::io::Read as _;
 
     let temp = tempfile::tempdir()?;
@@ -460,9 +471,6 @@ fn installed_rust_tree_real_toolchain_benchmark() -> Result<()> {
         anyhow::ensure!(output.status.success(), "rustc query failed");
         Ok(String::from_utf8(output.stdout)?.trim().to_owned())
     };
-    use crate::build_runtime::{InstallationMount, NativeStore};
-    use crate::server::shared::installations::{Installations, VerifiedRoot};
-
     let sysroot = PathBuf::from(rustc(&["--print", "sysroot"])?).canonicalize()?;
     let version = rustc(&["-vV"])?;
     let host = version
@@ -518,136 +526,17 @@ fn installed_rust_tree_real_toolchain_benchmark() -> Result<()> {
     };
     let memo = ProbeMemo::shared(transport.clone());
     for target in targets {
-        let packager = || {
-            let mut packager =
-                fixture_rust_toolchain(&sysroot, host, &target, sysroot.join("bin/rustc"));
-            // Modern closed compiler actions preserve virtual source paths.
-            packager.virtual_source_locations = true;
-            packager
-        };
-        let scope = RustToolchainScope::Compiler;
-        let prepare = |warm: bool| -> Result<(TreeManifest, Duration)> {
-            let packager = packager();
-            let alias = packager.installation_alias();
-            let digests = cache();
-            let library_start = Instant::now();
-            let before = descriptor_count.load(Ordering::Relaxed);
-            let (mut installed, files) =
-                packager.memo_libraries(scope, alias.as_deref(), &memo, |mapping| {
-                    if warm {
-                        no_capture(mapping)
-                    } else {
-                        mapping.prepare_with_cache(&digests, None)
-                    }
-                })?;
-            let library_time = library_start.elapsed();
-            if warm {
-                assert_eq!(
-                    descriptor_count.load(Ordering::Relaxed),
-                    before,
-                    "warm installation layer performed descriptor IPC"
-                );
-            }
-            let runtime = packager
-                .runtime_builder(scope, None, alias.as_deref(), Some((&installed, &files)))?
-                .into_native_toolchain()?
-                .mapping
-                .prepare_with_cache(&digests, None)?;
-            for tree in &installed {
-                tree.validate_installation_overlap(&runtime)?;
-            }
-            installed.push(runtime);
-            Ok((compose(&installed, true)?, library_time))
-        };
-        let start = Instant::now();
-        let (cold_manifest, cold_library) = prepare(false)?;
-        let cold = start.elapsed();
-        descriptor_count.store(0, Ordering::Relaxed);
-        let start = Instant::now();
-        for _ in 0..5 {
-            let baseline = packager()
-                .package_builder(scope, None)?
-                .into_native_toolchain()?
-                .mapping
-                .prepare_with_cache(&cache(), None)?;
-            assert_eq!(compose(&[baseline], true)?, cold_manifest);
-        }
-        let baseline = start.elapsed() / 5;
-        let baseline_descriptors = descriptor_count.swap(0, Ordering::Relaxed) / 5;
-        let start = Instant::now();
-        let mut warm_library = Duration::ZERO;
-        for _ in 0..20 {
-            let (warm, library_time) = prepare(true)?;
-            assert_eq!(warm, cold_manifest);
-            warm_library += library_time;
-        }
-        let warm = start.elapsed() / 20;
-        let warm_descriptors = descriptor_count.swap(0, Ordering::Relaxed) / 20;
-        eprintln!(
-            "installed-toolchain benchmark: target={target} entries={} cold={cold:?} baseline={baseline:?} warm={warm:?} cold_libraries={cold_library:?} warm_libraries={:?} baseline_descriptors={baseline_descriptors} warm_descriptors={warm_descriptors} warm_library_descriptors=0",
-            cold_manifest.entries.len(),
-            warm_library / 20
-        );
-
-        // A private executor obtains a fresh generation proof on each
-        // request. Count the complete toolchain closure, not just the
-        // metadata selection after an already-decoded proof.
-        let mut managed_times = Vec::new();
-        let mut managed_library = Duration::ZERO;
-        let mut managed_library_descriptors = 0;
-        for _ in 0..20 {
-            let start = Instant::now();
-            let descriptor = std::fs::File::open(&mounted_root)?;
-            let proof = transport
-                .installation(&descriptor)?
-                .context("missing real installation proof")?;
-            let root = VerifiedRoot::new(mounted_root.clone(), descriptor, proof)?;
-            let mut packager = fixture_rust_toolchain(
-                &mounted_root,
-                host,
-                &target,
-                mounted_root.join("bin/rustc"),
-            );
-            packager.virtual_source_locations = true;
-            let digests = cache();
-            let before = descriptor_count.load(Ordering::Relaxed);
-            let mut installed = packager.managed_libraries(scope, None, &root, |mapping| {
-                mapping.prepare_with_cache(&digests, None)
-            })?;
-            managed_library_descriptors += descriptor_count.load(Ordering::Relaxed) - before;
-            managed_library += start.elapsed();
-            let runtime = packager
-                .runtime_builder(scope, None, None, None)?
-                .into_native_toolchain_with(|file, mapping, destination| {
-                    root.add_reference(file, mapping, destination)
-                })?
-                .mapping
-                .prepare_with_cache(&digests, None)?;
-            root.validate()?;
-            for tree in &installed {
-                tree.validate_installation_overlap(&runtime)?;
-            }
-            installed.push(runtime);
-            let composed = compose(&installed, true)?;
-            managed_times.push(start.elapsed());
-            assert_eq!(
-                composed, cold_manifest,
-                "managed toolchain changed the selected closure"
-            );
-        }
-        let managed_descriptors = descriptor_count.swap(0, Ordering::Relaxed) / managed_times.len();
-        managed_times.sort_unstable();
-        let managed_mean = managed_times.iter().sum::<Duration>() / 20;
-        let p95 = managed_times[18];
-        eprintln!(
-            "managed-installation benchmark: target={target} mean={managed_mean:?} p95={p95:?} warm_libraries={:?} warm_descriptors={managed_descriptors} warm_library_descriptors={}",
-            managed_library / 20,
-            managed_library_descriptors / 20,
-        );
-        assert_eq!(
-            managed_library_descriptors, 0,
-            "ordinary managed installation libraries performed digest descriptor IPC"
-        );
+        let baseline =
+            benchmark_mutable(&sysroot, host, &target, &memo, &cache, &descriptor_count)?;
+        benchmark_managed(
+            &mounted_root,
+            host,
+            &target,
+            &transport,
+            &cache,
+            &descriptor_count,
+            &baseline,
+        )?;
     }
     drop(memo);
     drop(provider);
@@ -656,11 +545,158 @@ fn installed_rust_tree_real_toolchain_benchmark() -> Result<()> {
     Ok(())
 }
 
+fn benchmark_mutable(
+    sysroot: &Path,
+    host: &str,
+    target: &str,
+    memo: &ProbeMemo,
+    cache: &impl Fn() -> SourceDigestCache,
+    descriptor_count: &AtomicUsize,
+) -> Result<TreeManifest> {
+    let packager = || {
+        let mut packager = fixture_rust_toolchain(sysroot, host, target, sysroot.join("bin/rustc"));
+        // Modern closed compiler actions preserve virtual source paths.
+        packager.virtual_source_locations = true;
+        packager
+    };
+    let scope = RustToolchainScope::Compiler;
+    let prepare = |warm: bool| -> Result<(TreeManifest, Duration)> {
+        let packager = packager();
+        let alias = packager.installation_alias();
+        let digests = cache();
+        let library_start = Instant::now();
+        let before = descriptor_count.load(Ordering::Relaxed);
+        let (mut installed, files) =
+            packager.memo_libraries(scope, alias.as_deref(), memo, |mapping| {
+                if warm {
+                    no_capture(mapping)
+                } else {
+                    mapping.prepare_with_cache(&digests, None)
+                }
+            })?;
+        let library_time = library_start.elapsed();
+        if warm {
+            assert_eq!(
+                descriptor_count.load(Ordering::Relaxed),
+                before,
+                "warm installation layer performed descriptor IPC"
+            );
+        }
+        let runtime = packager
+            .runtime_builder(scope, None, alias.as_deref(), Some((&installed, &files)))?
+            .into_native_toolchain()?
+            .mapping
+            .prepare_with_cache(&digests, None)?;
+        for tree in &installed {
+            tree.validate_installation_overlap(&runtime)?;
+        }
+        installed.push(runtime);
+        Ok((compose(&installed, true)?, library_time))
+    };
+    let start = Instant::now();
+    let (cold_manifest, cold_library) = prepare(false)?;
+    let cold = start.elapsed();
+    descriptor_count.store(0, Ordering::Relaxed);
+    let start = Instant::now();
+    for _ in 0..5 {
+        let baseline = packager()
+            .package_builder(scope, None)?
+            .into_native_toolchain()?
+            .mapping
+            .prepare_with_cache(&cache(), None)?;
+        assert_eq!(compose(&[baseline], true)?, cold_manifest);
+    }
+    let baseline = start.elapsed() / 5;
+    let baseline_descriptors = descriptor_count.swap(0, Ordering::Relaxed) / 5;
+    let start = Instant::now();
+    let mut warm_library = Duration::ZERO;
+    for _ in 0..20 {
+        let (warm, library_time) = prepare(true)?;
+        assert_eq!(warm, cold_manifest);
+        warm_library += library_time;
+    }
+    let warm = start.elapsed() / 20;
+    let warm_descriptors = descriptor_count.swap(0, Ordering::Relaxed) / 20;
+    eprintln!(
+        "installed-toolchain benchmark: target={target} entries={} cold={cold:?} baseline={baseline:?} warm={warm:?} cold_libraries={cold_library:?} warm_libraries={:?} baseline_descriptors={baseline_descriptors} warm_descriptors={warm_descriptors} warm_library_descriptors=0",
+        cold_manifest.entries.len(),
+        warm_library / 20
+    );
+
+    Ok(cold_manifest)
+}
+
+fn benchmark_managed(
+    mounted_root: &Path,
+    host: &str,
+    target: &str,
+    transport: &MemoTransport,
+    cache: &impl Fn() -> SourceDigestCache,
+    descriptor_count: &AtomicUsize,
+    cold_manifest: &TreeManifest,
+) -> Result<()> {
+    let scope = RustToolchainScope::Compiler;
+    // A private executor obtains a fresh generation proof on each
+    // request. Count the complete toolchain closure, not just the
+    // metadata selection after an already-decoded proof.
+    let mut managed_times = Vec::new();
+    let mut managed_library = Duration::ZERO;
+    let mut managed_library_descriptors = 0;
+    for _ in 0..20 {
+        let start = Instant::now();
+        let descriptor = std::fs::File::open(mounted_root)?;
+        let proof = transport
+            .installation(&descriptor)?
+            .context("missing real installation proof")?;
+        let root = VerifiedRoot::new(mounted_root.to_owned(), descriptor, proof)?;
+        let mut packager =
+            fixture_rust_toolchain(mounted_root, host, target, mounted_root.join("bin/rustc"));
+        packager.virtual_source_locations = true;
+        let digests = cache();
+        let before = descriptor_count.load(Ordering::Relaxed);
+        let mut installed = packager.managed_libraries(scope, None, &root, |mapping| {
+            mapping.prepare_with_cache(&digests, None)
+        })?;
+        managed_library_descriptors += descriptor_count.load(Ordering::Relaxed) - before;
+        managed_library += start.elapsed();
+        let runtime = packager
+            .runtime_builder(scope, None, None, None)?
+            .into_native_toolchain_with(|file, mapping, destination| {
+                root.add_reference(file, mapping, destination)
+            })?
+            .mapping
+            .prepare_with_cache(&digests, None)?;
+        root.validate()?;
+        for tree in &installed {
+            tree.validate_installation_overlap(&runtime)?;
+        }
+        installed.push(runtime);
+        let composed = compose(&installed, true)?;
+        managed_times.push(start.elapsed());
+        assert_eq!(
+            &composed, cold_manifest,
+            "managed toolchain changed the selected closure"
+        );
+    }
+    let managed_descriptors = descriptor_count.swap(0, Ordering::Relaxed) / managed_times.len();
+    managed_times.sort_unstable();
+    let managed_mean = managed_times.iter().sum::<Duration>() / 20;
+    let p95 = managed_times[18];
+    eprintln!(
+        "managed-installation benchmark: target={target} mean={managed_mean:?} p95={p95:?} warm_libraries={:?} warm_descriptors={managed_descriptors} warm_library_descriptors={}",
+        managed_library / 20,
+        managed_library_descriptors / 20,
+    );
+    assert_eq!(
+        managed_library_descriptors, 0,
+        "ordinary managed installation libraries performed digest descriptor IPC"
+    );
+    Ok(())
+}
+
 #[test]
 fn managed_generation_selects_exact_cas_libraries_and_rejects_unregistered_roots() -> Result<()> {
-    use crate::build_runtime::{Eviction, InstallationMount, NativeStore};
-    use crate::server::shared::installations::{Installations, VerifiedRoot};
-    use std::io::Read as _;
+    use crate::build_runtime::Eviction;
 
     let temp = tempfile::tempdir()?;
     let fixture = Fixture::new(&temp.path().canonicalize()?)?;
@@ -703,6 +739,48 @@ fn managed_generation_selects_exact_cas_libraries_and_rejects_unregistered_roots
         .installation(&descriptor)?
         .context("missing live mount proof")?;
     let root = VerifiedRoot::new(mounted_root.clone(), descriptor, proof)?;
+    assert_managed_selection(&root, &fixture, &mounted_root)?;
+
+    assert!(fs::write(mounted_root.join("lib/illegal-write"), b"no").is_err());
+    assert!(matches!(store.evict_tree(generation)?, Eviction::Pinned));
+
+    // An existing but unrelated CAS blob is not part of this generation.
+    // Request it last: a rejected exchange retires the memo connection.
+    let unrelated = store.stage(&b"unrelated CAS content"[..])?;
+    let blob = unrelated.reference();
+    let unrelated_tree = store.publish_tree_pinned(
+        &NativeStore::blob_retention_manifest(blob)?,
+        vec![unrelated],
+    )?;
+    let (other, other_broker) =
+        test_transport(ContentId::of(b"installation-proof"), probes.clone())?;
+    let other_proof = other
+        .installation(&std::fs::File::open(&mounted_root)?)?
+        .context("missing generation proof")?;
+    assert!((other_proof.libraries)(&[unrelated_tree.id()]).is_err());
+    drop(other_proof);
+    drop(other);
+    other_broker.join().expect("installation broker panicked")?;
+    assert!(root.proof.provider.open(blob).is_err());
+
+    // Drop the transport and its providers before joining the broker.
+    drop(root);
+    drop(transport);
+    broker.join().expect("installation broker panicked")?;
+    drop(probes);
+    assert!(matches!(
+        store.evict_tree(generation)?,
+        Eviction::Removed { .. }
+    ));
+    Ok(())
+}
+
+fn assert_managed_selection(
+    root: &VerifiedRoot,
+    fixture: &Fixture,
+    mounted_root: &Path,
+) -> Result<()> {
+    use std::io::Read as _;
     let cross_id = root
         .proof
         .manifest
@@ -722,11 +800,11 @@ fn managed_generation_selects_exact_cas_libraries_and_rejects_unregistered_roots
     let mut previous_common: Option<Vec<crate::build_runtime::TreeId>> = None;
     for target in [HOST, CROSS] {
         let packager =
-            fixture_rust_toolchain(&mounted_root, HOST, target, mounted_root.join("bin/rustc"));
+            fixture_rust_toolchain(mounted_root, HOST, target, mounted_root.join("bin/rustc"));
         let selected = packager.managed_libraries(
             RustToolchainScope::Compiler,
             None,
-            &root,
+            root,
             MappedTree::prepare,
         )?;
         let ordinary = fresh(&fixture.packager(target))?;
@@ -776,52 +854,25 @@ fn managed_generation_selects_exact_cas_libraries_and_rejects_unregistered_roots
             .prepare()?;
         assert_eq!(compose(&all, true)?, compose(&[complete], true)?);
     }
+    assert_literal_selection(root, mounted_root)
+}
+
+fn assert_literal_selection(root: &VerifiedRoot, mounted_root: &Path) -> Result<()> {
     // Literal roots retain their actual coordinates using metadata
     // relocation of the same selected component trees. The cross action
     // also includes the host, so the ordinary oracle needs no ledger.
     let mut literal =
-        fixture_rust_toolchain(&mounted_root, HOST, CROSS, mounted_root.join("bin/rustc"));
+        fixture_rust_toolchain(mounted_root, HOST, CROSS, mounted_root.join("bin/rustc"));
     literal.canonical = false;
     let selected = literal.managed_libraries(
         RustToolchainScope::Compiler,
         None,
-        &root,
+        root,
         MappedTree::prepare,
     )?;
     let ordinary = fresh(&literal)?;
     assert_eq!(compose(&selected, true)?, compose(&[ordinary], true)?);
     drop(selected);
 
-    assert!(fs::write(mounted_root.join("lib/illegal-write"), b"no").is_err());
-    assert!(matches!(store.evict_tree(generation)?, Eviction::Pinned));
-
-    // An existing but unrelated CAS blob is not part of this generation.
-    // Request it last: a rejected exchange retires the memo connection.
-    let unrelated = store.stage(&b"unrelated CAS content"[..])?;
-    let blob = unrelated.reference();
-    let _unrelated = store.publish_tree_pinned(
-        &NativeStore::blob_retention_manifest(blob)?,
-        vec![unrelated],
-    )?;
-    let (other, other_broker) =
-        test_transport(ContentId::of(b"installation-proof"), probes.clone())?;
-    let other_proof = other
-        .installation(&std::fs::File::open(&mounted_root)?)?
-        .context("missing generation proof")?;
-    assert!((other_proof.libraries)(&[_unrelated.id()]).is_err());
-    drop(other_proof);
-    drop(other);
-    other_broker.join().expect("installation broker panicked")?;
-    assert!(root.proof.provider.open(blob).is_err());
-
-    // Drop the transport and its providers before joining the broker.
-    drop(root);
-    drop(transport);
-    broker.join().expect("installation broker panicked")?;
-    drop(probes);
-    assert!(matches!(
-        store.evict_tree(generation)?,
-        Eviction::Removed { .. }
-    ));
     Ok(())
 }

@@ -312,7 +312,7 @@ impl ProbeStore {
     fn with_limits(entries: NonZeroUsize, bytes: usize) -> Self {
         Self {
             store: None,
-            installations: Default::default(),
+            installations: super::installations::Installations::default(),
             index: Mutex::new(Index {
                 slots: LruCache::new(entries),
                 budget: Arc::new(Budget {

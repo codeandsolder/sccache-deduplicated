@@ -355,59 +355,19 @@ pub(super) fn serve(
                 serve_descriptors(&mut stream, scope, memo, &mut catalogs, files, &mut stats)?;
             }
             MemoRequest::Probe(ProbeRequest::InstallationRoot) => {
-                let root = receive_artifact_file(&stream)?;
-                let generation = super::installations::identity(&root)?;
-                if let Some(mounted) = probes.installations.get(generation) {
-                    installations.insert(generation);
-                    reply(&mut stream, Ok(Some(generation)))?;
-                    send_descriptors(&stream, &[mounted.encoded()])?;
-                } else {
-                    reply(&mut stream, Ok(None::<super::installations::Generation>))?;
-                }
+                offer_installation(&mut stream, probes, &mut installations)?;
             }
             MemoRequest::Probe(ProbeRequest::InstallationBlob { generation, blob }) => {
-                let result = (|| {
-                    ensure!(
-                        installations.contains(&generation),
-                        "installation generation not admitted on this connection"
-                    );
-                    probes
-                        .installations
-                        .get(generation)
-                        .ok_or_else(|| anyhow::anyhow!("installation generation expired"))?
-                        .open(blob)
-                })();
-                match result {
-                    Ok((file, encoding)) => {
-                        reply(&mut stream, Ok(encoding as u8))?;
-                        send_descriptors(&stream, &[&file])?;
-                    }
-                    Err(error) => reply::<u8>(&mut stream, Err(error))?,
-                }
+                send_installation_blob(&mut stream, probes, &installations, generation, blob)?;
             }
             MemoRequest::Probe(ProbeRequest::InstallationLibraries { generation, trees }) => {
-                let result = (|| {
-                    ensure!(
-                        installations.contains(&generation),
-                        "installation generation not admitted on this connection"
-                    );
-                    ensure!(
-                        !trees.is_empty() && trees.len() <= MAX_DESCRIPTOR_BATCH,
-                        "invalid installation library batch"
-                    );
-                    probes
-                        .installations
-                        .get(generation)
-                        .context("installation generation expired")?
-                        .library_files(&trees)
-                })();
-                match result {
-                    Ok(files) => {
-                        reply(&mut stream, Ok(()))?;
-                        send_descriptors(&stream, &files)?;
-                    }
-                    Err(error) => reply::<()>(&mut stream, Err(error))?,
-                }
+                send_installation_libraries(
+                    &mut stream,
+                    probes,
+                    &installations,
+                    generation,
+                    &trees,
+                )?;
             }
             MemoRequest::Probe(ProbeRequest::Begin(key)) => {
                 offer_probe(
@@ -470,6 +430,78 @@ pub(super) fn serve(
         stats.hits, stats.bytes, stats.attested_hits, stats.attested_bytes
     );
     Ok(())
+}
+
+fn offer_installation(
+    stream: &mut UnixStream,
+    probes: &ProbeStore,
+    admitted: &mut std::collections::BTreeSet<super::installations::Generation>,
+) -> Result<()> {
+    let root = receive_artifact_file(stream)?;
+    let generation = super::installations::identity(&root)?;
+    if let Some(mounted) = probes.installations.get(generation) {
+        admitted.insert(generation);
+        reply(stream, Ok(Some(generation)))?;
+        send_descriptors(stream, &[mounted.encoded()])
+    } else {
+        reply(stream, Ok(None::<super::installations::Generation>))
+    }
+}
+
+fn admitted_installation<'a>(
+    probes: &'a ProbeStore,
+    admitted: &std::collections::BTreeSet<super::installations::Generation>,
+    generation: super::installations::Generation,
+) -> Result<&'a super::installations::Mounted> {
+    ensure!(
+        admitted.contains(&generation),
+        "installation generation not admitted on this connection"
+    );
+    probes
+        .installations
+        .get(generation)
+        .map(Arc::as_ref)
+        .context("installation generation expired")
+}
+
+fn send_installation_blob(
+    stream: &mut UnixStream,
+    probes: &ProbeStore,
+    admitted: &std::collections::BTreeSet<super::installations::Generation>,
+    generation: super::installations::Generation,
+    blob: BlobRef,
+) -> Result<()> {
+    match admitted_installation(probes, admitted, generation).and_then(|mount| mount.open(blob)) {
+        Ok((file, encoding)) => {
+            reply(stream, Ok(encoding as u8))?;
+            send_descriptors(stream, &[&file])
+        }
+        Err(error) => reply::<u8>(stream, Err(error)),
+    }
+}
+
+fn send_installation_libraries(
+    stream: &mut UnixStream,
+    probes: &ProbeStore,
+    admitted: &std::collections::BTreeSet<super::installations::Generation>,
+    generation: super::installations::Generation,
+    trees: &[crate::build_runtime::TreeId],
+) -> Result<()> {
+    let result = (|| {
+        let mount = admitted_installation(probes, admitted, generation)?;
+        ensure!(
+            !trees.is_empty() && trees.len() <= MAX_DESCRIPTOR_BATCH,
+            "invalid installation library batch"
+        );
+        mount.library_files(trees)
+    })();
+    match result {
+        Ok(files) => {
+            reply(stream, Ok(()))?;
+            send_descriptors(stream, &files)
+        }
+        Err(error) => reply::<()>(stream, Err(error)),
+    }
 }
 
 fn offer_probe<'a>(

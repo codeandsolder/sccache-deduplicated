@@ -16,7 +16,7 @@ use std::{
 
 /// Filesystem selection observations independent of the walker's metadata API.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum InventoryObservation {
+pub enum InventoryObservation {
     Lookup,
     Directory,
     File,
@@ -81,9 +81,9 @@ impl Lookup {
 
 /// Directory membership and the path-resolution topology of a selected
 /// inventory. Regular-file versions and their content identities are carried
-/// separately by InstalledTreeRecord; no data is opened during validation.
+/// separately by `InstalledTreeRecord`; no data is opened during validation.
 #[derive(Default, Serialize, Deserialize)]
-pub(crate) struct InventoryWitness {
+pub struct InventoryWitness {
     lookups: BTreeMap<Vec<u8>, Lookup>,
     ancestors: BTreeSet<Vec<u8>>,
     enumerated: BTreeSet<Vec<u8>>,
@@ -183,7 +183,7 @@ impl InventoryWitness {
 /// Exact file placements already supplied by an installed inventory.
 /// A freshly selected alias is still discovered in the runtime layer.
 #[derive(Clone, Serialize, Deserialize)]
-pub(crate) struct InstalledFiles {
+pub struct InstalledFiles {
     pub(super) destinations: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 

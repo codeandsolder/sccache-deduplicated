@@ -16,7 +16,7 @@ use std::{
 
 mod libraries;
 use libraries::Groups;
-pub(crate) use libraries::LibraryGroup;
+pub use libraries::LibraryGroup;
 
 pub(super) type Generation = (u64, u64);
 
@@ -27,15 +27,15 @@ pub(super) fn identity(file: &File) -> Result<Generation> {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub(crate) struct Manifest {
+pub struct Manifest {
     pub tree: TreeManifest,
     pub targets: BTreeSet<String>,
     pub libraries: BTreeMap<TreePath, LibraryGroup>,
 }
 
-pub(crate) type LibraryProvider = Arc<dyn Fn(&[TreeId]) -> Result<Vec<TreeManifest>> + Send + Sync>;
+pub type LibraryProvider = Arc<dyn Fn(&[TreeId]) -> Result<Vec<TreeManifest>> + Send + Sync>;
 
-pub(crate) struct Proof {
+pub struct Proof {
     pub manifest: Manifest,
     pub provider: ReferenceBlobProvider,
     pub libraries: LibraryProvider,
@@ -50,7 +50,7 @@ pub(super) struct Mounted {
 }
 
 impl Mounted {
-    pub(super) fn encoded(&self) -> &File {
+    pub(super) const fn encoded(&self) -> &File {
         &self.encoded
     }
 
@@ -91,7 +91,7 @@ impl Mounted {
 }
 
 #[derive(Default)]
-pub(crate) struct Installations(BTreeMap<Generation, Arc<Mounted>>);
+pub struct Installations(BTreeMap<Generation, Arc<Mounted>>);
 
 impl Installations {
     #[cfg(feature = "dist-server")]
@@ -99,6 +99,7 @@ impl Installations {
         store: &crate::build_runtime::NativeStore,
         mounts: &[crate::config::InstallationMountConfig],
     ) -> Result<Self> {
+        use crate::build_runtime::{TreeEntry, TreeMetadata};
         let mut generations = BTreeMap::new();
         for config in mounts {
             ensure!(
@@ -121,7 +122,6 @@ impl Installations {
             let tree = lease.manifest().clone();
             // The configured mount is explicitly public. Its blob broker
             // must not bypass private permissions on any component entry.
-            use crate::build_runtime::{TreeEntry, TreeMetadata};
             ensure!(
                 tree.root == TreeMetadata::COMPILER_DIRECTORY
                     && tree.entries.values().all(|entry| match entry {
@@ -196,7 +196,7 @@ impl Installations {
 
 /// A full root bind mount is fine, but a submount changes the installation
 /// namespace even when the underlying root descriptor still matches.
-pub(crate) fn unobscured(root: &Path) -> Result<bool> {
+pub fn unobscured(root: &Path) -> Result<bool> {
     let mounts = fs::read("/proc/self/mountinfo")?;
     for line in mounts
         .split(|byte| *byte == b'\n')
@@ -217,7 +217,7 @@ pub(crate) fn unobscured(root: &Path) -> Result<bool> {
 /// Executor-local admission. This is a live root, not an assertion about
 /// arbitrary paths with the same spelling. Ordinary files outside it still
 /// follow normal toolchain discovery and capture.
-pub(crate) struct VerifiedRoot {
+pub struct VerifiedRoot {
     root: std::path::PathBuf,
     descriptor: File,
     pub proof: Proof,
