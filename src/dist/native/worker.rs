@@ -550,7 +550,6 @@ impl NativeCacheClient {
             };
             // The assignment has been acknowledged and delegated. Only now
             // inspect/pin its CAS closure, under a separate bounded I/O budget.
-            let residency_started = crate::latency_trace::unix_nanos();
             let pins = pin_worker_inputs(
                 store,
                 &request,
@@ -559,7 +558,6 @@ impl NativeCacheClient {
                 check,
             )
             .await?;
-            trace_input_residency(&request, pins.demand(), residency_started);
             let progress = preparation.on_progress;
             progress(WorkerInputProgress::Missing(pins.missing()));
             let mut on_tree = |tree: &TreeLease| progress(WorkerInputProgress::Tree(tree));
@@ -961,6 +959,7 @@ async fn pin_worker_inputs(
     check: &LeaseCheck<'_>,
 ) -> Result<ResidentInputs> {
     check()?;
+    let started = crate::latency_trace::unix_nanos();
     let permit = Arc::clone(&transport.resident_slots)
         .acquire_owned()
         .await?;
@@ -973,6 +972,7 @@ async fn pin_worker_inputs(
     })
     .await??;
     check()?;
+    trace_input_residency(request, pins.demand(), started);
     Ok(pins)
 }
 

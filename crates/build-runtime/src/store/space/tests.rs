@@ -454,7 +454,10 @@ fn empty_gc_and_healthy_space_maintenance_do_not_wait_for_publication() -> Resul
     let report = thread::scope(|scope| -> Result<_> {
         let (send, receive) = mpsc::channel();
         let store = &store;
-        let worker = scope.spawn(move || send.send(store.maintain_space()));
+        let worker = scope.spawn(move || {
+            send.send(store.maintain_space())
+                .map_err(|_| anyhow!("maintenance result receiver closed"))
+        });
         let observed = receive.recv_timeout(Duration::from_secs(2));
         drop(mutation);
         worker
@@ -1068,7 +1071,7 @@ fn reclamation_plan_counts_physical_allocation_and_excludes_pinned_content() -> 
     let lease = store.lookup(action)?.context("missing action")?;
     let actual_blocks = measured(&store, name.as_bytes())?;
     let plan = store.plan_evictions(1)?;
-    assert!(plan.targets.is_empty());
+    assert_eq!(plan.targets, []);
     assert_eq!(plan.report.predicted_allocated_bytes, 0);
     assert_eq!(plan.report.pinned_allocated_bytes, actual_blocks);
     drop(lease);
@@ -1149,7 +1152,7 @@ fn oversized_owner_group_makes_bounded_progress_and_preserves_a_pinned_owner() -
         store.plan_evictions(2)?.report.pinned_allocated_bytes,
         bytes
     );
-    assert!(store.plan_evictions(2)?.targets.is_empty());
+    assert_eq!(store.plan_evictions(2)?.targets, []);
     drop(pin);
     let plan = store.plan_evictions(2)?;
     assert_eq!(plan.targets.len(), 2);
@@ -1863,7 +1866,7 @@ fn healthy_maintenance_prunes_only_redundant_singletons() -> Result<()> {
     let blob = staged.reference();
     let singleton = NativeStore::blob_retention_manifest(blob)?;
     let synthetic = store.publish_tree(&singleton, vec![staged])?;
-    let mut ordinary = singleton.clone();
+    let mut ordinary = singleton;
     ordinary.root.mode = 0o755;
     // The canonical root itself uses 0755, so give the actual tree a
     // different filename instead of relying on metadata-only variation.
@@ -1931,7 +1934,7 @@ fn compaction_and_group_eviction_respect_newly_acquired_leases() -> Result<()> {
     assert_eq!(plan.batch_ends, vec![2]);
     let lease = store.lookup_tree(first)?.context("missing singleton")?;
     assert_eq!(store.compact_retention(8)?, 0);
-    assert!(store.evict_batch(&plan.targets)?.is_empty());
+    assert_eq!(store.evict_batch(&plan.targets)?, []);
     assert!(store.lookup_tree(second)?.is_some());
     drop(lease);
     assert_eq!(store.evict_batch(&plan.targets)?.len(), 2);
