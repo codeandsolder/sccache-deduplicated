@@ -839,6 +839,18 @@ impl ServerIncoming for FailingServer {
             },
         }
     }
+    fn sample_worker_report(&self) -> sccache::dist::WorkerCapabilities {
+        self.capabilities()
+    }
+
+    fn take_worker_queue_delta(&self) -> Option<sccache::dist::NativeQueueDelta> {
+        None
+    }
+
+    fn handle_reconcile_delta(&self, _: u64, _: &[JobId], _: std::time::Instant) -> Result<usize> {
+        Ok(0)
+    }
+
     fn handle_assign_native_job(
         &self,
         _requester: std::sync::Arc<dyn ServerOutgoing>,

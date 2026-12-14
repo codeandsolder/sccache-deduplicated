@@ -1,6 +1,6 @@
 use super::{
-    Mesh, NativeQueueSnapshot, Payload, REPORT, Reply, Sample, SchedulerIncoming,
-    SchedulerRequester, ServerId, ServerNonce, ServiceRegistration, Update, WorkerCapabilities,
+    Mesh, Payload, REPORT, Reconciliation, Reply, Sample, SchedulerIncoming, SchedulerRequester,
+    ServerId, ServerNonce, ServiceRegistration, Update, WorkerCapabilities,
 };
 use crate::dist::http::server::JWTJobAuthorizer;
 use anyhow::{Context, Result, ensure};
@@ -16,7 +16,6 @@ const MAX_RETIRED_EPOCHS: usize = 4096;
 struct Baseline {
     nonce: ServerNonce,
     revision: u64,
-    queue: NativeQueueSnapshot,
 }
 #[derive(Default)]
 struct State {
@@ -56,7 +55,7 @@ pub(in crate::dist::http::server) fn register<S: SchedulerIncoming>(
             drop(body);
             let pending = match &update.payload {
                 Payload::Sample(sample) => Some(sample.incremental_pending),
-                Payload::Queue(_) => None,
+                Payload::Queue { .. } => None,
             };
             let sessions = receiver.sessions.clone();
             let id = peer.id;
@@ -114,58 +113,53 @@ impl<S: SchedulerIncoming> Receiver<S> {
                 result: None,
             });
         }
-        let reply =
-            match payload {
-                Payload::Sample(sample) => {
-                    if state
-                        .baseline
-                        .as_ref()
-                        .is_some_and(|previous| previous.nonce != nonce)
-                    {
-                        ensure!(
-                            state.retired.len() < MAX_RETIRED_EPOCHS,
-                            "worker incarnation registry exhausted"
-                        );
-                    }
-                    let (queue, result) = self.sample(&handler, id, &nonce, *sample)?;
-                    if let Some(previous) = state
-                        .baseline
-                        .take()
-                        .filter(|previous| previous.nonce != nonce)
-                    {
-                        state.retired.insert(previous.nonce);
-                    }
-                    state.baseline = Some(Baseline {
-                        nonce,
-                        revision,
-                        queue,
+        let reply = match payload {
+            Payload::Sample(sample) => {
+                if state
+                    .baseline
+                    .as_ref()
+                    .is_some_and(|previous| previous.nonce != nonce)
+                {
+                    ensure!(
+                        state.retired.len() < MAX_RETIRED_EPOCHS,
+                        "worker incarnation registry exhausted"
+                    );
+                }
+                let result = self.sample(&handler, id, &nonce, *sample)?;
+                if let Some(previous) = state
+                    .baseline
+                    .take()
+                    .filter(|previous| previous.nonce != nonce)
+                {
+                    state.retired.insert(previous.nonce);
+                }
+                state.baseline = Some(Baseline { nonce, revision });
+                Reply {
+                    scheduler_incarnation: handler.incarnation(),
+                    result: Some(Reconciliation::Full(result)),
+                }
+            }
+            Payload::Queue { base, delta } => {
+                let Some(baseline) = state
+                    .baseline
+                    .as_mut()
+                    .filter(|baseline| baseline.nonce == nonce && baseline.revision == base)
+                else {
+                    return Ok(Reply {
+                        scheduler_incarnation: handler.incarnation(),
+                        result: None,
                     });
-                    Reply {
-                        scheduler_incarnation: handler.incarnation(),
-                        result: Some(result),
-                    }
+                };
+                let result = handler.handle_worker_queue_delta(id, &nonce, delta)?;
+                if result.is_some() {
+                    baseline.revision = revision;
                 }
-                Payload::Queue(patch) => {
-                    let Some(baseline) = state.baseline.as_mut().filter(|baseline| {
-                        baseline.nonce == nonce && baseline.revision == patch.base
-                    }) else {
-                        return Ok(Reply {
-                            scheduler_incarnation: handler.incarnation(),
-                            result: None,
-                        });
-                    };
-                    let queue = patch.apply(&baseline.queue)?;
-                    let result = handler.handle_worker_queue(id, &nonce, queue.clone())?;
-                    if result.is_some() {
-                        baseline.queue = queue;
-                        baseline.revision = revision;
-                    }
-                    Reply {
-                        scheduler_incarnation: handler.incarnation(),
-                        result,
-                    }
+                Reply {
+                    scheduler_incarnation: handler.incarnation(),
+                    result: result.map(Reconciliation::Delta),
                 }
-            };
+            }
+        };
         drop(state);
         Ok(reply)
     }
@@ -176,7 +170,7 @@ impl<S: SchedulerIncoming> Receiver<S> {
         id: ServerId,
         nonce: &ServerNonce,
         sample: Sample,
-    ) -> Result<(NativeQueueSnapshot, super::HeartbeatServerResult)> {
+    ) -> Result<super::HeartbeatServerResult> {
         let Sample {
             jwt_key,
             cpu_capacity,
@@ -187,8 +181,8 @@ impl<S: SchedulerIncoming> Receiver<S> {
             worker_name,
             incremental_pending: _,
         } = sample;
-        let queue = native_placement.queue.clone();
-        let active = queue
+        let active = native_placement
+            .queue
             .jobs
             .iter()
             .filter_map(|(&id, progress)| progress.phase.active().then_some(id))
@@ -217,6 +211,6 @@ impl<S: SchedulerIncoming> Receiver<S> {
         {
             warn!("Could not register display name for {id:?}: {error:#}");
         }
-        Ok((queue, result))
+        Ok(result)
     }
 }
