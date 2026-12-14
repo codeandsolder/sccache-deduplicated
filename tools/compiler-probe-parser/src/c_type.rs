@@ -36,42 +36,88 @@ fn qualify(ty: CType, qualifiers: Vec<String>) -> CType {
     }
 }
 
-fn primitive(name: &str) -> String {
+/// Canonical spelling of legal builtin specifier combinations. Preserve
+/// ordinary identifiers/tags and invalid combinations rather than silently
+/// turning an invalid declaration into a different valid type.
+pub(crate) fn canonical_specifiers(name: &str) -> String {
     let words: Vec<_> = name.split_whitespace().collect();
-    if words.iter().all(|w| {
-        matches!(
-            *w,
-            "signed" | "unsigned" | "short" | "long" | "int" | "char"
-        )
-    }) {
-        let unsigned = words.contains(&"unsigned");
-        let signed = words.contains(&"signed");
-        let base = if words.contains(&"char") {
-            "char"
-        } else if words.contains(&"short") {
-            "short"
-        } else if words.iter().filter(|&&w| w == "long").count() == 2 {
-            "long long"
-        } else if words.contains(&"long") {
-            "long"
+    let count = |word| words.iter().filter(|&&w| w == word).count();
+    let unsigned = count("unsigned");
+    let signed = count("signed");
+    let short = count("short");
+    let long = count("long");
+    let int = count("int");
+    let char_ = count("char");
+    let int128 = count("__int128");
+    let double = count("double");
+    let fallback = || words.join(" ");
+    if words.is_empty()
+        || unsigned + signed > 1
+        || short > 1
+        || long > 2
+        || int > 1
+        || char_ > 1
+        || int128 > 1
+        || double > 1
+        || unsigned + signed + short + long + int + char_ + int128 + double != words.len()
+    {
+        return fallback();
+    }
+    if double != 0 {
+        return if unsigned + signed + short + int + char_ + int128 == 0 && long <= 1 {
+            if long == 1 {
+                "long double".into()
+            } else {
+                "double".into()
+            }
         } else {
-            "int"
+            fallback()
         };
-        if unsigned {
-            format!("unsigned {base}")
-        } else if signed && base == "char" {
+    }
+    if char_ != 0 {
+        if short + long + int + int128 != 0 {
+            return fallback();
+        }
+        return if unsigned == 1 {
+            "unsigned char".into()
+        } else if signed == 1 {
             "signed char".into()
         } else {
-            base.into()
+            "char".into()
+        };
+    }
+    if int128 != 0 {
+        if short + long + int != 0 {
+            return fallback();
         }
+        return if unsigned == 1 {
+            "unsigned __int128".into()
+        } else {
+            "__int128".into()
+        };
+    }
+    if short + long > 0 && short != 0 && long != 0 {
+        return fallback();
+    }
+    let base = if short == 1 {
+        "short"
+    } else if long == 2 {
+        "long long"
+    } else if long == 1 {
+        "long"
     } else {
-        words.join(" ")
+        "int"
+    };
+    if unsigned == 1 {
+        format!("unsigned {base}")
+    } else {
+        base.into()
     }
 }
 
 impl CType {
     pub(crate) fn named(name: &str) -> Self {
-        Self::Named(primitive(name))
+        Self::Named(canonical_specifiers(name))
     }
     pub(crate) fn unqualified(self) -> Self {
         match self {

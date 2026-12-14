@@ -104,6 +104,28 @@ impl Value {
         Some(self.promote(int.int_type()?))
     }
 
+    pub(crate) fn layout(self) -> TypeLayout {
+        TypeLayout {
+            size: self.ty.bits / 8,
+            align: self.ty.bits / 8,
+            signed: Some(self.ty.signed),
+            rank: self.ty.rank,
+        }
+    }
+
+    pub(crate) fn usual_layout(
+        a: TypeLayout,
+        b: TypeLayout,
+        int: TypeLayout,
+    ) -> Option<TypeLayout> {
+        let (a, _) = usual(
+            Self::new(0, a.int_type()?),
+            Self::new(0, b.int_type()?),
+            int.int_type()?,
+        );
+        Some(a.layout())
+    }
+
     pub(crate) fn matches_layout(self, layout: TypeLayout) -> bool {
         layout.int_type() == Some(self.ty)
     }
@@ -228,7 +250,7 @@ pub(crate) struct Evaluator<'a> {
 
 impl Evaluator<'_> {
     fn integer(&self, name: &str) -> Option<IntType> {
-        self.state.types.get(name).copied()?.int_type()
+        self.state.type_layout(name)?.int_type()
     }
 
     fn abi_integer(&self, name: &str) -> Option<IntType> {
@@ -407,7 +429,7 @@ impl Evaluator<'_> {
                     .split_whitespace()
                     .collect::<Vec<_>>()
                     .join(" ");
-                self.state.types.get(&name).copied()
+                self.state.type_layout(&name)
             }
             _ => None,
         }

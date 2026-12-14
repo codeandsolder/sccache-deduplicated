@@ -61,6 +61,7 @@ struct Index {
     signatures: BTreeMap<String, CType>,
     type_aliases: BTreeMap<String, CType>,
     callable: BTreeMap<String, bool>,
+    addressable: BTreeMap<String, bool>,
     header_emission_unknown: bool,
 }
 
@@ -167,7 +168,7 @@ fn tag_name(node: Node<'_>, source: &str) -> Option<String> {
 }
 
 fn normalize_type(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    crate::c_type::canonical_specifiers(s)
 }
 
 impl Index {
@@ -583,9 +584,7 @@ impl<'a> Scan<'a> {
     fn layout(&self, ty: &str) -> Option<TypeLayout> {
         let canonical = self.index.canonical(ty);
         self.state
-            .types
-            .get(&canonical)
-            .copied()
+            .type_layout(&canonical)
             .or_else(|| self.index.aggregates.get(&canonical)?.layout)
     }
 
@@ -833,6 +832,18 @@ impl<'a> Scan<'a> {
                             && node.kind() != "function_definition"
                             && !is_static
                             && artifact::ordinary_call(node, source);
+                        let addressable = !is_static
+                            && node.kind() != "function_definition"
+                            && artifact::ordinary_call(node, source)
+                            && !children(node).any(|n| {
+                                n.kind() == "storage_class_specifier"
+                                    && !matches!(text(n, source), "extern")
+                            });
+                        self.index
+                            .addressable
+                            .entry(name.clone())
+                            .and_modify(|previous| *previous &= addressable)
+                            .or_insert(addressable);
                         self.index
                             .callable
                             .entry(name.clone())

@@ -50,31 +50,111 @@ impl Integer {
         })
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 enum Argument {
     Integer(u64),
     Bytes(Vec<u8>),
+    Runtime(Box<ScalarExpr>),
 }
 #[derive(Clone, Debug)]
 struct Call {
     name: String,
     args: Vec<Argument>,
     variadic: bool,
-    result: Option<Integer>,
+}
+#[derive(Clone, Copy, Debug)]
+enum Binary {
+    Add,
+    Sub,
+    Mul,
+    And,
+    Or,
+    Xor,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+impl Binary {
+    fn comparison(self) -> bool {
+        matches!(
+            self,
+            Self::Eq | Self::Ne | Self::Lt | Self::Le | Self::Gt | Self::Ge
+        )
+    }
 }
 #[derive(Clone, Debug)]
-enum Return {
-    Void,
-    Integer(u64),
+struct ScalarExpr {
+    repr: Integer,
+    kind: ScalarKind,
+}
+#[derive(Clone, Debug)]
+enum ScalarKind {
+    Constant(u64),
+    Address {
+        name: String,
+        function: bool,
+        local: bool,
+    },
+    Read(Box<ScalarExpr>),
+    Local(usize),
+    Convert(Box<ScalarExpr>),
+    Binary {
+        op: Binary,
+        left: Box<ScalarExpr>,
+        right: Box<ScalarExpr>,
+    },
+    Select {
+        condition: Box<ScalarExpr>,
+        yes: Box<ScalarExpr>,
+        no: Box<ScalarExpr>,
+    },
+    Call(Box<Call>),
+}
+#[derive(Clone, Debug)]
+enum Statement {
     Call(Call),
+    Store(usize, ScalarExpr),
+    Return(Option<ScalarExpr>),
+    If {
+        condition: ScalarExpr,
+        yes: Vec<Statement>,
+        no: Vec<Statement>,
+    },
+}
+impl ScalarExpr {
+    fn has_call(&self) -> bool {
+        match &self.kind {
+            ScalarKind::Call(_) => true,
+            ScalarKind::Read(a) | ScalarKind::Convert(a) => a.has_call(),
+            ScalarKind::Binary { left, right, .. } => left.has_call() || right.has_call(),
+            ScalarKind::Select { condition, yes, no } => {
+                condition.has_call() || yes.has_call() || no.has_call()
+            }
+            _ => false,
+        }
+    }
+}
+impl Statement {
+    fn has_call(&self) -> bool {
+        match self {
+            Self::Call(_) => true,
+            Self::Store(_, v) | Self::Return(Some(v)) => v.has_call(),
+            Self::If { condition, yes, no } => {
+                condition.has_call() || yes.iter().chain(no).any(Self::has_call)
+            }
+            Self::Return(None) => false,
+        }
+    }
 }
 #[derive(Clone, Debug)]
 struct Function {
     name: String,
     local: bool,
-    result: Option<Integer>,
-    calls: Vec<Call>,
-    returns: Return,
+    slots: usize,
+    body: Vec<Statement>,
 }
 #[derive(Clone, Debug)]
 struct Data {
@@ -103,7 +183,7 @@ pub fn synthesize(
         return None;
     }
     let unit = lower::unit(source, profile, config.target)?;
-    Backend::new(config).finish(unit).ok()
+    Backend::new(config).finish(unit)
 }
 
 pub(crate) fn synthesize_observed(
@@ -118,7 +198,7 @@ pub(crate) fn synthesize_observed(
     }
     let (unit, witness) =
         lower::observed_unit(source, profile, config.target, namespace, source_path)?;
-    Some((Backend::new(config).finish(unit).ok()?, witness))
+    Some((Backend::new(config).finish(unit)?, witness))
 }
 
 fn abi_supported(profile: &Profile, target: Target) -> bool {
@@ -208,7 +288,7 @@ impl Backend {
         }
     }
 
-    fn finish(mut self, unit: Unit) -> Result<Artifact, object::write::Error> {
+    fn finish(mut self, unit: Unit) -> Option<Artifact> {
         for data in unit.data {
             let align = u64::from(data.layout.align);
             let size = u64::from(data.layout.size);
@@ -262,20 +342,24 @@ impl Backend {
         }
         self.defined.sort();
         self.undefined.sort();
-        Ok(Artifact {
-            bytes: self.obj.write()?,
+        Some(Artifact {
+            bytes: self.obj.write().ok()?,
             defined: self.defined,
             undefined: self.undefined,
         })
     }
 
-    fn call_symbol(&mut self, name: &str) -> SymbolId {
+    fn reference(&mut self, name: &str, function: bool) -> SymbolId {
         if let Some(id) = self.symbols.get(name) {
             return *id;
         }
         let id = self.obj.add_symbol(symbol(
             name,
-            SymbolKind::Text,
+            if function {
+                SymbolKind::Text
+            } else {
+                SymbolKind::Data
+            },
             SymbolScope::Unknown,
             SymbolSection::Undefined,
             0,
@@ -303,26 +387,13 @@ impl Backend {
         id
     }
 
-    fn function(&mut self, f: &Function) -> Result<(), object::write::Error> {
+    fn function(&mut self, f: &Function) -> Option<()> {
         let mut code = Code::new(self.config);
-        let has_calls = !f.calls.is_empty() || matches!(f.returns, Return::Call(_));
-        if has_calls {
-            code.enter();
+        let frame = f.slots != 0 || f.body.iter().any(Statement::has_call);
+        if frame {
+            code.enter(f.slots);
         }
-        for call in &f.calls {
-            self.call(&mut code, call);
-        }
-        match &f.returns {
-            Return::Void => {}
-            Return::Integer(value) => code.immediate(0, *value),
-            Return::Call(call) => {
-                self.call(&mut code, call);
-                if let (Some(from), Some(to)) = (call.result, f.result) {
-                    code.convert_return(from, to);
-                }
-            }
-        }
-        code.leave(has_calls);
+        self.statements(&mut code, &f.body, frame)?;
         let align = if self.config.target == Target::Aarch64 {
             4
         } else {
@@ -336,24 +407,126 @@ impl Backend {
         sym.size = size;
         for mut r in code.relocations {
             r.offset += offset;
-            self.obj.add_relocation(self.text, r)?;
+            self.obj.add_relocation(self.text, r).ok()?;
         }
-        Ok(())
+        Some(())
     }
 
-    fn call(&mut self, code: &mut Code, call: &Call) {
+    fn statements(&mut self, code: &mut Code, body: &[Statement], frame: bool) -> Option<()> {
+        for stmt in body {
+            match stmt {
+                Statement::Call(call) => self.call(code, call)?,
+                Statement::Store(slot, value) => {
+                    self.scalar(code, value)?;
+                    code.store_local(*slot);
+                }
+                Statement::Return(value) => {
+                    if let Some(value) = value {
+                        self.scalar(code, value)?;
+                    }
+                    code.leave(frame);
+                }
+                Statement::If { condition, yes, no } => {
+                    self.scalar(code, condition)?;
+                    let branch = code.jump_zero();
+                    self.statements(code, yes, frame)?;
+                    let end = if no.is_empty() {
+                        None
+                    } else {
+                        Some(code.jump())
+                    };
+                    code.patch(branch)?;
+                    self.statements(code, no, frame)?;
+                    if let Some(end) = end {
+                        code.patch(end)?;
+                    }
+                }
+            }
+        }
+        Some(())
+    }
+
+    fn scalar(&mut self, code: &mut Code, value: &ScalarExpr) -> Option<()> {
+        match &value.kind {
+            ScalarKind::Constant(n) => code.immediate(0, *n),
+            ScalarKind::Address {
+                name,
+                function,
+                local,
+            } => {
+                let id = self.reference(name, *function);
+                if *local {
+                    code.address(0, id);
+                } else {
+                    code.got_address(id);
+                }
+            }
+            ScalarKind::Read(address) => {
+                self.scalar(code, address)?;
+                code.load(value.repr.size);
+            }
+            ScalarKind::Local(slot) => code.load_local(*slot),
+            ScalarKind::Convert(from) => {
+                self.scalar(code, from)?;
+                code.convert_return(from.repr, value.repr);
+                code.truncate(value.repr.size);
+            }
+            ScalarKind::Binary { op, left, right } => {
+                self.scalar(code, left)?;
+                code.push_value();
+                self.scalar(code, right)?;
+                code.pop_to(1);
+                code.binary(*op, left.repr);
+                if !op.comparison() {
+                    code.truncate(value.repr.size);
+                }
+            }
+            ScalarKind::Select { condition, yes, no } => {
+                self.scalar(code, condition)?;
+                let branch = code.jump_zero();
+                self.scalar(code, yes)?;
+                let end = code.jump();
+                code.patch(branch)?;
+                self.scalar(code, no)?;
+                code.patch(end)?;
+            }
+            ScalarKind::Call(call) => {
+                self.call(code, call)?;
+                code.truncate(value.repr.size);
+            }
+        }
+        Some(())
+    }
+
+    fn call(&mut self, code: &mut Code, call: &Call) -> Option<()> {
+        let dynamic = call.args.iter().any(|a| matches!(a, Argument::Runtime(_)));
         for (i, arg) in call.args.iter().enumerate() {
-            let register = code.argument_register(i);
+            let register = if dynamic {
+                0
+            } else {
+                code.argument_register(i)
+            };
             match arg {
                 Argument::Integer(value) => code.immediate(register, *value),
                 Argument::Bytes(bytes) => {
                     let id = self.string(bytes);
                     code.address(register, id);
                 }
+                Argument::Runtime(value) => self.scalar(code, value)?,
+            }
+            if dynamic {
+                code.push_value();
             }
         }
-        let id = self.call_symbol(&call.name);
+        if dynamic {
+            for i in (0..call.args.len()).rev() {
+                let reg = code.argument_register(i);
+                code.pop_to(reg);
+            }
+        }
+        let id = self.reference(&call.name, true);
         code.call(id, call.variadic);
+        Some(())
     }
 }
 
@@ -361,6 +534,8 @@ struct Code {
     config: ObjectConfig,
     bytes: Vec<u8>,
     relocations: Vec<Relocation>,
+    frame_bytes: u32,
+    temporary_bytes: u32,
 }
 impl Code {
     fn new(config: ObjectConfig) -> Self {
@@ -368,6 +543,8 @@ impl Code {
             config,
             bytes: Vec::new(),
             relocations: Vec::new(),
+            frame_bytes: 0,
+            temporary_bytes: 0,
         }
     }
     fn a64(&mut self, instruction: u32) {
@@ -393,7 +570,23 @@ impl Code {
             Target::Aarch64 => n as u8,
         }
     }
-    fn enter(&mut self) {
+    fn adjust_stack(&mut self, bytes: u32, subtract: bool) {
+        if bytes == 0 {
+            return;
+        }
+        match self.config.target {
+            Target::X86_64 => {
+                self.bytes
+                    .extend_from_slice(&[0x48, 0x81, if subtract { 0xec } else { 0xc4 }]);
+                self.bytes.extend_from_slice(&bytes.to_le_bytes());
+            }
+            Target::Aarch64 => {
+                // All frames are bounded by lowering to < 4 KiB.
+                self.a64((if subtract { 0xd10003ff } else { 0x910003ff }) | (bytes << 10));
+            }
+        }
+    }
+    fn enter(&mut self, slots: usize) {
         match self.config.target {
             Target::X86_64 => self.bytes.extend_from_slice(&[0x48, 0x83, 0xec, 8]),
             Target::Aarch64 => {
@@ -401,22 +594,227 @@ impl Code {
                 self.a64(0x910003fd);
             }
         }
+        self.frame_bytes = ((slots as u32 * 8) + 15) & !15;
+        self.adjust_stack(self.frame_bytes, true);
     }
-    fn leave(&mut self, has_calls: bool) {
+    fn leave(&mut self, frame: bool) {
+        self.adjust_stack(self.frame_bytes, false);
         match self.config.target {
             Target::X86_64 => {
-                if has_calls {
+                if frame {
                     self.bytes.extend_from_slice(&[0x48, 0x83, 0xc4, 8]);
                 }
                 self.bytes.push(0xc3);
             }
             Target::Aarch64 => {
-                if has_calls {
+                if frame {
                     self.a64(0xa8c17bfd);
                 }
                 self.a64(0xd65f03c0);
             }
         }
+    }
+    fn stack_access(&mut self, reg: u8, offset: u32, store: bool) {
+        match self.config.target {
+            Target::X86_64 => {
+                self.bytes.extend_from_slice(&[
+                    0x48 | if reg >= 8 { 4 } else { 0 },
+                    if store { 0x89 } else { 0x8b },
+                    0x84 | ((reg & 7) << 3),
+                    0x24,
+                ]);
+                self.bytes.extend_from_slice(&offset.to_le_bytes());
+            }
+            Target::Aarch64 => self.a64(
+                (if store { 0xf90003e0 } else { 0xf94003e0 })
+                    | ((offset / 8) << 10)
+                    | u32::from(reg),
+            ),
+        }
+    }
+    fn push_value(&mut self) {
+        self.adjust_stack(16, true);
+        self.temporary_bytes += 16;
+        self.stack_access(0, 0, true);
+    }
+    fn pop_to(&mut self, reg: u8) {
+        self.stack_access(reg, 0, false);
+        self.adjust_stack(16, false);
+        self.temporary_bytes -= 16;
+    }
+    fn store_local(&mut self, slot: usize) {
+        self.stack_access(0, self.temporary_bytes + slot as u32 * 8, true);
+    }
+    fn load_local(&mut self, slot: usize) {
+        self.stack_access(0, self.temporary_bytes + slot as u32 * 8, false);
+    }
+    fn got_address(&mut self, symbol: SymbolId) {
+        match self.config.target {
+            Target::X86_64 => {
+                self.bytes.extend_from_slice(&[0x48, 0x8b, 0x05]);
+                let offset = self.bytes.len();
+                self.bytes.extend_from_slice(&[0; 4]);
+                self.relocation(offset, symbol, -4, elf::R_X86_64_GOTPCREL);
+            }
+            Target::Aarch64 => {
+                let offset = self.bytes.len();
+                self.a64(0x90000000);
+                self.relocation(offset, symbol, 0, elf::R_AARCH64_ADR_GOT_PAGE);
+                let offset = self.bytes.len();
+                self.a64(0xf9400000);
+                self.relocation(offset, symbol, 0, elf::R_AARCH64_LD64_GOT_LO12_NC);
+            }
+        }
+    }
+    fn load(&mut self, size: u32) {
+        match self.config.target {
+            Target::X86_64 => self.bytes.extend_from_slice(match size {
+                1 => &[0x0f, 0xb6, 0x00][..],
+                2 => &[0x0f, 0xb7, 0x00],
+                4 => &[0x8b, 0x00],
+                8 => &[0x48, 0x8b, 0x00],
+                _ => unreachable!(),
+            }),
+            Target::Aarch64 => self.a64(match size {
+                1 => 0x39400000,
+                2 => 0x79400000,
+                4 => 0xb9400000,
+                8 => 0xf9400000,
+                _ => unreachable!(),
+            }),
+        }
+    }
+    fn truncate(&mut self, size: u32) {
+        match self.config.target {
+            Target::X86_64 => self.bytes.extend_from_slice(match size {
+                1 => &[0x0f, 0xb6, 0xc0][..],
+                2 => &[0x0f, 0xb7, 0xc0],
+                4 => &[0x89, 0xc0],
+                _ => &[],
+            }),
+            Target::Aarch64 => match size {
+                1 => self.a64(0x53001c00),
+                2 => self.a64(0x53003c00),
+                4 => self.a64(0x2a0003e0),
+                _ => {}
+            },
+        }
+    }
+    fn binary(&mut self, op: Binary, repr: Integer) {
+        // Left operand in rcx/x1, right operand in rax/x0.
+        match self.config.target {
+            Target::X86_64 => {
+                if op.comparison() {
+                    if repr.size == 8 {
+                        self.bytes.push(0x48);
+                    }
+                    self.bytes.extend_from_slice(&[0x39, 0xc1]);
+                    let cc = match (op, repr.signed) {
+                        (Binary::Eq, _) => 0x94,
+                        (Binary::Ne, _) => 0x95,
+                        (Binary::Lt, true) => 0x9c,
+                        (Binary::Le, true) => 0x9e,
+                        (Binary::Gt, true) => 0x9f,
+                        (Binary::Ge, true) => 0x9d,
+                        (Binary::Lt, false) => 0x92,
+                        (Binary::Le, false) => 0x96,
+                        (Binary::Gt, false) => 0x97,
+                        (Binary::Ge, false) => 0x93,
+                        _ => unreachable!(),
+                    };
+                    self.bytes
+                        .extend_from_slice(&[0x0f, cc, 0xc0, 0x0f, 0xb6, 0xc0]);
+                } else {
+                    self.bytes.extend_from_slice(match op {
+                        Binary::Add => &[0x48, 0x01, 0xc8][..],
+                        Binary::Sub => &[0x48, 0x29, 0xc1, 0x48, 0x89, 0xc8],
+                        Binary::Mul => &[0x48, 0x0f, 0xaf, 0xc1],
+                        Binary::And => &[0x48, 0x21, 0xc8],
+                        Binary::Or => &[0x48, 0x09, 0xc8],
+                        Binary::Xor => &[0x48, 0x31, 0xc8],
+                        _ => unreachable!(),
+                    });
+                }
+            }
+            Target::Aarch64 => {
+                if op.comparison() {
+                    self.a64(if repr.size == 8 {
+                        0xeb00003f
+                    } else {
+                        0x6b00003f
+                    });
+                    let cc = match (op, repr.signed) {
+                        (Binary::Eq, _) => 0,
+                        (Binary::Ne, _) => 1,
+                        (Binary::Lt, true) => 11,
+                        (Binary::Le, true) => 13,
+                        (Binary::Gt, true) => 12,
+                        (Binary::Ge, true) => 10,
+                        (Binary::Lt, false) => 3,
+                        (Binary::Le, false) => 9,
+                        (Binary::Gt, false) => 8,
+                        (Binary::Ge, false) => 2,
+                        _ => unreachable!(),
+                    };
+                    self.a64(0x1a9f07e0 | ((cc ^ 1) << 12));
+                } else {
+                    self.a64(match op {
+                        Binary::Add => 0x8b000020,
+                        Binary::Sub => 0xcb000020,
+                        Binary::Mul => 0x9b007c20,
+                        Binary::And => 0x8a000020,
+                        Binary::Or => 0xaa000020,
+                        Binary::Xor => 0xca000020,
+                        _ => unreachable!(),
+                    });
+                }
+            }
+        }
+    }
+    fn jump(&mut self) -> usize {
+        match self.config.target {
+            Target::X86_64 => {
+                self.bytes.push(0xe9);
+                let at = self.bytes.len();
+                self.bytes.extend_from_slice(&[0; 4]);
+                at
+            }
+            Target::Aarch64 => {
+                let at = self.bytes.len();
+                self.a64(0x14000000);
+                at
+            }
+        }
+    }
+    fn jump_zero(&mut self) -> usize {
+        match self.config.target {
+            Target::X86_64 => {
+                self.bytes
+                    .extend_from_slice(&[0x48, 0x85, 0xc0, 0x0f, 0x84]);
+                let at = self.bytes.len();
+                self.bytes.extend_from_slice(&[0; 4]);
+                at
+            }
+            Target::Aarch64 => {
+                // CBNZ skips the unconditional far branch.
+                self.a64(0xb5000040);
+                self.jump()
+            }
+        }
+    }
+    fn patch(&mut self, at: usize) -> Option<()> {
+        let delta = self.bytes.len() as i64 - at as i64;
+        let value = match self.config.target {
+            Target::X86_64 => i32::try_from(delta - 4).ok()? as u32,
+            Target::Aarch64 => {
+                if delta % 4 != 0 || !(-(1 << 27)..(1 << 27)).contains(&delta) {
+                    return None;
+                }
+                0x14000000 | ((delta / 4) as u32 & 0x03ffffff)
+            }
+        };
+        self.bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        Some(())
     }
     fn immediate(&mut self, reg: u8, value: u64) {
         match self.config.target {

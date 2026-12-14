@@ -1,4 +1,7 @@
-use super::{Argument, Call, Data, Function, Integer, Return, Target, Unit};
+use super::{
+    Argument, Binary, Call, Data, Function, Integer, ScalarExpr, ScalarKind, Statement, Target,
+    Unit,
+};
 use crate::{
     Evaluator, Language, Profile, TypeLayout,
     c_type::CType,
@@ -37,10 +40,15 @@ fn storage(node: Node<'_>, source: &str) -> Option<(bool, bool)> {
 }
 
 fn plain(node: Node<'_>) -> bool {
+    plain_declaration(node, false)
+}
+
+fn plain_declaration(node: Node<'_>, qualifiers: bool) -> bool {
     let mut pending = vec![node];
     while let Some(node) = pending.pop() {
         if node.is_error()
             || node.is_missing()
+            || !qualifiers && node.kind() == "type_qualifier"
             || matches!(
                 node.kind(),
                 "attribute_specifier"
@@ -48,7 +56,6 @@ fn plain(node: Node<'_>) -> bool {
                     | "gnu_asm_expression"
                     | "asm_statement"
                     | "ms_declspec_modifier"
-                    | "type_qualifier"
                     | "alignas_qualifier"
                     | "attributed_declarator"
             )
@@ -246,7 +253,8 @@ impl Lower<'_> {
     }
     fn layout(&self, ty: &CType) -> Option<TypeLayout> {
         match ty {
-            CType::Named(name) => self.scan.state.types.get(name).copied(),
+            CType::Named(name) => self.scan.state.type_layout(name),
+            CType::Qualified(inner, _) => self.layout(inner),
             CType::Pointer(_) => self.scan.profile.pointer,
             _ => None,
         }
@@ -289,14 +297,6 @@ impl Lower<'_> {
             } => self.known_type(result) && parameters.iter().all(|p| self.known_type(p)),
         }
     }
-    fn result(&self, ty: &CType) -> Option<Option<Integer>> {
-        if ty == &CType::Named("void".into()) {
-            Some(None)
-        } else {
-            Some(Some(self.int(ty)?))
-        }
-    }
-
     fn register(
         &mut self,
         name: String,
@@ -311,7 +311,7 @@ impl Lower<'_> {
             if old.ty != ty
                 || old.local != local
                 || old.function != is_function
-                || old.layout != layout
+                || old.layout.is_some() && layout.is_some() && old.layout != layout
             {
                 return None;
             }
@@ -330,6 +330,7 @@ impl Lower<'_> {
                     _ => old.data = Some(data),
                 }
             }
+            old.layout = old.layout.or(layout);
             old.defined |= definition;
         } else {
             // Redeclaring a header symbol with incompatible type is invalid.
@@ -353,6 +354,11 @@ impl Lower<'_> {
         self.scan.index.names.insert(name.clone());
         self.scan.index.signatures.insert(name.clone(), ty);
         // Do not turn a header-defined inline function into an external call.
+        self.scan
+            .index
+            .addressable
+            .entry(name.clone())
+            .or_insert(true);
         self.scan.index.callable.entry(name).or_insert(true);
         Some(())
     }
@@ -412,22 +418,36 @@ impl Lower<'_> {
                 self.register(name, ty, local, true, false, None, None)?;
                 continue;
             }
-            if !plain(node) {
+            if !plain_declaration(node, external && initializer.is_none()) {
                 return None;
             }
             let layout = match &ty {
                 CType::Array(element) => {
                     let element = self.layout(element)?;
-                    if decl.kind() != "array_declarator"
-                        || !decl
-                            .child_by_field_name("declarator")
-                            .is_some_and(|d| d.kind() == "identifier")
-                    {
-                        return None;
+                    let mut current = decl;
+                    let mut array = None;
+                    loop {
+                        if current.kind() == "array_declarator" {
+                            if array.replace(current).is_some() {
+                                return None;
+                            }
+                        }
+                        if let Some(next) = current.child_by_field_name("declarator") {
+                            current = next;
+                        } else {
+                            break;
+                        }
+                    }
+                    let dim = array?;
+                    if dim.child_by_field_name("size").is_none() {
+                        if !external || initializer.is_some() {
+                            return None;
+                        }
+                        self.register(name, ty, local, false, false, None, None)?;
+                        continue;
                     }
                     let n = self
-                        .evaluator()
-                        .eval(decl.child_by_field_name("size")?, source, false)?
+                        .constant(dim.child_by_field_name("size")?, source)?
                         .nonnegative()?;
                     TypeLayout {
                         size: element.size.checked_mul(u32::try_from(n).ok()?)?,
@@ -469,122 +489,6 @@ impl Lower<'_> {
             });
             self.register(name, ty, local, false, definition, data, Some(layout))?;
         }
-        Some(())
-    }
-
-    fn function(&mut self, node: Node<'_>, source: &str) -> Option<()> {
-        let (local, external) = storage(node, source)?;
-        if external || !plain(node) {
-            return None;
-        }
-        let ty = self.resolve(CType::from_base(
-            node.child_by_field_name("type")?,
-            node,
-            source,
-        )?)?;
-        let result = self.result(&ty)?;
-        let decl = node.child_by_field_name("declarator")?;
-        if decl.kind() != "function_declarator" {
-            return None;
-        }
-        let name_node = decl.child_by_field_name("declarator")?;
-        if name_node.kind() != "identifier" {
-            return None;
-        }
-        let name = text(name_node, source).to_owned();
-        let params = children(decl.child_by_field_name("parameters")?).collect::<Vec<_>>();
-        if !(params.is_empty() || params.len() == 1 && text(params[0], source).trim() == "void") {
-            return None;
-        }
-        let signature = CType::Function {
-            result: Box::new(ty.clone()),
-            parameters: Vec::new(),
-            variadic: false,
-        };
-        self.register(name.clone(), signature, local, true, true, None, None)?;
-        let mut calls = Vec::new();
-        let mut returns = None;
-        let mut locals = BTreeMap::new();
-        for stmt in children(node.child_by_field_name("body")?) {
-            if returns.is_some() {
-                return None;
-            }
-            match stmt.kind() {
-                "return_statement" => {
-                    let expression = stmt.named_child(0);
-                    returns = Some(match (result, expression) {
-                        (None, None) => Return::Void,
-                        (Some(_), Some(expr)) if expr.kind() == "call_expression" => {
-                            let call = self.call(expr, source)?;
-                            call.result?;
-                            Return::Call(call)
-                        }
-                        (Some(_), Some(expr)) => {
-                            let v = self.constant(expr, source)?;
-                            Return::Integer(v.cast_bits(self.layout(&ty)?)?)
-                        }
-                        _ => return None,
-                    });
-                }
-                "expression_statement" => {
-                    let Some(expr) = stmt.named_child(0) else {
-                        continue;
-                    };
-                    if expr.kind() == "call_expression" {
-                        calls.push(self.call(expr, source)?);
-                    } else {
-                        self.discard(expr, source, &locals)?;
-                    }
-                }
-                "declaration" => {
-                    // Automatic or nonescaping static locals whose values are
-                    // never used by emitted code can be elided. Reject all
-                    // initializers, volatile qualifiers, and unknown bounds.
-                    if !plain(stmt)
-                        || children(stmt).any(|n| {
-                            n.kind() == "storage_class_specifier"
-                                && !matches!(text(n, source), "static" | "auto" | "register")
-                        })
-                    {
-                        return None;
-                    }
-                    let mut cursor = stmt.walk();
-                    if stmt
-                        .children_by_field_name("declarator", &mut cursor)
-                        .any(|n| n.kind() == "init_declarator")
-                    {
-                        return None;
-                    }
-                    if self.scan.check_declaration(stmt, source, &mut locals) != Some(true) {
-                        return None;
-                    }
-                }
-                _ => return None,
-            }
-        }
-        let returns = returns.or_else(|| {
-            if result.is_none() {
-                Some(Return::Void)
-            } else if name == "main"
-                && result
-                    == Some(Integer {
-                        size: 4,
-                        signed: true,
-                    })
-                && self.c99_hosted
-            {
-                Some(Return::Integer(0))
-            } else {
-                None
-            }
-        })?;
-        self.unit.functions.push(Function {
-            name,
-            local,
-            result,
-            calls,
-            returns,
-        });
         Some(())
     }
 
@@ -644,95 +548,6 @@ impl Lower<'_> {
             _ => self.constant(expr, source).map(|_| ()),
         }
     }
-
-    fn call(&mut self, node: Node<'_>, source: &str) -> Option<Call> {
-        let function = node.child_by_field_name("function")?;
-        if function.kind() != "identifier" {
-            return None;
-        }
-        let name = text(function, source).to_owned();
-        if self.remaining_macros.contains(&name) {
-            return None;
-        }
-        if !self
-            .scan
-            .index
-            .callable
-            .get(&name)
-            .copied()
-            .unwrap_or(false)
-        {
-            return None;
-        }
-        let CType::Function {
-            result,
-            parameters,
-            variadic,
-        } = self.resolve(self.scan.index.signatures.get(&name)?.clone())?
-        else {
-            return None;
-        };
-        let result = if matches!(result.as_ref(), CType::Pointer(_)) {
-            None
-        } else {
-            self.result(&result)?
-        };
-        let args = children(node.child_by_field_name("arguments")?).collect::<Vec<_>>();
-        if args.len() < parameters.len()
-            || !variadic && args.len() != parameters.len()
-            || args.len() > self.max_args
-        {
-            return None;
-        }
-        let mut arguments = Vec::new();
-        for (i, arg) in args.into_iter().enumerate() {
-            arguments.push(self.argument(arg, source, parameters.get(i))?);
-        }
-        self.calls.insert(name.clone());
-        Some(Call {
-            name,
-            args: arguments,
-            variadic,
-            result,
-        })
-    }
-
-    fn argument(
-        &self,
-        node: Node<'_>,
-        source: &str,
-        parameter: Option<&CType>,
-    ) -> Option<Argument> {
-        if matches!(node.kind(), "string_literal" | "concatenated_string") {
-            if let Some(parameter) = parameter {
-                let CType::Pointer(inner) = parameter else {
-                    return None;
-                };
-                let base = inner.as_ref().clone().unqualified();
-                if !matches!(base, CType::Named(ref s) if matches!(s.as_str(),"char" | "void")) {
-                    return None;
-                }
-            }
-            let mut bytes = crate::runtime::literal_string(node, source)?.into_bytes();
-            bytes.push(0);
-            return Some(Argument::Bytes(bytes));
-        }
-        let value = self.constant(node, source)?;
-        let bits = match parameter {
-            Some(CType::Pointer(_)) => {
-                if value.truth() {
-                    return None;
-                }
-                0
-            }
-            Some(ty) => {
-                self.int(ty)?;
-                value.cast_bits(self.layout(ty)?)?
-            }
-            None => value
-                .promoted(*self.scan.state.types.get("int")?)?
-                .integer_bits()?,
-        };
-        Some(Argument::Integer(bits))
-    }
 }
+
+mod scalar;

@@ -1156,3 +1156,78 @@ fn release_profile_derives_abi_search_and_effective_options_from_observations() 
             .is_err()
     );
 }
+
+#[test]
+fn scalar_lowering_tracks_types_addresses_and_definite_initialization() {
+    use compiler_probe_parser::artifact::{ObjectConfig, Target, synthesize};
+    use object::{Object, ObjectSection, ObjectSymbol, RelocationTarget};
+    let profile = Profile::lp64();
+    let source = "
+        typedef long unsigned int word;
+        extern char *names[];
+        extern const signed char *message;
+        extern int choose(void);
+        extern int consume(int, int);
+        int probe(void) {
+            word value;
+            if (choose()) {
+                value = (word)*message;
+            } else {
+                value = 5;
+            }
+            return names ? consume((int)value, choose()) : 0;
+        }";
+    for target in [Target::X86_64, Target::Aarch64] {
+        let config = ObjectConfig {
+            target,
+            common: false,
+            no_plt: false,
+        };
+        let artifact = synthesize(source, Language::C, &profile, config).unwrap();
+        let file = object::File::parse(artifact.bytes.as_slice()).unwrap();
+        let names = file
+            .section_by_name(".text")
+            .unwrap()
+            .relocations()
+            .filter_map(|(_, r)| match r.target() {
+                RelocationTarget::Symbol(id) => file
+                    .symbol_by_index(id)
+                    .ok()?
+                    .name()
+                    .ok()
+                    .map(str::to_owned),
+                _ => None,
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        for required in ["names", "message", "choose", "consume"] {
+            assert!(names.contains(required), "missing {required}");
+        }
+        let invalid = [
+            "int f(void){ int x; return x; }",
+            "extern int b; int f(void){int x; if(b) x=1; return x;}",
+            "extern volatile int x; int f(void){return x;}",
+            "extern int x; int f(void){return &x;}",
+            "int f(void){int x=1; return &x != 0;}",
+            "extern int f(void); int g(void){int f=0; return f();}",
+        ];
+        for s in invalid {
+            assert!(
+                synthesize(s, Language::C, &profile, config).is_none(),
+                "{s}"
+            );
+        }
+        for s in [
+            "typedef long unsigned int word; word x; int f(void){return sizeof(word);}",
+            "extern char *names[]; int f(void){return names ? 0 : 1;}",
+            "extern char *message; int f(void){return *message != 0;}",
+            "extern int target(void); int f(void){void *a=(void*)&target; long long b=(long long)a; return (int)b;}",
+            "extern int p(void); int f(void){int a; if(p())return 2; else a=7; return a;}",
+            "extern int p(void); int f(void){return 0 && p();}",
+        ] {
+            assert!(
+                synthesize(s, Language::C, &profile, config).is_some(),
+                "{s}"
+            );
+        }
+    }
+}

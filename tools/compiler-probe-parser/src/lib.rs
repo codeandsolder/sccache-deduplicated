@@ -68,7 +68,16 @@ impl State {
         Self {
             macros,
             missing_macros_known: profile.macros_complete,
-            types: profile.types.clone(),
+            types: {
+                // Canonical builtin names win over redundant spelling aliases.
+                let mut types = profile.types.clone();
+                for (name, layout) in &profile.types {
+                    types
+                        .entry(c_type::canonical_specifiers(name))
+                        .or_insert(*layout);
+                }
+                types
+            },
             variables: BTreeMap::new(),
             declarations: profile.declarations.clone(),
             definitions: BTreeSet::new(),
@@ -76,6 +85,10 @@ impl State {
             expansion_failed: std::cell::Cell::new(false),
             strict_expansion: false,
         }
+    }
+
+    pub(crate) fn type_layout(&self, name: &str) -> Option<TypeLayout> {
+        self.types.get(&c_type::canonical_specifiers(name)).copied()
     }
 
     pub(crate) fn defined(&self, name: &str, profile: &Profile) -> Option<bool> {
