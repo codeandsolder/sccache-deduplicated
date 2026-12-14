@@ -299,7 +299,7 @@ impl ResidentRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BlobRef, Eviction, TreeMetadata, TreeRecipe, TreeTimestamp};
+    use crate::{Eviction, TreeMetadata, TreeRecipe, TreeTimestamp};
     use std::{fs, sync::Barrier};
 
     #[test]
@@ -457,7 +457,7 @@ mod tests {
 #[cfg(test)]
 mod demand_tests {
     use super::*;
-    use crate::{ActionFingerprint, ActionMode, Artifact, Eviction, ResultManifest};
+    use crate::{ActionFingerprint, ActionMode, Artifact, BlobRef, Eviction, ResultManifest};
 
     #[test]
     fn demand_is_distinct_from_publication_and_survives_restart_until_gc() -> Result<()> {
