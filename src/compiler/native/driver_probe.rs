@@ -21,7 +21,7 @@ use crate::{
         shared::installations::ManagedEnvironment,
     },
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
