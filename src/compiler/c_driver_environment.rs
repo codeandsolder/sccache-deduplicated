@@ -137,6 +137,9 @@ pub(super) async fn normalize<T: CommandCreatorSync>(
         _ => return Ok(environment),
     };
     environment = deterministic_environment(environment).into_iter().collect();
+    if kind == CCompilerKind::Gcc {
+        environment.retain(|(name, _)| name != "CCC_OVERRIDE_OPTIONS");
+    }
     if environment.iter().any(|(name, _)| darwin_variable(name)) {
         let arguments = parsed
             .preprocessor_args

@@ -1409,7 +1409,7 @@ fn target_fact_arguments(arguments: &[Argument<ArgData>], cwd: &Path) -> Vec<OsS
 
 /// Target facts do not observe Cargo metadata, caller source or arbitrary
 /// project-defined environment. Preserve the loader and custom-target context.
-fn fact_environment(
+pub(super) fn fact_environment(
     env: &[(OsString, OsString)],
     custom_target: bool,
 ) -> Vec<(OsString, OsString)> {

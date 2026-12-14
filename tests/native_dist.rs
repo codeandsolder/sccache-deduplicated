@@ -3778,6 +3778,8 @@ fn run_environment_audit(
             .current_dir(directory)
             .env("SCCACHE_CONF", config)
             .env("HOSTNAME", unused)
+            .env("UNRELATED_BUILD_VALUE", unused)
+            .env("GITHUB_RUN_ID", unused)
             .env("RUSTC_BOOTSTRAP", unused)
             .env("SCCACHE_LOG", "sccache::native_action=info");
         if let Some(value) = observed {
