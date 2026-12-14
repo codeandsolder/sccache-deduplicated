@@ -105,7 +105,7 @@ impl ActionProvenance {
     /// Returns an error if serialization fails.
     pub fn id(&self) -> Result<ContentId> {
         Ok(ContentId(typed_digest(
-            b"sccache-action-provenance-v5\0",
+            b"sccache-action-provenance-v6\0",
             self,
         )?))
     }

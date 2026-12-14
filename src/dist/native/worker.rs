@@ -1085,11 +1085,6 @@ fn compile(
     observer: crate::build_runtime::ExecutionObserver<'_, impl FnMut(WorkerExecutionEvent)>,
     continuation: (&WorkerLease, WorkerDelivery<'_>),
 ) -> Result<MeasuredExecution> {
-    ensure!(
-        context.spec.runtime_dependencies
-            == crate::build_runtime::wire::RuntimeDependencies::Static,
-        "worker received a compiler action without a declared input contract"
-    );
     let (_, delivery) = continuation;
     let _permit = delivery.execution_queue.acquire(check)?;
     let started = Instant::now();

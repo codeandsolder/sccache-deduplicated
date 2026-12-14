@@ -1,9 +1,7 @@
 //! Image generation components use the existing independent mount contract.
 //! Build the cut once at admission, never by walking an installed filesystem
 //! or by recomposing the static environment during each compiler invocation.
-use crate::build_runtime::{
-    BuildPath, PreparedTree, TreeEntry, TreeId, TreeLayer, TreeLayerKind, TreePath,
-};
+use crate::build_runtime::{BuildPath, PreparedTree, TreeEntry, TreeId, TreeLayer, TreePath};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -241,7 +239,7 @@ impl PreparedEnvironment {
             .iter()
             .map(|tree| TreeLayer {
                 tree: tree.id(),
-                kind: TreeLayerKind::Immutable,
+
                 source: None,
                 destination: None,
             })
@@ -263,7 +261,7 @@ impl PreparedEnvironment {
             if overlaps {
                 layers.push(TreeLayer {
                     tree: component.id(),
-                    kind: TreeLayerKind::Immutable,
+
                     source: None,
                     destination: Some(path.clone()),
                 });

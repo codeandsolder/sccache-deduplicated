@@ -1072,53 +1072,33 @@ impl NativeCacheClient {
             u64::try_from(bytes.len())? <= self.metadata_limit,
             "link discovery exceeds metadata limit"
         );
-        let discovery = DependencyDiscovery::decode(
-            bytes,
-            spec.runtime_dependencies,
-            spec.late_link.is_some(),
-        )?;
-        match discovery {
-            DependencyDiscovery::Runtime(_) | DependencyDiscovery::WorkingRuntime(_) => {
+        ensure!(spec.late_link.is_some(), "unexpected linker discovery");
+        let DependencyDiscovery(links) = DependencyDiscovery::decode(bytes)?;
+        let mut outputs = BTreeMap::new();
+        for (sequence, request) in links.into_iter().enumerate() {
+            let demand = DependencyDemand {
+                sequence: u32::try_from(sequence)?,
+                request: crate::build_runtime::wire::DependencyRequest::Link(Box::new(request)),
+            };
+            let resolution = match inputs.resolve_dependency(&demand) {
+                Ok(resolution) => resolution,
+                Err(error) => {
+                    debug!("dependency receipt cannot be replayed: {error:#}");
+                    return Ok(false);
+                }
+            };
+            if !matches!(resolution.decision, DependencyDecision::Link(_)) {
                 return Ok(false);
             }
-            DependencyDiscovery::Link(links) => {
-                let attempt_root = spec.root.id;
-                let mut outputs = BTreeMap::new();
-                for (sequence, request) in links.into_iter().enumerate() {
-                    let demand = DependencyDemand {
-                        sequence: u32::try_from(sequence)?,
-                        request: crate::build_runtime::wire::DependencyRequest::Link(Box::new(
-                            request,
-                        )),
-                    };
-                    let resolution = match inputs.resolve_dependency(&demand) {
-                        Ok(resolution) => resolution,
-                        Err(error) => {
-                            debug!("dependency receipt cannot be replayed: {error:#}");
-                            return Ok(false);
-                        }
-                    };
-                    if !matches!(resolution.decision, DependencyDecision::Link(_)) {
-                        return Ok(false);
-                    }
-                    if let Err(error) = resolution.validate(
-                        &demand,
-                        &spec.root,
-                        attempt_root,
-                        &outputs,
-                        &BTreeMap::new(),
-                        false,
-                    ) {
-                        debug!("dependency receipt cannot be replayed: {error:#}");
-                        return Ok(false);
-                    }
-                    outputs = resolution.outputs;
-                    spec.root = resolution.root;
-                }
-                *spec = spec.with_link_outputs(&outputs)?;
-                spec.resolve_dependencies(None)?;
+            if let Err(error) = resolution.validate(&demand, &spec.root, &outputs) {
+                debug!("dependency receipt cannot be replayed: {error:#}");
+                return Ok(false);
             }
+            outputs = resolution.outputs;
+            spec.root = resolution.root;
         }
+        *spec = spec.with_link_outputs(&outputs)?;
+        spec.resolve_dependencies()?;
         Ok(true)
     }
 
@@ -2233,13 +2213,11 @@ mod result_tests {
         let spec = ExecutionSpec {
             unkeyed_environment: std::collections::BTreeSet::new(),
             late_link: None,
-            runtime_dependencies: crate::build_runtime::wire::RuntimeDependencies::Static,
             rust_argument_offset: None,
             incremental_toolchain: None,
             early_outputs: std::collections::BTreeSet::new(),
             compiler_result: None,
             working_inputs: std::collections::BTreeSet::new(),
-            working_producer: None,
             scratch: std::collections::BTreeSet::new(),
             platform: ContentId::of(b"platform"),
             root: ExecutionRoot::resolve(
