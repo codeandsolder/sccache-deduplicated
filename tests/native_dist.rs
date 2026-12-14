@@ -6099,7 +6099,6 @@ impl DirectCompilerFixture<'_> {
                         || line.contains("Canonical source")
                         || line.contains("Source filename projection mismatch")
                         || line.contains("projected preprocessing")
-                        || line.contains("runtime closure")
                 }) {
                     eprintln!("{line}");
                 }

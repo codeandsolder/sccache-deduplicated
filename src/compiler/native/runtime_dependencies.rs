@@ -1536,28 +1536,6 @@ impl ReplayEvidence {
             Some(mount_layout),
         )?;
         let full = projection.identity()?;
-        if log::log_enabled!(log::Level::Debug) {
-            debug!(
-                "runtime closure identity {full:?}: mount={mount_layout:?} negative={negative:?} local={:?}",
-                projection
-                    .entries
-                    .iter()
-                    .filter(|(path, _)| {
-                        [b"/".as_slice(), path.as_bytes()]
-                            .concat()
-                            .starts_with(capture.spec.command.cwd.as_bytes())
-                    })
-                    .map(|(path, evidence)| (
-                        path,
-                        ContentId::of(
-                            &sccache_binary_codec::encoding()
-                                .encode(evidence)
-                                .unwrap_or_default()
-                        )
-                    ))
-                    .collect::<Vec<_>>()
-            );
-        }
         let audit = if audit {
             match projection.trace_fields(&capture.negative) {
                 Ok(fields) => Some(ClosureAudit::Verified {
