@@ -5325,7 +5325,9 @@ fn registry_source_fixture(root: &Path) -> Result<Vec<u8>> {
     let mut archive = tar::Builder::new(File::create_new(&path)?);
     for (name, bytes) in [
         ("Cargo.toml", b"[package]\nname = \"leased-source\"\nversion = \"1.0.0\"\nedition = \"2024\"\n[package.metadata.sccache-runtime]\npackages = [\"pkg-config\"]\n".as_slice()),
-        ("src/lib.rs", b"pub fn answer() -> u32 { 42 }\n".as_slice()),
+        ("src/lib.rs", b"mod nested; pub fn answer() -> u32 { nested::answer() }\n".as_slice()),
+        ("src/nested.rs", b"pub fn answer() -> u32 { include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/answer.txt\")) }\n".as_slice()),
+        ("answer.txt", b"42\n".as_slice()),
     ] {
         let mut header = tar::Header::new_gnu();
         header.set_mode(0o644);
@@ -5606,6 +5608,10 @@ fn native_local_preflight_needs_no_retention_session() -> Result<()> {
 
 #[test]
 #[ignore = "requires Linux FUSE, gzip and the existing isolated native worker fixture"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercise cold and concurrent warm registry builds under the same retained lease and trace collector"
+)]
 fn native_frontend_builds_with_both_cargo_package_locks_exclusively_held() -> Result<()> {
     use sha2::{Digest, Sha256};
     let temp = tempfile::Builder::new()
@@ -5636,8 +5642,14 @@ fn native_frontend_builds_with_both_cargo_package_locks_exclusively_held() -> Re
         120,
         Some(seed::fixture_storage()?),
     )?;
-    let mut service =
-        cargo_fixture_service(&root, &fleet, None, ConnectionLimits::default(), None)?;
+    let collector = TraceCollector::start()?;
+    let mut service = cargo_fixture_service(
+        &root,
+        &fleet,
+        None,
+        ConnectionLimits::default(),
+        Some(trace_config(&root, &collector.endpoint, "planned-client")),
+    )?;
     let workspace = root.join("workspace");
     let (git_upstreams, git_url, commit) = frontend_git_source(&root)?;
     write_registry_frontend_workspace(&workspace, &checksum, &git_url, &commit)?;
@@ -5705,6 +5717,55 @@ fn native_frontend_builds_with_both_cargo_package_locks_exclusively_held() -> Re
     assert!(warm.cache_hits.all() > cold.cache_hits.all());
     cargo_home.verify()?;
     service.stop()?;
+    // The node flushes complete request traces on shutdown. The immutable
+    // package must have one cold execution and two warm cache-hit requests,
+    // none of which spawned the origin dependency compiler.
+    let registry_roots = |spans: &[opentelemetry_proto::tonic::trace::v1::Span]| {
+        spans
+            .iter()
+            .filter(|span| {
+                span.name == "compile"
+                    && span.parent_span_id.is_empty()
+                    && trace_attribute(span, "sccache.output").as_deref() == Some("leased_source")
+            })
+            .map(|span| span.trace_id.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let mut spans = collector.collect(|spans| registry_roots(spans).len() == 3)?;
+    spans.extend(collector.receiver.try_iter().flatten());
+    let roots = registry_roots(&spans);
+    assert_eq!(roots.len(), 3);
+    let mut outcomes = BTreeMap::<String, std::collections::BTreeSet<Vec<u8>>>::new();
+    for span in &spans {
+        if roots.contains(&span.trace_id) {
+            assert_ne!(
+                span.name, "rust_discovery_compiler",
+                "registry action spawned local discovery"
+            );
+            assert_ne!(
+                span.name, "rust_dependency_discovery",
+                "registry action entered generic discovery"
+            );
+            if span.name == "compile" && span.parent_span_id.is_empty() {
+                assert!(trace_attribute(span, "sccache.omitted_intervals").is_none());
+                outcomes
+                    .entry(
+                        trace_attribute(span, "sccache.outcome")
+                            .context("missing registry outcome")?,
+                    )
+                    .or_default()
+                    .insert(span.trace_id.clone());
+            }
+        }
+    }
+    assert_eq!(
+        outcomes.get("worker").map(std::collections::BTreeSet::len),
+        Some(1)
+    );
+    assert_eq!(
+        outcomes.get("hit").map(std::collections::BTreeSet::len),
+        Some(2)
+    );
     fleet.finish()?;
     Ok(())
 }
