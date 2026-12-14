@@ -1061,53 +1061,22 @@ impl NativeCacheClient {
 
     fn replay_dependency_discovery(
         &self,
-        (reservation, ticket, trace, resumed): (
-            &mut super::admission::Reservation<'_>,
-            Ticket,
-            Option<TraceContext>,
-            bool,
-        ),
         spec: &mut ExecutionSpec,
-        manifest: &ResultManifest,
+        bytes: &[u8],
         inputs: &mut impl InputProvider,
-        renewal_interval: Duration,
     ) -> Result<bool> {
         use crate::build_runtime::wire::{
             DependencyDecision, DependencyDemand, DependencyDiscovery,
         };
-        let blob = DependencyDiscovery::reference(manifest)?;
         ensure!(
-            blob.size <= self.metadata_limit,
+            u64::try_from(bytes.len())? <= self.metadata_limit,
             "link discovery exceeds metadata limit"
         );
-        let pin = self.admission_pin(
-            reservation,
-            ticket,
-            trace,
-            &BTreeSet::from([crate::build_runtime::wire::DEPENDENCY_DISCOVERY_OUTPUT.to_owned()]),
-            resumed,
-            inputs,
-        )?;
-        let mut delivery = Delivery {
-            pin,
-            publication: None,
-            plans: None,
-        };
-        let mut file = sccache_build::process_spawn::ProtectedFile::open(tempfile::tempfile)?;
-        delivery.with_download(
-            renewal_interval,
-            &BTreeMap::from([(blob.id, blob.size)]),
-            |download| download(&mut [(blob, file.try_clone()?)]),
-        )?;
-        file.rewind()?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
         let discovery = DependencyDiscovery::decode(
-            &bytes,
+            bytes,
             spec.runtime_dependencies,
             spec.late_link.is_some(),
         )?;
-        drop(delivery);
         match discovery {
             discovery @ (DependencyDiscovery::Runtime(_)
             | DependencyDiscovery::WorkingRuntime(_)) => {
@@ -1220,71 +1189,58 @@ impl NativeCacheClient {
             let resumed = !matches!(admission, NativeAdmission::InFlight { .. })
                 && std::mem::replace(&mut waiting, ProducerWait::Idle) != ProducerWait::Idle;
             match admission {
-                NativeAdmission::Hit {
-                    ticket,
-                    manifest,
-                    discovery_generation,
-                } => {
+                NativeAdmission::Discovery { generation, bytes } => {
                     ensure!(
-                        mode == ActionMode::Reuse,
-                        "forced execution returned a cache hit"
+                        mode == ActionMode::Reuse && discovers,
+                        "unexpected discovery metadata"
                     );
-                    if discovers {
-                        let generation =
-                            discovery_generation.context("missing discovery generation")?;
-                        ensure!(
-                            rejected_discoveries.insert(generation),
-                            "scheduler repeated an excluded discovery generation"
-                        );
-                        let replay_start = trace
-                            .filter(|_| initial.runtime_dependencies.observes())
-                            .map(|_| (crate::latency_trace::unix_nanos(), Instant::now()));
-                        if self.replay_dependency_discovery(
-                            (&mut reservation, ticket, trace, resumed),
-                            &mut spec,
-                            &manifest,
-                            inputs,
-                            policy.renewal_interval,
-                        )? {
-                            replay_started = replay_start;
-                        } else {
-                            spec = initial.clone();
-                        }
+                    ensure!(
+                        rejected_discoveries.insert(generation),
+                        "scheduler repeated an excluded discovery generation"
+                    );
+                    let replay_start = trace
+                        .filter(|_| initial.runtime_dependencies.observes())
+                        .map(|_| (crate::latency_trace::unix_nanos(), Instant::now()));
+                    if self.replay_dependency_discovery(&mut spec, &bytes, inputs)? {
+                        replay_started = replay_start;
                     } else {
-                        ensure!(
-                            discovery_generation.is_none(),
-                            "unexpected discovery generation"
-                        );
-                        let mut selected = selected.clone();
-                        if let Some(outputs) = inputs.link_outputs() {
-                            selected.extend(outputs.keys().cloned());
-                        }
-                        let pin = self.admission_pin(
-                            &mut reservation,
-                            ticket,
-                            trace,
-                            &selected,
-                            resumed,
-                            inputs,
-                        )?;
-                        if selection.accepts(&manifest)? {
-                            return Ok(Outcome::Ready {
-                                delivery: Box::new(Delivery {
-                                    pin,
-                                    publication: None,
-                                    plans: None,
-                                }),
-                                source: NativeBuildSource::Hit,
-                                manifest,
-                            });
-                        }
-                        // Reject the receipt before any output staging or transfer.
-                        drop(pin);
-                        if replaying {
-                            spec = initial.clone();
-                        } else {
-                            mode = ActionMode::Refresh;
-                        }
+                        spec = initial.clone();
+                    }
+                }
+                NativeAdmission::Hit { ticket, manifest } => {
+                    ensure!(
+                        mode == ActionMode::Reuse && !discovers,
+                        "unexpected exact cache hit"
+                    );
+                    let mut selected = selected.clone();
+                    if let Some(outputs) = inputs.link_outputs() {
+                        selected.extend(outputs.keys().cloned());
+                    }
+                    let pin = self.admission_pin(
+                        &mut reservation,
+                        ticket,
+                        trace,
+                        &selected,
+                        resumed,
+                        inputs,
+                    )?;
+                    if selection.accepts(&manifest)? {
+                        return Ok(Outcome::Ready {
+                            delivery: Box::new(Delivery {
+                                pin,
+                                publication: None,
+                                plans: None,
+                            }),
+                            source: NativeBuildSource::Hit,
+                            manifest,
+                        });
+                    }
+                    // Reject the receipt before any output staging or transfer.
+                    drop(pin);
+                    if replaying {
+                        spec = initial.clone();
+                    } else {
+                        mode = ActionMode::Refresh;
                     }
                 }
                 NativeAdmission::InFlight {

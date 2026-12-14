@@ -7969,15 +7969,6 @@ fn dependency_publication(observed: bool, add_tree: bool) -> Result<()> {
     }
     let final_key = resolved.action_fingerprint()?;
     assert_ne!(initial_key.key()?, final_key.key()?);
-    let discovery_blob = service.worker.stage(discovery.encode()?.as_slice())?;
-    let discovery_key =
-        DependencyDiscovery::fingerprint(initial_key.key()?, discovery_receipt.id()?);
-    let _discovery_pin = service.worker.publish_pinned(
-        &discovery_key,
-        &discovery_receipt,
-        vec![discovery_blob],
-        ActionMode::Refresh,
-    )?;
     let result_blob = service.worker.stage(&b"object"[..])?;
     let _result_pin = service.worker.publish_pinned(
         &final_key,
@@ -7991,22 +7982,32 @@ fn dependency_publication(observed: bool, add_tree: bool) -> Result<()> {
         NativeStatus::Compiling
     );
     assert_eq!(service.commit(ticket, worker)?, output);
-    for (request, expected) in [(initial, discovery_receipt), (resolved, output)] {
-        let NativeAdmission::Hit {
-            ticket, manifest, ..
-        } = service.admit(
-            None,
-            request,
-            Publisher::Client,
-            ActionMode::Reuse,
-            BTreeMap::new(),
-        )?
-        else {
-            bail!("expected independent cached receipt")
-        };
-        assert_eq!(manifest, expected);
-        service.close(ticket, Publisher::Client)?;
-    }
+    let NativeAdmission::Discovery { bytes, .. } = service.admit(
+        None,
+        initial.clone(),
+        Publisher::Client,
+        ActionMode::Reuse,
+        BTreeMap::new(),
+    )?
+    else {
+        bail!("expected scheduler-owned replay metadata");
+    };
+    assert_eq!(bytes, discovery.encode()?);
+    let discovery_key =
+        DependencyDiscovery::fingerprint(initial_key.key()?, discovery_receipt.id()?).key()?;
+    assert!(service.worker.lookup(discovery_key)?.is_none());
+    let NativeAdmission::Hit { ticket, manifest } = service.admit(
+        None,
+        resolved,
+        Publisher::Client,
+        ActionMode::Reuse,
+        BTreeMap::new(),
+    )?
+    else {
+        bail!("expected independently cached final result");
+    };
+    assert_eq!(manifest, output);
+    service.close(ticket, Publisher::Client)?;
     drop(service);
     Ok(())
 }

@@ -386,7 +386,7 @@ fn remember(
     source: &ReceiptSource<'_>,
     limit: u64,
     recent: Option<&Mutex<RecentHits>>,
-    group: Option<ActionKey>,
+    group: Option<(ActionKey, &[u8])>,
 ) -> Result<bool> {
     if limit == 0 {
         return Ok(false);
@@ -400,8 +400,16 @@ fn remember(
         .value();
     let bytes = source.encode(sequence)?;
     let added = charge(bytes.len())?;
+    let discovery_added = group
+        .map(|(_, bytes)| {
+            discovery::payload_charge(bytes)?
+                .checked_add(discovery::INDEX_CHARGE)
+                .context("discovery charge overflow")
+        })
+        .transpose()?
+        .unwrap_or_default();
     let total_added = added
-        .checked_add(group.map_or(0, |_| discovery::INDEX_CHARGE))
+        .checked_add(discovery_added)
         .context("result history charge overflow")?;
     if total_added > limit {
         drop(state);
@@ -428,8 +436,8 @@ fn remember(
         .open_table(kind.table())?
         .insert(&action.0, bytes.as_slice())?;
     write.open_table(AGE)?.insert(sequence, &action.0)?;
-    if let Some(group) = group {
-        discovery::insert(write, group, action, sequence)?;
+    if let Some((group, bytes)) = group {
+        discovery::insert(write, group, action, sequence, bytes)?;
     }
     trim(write, kind, limit, recent, Some(action))?;
     Ok(true)
@@ -542,12 +550,12 @@ pub struct ResultCatalog {
     verified: VerifiedReceipts,
 }
 
-enum Publication {
+enum Publication<'a> {
     Exact {
         expected: Option<ResultId>,
         mode: ActionMode,
     },
-    Discovery(ActionKey),
+    Discovery(ActionKey, &'a [u8]),
 }
 
 impl ResultCatalog {
@@ -584,10 +592,15 @@ impl ResultCatalog {
         })?;
         {
             let manifests = write.open_table(MANIFESTS)?;
-            discovery::reconcile(&write, |action, generation| {
+            let obsolete = discovery::reconcile(&write, |action, generation| {
                 Ok(lookup_header(&manifests, action)?
                     .is_some_and(|header| header.sequence == generation))
             })?;
+            drop(manifests);
+            for action in obsolete {
+                forget_receipt(&write, HistoryKind::Catalog, action)?;
+                duplicate_results::forget(&write, action)?;
+            }
         }
         trim(&write, HistoryKind::Catalog, limit, None, None)?;
         write.open_table(STATE)?.insert(LIMIT, limit)?;
@@ -637,28 +650,19 @@ impl ResultCatalog {
         Ok(lookup_header(&read.open_table(MANIFESTS)?, action)?.map(|header| header.result))
     }
 
-    /// Select the newest eligible generation before loading its manifest.
+    /// Select replay metadata directly from the bounded catalog. Its content
+    /// identity is verified against the authoritative receipt before delivery.
     pub(crate) fn next_discovery(
         &self,
         group: ActionKey,
         rejected: &BTreeSet<u64>,
         before: Option<u64>,
-    ) -> Result<Option<(ActionKey, ResultReceipt)>> {
+    ) -> Result<Option<(ActionKey, u64, Vec<u8>)>> {
         let read = self.db.begin_read()?;
-        let candidate = discovery::next(&read, group, rejected, before)?;
-        let manifests = read.open_table(MANIFESTS)?;
-        let candidate = if let Some(header) = lookup_header(&manifests, group)?
-            && before.is_none_or(|generation| header.sequence < generation)
-            && !rejected.contains(&header.sequence)
-            && candidate.is_none_or(|(_, generation)| header.sequence > generation)
-        {
-            Some((group, header.sequence))
-        } else {
-            candidate
-        };
-        let Some((action, generation)) = candidate else {
+        let Some((action, generation)) = discovery::next(&read, group, rejected, before)? else {
             return Ok(None);
         };
+        let manifests = read.open_table(MANIFESTS)?;
         let value = manifests
             .get(&action.0)?
             .context("missing indexed discovery receipt")?;
@@ -667,25 +671,39 @@ impl ResultCatalog {
             receipt.header.sequence == generation,
             "discovery index generation mismatch"
         );
-        Ok(Some((action, self.materialize_receipt(&receipt)?)))
+        let manifest = receipt.manifest()?;
+        let blob = crate::wire::DependencyDiscovery::reference(&manifest)?;
+        let bytes =
+            discovery::payload(&read, action)?.context("missing indexed discovery replay")?;
+        ensure!(
+            blob.id == crate::ContentId::of(&bytes) && blob.size == u64::try_from(bytes.len())?,
+            "invalid discovery replay identity"
+        );
+        Ok(Some((action, generation, bytes)))
     }
 
     /// The provisional action's single-flight permit is held by the caller.
-    /// Receipt metadata is charged and trimmed by the ordinary result
-    /// history transaction, and never pins worker payloads.
+    /// Both the identity and replay bytes are charged to the ordinary
+    /// metadata catalog and retired together.
     pub(crate) fn publish_discovery(
         &self,
         group: ActionKey,
-        manifest: &VerifiedOwnerManifest<ResultManifest>,
+        bytes: &[u8],
         producer: PeerId,
     ) -> Result<ResultId> {
-        crate::wire::DependencyDiscovery::reference(manifest.manifest())?;
+        let manifest =
+            VerifiedOwnerManifest::new(crate::wire::DependencyDiscovery::manifest_bytes(bytes)?)?;
         let action = crate::wire::DependencyDiscovery::fingerprint(group, manifest.id()).key()?;
-        self.publish_receipt(action, manifest, producer, &Publication::Discovery(group))
-            .map(|(id, _)| id)
+        self.publish_receipt(
+            action,
+            &manifest,
+            producer,
+            &Publication::Discovery(group, bytes),
+        )
+        .map(|(id, _)| id)
     }
 
-    /// Mark a verified live owner hit, not a metadata-only lookup.
+    /// Record a successful exact lease or authenticated replay metadata retrieval.
     pub(crate) fn record_hit(&self, action: ActionKey, generation: u64) {
         self.recent_hits
             .lock()
@@ -734,14 +752,16 @@ impl ResultCatalog {
         action: ActionKey,
         manifest: &VerifiedOwnerManifest<ResultManifest>,
         producer: PeerId,
-        publication: &Publication,
+        publication: &Publication<'_>,
     ) -> Result<(ResultId, Option<DuplicatePublication>)> {
         let result = manifest.id();
         let manifest = manifest.manifest();
         let write = self.db.begin_write()?;
         let (expected, group, mode) = match *publication {
             Publication::Exact { expected, mode } => (expected, None, mode),
-            Publication::Discovery(group) => (None, Some(group), ActionMode::Refresh),
+            Publication::Discovery(group, bytes) => {
+                (None, Some((group, bytes)), ActionMode::Refresh)
+            }
         };
         if let Some(previous) = self.load_receipt(&write.open_table(MANIFESTS)?, action)? {
             ensure!(
@@ -758,19 +778,9 @@ impl ResultCatalog {
                 }
             }
         }
-        let duplicate = if let Some(group) = group {
-            // Each successful re-observation advances the catalog generation:
-            // a previously missing resolved result can now be resident.
-            // Replace an identical receipt stored under the original
-            // provisional alias rather than charging the same receipt twice.
-            let manifests = write.open_table(MANIFESTS)?;
-            if lookup_header(&manifests, group)?.is_some_and(|header| header.result == result) {
-                self.load_receipt(&manifests, group)?
-                    .context("missing provisional receipt")?;
-                drop(manifests);
-                forget_receipt(&write, HistoryKind::Catalog, group)?;
-                duplicate_results::forget(&write, group)?;
-            }
+        let duplicate = if group.is_some() {
+            // A re-observation advances the candidate generation even for
+            // identical replay bytes, since its exact result may now exist.
             None
         } else {
             // Counter/index and mapping are in the same transaction. Oversize
@@ -811,21 +821,28 @@ impl ResultCatalog {
             })
             .transpose()?
         };
-        ensure!(
-            remember(
-                &write,
-                action,
-                &ReceiptSource::Catalog {
-                    result,
-                    manifest,
-                    producer,
-                },
-                self.limit,
-                Some(&self.recent_hits),
-                group,
-            )?,
-            "result receipt exceeds metadata catalog capacity"
-        );
+        let retained = remember(
+            &write,
+            action,
+            &ReceiptSource::Catalog {
+                result,
+                manifest,
+                producer,
+            },
+            self.limit,
+            Some(&self.recent_hits),
+            group,
+        )?;
+        if !retained {
+            // An oversized optional replay must not turn a successfully
+            // published exact result into a failed compilation. Dropping
+            // the transaction also preserves any previous replay metadata.
+            ensure!(
+                group.is_some(),
+                "result receipt exceeds metadata catalog capacity"
+            );
+            return Ok((result, None));
+        }
         write.commit()?;
         Ok((result, duplicate))
     }
@@ -1068,50 +1085,33 @@ mod tests {
     }
 
     #[test]
-    fn excluded_provisional_payload_is_never_decoded_and_hot_corruption_is_rejected() -> Result<()>
-    {
+    fn excluded_discovery_payload_is_not_read_and_corruption_is_detected() -> Result<()> {
         use crate::owner_test_support::discovery as fixture;
-        use std::sync::atomic::Ordering;
         let dir = tempfile::tempdir()?;
-        let provisional = action("provisional");
-        let group = provisional.key()?;
+        let group = action("provisional").key()?;
         let catalog = ResultCatalog::open(dir.path(), 17, 1 << 20)?;
-        let initial = VerifiedOwnerManifest::new(fixture(b"initial")?.manifest()?)?;
-        catalog.publish(&provisional, &initial, peer(1), None, ActionMode::Reuse)?;
-        let initial_receipt = catalog.lookup(group)?.context("missing provisional")?;
+        let first = fixture(b"initial")?.encode()?;
+        catalog.publish_discovery(group, &first, peer(1))?;
+        let (key, generation, _) = catalog
+            .next_discovery(group, &BTreeSet::new(), None)?
+            .context("missing first candidate")?;
         for index in b'a'..=b'p' {
-            let next = VerifiedOwnerManifest::new(fixture(&[index])?.manifest()?)?;
-            catalog.publish_discovery(group, &next, peer(2))?;
+            catalog.publish_discovery(group, &fixture(&[index])?.encode()?, peer(2))?;
         }
-        // Damage a hot payload while retaining the authoritative generation
-        // and identity. The cache may not mask corruption on a direct hit.
         let write = catalog.db.begin_write()?;
-        {
-            let mut table = write.open_table(MANIFESTS)?;
-            let mut bytes = table
-                .get(&group.0)?
-                .context("missing provisional")?
-                .value()
-                .to_vec();
-            *bytes.last_mut().context("missing payload")? ^= 0x80;
-            table.insert(&group.0, bytes.as_slice())?;
-        }
+        discovery::corrupt_payload(&write, key)?;
         write.commit()?;
-        assert!(catalog.lookup(group).is_err());
-        let rejected = BTreeSet::from([initial_receipt.generation]);
-        let before_loads = catalog.verified.loads.load(Ordering::Relaxed);
+        let rejected = BTreeSet::from([generation]);
         let mut before = None;
         let mut count = 0;
-        while let Some((key, receipt)) = catalog.next_discovery(group, &rejected, before)? {
-            assert_ne!(key, group);
-            before = Some(receipt.generation);
+        while let Some((key_again, generation, _)) =
+            catalog.next_discovery(group, &rejected, before)?
+        {
+            assert_ne!(key_again, key);
+            before = Some(generation);
             count += 1;
         }
         assert_eq!(count, 16);
-        assert_eq!(
-            catalog.verified.loads.load(Ordering::Relaxed) - before_loads,
-            16
-        );
         assert!(
             catalog
                 .next_discovery(group, &BTreeSet::new(), before)
@@ -1119,7 +1119,11 @@ mod tests {
         );
         drop(catalog);
         let catalog = ResultCatalog::open(dir.path(), 17, 1 << 20)?;
-        assert!(catalog.lookup(group).is_err());
+        assert!(
+            catalog
+                .next_discovery(group, &BTreeSet::new(), Some(generation + 1))
+                .is_err()
+        );
         Ok(())
     }
 
@@ -1322,10 +1326,14 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let group = action("provisional").key()?;
         let other_group = action("other").key()?;
-        let first = VerifiedOwnerManifest::new(fixture(b"first")?.manifest()?)?;
-        let second = VerifiedOwnerManifest::new(fixture(b"second")?.manifest()?)?;
-        let key = |group, manifest: &VerifiedOwnerManifest<ResultManifest>| {
-            DependencyDiscovery::fingerprint(group, manifest.id()).key()
+        let first = fixture(b"first")?.encode()?;
+        let second = fixture(b"other")?.encode()?;
+        let key = |group, bytes: &[u8]| {
+            DependencyDiscovery::fingerprint(
+                group,
+                DependencyDiscovery::manifest_bytes(bytes)?.id()?,
+            )
+            .key()
         };
         let first_key = key(group, &first)?;
         let second_key = key(group, &second)?;
@@ -1333,9 +1341,11 @@ mod tests {
             |catalog: &ResultCatalog, group, rejected: &BTreeSet<u64>| -> Result<Vec<ActionKey>> {
                 let mut keys = Vec::new();
                 let mut before = None;
-                while let Some((key, receipt)) = catalog.next_discovery(group, rejected, before)? {
+                while let Some((key, generation, _)) =
+                    catalog.next_discovery(group, rejected, before)?
+                {
                     keys.push(key);
-                    before = Some(receipt.generation);
+                    before = Some(generation);
                 }
                 Ok(keys)
             };
@@ -1343,7 +1353,7 @@ mod tests {
         let catalog = ResultCatalog::open(dir.path(), 11, 4096)?;
         catalog.publish_discovery(group, &first, peer(1))?;
         let first_charge = catalog.stats()?.metadata_bytes;
-        assert!(first_charge > discovery::INDEX_CHARGE);
+        assert!(first_charge > discovery::INDEX_CHARGE + u64::try_from(first.len())?);
         catalog.publish_discovery(group, &second, peer(1))?;
         let second_generation = catalog
             .lookup(second_key)?
@@ -1403,15 +1413,50 @@ mod tests {
     }
 
     #[test]
+    fn oversized_discovery_metadata_does_not_evict_a_usable_exact_result() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let catalog = ResultCatalog::open(dir.path(), 11, 4096)?;
+        let exact = action("exact");
+        let manifest = VerifiedOwnerManifest::new(result(b"object"))?;
+        catalog.publish(&exact, &manifest, peer(1), None, ActionMode::Reuse)?;
+        let previous = catalog.stats()?.metadata_bytes;
+        let group = action("provisional").key()?;
+        let bytes = crate::owner_test_support::discovery(&vec![b'x'; 8192])?.encode()?;
+        catalog.publish_discovery(group, &bytes, peer(1))?;
+        assert!(
+            catalog
+                .next_discovery(group, &BTreeSet::new(), None)?
+                .is_none()
+        );
+        assert_eq!(catalog.stats()?.metadata_bytes, previous);
+        assert_eq!(
+            catalog
+                .lookup(exact.key()?)?
+                .context("missing exact result")?
+                .result(),
+            manifest.id()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn reopening_reconciles_discovery_indexes_after_authoritative_receipt_retirement() -> Result<()>
     {
         use crate::{owner_test_support::discovery as fixture, wire::DependencyDiscovery};
         let dir = tempfile::tempdir()?;
         let group = action("provisional").key()?;
-        let first = VerifiedOwnerManifest::new(fixture(b"first")?.manifest()?)?;
-        let second = VerifiedOwnerManifest::new(fixture(b"second")?.manifest()?)?;
-        let retired = DependencyDiscovery::fingerprint(group, first.id()).key()?;
-        let resident = DependencyDiscovery::fingerprint(group, second.id()).key()?;
+        let first = fixture(b"first")?.encode()?;
+        let second = fixture(b"other")?.encode()?;
+        let retired = DependencyDiscovery::fingerprint(
+            group,
+            DependencyDiscovery::manifest_bytes(&first)?.id()?,
+        )
+        .key()?;
+        let resident = DependencyDiscovery::fingerprint(
+            group,
+            DependencyDiscovery::manifest_bytes(&second)?.id()?,
+        )
+        .key()?;
         let catalog = ResultCatalog::open(dir.path(), 11, 4096)?;
         catalog.publish_discovery(group, &first, peer(1))?;
         let one_charge = catalog.stats()?.metadata_bytes;
@@ -1445,14 +1490,14 @@ mod tests {
         let catalog = ResultCatalog::open(dir.path(), 11, one_charge)?;
         assert_eq!(catalog.stats()?.metadata_bytes, one_charge);
         assert!(catalog.lookup(retired)?.is_none());
-        let (key, receipt) = catalog
+        let (key, generation, bytes) = catalog
             .next_discovery(group, &BTreeSet::new(), None)?
             .context("missing resident discovery")?;
         assert_eq!(key, resident);
-        assert_eq!(receipt.result(), second.id());
+        assert_eq!(bytes, second);
         assert!(
             catalog
-                .next_discovery(group, &BTreeSet::new(), Some(receipt.generation))?
+                .next_discovery(group, &BTreeSet::new(), Some(generation))?
                 .is_none()
         );
         Ok(())
