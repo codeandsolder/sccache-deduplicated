@@ -483,6 +483,7 @@ pub(super) struct RetainedRuntimeProof {
 }
 
 struct Capture<'a> {
+    environment: Option<&'a PreparedTree>,
     coordinates: Coordinates<'a>,
     spec: &'a ExecutionSpec,
     private_outputs: &'a BTreeSet<BuildPath>,
@@ -550,9 +551,31 @@ fn retry_capture<T>(attempts: u32, mut capture: impl FnMut() -> Result<T>) -> Re
     capture()
 }
 
+fn immutable_image_directory(tree: &TreeManifest, path: &Path) -> bool {
+    let sealed = [
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib64",
+        "/opt/sccache-rustup",
+    ]
+    .iter()
+    .any(|root| path.starts_with(root))
+        && !path.starts_with("/usr/local");
+    sealed
+        && path.strip_prefix("/").is_ok_and(|relative| {
+            matches!(
+                tree.entries.get(relative.as_os_str().as_bytes()),
+                Some(TreeEntry::Directory(_))
+            )
+        })
+}
+
 impl<'a> Capture<'a> {
     fn new(plan: &'a CompilerPlan) -> Self {
         Self {
+            environment: plan.environment_tree(),
             coordinates: Coordinates(&plan.runtime_coordinates),
             spec: &plan.spec,
             private_outputs: &plan.runtime_private_outputs,
@@ -624,6 +647,15 @@ impl<'a> Capture<'a> {
         }
         let mut names = BTreeSet::new();
         for physical in self.coordinates.candidates(host_path(path)) {
+            if physical == host_path(path)
+                && self
+                    .environment
+                    .is_some_and(|tree| immutable_image_directory(tree.manifest(), &physical))
+            {
+                // All names in this directory belong to the immutable
+                // image and are already present in the baseline.
+                continue;
+            }
             match kernel_managed(&physical) {
                 Ok(true) => continue,
                 Ok(false) => {}
@@ -1005,6 +1037,7 @@ enum RuntimeInputEvidence<'a> {
 }
 
 struct RuntimeProjection<'a> {
+    environment: Option<crate::build_runtime::TreeId>,
     root: TreeMetadata,
     entries: BTreeMap<&'a TreePath, RuntimeInputEvidence<'a>>,
     negative: ContentId,
@@ -1016,6 +1049,10 @@ impl RuntimeProjection<'_> {
     fn identity(&self) -> Result<ContentId> {
         let mut digest = crate::util::CompilerKeyHasher::new();
         digest.delimiter(b"native-observed-runtime-closure-v5");
+        if let Some(environment) = self.environment {
+            digest.delimiter(b"immutable-environment");
+            digest.update(&environment.0);
+        }
         digest.update(self.negative.as_bytes());
         if let Some(layout) = self.mount_layout {
             digest.delimiter(b"observed-mount-layout");
@@ -1049,6 +1086,12 @@ impl RuntimeProjection<'_> {
                 ContentId::of(&codec.encode(&self.live_links)?),
             ),
         ];
+        if let Some(environment) = self.environment {
+            fields.push((
+                "closure/immutable-environment".into(),
+                ContentId(environment.0),
+            ));
+        }
         if let Some(layout) = self.mount_layout {
             fields.push(("closure/mount-layout".into(), layout));
         }
@@ -1179,7 +1222,7 @@ impl ClosureAudit {
 }
 
 fn projected_runtime_evidence<'a>(
-    root: &'a TreeManifest,
+    (root, environment): (&'a TreeManifest, Option<&PreparedTree>),
     inodes: &ObservableInodes,
     [content, metadata, topology]: [&BTreeSet<BuildPath>; 3],
     negative: ContentId,
@@ -1203,15 +1246,20 @@ fn projected_runtime_evidence<'a>(
         .collect::<Result<BTreeSet<_>>>()?;
     let observed_names = metadata.union(&topology).cloned().collect();
     inodes.retain(&mut content, &observed_names);
-    let mut entries = BTreeMap::new();
-    // The receipt records the names visited during path resolution and
-    // all immediate members of enumerated directories. Hash those names,
-    // not every speculative input or every file in the installed environment.
-    // Inode equivalences of observed names have already been expanded.
+    let mut projected = BTreeMap::new();
+    // Only observed names enter the runtime identity. An unchanged entry
+    // of the immutable image is already described by its generation ID.
     for selected in content.union(&observed_names) {
         let Some((path, entry)) = root.entries.get_key_value(selected) else {
             continue;
         };
+        if environment.is_some_and(|tree| match (entry, tree.manifest().entries.get(path)) {
+            (TreeEntry::Directory(_), Some(TreeEntry::Directory(_))) => true,
+            (entry, original) => original == Some(entry),
+        }) {
+            continue;
+        }
+
         let entry = match entry {
             TreeEntry::File {
                 blob,
@@ -1228,11 +1276,12 @@ fn projected_runtime_evidence<'a>(
             }
             _ => RuntimeInputEvidence::Content(entry),
         };
-        entries.insert(path, entry);
+        projected.insert(path, entry);
     }
     Ok(RuntimeProjection {
+        environment: environment.map(PreparedTree::id),
         root: root.root,
-        entries,
+        entries: projected,
         negative,
         live_links,
         mount_layout,
@@ -1463,7 +1512,7 @@ impl ReplayEvidence {
             &capture.used_topology,
         ];
         let projection = projected_runtime_evidence(
-            root,
+            (root, capture.environment),
             &namespace.inodes,
             roles,
             negative,
@@ -1706,6 +1755,67 @@ mod tests {
     }
 
     #[test]
+    fn immutable_environment_generation_replaces_static_entry_projection() -> Result<()> {
+        let metadata = TreeMetadata::COMPILER_DIRECTORY;
+        let key = |installed: &[u8], used: &[u8], unused: &[u8]| -> Result<_> {
+            let path = |name: &str| TreePath::new(name.as_bytes().to_vec());
+            let mut environment = MappedTree::new(metadata);
+            environment.add_bytes(
+                path("usr/lib/tool")?,
+                installed.to_vec(),
+                TreeMetadata::compiler_file(0o644),
+            )?;
+            environment.add_directory(path("usr/local")?)?;
+            environment.add_directory(path("etc")?)?;
+            environment.add_directory(path("opt/project")?)?;
+            let environment = environment.prepare()?;
+            assert!(immutable_image_directory(
+                environment.manifest(),
+                Path::new("/usr/lib")
+            ));
+            for path in ["/usr/local", "/etc", "/opt/project"] {
+                assert!(!immutable_image_directory(
+                    environment.manifest(),
+                    Path::new(path)
+                ));
+            }
+            let mut project = MappedTree::new(metadata);
+            for (name, data) in [("project/used", used), ("project/unused", unused)] {
+                project.add_bytes(
+                    path(name)?,
+                    data.to_vec(),
+                    TreeMetadata::compiler_file(0o644),
+                )?;
+            }
+            let project = project.prepare()?;
+            let recipe =
+                crate::build_runtime::TreeRecipe::union(metadata, [environment.id(), project.id()]);
+            let inputs = [environment.clone(), project];
+            let namespace = crate::build_runtime::PreparedComposition::new(recipe, &inputs)?
+                .finish_namespace()?;
+            let content = BTreeSet::from([BuildPath::new(b"/project/used".to_vec())?]);
+            let empty = BTreeSet::new();
+            projected_runtime_evidence(
+                (namespace.manifest(), Some(&environment)),
+                &ObservableInodes::new(namespace.manifest()),
+                [&content, &empty, &empty],
+                ContentId::of(b"absence"),
+                &[],
+                None,
+            )?
+            .identity()
+        };
+        let original = key(b"system", b"used", b"unused")?;
+        assert_eq!(
+            original,
+            key(b"system", b"used", b"different unused bytes")?
+        );
+        assert_ne!(original, key(b"new system", b"used", b"unused")?);
+        assert_ne!(original, key(b"system", b"new used", b"unused")?);
+        Ok(())
+    }
+
+    #[test]
     fn semantic_runtime_identity_binds_selected_bytes_and_directory_topology() -> Result<()> {
         use crate::build_runtime::{BlobRef, ContentId};
         let entry = |bytes: &[u8]| TreeEntry::File {
@@ -1732,7 +1842,7 @@ mod tests {
         let negative = ContentId::of(b"absence");
         let key = |root: &TreeManifest, negative| {
             projected_runtime_evidence(
-                root,
+                (root, None),
                 &ObservableInodes::new(root),
                 [&content, &metadata, &topology],
                 negative,
@@ -1769,7 +1879,7 @@ mod tests {
         assert_ne!(
             before,
             projected_runtime_evidence(
-                &root,
+                (&root, None),
                 &ObservableInodes::new(&root),
                 [&content, &metadata, &enumerated],
                 negative,
@@ -1820,7 +1930,7 @@ mod tests {
                        layout|
          -> Result<_> {
             let projection = projected_runtime_evidence(
-                root,
+                (root, None),
                 &ObservableInodes::new(root),
                 [&selected, &metadata, &topology],
                 absence_identity(absent)?,
@@ -1909,7 +2019,7 @@ mod tests {
         let empty = BTreeSet::new();
         let fields = |root: &TreeManifest| -> Result<_> {
             let projection = projected_runtime_evidence(
-                root,
+                (root, None),
                 &ObservableInodes::new(root),
                 [&empty, &metadata, &empty],
                 absence_identity(&absent)?,
