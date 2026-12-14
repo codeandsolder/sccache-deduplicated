@@ -429,14 +429,6 @@ fn project_directory(args: &RustBuildArgs, cwd: &Path) -> Result<PathBuf> {
 }
 
 fn execute(mut args: RustBuildArgs, purpose: Purpose, handoff: Option<PathBuf>) -> Result<i32> {
-    if purpose == Purpose::ProjectDirectory {
-        use std::os::unix::ffi::OsStrExt as _;
-        let directory = project_directory(&args, &std::env::current_dir()?)?;
-        let mut output = io::stdout().lock();
-        output.write_all(directory.as_os_str().as_bytes())?;
-        output.write_all(b"\n")?;
-        return Ok(0);
-    }
     let timeout_config = Config::load()?;
     crate::config::configure_timeouts(timeout_config.timeouts.as_ref())?;
     if purpose == Purpose::RuntimePackages && args.plan_options().is_err() {
@@ -983,6 +975,14 @@ fn parse(mut args: Vec<OsString>, purpose: Purpose, handoff: Option<PathBuf>) ->
     // Cargo accepts options both before and after the command. Clap handles
     // these identically; toolchain insertion must precede application args.
     match RustBuildArgs::try_parse_from(args) {
+        Ok(args) if purpose == Purpose::ProjectDirectory => {
+            use std::os::unix::ffi::OsStrExt as _;
+            let directory = project_directory(&args, &std::env::current_dir()?)?;
+            let mut output = io::stdout().lock();
+            output.write_all(directory.as_os_str().as_bytes())?;
+            output.write_all(b"\n")?;
+            Ok(0)
+        }
         Ok(args) => execute(args, purpose, handoff),
         Err(error)
             if purpose == Purpose::RuntimePackages
