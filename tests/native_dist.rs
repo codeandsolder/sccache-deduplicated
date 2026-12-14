@@ -7536,6 +7536,161 @@ fn verify_gcc_header_unit_program(
     Ok(())
 }
 
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC C++20 modules and native distributed test fleet"]
+fn native_gcc_compound_module_actions() -> Result<()> {
+    direct_compiler_stages_with_inputs(
+        FixtureInputs::DiscoveredOnDemand,
+        &[
+            (
+                "GCC compound generated module closure",
+                verify_gcc_compound_module_actions,
+            ),
+            (
+                "GCC compound prior module state",
+                verify_gcc_compound_module_replacement,
+            ),
+        ],
+    )
+}
+
+fn gcc_module_command(
+    fixture: &DirectCompilerFixture<'_>,
+    root: &Path,
+    arguments: &[&str],
+    refresh: bool,
+) -> Result<std::process::Output> {
+    let args = ["-std=c++20", "-fmodules-ts", "-O2"]
+        .into_iter()
+        .chain(arguments.iter().copied())
+        .collect::<Vec<_>>();
+    fixture.run_configured(Path::new("/usr/bin/g++"), &args, None, |command| {
+        command.current_dir(root);
+        if refresh {
+            command.env("SCCACHE_RECACHE", "1");
+        }
+    })
+}
+
+fn verify_gcc_compound_module_actions(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let root = fixture.cwd.join("compound-forward");
+    fs::create_dir_all(&root)?;
+    let base = root.join("base.cpp");
+    fs::write(
+        &base,
+        "export module base;\nexport constexpr int basevalue(){return 42;}\n",
+    )?;
+    fs::write(
+        root.join("facade.cpp"),
+        "export module facade;\nimport base;\nexport constexpr int value(){return basevalue();}\n",
+    )?;
+    fs::write(
+        root.join("main.cpp"),
+        "import facade;\nint main(){return value();}\n",
+    )?;
+    gcc_module_command(fixture, &root, &["-c", "base.cpp"], false)?;
+    let args = ["-c", "-MD", "facade.cpp", "main.cpp"];
+    let result = gcc_module_command(fixture, &root, &args, false)?;
+    let (key, source) = action_report(&result)?;
+    assert_eq!(source, "worker");
+    let outputs = [
+        "gcm.cache/facade.gcm",
+        "facade.o",
+        "main.o",
+        "facade.d",
+        "main.d",
+    ];
+    let artifacts = outputs
+        .iter()
+        .map(|name| fs::read(root.join(name)))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    for refresh in [false, true] {
+        fixture.verify_action(
+            &gcc_module_command(fixture, &root, &args, refresh)?,
+            (&key, if refresh { "worker" } else { "hit" }),
+        )?;
+        for (name, bytes) in outputs.iter().zip(&artifacts) {
+            assert_eq!(fs::read(root.join(name))?, *bytes, "{name}");
+        }
+    }
+    let link = ["base.o", "facade.o", "main.o", "-o", "program"];
+    gcc_module_command(fixture, &root, &link, false)?;
+    assert_eq!(
+        Command::new(root.join("program")).status()?.code(),
+        Some(42)
+    );
+    fs::write(
+        &base,
+        "export module base;\nexport constexpr int basevalue(){return 43;}\n",
+    )?;
+    gcc_module_command(fixture, &root, &["-c", "base.cpp"], false)?;
+    assert_ne!(
+        action_report(&gcc_module_command(fixture, &root, &args, false)?)?.0,
+        key
+    );
+    gcc_module_command(fixture, &root, &link, false)?;
+    assert_eq!(
+        Command::new(root.join("program")).status()?.code(),
+        Some(43)
+    );
+    // A driver-owned object/CMI chain can also end in its own linker stage.
+    gcc_module_command(
+        fixture,
+        &root,
+        &["base.cpp", "facade.cpp", "main.cpp", "-o", "whole"],
+        false,
+    )?;
+    assert_eq!(Command::new(root.join("whole")).status()?.code(), Some(43));
+    Ok(())
+}
+
+fn verify_gcc_compound_module_replacement(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let root = fixture.cwd.join("compound-replacement");
+    fs::create_dir_all(&root)?;
+    let module = root.join("previous.cpp");
+    fs::write(
+        &module,
+        "export module previous;\nexport constexpr int value(){return 11;}\n",
+    )?;
+    gcc_module_command(fixture, &root, &["-c", "previous.cpp"], false)?;
+    fs::write(
+        &module,
+        "export module previous;\nexport constexpr int value(){return 22;}\n",
+    )?;
+    fs::write(
+        root.join("main.cpp"),
+        "import previous;\nstatic_assert(value()==11);\nint main(){return value();}\n",
+    )?;
+    let args = [
+        "-std=c++20",
+        "-fmodules-ts",
+        "-O2",
+        "-c",
+        "main.cpp",
+        "previous.cpp",
+    ];
+    let first = fixture.run_configured(Path::new("/usr/bin/g++"), &args, None, |command| {
+        command.current_dir(&root);
+    })?;
+    assert_eq!(action_report(&first)?.1, "worker");
+    gcc_module_command(
+        fixture,
+        &root,
+        &["previous.o", "main.o", "-o", "program"],
+        false,
+    )?;
+    assert_eq!(
+        Command::new(root.join("program")).status()?.code(),
+        Some(11)
+    );
+    let failure = fixture.run_raw(Path::new("/usr/bin/g++"), &args, None, |command| {
+        command.current_dir(&root);
+    })?;
+    assert!(!failure.status.success());
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("static assertion"));
+    Ok(())
+}
+
 struct GccModuleChain {
     custom_mapper: bool,
     structured: bool,

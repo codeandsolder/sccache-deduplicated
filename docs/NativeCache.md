@@ -948,6 +948,15 @@ preprocessing and module dependency graph. The caller
 does not create directories during discovery or result verification.
 Publication creates missing parents only after all selected bytes have
 been verified, without replacing the repository or unrelated modules.
+For multiple module-enabled frontends in one driver, the module dependency
+scan selects CMI destinations without requiring a previous frontend's CMI
+to exist on the caller. The complete original driver executes remotely in
+its exact coordinates, and the ordered runtime receipt establishes actual
+AST reads, including earlier outputs created within the action. Generated
+file destinations hide stale caller outputs during mutation planning, but
+an actual observation of a not-yet-produced file exposes its prior caller
+state as a dependency. The previous bytes are supplied only for such
+observations, not for incidental unlink/rename preconditions.
 
 GCC driver links include the selected LTO wrapper and its deferred LTRANS
 compiler and assembler runtime when the linker can claim IR inputs, including
