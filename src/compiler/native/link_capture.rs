@@ -1,21 +1,24 @@
 //! Link invocation and response representation used by the direct driver planner.
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::{OsStr, OsString},
-    os::unix::ffi::{OsStrExt, OsStringExt},
+    ffi::OsString,
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
-use anyhow::{Context, Result, ensure};
+#[cfg(test)]
+use crate::build_runtime::{runtime_receipt::namespace::NamespaceLookup, wire::LinkProbeOutcome};
+#[cfg(test)]
+use anyhow::Context;
+use anyhow::{Result, ensure};
+#[cfg(test)]
+use std::{ffi::OsStr, os::unix::ffi::OsStringExt};
 
 use crate::build_runtime::{
     BuildPath, PreparedTree, TreeManifest,
-    runtime_receipt::{
-        ObservedPath,
-        namespace::{ManifestNamespace, NamespaceLookup},
-    },
-    wire::{LinkProbe, LinkProbeKind, LinkProbeOutcome},
+    runtime_receipt::{ObservedPath, namespace::ManifestNamespace},
+    wire::{LinkProbe, LinkProbeKind},
 };
 
 #[derive(Clone)]

@@ -901,7 +901,6 @@ impl DriverProbe {
         plan.configure_delivery(stdin, false)?;
         let (result, key) = self.pool.block_on(Arc::clone(&self.client).execute(
             plan,
-            Arc::clone(&native.observed),
             self.mode,
             BTreeSet::new(),
             &self.pool,
