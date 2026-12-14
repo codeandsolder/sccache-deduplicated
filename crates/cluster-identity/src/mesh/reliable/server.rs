@@ -524,7 +524,7 @@ async fn execute(
     let Some(policy) = service.reliable else {
         return ExchangeReply::Rejected("method is not a reliable RPC".into());
     };
-    match (service.handler)(peer, body).await {
+    match (service.handler)(peer, None, body).await {
         Ok(PreparedReply { body, rollback }) if body.len() <= policy.max_reply => {
             ownership.prepare(rollback);
             ExchangeReply::Complete(body)
