@@ -884,21 +884,20 @@ fn unescape_dep_env(s: &str) -> String {
     out
 }
 
-/// Add driver bookkeeping to caller dep-info without conflating it with
-/// observations of the Rust program's environment.
-fn append_driver_dep_info(
+/// Add separately declared environment dependencies to caller dep-info.
+fn append_environment_dep_info(
     text: &mut String,
     source: &EnvDependencies,
-    driver: &EnvDependencies,
+    additional: &EnvDependencies,
 ) -> Result<()> {
-    for (name, value) in driver {
+    for (name, value) in additional {
         if source.iter().any(|(key, _)| key == name) {
             continue;
         }
         let escape = |value: &OsStr| -> Result<String> {
             Ok(value
                 .to_str()
-                .context("non-UTF8 Clippy dependency")?
+                .context("non-UTF8 environment dependency")?
                 .replace('\\', "\\\\")
                 .replace('\n', "\\n")
                 .replace('\r', "\\r"))
@@ -1192,9 +1191,14 @@ fn cargo_manifest_input(env_vars: &[(OsString, OsString)], cwd: &Path) -> Option
     manifest.is_file().then_some(manifest)
 }
 
-/// Optional precise declarations for proc macros or other compiler extensions
-/// which cannot yet report a file using rustc's tracked-path API.
-fn cargo_manifest_declared_inputs(manifest: &Path) -> Result<Vec<PathBuf>> {
+#[derive(Default)]
+struct DeclaredRustInputs {
+    files: Vec<PathBuf>,
+    environment: BTreeSet<OsString>,
+}
+
+/// Explicit inputs consumed by compiler extensions through untracked APIs.
+fn cargo_manifest_declared_inputs(manifest: &Path) -> Result<DeclaredRustInputs> {
     let text = fs::read_to_string(manifest)?;
     let document: toml::Value = toml::from_str(&text).with_context(|| {
         format!(
@@ -1202,42 +1206,75 @@ fn cargo_manifest_declared_inputs(manifest: &Path) -> Result<Vec<PathBuf>> {
             manifest.display()
         )
     })?;
-    let Some(inputs) = document
+    let Some(metadata) = document
         .get("package")
         .and_then(|package| package.get("metadata"))
         .and_then(|metadata| metadata.get("sccache"))
-        .and_then(|metadata| metadata.get("inputs"))
     else {
-        return Ok(Vec::new());
+        return Ok(DeclaredRustInputs::default());
     };
     let directory = manifest.parent().context("Cargo manifest has no parent")?;
-    let mut files = Vec::new();
-    for input in inputs
-        .as_array()
-        .context("package.metadata.sccache.inputs must be an array of file paths")?
-    {
-        let path = Path::new(
-            input
-                .as_str()
-                .context("sccache input must be a file path string")?,
-        );
-        anyhow::ensure!(
-            !path.as_os_str().is_empty() && path.is_relative(),
-            "sccache input must be relative to the manifest"
-        );
-        let file = directory.join(path);
-        anyhow::ensure!(
-            fs::metadata(&file)
-                .with_context(|| format!("declared compiler input {}", file.display()))?
-                .is_file(),
-            "declared sccache input must be a regular file: {}",
-            file.display()
-        );
-        files.push(file);
+    let mut result = DeclaredRustInputs::default();
+    if let Some(inputs) = metadata.get("inputs") {
+        for input in inputs
+            .as_array()
+            .context("package.metadata.sccache.inputs must be an array of file paths")?
+        {
+            let path = Path::new(
+                input
+                    .as_str()
+                    .context("sccache input must be a file path string")?,
+            );
+            anyhow::ensure!(
+                !path.as_os_str().is_empty() && path.is_relative(),
+                "sccache input must be relative to the manifest"
+            );
+            let file = directory.join(path);
+            anyhow::ensure!(
+                fs::metadata(&file)
+                    .with_context(|| format!("declared compiler input {}", file.display()))?
+                    .is_file(),
+                "declared sccache input must be a regular file: {}",
+                file.display()
+            );
+            result.files.push(file);
+        }
+        result.files.sort();
+        result.files.dedup();
     }
-    files.sort();
-    files.dedup();
-    Ok(files)
+    if let Some(environment) = metadata.get("environment") {
+        for name in environment
+            .as_array()
+            .context("package.metadata.sccache.environment must be an array of variable names")?
+        {
+            let name = name
+                .as_str()
+                .context("sccache environment input must be a string")?;
+            anyhow::ensure!(
+                !name.is_empty() && !name.contains(['=', '\0']),
+                "invalid declared compiler environment name"
+            );
+            result.environment.insert(name.into());
+        }
+    }
+    Ok(result)
+}
+
+fn manifest_environment_dependencies(
+    names: &BTreeSet<OsString>,
+    env: &[(OsString, OsString)],
+) -> EnvDependencies {
+    names
+        .iter()
+        .map(|name| {
+            let value = env
+                .iter()
+                .rev()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.clone());
+            (name.clone(), value)
+        })
+        .collect()
 }
 
 /// Environment needed by the compiler or ordinary Cargo procedural macros.
@@ -1294,36 +1331,6 @@ fn merge_declared_rust_environment(
             dependencies.push((name, value));
         }
     }
-}
-
-/// Arbitrary code loaded into rustc can inspect any process environment value
-/// or absence, not only the `env!` and `option_env!` records reported by rustc. An
-/// unplanned invocation must not probe under one environment and execute
-/// under another. Keep the whole compiler-visible environment, including
-/// the absence of variables that the ordinary compiler policy synthesizes.
-fn opaque_environment_dependencies(env: &[(OsString, OsString)]) -> EnvDependencies {
-    let mut dependencies = env
-        .iter()
-        .cloned()
-        .map(|(name, value)| (name, Some(value)))
-        .collect::<BTreeMap<_, _>>();
-    for name in [
-        "LANG",
-        "LC_ALL",
-        "TZ",
-        "HOME",
-        "TMPDIR",
-        "LLVM_PROFILE_FILE",
-        "SOURCE_DATE_EPOCH",
-        "PATH",
-        "LD_LIBRARY_PATH",
-        "RUST_TARGET_PATH",
-        "CARGO_BUILD_BUILD_DIR",
-        "RUSTC_COLOR",
-    ] {
-        dependencies.entry(name.into()).or_insert(None);
-    }
-    dependencies.into_iter().collect()
 }
 
 fn effective_environment(
@@ -4579,11 +4586,12 @@ where
             .unwrap_or_default();
         // Find all the source files and hash them.
         let cargo_manifest = cargo_manifest_input(&env_vars, &cwd);
-        let mut declared_inputs = cargo_manifest
+        let declarations = cargo_manifest
             .as_deref()
             .map(cargo_manifest_declared_inputs)
             .transpose()?
             .unwrap_or_default();
+        let mut declared_inputs = declarations.files;
         if let Some(path) =
             effective_arguments
                 .iter()
@@ -4647,7 +4655,11 @@ where
             });
         let source_hashes_pool = pool.clone();
         let source_files_and_hashes_and_env_deps = async {
-            let declared_environment = declared_rust_environment(&env_vars);
+            let mut declared_environment = declared_rust_environment(&env_vars);
+            declared_environment.extend(manifest_environment_dependencies(
+                &declarations.environment,
+                &env_vars,
+            ));
             let mut observed = declared_environment
                 .iter()
                 .map(|(name, _)| name.clone())
@@ -4723,9 +4735,11 @@ where
                     .filter(|path| path.is_dir())
                     .cloned(),
             );
+            append_environment_dep_info(&mut dep_info_text, &env_deps, &declared_environment)?;
+            merge_declared_rust_environment(&mut env_deps, &mut observed, declared_environment);
             if let Some(invocation) = source_clippy {
                 let driver = invocation.driver_dependencies(&env_vars);
-                append_driver_dep_info(&mut dep_info_text, &env_deps, &driver)?;
+                append_environment_dep_info(&mut dep_info_text, &env_deps, &driver)?;
                 // Without a qualified policy snapshot the configuration path
                 // itself still participates in the execution identity.
                 let unqualified = driver
@@ -4734,14 +4748,6 @@ where
                     .collect();
                 merge_declared_rust_environment(&mut env_deps, &mut observed, unqualified);
             }
-            if native_discovery && opaque {
-                merge_declared_rust_environment(
-                    &mut env_deps,
-                    &mut observed,
-                    opaque_environment_dependencies(&env_vars),
-                );
-            }
-            merge_declared_rust_environment(&mut env_deps, &mut observed, declared_environment);
             #[cfg(feature = "dist-client")]
             let binary_inputs = if precise_dependencies {
                 rust_selected_binary_inputs(
@@ -4767,7 +4773,10 @@ where
                 source_files.extend(policy.files.iter().cloned());
             }
             if let Some(manifest) = cargo_manifest.as_ref()
-                && (opaque || !native_discovery || !declared_inputs.is_empty())
+                && (opaque
+                    || !native_discovery
+                    || !declared_inputs.is_empty()
+                    || !declarations.environment.is_empty())
             {
                 source_files.push(manifest.clone());
             }
@@ -5148,7 +5157,6 @@ where
             }
             // Bind literal source coordinates before dispatch. Compiler-owned
             // extern operands retain their independently declared relocation.
-            // Opaque extensions also observe the process working directory.
             let literal = absolute_prerequisites
                 .iter()
                 .filter(|path| {
@@ -5161,8 +5169,7 @@ where
                                 })
                         })
                 })
-                .map(PathBuf::as_path)
-                .chain(opaque.then_some(cwd.as_path()));
+                .map(PathBuf::as_path);
             let compatible = paths.preserve_literal_namespaces(literal);
             if !compatible {
                 canonical_paths = None;
@@ -6539,7 +6546,7 @@ inputs = ["wayland.xml"]
     let mut path_transformer = dist::PathTransformer::new();
     path_transformer.add_root_mapping(tempdir.path().to_owned(), "/cargo");
 
-    let mut inputs = cargo_manifest_declared_inputs(&manifest)?;
+    let mut inputs = cargo_manifest_declared_inputs(&manifest)?.files;
     inputs.extend([lib_rs.clone(), manifest.clone()]);
     assert!(inputs.contains(&lib_rs));
     assert!(inputs.contains(&manifest));
@@ -10305,17 +10312,36 @@ c:/foo/bar.rs:
                 .iter()
                 .any(|(name, _)| name == "SCCACHE_PROBE_LINK")
         );
+        let manifest = root.join("Cargo.toml");
+        fs::write(
+            &manifest,
+            "[package.metadata.sccache]\nenvironment = ['SCCACHE_PROBE_LINK']\n",
+        )?;
+        let declarations = cargo_manifest_declared_inputs(&manifest)?;
         let mut dependencies = single.env_deps;
         let mut observed = dependencies.iter().map(|(name, _)| name.clone()).collect();
         merge_declared_rust_environment(
             &mut dependencies,
             &mut observed,
-            opaque_environment_dependencies(&env),
+            manifest_environment_dependencies(&declarations.environment, &env),
         );
         let execution = compiler_execution_environment(&env, &observed, "main", false);
-        assert_eq!(execution, effective_environment(env.clone()));
-        let mut changed = env;
+        assert!(execution.contains(&("SCCACHE_PROBE_LINK".into(), "original".into())));
+        let mut changed = env.clone();
+        changed.push(("UNRELATED_ORCHESTRATION".into(), "another session".into()));
+        assert_eq!(
+            execution,
+            compiler_execution_environment(&changed, &observed, "main", false)
+        );
+        assert_eq!(
+            manifest_environment_dependencies(&declarations.environment, &env),
+            manifest_environment_dependencies(&declarations.environment, &changed)
+        );
         changed.retain(|(name, _)| name != "SCCACHE_PROBE_LINK");
+        assert_eq!(
+            manifest_environment_dependencies(&declarations.environment, &changed),
+            [("SCCACHE_PROBE_LINK".into(), None)]
+        );
         let (_, changed_libraries, _) = inspect(&changed)?;
         assert_eq!(archives(changed_libraries)[0].name, "normalized");
         Ok(())
@@ -12485,12 +12511,12 @@ version='2.0.0'
             "[package]\nname='foo'\nversion='1.0.0'\n[package.metadata.sccache]\ninputs=['selected.xml']\n",
         )?;
         assert_eq!(
-            cargo_manifest_declared_inputs(&manifest)?,
+            cargo_manifest_declared_inputs(&manifest)?.files,
             vec![root.join("selected.xml")]
         );
         fs::write(&manifest, "[package]\nname='foo'\nversion='1.0.0'\n")?;
         assert_eq!(
-            cargo_manifest_declared_inputs(&manifest)?,
+            cargo_manifest_declared_inputs(&manifest)?.files,
             [] as [std::path::PathBuf; 0]
         );
         fs::write(
