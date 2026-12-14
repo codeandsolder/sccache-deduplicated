@@ -1189,6 +1189,7 @@ pub(super) struct LinkClosure {
     /// contracts must be packaged from those exact bytes.
     pub snapshots: BTreeMap<PathBuf, Vec<u8>>,
     pub information_exit: bool,
+    pub incomplete: bool,
     pub paths: LinkPaths,
     // Order and selection matter even when the set of accessed files is
     // unchanged. Keep successful transitive lookup observations for
@@ -1265,7 +1266,11 @@ impl LinkClosure {
             InputPresence::Physical => {
                 self.files.insert(path.to_owned());
             }
-            InputPresence::Missing => ensure!(!required, "missing linker input {}", path.display()),
+            InputPresence::Missing => {
+                ensure!(!required, "missing linker input {}", path.display());
+                self.incomplete = true;
+            }
+
             InputPresence::Generated | InputPresence::Shadowed => {}
         }
         Ok(presence)
@@ -1399,6 +1404,7 @@ impl LinkClosure {
             && self.executable == other.executable
             && self.snapshots == other.snapshots
             && self.information_exit == other.information_exit
+            && self.incomplete == other.incomplete
             && self.needed == other.needed
     }
 
@@ -1792,7 +1798,7 @@ impl Resolver<'_> {
         Ok(InputPresence::observe(path, self.file_state, self.physical)?.exists())
     }
 
-    fn find(&self, path: &Path, script: Option<&Path>) -> Result<Option<PathBuf>> {
+    fn find(&mut self, path: &Path, script: Option<&Path>) -> Result<Option<PathBuf>> {
         if path.is_absolute() {
             if let (Some(script), Some(root)) = (script, &self.sysroot)
                 && script.starts_with(root)
@@ -1814,12 +1820,13 @@ impl Resolver<'_> {
             }
         }
         if self.configuration.missing == MissingInputPolicy::Observed {
+            self.closure.incomplete = true;
             return Ok(None);
         }
         bail!("linker input {} not found", path.display())
     }
 
-    fn find_bfd_script(&self, path: &Path) -> Result<Option<PathBuf>> {
+    fn find_bfd_script(&mut self, path: &Path) -> Result<Option<PathBuf>> {
         // Command scripts use literal lookup before library search, unlike
         // absolute INPUT paths in a sysrooted script. BFD concatenates
         // search directories even when the requested name starts with /.
@@ -1843,6 +1850,7 @@ impl Resolver<'_> {
             }
         }
         if self.configuration.missing == MissingInputPolicy::Observed {
+            self.closure.incomplete = true;
             return Ok(None);
         }
         bail!("linker script {} not found", path.display())
@@ -1947,7 +1955,7 @@ impl Resolver<'_> {
     }
 
     fn resolve_visit(
-        &self,
+        &mut self,
         path: PathBuf,
         script: Option<&Path>,
         mode: LibraryMode,
@@ -2024,6 +2032,7 @@ impl Resolver<'_> {
             }
         }
         if self.configuration.missing == MissingInputPolicy::Observed {
+            self.closure.incomplete = true;
             return Ok(());
         }
         bail!(

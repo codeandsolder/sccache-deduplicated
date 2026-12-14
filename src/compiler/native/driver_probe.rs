@@ -50,15 +50,6 @@ struct QueryShape {
     caller_query: bool,
 }
 
-fn searches_caller(flag: &[u8]) -> bool {
-    flag.starts_with(b"-print-prog-name")
-        || flag.starts_with(b"-print-file-name")
-        || matches!(
-            flag,
-            b"-print-search-dirs" | b"-print-libgcc-file-name" | b"-print-runtime-dir"
-        )
-}
-
 #[expect(
     clippy::too_many_lines,
     reason = "one traversal of the parsed driver grammar determines operands and effects"
@@ -86,9 +77,27 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
     let mut produces_output = false;
     let mut output_count = 0;
     let mut global_safe = true;
-    for arg in ArgsIter::new(args.iter().cloned(), (gcc::ARGS, clang::ARGS)).with_double_dashes() {
-        let arg = arg.ok()?;
+    let parsed = ArgsIter::new(args.iter().cloned(), (gcc::ARGS, clang::ARGS))
+        .with_double_dashes()
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    let option = |arg: &Argument<ArgData>| {
+        (!matches!(arg, Argument::Raw(_)))
+            .then(|| c::driver_query_option(kind, arg.flag_or_raw().as_encoded_bytes()))
+            .flatten()
+    };
+    let ignores_output = driver_query
+        && parsed
+            .iter()
+            .filter_map(option)
+            .any(c::DriverQueryOption::ignores_output);
+    for arg in parsed {
         let flag = arg.flag_or_raw().as_encoded_bytes();
+        let query = option(&arg);
+        if query.is_some_and(c::DriverQueryOption::caller_dependent) {
+            shape.caller_query = true;
+            shape.compiler_fact = false;
+        }
         match &arg {
             Argument::Raw(path) if path == "-" => shape.stdin = true,
             Argument::Raw(path) if path == "/dev/null" => {}
@@ -99,24 +108,13 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
             shape.native_cpu = true;
         }
         match flag {
-            b"-fsyntax-only" => {
+            b"-fsyntax-only" if !matches!(&arg, Argument::Raw(_)) => {
                 shape.syntax_check = true;
             }
             b"-E" | b"-M" | b"-MM" => preprocess = true,
-            b"-###" => {
-                dry_run = true;
-                shape.caller_query = true;
-                shape.compiler_fact = false;
-            }
-            b"-dumpmachine" | b"-dumpversion" | b"-dumpfullversion" => scalar = true,
+            _ if query == Some(c::DriverQueryOption::DryRun) => dry_run = true,
+            _ if query == Some(c::DriverQueryOption::Scalar) => scalar = true,
             b"--version" if kind == CCompilerKind::Gcc => scalar = true,
-            // Search results are facts about the caller's installation and
-            // search paths. Other built-in driver queries use the normalized
-            // managed environment and can be shared across clients.
-            value if searches_caller(value) => {
-                shape.caller_query = true;
-                shape.compiler_fact = false;
-            }
             _ => {}
         }
         scalar_only &= matches!(
@@ -180,6 +178,7 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
         // memoized against the caller's observed environment, not treated
         // as a fact of the installed compiler alone.
         global_safe &= simple_arg
+            || query.is_some_and(|query| !query.caller_dependent())
             || matches!(
                 flag,
                 b"-E"
@@ -202,7 +201,6 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
                     | b"-Q"
             )
             || flag.starts_with(b"--help=")
-            || (flag.starts_with(b"-print-") && !searches_caller(flag))
             || flag.starts_with(b"--target=");
         match arg.get_data() {
             Some(ArgData::StdinInput) => shape.stdin = true,
@@ -212,9 +210,9 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
             }
             Some(ArgData::Output(path))
                 if path == Path::new("/dev/null") || path == Path::new("-") => {}
-            // Dry runs do not create the requested output; all other file
-            // producers keep the existing artifact-aware compiler route.
-            Some(ArgData::Output(_)) if args.iter().any(|arg| arg == "-###") => {}
+            // Terminal print and dump queries, like dry runs, do not
+            // create a requested output. A preprocessing action may do so.
+            Some(ArgData::Output(_)) if ignores_output => {}
             Some(ArgData::TooHardFlag)
                 if matches!(flag, b"-fsyntax-only" | b"-E" | b"-M" | b"-MM" | b"-P") => {}
             Some(
@@ -270,6 +268,9 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
     }
     if driver_query {
         shape.syntax_check = false;
+        if ignores_output && !dry_run {
+            shape.stdin = false;
+        }
     } else {
         // A query must actually be an information-only invocation. Real
         // code generation always uses the compiler's semantic/action plan:
@@ -366,13 +367,15 @@ pub fn driver_fact_environment(
             Some(crate::build_runtime::CompilerDriver::Clang { .. }) => Some(CCompilerKind::Clang),
             _ => None,
         };
-        if let Some(shape) = kind.and_then(|kind| query_shape(kind, args))
+        if let Some(kind) = kind
+            && let Some(shape) = query_shape(kind, args)
             && shape.closed
             && !shape.syntax_check
             && (shape.compiler_fact || args.iter().any(|arg| arg == "-###"))
-            && !args
-                .iter()
-                .any(|arg| searches_caller(arg.as_encoded_bytes()))
+            && !args.iter().any(|arg| {
+                c::driver_query_option(kind, arg.as_encoded_bytes())
+                    == Some(c::DriverQueryOption::Search)
+            })
             && !normalized
                 .iter()
                 .any(|(name, value)| caller_override(name, value))
@@ -493,9 +496,9 @@ impl NativeCompilerClient {
                     | b"-qversion"
                     | b"--version"
                     | b"--help"
-            ) || [b"-dump".as_slice(), b"-print-", b"--help="]
-                .iter()
-                .any(|prefix| flag.starts_with(prefix))
+            ) || [CCompilerKind::Gcc, CCompilerKind::Clang]
+                .into_iter()
+                .any(|kind| c::driver_query_option(kind, flag).is_some())
         }) {
             return Ok(None);
         }
@@ -999,6 +1002,47 @@ fn driver_facts_and_caller_queries_have_distinct_scopes() {
     let args = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<_>>();
     let shape = |values: &[&str]| query_shape(CCompilerKind::Gcc, &args(values));
     assert!(shape(&["-dumpmachine"]).unwrap().scalar);
+    for flag in [
+        "-print-search-dirs",
+        "--print-search-dirs",
+        "-print-sysroot",
+        "--print-sysroot",
+        "--print-file-name=libgcc.a",
+        "-print-prog-name=ld",
+    ] {
+        let query = shape(&[flag]).unwrap();
+        assert!(query.caller_query && !query.compiler_fact, "{flag}");
+        let query = shape(&["-c", "probe.c", "-o", "ignored.o", flag]).unwrap();
+        assert!(query.caller_query && !query.syntax_check, "{flag}");
+    }
+    for flag in [
+        "-dumpspecs",
+        "--target-help",
+        "-help",
+        "-fhelp",
+        "-fversion",
+    ] {
+        let query = shape(&[flag]).unwrap();
+        assert!(query.compiler_fact && !query.syntax_check, "{flag}");
+    }
+    assert!(shape(&["-dumpspecs", "-o", "ignored.o", "probe.c"]).is_some());
+    assert!(
+        !shape(&["-c", "-x", "c", "-", "--print-search-dirs"])
+            .unwrap()
+            .stdin
+    );
+    assert!(shape(&["-c", "probe.c", "-o", "--print-search-dirs"]).is_none());
+    assert!(shape(&["-c", "--", "--print-search-dirs"]).is_none());
+    assert!(shape(&["-c", "probe.c", "--output", "--print-search-dirs"]).is_none());
+    assert!(shape(&["-c", "probe.c", "-print-ivar-layout", "-o", "a.o"]).is_none());
+    assert!(
+        shape(&["--print-file-name", "libgcc.a"])
+            .unwrap()
+            .caller_query
+    );
+
+    assert!(shape(&["-c", "probe.c", "-dumpbase", "a", "-o", "a.o"]).is_none());
+
     assert!(shape(&["-Q", "--help=target"]).unwrap().compiler_fact);
     assert!(shape(&["-E", "-P", "-x", "c", "/dev/null"]).unwrap().closed);
     assert!(shape(&["-dumpversion", "-m32"]).unwrap().compiler_fact);
@@ -1023,6 +1067,7 @@ fn driver_facts_and_caller_queries_have_distinct_scopes() {
         .is_none()
     );
     assert!(shape(&["-c", "real.c", "-o", "a.o"]).is_none());
+    assert!(shape(&["-c", "-o", "/dev/null", "--", "-fsyntax-only"]).is_none());
     assert!(shape(&["-fsyntax-only", "-I", "headers", "feature.c"]).is_some());
     assert!(shape(&["-c", "feature.c", "-o", "/dev/null"]).is_none());
     assert!(shape(&["-c", "-x", "c", "-", "-o", "feature.o"]).is_none());

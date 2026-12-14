@@ -229,7 +229,7 @@ impl SourceProbe {
         cwd: &Path,
         environment: &BTreeMap<OsString, OsString>,
         generated: &BTreeSet<PathBuf>,
-    ) -> Result<(SourceObservation, DiscoveryPaths)> {
+    ) -> Result<(Option<SourceObservation>, DiscoveryPaths)> {
         let private = tempfile::Builder::new()
             .prefix("sccache-compound-source-")
             .tempdir()?;
@@ -250,40 +250,39 @@ impl SourceProbe {
                 None,
                 DiscoveryMode::NormalizeAndObserve,
             )?;
-            ensure!(
-                output.status.success(),
-                "compound source preprocessing failed"
-            );
-            ensure!(
-                memchr::memmem::find(&output.stdout, b"#pragma GCC pch_preprocess").is_none()
-                    && !assembly_observes_coordinates(Language::C, &output.stdout),
-                "compound frontend uses opaque source coordinates"
-            );
-            let markers = ExecutionProjection::source_names(&output.stdout);
-            ensure!(
-                !markers.is_empty(),
-                "compound preprocessing omitted source locations"
-            );
-            names.extend(markers);
-            parents =
-                parents.max(PreprocessedAnalysis::new(&output.stdout, None, true).relative_parents);
             paths.files.extend(observed.files);
             paths.opened_files.extend(observed.opened_files);
             paths.directories.extend(observed.directories);
             paths.executed_files.extend(observed.executed_files);
             paths.interpreter_files.extend(observed.interpreter_files);
+            // A synthetic preprocessing failure or an unprojectable stream
+            // is not the result of the original driver command. Preserve
+            // its actual input observations and let runtime discovery finish
+            // the closure, without running a second synthetic command.
+            let markers = ExecutionProjection::source_names(&output.stdout);
+            if !output.status.success()
+                || memchr::memmem::find(&output.stdout, b"#pragma GCC pch_preprocess").is_some()
+                || assembly_observes_coordinates(Language::C, &output.stdout)
+                || markers.is_empty()
+            {
+                paths.exclude_scratch(private.path());
+                return Ok((None, paths));
+            }
+            names.extend(markers);
+            parents =
+                parents.max(PreprocessedAnalysis::new(&output.stdout, None, true).relative_parents);
             preprocessed.push(output.stdout);
         }
         paths.exclude_scratch(private.path());
         let raw_inputs = self.raw_inputs.intersection(&names).cloned().collect();
         Ok((
-            SourceObservation {
+            Some(SourceObservation {
                 kind: self.kind,
                 preprocessed,
                 absolute_sources: raw_inputs,
                 parents,
                 modules: self.modules.clone(),
-            },
+            }),
             paths,
         ))
     }

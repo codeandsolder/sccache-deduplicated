@@ -1613,6 +1613,96 @@ fn is_version_probe(args: &[OsString]) -> bool {
     version
 }
 
+/// Semantic role of an explicit terminal driver option. The spelling is
+/// never rewritten in the executed command: aliases can differ in diagnostics.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum DriverQueryOption {
+    Scalar,
+    Builtin,
+    Search,
+    DryRun,
+    Help,
+    Version,
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+impl DriverQueryOption {
+    /// These queries exit before consuming the compilation output operand.
+    pub(super) const fn ignores_output(self) -> bool {
+        matches!(
+            self,
+            Self::Scalar | Self::Builtin | Self::Search | Self::DryRun
+        )
+    }
+
+    pub(super) const fn caller_dependent(self) -> bool {
+        matches!(self, Self::Search | Self::DryRun)
+    }
+}
+
+/// GCC's common.opt declares both single- and double-dash print options.
+/// Keep the driver grammar shared by early dispatch, query planning, and
+/// cache scope selection; do not mistake arbitrary -dump* options for queries.
+pub(super) fn driver_query_option(kind: CCompilerKind, flag: &[u8]) -> Option<DriverQueryOption> {
+    use DriverQueryOption::{Builtin, DryRun, Help, Scalar, Search, Version};
+    if !matches!(kind, CCompilerKind::Gcc | CCompilerKind::Clang) {
+        return None;
+    }
+    let print = flag
+        .strip_prefix(b"-print-")
+        .or_else(|| flag.strip_prefix(b"--print-"));
+    if let Some(print) = print {
+        // Not every -print-* option is terminal (Clang's -print-ivar-layout
+        // is a frontend debug flag). Classify the driver information family,
+        // not arbitrary prefix matches.
+        return match print {
+            b"multi-directory"
+            | b"multi-lib"
+            | b"multi-os-directory"
+            | b"multiarch"
+            | b"autofdo-gcov-version"
+            | b"target-triple"
+            | b"effective-triple"
+            | b"supported-cpus"
+            | b"supported-extensions"
+            | b"enabled-extensions"
+            | b"targets"
+            | b"diagnostic-options"
+            | b"diagnostic-categories"
+            | b"multi-flags-experimental" => Some(Builtin),
+            b"file-name"
+            | b"prog-name"
+            | b"libgcc-file-name"
+            | b"search-dirs"
+            | b"sysroot"
+            | b"sysroot-headers-suffix"
+            | b"runtime-dir"
+            | b"resource-dir"
+            | b"cxx-stdlib"
+            | b"cxx-stdlib-include-dirs"
+            | b"library-module-manifest-path"
+            | b"rocm-search-dirs" => Some(Search),
+            value if value.starts_with(b"file-name=") || value.starts_with(b"prog-name=") => {
+                Some(Search)
+            }
+            _ => None,
+        };
+    }
+    Some(match flag {
+        b"-dumpmachine" | b"-dumpversion" | b"-dumpfullversion" => Scalar,
+        b"-dumpspecs" if kind == CCompilerKind::Gcc => Builtin,
+        b"-###" => DryRun,
+        b"--version" => Version,
+        b"--help" | b"-help" | b"--help-hidden" | b"-help-hidden" | b"--target-help" => Help,
+        value if value.starts_with(b"--help=") => Help,
+        b"-fhelp" | b"-ftarget-help" if kind == CCompilerKind::Gcc => Help,
+        value if kind == CCompilerKind::Gcc && value.starts_with(b"-fhelp=") => Help,
+        b"-fversion" if kind == CCompilerKind::Gcc => Version,
+        value if kind == CCompilerKind::Gcc && value.starts_with(b"--completion=") => Builtin,
+        _ => return None,
+    })
+}
+
 /// Recognize explicit no-codegen driver queries before the compilation
 /// parser rejects them. Parse option operands, so an output filename or
 /// a forwarded option named "-E" is not mistaken for preprocessing.
@@ -1627,6 +1717,10 @@ pub(super) fn is_driver_query(kind: CCompilerKind, args: &[OsString]) -> bool {
     }
     if args.len() == 1 {
         let arg = args[0].to_string_lossy();
+        if matches!(kind, CCompilerKind::Gcc | CCompilerKind::Clang) {
+            return driver_query_option(kind, args[0].as_encoded_bytes()).is_some();
+        }
+        // Other driver grammars keep their existing single-option contract.
         return matches!(
             arg.as_ref(),
             "--version" | "-v" | "--help" | "-dumpmachine" | "-dumpversion" | "-dumpfullversion"
@@ -1681,20 +1775,8 @@ pub(super) fn is_driver_query(kind: CCompilerKind, args: &[OsString]) -> bool {
         }
         match arg {
             Argument::Flag("-E" | "-M" | "-MM", _) => preprocessing = true,
-            Argument::UnknownFlag(flag)
-                if flag == "-###"
-                    || matches!(
-                        flag.to_str(),
-                        Some(
-                            "-dumpmachine"
-                                | "-dumpversion"
-                                | "-dumpfullversion"
-                                | "--help"
-                                | "--version"
-                        )
-                    )
-                    || flag.as_encoded_bytes().starts_with(b"-print-")
-                    || flag.as_encoded_bytes().starts_with(b"--help=") =>
+            _ if !matches!(&arg, Argument::Raw(_))
+                && driver_query_option(kind, bytes).is_some() =>
             {
                 query = true;
             }
