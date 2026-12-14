@@ -1859,12 +1859,16 @@ compiler_version=__VERSION__
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 fn compiler_from_installation<T: CommandCreatorSync>(
-    executable: PathBuf,
-    root: PathBuf,
-    driver: crate::build_runtime::CompilerDriver,
-    digest: ContentId,
+    managed: crate::server::shared::installations::ManagedCompiler,
 ) -> Result<Box<dyn Compiler<T>>> {
     use crate::build_runtime::{CompilerDriver as D, CudaHost};
+    let crate::server::shared::installations::ManagedCompiler {
+        executable,
+        root,
+        driver,
+        digest,
+        rust,
+    } = managed;
     // All driver roles share the same manifest-backed construction, with no
     // subprocess, wrapper qualification or executable digest read.
     macro_rules! c {
@@ -1873,9 +1877,12 @@ fn compiler_from_installation<T: CommandCreatorSync>(
         };
     }
     let compiler: Box<dyn Compiler<T>> = match driver {
-        D::Rust { verbose_version } => {
-            Box::new(Rust::from_installation(executable, root, verbose_version)?)
-        }
+        D::Rust { verbose_version } => Box::new(Rust::from_installation(
+            executable,
+            root,
+            verbose_version,
+            rust.context("missing managed Rust implementation")?,
+        )?),
         D::Gcc { version, cxx } => c!(Gcc {
             gplusplus: cxx,
             version: Some(version),
@@ -1980,15 +1987,7 @@ where
         })
         .await??;
         if let Some(managed) = managed {
-            return Ok((
-                compiler_from_installation(
-                    managed.executable,
-                    managed.root,
-                    managed.driver,
-                    managed.digest,
-                )?,
-                None,
-            ));
+            return Ok((compiler_from_installation(managed)?, None));
         }
     }
     let pool = pool.clone();

@@ -210,37 +210,13 @@ pub(super) fn capture(
         .collect::<Result<BTreeMap<_, _>>>()?;
     let mut identities = BTreeMap::new();
     for (path, driver) in compilers {
-        let closure = if let Some(owner) = owners.get(path) {
-            *package_ids
-                .get(owner)
-                .context("missing compiler package identity")?
-        } else {
-            // The embedded Rust distribution is not a Debian package.
-            // Select the actual installed toolchain rather than the image.
-            ensure!(
-                matches!(driver, CompilerDriver::Rust { .. }),
-                "compiler has no package owner"
-            );
-            let root = path
-                .as_bytes()
-                .rsplitn(3, |&byte| byte == b'/')
-                .nth(2)
-                .context("invalid installed Rust compiler path")?;
-            ensure!(!root.is_empty(), "invalid installed Rust compiler root");
-            let prefix = root;
-            content_identity(
-                &namespace,
-                tree.entries
-                    .keys()
-                    .filter(|entry| {
-                        entry
-                            .as_bytes()
-                            .strip_prefix(prefix)
-                            .is_some_and(|suffix| suffix.starts_with(b"/"))
-                    })
-                    .map(|entry| entry.as_bytes().to_vec()),
-            )?
-        };
+        if !package_owned(driver) {
+            continue;
+        }
+        let owner = owners.get(path).context("compiler has no package owner")?;
+        let closure = *package_ids
+            .get(owner)
+            .context("missing compiler package identity")?;
         // Include the selected driver bytes separately; two distinct
         // executables owned by the same package need not behave alike.
         let NamespaceLookup::Present {

@@ -175,6 +175,10 @@ impl RustHasher {
             key: ContentId::of(b"native-planned-rust-v1"),
             compilation: Box::new(RustCompilation {
                 planned: true,
+                managed_implementation: self
+                    .managed_identity
+                    .as_ref()
+                    .map(|identity| identity.selected(&target)),
                 incremental: self.parsed_args.incremental == IncrementalMode::WorkerPrivate,
                 result_policy: super::super::packaging::RustResultPolicy::Observed {
                     semantic: false,
@@ -262,6 +266,7 @@ mod tests {
             version: "nightly".into(),
             sysroot: "/toolchain".into(),
             compiler_shlibs_digests: Vec::new(),
+            managed_identity: None,
             parsed_args: parsed,
             stdin: None,
             native_profile: None,

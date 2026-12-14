@@ -20,6 +20,8 @@ use std::{
 mod images;
 mod layout;
 mod libraries;
+mod rust_identity;
+pub(crate) use rust_identity::RustIdentity;
 #[cfg(feature = "dist-server")]
 pub(in crate::server) mod rust;
 pub use layout::PreparedEnvironment;
@@ -53,6 +55,7 @@ struct IndexedCompiler {
     driver: crate::build_runtime::CompilerDriver,
     executable: BlobRef,
     semantic: crate::build_runtime::ContentId,
+    rust: Option<RustIdentity>,
 }
 
 fn regular_file(tree: &TreeManifest, path: &[u8]) -> Result<Option<BlobRef>> {
@@ -96,9 +99,21 @@ impl Index {
             .map(|(path, driver)| {
                 let executable = regular_file(tree, &[b"/", path.as_bytes()].concat())?
                     .context("declared compiler missing from installation")?;
-                let semantic = compiler_identities
-                    .get(&path)
-                    .copied()
+                let rust = if let crate::build_runtime::CompilerDriver::Rust { verbose_version } =
+                    &driver
+                {
+                    let host = verbose_version
+                        .lines()
+                        .find_map(|line| line.strip_prefix("host: "))
+                        .context("Rust descriptor missing host triple")?;
+                    Some(rust_identity::rust_identity(tree, &path, host, &targets)?)
+                } else {
+                    None
+                };
+                let semantic = rust
+                    .as_ref()
+                    .map(|rust| rust.compiler)
+                    .or_else(|| compiler_identities.get(&path).copied())
                     .unwrap_or(crate::build_runtime::ContentId(id.0));
                 Ok((
                     path,
@@ -106,6 +121,7 @@ impl Index {
                         driver,
                         executable,
                         semantic,
+                        rust,
                     },
                 ))
             })
@@ -530,6 +546,7 @@ pub struct ManagedCompiler {
     pub root: std::path::PathBuf,
     pub driver: crate::build_runtime::CompilerDriver,
     pub digest: crate::build_runtime::ContentId,
+    pub(crate) rust: Option<RustIdentity>,
 }
 
 /// Select the descriptor by the actual immutable mount and invoked path.
@@ -562,14 +579,12 @@ pub fn compiler_descriptor(
         let verified = VerifiedRoot::new(root.to_owned(), file, proof)?;
         let relative = invoked.strip_prefix(root)?;
         let key = TreePath::new(relative.as_os_str().as_bytes().to_vec())?;
-        let driver = verified
+        let compiler = verified
             .proof
             .index
             .compilers
             .get(&key)
-            .context("compiler is not declared by its managed installation")?
-            .driver
-            .clone();
+            .context("compiler is not declared by its managed installation")?;
         let physical = physical
             .strip_prefix(root)
             .context("compiler escapes managed installation")?;
@@ -592,8 +607,9 @@ pub fn compiler_descriptor(
         return Ok(Some(ManagedCompiler {
             executable: invoked,
             root: root.to_owned(),
-            driver,
+            driver: compiler.driver.clone(),
             digest: blob.id,
+            rust: compiler.rust.clone(),
         }));
     }
     Ok(None)
@@ -692,6 +708,7 @@ impl ManagedEnvironment {
             root,
             driver: compiler.driver.clone(),
             digest: compiler.executable.id,
+            rust: compiler.rust.clone(),
         }))
     }
 

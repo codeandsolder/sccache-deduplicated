@@ -1794,16 +1794,17 @@ fn prepare_managed_toolchain(
             preserves_environment,
             packager.preprocessed_c(opaque),
         );
+        let rust_implementation = packager.managed_rust_identity();
+        let incremental_identity = rust_implementation
+            .or_else(|| environment.compiler_identity(executable))
+            .context("missing admitted compiler identity")?;
         return Ok(Some(PreparedToolchain {
             tree: layout.residual().clone(),
             environment: Some(layout),
             installed: Vec::new(),
             runtime_bootstrap: BTreeSet::new(),
-            // The frontend already binds the selected provisioned implementation.
-            additional_identity: None,
-            incremental_identity: environment
-                .compiler_identity(executable)
-                .context("missing admitted compiler identity")?,
+            additional_identity: rust_implementation,
+            incremental_identity,
             coordinates: dist::PathLayout::default(),
         }));
     }
@@ -1828,6 +1829,7 @@ fn prepare_toolchain(
     }
     let start = Instant::now();
     let packager_is_rust = packager.is_rust();
+    let managed_rust = packager.managed_rust_identity();
     let super::packaging::SelectedToolchain {
         package,
         preprocessed_c,
@@ -1884,14 +1886,19 @@ fn prepare_toolchain(
         "native toolchain preparation took {:.3}s",
         start.elapsed().as_secs_f64()
     );
-    let mut implementation = crate::util::CompilerKeyHasher::new();
-    implementation.delimiter(b"native-selected-toolchain-v1");
-    implementation.update(&prepared.id().0);
-    for component in &installed {
-        implementation.update(&component.id().0);
-    }
-    let incremental_identity = implementation.finish();
-    let additional_identity = if environment.is_some() && packager_is_rust {
+    let incremental_identity = if let Some(implementation) = managed_rust {
+        rust_runtime_identity(implementation, prepared.manifest())
+    } else {
+        let mut implementation = crate::util::CompilerKeyHasher::new();
+        implementation.delimiter(b"native-selected-toolchain-v1");
+        implementation.update(&prepared.id().0);
+        for component in &installed {
+            implementation.update(&component.id().0);
+        }
+        implementation.finish()
+    };
+    let additional_identity = if managed_rust.is_some() || environment.is_some() && packager_is_rust
+    {
         Some(incremental_identity)
     } else if let Some(environment) = environment {
         // A non-managed driver may still use the base's compiler stages.
@@ -1912,6 +1919,31 @@ fn prepare_toolchain(
         coordinates: package.coordinates,
         runtime_bootstrap: package.runtime_bootstrap,
     })
+}
+
+/// The admitted Rust implementation already binds its selected library
+/// components. The remaining prepared runtime carries only actual loader,
+/// helper and explicit additional toolchain inputs. Their content, not the
+/// installation mount path or transport metadata, selects reuse.
+fn rust_runtime_identity(implementation: ContentId, manifest: &TreeManifest) -> ContentId {
+    let files = manifest
+        .entries
+        .values()
+        .filter_map(|entry| {
+            if let crate::build_runtime::TreeEntry::File { blob, .. } = entry {
+                Some(blob.id)
+            } else {
+                None
+            }
+        })
+        .collect::<BTreeSet<_>>();
+    let mut digest = crate::util::CompilerKeyHasher::new();
+    digest.delimiter(b"managed-rust-runtime-v1");
+    digest.update(implementation.as_bytes());
+    for file in files {
+        digest.update(file.as_bytes());
+    }
+    digest.finish()
 }
 
 /// Bind supplementary compiler code to the exact prepared tree, not a

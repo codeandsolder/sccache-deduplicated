@@ -134,6 +134,8 @@ pub struct Rust {
     /// Compiler inventory for discovery without a native digest memo. Native
     /// identity resolves loaded compiler files at invocation time.
     compiler_shlibs_digests: Vec<ContentId>,
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    managed_identity: Option<crate::server::shared::installations::RustIdentity>,
 }
 
 /// A struct on which to hang a `CompilerHasher` impl.
@@ -150,6 +152,8 @@ pub struct RustHasher {
     /// Compiler inventory for discovery without a native digest memo. Native
     /// identity resolves loaded compiler files at invocation time.
     compiler_shlibs_digests: Vec<ContentId>,
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    managed_identity: Option<crate::server::shared::installations::RustIdentity>,
     /// Parsed arguments from the rustc invocation
     parsed_args: ParsedArguments,
     stdin: Option<Arc<[u8]>>,
@@ -244,6 +248,8 @@ struct RustDelivery {
 pub struct RustCompilation {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     planned: bool,
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    managed_implementation: Option<ContentId>,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     incremental: bool,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -2483,6 +2489,7 @@ impl Rust {
         executable: PathBuf,
         sysroot: PathBuf,
         version: String,
+        identity: crate::server::shared::installations::RustIdentity,
     ) -> Result<Self> {
         let host = version
             .lines()
@@ -2495,6 +2502,7 @@ impl Rust {
             version,
             sysroot,
             compiler_shlibs_digests: Vec::new(),
+            managed_identity: Some(identity),
         })
     }
 
@@ -2543,6 +2551,8 @@ impl Rust {
             version: rustc_verbose_version.to_string(),
             sysroot,
             compiler_shlibs_digests: digests,
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            managed_identity: None,
         })
     }
 }
@@ -2587,6 +2597,8 @@ where
                 version: self.version.clone(),
                 sysroot: self.sysroot.clone(),
                 compiler_shlibs_digests: self.compiler_shlibs_digests.clone(),
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                managed_identity: self.managed_identity.clone(),
 
                 parsed_args: args,
                 stdin: None,
@@ -3883,8 +3895,11 @@ where
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        let compiler_shlibs_digests: Cow<'_, [ContentId]> = if let Some(generation) =
-            managed_generation
+        let compiler_shlibs_digests: Cow<'_, [ContentId]> = if let Some(generation) = self
+            .managed_identity
+            .as_ref()
+            .map(|identity| identity.compiler)
+            .or(managed_generation)
         {
             Cow::Owned(vec![generation])
         } else if let Some(native) = &native
@@ -5778,6 +5793,11 @@ where
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 planned: false,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                managed_implementation: self
+                    .managed_identity
+                    .as_ref()
+                    .map(|identity| identity.selected(&target)),
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 incremental: self.parsed_args.incremental == IncrementalMode::WorkerPrivate,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 standalone_source_projection,
@@ -6093,6 +6113,7 @@ impl Compilation for RustCompilation {
             cwd,
             native_link,
             planned,
+            managed_implementation,
             ..
         } = *self;
         let physical_sysroot = sysroot.canonicalize()?;
@@ -6160,6 +6181,7 @@ impl Compilation for RustCompilation {
             ))]
             runtime,
             sysroot,
+            managed_implementation,
             declared_inputs: toolchain_inputs,
             virtual_source_locations,
             canonical,
@@ -6928,6 +6950,7 @@ pub(super) struct RustToolchainPackager {
     ))]
     runtime: RustRuntimeSearch,
     sysroot: PathBuf,
+    pub(super) managed_implementation: Option<ContentId>,
     declared_inputs: Vec<PathBuf>,
     virtual_source_locations: bool,
     dlltool_files: Vec<PathBuf>,
@@ -7168,6 +7191,7 @@ fn fixture_rust_toolchain(
             preserve_libraries: true,
         },
         sysroot: sysroot.to_owned(),
+        managed_implementation: None,
         declared_inputs: Vec::new(),
         virtual_source_locations: false,
         canonical: true,
@@ -10341,6 +10365,8 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                 version: TEST_RUSTC_VERSION.to_string(),
                 sysroot: f.tempdir.path().join("sysroot"),
                 compiler_shlibs_digests: vec![],
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                managed_identity: None,
                 stdin: None,
                 native_profile: Some("test-native".into()),
                 parsed_args,
@@ -10388,6 +10414,8 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             version: TEST_RUSTC_VERSION.to_string(),
             sysroot: f.tempdir.path().join("sysroot"),
             compiler_shlibs_digests: vec![],
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            managed_identity: None,
             stdin: None,
             native_profile: Some("test-native".into()),
             parsed_args: ParsedArguments {
@@ -10562,6 +10590,8 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             version: TEST_RUSTC_VERSION.to_string(),
             sysroot: f.tempdir.path().join("sysroot"),
             compiler_shlibs_digests: vec![ContentId::of(compiler_digest.as_bytes())],
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            managed_identity: None,
             stdin: None,
             native_profile: Some("test-native".into()),
             parsed_args: ParsedArguments {
@@ -10698,6 +10728,8 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                 version: TEST_RUSTC_VERSION.to_string(),
                 sysroot: f.tempdir.path().join("sysroot"),
                 compiler_shlibs_digests: vec![],
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                managed_identity: None,
                 stdin: None,
                 native_profile: Some("test-native".into()),
                 parsed_args,
@@ -10774,6 +10806,8 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             version: TEST_RUSTC_VERSION.to_string(),
             sysroot: f.tempdir.path().join("sysroot"),
             compiler_shlibs_digests: vec![],
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            managed_identity: None,
             stdin: None,
             native_profile: Some("test-native".into()),
             parsed_args,
@@ -11033,6 +11067,8 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             let compilation = RustCompilation {
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 planned: false,
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                managed_implementation: None,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 incremental: false,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -11431,6 +11467,8 @@ const _: () = {{
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             planned: false,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            managed_implementation: None,
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
             incremental: false,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             standalone_source_projection: false,
@@ -11596,6 +11634,8 @@ const _: () = {{
                 version: format!("{TEST_RUSTC_VERSION} {profile:?}"),
                 sysroot: f.tempdir.path().join("sysroot"),
                 compiler_shlibs_digests: vec![],
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                managed_identity: None,
                 stdin: None,
                 native_profile: profile.map(str::to_owned),
                 parsed_args: parsed_args.clone(),
@@ -11819,6 +11859,8 @@ const _: () = {{
             version: TEST_RUSTC_VERSION.to_string(),
             sysroot: f.tempdir.path().join("sysroot"),
             compiler_shlibs_digests: vec![],
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            managed_identity: None,
             stdin: None,
             native_profile: Some("test-native".into()),
             parsed_args,
@@ -11868,6 +11910,8 @@ const _: () = {{
             version: TEST_RUSTC_VERSION.to_string(),
             sysroot: f.tempdir.path().join("sysroot"),
             compiler_shlibs_digests: vec![],
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            managed_identity: None,
             stdin: None,
             native_profile: Some("test-native".into()),
             parsed_args,
