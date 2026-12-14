@@ -68,6 +68,7 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
     let mut null_source = false;
     let mut output_count = 0;
     let mut simple = true;
+    let mut global_safe = true;
     for arg in ArgsIter::new(args.iter().cloned(), (gcc::ARGS, clang::ARGS)).with_double_dashes() {
         let arg = arg.ok()?;
         let flag = arg.flag_or_raw().as_encoded_bytes();
@@ -111,7 +112,7 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
             || flag.starts_with(b"-mtune=");
         // Closed source actions may have ordinary language, warning, target,
         // optimization and macro options, but no external inputs or side files.
-        simple &= matches!(
+        let simple_arg = matches!(
             flag,
             b"-c"
                 | b"-S"
@@ -141,11 +142,36 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
                     | b"-fstack-protector"
                     | b"-fstack-protector-strong"
             );
+        // Queries with additional driver extensions or operands are still
+        // memoized against the caller's observed environment, not treated
+        // as a fact of the installed compiler alone.
+        simple &= simple_arg;
+        global_safe &= simple_arg
+            || matches!(
+                flag,
+                b"-E"
+                    | b"-dM"
+                    | b"-dD"
+                    | b"-dN"
+                    | b"-P"
+                    | b"-undef"
+                    | b"-dumpmachine"
+                    | b"-dumpversion"
+                    | b"-dumpfullversion"
+                    | b"--version"
+                    | b"--help"
+                    | b"-Q"
+            )
+            || flag.starts_with(b"--help=")
+            || flag.starts_with(b"-print-multi-");
         match arg.get_data() {
             Some(ArgData::StdinInput) => shape.stdin = true,
             Some(ArgData::Output(path)) if !driver_query => {
                 output_count += 1;
-                if path == Path::new("-") {
+                if path == Path::new("-")
+                    || (path != Path::new("/dev/null")
+                        && args.iter().any(|arg| arg == "-fsyntax-only"))
+                {
                     return None;
                 }
             }
@@ -179,8 +205,17 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
         }
         if matches!(
             flag,
-            b"-Wp" | b"-Xpreprocessor" | b"-aux-info" | b"-save-temps" | b"--save-temps"
-        ) || flag.starts_with(b"-save-temps=")
+            b"-Wa"
+                | b"-Wl"
+                | b"-Wp"
+                | b"-Xpreprocessor"
+                | b"-aux-info"
+                | b"-save-temps"
+                | b"--save-temps"
+        ) || flag.starts_with(b"-Wa,")
+            || flag.starts_with(b"-Wl,")
+            || flag.starts_with(b"-Wp,")
+            || flag.starts_with(b"-save-temps=")
             || flag.starts_with(b"--save-temps=")
             || flag.starts_with(b"-fdump-")
             || flag.starts_with(b"-fdiagnostics-add-output")
@@ -204,6 +239,7 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
     } else {
         shape.compile = false;
     }
+    shape.compiler_fact &= global_safe;
     shape.scalar = scalar
         && scalar_only
         && shape.closed
@@ -222,34 +258,21 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
 
 /// Canonicalize only the declared destination, not any other argument.
 fn normalize_destination(args: &mut Vec<OsString>, cwd: &Path) -> Option<PathBuf> {
-    let mut index = 0;
-    while index < args.len() {
-        if args[index] == "-o" {
-            let path = PathBuf::from(args.get(index + 1)?);
-            if path == Path::new("/dev/null") {
-                return None;
-            }
-            args[index + 1] = "/out/probe".into();
-            return Some(cwd.join(path));
-        }
-        if let Some(path) = args[index]
-            .as_encoded_bytes()
-            .strip_prefix(b"-o")
-            .filter(|p| !p.is_empty())
+    let mut normalized = Vec::with_capacity(args.len());
+    let mut destination = None;
+    for arg in ArgsIter::new(args.iter().cloned(), (gcc::ARGS, clang::ARGS)).with_double_dashes() {
+        let arg = arg.ok()?;
+        if let Some(ArgData::Output(path)) = arg.get_data()
+            && path != Path::new("/dev/null")
         {
-            let path = PathBuf::from(OsStr::from_bytes(path));
-            if path == Path::new("/dev/null") {
-                return None;
-            }
-            args.splice(
-                index..=index,
-                [OsString::from("-o"), OsString::from("/out/probe")],
-            );
-            return Some(cwd.join(path));
+            destination = Some(cwd.join(path));
+            normalized.extend([OsString::from("-o"), OsString::from("/out/probe")]);
+        } else {
+            normalized.extend(arg.iter_os_strings());
         }
-        index += 1;
     }
-    None
+    *args = normalized;
+    destination
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -453,10 +476,8 @@ impl DriverProbe {
             .iter()
             .any(|(name, value)| caller_override(name, value));
         let closed = self.shape.closed && stdin.as_ref().is_none_or(Vec::is_empty) && !overrides;
-        let global = closed
-            && self.shape.compiler_fact
-            && !self.shape.native_cpu
-            && (self.managed.is_some() || self.shape.scalar);
+        let global =
+            closed && self.shape.compiler_fact && !self.shape.native_cpu && self.managed.is_some();
         let memo = self.client.compiler_probes();
         if global {
             let env = closed_environment(&self.environment);
@@ -479,7 +500,15 @@ impl DriverProbe {
             };
             let key = sccache_binary_codec::encoding().digest(
                 b"sccache-global-c-driver-probe-v1\0",
-                &(identity, name.as_encoded_bytes(), &self.args, &env, &stdin),
+                &(
+                    self.client.policy.platform,
+                    identity,
+                    name.as_encoded_bytes(),
+                    crate::compiler::invocation_argv0(self.executable.as_os_str()),
+                    &self.args,
+                    &env,
+                    &stdin,
+                ),
             )?;
             let mode = self.mode;
             let destination = self.destination.clone();
