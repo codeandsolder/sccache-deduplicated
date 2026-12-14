@@ -401,35 +401,6 @@ impl<'a> ManifestNamespace<'a> {
         }
     }
 
-    /// The late-input installer has already verified the append-only root.
-    /// Keep synthetic initial entries (such as lowered response files).
-    #[cfg(all(
-        feature = "normalized-discovery",
-        feature = "mapping",
-        target_os = "linux",
-        target_env = "gnu",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    pub(super) fn extend_root(&mut self, next: &TreeManifest) -> Result<()> {
-        let root = self.root.to_mut();
-        ensure!(root.root == next.root, "late root metadata changed");
-        for (path, entry) in &next.entries {
-            ensure!(
-                !self.root_files.contains_key(path),
-                "late root shadows generated file"
-            );
-            if let Some(previous) = root.entries.get(path) {
-                ensure!(
-                    previous == entry,
-                    "late root replaces logical input {path:?}"
-                );
-            } else {
-                root.entries.insert(path.clone(), entry.clone());
-            }
-        }
-        Ok(())
-    }
-
     /// Logical backing tree of a coordinate, independent of additional
     /// writable bindings of that tree.
     #[cfg(all(
@@ -519,26 +490,6 @@ impl<'a> ManifestNamespace<'a> {
         resolve_path(path, ResolutionPolicy::ordinary(follow_final), |path| {
             self.object_at(path)
         })
-    }
-
-    /// Test every canonical component visited by an operand, including
-    /// symlink targets, intermediate directories and the first missing
-    /// component. A predicate can identify mutable namespace segments even
-    /// when the final resolution lands outside them.
-    ///
-    /// # Errors
-    /// An admitted manifest violates its tree contract.
-    pub fn traverses_matching(
-        &self,
-        path: &ObservedPath,
-        mut predicate: impl FnMut(&BuildPath) -> bool,
-    ) -> Result<bool> {
-        let mut matched = false;
-        resolve_path(path, ResolutionPolicy::ordinary(true), |path| {
-            matched |= predicate(path);
-            self.object_at(path)
-        })?;
-        Ok(matched)
     }
 
     /// List only immediate immutable directory entries, not the subtree.

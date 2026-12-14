@@ -13,16 +13,11 @@ use crate::{
     RetainedPackage, TreeId, TreeManifest, identity::typed_digest,
 };
 
-mod dependency;
-#[cfg(all(unix, feature = "store"))]
-pub(crate) use dependency::DependencySequence;
-pub(crate) use dependency::validate_link_outputs;
-pub use dependency::{
-    DEPENDENCY_DISCOVERY_OUTPUT, DependencyDecision, DependencyDemand, DependencyDiscovery,
-    DependencyInputTransition, DependencyLimits, DependencyRequest, DependencyResolution,
-    DependencySupply, LinkContinuation, LinkOutputs, LinkProbe, LinkProbeKind, LinkProbeOutcome,
-    LinkRequest, LinkResponse, LinkResponseSnapshot, link_output_name,
-};
+/// Stable name for an independently declared linker companion output.
+#[must_use = "use this name in the output declaration"]
+pub fn link_output_name(path: &crate::BuildPath) -> String {
+    format!("link-companion-{}", ContentId::of(path.as_bytes()).to_hex())
+}
 
 /// Correlation only; never included in an action fingerprint or execution spec.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -336,7 +331,6 @@ pub enum Publisher {
 /// The output contract is a mandatory component of either result identity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionRequest {
-    pub(crate) late_link: Option<LinkContinuation>,
     pub incremental: Option<crate::IncrementalIdentity>,
     pub early_outputs: BTreeSet<String>,
     pub(crate) result_fingerprint: Option<ActionFingerprint>,
@@ -348,64 +342,6 @@ pub struct ActionRequest {
 }
 
 impl ActionRequest {
-    /// Apply the authenticated additional linker output contract to the
-    /// scheduler's compact declaration, using the same output components
-    /// as the worker's full execution specification.
-    #[cfg(any(test, all(unix, feature = "store")))]
-    pub(crate) fn replace_link_outputs(
-        &mut self,
-        previous: &LinkOutputs,
-        next: &LinkOutputs,
-    ) -> Result<()> {
-        if previous == next {
-            return Ok(());
-        }
-        ensure!(
-            self.late_link.is_some() && self.result_fingerprint.is_none(),
-            "dynamic linker outputs require exact linker execution"
-        );
-        dependency::validate_link_outputs(next)?;
-        for (name, output) in previous {
-            let declarations = if output.required {
-                &mut self.required_outputs
-            } else {
-                &mut self.optional_outputs
-            };
-            ensure!(
-                declarations.remove(name) == Some(output.kind),
-                "missing previous linker output"
-            );
-            ensure!(
-                self.fingerprint
-                    .components
-                    .remove(&format!("output/path/{name}"))
-                    == Some(ContentId::of(output.path.as_bytes())),
-                "missing previous linker output identity"
-            );
-        }
-        for (name, output) in next {
-            let component = ContentId::of(output.path.as_bytes());
-            ensure!(
-                !self.required_outputs.contains_key(name)
-                    && !self.optional_outputs.contains_key(name)
-                    && !self.fingerprint.components.iter().any(|(key, value)| {
-                        key.starts_with("output/path/") && *value == component
-                    }),
-                "linker output overlaps an existing declaration"
-            );
-            let declarations = if output.required {
-                &mut self.required_outputs
-            } else {
-                &mut self.optional_outputs
-            };
-            declarations.insert(name.clone(), output.kind);
-            self.fingerprint
-                .components
-                .insert(format!("output/path/{name}"), component);
-        }
-        Ok(())
-    }
-
     /// Exact execution context used to bind observed semantic results.
     /// The returned components explain the runtime-context digest without
     /// including the admitted root or the resolved dependency evidence.
@@ -463,26 +399,6 @@ impl ActionRequest {
                 .is_none(),
             "reserved output-contract component"
         );
-        if let Some(continuation) = &self.late_link {
-            continuation.validate()?;
-            ensure!(
-                self.result_fingerprint.is_none(),
-                "late link requires exact action identity"
-            );
-            ensure!(
-                fingerprint
-                    .components
-                    .insert(
-                        "native/link-discovery".into(),
-                        ContentId(typed_digest(
-                            b"native-link-discovery-v6\0",
-                            &(&continuation.control, &continuation.relay_arguments),
-                        )?),
-                    )
-                    .is_none(),
-                "reserved linker discovery component"
-            );
-        }
         self.root.recipe.validate()?;
         ensure!(
             self.root
@@ -502,28 +418,6 @@ impl ActionRequest {
             );
         }
         Ok(fingerprint)
-    }
-
-    #[must_use = "link actions require origin continuation"]
-    pub const fn discovers_dependencies(&self) -> bool {
-        self.late_link.is_some()
-    }
-
-    #[must_use = "the linker continuation must respect the declared request limit"]
-    pub const fn dependency_limits(&self) -> DependencyLimits {
-        DependencyLimits::new(self.late_link.as_ref())
-    }
-
-    /// Complete a linker continuation under its resolved declared root.
-    /// # Errors
-    /// No linker continuation is active.
-    pub fn resolved_dependencies(&self) -> Result<Self> {
-        let mut result = self.clone();
-        ensure!(
-            result.late_link.take().is_some(),
-            "missing linker continuation"
-        );
-        Ok(result)
     }
 
     /// Verify a successful result's outputs against the original declaration.
@@ -571,19 +465,11 @@ impl EarlyArtifactReceipt {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdmissionPolicy {
     pub mode: crate::ActionMode,
-    /// A replay candidate can hit or wait but must never negotiate compilation.
-    pub lookup_only: bool,
-    /// Catalog generations already replayed by this origin for this action.
-    pub rejected_discoveries: BTreeSet<u64>,
 }
 
 impl From<crate::ActionMode> for AdmissionPolicy {
     fn from(mode: crate::ActionMode) -> Self {
-        Self {
-            mode,
-            lookup_only: false,
-            rejected_discoveries: BTreeSet::new(),
-        }
+        Self { mode }
     }
 }
 
@@ -603,12 +489,6 @@ pub enum NativeAdmission {
     },
     Compile {
         ticket: Ticket,
-    },
-    LookupMiss,
-    /// Validated scheduler metadata, not a result-body delivery authorization.
-    Discovery {
-        generation: u64,
-        bytes: Vec<u8>,
     },
 }
 
@@ -712,31 +592,15 @@ pub struct InputDemand {
 }
 
 pub const MESH_WAIT_INPUT: u16 = 5;
-pub const MESH_WAIT_DEPENDENCY: u16 = 18;
-
-/// Observe an already registered, sequence-bound dependency request.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct DependencyWatch {
-    pub ticket: Ticket,
-    pub job: u64,
-    pub sequence: u32,
-}
-
-/// Observe transfers and dependency requests for one action. Acknowledging
-/// initial staging keeps subsequent watches blocked until real new work.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct InputWatch {
     pub ticket: Ticket,
-    pub initial_staging_seen: bool,
 }
 
 impl InputWatch {
     #[must_use = "the watch tracks the staging milestone across polls"]
     pub const fn new(ticket: Ticket) -> Self {
-        Self {
-            ticket,
-            initial_staging_seen: false,
-        }
+        Self { ticket }
     }
 }
 
@@ -745,8 +609,6 @@ impl InputWatch {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InputPoll {
     Waiting,
-    InitialStagingComplete,
-    Dependency(Box<DependencyDemand>),
     Demand {
         input: InputDemand,
         offer: Box<RoutedTreeOffer>,

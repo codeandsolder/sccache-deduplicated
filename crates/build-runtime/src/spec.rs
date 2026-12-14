@@ -288,7 +288,6 @@ pub struct CompilerResultIdentity {
 /// #     let id = root.id()?;
 /// #     Ok(ExecutionSpec {
 /// #         unkeyed_environment: BTreeSet::new(),
-/// #         late_link: None,
 /// #         incremental_auxiliary: None,
 /// #         rust_argument_offset: None,
 /// #         incremental_toolchain: None,
@@ -330,7 +329,6 @@ pub struct CompilerResultIdentity {
 pub struct ExecutionSpec {
     /// Execution-only environment inputs, whose values do not invalidate cached results.
     pub unkeyed_environment: BTreeSet<Vec<u8>>,
-    pub late_link: Option<crate::wire::LinkContinuation>,
     /// Content identity of explicitly admitted auxiliary inputs outside rustc's normal source/extern graph.
     pub incremental_auxiliary: Option<ContentId>,
     /// Offset of the logical Rust argv in the command (including wrapped compilers).
@@ -354,27 +352,6 @@ pub struct ExecutionSpec {
 }
 
 impl ExecutionSpec {
-    #[must_use = "link actions require origin continuation"]
-    pub const fn discovers_dependencies(&self) -> bool {
-        self.late_link.is_some()
-    }
-
-    #[must_use = "the linker continuation must respect the declared request limit"]
-    pub const fn dependency_limits(&self) -> crate::wire::DependencyLimits {
-        crate::wire::DependencyLimits::new(self.late_link.as_ref())
-    }
-
-    /// Finalize the one live linker continuation.
-    /// # Errors
-    /// Missing continuation or invalid final specification.
-    pub fn resolve_dependencies(&mut self) -> Result<()> {
-        ensure!(
-            self.late_link.take().is_some(),
-            "missing linker continuation"
-        );
-        self.validate()
-    }
-
     pub(crate) fn rust_response_offset(&self) -> Option<usize> {
         self.rust_argument_offset.filter(|&offset| {
             self.command
@@ -435,13 +412,6 @@ impl ExecutionSpec {
             "early delivery requires a declared required file output"
         );
         self.root.recipe.validate()?;
-        if let Some(continuation) = &self.late_link {
-            continuation.validate()?;
-            ensure!(
-                self.scratch.contains(&continuation.control) && self.compiler_result.is_none(),
-                "linker relay requires declared private scratch and exact action identity"
-            );
-        }
         self.validate_mounts_and_scratch()?;
         let mut paths = BTreeMap::new();
         for (name, output) in &self.outputs {
@@ -582,28 +552,6 @@ impl ExecutionSpec {
             .chain(self.mounts.values().copied())
             .chain(self.command.stdin.map(|stdin| stdin.tree))
             .collect()
-    }
-
-    /// Extend the original action with the origin-approved linker companions.
-    /// No ordinary compiler output may be replaced by a continuation.
-    ///
-    /// # Errors
-    /// An invalid or conflicting dynamic output declaration.
-    pub fn with_link_outputs(&self, outputs: &crate::wire::LinkOutputs) -> Result<Self> {
-        crate::wire::validate_link_outputs(outputs)?;
-        ensure!(
-            outputs.is_empty() || self.late_link.is_some(),
-            "dynamic linker outputs require a linker continuation"
-        );
-        let mut spec = self.clone();
-        for (name, output) in outputs {
-            ensure!(
-                spec.outputs.insert(name.clone(), output.clone()).is_none(),
-                "linker output replaces a compiler declaration"
-            );
-        }
-        spec.validate()?;
-        Ok(spec)
     }
 
     /// Validate the complete result and return the requested content closure.
@@ -763,7 +711,6 @@ impl ExecutionSpec {
         components.extend(output_identity.iter().map(|(name, id)| (name.clone(), *id)));
         let result_fingerprint = self.result_fingerprint(&components, output_identity);
         Ok(ActionRequest {
-            late_link: self.late_link.clone(),
             incremental: self.rust_incremental_identity()?,
             early_outputs: self.early_outputs.clone(),
             result_fingerprint,
@@ -788,7 +735,6 @@ mod tests {
     fn spec() -> Result<ExecutionSpec> {
         Ok(ExecutionSpec {
             unkeyed_environment: std::collections::BTreeSet::new(),
-            late_link: None,
             incremental_auxiliary: None,
             rust_argument_offset: None,
             incremental_toolchain: Some(ContentId::of(b"test-toolchain")),
@@ -874,88 +820,6 @@ mod tests {
             changed.unkeyed_environment.clear();
             assert_ne!(key(&second)?, key(&changed)?);
         }
-        Ok(())
-    }
-
-    #[test]
-    fn discovery_budget_does_not_change_reusable_identity() -> Result<()> {
-        let mut initial = spec()?;
-        let control = BuildPath::new(b"/relay".to_vec())?;
-        initial.scratch.insert(control.clone());
-        initial.late_link = Some(crate::wire::LinkContinuation {
-            control,
-            relay_arguments: vec![b"relay".to_vec()],
-            max_requests: 4,
-        });
-        let original = initial.action_request()?;
-        let mut limited = initial.clone();
-        limited
-            .late_link
-            .as_mut()
-            .context("missing relay")?
-            .max_requests = 1;
-        let limited_request = limited.action_request()?;
-        assert_eq!(
-            original.action_fingerprint()?,
-            limited_request.action_fingerprint()?
-        );
-        assert_ne!(
-            original.declaration_digest()?,
-            limited_request.declaration_digest()?
-        );
-        assert_eq!(limited.dependency_limits().max_requests, 1);
-        limited
-            .late_link
-            .as_mut()
-            .context("missing relay")?
-            .relay_arguments
-            .push(b"changed".to_vec());
-        assert_ne!(
-            original.action_fingerprint()?,
-            limited.action_request()?.action_fingerprint()?
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn live_link_output_contract_matches_exact_worker_action() -> Result<()> {
-        let mut initial = spec()?;
-        let control = BuildPath::new(b"/relay".to_vec())?;
-        initial.scratch.insert(control.clone());
-        initial.late_link = Some(crate::wire::LinkContinuation {
-            control,
-            relay_arguments: vec![b"relay".to_vec()],
-            max_requests: 4,
-        });
-        let path = BuildPath::new(b"/reports/program.map".to_vec())?;
-        let name = crate::wire::link_output_name(&path);
-        let mut companions = BTreeMap::from([(
-            name.clone(),
-            OutputSpec {
-                path,
-                kind: OutputKind::File,
-                required: true,
-            },
-        )]);
-        let original = initial.action_request()?;
-        let mut compact = original.clone();
-        let mut previous = BTreeMap::new();
-        for required in [true, false] {
-            companions
-                .get_mut(&name)
-                .context("missing companion")?
-                .required = required;
-            compact.replace_link_outputs(&previous, &companions)?;
-            let exact = initial.with_link_outputs(&companions)?.action_request()?;
-            assert_eq!(compact, exact);
-            assert_ne!(
-                compact.action_fingerprint()?.key()?,
-                original.action_fingerprint()?.key()?
-            );
-            previous.clone_from(&companions);
-        }
-        compact.replace_link_outputs(&previous, &BTreeMap::new())?;
-        assert_eq!(compact, original);
         Ok(())
     }
 
@@ -1553,29 +1417,6 @@ mod tests {
             .mounts
             .insert(BuildPath::new(b"/other".to_vec())?, TreeId([2; 32]));
         assert_ne!(first, key(&changed)?);
-        Ok(())
-    }
-
-    #[test]
-    fn linker_finalization_requires_an_active_continuation() -> Result<()> {
-        let mut action = spec()?;
-        assert!(action.resolve_dependencies().is_err());
-        assert!(action.action_request()?.resolved_dependencies().is_err());
-        let control = BuildPath::new(b"/relay".to_vec())?;
-        action.scratch.insert(control.clone());
-        action.late_link = Some(crate::wire::LinkContinuation {
-            control,
-            relay_arguments: vec![b"relay".to_vec()],
-            max_requests: 1,
-        });
-        let request = action.action_request()?;
-        action.resolve_dependencies()?;
-        assert_eq!(request.resolved_dependencies()?, action.action_request()?);
-        assert!(!action.discovers_dependencies());
-        assert_ne!(
-            request.action_fingerprint()?,
-            action.action_request()?.action_fingerprint()?
-        );
         Ok(())
     }
 

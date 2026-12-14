@@ -40,9 +40,8 @@ Workers obtain immutable CAS inputs, execute the action, and publish verified
 output manifests. The scheduler commits the receipt only after acquiring a
 lease on the verified worker-owned closure. A cache hit acquires an exact
 owner lease and restores the recorded outputs directly from a worker without
-executing the action. Rust native linking runs as part of the original compiler invocation. A live
-linker continuation may supply native linker inputs and capture its sidecars
-without restarting rustc. Compiler inputs and the selected toolchain are
+executing the action. Rust native linking runs as part of the original compiler invocation, with native
+linker inputs and companion outputs declared before admission. Compiler inputs and the selected toolchain are
 declared before launch; an incomplete declaration must be fixed in preparation,
 not by discarding a compiler result and executing it again. Dependency and
 toolchain metadata are not alternate result caches.

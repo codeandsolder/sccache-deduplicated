@@ -1259,20 +1259,17 @@ struct NeededResolution {
     selected: Option<PathBuf>,
 }
 
-/// The caller can supply a file only if no actual worker mutation
-/// prevents that pathname from naming it during the live invocation.
+/// A linker input is either available to the origin or declared as generated.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum LinkFileState {
     Caller,
     Generated,
-    Shadowed,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InputPresence {
     Physical,
     Generated,
-    Shadowed,
     Missing,
 }
 
@@ -1284,7 +1281,6 @@ impl InputPresence {
     ) -> Result<Self> {
         match file_state(path)? {
             LinkFileState::Generated => return Ok(Self::Generated),
-            LinkFileState::Shadowed => return Ok(Self::Shadowed),
             LinkFileState::Caller => {}
         }
         match fs::metadata(physical(path)?) {
@@ -1325,7 +1321,7 @@ impl LinkClosure {
                 self.incomplete = true;
             }
 
-            InputPresence::Generated | InputPresence::Shadowed => {}
+            InputPresence::Generated => {}
         }
         Ok(presence)
     }
@@ -1669,19 +1665,6 @@ impl LinkClosure {
             rpath_link,
             configuration,
         };
-        // The first pathname candidate of each explicit file is independent.
-        // Leave fallback directories and transitive script/archive selection
-        // to the ordered resolver below.
-        preflight_paths(
-            cwd,
-            operands.iter().filter_map(|operand| match operand {
-                Operand::File(path, _) | Operand::Script(path, _) | Operand::OpaqueFile(path) => {
-                    Some(path.as_path())
-                }
-                _ => None,
-            }),
-            file_state,
-        )?;
         resolver.resolve_operands(operands, default_paths, response_files)?;
         resolver.transitive_shared_libraries()?;
         if explicit_input_format {
@@ -1689,16 +1672,6 @@ impl LinkClosure {
         }
         Ok(resolver.closure)
     }
-}
-
-fn preflight_paths<'a>(
-    cwd: &Path,
-    paths: impl IntoIterator<Item = &'a Path>,
-    file_state: &dyn Fn(&Path) -> Result<LinkFileState>,
-) -> Result<()> {
-    super::super::link_capture::collect_probes(paths, |path| {
-        file_state(&cwd.join(path)).map(|_| ())
-    })
 }
 
 impl Resolver<'_> {
@@ -1739,9 +1712,6 @@ impl Resolver<'_> {
             self.add_search(&directory, SearchOrigin::Script)?;
         }
         self.infer_target(&operands)?;
-        if self.configuration.missing == MissingInputPolicy::Observed {
-            self.preflight_libraries(&operands)?;
-        }
         for response in response_files {
             self.record_opaque(&self.cwd.join(response))?;
         }
@@ -1791,16 +1761,8 @@ impl Resolver<'_> {
                 let Operand::File(path, _) = operand else {
                     continue;
                 };
-                let path = match self.find(path, None) {
-                    Ok(Some(path)) => path,
-                    Err(error)
-                        if error
-                            .downcast_ref::<super::super::link_capture::NeedLinkProbe>()
-                            .is_some() =>
-                    {
-                        return Err(error);
-                    }
-                    Ok(None) | Err(_) => continue,
+                let Ok(Some(path)) = self.find(path, None) else {
+                    continue;
                 };
                 if (self.file_state)(&path)? == LinkFileState::Caller
                     && let Some(identity) = Identity::read(&(self.physical)(&path)?)?
@@ -1980,31 +1942,6 @@ impl Resolver<'_> {
             name: name.to_owned(),
             candidates: self.library_candidates(name, mode)?.into_iter(),
             mode,
-        })
-    }
-
-    /// The established search list is an ordered prefix of any later
-    /// script-extended list. Batch only the first unresolved candidate of
-    /// each independent explicit library. Never select a candidate here,
-    /// probe past a known hit, or guess dependencies inside linker scripts.
-    fn preflight_libraries(&self, operands: &[Operand]) -> Result<()> {
-        use super::super::link_capture::{NeedLinkProbe, collect_probes};
-        collect_probes(operands, |operand| {
-            let Operand::Library(name, mode) = operand else {
-                return Ok(());
-            };
-            for path in self.library_candidates(name, *mode)? {
-                match self.exists(&path) {
-                    Ok(false) => {}
-                    Err(error) if error.downcast_ref::<NeedLinkProbe>().is_some() => {
-                        return Err(error);
-                    }
-                    // Compatibility, permission errors, and all later
-                    // search decisions belong to the actual ordered resolver.
-                    Ok(true) | Err(_) => break,
-                }
-            }
-            Ok(())
         })
     }
 
@@ -3012,166 +2949,6 @@ mod tests {
     }
 
     #[test]
-    fn direct_linkers_batch_initial_candidates_without_speculative_search() -> Result<()> {
-        use super::super::super::link_capture::NeedLinkProbe;
-        use crate::build_runtime::{
-            runtime_receipt::ObservedPath,
-            wire::{LinkProbe, LinkProbeKind},
-        };
-
-        let directory = tempfile::tempdir()?;
-        let root = directory.path();
-        for coff in [false, true] {
-            let arguments = if coff {
-                words(&[
-                    "/out:result.exe",
-                    "/libpath:fallback",
-                    "one.obj",
-                    "two.obj",
-                    "one.obj",
-                ])
-            } else {
-                words(&[
-                    "-o",
-                    "result",
-                    "-Lfallback",
-                    "one.obj",
-                    "two.obj",
-                    "one.obj",
-                ])
-            };
-            let expected = ["one.obj", "two.obj"]
-                .into_iter()
-                .map(|name| {
-                    Ok(LinkProbe {
-                        path: ObservedPath::new(root.join(name).as_os_str().as_bytes().to_vec())?,
-                        kind: LinkProbeKind::RegularFile,
-                    })
-                })
-                .collect::<Result<BTreeSet<_>>>()?;
-            let error = LinkClosure::discover_prepared(
-                arguments.clone(),
-                root,
-                LinkerSearch {
-                    coff,
-                    ..Default::default()
-                },
-                BTreeSet::new(),
-                &|path| Ok(path.to_owned()),
-                &|path| {
-                    Err(NeedLinkProbe(BTreeSet::from([LinkProbe {
-                        path: ObservedPath::new(path.as_os_str().as_bytes().to_vec())?,
-                        kind: LinkProbeKind::RegularFile,
-                    }]))
-                    .into())
-                },
-                &|path, budget| budget.read(path),
-            )
-            .expect_err("unobserved linker operands");
-            assert_eq!(
-                error
-                    .downcast_ref::<NeedLinkProbe>()
-                    .context("missing batch")?
-                    .0,
-                expected
-            );
-            let closure = LinkClosure::discover_prepared(
-                arguments,
-                root,
-                LinkerSearch {
-                    coff,
-                    ..Default::default()
-                },
-                BTreeSet::new(),
-                &|path| Ok(path.to_owned()),
-                &|path| {
-                    assert!(path == root.join("one.obj") || path == root.join("two.obj"));
-                    Ok(LinkFileState::Generated)
-                },
-                &|path, budget| budget.read(path),
-            )?;
-            assert!(closure.files.is_empty());
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn independent_library_searches_batch_only_their_first_unknown_candidate() -> Result<()> {
-        use super::super::super::link_capture::NeedLinkProbe;
-        use crate::build_runtime::{
-            runtime_receipt::ObservedPath,
-            wire::{LinkProbe, LinkProbeKind},
-        };
-        let directory = tempfile::tempdir()?;
-        let root = directory.path();
-        for name in ["first", "second"] {
-            fs::create_dir(root.join(name))?;
-        }
-        fs::write(root.join("first/liba.so"), b"!<arch>\n")?;
-        fs::write(root.join("first/liba.a"), b"!<arch>\n")?;
-        fs::write(root.join("first/libb.a"), b"!<arch>\n")?;
-        let probe = |name: &str| -> Result<LinkProbe> {
-            Ok(LinkProbe {
-                path: ObservedPath::new(root.join(name).as_os_str().as_bytes().to_vec())?,
-                kind: LinkProbeKind::RegularFile,
-            })
-        };
-        let discover = |known: &BTreeSet<LinkProbe>| {
-            LinkClosure::discover_prepared(
-                words(&["-Lfirst", "-Lsecond", "-la", "-lb", "-o", "result"]),
-                root,
-                LinkerSearch {
-                    missing: MissingInputPolicy::Observed,
-                    ..Default::default()
-                },
-                BTreeSet::new(),
-                &|path| Ok(path.to_owned()),
-                &|path| {
-                    let demand = LinkProbe {
-                        path: ObservedPath::new(path.as_os_str().as_bytes().to_vec())?,
-                        kind: LinkProbeKind::RegularFile,
-                    };
-                    if !known.contains(&demand) {
-                        return Err(NeedLinkProbe(BTreeSet::from([demand])).into());
-                    }
-                    // A worker-side mutation hides the caller's first a.so.
-                    Ok(if path == root.join("first/liba.so") {
-                        LinkFileState::Shadowed
-                    } else {
-                        LinkFileState::Caller
-                    })
-                },
-                &|path, budget| budget.read(path),
-            )
-        };
-        let mut known = BTreeSet::new();
-        for names in [
-            ["first/liba.so", "first/libb.so"],
-            ["first/liba.a", "first/libb.a"],
-        ] {
-            let error = discover(&known).expect_err("unobserved library candidates");
-            let pending = &error
-                .downcast_ref::<NeedLinkProbe>()
-                .context("missing library batch")?
-                .0;
-            assert_eq!(
-                pending,
-                &names
-                    .into_iter()
-                    .map(probe)
-                    .collect::<Result<BTreeSet<_>>>()?
-            );
-            known.extend(pending.iter().cloned());
-        }
-        let closure = discover(&known)?;
-        assert_eq!(
-            closure.files,
-            BTreeSet::from([root.join("first/liba.a"), root.join("first/libb.a")])
-        );
-        Ok(())
-    }
-
-    #[test]
     fn observed_missing_inputs_preserve_other_selected_operands() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let root = directory.path();
@@ -3210,54 +2987,6 @@ mod tests {
             } else {
                 "image"
             })));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn shadowed_caller_candidate_does_not_override_later_library() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let root = directory.path();
-        for name in ["first", "second"] {
-            fs::create_dir(root.join(name))?;
-            for library in ["libchosen.a", "chosen.lib"] {
-                fs::write(root.join(name).join(library), b"!<arch>\n")?;
-            }
-        }
-        for coff in [false, true] {
-            let arguments = if coff {
-                words(&[
-                    "/out:result.exe",
-                    "/libpath:first",
-                    "/libpath:second",
-                    "chosen.lib",
-                ])
-            } else {
-                words(&["-o", "result", "-Lfirst", "-Lsecond", "-lchosen"])
-            };
-            let closure = LinkClosure::discover_prepared(
-                arguments,
-                root,
-                LinkerSearch {
-                    coff,
-                    ..Default::default()
-                },
-                BTreeSet::new(),
-                &|path| Ok(path.to_owned()),
-                &|path| {
-                    Ok(if path.starts_with(root.join("first")) {
-                        LinkFileState::Shadowed
-                    } else {
-                        LinkFileState::Caller
-                    })
-                },
-                &|path, budget| budget.read(path),
-            )?;
-            let library = if coff { "chosen.lib" } else { "libchosen.a" };
-            assert_eq!(
-                closure.files,
-                BTreeSet::from([root.join("second").join(library)])
-            );
         }
         Ok(())
     }

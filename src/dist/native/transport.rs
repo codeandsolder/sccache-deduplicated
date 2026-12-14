@@ -616,36 +616,6 @@ impl NativeCacheClient {
         .map_err(Into::into)
     }
 
-    #[cfg(all(target_os = "linux", feature = "native-store"))]
-    pub(super) async fn await_dependency(
-        &self,
-        ticket: crate::build_runtime::wire::Ticket,
-        sequence: u32,
-        deadline: std::time::Instant,
-    ) -> Result<crate::build_runtime::wire::DependencyResolution> {
-        use crate::build_runtime::wire::{DependencyWatch, MESH_WAIT_DEPENDENCY};
-        let super::ActionRole::Worker(job) = self.role else {
-            anyhow::bail!("dependency observation requires worker identity");
-        };
-        let result: std::result::Result<_, crate::build_runtime::wire::LeaseRenewalFailure> = self
-            .mesh_watch(
-                self.peer.scheduler_id(),
-                sccache_cluster_identity::Role::Scheduler,
-                &self.cache_routes(),
-                MESH_WAIT_DEPENDENCY,
-                &DependencyWatch {
-                    ticket,
-                    job: job.0,
-                    sequence,
-                },
-                RequestDeadline::new(
-                    deadline.saturating_duration_since(std::time::Instant::now()),
-                )?,
-            )
-            .await?;
-        result.map_err(control_failure)
-    }
-
     pub(super) async fn watch_publication(
         &self,
         ticket: crate::build_runtime::wire::Ticket,

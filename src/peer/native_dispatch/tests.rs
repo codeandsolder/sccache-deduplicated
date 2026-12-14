@@ -69,7 +69,6 @@ fn assignment(marker: u8) -> Result<NativeAssignment> {
         input_closure: sccache::dist::NativeInputClosure::default(),
         spec: ExecutionSpec {
             unkeyed_environment: std::collections::BTreeSet::new(),
-            late_link: None,
             incremental_auxiliary: None,
             rust_argument_offset: None,
             incremental_toolchain: None,

@@ -199,10 +199,6 @@ fn worker_private_path(
     private_roots
         .iter()
         .any(|root| path.within(root.as_bytes()))
-        || spec
-            .late_link
-            .as_ref()
-            .is_some_and(|link| path.within(link.control.as_bytes()))
         || (private_temp(&spec.command)
             && path.within(TEMP_DIRECTORY.as_bytes())
             && spec

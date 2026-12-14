@@ -29,9 +29,9 @@ use crate::build_runtime::{
     PreparedTree, ResultId, ResultManifest, TreeId, TreeManifest, TreePath,
     wire::{
         AdmissionPolicy, BlobSourcePlan, ClientDeliveryObservation, EarlyArtifactReceipt,
-        InputDemand, InputPoll, LinkOutputs, NativeAdmission, NativeRunResult, NativeStatus,
-        RecomputeQuote, RecomputeQuoteReply, RecomputeQuoteRequest, RecomputeReserveRequest,
-        ScheduleReply, Ticket, WorkerAllocation,
+        InputDemand, InputPoll, NativeAdmission, NativeRunResult, NativeStatus, RecomputeQuote,
+        RecomputeQuoteReply, RecomputeQuoteRequest, RecomputeReserveRequest, ScheduleReply, Ticket,
+        WorkerAllocation,
     },
 };
 
@@ -199,15 +199,6 @@ impl NativeProgress {
     }
 }
 
-pub type OriginDependencyResolver = Box<
-    dyn FnMut(
-            &crate::build_runtime::wire::DependencyDemand,
-        ) -> Result<(
-            crate::build_runtime::wire::DependencyResolution,
-            Vec<PreparedTree>,
-            BTreeMap<String, PathBuf>,
-        )> + Send,
->;
 pub(super) type EarlyGroups = BTreeMap<String, Arc<super::result_session::NativeResultSession>>;
 
 #[derive(PartialEq, Eq)]
@@ -232,31 +223,6 @@ fn report_waiting_producer(
 }
 
 pub(super) trait InputProvider {
-    fn resolve_dependency(
-        &mut self,
-        _demand: &crate::build_runtime::wire::DependencyDemand,
-    ) -> Result<crate::build_runtime::wire::DependencyResolution> {
-        bail!("native action has no origin linker resolver")
-    }
-
-    fn reset_dependencies(&mut self) {}
-
-    fn link_outputs(&self) -> Option<&LinkOutputs> {
-        None
-    }
-
-    fn effective_spec<'s>(
-        &self,
-        spec: &'s ExecutionSpec,
-    ) -> Result<std::borrow::Cow<'s, ExecutionSpec>> {
-        match self.link_outputs() {
-            Some(outputs) if !outputs.is_empty() => {
-                Ok(std::borrow::Cow::Owned(spec.with_link_outputs(outputs)?))
-            }
-            _ => Ok(std::borrow::Cow::Borrowed(spec)),
-        }
-    }
-
     fn trace_context(&self) -> Option<TraceContext> {
         activity::trace_context()
     }
@@ -280,9 +246,6 @@ pub(super) trait InputProvider {
 pub(super) struct LocalInputs<'a> {
     sources: InputSources,
     early: Option<EarlyLocal<'a>>,
-    dependency_resolver: Option<OriginDependencyResolver>,
-    link_outputs: LinkOutputs,
-    link_destinations: BTreeMap<String, PathBuf>,
 }
 
 struct EarlyLocal<'a> {
@@ -300,18 +263,7 @@ impl<'a> LocalInputs<'a> {
         Ok(Self {
             sources: InputSources::new(inputs, &spec.input_trees())?,
             early: None,
-            dependency_resolver: None,
-            link_outputs: BTreeMap::new(),
-            link_destinations: BTreeMap::new(),
         })
-    }
-
-    pub(super) fn with_dependency_resolver(
-        mut self,
-        resolver: Option<OriginDependencyResolver>,
-    ) -> Self {
-        self.dependency_resolver = resolver;
-        self
     }
 
     fn enable_early(
@@ -337,27 +289,6 @@ impl<'a> LocalInputs<'a> {
         Ok(())
     }
 
-    pub(super) fn final_destinations(
-        &self,
-        spec: &ExecutionSpec,
-        initial: &BTreeMap<String, PathBuf>,
-        destinations: &super::intermediate::Destinations,
-    ) -> Result<Option<super::intermediate::Destinations>> {
-        if self.link_destinations.is_empty() {
-            return Ok(None);
-        }
-        let mut combined = initial.clone();
-        for (name, path) in &self.link_destinations {
-            ensure!(
-                combined.insert(name.clone(), path.clone()).is_none(),
-                "late linker delivery overlaps initial destination"
-            );
-        }
-        let mut verified = verify_destinations(spec, &combined)?;
-        verified.retain(|name, _| self.link_destinations.contains_key(name));
-        Ok(Some(destinations.with_eager_companions(verified)?))
-    }
-
     fn matching_sources(&self, blob: BlobRef) -> impl Iterator<Item = OpenedBlob> + '_ {
         self.sources.local(blob)
     }
@@ -372,39 +303,6 @@ impl<'a> LocalInputs<'a> {
 }
 
 impl InputProvider for LocalInputs<'_> {
-    fn resolve_dependency(
-        &mut self,
-        demand: &crate::build_runtime::wire::DependencyDemand,
-    ) -> Result<crate::build_runtime::wire::DependencyResolution> {
-        if demand.sequence == 0 {
-            self.reset_dependencies();
-        }
-        let (resolution, trees, destinations) =
-            self.dependency_resolver
-                .as_mut()
-                .context("missing origin linker resolver")?(demand)?;
-        ensure!(
-            resolution.outputs.keys().eq(destinations.keys()),
-            "late linker destination contract mismatch"
-        );
-        for tree in trees {
-            self.sources.insert(tree)?;
-        }
-        self.link_outputs.clone_from(&resolution.outputs);
-        self.link_destinations = destinations;
-        Ok(resolution)
-    }
-
-    fn reset_dependencies(&mut self) {
-        self.sources.reset_dependencies();
-        self.link_outputs.clear();
-        self.link_destinations.clear();
-    }
-
-    fn link_outputs(&self) -> Option<&LinkOutputs> {
-        Some(&self.link_outputs)
-    }
-
     fn early_groups(&self) -> EarlyGroups {
         self.early
             .as_ref()
@@ -853,7 +751,7 @@ impl NativeCacheClient {
             destinations,
             ActionSelection::ordinary(policy),
             None,
-            (BTreeSet::new(), None),
+            BTreeSet::new(),
         )
     }
 
@@ -878,7 +776,7 @@ impl NativeCacheClient {
                 expected: Some(expected),
             },
             None,
-            (BTreeSet::new(), None),
+            BTreeSet::new(),
         )
     }
 
@@ -889,7 +787,7 @@ impl NativeCacheClient {
         destinations: &BTreeMap<String, PathBuf>,
         policy: &NativeBuildPolicy,
         retention: (&super::result_session::Registry, u32),
-        delivery: (BTreeSet<Ticket>, Option<OriginDependencyResolver>),
+        delivery: BTreeSet<Ticket>,
     ) -> Result<NativeBuildResult> {
         self.run_action_inner(
             spec,
@@ -908,7 +806,7 @@ impl NativeCacheClient {
         destinations: &BTreeMap<String, PathBuf>,
         selection: ActionSelection<'_>,
         retention: Option<(&super::result_session::Registry, u32)>,
-        delivery: (BTreeSet<Ticket>, Option<OriginDependencyResolver>),
+        delivery: BTreeSet<Ticket>,
     ) -> Result<NativeBuildResult> {
         let client = if self.action.is_some() {
             self.clone()
@@ -932,7 +830,7 @@ impl NativeCacheClient {
         destinations: &BTreeMap<String, PathBuf>,
         selection: ActionSelection<'_>,
         retention: Option<(&super::result_session::Registry, u32)>,
-        (mut retained, resolver): (BTreeSet<Ticket>, Option<OriginDependencyResolver>),
+        mut retained: BTreeSet<Ticket>,
     ) -> Result<NativeBuildResult> {
         self.check_action()?;
         let policy = selection.build;
@@ -940,10 +838,10 @@ impl NativeCacheClient {
         let initial_destinations = verify_destinations(spec, destinations)?;
         let destinations = super::intermediate::Destinations::new(
             spec,
-            initial_destinations.clone(),
+            initial_destinations,
             policy.artifact_delivery(),
         )?;
-        let mut inputs = LocalInputs::new(spec, inputs)?.with_dependency_resolver(resolver);
+        let mut inputs = LocalInputs::new(spec, inputs)?;
         retained.extend(destinations.sessions());
         let groups = super::result_session::resolve_groups(retained, retention)?;
         let action = self
@@ -963,17 +861,10 @@ impl NativeCacheClient {
                 } => {
                     inputs.progress(NativeProgress::Phase(Phase::RestoreOutputs))?;
                     let renewal = delivery.renewal(policy.renewal_interval)?;
-                    let effective_spec = inputs.effective_spec(spec)?;
-                    let late_destinations = inputs.final_destinations(
-                        &effective_spec,
-                        &initial_destinations,
-                        &destinations,
-                    )?;
-                    let final_destinations = late_destinations.as_ref().unwrap_or(&destinations);
                     let (prepared, declared) = prepare_result(
-                        &effective_spec,
+                        spec,
                         &manifest,
-                        &final_destinations.eager,
+                        &destinations.eager,
                         &inputs,
                         policy.max_result_bytes,
                         policy.delivery_umask,
@@ -982,7 +873,6 @@ impl NativeCacheClient {
                     if source == NativeBuildSource::Hit
                         && manifest.success()
                         && selection.expected.is_none()
-                        && !spec.discovers_dependencies()
                     {
                         let _interval = TraceInterval::new(IntervalKind::ResultComparison);
                         if let Some(replacement) = delivery.consider_recompute(
@@ -1028,7 +918,7 @@ impl NativeCacheClient {
                     let _interval = TraceInterval::new(IntervalKind::ResultInstall);
                     let output = staged.install_action(
                         action,
-                        final_destinations,
+                        &destinations,
                         &manifest,
                         policy.delivery_umask,
                     )?;
@@ -1059,52 +949,9 @@ impl NativeCacheClient {
         self.acquire_action_checked(spec, inputs, ActionSelection::ordinary(policy), selected)
     }
 
-    fn replay_dependency_discovery(
-        &self,
-        spec: &mut ExecutionSpec,
-        bytes: &[u8],
-        inputs: &mut impl InputProvider,
-    ) -> Result<bool> {
-        use crate::build_runtime::wire::{
-            DependencyDecision, DependencyDemand, DependencyDiscovery,
-        };
-        ensure!(
-            u64::try_from(bytes.len())? <= self.metadata_limit,
-            "link discovery exceeds metadata limit"
-        );
-        ensure!(spec.late_link.is_some(), "unexpected linker discovery");
-        let DependencyDiscovery(links) = DependencyDiscovery::decode(bytes)?;
-        let mut outputs = BTreeMap::new();
-        for (sequence, request) in links.into_iter().enumerate() {
-            let demand = DependencyDemand {
-                sequence: u32::try_from(sequence)?,
-                request: crate::build_runtime::wire::DependencyRequest::Link(Box::new(request)),
-            };
-            let resolution = match inputs.resolve_dependency(&demand) {
-                Ok(resolution) => resolution,
-                Err(error) => {
-                    debug!("dependency receipt cannot be replayed: {error:#}");
-                    return Ok(false);
-                }
-            };
-            if !matches!(resolution.decision, DependencyDecision::Link(_)) {
-                return Ok(false);
-            }
-            if let Err(error) = resolution.validate(&demand, &spec.root, &outputs) {
-                debug!("dependency receipt cannot be replayed: {error:#}");
-                return Ok(false);
-            }
-            outputs = resolution.outputs;
-            spec.root = resolution.root;
-        }
-        *spec = spec.with_link_outputs(&outputs)?;
-        spec.resolve_dependencies()?;
-        Ok(true)
-    }
-
     #[expect(
         clippy::too_many_lines,
-        reason = "one admission state machine owns the reservation and its retry transitions"
+        reason = "keep the admission transaction and reservation ownership together"
     )]
     fn acquire_action_checked(
         &self,
@@ -1116,11 +963,8 @@ impl NativeCacheClient {
         let policy = selection.build;
         validate_policy(policy)?;
         let mut mode = policy.mode;
-        let mut rejected_discoveries = BTreeSet::new();
         spec.validate()?;
-        let initial = spec;
-        let mut spec = initial.clone();
-        let mut input_trees = spec.input_trees();
+        let input_trees = spec.input_trees();
         inputs.progress(NativeProgress::Phase(Phase::CacheLookup))?;
         let start = Instant::now();
         let mut declared = BTreeMap::new();
@@ -1128,72 +972,25 @@ impl NativeCacheClient {
         let trace = inputs.trace_context();
         let mut waiting = ProducerWait::Idle;
         let mut reservation = super::admission::Reservation::open(self, self.timeout)?;
-        let mut reusable = false;
 
         loop {
             self.check_action()?;
             let remaining = policy.timeout.saturating_sub(start.elapsed());
             ensure!(!remaining.is_zero(), "native admission timed out");
-            let discovers = spec.discovers_dependencies();
-            let replaying = initial.discovers_dependencies() && !discovers;
-            let query = AdmissionPolicy {
-                mode,
-                lookup_only: replaying,
-                rejected_discoveries: if discovers {
-                    rejected_discoveries.clone()
-                } else {
-                    BTreeSet::new()
-                },
-            };
-            let admission = match reservation.admit(trace, &spec, &query, &declared) {
-                // A long origin-side replay can outlive an otherwise idle
-                // admission. An explicit expiry (not a transport failure)
-                // proves the old ticket cannot publish or own a compiler.
-                Err(error) if reusable && super::lease_revoked(&error) => {
-                    ensure!(
-                        declared.is_empty() && accepted_inputs.is_empty(),
-                        "replay reservation cannot hold input negotiation"
-                    );
-                    drop(reservation);
-                    reservation = super::admission::Reservation::open(self, remaining)?;
-                    reusable = false;
-                    continue;
-                }
-                reply => reply?,
-            };
-            reusable = false;
+            let query = AdmissionPolicy { mode };
+            let admission = reservation.admit(trace, spec, &query, &declared)?;
             accepted_inputs.extend(declared.keys().copied());
             declared.clear();
             let resumed = !matches!(admission, NativeAdmission::InFlight { .. })
                 && std::mem::replace(&mut waiting, ProducerWait::Idle) != ProducerWait::Idle;
             match admission {
-                NativeAdmission::Discovery { generation, bytes } => {
-                    ensure!(
-                        mode == ActionMode::Reuse && discovers,
-                        "unexpected discovery metadata"
-                    );
-                    ensure!(
-                        rejected_discoveries.insert(generation),
-                        "scheduler repeated an excluded discovery generation"
-                    );
-                    if !self.replay_dependency_discovery(&mut spec, &bytes, inputs)? {
-                        spec = initial.clone();
-                    }
-                }
                 NativeAdmission::Hit { ticket, manifest } => {
-                    ensure!(
-                        mode == ActionMode::Reuse && !discovers,
-                        "unexpected exact cache hit"
-                    );
-                    let mut selected = selected.clone();
-                    if let Some(outputs) = inputs.link_outputs() {
-                        selected.extend(outputs.keys().cloned());
-                    }
+                    ensure!(mode == ActionMode::Reuse, "unexpected exact cache hit");
                     let pin = self.admission_pin(
                         &mut reservation,
                         ticket,
                         trace,
-                        &selected,
+                        selected,
                         resumed,
                         inputs,
                     )?;
@@ -1210,11 +1007,7 @@ impl NativeCacheClient {
                     }
                     // Reject the receipt before any output staging or transfer.
                     drop(pin);
-                    if replaying {
-                        spec = initial.clone();
-                    } else {
-                        mode = ActionMode::Refresh;
-                    }
+                    mode = ActionMode::Refresh;
                 }
                 NativeAdmission::InFlight {
                     producer,
@@ -1222,21 +1015,14 @@ impl NativeCacheClient {
                 } => {
                     self.check_action()?;
                     report_waiting_producer(inputs, trace, &mut waiting, producer)?;
-                    // No speculative duplicate compilation. A new successful
-                    // discovery publication has a new catalog generation,
-                    // even if its receipt bytes have not changed.
+                    // Wait for the existing producer instead of duplicating compilation.
                     reservation.wait_for_producer(
                         generation,
                         policy.timeout.saturating_sub(start.elapsed()),
                     )?;
                     continue;
                 }
-                NativeAdmission::LookupMiss => {
-                    ensure!(replaying, "unexpected lookup-only miss");
-                    spec = initial.clone();
-                }
                 NativeAdmission::MissingInputs { trees } => {
-                    ensure!(!replaying, "lookup-only admission requested input trees");
                     self.check_action()?;
                     if resumed {
                         inputs.progress(NativeProgress::Phase(Phase::CacheLookup))?;
@@ -1256,7 +1042,6 @@ impl NativeCacheClient {
                     continue;
                 }
                 NativeAdmission::Compile { ticket } => {
-                    ensure!(!replaying, "lookup-only admission reserved a compiler");
                     let pin = self.admission_pin(
                         &mut reservation,
                         ticket,
@@ -1275,24 +1060,13 @@ impl NativeCacheClient {
                             mode,
                             ..policy.clone()
                         };
-                        return self.run_admitted(pin, &spec, inputs, &effective, start);
+                        return self.run_admitted(pin, spec, inputs, &effective, start);
                     }
                 }
             }
-            // Discovery and lookup-only misses leave the original inert
-            // ticket available. Only a terminal hit/compile transfers it
-            // to a Pin; do not cancel/open between historical candidates.
-            if spec.discovers_dependencies() {
-                inputs.reset_dependencies();
-            }
-            input_trees = spec.input_trees();
             declared.clear();
             accepted_inputs.clear();
-            if reservation.available() {
-                reusable = true;
-            } else {
-                reservation = super::admission::Reservation::open(self, self.timeout)?;
-            }
+            reservation = super::admission::Reservation::open(self, self.timeout)?;
         }
     }
 
@@ -1432,12 +1206,7 @@ impl NativeCacheClient {
         );
         let result = match result {
             Ok(std::ops::ControlFlow::Break(manifest)) => {
-                validate_manifest(
-                    inputs.effective_spec(spec)?.as_ref(),
-                    &manifest,
-                    policy.max_result_bytes,
-                    None,
-                )?;
+                validate_manifest(spec, &manifest, policy.max_result_bytes, None)?;
                 let publication = Publication {
                     allocation,
                     manifest: manifest.clone(),
@@ -1595,11 +1364,9 @@ impl NativeCacheClient {
         early: &mut (impl futures::Stream<Item = Result<Option<EarlyArtifactReceipt>>> + Unpin),
     ) -> Result<()> {
         let runtime = crate::http_client::io_runtime()?;
-        let initial_inputs = input_trees;
-        let mut input_trees = initial_inputs.clone();
         let mut recovery = InputRecovery::default();
         let mut early_done = false;
-        let mut watch = crate::build_runtime::wire::InputWatch::new(ticket);
+        let watch = crate::build_runtime::wire::InputWatch::new(ticket);
         while !finished.is_cancelled() {
             self.check_action()?;
             let deadline = super::transport::RequestDeadline::new(
@@ -1627,33 +1394,8 @@ impl NativeCacheClient {
                     inputs.progress(NativeProgress::Phase(Phase::RunDistributed))?;
                     break;
                 }
-                Some(InputPoll::InitialStagingComplete) => {
-                    watch.initial_staging_seen = true;
-                    inputs.progress(NativeProgress::Phase(Phase::RunDistributed))?;
-                }
                 Some(InputPoll::Waiting) => {
                     bail!("mesh input observation returned a nonterminal wait")
-                }
-                Some(InputPoll::Dependency(demand)) => {
-                    recovery.clear();
-                    let resolution = inputs.resolve_dependency(&demand)?;
-                    let active = resolution.active_inputs(initial_inputs);
-                    let mut manifests = BTreeMap::new();
-                    for id in active.difference(&input_trees) {
-                        let manifest = inputs.manifest(*id)?;
-                        ensure!(
-                            manifest.id()? == *id,
-                            "link input provider supplied wrong tree"
-                        );
-                        manifests.insert(*id, manifest);
-                    }
-                    let supply = crate::build_runtime::wire::DependencySupply {
-                        sequence: demand.sequence,
-                        resolution,
-                        manifests,
-                    };
-                    self.replay_control::<_, ()>("dependency_supply", &(ticket, supply))?;
-                    input_trees = active;
                 }
                 Some(InputPoll::Demand {
                     input: demand,
@@ -2212,7 +1954,6 @@ mod result_tests {
         let intermediate = intermediate.prepare()?;
         let spec = ExecutionSpec {
             unkeyed_environment: std::collections::BTreeSet::new(),
-            late_link: None,
             incremental_auxiliary: None,
             rust_argument_offset: None,
             incremental_toolchain: None,

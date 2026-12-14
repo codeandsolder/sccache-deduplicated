@@ -407,32 +407,6 @@ impl Destinations {
         }
         Ok(result)
     }
-    /// Late companions are ordinary named files. They use the verified
-    /// eager stream even inside a private FUSE namespace, avoiding a new
-    /// retention lease after the action has already been admitted.
-    pub(super) fn with_eager_companions(
-        &self,
-        companions: BTreeMap<String, PathBuf>,
-    ) -> Result<Self> {
-        let mut eager = self.eager.clone();
-        for (name, path) in companions {
-            ensure!(
-                !self.lazy.contains_key(&name) && eager.insert(name, path).is_none(),
-                "late linker companion overlaps delivery"
-            );
-        }
-        Ok(Self {
-            eager,
-            lazy: self.lazy.clone(),
-            installed: Mutex::new(
-                self.installed
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("early output map poisoned"))?
-                    .clone(),
-            ),
-        })
-    }
-
     pub(super) fn sessions(&self) -> BTreeSet<Ticket> {
         self.lazy.values().map(|(_, session)| *session).collect()
     }

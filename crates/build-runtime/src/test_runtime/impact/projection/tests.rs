@@ -56,7 +56,6 @@ fn add(
     let id = input.id()?;
     let spec = ExecutionSpec {
         unkeyed_environment: std::collections::BTreeSet::new(),
-        late_link: None,
         incremental_auxiliary: None,
         rust_argument_offset: None,
         incremental_toolchain: None,
@@ -386,7 +385,6 @@ fn runtime_spec(root: &TreeManifest) -> Result<ExecutionSpec> {
     let id = root.id()?;
     Ok(ExecutionSpec {
         unkeyed_environment: std::collections::BTreeSet::new(),
-        late_link: None,
         incremental_auxiliary: None,
         rust_argument_offset: None,
         incremental_toolchain: None,
