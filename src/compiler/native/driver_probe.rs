@@ -227,9 +227,10 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
             Some(ArgData::Output(_)) if args.iter().any(|arg| arg == "-###") => {}
             Some(ArgData::TooHardFlag)
                 if matches!(flag, b"-fsyntax-only" | b"-E" | b"-M" | b"-MM") => {}
-            Some(ArgData::TooHard(_) | ArgData::TooHardFlag) => return None,
             Some(
-                ArgData::Output(_)
+                ArgData::TooHard(_)
+                | ArgData::TooHardFlag
+                | ArgData::Output(_)
                 | ArgData::DepArgumentPath(_)
                 | ArgData::NeedDepTarget
                 | ArgData::SerializeDiagnostics(_)
@@ -673,7 +674,7 @@ impl DriverProbe {
             return self.run_global(stdin, report);
         }
         if self.shape.source_action && !self.shape.native_cpu {
-            return self.run_observed(stdin);
+            return self.run_observed(stdin.as_deref());
         }
         let environment = if closed
             && self.managed.is_some()
@@ -720,7 +721,7 @@ impl DriverProbe {
         clippy::too_many_lines,
         reason = "source query preparation and native execution use the ordinary compiler plan in one transaction"
     )]
-    fn run_observed(self, stdin: Option<Vec<u8>>) -> Result<CompileFinished> {
+    fn run_observed(self, stdin: Option<&[u8]>) -> Result<CompileFinished> {
         use anyhow::Context as _;
         let started = Instant::now();
         let transformer = crate::dist::PathTransformer::new();
@@ -815,7 +816,7 @@ impl DriverProbe {
             ),
             (&self.client.toolchain_digests, Some(&native)),
         )?;
-        plan.configure_delivery(stdin.as_deref(), false)?;
+        plan.configure_delivery(stdin, false)?;
         let (result, key) = self.pool.block_on(Arc::clone(&self.client).execute(
             plan,
             self.mode,
