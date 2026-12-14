@@ -2250,7 +2250,9 @@ fn negotiated_tree_result_shares_validated_metadata_through_commit() -> Result<(
         let Phase::Ready(Ready::Result(lease)) = &state.phase else {
             bail!("result not committed");
         };
-        lease.verified_manifest()
+        let verified = lease.verified_manifest();
+        drop(state);
+        verified
     };
     assert!(Arc::ptr_eq(&preview, &verified));
     let observation = ClientDeliveryObservation {
@@ -2268,6 +2270,7 @@ fn negotiated_tree_result_shares_validated_metadata_through_commit() -> Result<(
             .record_client_delivery(ticket, test_peer(9), observation)?
             .is_none()
     );
+    drop(service);
     Ok(())
 }
 

@@ -1109,12 +1109,7 @@ mod tests {
                 .await?,
             OwnerAdmission::Hit(_)
         ));
-        assert!(
-            permit
-                .publish(a, VerifiedOwnerManifest::new(original.clone())?)
-                .await
-                .is_err()
-        );
+        assert!(permit.publish(a, lease.verified_manifest()).await.is_err());
         let permit = results
             .reserve_recompute(None, fingerprint.clone(), witness, b)
             .await?
@@ -1124,10 +1119,8 @@ mod tests {
             .reserve_recompute(None, fingerprint.clone(), witness, b)
             .await?
             .context("cancelled reservation was not released")?;
-        let replacement = publish_worker(&second, &fingerprint, b"same bytes")?;
-        let updated = permit
-            .publish(b, VerifiedOwnerManifest::new(replacement)?)
-            .await?;
+        publish_worker(&second, &fingerprint, b"same bytes")?;
+        let updated = permit.publish(b, lease.verified_manifest()).await?;
         assert_eq!(updated.id(), lease.id());
         assert_eq!(updated.worker(), b);
         assert!(lease.valid());
