@@ -1603,6 +1603,8 @@ pub enum NativeRunRequest {
 pub const MESH_WATCH_JOB: u16 = 1;
 pub const MESH_WATCH_PUBLICATION: u16 = 2;
 pub const MESH_WATCH_RECEIPTS: u16 = 10;
+pub const MESH_UPDATE_RECEIPTS: u16 = 21;
+pub const MESH_RECEIPT_EVENTS: u16 = 22;
 pub const MESH_WATCH_DELEGATION: u16 = 11;
 pub const MESH_WATCH_ADMISSION: u16 = 12;
 
@@ -1624,6 +1626,25 @@ pub struct DelegationWatch {
 pub struct ReceiptClaim {
     pub job: u64,
     pub ticket: Ticket,
+}
+
+/// A connection-owned receipt subscription. Only reconnects need a full snapshot.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ReceiptWatchOpen {
+    pub subscription: Ticket,
+    pub claims: Vec<ReceiptClaim>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct ReceiptWatchDelta {
+    pub added: Vec<ReceiptClaim>,
+    pub removed: Vec<ReceiptClaim>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ReceiptWatchUpdate {
+    pub subscription: Ticket,
+    pub delta: ReceiptWatchDelta,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
