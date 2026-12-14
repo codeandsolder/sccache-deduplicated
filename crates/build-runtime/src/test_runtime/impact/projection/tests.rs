@@ -57,13 +57,11 @@ fn add(
     let spec = ExecutionSpec {
         unkeyed_environment: std::collections::BTreeSet::new(),
         late_link: None,
-        runtime_dependencies: crate::wire::RuntimeDependencies::Static,
         rust_argument_offset: None,
         incremental_toolchain: None,
         early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
         working_inputs: BTreeSet::new(),
-        working_producer: None,
         scratch: BTreeSet::new(),
         platform: ContentId::of(b"linux"),
         root: ExecutionRoot {
@@ -388,13 +386,11 @@ fn runtime_spec(root: &TreeManifest) -> Result<ExecutionSpec> {
     Ok(ExecutionSpec {
         unkeyed_environment: std::collections::BTreeSet::new(),
         late_link: None,
-        runtime_dependencies: crate::wire::RuntimeDependencies::Static,
         rust_argument_offset: None,
         incremental_toolchain: None,
         early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
         working_inputs: BTreeSet::new(),
-        working_producer: None,
         scratch: BTreeSet::new(),
         platform: ContentId::of(b"runtime"),
         root: ExecutionRoot {

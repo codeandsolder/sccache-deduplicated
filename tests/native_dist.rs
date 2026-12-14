@@ -98,7 +98,7 @@ impl Process {
         let mut filter = if role == "node" {
             "info,sccache::server=debug,sccache::compiler=debug,sccache_build::discovery=debug,native_command_arguments=trace,native_placement_replay=trace,native_body_transfer=trace".to_owned()
         } else {
-            "info,native_placement_replay=trace,native_body_transfer=trace,native_runtime_observation=debug,sccache_build::execution=debug".to_owned()
+            "info,native_placement_replay=trace,native_body_transfer=trace,native_link_continuation=debug,sccache_build::execution=debug".to_owned()
         };
         if profile {
             filter.push_str(",native_digest_read=trace,sccache::compiler::probe_memo=trace");
@@ -16357,13 +16357,11 @@ fn assembler_fixture_spec(
     Ok(ExecutionSpec {
         unkeyed_environment: std::collections::BTreeSet::new(),
         late_link: None,
-        runtime_dependencies: sccache::build_runtime::wire::RuntimeDependencies::Static,
         rust_argument_offset: None,
         incremental_toolchain: None,
         early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
         working_inputs: std::collections::BTreeSet::default(),
-        working_producer: None,
         scratch: std::collections::BTreeSet::default(),
         platform: ContentId::of(PLATFORM.as_bytes()),
         root: ExecutionRoot::resolve(
@@ -16372,13 +16370,11 @@ fn assembler_fixture_spec(
                 directories: root_tree.manifest().root,
                 layers: vec![
                     TreeLayer {
-                        kind: sccache::build_runtime::TreeLayerKind::Immutable,
                         tree: root_tree.id(),
                         source: None,
                         destination: None,
                     },
                     TreeLayer {
-                        kind: sccache::build_runtime::TreeLayerKind::Immutable,
                         tree: source_tree.id(),
                         source: None,
                         destination: Some(TreePath::new(b"src".to_vec())?),

@@ -137,8 +137,8 @@ fn output_manifest(files: u32) -> Result<ResultManifest> {
 #[ignore = "allocation and CPU benchmark"]
 fn repeated_runtime_namespace_metadata() -> Result<()> {
     use sccache_build::{
-        BuildPath, PreparedComposition, PreparedTree, ReferenceBlobProvider, TreeLayerKind,
-        TreeRecipe, runtime_receipt::namespace::ManifestNamespace,
+        BuildPath, PreparedComposition, PreparedTree, ReferenceBlobProvider, TreeRecipe,
+        runtime_receipt::namespace::ManifestNamespace,
     };
     let provider = ReferenceBlobProvider::new(|_| bail!("metadata benchmark read content"));
     let toolchain = PreparedTree::from_references(tree(0, 20_000)?, &provider)?;
@@ -158,11 +158,10 @@ fn repeated_runtime_namespace_metadata() -> Result<()> {
     );
     let runtime = PreparedTree::from_references(runtime, &provider)?;
     let packages = vec![toolchain, runtime];
-    let mut recipe = TreeRecipe::union(
+    let recipe = TreeRecipe::union(
         TreeMetadata::COMPILER_DIRECTORY,
         packages.iter().map(PreparedTree::id),
     );
-    recipe.layers[1].kind = TreeLayerKind::RuntimeContent;
     let snapshot = PreparedComposition::new(recipe.clone(), &packages)?.finish_namespace()?;
     let id = snapshot.root().id;
     let response = TreeManifest {
@@ -197,8 +196,8 @@ fn repeated_runtime_namespace_metadata() -> Result<()> {
         || {
             concurrent(&|| {
                 for _ in 0..5 {
-                    let (mut root, members) = recipe.compose_prepared_membership(&packages)?;
-                    ensure!(members.is_empty() && root.id()? == id);
+                    let mut root = recipe.compose_prepared(&packages)?;
+                    ensure!(root.id()? == id);
                     root.entries.extend(response.entries.clone());
                     root.validate()?;
                     let namespace = ManifestNamespace::new(&root, BTreeMap::new())?;

@@ -296,10 +296,6 @@ impl ExecutionSpec {
         if !self.rust_incremental_enabled() {
             return Ok(None);
         }
-        ensure!(
-            self.runtime_dependencies == crate::wire::RuntimeDependencies::Static,
-            "incremental compilation requires declared inputs"
-        );
         let command = &self.command;
         let root =
             versioned_source_root(command.cwd.as_bytes(), &command.environment).or_else(|| {

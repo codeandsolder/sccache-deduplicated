@@ -1422,7 +1422,6 @@ mod tests {
             hardlinks: std::collections::BTreeSet::new(),
             directories: policy().directory,
             layers: vec![TreeLayer {
-                kind: crate::TreeLayerKind::Immutable,
                 tree: id,
                 source: Some(TreePath::new(b"component".to_vec())?),
                 destination: Some(TreePath::new(b"toolchain".to_vec())?),

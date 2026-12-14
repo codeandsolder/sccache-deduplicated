@@ -592,7 +592,6 @@ struct PreparedBuild {
     root: Arc<TreeLease>,
     writable: BTreeSet<BuildPath>,
     incremental: Option<IncrementalWorkspace>,
-    observed: bool,
 }
 
 fn host_path(bytes: &[u8]) -> &Path {
@@ -699,13 +698,12 @@ fn capture_locations(
 }
 
 /// Traced execution must not expose optional physical mount boundaries.
-const fn exact_input_mounts(observed: bool) -> bool {
-    observed
-        || cfg!(all(
-            feature = "normalized-discovery",
-            target_env = "gnu",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))
+const fn exact_input_mounts() -> bool {
+    cfg!(all(
+        feature = "normalized-discovery",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))
 }
 
 /// The complete invocation and all mandatory bindings share one Bubblewrap
@@ -971,8 +969,7 @@ impl PreparedBuild {
         // An optional bind overlay changes observable mount boundaries and
         // inode/device relations. These must not depend on resident CAS views
         // when an execution receipt is replayed against the immutable root.
-        let observed = spec.runtime_dependencies.observes();
-        let capacity = if exact_input_mounts(observed) {
+        let capacity = if exact_input_mounts() {
             0
         } else {
             overlay_capacity(&invocation, &leases, &writable, incremental.is_some())
@@ -1010,7 +1007,6 @@ impl PreparedBuild {
             root,
             writable,
             incremental,
-            observed,
         })
     }
 }
@@ -1399,11 +1395,9 @@ impl LinkExecution<'_> {
             target_env = "gnu",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        // Static executions trace metadata but do not perform caller
-        // dependency discovery. Their missing-probe contract is unchanged.
-        if self.build.observed
-            && let Some(session) = self.observation
-        {
+        // Distinguish deleted or shadowed admitted operands from absent
+        // caller inputs using the existing live namespace metadata.
+        if let Some(session) = self.observation {
             use crate::wire::LinkProbeOutcome;
             let missing = snapshots
                 .iter()
@@ -1539,7 +1533,7 @@ impl LinkExecution<'_> {
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         if let Some(session) = self.observation {
-            return run_observed_process(
+            return run_normalized_process(
                 plan,
                 Stdio::null(),
                 invocation,
@@ -1718,8 +1712,7 @@ pub fn execute(
         &mut progress,
         observer,
         ExecutionMode::Plain,
-    )?
-    .context("ordinary execution cannot request dependency retry")
+    )
 }
 
 /// Run one live compiler with an explicit linker continuation resolver.
@@ -1757,109 +1750,12 @@ pub fn execute_with_linker(
         &mut progress,
         observer,
         ExecutionMode::Link(linker),
-    )?
-    .context("link-only execution cannot request dependency retry")
+    )
 }
 
 enum ExecutionMode<'a, 'b> {
     Plain,
     Link(&'a mut LiveLinker<'b>),
-    #[cfg(all(
-        feature = "normalized-discovery",
-        target_env = "gnu",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    Observed(ObservationAttempt<'a, 'b>),
-}
-
-/// Approval callback for a completed execution attempt.
-#[cfg(all(
-    feature = "normalized-discovery",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-pub type RuntimeApproval<'a> = dyn FnMut(ExitStatus, crate::runtime_receipt::RuntimeReceipt, &mut Checkpoint<'_>) -> Result<bool>
-    + 'a;
-
-/// Origin approval for one exact early artifact and its completed observation prefix.
-#[cfg(all(
-    feature = "normalized-discovery",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-pub type RuntimeEarlyApproval<'a> = dyn FnMut(
-        &EarlyArtifact,
-        crate::runtime_receipt::RuntimeReceipt,
-        &mut Checkpoint<'_>,
-    ) -> Result<bool>
-    + 'a;
-
-/// The receipt callback owns origin validation and returns whether this
-/// exact attempt may proceed to capture. False discards its private outputs.
-#[cfg(all(
-    feature = "normalized-discovery",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-pub struct ObservationAttempt<'a, 'b> {
-    pub metadata_limit: u64,
-    pub linker: Option<&'a mut LiveLinker<'b>>,
-    pub approve: &'a mut RuntimeApproval<'a>,
-    pub early: Option<EarlyArtifactObserver<'a>>,
-    pub approve_early: Option<&'a mut RuntimeEarlyApproval<'a>>,
-}
-
-/// Run a provisional observed attempt and capture only approved outputs.
-///
-/// All compiler and live linker processes contribute to one receipt. A
-/// retry discards the entire private build before any output is staged.
-///
-/// # Errors
-/// Invalid specification, execution, observation or origin validation failure.
-#[cfg(all(
-    feature = "normalized-discovery",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-pub fn execute_observed(
-    spec: &ExecutionSpec,
-    store: &NativeStore,
-    policy: &ExecutionPolicy,
-    inputs: &[Arc<TreeLease>],
-    mut progress: impl FnMut() -> Result<()>,
-    phase: impl FnMut(ExecutionPhase),
-    mut attempt: ObservationAttempt<'_, '_>,
-) -> Result<Option<CapturedExecution>> {
-    ensure!(
-        spec.runtime_dependencies.observes(),
-        "missing runtime observation policy"
-    );
-    ensure!(
-        spec.late_link.is_some() == attempt.linker.is_some(),
-        "inconsistent linker observation policy"
-    );
-    if let Some(linker) = &attempt.linker {
-        ensure!(
-            spec.scratch.contains(&linker.control),
-            "linker control directory is not declared scratch"
-        );
-    }
-    ensure!(
-        attempt.early.is_some() == attempt.approve_early.is_some(),
-        "early metadata requires origin prefix approval"
-    );
-    let budget = Some(store.reserve_staging(0)?);
-    let early = attempt.early.take();
-    execute_inner(
-        spec,
-        store,
-        policy,
-        inputs,
-        budget,
-        &mut progress,
-        ExecutionObserver { phase, early },
-        ExecutionMode::Observed(attempt),
-    )
 }
 
 #[cfg(all(
@@ -1867,7 +1763,7 @@ pub fn execute_observed(
     target_env = "gnu",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-fn run_observed_process(
+fn run_normalized_process(
     plan: &SandboxPlan,
     stdin: Stdio,
     invocation: &SandboxInvocation,
@@ -1890,29 +1786,16 @@ fn observe_with_early(
     command: std::process::Command,
     stderr: &File,
     session: &crate::discovery::runtime::ObservationSession,
-    early: Option<(
-        &mut EarlyCapture<'_, '_>,
-        Option<&mut RuntimeEarlyApproval<'_>>,
-    )>,
+    early: Option<&mut EarlyCapture<'_, '_>>,
     check: &mut Checkpoint<'_>,
 ) -> Result<ExitStatus> {
     let mut early = early
-        .map(|(capture, approve)| -> Result<_> {
-            Ok((MetadataEvents::new(stderr)?, capture, approve))
-        })
+        .map(|capture| -> Result<_> { Ok((MetadataEvents::new(stderr)?, capture)) })
         .transpose()?;
     crate::discovery::runtime::observe_command(command, session, &mut || {
         check()?;
-        if let Some((events, capture, approve)) = &mut early {
-            events.drain(stderr, capture, check, &mut |artifact, check| {
-                let Some(approve) = approve else {
-                    return Ok(true);
-                };
-                let Some(receipt) = session.prefix()? else {
-                    return Ok(false);
-                };
-                approve(artifact, receipt, check)
-            })?;
+        if let Some((events, capture)) = &mut early {
+            events.drain(stderr, capture, check, &mut |_, _| Ok(true))?;
         }
         Ok(())
     })
@@ -1925,7 +1808,6 @@ fn observe_with_early(
 ))]
 fn prepare_observation(
     build: &PreparedBuild,
-    receipt_limit: Option<u64>,
 ) -> Result<crate::discovery::runtime::ObservationSession> {
     let mut private_mounts = BTreeMap::new();
     if let Some(incremental) = &build.incremental {
@@ -1946,34 +1828,12 @@ fn prepare_observation(
             .map(|(point, _)| point.clone()),
     );
     let namespace = build.live_manifest_namespace()?;
-    let session = if let Some(limit) = receipt_limit {
-        crate::discovery::runtime::ObservationSession::with_private_mounts(
-            limit
-                .checked_sub(33)
-                .context("runtime receipt limit too small")?,
-            private_mounts,
-            Some(physical_directories),
-            Some(&namespace),
-        )
-    } else {
-        crate::discovery::runtime::ObservationSession::metadata_only(
-            private_mounts,
-            physical_directories,
-            &namespace,
-        )
-    }?;
-    Ok(session)
+    crate::discovery::runtime::ObservationSession::metadata_only(
+        private_mounts,
+        physical_directories,
+        &namespace,
+    )
 }
-
-#[cfg(all(
-    feature = "normalized-discovery",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-type TracedEarly<'a, 'b, 'c, 'd> = Option<(
-    &'a mut EarlyCapture<'b, 'c>,
-    Option<&'a mut RuntimeEarlyApproval<'d>>,
-)>;
 
 #[cfg(all(
     feature = "normalized-discovery",
@@ -1991,7 +1851,7 @@ fn run_traced_process(
     (policy, deadline): (&ExecutionPolicy, Instant),
     session: &crate::discovery::runtime::ObservationSession,
     linker: Option<&mut LiveLinker<'_>>,
-    early: TracedEarly<'_, '_, '_, '_>,
+    early: Option<&mut EarlyCapture<'_, '_>>,
     check: &mut Checkpoint<'_>,
 ) -> Result<ProcessResult> {
     if let Some(linker) = linker {
@@ -2055,47 +1915,8 @@ fn run_static_traced(
     early: Option<&mut EarlyCapture<'_, '_>>,
     check: &mut Checkpoint<'_>,
 ) -> Result<ProcessResult> {
-    let session = prepare_observation(build, None)?;
-    run_traced_process(
-        build,
-        store,
-        stdin,
-        limits,
-        &session,
-        linker,
-        early.map(|capture| (capture, None)),
-        check,
-    )
-}
-
-#[cfg(all(
-    feature = "normalized-discovery",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-fn run_observed_attempt(
-    build: &PreparedBuild,
-    store: &NativeStore,
-    stdin: Stdio,
-    (policy, deadline): (&ExecutionPolicy, Instant),
-    attempt: ObservationAttempt<'_, '_>,
-    early: Option<&mut EarlyCapture<'_, '_>>,
-    check: &mut Checkpoint<'_>,
-) -> Result<Option<ProcessResult>> {
-    let session = prepare_observation(build, Some(attempt.metadata_limit))?;
-    let result = run_traced_process(
-        build,
-        store,
-        stdin,
-        (policy, deadline),
-        &session,
-        attempt.linker,
-        early.map(|capture| (capture, attempt.approve_early)),
-        check,
-    )?;
-    log::debug!(target: "native_runtime_observation", "observed compiler process completed");
-    let receipt = session.finish()?;
-    Ok((attempt.approve)(result.status, receipt, check)?.then_some(result))
+    let session = prepare_observation(build)?;
+    run_traced_process(build, store, stdin, limits, &session, linker, early, check)
 }
 
 #[expect(
@@ -2115,36 +1936,11 @@ fn execute_inner(
     progress: &mut dyn FnMut() -> Result<()>,
     observer: ExecutionObserver<'_, impl FnMut(ExecutionPhase)>,
     mode: ExecutionMode<'_, '_>,
-) -> Result<Option<CapturedExecution>> {
+) -> Result<CapturedExecution> {
     let ExecutionObserver { mut phase, early } = observer;
     let started = Instant::now();
     phase(ExecutionPhase::Preparation);
     spec.validate()?;
-    ensure!(
-        !matches!(
-            spec.runtime_dependencies,
-            crate::wire::RuntimeDependencies::Verified { .. }
-        ),
-        "verified runtime lookup is not executable"
-    );
-    #[cfg(all(
-        feature = "normalized-discovery",
-        target_env = "gnu",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    ensure!(
-        spec.runtime_dependencies.observes() == matches!(&mode, ExecutionMode::Observed(_)),
-        "execution does not match runtime observation policy"
-    );
-    #[cfg(not(all(
-        feature = "normalized-discovery",
-        target_env = "gnu",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )))]
-    ensure!(
-        !spec.runtime_dependencies.observes(),
-        "runtime observation unsupported on worker ABI"
-    );
     ensure!(
         budget
             .as_ref()
@@ -2247,26 +2043,6 @@ fn execute_inner(
             &mut check,
             early.as_mut(),
         )?,
-        #[cfg(all(
-            feature = "normalized-discovery",
-            target_env = "gnu",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
-        ExecutionMode::Observed(attempt) => {
-            let Some(result) = run_observed_attempt(
-                &build,
-                store,
-                stdin,
-                (policy, deadline),
-                attempt,
-                early.as_mut(),
-                &mut check,
-            )?
-            else {
-                return Ok(None);
-            };
-            result
-        }
     };
     let process = running.elapsed();
     phase(ExecutionPhase::Capture);
@@ -2299,7 +2075,7 @@ fn execute_inner(
     if result.status.success() {
         result.incremental = build.incremental;
     }
-    Ok(Some(result))
+    Ok(result)
 }
 
 fn record_timings(
