@@ -351,7 +351,37 @@ reviewed Debian package with its exact digest and HTTPS download URL:
 codeandsolder-ngspice47 sha256:d8673acd463eb147370d53f78612526adb5d77e2991c4492115997928c24e31d https://github.com/codeandsolder/ngspice/releases/download/ci-ngspice47-debian13-x86_64-r1/codeandsolder-ngspice47_47-1_amd64.deb
 ```
 
-The full declaration (name, digest, URL) enters the request identity. Reject
+For a target sysroot whose ordinary cross packages lag the stable native
+release, a pinned foreign Debian package may declare a conversion:
+
+```text
+libc6-arm64-cross sha256:ARCHIVE_SHA256 https://example.invalid/libc6_arm64.deb cross:arm64
+```
+
+The requested package name must equal the source package name followed by
+the declared architecture and `-cross`. The source archive digest, URL,
+and conversion architecture all participate in the profile request key.
+Provisioning checks the source package metadata, converts it with the
+base snapshot's pinned `dpkg-cross` in a disposable build stage, verifies
+the converted name, architecture and version, and installs the resulting
+cross package alongside its dependency closure. Foreign native packages
+and the converter are not installed into the final runtime. Use the
+complete target-specific manifests under `toolchains/` rather than mixing
+unrelated target sysroots into the common base. The converted packages
+are build sysroots, not complete target runtime filesystems: native
+package helper executables and runtime-only modules may be omitted by
+the Debian cross converter.
+
+Qualify a provisioned cross profile with
+`verify-cross-profile IMAGE_ID TARGET_TRIPLET`. It validates the exact
+base and installed inventory, target library ELF architecture and ABI,
+compiler version, target headers, and GCC/Clang sysroot selection.
+This checks provisioning without executing a target program. Managed
+cross compilation and cache reuse are separate end-to-end acceptance.
+The converted manifest syntax is for the immutable runtime provisioner,
+not direct APT installation on a hosted runner.
+
+The full declaration (name, digest, URL, optional conversion) enters the request identity. Reject
 multiple different declarations of one name. The provisioner fetches the
 archive over HTTPS and verifies SHA-256; the image build independently
 verifies the digest, package name and installed version, then resolves the

@@ -5,7 +5,7 @@ use std::{
     collections::BTreeSet,
     io::{self, Read},
     sync::{
-        Arc, OnceLock, TryLockError,
+        Arc, OnceLock, TryLockError, Weak,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -185,6 +185,103 @@ pub(super) struct SpaceState {
     charges: SpaceCharges,
     waiting: SpaceDemand,
     last_regret: Option<super::EvictionRegret>,
+    writes: Vec<Weak<WriteForecast>>,
+    next_write_sweep: usize,
+}
+
+/// The reservation still owns its full bound until sealing. Under physical
+/// pressure, subtract only blocks already allocated to this private inode.
+/// No per-chunk accounting or additional long-lived file descriptors.
+pub(super) struct WriteForecast {
+    path: std::path::PathBuf,
+    reserved: AtomicU64,
+}
+
+impl SpaceState {
+    fn register_write(&mut self, write: &Arc<WriteForecast>) {
+        if self.writes.len() >= self.next_write_sweep {
+            self.writes.retain(|entry| entry.strong_count() != 0);
+            self.next_write_sweep = self.writes.len().saturating_mul(2).max(64);
+        }
+        self.writes.push(Arc::downgrade(write));
+    }
+
+    fn observe_writes(
+        &mut self,
+        store: &NativeStore,
+        available: u64,
+        need: u64,
+        target: u64,
+    ) -> Result<(u64, u64)> {
+        if available.saturating_sub(need) >= target || self.writes.is_empty() {
+            return Ok((available, 0));
+        }
+        let mut files = Vec::new();
+        let mut allocated = 0u64;
+        self.writes.retain(|entry| entry.strong_count() != 0);
+        for entry in &self.writes {
+            let Some(write) = entry.upgrade() else {
+                continue;
+            };
+            let reserved = write.reserved.load(Ordering::Relaxed);
+            if reserved == 0 {
+                continue;
+            }
+            // Hold the inode until the free-space sample, even if a failed
+            // producer concurrently unlinks its temporary pathname.
+            let Ok(file) = rustix::fs::open(
+                &write.path,
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::NONBLOCK
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            ) else {
+                continue;
+            };
+            let file = std::fs::File::from(file);
+            let Ok(metadata) = file.metadata() else {
+                continue;
+            };
+            if !metadata.is_file() {
+                continue;
+            }
+            allocated =
+                allocated.saturating_add(super::allocation::bytes(&metadata)?.min(reserved));
+            files.push(file);
+        }
+        // st_blocks measures actual allocated blocks, not logical bytes,
+        // nor the provisional resident estimate for deferred filesystems.
+        let available = if files.is_empty() {
+            available
+        } else {
+            store.available_bytes()?
+        };
+        drop(files);
+        Ok((available, allocated.min(self.charges.forecast)))
+    }
+}
+
+impl NativeStore {
+    pub(super) fn track_staging_write(
+        &self,
+        path: &std::path::Path,
+        reserved: u64,
+    ) -> Result<Option<Arc<WriteForecast>>> {
+        if self.inner.space_policy.is_none() {
+            return Ok(None);
+        }
+        let write = Arc::new(WriteForecast {
+            path: path.to_owned(),
+            reserved: AtomicU64::new(reserved),
+        });
+        self.inner
+            .space
+            .lock()
+            .map_err(|_| anyhow!("native space lock poisoned"))?
+            .register_write(&write);
+        Ok(Some(write))
+    }
 }
 
 #[derive(Default)]
@@ -470,7 +567,13 @@ impl NativeStore {
         let read = self.inner.db.begin_read()?;
         let exists = match root {
             UsageRoot::Result(id) => read.open_table(RESULTS)?.get(&id.0)?.is_some(),
-            UsageRoot::Tree(id) => read.open_table(TREES)?.get(&id.0)?.is_some(),
+            UsageRoot::Tree(id) => {
+                read.open_table(TREES)?.get(&id.0)?.is_some()
+                    || read
+                        .open_table(super::SINGLETON_TREES)?
+                        .get(&id.0)?
+                        .is_some()
+            }
             UsageRoot::Blob(id, _) => {
                 // Pending content can still serve an authorized reader. Its
                 // record survives resurrection but is retired with GC.
@@ -573,7 +676,6 @@ impl NativeStore {
         #[cfg(target_os = "linux")]
         self.flush_input_demand()?;
         self.reconcile_allocations(4096)?;
-        self.inner.checkpoint_integrity(true)?;
         #[cfg(target_os = "linux")]
         self.reclaim_retired_incremental(
             self.inner
@@ -597,8 +699,9 @@ impl NativeStore {
             incoming
         };
         let preparation = started.elapsed();
-        let mut report = self.reclaim(
+        let mut report = self.reclaim_observed(
             policy,
+            incoming,
             || {
                 let mut state = self
                     .inner
@@ -606,10 +709,20 @@ impl NativeStore {
                     .lock()
                     .map_err(|_| anyhow!("native space lock poisoned"))?;
                 self.inner.space_released.apply(&mut state.charges)?;
-                Ok(state.charges)
+                let mut charges = state.charges;
+                let target = policy
+                    .target_available_bytes
+                    .max(policy.min_available_bytes.saturating_add(incoming.forecast));
+                let (available, credit) = state.observe_writes(
+                    self,
+                    self.available_bytes()?,
+                    charges.forecast,
+                    target,
+                )?;
+                drop(state);
+                charges.forecast -= credit;
+                Ok((available, charges))
             },
-            incoming,
-            || self.available_bytes(),
             observe_eviction,
         )?;
         report.timing.preparation = preparation;
@@ -634,12 +747,31 @@ impl NativeStore {
         Ok(Some(report))
     }
 
+    #[cfg(test)]
     fn reclaim(
         &self,
         policy: SpacePolicy,
         mut reservations: impl FnMut() -> Result<SpaceCharges>,
         incoming: SpaceDemand,
         mut available: impl FnMut() -> Result<u64>,
+        observe_eviction: impl FnMut(EvictionObservation),
+    ) -> Result<SpaceReport> {
+        self.reclaim_observed(
+            policy,
+            incoming,
+            || {
+                let charges = reservations()?;
+                Ok((available()?, charges))
+            },
+            observe_eviction,
+        )
+    }
+
+    fn reclaim_observed(
+        &self,
+        policy: SpacePolicy,
+        incoming: SpaceDemand,
+        mut space: impl FnMut() -> Result<(u64, SpaceCharges)>,
         mut observe_eviction: impl FnMut(EvictionObservation),
     ) -> Result<SpaceReport> {
         let targets = ReclaimTargets::new(self, policy, incoming)?;
@@ -649,8 +781,8 @@ impl NativeStore {
         })?;
         let mut progress = collected.blobs != 0;
         let mut observe = || -> Result<(u64, u64, SpaceCharges)> {
-            let charges = reservations()?;
-            Ok((available()?, self.resident_bytes()?, charges))
+            let (available, charges) = space()?;
+            Ok((available, self.resident_bytes()?, charges))
         };
         let (mut free, mut resident, mut charges) = observe()?;
         let mut evicted_roots = 0;
@@ -876,16 +1008,20 @@ impl UsageRecord {
 /// anchor. A result uses measured execution cost; a source/tree uses a
 /// transfer prior (5ms setup plus 100MiB/s). Actual allocated bytes are the
 /// denominator in the planner, independent of logical/transfer size.
-fn retention_value(usage: Option<UsageRecord>, logical: u64, anchor: u64) -> u128 {
-    let Some(usage) = usage else { return 0 };
-    let cost = if usage.regeneration_ms != 0 {
-        usage.regeneration_ms
+fn retention_value(
+    heat: u64,
+    last_used_ms: u64,
+    regeneration_ms: u64,
+    logical: u64,
+    anchor: u64,
+) -> u128 {
+    let cost = if regeneration_ms != 0 {
+        regeneration_ms
     } else {
         5_u64.saturating_add(logical.div_ceil(100 * 1024))
     };
-    let value = u128::from(usage.recent_hits_q16) * u128::from(cost);
-    let offset =
-        i128::from(usage.last_used_ms / HEAT_BUCKET_MS * HEAT_BUCKET_MS) - i128::from(anchor);
+    let value = u128::from(heat) * u128::from(cost);
+    let offset = i128::from(last_used_ms / HEAT_BUCKET_MS * HEAT_BUCKET_MS) - i128::from(anchor);
     let half = i128::from(REUSE_HALF_LIFE_MS);
     let exponent = offset.div_euclid(half);
     if exponent < -120 {
@@ -903,10 +1039,6 @@ fn retention_value(usage: Option<UsageRecord>, logical: u64, anchor: u64) -> u12
     } else {
         weighted >> exponent.unsigned_abs()
     }
-}
-
-fn reuse_utility(usage: Option<&UsageRecord>, bytes: u64, now: u64) -> u64 {
-    u64::try_from(retention_value(usage.copied(), bytes, now) >> 16).unwrap_or(u64::MAX)
 }
 
 impl super::Pins {
@@ -1040,6 +1172,7 @@ impl super::Pins {
 pub struct StageBudget {
     store: NativeStore,
     reserved: u64,
+    write: Option<Arc<WriteForecast>>,
 }
 
 struct ReservingReader<'a, R> {
@@ -1118,7 +1251,14 @@ impl StageBudget {
         Self {
             store: store.clone(),
             reserved: 0,
+            write: None,
         }
+    }
+
+    pub(super) fn track_file(&mut self, path: &std::path::Path) -> Result<()> {
+        ensure!(self.write.is_none(), "staging budget already tracks a file");
+        self.write = self.store.track_staging_write(path, self.reserved)?;
+        Ok(())
     }
 
     // Reserve capacity before writing the header, and grow the reservation
@@ -1131,6 +1271,7 @@ impl StageBudget {
         let encoding = self.store.physical_encoding();
         self.grow_for_blob(bound.unwrap_or(0), encoding)?;
         let mut file = tempfile::NamedTempFile::new_in(self.store.root().join("staging"))?;
+        self.track_file(file.path())?;
         let reference = crate::blob_codec::encode_as(
             encoding,
             ReservingReader {
@@ -1180,6 +1321,7 @@ impl StageBudget {
             encoding,
             owner: Arc::clone(&store.inner),
             reservation,
+            write: None,
         };
         stage.admit_standalone(&store)?;
         Ok(stage)
@@ -1215,6 +1357,7 @@ impl StageBudget {
         Ok(Self {
             store: self.store.clone(),
             reserved: size,
+            write: None,
         })
     }
 
@@ -1268,6 +1411,7 @@ impl StageBudget {
             reference,
             encoding,
             owner: Arc::clone(&self.store.inner),
+            write: budget.write.take(),
             reservation: budget.finish_forecast(),
         };
         let file = Arc::new(stage.open_file()?);
@@ -1315,7 +1459,10 @@ impl StageBudget {
             .forecast
             .checked_add(extra)
             .context("native write forecast overflow")?;
-        if available.saturating_sub(need) < policy.min_available_bytes {
+        let (available, credit) =
+            state.observe_writes(&self.store, available, need, policy.target_available_bytes)?;
+        let outstanding = need.saturating_sub(credit);
+        if available.saturating_sub(outstanding) < policy.min_available_bytes {
             state.waiting.forecast = state.waiting.forecast.max(extra);
             let error = StageSpaceExhausted {
                 requested: extra,
@@ -1332,15 +1479,18 @@ impl StageBudget {
         // Speculative headroom must never reject a write that fits, nor
         // cross the target watermark by itself. Reserve it only from
         // presently unclaimed capacity and release it at sealing/drop.
-        let slack = slack.min(limit - size).min(
+        let slack = slack.min(limit - size).min(u64::MAX - need).min(
             available
-                .saturating_sub(need)
+                .saturating_sub(outstanding)
                 .saturating_sub(policy.target_available_bytes),
         );
         state.charges.forecast = need + slack;
         self.reserved = size + slack;
+        if let Some(write) = &self.write {
+            write.reserved.store(self.reserved, Ordering::Relaxed);
+        }
         drop(state);
-        if available.saturating_sub(need) < policy.target_available_bytes {
+        if available.saturating_sub(outstanding) < policy.target_available_bytes {
             self.store.inner.space_wakeup.notify_one();
         }
         Ok(())
@@ -1364,11 +1514,12 @@ impl StageBudget {
     }
 
     /// Convert a standalone forecast to a sealed member, before resident admission.
-    pub(super) fn finish_verified(self, actual_bytes: u64) -> Result<StagingReservation> {
+    pub(super) fn finish_verified(mut self, actual_bytes: u64) -> Result<StagingReservation> {
         let store = self.store.clone();
         let forecast = self.reserved;
+        let write = self.write.take();
         let reservation = self.finish_forecast();
-        reservation.reconcile(&store, forecast, actual_bytes)?;
+        reservation.reconcile_write(&store, forecast, actual_bytes, write.as_deref())?;
         Ok(reservation)
     }
 }
@@ -1387,7 +1538,17 @@ impl StagingReservation {
         forecast: u64,
         allocated: u64,
     ) -> Result<()> {
-        self.adjust_staged(store, forecast, 0, allocated)
+        self.reconcile_write(store, forecast, allocated, None)
+    }
+
+    pub(super) fn reconcile_write(
+        &self,
+        store: &NativeStore,
+        forecast: u64,
+        allocated: u64,
+        write: Option<&WriteForecast>,
+    ) -> Result<()> {
+        self.adjust_staged(store, forecast, 0, allocated, write)
     }
 
     pub(super) fn replace_staged(
@@ -1396,7 +1557,7 @@ impl StagingReservation {
         previous: u64,
         actual: u64,
     ) -> Result<()> {
-        self.adjust_staged(store, 0, previous, actual)
+        self.adjust_staged(store, 0, previous, actual, None)
     }
 
     // One atomic update for both the per-reservation and aggregate counters.
@@ -1407,6 +1568,7 @@ impl StagingReservation {
         forecast: u64,
         previous: u64,
         allocated: u64,
+        write: Option<&WriteForecast>,
     ) -> Result<()> {
         if store.inner.space_policy.is_none() {
             return Ok(());
@@ -1448,6 +1610,9 @@ impl StagingReservation {
         self.charge.staged.store(staged, Ordering::Relaxed);
         state.charges.forecast = total_forecast;
         state.charges.staged = total_staged;
+        if let Some(write) = write {
+            write.reserved.store(0, Ordering::Relaxed);
+        }
         drop(state);
         Ok(())
     }
@@ -1622,6 +1787,8 @@ impl Drop for StagingCharge {
 
 impl Drop for StageBudget {
     fn drop(&mut self) {
+        // Stop publishing allocation credit before releasing the forecast.
+        drop(self.write.take());
         if self.reserved > 0 && self.store.inner.space_policy.is_some() {
             self.store
                 .inner

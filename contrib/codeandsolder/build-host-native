@@ -17,7 +17,7 @@ source contrib/codeandsolder/release-protocol.env
 migration_requirements=$(contrib/codeandsolder/host-native-metadata source-contract contrib/codeandsolder | sed -n 's/^migration_requirements=//p')
 rust_toolchain=$(scripts/repository-rust-toolchain)
 host_fingerprint="$(contrib/codeandsolder/host-native-metadata fingerprint)"
-features=dist-client,dist-server,direct-metrics,scheduler-dashboard
+features=dist-client,dist-server,direct-metrics,scheduler-dashboard,trace-export
 target="$(rustc +"$rust_toolchain" -vV | sed -n 's/^host: //p')"
 [[ -n "$target" ]]
 tmp="$(mktemp -d "$(dirname -- "$output")/.sccache-build.XXXXXXXX")"

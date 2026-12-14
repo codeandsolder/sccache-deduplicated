@@ -19,7 +19,7 @@ browser = ["dep:leptos", "dep:stylance", "dep:jiff", "dep:serde_json", "dep:wasm
 sccache-bounded-io = { path = "../bounded-io", features = ["async"], optional = true }
 sccache-timing = { path = "../timing" }
 object = { version = "0.41", default-features = false, features = ["read", "std"], optional = true }
-tar = { version = "0.4.40", optional = true }
+tar = { version = "0.4.40", default-features = false, optional = true }
 sha2 = { version = "0.11", optional = true }
 serde = { version = "1", features = ["derive"] }
 sccache-build = { path = "../build-runtime", default-features = false }
@@ -29,9 +29,9 @@ log = { version = "0.4", optional = true }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "matched-path", "original-uri", "query"], optional = true }
 tokio = { version = "1", features = ["rt", "net", "time", "macros", "sync", "fs"], optional = true }
 tower-http = { version = "0.7", features = ["set-header"], optional = true }
-wreq = { workspace = true, optional = true }
+wreq = { workspace = true, optional = true, features = ["form"] }
 url = { version = "2", optional = true }
-futures = { version = "0.3", optional = true }
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"], optional = true }
 jiff = { version = "1", default-features = false, features = ["std"], optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

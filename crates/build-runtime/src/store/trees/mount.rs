@@ -115,7 +115,7 @@ impl FileBacking {
     fn open(lease: &TreeLease, blob: BlobRef) -> Result<Self> {
         // A completed spool owns admitted immutable bytes independently
         // of the physical representation in the durable store.
-        let cache = &lease.data.inner.decoded_spools;
+        let cache = &lease.state.data.inner.decoded_spools;
         if let Some(spool) = cache.ready(blob)? {
             return Ok(Self::Decoded(spool));
         }

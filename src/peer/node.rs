@@ -195,7 +195,6 @@ fn start_services(
     let worker_socket = activation.take_data(worker.public_addr, worker.bind_address);
     activation.finish()?;
     sccache::config::configure_timeouts(timeouts)?;
-    sccache::config::configure_cas_codec(cas_codec)?;
     sccache::latency_trace::configure(traces)?;
     // The existing network runtime also drives the node listeners, worker
     // dispatch stages and submission brokers. Reserve the former separate
@@ -204,6 +203,7 @@ fn start_services(
     let runtime = sccache::http_client::initialize_node_runtime(
         blocking.saturating_add(if submission.is_some() { 1024 } else { 512 }),
     )?;
+    sccache::config::configure_cas_codec(cas_codec, runtime.handle())?;
     let stop = CancellationToken::new();
     let mut worker = worker_server(worker)?.prepare(worker_socket, stop.clone())?;
     #[cfg(feature = "direct-metrics")]

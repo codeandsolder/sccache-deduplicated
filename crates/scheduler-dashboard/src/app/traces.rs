@@ -8,6 +8,10 @@ use crate::{
     },
 };
 
+#[expect(
+    clippy::future_not_send,
+    reason = "browser fetch promises run in Leptos LocalResource on the JavaScript event loop"
+)]
 async fn post_json<T: serde::de::DeserializeOwned>(
     path: &str,
     value: &(impl serde::Serialize + Sync),
