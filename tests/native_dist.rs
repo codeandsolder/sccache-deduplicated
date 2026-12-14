@@ -210,6 +210,7 @@ fn native_worker_config(
             cache_url: HTTPUrl::from_url(cache_url),
             directory: root.join("worker-store"),
             index_directory: root.join("worker-store"),
+            garage: seed::garage_config(),
             space: space(),
             request_timeout_secs: 60,
             max_metadata_bytes: 64 * 1024 * 1024,
@@ -420,7 +421,7 @@ impl Fleet {
         worker_config.native_worker.package_upstreams = package_upstreams;
         let scratch = store_root.join("scratch");
         if let Some(storage) = &mut storage {
-            prepare_fixture_stores(storage, &worker_directory, scratch)?;
+            prepare_fixture_stores(storage, &worker_directory, scratch, worker_id)?;
         }
         let scheduler_config = fixture_scheduler_config(
             root,
@@ -1091,7 +1092,7 @@ fn live_original_package_provisioning_reuses_verified_content() -> Result<()> {
         },
         size: u64::try_from(bytes.len())?,
     };
-    let client = NativeCacheClient::new(
+    let client = fixture_native_client(
         &fleet.cache_url,
         sccache::dist::cluster::PeerTransport::new(std::sync::Arc::clone(&fleet.peer)),
         Duration::from_secs(30),
@@ -1100,7 +1101,7 @@ fn live_original_package_provisioning_reuses_verified_content() -> Result<()> {
     let runtime = sccache::http_client::io_runtime()?;
     verify_invalid_rust_package(&client, source, &archive)?;
     let worker_id = fleet.worker_id;
-    let worker = NativeCacheClient::new(
+    let worker = fixture_native_client(
         &fleet.cache_url,
         sccache::dist::cluster::PeerTransport::new(sccache::dist::cluster::open_peer(
             fleet.worker_cluster.clone(),
@@ -1235,7 +1236,7 @@ fn named_system_upstream_provisions_original_without_client_upload() -> Result<(
             },
         )]),
     )?;
-    let client = NativeCacheClient::new(
+    let client = fixture_native_client(
         &fleet.cache_url,
         sccache::dist::cluster::PeerTransport::new(std::sync::Arc::clone(&fleet.peer)),
         Duration::from_secs(30),
@@ -1312,7 +1313,7 @@ fn pacman_discovery_seeds_real_gcc_and_compiles_with_exact_results() -> Result<(
     let worker_store = fleet.worker_directory.clone();
     let config = provisioning_config(root, &fleet)?;
     verify_system_sync(&config)?;
-    let client = NativeCacheClient::new(
+    let client = fixture_native_client(
         &fleet.cache_url,
         sccache::dist::cluster::PeerTransport::new(std::sync::Arc::clone(&fleet.peer)),
         Duration::from_secs(60),
@@ -1488,6 +1489,39 @@ fn verify_learned_placement_trace(log: &Path, expected_archive_bytes: u64) -> Re
     Ok(())
 }
 
+fn fixture_native_client(
+    endpoint: &url::Url,
+    transport: sccache::dist::cluster::PeerTransport,
+    timeout: Duration,
+    metadata_limit: u64,
+) -> Result<NativeCacheClient> {
+    let connection = seed::garage_config()
+        .as_deref()
+        .map(sccache::build_runtime::GarageConnection::open)
+        .transpose()?;
+    Ok(
+        NativeCacheClient::new(endpoint, transport, timeout, metadata_limit)?
+            .with_garage_connection(connection),
+    )
+}
+
+fn open_fixture_worker_store(root: &Path, directory: &Path) -> Result<NativeStore> {
+    if let Some(connection) = seed::garage_config() {
+        let identity = root.join("worker-identity");
+        fs::create_dir_all(&identity)?;
+        let owner = sccache_cluster_identity::Identity::open(&identity.join("key.pem"))?.id()?;
+        NativeStore::open_managed_garage(
+            sccache::CACHE_EPOCH,
+            directory,
+            directory,
+            space(),
+            sccache::build_runtime::GarageStoreConfig { connection, owner },
+        )
+    } else {
+        NativeStore::open_managed(sccache::CACHE_EPOCH, directory, directory, space())
+    }
+}
+
 fn assembler_package_fixtures(
     root: &Path,
     peer_root: &Path,
@@ -1495,12 +1529,7 @@ fn assembler_package_fixtures(
     include: &[u8],
 ) -> Result<[sccache::build_runtime::PackageReceipt; 2]> {
     let peer_store_path = peer_root.join("worker-store");
-    let peer_store = NativeStore::open_managed(
-        sccache::CACHE_EPOCH,
-        &peer_store_path,
-        &peer_store_path,
-        space(),
-    )?;
+    let peer_store = open_fixture_worker_store(peer_root, &peer_store_path)?;
     let packages = [
         provision_compressed_fixture(
             &peer_store,
@@ -1531,7 +1560,7 @@ fn native_final_binary_smoke() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
     let fleet = Fleet::start(root, BTreeMap::new())?;
-    let client = NativeCacheClient::new(
+    let client = fixture_native_client(
         &fleet.cache_url,
         sccache::dist::cluster::PeerTransport::new(std::sync::Arc::clone(&fleet.peer)),
         Duration::from_secs(10),
@@ -1569,7 +1598,7 @@ fn native_worker_https_executes_real_assembler_and_reuses_result() -> Result<()>
     let root = temp.path();
     let fleet = Fleet::start(root, BTreeMap::new())?;
     let cache_url = fleet.cache_url.clone();
-    let client = NativeCacheClient::new(
+    let client = fixture_native_client(
         &cache_url,
         sccache::dist::cluster::PeerTransport::new(std::sync::Arc::clone(&fleet.peer)),
         Duration::from_secs(10),
@@ -1680,7 +1709,7 @@ fn scheduler_only_restart_replays_active_managed_build_and_retains_committed_res
     })?;
     eprintln!("Initial scheduler generation {before}");
     let worker_pid = fleet.worker.as_ref().context("missing worker")?.child.id();
-    let client = NativeCacheClient::new(
+    let client = fixture_native_client(
         &fleet.cache_url,
         sccache::dist::cluster::PeerTransport::new(std::sync::Arc::clone(&fleet.peer)),
         Duration::from_secs(10),
@@ -1795,7 +1824,7 @@ fn worker_only_restart_revokes_old_job_and_preserves_committed_result() -> Resul
     let root = temp.path();
     let mut fleet = Fleet::start(root, BTreeMap::new())?;
     let scheduler_pid = fleet.scheduler.child.id();
-    let client = NativeCacheClient::new(
+    let client = fixture_native_client(
         &fleet.cache_url,
         sccache::dist::cluster::PeerTransport::new(std::sync::Arc::clone(&fleet.peer)),
         Duration::from_secs(10),
@@ -2094,7 +2123,7 @@ fn run_worker_only_inputs(peer_source: bool) -> Result<()> {
         } else {
             None
         };
-        let client = NativeCacheClient::new(
+        let client = fixture_native_client(
             &fleet.cache_url,
             sccache::dist::cluster::PeerTransport::new(std::sync::Arc::clone(&fleet.peer)),
             Duration::from_secs(10),
@@ -17400,8 +17429,7 @@ fn seed_worker_only_inputs(
     worker_only.insert(present.id, present.size);
     {
         let directory = root.join("worker-store");
-        let store =
-            NativeStore::open_managed(sccache::CACHE_EPOCH, &directory, &directory, space())?;
+        let store = open_fixture_worker_store(root, &directory)?;
         root_tree.import(&store)?;
         let retention = NativeStore::blob_retention_manifest(present)?;
         store.publish_tree(&retention, vec![store.stage_expected(present, include)?])?;
@@ -17411,8 +17439,7 @@ fn seed_worker_only_inputs(
     if peer_source {
         fs::create_dir(&peer_root)?;
         let directory = peer_root.join("worker-store");
-        let store =
-            NativeStore::open_managed(sccache::CACHE_EPOCH, &directory, &directory, space())?;
+        let store = open_fixture_worker_store(&peer_root, &directory)?;
         let retention = NativeStore::blob_retention_manifest(missing)?;
         store.publish_tree(&retention, vec![store.stage_expected(missing, assembly)?])?;
         // The only accessible copy is on the non-compiling peer. Any attempt
@@ -17567,9 +17594,10 @@ fn prepare_fixture_stores(
     storage: &mut seed::FixtureStorage,
     worker_directory: &Path,
     scratch: PathBuf,
+    owner: sccache_peer_identity::PeerId,
 ) -> Result<()> {
     storage.track_store(worker_directory.to_path_buf(), Some(scratch));
-    seed::initialize(worker_directory, space())?;
+    seed::initialize(worker_directory, space(), owner)?;
     Ok(())
 }
 
@@ -17750,7 +17778,7 @@ fn native_action_result_contracts() -> Result<()> {
         Some(&collector.endpoint),
         120,
     )?;
-    let client = NativeCacheClient::new(
+    let client = fixture_native_client(
         &fleet.cache_url,
         sccache::dist::cluster::PeerTransport::new(std::sync::Arc::clone(&fleet.peer)),
         Duration::from_secs(10),

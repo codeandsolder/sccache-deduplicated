@@ -691,7 +691,7 @@ impl<T: Send + 'static> PackageImport<T> {
     pub async fn seal(mut self: Box<Self>) -> Result<Box<Self>> {
         crate::disk::run(move || async move {
             self.archive.verify()?;
-            crate::disk::seal_file(Arc::clone(&self.archive.file)).await?;
+            crate::disk::seal_file(Arc::clone(&self.archive.file), true).await?;
             self.archive.synced = true;
             Ok(self)
         })

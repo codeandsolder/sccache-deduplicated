@@ -32,6 +32,8 @@ use super::{
 mod allocation;
 #[cfg(target_os = "linux")]
 mod garage;
+#[cfg(target_os = "linux")]
+pub use garage::{GarageConnection, GarageStoreConfig};
 mod integrity;
 #[cfg(target_os = "linux")]
 mod read_leases;
@@ -41,6 +43,7 @@ pub use regret::EvictionRegret;
 // cache/ARC. Keep the durable index useful without pinning a GiB per store.
 const INDEX_PAGE_CACHE_BYTES: usize = 128 * 1024 * 1024;
 
+const STORE_BACKEND: TableDefinition<'static, u8, &[u8]> = TableDefinition::new("store_backend");
 const STORE_ROOT: TableDefinition<'static, u8, &[u8]> = TableDefinition::new("store_root_v1");
 // Separate local metadata encoding revision: unmanaged stores and callers
 // providing their own cache epoch must also reject the previous index layout.
@@ -250,7 +253,7 @@ struct ActionRecord {
 /// keep descriptor use proportional to active transfers, not manifest size.
 pub struct StagedBlob {
     #[cfg(target_os = "linux")]
-    garage_present: bool,
+    garage_source: Option<garage::ObjectIdentity>,
     path: TempPath,
     metadata: fs::Metadata,
     allocation: allocation::StageAllocation,
@@ -288,7 +291,9 @@ impl CapturedStage {
         #[cfg(feature = "async-io")]
         {
             crate::disk::run(move || async move {
-                crate::disk::sync_all(Arc::clone(&file)).await?;
+                if store.local_payload_durability() {
+                    crate::disk::sync_all(Arc::clone(&file)).await?;
+                }
                 stage.measure_after_sync(&store, &file)?;
                 Ok(stage)
             })
@@ -297,7 +302,9 @@ impl CapturedStage {
         #[cfg(not(feature = "async-io"))]
         {
             tokio::task::spawn_blocking(move || {
-                file.sync_all()?;
+                if store.local_payload_durability() {
+                    file.sync_all()?;
+                }
                 stage.measure_after_sync(&store, &file)?;
                 Ok(stage)
             })
@@ -478,7 +485,11 @@ impl PhysicalStager {
         );
         self.flush_pending_io().await?;
         self.state = PhysicalStageState::Failed;
-        crate::disk::seal_file(Arc::clone(&self.file)).await?;
+        crate::disk::seal_file(
+            Arc::clone(&self.file),
+            self.store.local_payload_durability(),
+        )
+        .await?;
         self.state = PhysicalStageState::Sealed;
         Ok(())
     }
@@ -544,23 +555,23 @@ impl PhysicalStager {
             self.file
                 .set_permissions(fs::Permissions::from_mode(0o400))
                 .context(BlobDestinationError)?;
-            self.file.sync_all().context(BlobDestinationError)?;
+            if self.store.local_payload_durability() {
+                self.file.sync_all().context(BlobDestinationError)?;
+            }
         }
         let metadata = self.file.metadata().context(BlobDestinationError)?;
         let allocation = self
             .store
-            .inner
-            .allocation_policy
-            .stage(&metadata)
+            .stage_allocation(&metadata, self.expected.size)
             .context(BlobDestinationError)?;
         let stage = StagedBlob {
             #[cfg(target_os = "linux")]
-            garage_present: false,
+            garage_source: None,
             path: self.path,
             metadata,
             allocation,
             reference: self.expected,
-            encoding: NativeStore::physical_encoding(),
+            encoding: self.store.storage_encoding(),
             owner: Arc::clone(&self.store.inner),
             reservation: self.reservation,
         };
@@ -588,7 +599,7 @@ impl StagedBlob {
     #[cfg(target_os = "linux")]
     fn measure_after_sync(&mut self, store: &NativeStore, file: &File) -> Result<()> {
         self.metadata = file.metadata()?;
-        self.allocation = store.inner.allocation_policy.stage(&self.metadata)?;
+        self.allocation = store.stage_allocation(&self.metadata, self.reference.size)?;
         self.reconcile_shared_reservation(store)
     }
 
@@ -855,7 +866,7 @@ impl Drop for RootLock {
 
 struct Inner {
     #[cfg(target_os = "linux")]
-    garage: Option<Arc<garage::Garage>>,
+    garage: Option<garage::Garage>,
     root: PathBuf,
     db: Database,
     // Field drop order closes redb before releasing exclusive root ownership.
@@ -1248,6 +1259,16 @@ impl Inner {
         size: u64,
     ) -> Result<Option<(BlobReader, BlobEncoding)>> {
         let encoding = Self::indexed_encoding(layouts, id)?;
+        #[cfg(target_os = "linux")]
+        if let Some(garage) = &self.garage {
+            ensure!(
+                encoding == BlobEncoding::Raw,
+                "Garage indexed an encoded object"
+            );
+            return Ok(garage
+                .open(BlobRef { id, size })?
+                .map(|reader| (reader, encoding)));
+        }
         let Some(file) = self.open_blob_inode(id, encoding)? else {
             return Ok(None);
         };
@@ -1330,6 +1351,14 @@ impl Inner {
     ) -> Result<bool> {
         #[cfg(test)]
         self.reservation_observation.probe();
+        #[cfg(target_os = "linux")]
+        if let Some(garage) = &self.garage {
+            ensure!(
+                Self::indexed_encoding(layouts, id)? == BlobEncoding::Raw,
+                "Garage indexed an encoded object"
+            );
+            return garage.available(id);
+        }
         Ok(self.open_checked_reader(layouts, id, size)?.is_some())
     }
 
@@ -1378,6 +1407,12 @@ impl Inner {
     }
 
     fn install_blob(&self, blob: StagedBlob, publication: &mut Publication) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(garage) = &self.garage {
+            // The object has been acknowledged by Garage before index publication.
+            publication.reservations.push(garage.install(blob)?);
+            return Ok(());
+        }
         let path = self.physical_blob_path(blob.reference.id, blob.encoding);
         let parent = path.parent().context("invalid blob storage path")?;
         self.prepare_blob_directory(parent, publication)?;
@@ -1411,6 +1446,10 @@ impl Inner {
     }
 
     fn sync_publication_directories(&self, directories: &BTreeSet<PathBuf>) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if self.garage.is_some() {
+            return Ok(());
+        }
         for directory in directories {
             File::open(directory)?.sync_all()?;
         }
@@ -1459,8 +1498,30 @@ impl Inner {
         &self,
         candidates: Vec<(ContentId, u64)>,
     ) -> Result<(Vec<ContentId>, GarbageCollected)> {
-        let mut shards = BTreeMap::<PathBuf, Vec<BlobRef>>::new();
         let mut report = GarbageCollected::default();
+        #[cfg(target_os = "linux")]
+        if let Some(garage) = &self.garage {
+            let mut completed = Vec::new();
+            for (id, size) in candidates {
+                match garage.delete(id) {
+                    Ok(()) => {
+                        report.logical_bytes = report
+                            .logical_bytes
+                            .checked_add(size)
+                            .context("GC size overflow")?;
+                        completed.push(id);
+                    }
+                    Err(error) => {
+                        log::warn!("could not reclaim Garage content {id:?}: {error:#}");
+                        report.failed.push(id);
+                    }
+                }
+            }
+            report.blobs = u64::try_from(completed.len())?;
+            report.failed.sort_unstable();
+            return Ok((completed, report));
+        }
+        let mut shards = BTreeMap::<PathBuf, Vec<BlobRef>>::new();
         for (id, size) in candidates {
             match self.unlink_blob(id) {
                 Ok(shard) => shards.entry(shard).or_default().push(BlobRef { id, size }),
@@ -1596,6 +1657,15 @@ impl Inner {
         Ok(())
     }
 
+    fn retention_charge(&self, id: ContentId, size: u64, encoding: BlobEncoding) -> Result<u64> {
+        #[cfg(target_os = "linux")]
+        if self.garage.is_some() {
+            return self.allocation_policy.forecast(size, BlobEncoding::Raw);
+        }
+        let _ = size;
+        allocation::measure(&self.physical_blob_path(id, encoding))
+    }
+
     fn recover_orphans(&self) -> Result<()> {
         // Only run at open, while the exclusive database lock prevents a
         // second live store from staging or publishing files.
@@ -1607,6 +1677,14 @@ impl Inner {
         let layouts = read.open_table(BLOB_LAYOUTS)?;
         if !blobs.is_empty()? {
             self.allocation_policy.settle_recovery()?;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(garage) = &self.garage {
+            let live = blobs
+                .iter()?
+                .map(|entry| entry.map(|(id, _)| ContentId(*id.value())))
+                .collect::<std::result::Result<BTreeSet<_>, _>>()?;
+            garage.recover(&live)?;
         }
         let mut stale_layouts = Vec::new();
         let mut stale_shards = [false; 256];
@@ -1673,17 +1751,11 @@ impl Inner {
             regret::recover_pending(&read, &write, &allocations, self.demand_generation)?;
             allocations.reset()?;
             for entry in blobs.iter()? {
-                let (id, _) = entry?;
+                let (id, size) = entry?;
                 let id = ContentId(*id.value());
-                allocations.transition(
-                    id,
-                    None,
-                    Some(allocation::Class::Live),
-                    Some(allocation::measure(&self.physical_blob_path(
-                        id,
-                        Self::indexed_encoding(&layouts, id)?,
-                    ))?),
-                )?;
+                let charge =
+                    self.retention_charge(id, size.value(), Self::indexed_encoding(&layouts, id)?)?;
+                allocations.transition(id, None, Some(allocation::Class::Live), Some(charge))?;
             }
             let mut layouts = write.open_table(BLOB_LAYOUTS)?;
             let mut attestations = write.open_table(integrity::ATTESTATIONS)?;
@@ -1869,7 +1941,7 @@ impl NativeStore {
     /// Returns an error for filesystem, database or recovery failures, including
     /// when another live process owns this directory.
     pub fn open(root: &Path) -> Result<Self> {
-        Self::open_inner(root, root, None, crate::RESULT_EPOCH)
+        Self::open_inner(root, root, None, crate::RESULT_EPOCH, None)
     }
 
     /// Detach abandoned native FUSE views during stopped-store ownership
@@ -1969,7 +2041,10 @@ impl NativeStore {
         let tables = write.list_tables()?.collect::<Vec<_>>();
         let multimaps = write.list_multimap_tables()?.collect::<Vec<_>>();
         for table in tables {
-            if table.name() != STORE_ROOT.name() && table.name() != STORE_EPOCH.name() {
+            if table.name() != STORE_ROOT.name()
+                && table.name() != STORE_EPOCH.name()
+                && table.name() != STORE_BACKEND.name()
+            {
                 write.delete_table(table)?;
             }
         }
@@ -2143,6 +2218,8 @@ impl NativeStore {
         index_directory: &Path,
         managed: Option<(SpacePolicy, u64)>,
         result_epoch: u64,
+        #[cfg(target_os = "linux")] requested_garage: Option<GarageStoreConfig>,
+        #[cfg(not(target_os = "linux"))] _requested_garage: Option<()>,
     ) -> Result<Self> {
         let root = Self::owned_directory(root)?;
         let root_lock = RootLock::acquire(&root)?;
@@ -2173,6 +2250,38 @@ impl NativeStore {
             .create(index)?;
         log::info!("native index page cache budget: {INDEX_PAGE_CACHE_BYTES} bytes");
         Self::bind_index(&db, &root)?;
+        #[cfg(target_os = "linux")]
+        let garage_config = {
+            let write = db.begin_write()?;
+            let config = {
+                let mut backend = write.open_table(STORE_BACKEND)?;
+                let saved: Option<Option<GarageStoreConfig>> = backend
+                    .get(0)?
+                    .map(|entry| serde_json::from_slice(entry.value()))
+                    .transpose()?;
+                match saved {
+                    Some(saved) => {
+                        ensure!(
+                            requested_garage
+                                .as_ref()
+                                .is_none_or(|requested| saved.as_ref() == Some(requested)),
+                            "native index belongs to a different content backend"
+                        );
+                        saved
+                    }
+                    None => {
+                        ensure!(
+                            requested_garage.is_none() || !root.join("blobs").try_exists()?,
+                            "Garage requires a fresh store"
+                        );
+                        backend.insert(0, serde_json::to_vec(&requested_garage)?.as_slice())?;
+                        requested_garage
+                    }
+                }
+            };
+            write.commit()?;
+            config
+        };
         let space_policy = managed.map(|(policy, _)| policy);
         Self::initialize_content_directories(&root)?;
         if index_directory != root {
@@ -2184,7 +2293,17 @@ impl NativeStore {
         let demand_generation = Self::initialize_worker_result_epoch(&db, result_epoch)?;
         let pins = Self::load_usage(&db)?;
         let result_history_limit = history::configured_limit(&db)?;
-        let allocation_policy = allocation::AllocationPolicy::new(&root.join("staging"))?;
+        #[cfg(target_os = "linux")]
+        let garage = garage_config
+            .as_ref()
+            .map(|config| garage::Garage::new(config, &root))
+            .transpose()?;
+        #[cfg(target_os = "linux")]
+        let local_storage = garage.is_none();
+        #[cfg(not(target_os = "linux"))]
+        let local_storage = true;
+        let allocation_policy =
+            allocation::AllocationPolicy::for_backend(&root.join("staging"), local_storage)?;
         #[cfg(target_os = "linux")]
         let incremental_generation = AtomicU64::new(incremental::generation(&db)?);
         #[cfg(target_os = "linux")]
@@ -2196,7 +2315,7 @@ impl NativeStore {
         let incremental_retirement_pending = AtomicBool::new(incremental::has_retired(&db)?);
         let inner = Arc::new(Inner {
             #[cfg(target_os = "linux")]
-            garage: garage::Garage::configured(&root)?,
+            garage,
             root,
             db,
             _root_lock: root_lock,
@@ -2230,7 +2349,9 @@ impl NativeStore {
             #[cfg(test)]
             reservation_observation: reservation_observation::Observation::default(),
         });
-        inner.initialize_physical_paths()?;
+        if local_storage {
+            inner.initialize_physical_paths()?;
+        }
         inner.recover_orphans()?;
         // Recovery retires pending observation rows before any reader can acquire a lease.
         Ok(Self {
@@ -2246,6 +2367,49 @@ impl NativeStore {
     #[must_use = "use the canonical encoding for newly staged blobs"]
     pub const fn physical_encoding() -> BlobEncoding {
         BlobEncoding::ZstdChunks
+    }
+
+    /// The Garage backend stores logical bytes and relies on Garage compression.
+    #[must_use]
+    pub fn storage_encoding(&self) -> BlobEncoding {
+        #[cfg(target_os = "linux")]
+        if self.inner.garage.is_some() {
+            return BlobEncoding::Raw;
+        }
+        Self::physical_encoding()
+    }
+
+    /// The shared object connection, if this store uses Garage.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn garage_connection(&self) -> Option<Arc<GarageConnection>> {
+        self.inner
+            .garage
+            .as_ref()
+            .map(|garage| Arc::clone(&garage.connection))
+    }
+
+    pub(crate) fn local_payload_durability(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.inner.garage.is_some() {
+            return false;
+        }
+        true
+    }
+
+    fn stage_allocation(
+        &self,
+        metadata: &fs::Metadata,
+        size: u64,
+    ) -> Result<allocation::StageAllocation> {
+        #[cfg(target_os = "linux")]
+        if self.inner.garage.is_some() {
+            return Ok(allocation::StageAllocation::settled(
+                self.staging_forecast(size, BlobEncoding::Raw)?,
+            ));
+        }
+        let _ = size;
+        self.inner.allocation_policy.stage(metadata)
     }
 
     /// Claim a dedicated worker scratch directory and remove abandoned private
@@ -2330,7 +2494,7 @@ impl NativeStore {
     ) -> Result<PhysicalStager> {
         let reservation = self
             .reserve_transfer(
-                self.staging_forecast(expected.size, Self::physical_encoding())
+                self.staging_forecast(expected.size, self.storage_encoding())
                     .context(BlobDestinationError)?,
             )
             .context(BlobDestinationError)?;
@@ -2364,7 +2528,7 @@ impl NativeStore {
             },
             expected,
             encoding,
-            Self::physical_encoding(),
+            self.storage_encoding(),
         )?;
         Ok(PhysicalStager {
             store: self.clone(),
@@ -2385,7 +2549,7 @@ impl NativeStore {
     /// # Errors
     /// Returns an error for an invalid stream, digest/length mismatch or I/O failure.
     pub fn stage_expected(&self, expected: BlobRef, reader: impl Read) -> Result<StagedBlob> {
-        self.reserve_staging(self.staging_forecast(expected.size, BlobEncoding::ZstdChunks)?)?
+        self.reserve_staging(self.staging_forecast(expected.size, self.storage_encoding())?)?
             .stage_expected(expected, reader)
     }
 
@@ -2896,12 +3060,6 @@ impl NativeStore {
             );
             blob.validate_metadata(&fs::symlink_metadata(&blob.path)?)?;
         }
-        #[cfg(target_os = "linux")]
-        let staged = if let Some(garage) = &self.inner.garage {
-            garage.publish_staged(staged)?
-        } else {
-            staged
-        };
         let staged = staged
             .into_iter()
             .map(|blob| (blob.reference.id, blob))
@@ -2971,6 +3129,17 @@ impl NativeStore {
                 })
                 .collect::<Result<Vec<_>>>()?
         };
+        #[cfg(target_os = "linux")]
+        if let Some(garage) = &self.inner.garage {
+            let uploads = plans
+                .iter()
+                .filter_map(|(id, _, disposition)| {
+                    matches!(disposition, Attachment::Repair | Attachment::Insert)
+                        .then(|| &staged[id])
+                })
+                .collect::<Vec<_>>();
+            garage.put_all(&uploads)?;
+        }
         let mut added = 0_u64;
         let mut pending_removed = 0_u64;
         for (id, size, disposition) in plans {

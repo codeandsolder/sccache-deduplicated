@@ -575,7 +575,7 @@ fn stage_raw(store: &NativeStore, content: &[u8]) -> Result<StagedBlob> {
     reservation.admit(store, 0, true)?;
     Ok(StagedBlob {
         #[cfg(target_os = "linux")]
-        garage_present: false,
+        garage_source: None,
         allocation,
         path: file.into_temp_path(),
         metadata,
@@ -3342,7 +3342,7 @@ fn result_epoch_retires_aliases_and_receipts_but_preserves_shared_cas() -> Resul
         max_evictions_per_pass: 8,
         gc_batch: 16,
     };
-    let open = |epoch| NativeStore::open_inner(&root, &index, Some((policy, 18)), epoch);
+    let open = |epoch| NativeStore::open_inner(&root, &index, Some((policy, 18)), epoch, None);
     let store = open(1)?;
     store.enable_result_history(4096)?;
     let shared = store.stage(&b"shared with a toolchain tree"[..])?;
@@ -3443,7 +3443,7 @@ fn demand_cohort_tracks_epoch_activation_and_re_admission() -> Result<()> {
         max_evictions_per_pass: 8,
         gc_batch: 16,
     };
-    let open = |epoch| NativeStore::open_inner(&root, &index, Some((policy, 18)), epoch);
+    let open = |epoch| NativeStore::open_inner(&root, &index, Some((policy, 18)), epoch, None);
     let store = open(1)?;
     let stage = store.stage(&b"retained input"[..])?;
     let blob = stage.reference();
@@ -3586,7 +3586,7 @@ fn separate_index_survives_reopen_and_rejects_wrong_content_root() -> Result<()>
     let root = dir.path().join("content");
     let index = dir.path().join("metadata");
     let other_index = dir.path().join("other-index");
-    let store = NativeStore::open_inner(&root, &index, None, crate::RESULT_EPOCH)?;
+    let store = NativeStore::open_inner(&root, &index, None, crate::RESULT_EPOCH, None)?;
     let blob = store.stage(&b"quota-isolated index"[..])?;
     let manifest = result(blob.reference());
     let key = store
@@ -3597,19 +3597,20 @@ fn separate_index_survives_reopen_and_rejects_wrong_content_root() -> Result<()>
             ActionMode::Reuse,
         )?
         .action;
-    assert!(NativeStore::open_inner(&root, &other_index, None, crate::RESULT_EPOCH).is_err());
+    assert!(NativeStore::open_inner(&root, &other_index, None, crate::RESULT_EPOCH, None).is_err());
     drop(store);
     assert!(
         NativeStore::open_inner(
             &dir.path().join("wrong-root"),
             &index,
             None,
-            crate::RESULT_EPOCH
+            crate::RESULT_EPOCH,
+            None,
         )
         .is_err()
     );
     assert!(NativeStore::open(&root).is_err());
-    let store = NativeStore::open_inner(&root, &index, None, crate::RESULT_EPOCH)?;
+    let store = NativeStore::open_inner(&root, &index, None, crate::RESULT_EPOCH, None)?;
     assert_eq!(
         store.lookup(key)?.context("missing result")?.manifest(),
         &manifest
@@ -3664,9 +3665,9 @@ fn external_index_requires_explicit_offline_migration() -> Result<()> {
         )?
         .action;
     drop(store);
-    assert!(NativeStore::open_inner(&root, &index, None, crate::RESULT_EPOCH).is_err());
+    assert!(NativeStore::open_inner(&root, &index, None, crate::RESULT_EPOCH, None).is_err());
     fs::rename(root.join("index.redb"), index.join("index.redb"))?;
-    let store = NativeStore::open_inner(&root, &index, None, crate::RESULT_EPOCH)?;
+    let store = NativeStore::open_inner(&root, &index, None, crate::RESULT_EPOCH, None)?;
     assert_eq!(
         store
             .lookup(key)?

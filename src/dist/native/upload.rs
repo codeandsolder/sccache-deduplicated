@@ -500,6 +500,14 @@ impl NativeCacheClient {
                 self.local_reader(reader)?,
             );
         }
+        #[cfg(all(target_os = "linux", feature = "native-store"))]
+        if self.garage.is_some() {
+            ensure!(
+                offer.routes.valid() && offer.missing.contains(&blob),
+                "invalid or undeclared tree upload"
+            );
+            return self.send_reader(offer, blob, BlobEncoding::Raw, blob.size, reader);
+        }
         let mut encoded = tempfile::tempfile()?;
         let reference =
             crate::build_runtime::encode_native_blob(reader, &mut encoded, Some(blob.size))?;
@@ -576,6 +584,16 @@ impl NativeCacheClient {
         if let Some((local, sender)) = self.local_worker(offer.worker)? {
             return local.upload(offer, sender, blob, encoding, self.local_reader(reader)?);
         }
+        #[cfg(all(target_os = "linux", feature = "native-store"))]
+        let garage_reference = if let Some(garage) = &self.garage {
+            garage.put_transfer_encoded(offer.ticket, blob, encoding, &mut reader)?;
+            true
+        } else {
+            false
+        };
+        #[cfg(not(all(target_os = "linux", feature = "native-store")))]
+        let garage_reference = false;
+        let size = if garage_reference { 0 } else { size };
         let target = UploadTarget::tree(offer);
         let (peer, role) = target.principal();
         let deadline = RequestDeadline::new(self.action_timeout(self.timeout)?)?;
@@ -587,9 +605,18 @@ impl NativeCacheClient {
             }
             .to_wire()
         };
-        let raw_header = header_for(encoding);
-        let framed_header =
-            (encoding == BlobEncoding::Raw).then(|| header_for(BlobEncoding::ZstdChunks));
+        let raw_header = if garage_reference {
+            UploadHeader {
+                ticket: offer.ticket,
+                blob,
+                encoding: UploadHeader::GARAGE,
+            }
+            .to_wire()
+        } else {
+            header_for(encoding)
+        };
+        let framed_header = (!garage_reference && encoding == BlobEncoding::Raw)
+            .then(|| header_for(BlobEncoding::ZstdChunks));
         let estimated = size
             .checked_add(raw_header.len() as u64)
             .context("native upload length overflow")?;
@@ -621,7 +648,10 @@ impl NativeCacheClient {
                 )
             };
             let mut wire_reader;
-            let source: &mut dyn Read = if framed {
+            let mut empty = std::io::empty();
+            let source: &mut dyn Read = if garage_reference {
+                &mut empty
+            } else if framed {
                 wire_reader = WireReader::new(&mut reader, size)?;
                 &mut wire_reader
             } else {
@@ -642,14 +672,19 @@ impl NativeCacheClient {
                     role,
                     address,
                     header_length: header.len(),
-                    logical_bytes: Some(blob.size),
+                    logical_bytes: (!garage_reference).then_some(blob.size),
                     started,
                     local,
                     evidence,
                 },
                 attempt,
             )? {
-                std::ops::ControlFlow::Break(_) => return Ok(()),
+                std::ops::ControlFlow::Break(bytes) => {
+                    if garage_reference {
+                        let _: TreeUploadReply = sccache_binary_codec::decode(&bytes, 16)?;
+                    }
+                    return Ok(());
+                }
                 std::ops::ControlFlow::Continue(error) => last_error = Some(error),
             }
         }
@@ -751,6 +786,18 @@ impl NativeCacheClient {
             return tokio::task::spawn_blocking(move || {
                 reader.reader.rewind()?;
                 local.upload(&offer, sender, blob, encoding, reader)
+            })
+            .await?;
+        }
+        #[cfg(target_os = "linux")]
+        if self.garage.is_some() {
+            let client = self.clone();
+            let offer = offer.clone();
+            return tokio::task::spawn_blocking(move || {
+                let mut file = file;
+                file.rewind()?;
+                let size = file.metadata()?.len();
+                client.send_reader(&offer, blob, encoding, size, file)
             })
             .await?;
         }

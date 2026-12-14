@@ -2526,3 +2526,20 @@ observed content, metadata, directory topology and required linker inputs.
 Discarding unconsumed speculative inputs from that seed does not require
 executing the compiler again. Missing inputs or changes to the execution
 namespace that affect the current attempt still require reconciliation.
+
+### Garage durable payload backend (experiment)
+
+Configure each worker's `garage` field with the absolute path to a shared
+connection JSON file containing `endpoint`, `bucket`, `region`, `prefix`,
+`access_key`, and `secret_key` (optional `materialization_bytes`, default 2 GiB).
+Use a dedicated bucket on a trusted private network and grant the cluster
+read/write access; expire only `transfers/` objects with a lifecycle rule.
+Each certified worker identity owns raw objects beneath `prefix/owners/`.
+Garage alone persists payload bytes, deduplicates blocks, replicates and
+reclaims them. The worker's Redb catalog retains semantic roots and retention
+accounting; its quota is logical owner retention, not Garage disk utilization.
+Compiler reads use bounded disposable verified file materializations, not an
+S3 filesystem mount. Publication verifies content and commits Garage objects
+before semantic references. Independent owners acquire references using
+conditional server-side copies when available. Restart reconciles owned keys
+with the catalog. Existing local durable stores cannot silently switch backend.

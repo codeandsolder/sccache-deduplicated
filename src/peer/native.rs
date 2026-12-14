@@ -112,12 +112,31 @@ impl NativeWorker {
         config.validate_execution()?;
         let compute = config.execution_cores() > 0;
 
-        let store = NativeStore::open_managed(
-            sccache::CACHE_EPOCH,
-            &config.directory,
-            &config.index_directory,
-            config.space,
+        let client = NativeCacheClient::new(
+            &config.cache_url.to_url(),
+            transport,
+            Duration::from_secs(config.request_timeout_secs),
+            config.max_metadata_bytes,
         )?;
+        let store = if let Some(connection) = config.garage.clone() {
+            NativeStore::open_managed_garage(
+                sccache::CACHE_EPOCH,
+                &config.directory,
+                &config.index_directory,
+                config.space,
+                sccache::build_runtime::GarageStoreConfig {
+                    connection,
+                    owner: client.peer_id(),
+                },
+            )?
+        } else {
+            NativeStore::open_managed(
+                sccache::CACHE_EPOCH,
+                &config.directory,
+                &config.index_directory,
+                config.space,
+            )?
+        };
         let space = store
             .managed_space_policy()
             .ok_or_else(|| anyhow::anyhow!("worker requires a managed store"))?;
@@ -175,12 +194,7 @@ impl NativeWorker {
             },
             package_transfer.upload_slots(),
         )?);
-        let client = NativeCacheClient::new(
-            &config.cache_url.to_url(),
-            transport,
-            Duration::from_secs(config.request_timeout_secs),
-            config.max_metadata_bytes,
-        )?;
+        let client = client.with_garage_connection(store.garage_connection());
         let replica_receiver = config.replication.max_replica_bytes.map(|max_bytes| {
             Arc::new(sccache::dist::native::ReplicaReceiver::new(
                 store.clone(),

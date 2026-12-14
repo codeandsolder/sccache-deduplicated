@@ -1634,6 +1634,9 @@ pub mod server {
         pub cache_url: HTTPUrl,
         pub directory: PathBuf,
         pub index_directory: PathBuf,
+        /// Dedicated Garage cluster connection file.
+        #[serde(default)]
+        pub garage: Option<PathBuf>,
         pub space: crate::build_runtime::SpacePolicy,
         /// Maximum compiler concurrency; zero disables execution but not the node.
         /// Omission uses the detected logical CPU count when an execution contract exists.

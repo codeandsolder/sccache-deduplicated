@@ -1425,6 +1425,27 @@ pub(super) async fn worker_ingress_upload(
         let mut header = [0; UploadHeader::SIZE];
         input.read_exact(&mut header).await?;
         let header = UploadHeader::from_wire(header)?;
+        if header.encoding == UploadHeader::GARAGE {
+            ensure!(
+                input
+                    .read_u8()
+                    .await
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof),
+                "unexpected Garage transfer body"
+            );
+            let staged = tokio::task::spawn_blocking(move || {
+                service.upload_garage(header.ticket, sender, header.blob)
+            })
+            .await??;
+            return encode(
+                &if staged {
+                    crate::build_runtime::wire::TreeUploadReply::Staged
+                } else {
+                    crate::build_runtime::wire::TreeUploadReply::AlreadyStaged
+                },
+                16,
+            );
+        }
         let encoding = BlobEncoding::try_from(header.encoding)?;
         let (claim, stager) = tokio::task::spawn_blocking(move || {
             service.prepare_upload(header.ticket, sender, header.blob, encoding)

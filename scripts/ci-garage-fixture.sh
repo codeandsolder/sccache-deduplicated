@@ -38,6 +38,8 @@ password=$(openssl rand -hex 32)
 "${g[@]}" key import --yes -n cas "$key" "$password" >/dev/null
 "${g[@]}" bucket allow cas --read --write --key cas >/dev/null
 jq -n --arg key "$key" --arg secret "$password" '{endpoint:"http://127.0.0.1:19480",bucket:"cas",region:"garage",prefix:"fixture",access_key:$key,secret_key:$secret}' > "$dir/fixture.json"
+# Abandoned ticket payloads are transient; retained owner objects are not.
+curl -fsS --aws-sigv4 'aws:amz:garage:s3' --user "$key:$password" -H 'x-amz-content-sha256: UNSIGNED-PAYLOAD' -H 'Content-Type: application/xml' -X PUT --data-binary '<LifecycleConfiguration><Rule><ID>transfers</ID><Filter><Prefix>transfers/</Prefix></Filter><Status>Enabled</Status><Expiration><Days>1</Days></Expiration></Rule></LifecycleConfiguration>' 'http://127.0.0.1:19480/cas?lifecycle'
 # Verify a signed object round trip before the tests start.
 printf 'garage fixture' > "$dir/probe"
 curl -fsS --aws-sigv4 'aws:amz:garage:s3' --user "$key:$password" -H 'x-amz-content-sha256: UNSIGNED-PAYLOAD' -T "$dir/probe" http://127.0.0.1:19480/cas/probe

@@ -1012,6 +1012,8 @@ pub struct UploadHeader {
 impl UploadHeader {
     /// Size of the fixed header preceding the streamed blob body.
     pub const SIZE: usize = 73;
+    /// Header-only reference to a ticket-scoped Garage object.
+    pub const GARAGE: u8 = 2;
 
     /// Encode the header independently of the typed metadata codec.
     #[must_use = "the receiver needs the upload header before the physical body"]
@@ -1030,7 +1032,7 @@ impl UploadHeader {
     /// The physical representation tag is unknown.
     pub fn from_wire(bytes: [u8; Self::SIZE]) -> Result<Self> {
         ensure!(
-            bytes[72] <= 1,
+            bytes[72] <= Self::GARAGE,
             "unknown CAS physical encoding: {}",
             bytes[72]
         );
@@ -1746,7 +1748,12 @@ mod owner_object_tests {
         bytes[64..73].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 1]);
         assert_eq!(upload.to_wire(), bytes);
         assert_eq!(UploadHeader::from_wire(bytes)?, upload);
-        bytes[72] = 2;
+        bytes[72] = UploadHeader::GARAGE;
+        assert_eq!(
+            UploadHeader::from_wire(bytes)?.encoding,
+            UploadHeader::GARAGE
+        );
+        bytes[72] = 3;
         assert!(UploadHeader::from_wire(bytes).is_err());
         for (tag, compression) in [
             PackageCompression::Tar,

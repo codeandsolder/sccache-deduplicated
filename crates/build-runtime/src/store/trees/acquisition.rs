@@ -193,21 +193,7 @@ impl NativeStore {
                         .publish_tree_pinned_async(manifest, Vec::new(), reservation)
                         .await;
                 }
-                #[cfg(target_os = "linux")]
-                let garage_stage = if let Some(garage) = self.inner.garage.clone() {
-                    let store = self.clone();
-                    tokio::task::spawn_blocking(move || garage.fetch(&store, blob)).await??
-                } else {
-                    None
-                };
-                #[cfg(not(target_os = "linux"))]
-                let garage_stage: Option<StagedBlob> = None;
-                let acquisition = if let Some(stage) = garage_stage {
-                    BlobAcquisition::staged(stage)
-                } else {
-                    fetch().await?
-                };
-                match acquisition {
+                match fetch().await? {
                     BlobAcquisition::Staged(stage) => {
                         ensure!(stage.reference() == blob, "acquired unrelated content");
                         let (reservation, staged) = self

@@ -45,6 +45,7 @@ struct Services {
 #[derive(Clone)]
 pub struct LocalContent {
     peer: PeerId,
+    garage: Option<Arc<crate::build_runtime::GarageConnection>>,
     open: Arc<RwLock<Option<Services>>>,
     read_rate: Arc<AtomicU64>,
     write_rate: Arc<AtomicU64>,
@@ -64,6 +65,7 @@ impl LocalContent {
     ) -> Self {
         Self {
             peer,
+            garage: None,
             open: Arc::new(RwLock::new(Some(Services {
                 open: Box::new(open),
                 ingress,
@@ -74,6 +76,18 @@ impl LocalContent {
             read_rate: Arc::new(AtomicU64::new(0)),
             write_rate: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub(crate) fn with_garage_connection(
+        mut self,
+        garage: Option<Arc<crate::build_runtime::GarageConnection>>,
+    ) -> Self {
+        self.garage = garage;
+        self
+    }
+
+    pub(super) fn garage_connection(&self) -> Option<Arc<crate::build_runtime::GarageConnection>> {
+        self.garage.clone()
     }
 
     pub(super) fn rates(&self) -> crate::build_runtime::wire::LocalCasRates {

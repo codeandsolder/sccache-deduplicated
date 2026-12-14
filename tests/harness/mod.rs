@@ -362,8 +362,8 @@ fn test_space() -> sccache::build_runtime::SpacePolicy {
     sccache::build_runtime::SpacePolicy {
         min_available_bytes: 1024 * 1024,
         target_available_bytes: 2 * 1024 * 1024,
-        max_resident_bytes: None,
-        target_resident_bytes: None,
+        max_resident_bytes: seed::garage_config().map(|_| u64::MAX),
+        target_resident_bytes: seed::garage_config().map(|_| u64::MAX),
         max_evictions_per_pass: 8,
         gc_batch: 128,
     }
@@ -441,6 +441,7 @@ fn sccache_server_cfg(
             ),
             directory: storage.join(&relpath),
             index_directory: storage.join(&relpath),
+            garage: seed::garage_config(),
             space: test_space(),
             request_timeout_secs: 60,
             max_metadata_bytes: 64 * 1024 * 1024,
@@ -808,6 +809,10 @@ impl DistSystem {
         let config = self
             .tmpdir
             .join(format!("worker-{}.json", server_addr.port()));
+        let owner = sccache_cluster_identity::open_identity(&server_cfg.cluster)
+            .expect("fixture identity")
+            .id()
+            .expect("fixture peer ID");
         let role = configure(server_cfg, &config);
         let directory = self
             .storage
@@ -819,7 +824,8 @@ impl DistSystem {
             .join(format!("scratch-{}", server_addr.port()));
         self.storage.track_store(directory.clone(), Some(scratch));
         if self.warm_inputs {
-            seed::initialize(&directory, test_space()).expect("initialize isolated worker inputs");
+            seed::initialize(&directory, test_space(), owner)
+                .expect("initialize isolated worker inputs");
         }
         let mut command = seed::service_command(&self.binary);
         command

@@ -336,6 +336,8 @@ pub struct NativeCacheClient {
     peer: std::sync::Arc<sccache_cluster_identity::PeerCredentials>,
     #[cfg(all(target_os = "linux", feature = "native-store"))]
     identity: crate::build_runtime::PeerId,
+    #[cfg(all(target_os = "linux", feature = "native-store"))]
+    garage: Option<std::sync::Arc<crate::build_runtime::GarageConnection>>,
     address: std::net::SocketAddr,
     candidates: std::sync::Arc<std::sync::Mutex<transport::RouteDiscoveryState>>,
     role: ActionRole,
@@ -374,6 +376,8 @@ impl NativeCacheClient {
             routes,
             #[cfg(all(target_os = "linux", feature = "native-store"))]
             identity: peer.current()?.id()?,
+            #[cfg(all(target_os = "linux", feature = "native-store"))]
+            garage: None,
             peer,
             address,
             candidates: std::sync::Arc::default(),
@@ -393,12 +397,29 @@ impl NativeCacheClient {
         })
     }
 
+    /// The stable identity of this cluster member.
+    #[cfg(all(target_os = "linux", feature = "native-store"))]
+    pub fn peer_id(&self) -> crate::build_runtime::PeerId {
+        self.identity
+    }
+
+    /// Use the same durable object store as the worker.
+    #[cfg(all(target_os = "linux", feature = "native-store"))]
+    pub fn with_garage_connection(
+        mut self,
+        garage: Option<std::sync::Arc<crate::build_runtime::GarageConnection>>,
+    ) -> Self {
+        self.garage = garage;
+        self
+    }
+
     #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
     pub(crate) fn with_local_content(mut self, content: LocalContent) -> Result<Self> {
         ensure!(
             content.peer() == self.identity,
             "local CAS service belongs to a different node"
         );
+        self.garage = content.garage_connection();
         self.local_content = Some(content);
         Ok(self)
     }
@@ -1497,6 +1518,29 @@ impl NativeCacheClient {
         deadline: Instant,
     ) -> Result<Option<crate::build_runtime::StagedBlob>> {
         let started = Instant::now();
+        plan.validate()?;
+        self.check_action()?;
+        if let Some(garage) = store.garage_connection() {
+            let owners = plan
+                .sources
+                .iter()
+                .map(|source| source.peer)
+                .collect::<Vec<_>>();
+            let destination = store.clone();
+            let staged = tokio::task::spawn_blocking(move || -> Result<_> {
+                for owner in owners {
+                    if let Some(stage) = garage.stage_owned(&destination, owner, blob)? {
+                        return Ok(Some(stage));
+                    }
+                }
+                Ok(None)
+            })
+            .await??;
+            if staged.is_some() {
+                transport.observe_raw(blob.size, started.elapsed());
+                return Ok(staged);
+            }
+        }
         let direct = Box::pin(self.try_peer_blob_async(
             plan,
             deadline,

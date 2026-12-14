@@ -940,6 +940,7 @@ fn rejects_symlink_and_fifo_outputs_without_following_or_blocking() -> Result<()
     let output = dir.path().join("object");
     symlink("/etc/passwd", &output)?;
     let mut capture = Capture {
+        encoding: crate::BlobEncoding::ZstdChunks,
         files: BTreeMap::new(),
         staged: BTreeMap::new(),
         budget: None,
@@ -1142,6 +1143,7 @@ fn main() {{
                 },
             )]),
             Capture {
+                encoding: crate::BlobEncoding::ZstdChunks,
                 files: BTreeMap::new(),
                 staged: BTreeMap::new(),
                 budget: None,
@@ -1344,6 +1346,7 @@ fn generated_output_content_identity_ignores_capture_timestamps_and_modes() -> R
             File::open(path)?.set_times(fs::FileTimes::new().set_modified(time))?;
         }
         let mut capture = Capture {
+            encoding: crate::BlobEncoding::ZstdChunks,
             files: BTreeMap::new(),
             staged: BTreeMap::new(),
             budget: None,
@@ -1441,6 +1444,7 @@ async fn captured_output_publication_reuses_original_inode() -> Result<()> {
         },
     )?;
     let mut capture = Capture {
+        encoding: crate::BlobEncoding::ZstdChunks,
         files: BTreeMap::new(),
         staged: BTreeMap::new(),
         budget: Some(store.reserve_staging(4096)?),
@@ -1609,6 +1613,7 @@ async fn capture_without_resident_headroom_still_has_verified_delivery_bytes() -
         },
     )?;
     let mut capture = Capture {
+        encoding: crate::BlobEncoding::ZstdChunks,
         files: BTreeMap::new(),
         staged: BTreeMap::new(),
         budget: Some(store.reserve_staging(0)?),
@@ -1697,6 +1702,7 @@ async fn captured_group_retries_without_partial_resident_reservations() -> Resul
     )?;
     let blocker_lease = publish_capture_blocker(&store)?;
     let mut capture = Capture {
+        encoding: crate::BlobEncoding::ZstdChunks,
         files: BTreeMap::new(),
         staged: BTreeMap::new(),
         budget: Some(store.reserve_staging(0)?),
@@ -2080,6 +2086,7 @@ fn cancellation_during_capture_discards_partial_cas_and_scratch_frames() -> Resu
     let size = 4 * 1024 * 1024;
     for managed in [true, false] {
         let mut capture = Capture {
+            encoding: crate::BlobEncoding::ZstdChunks,
             files: BTreeMap::new(),
             staged: BTreeMap::new(),
             budget: managed.then(|| store.reserve_staging(0)).transpose()?,
@@ -2121,6 +2128,7 @@ fn expired_execution_deadline_rejects_capture_before_any_result() -> Result<()> 
         progress: &mut || Ok(()),
     };
     let mut capture = Capture {
+        encoding: crate::BlobEncoding::ZstdChunks,
         files: BTreeMap::new(),
         staged: BTreeMap::new(),
         budget: None,

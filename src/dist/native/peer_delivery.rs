@@ -1483,6 +1483,38 @@ impl NativeCacheClient {
             }
             return Ok(Some((timing, file)));
         }
+        plan.validate()?;
+        self.check_action()?;
+        if let Some(garage) = self.garage.clone() {
+            let owners = plan
+                .sources
+                .iter()
+                .map(|source| source.peer)
+                .collect::<Vec<_>>();
+            let blob = plan.blob;
+            let target = destination.clone();
+            let direct = tokio::task::spawn_blocking(move || -> Result<_> {
+                for owner in owners {
+                    if let Some(reader) = garage.get_owned(owner, blob)? {
+                        let file = match target {
+                            Some(file) => file,
+                            None => Arc::new(
+                                ProtectedFile::open(tempfile::tempfile)
+                                    .context(BlobDestinationError)?,
+                            ),
+                        };
+                        verify_into(reader, BlobEncoding::Raw, blob, &file)?;
+                        return Ok(Some((DecodeTiming::default(), file)));
+                    }
+                }
+                Ok(None)
+            })
+            .await??;
+            if direct.is_some() {
+                self.check_action()?;
+                return Ok(direct);
+            }
+        }
         self.try_peer_blob_async(plan, deadline, stats, |reader, encoding| {
             verify_file(reader, encoding, plan.blob, destination.clone())
         })

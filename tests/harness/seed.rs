@@ -106,7 +106,29 @@ fn prepare(seed: &Path) -> Result<TreeId> {
         fs::remove_dir_all(seed)?;
     }
     fs::create_dir_all(seed)?;
-    let store = NativeStore::open(&seed.join("store"))?;
+    let root = seed.join("store");
+    let store = if let Some(connection) = garage_config() {
+        let owner = sccache_peer_identity::PeerId::from_digest(
+            *blake3::hash(seed.as_os_str().as_encoded_bytes()).as_bytes(),
+        );
+        let policy = SpacePolicy {
+            min_available_bytes: 1 << 20,
+            target_available_bytes: 2 << 20,
+            max_resident_bytes: Some(u64::MAX),
+            target_resident_bytes: Some(u64::MAX),
+            max_evictions_per_pass: 8,
+            gc_batch: 128,
+        };
+        NativeStore::open_managed_garage(
+            CACHE_EPOCH,
+            &root,
+            &root,
+            policy,
+            sccache::build_runtime::GarageStoreConfig { connection, owner },
+        )?
+    } else {
+        NativeStore::open(&root)?
+    };
     let mapping = toolchain_inputs()?.into_native_mapping()?.prepare()?;
     let lease = mapping.import(&store)?;
     let id = lease.id();
@@ -254,6 +276,11 @@ pub fn zero_core_node(
         node::{NodeConfig, Submission},
         server,
     };
+    let mut space = space;
+    if garage_config().is_some() && space.max_resident_bytes.is_none() {
+        space.max_resident_bytes = Some(u64::MAX);
+        space.target_resident_bytes = Some(u64::MAX);
+    }
     let native = config
         .dist
         .native
@@ -281,6 +308,7 @@ pub fn zero_core_node(
             cache_url: native.endpoint.clone(),
             directory: directory.clone(),
             index_directory: directory,
+            garage: garage_config(),
             space,
             request_timeout_secs: native.request_timeout_secs,
             max_metadata_bytes: native.max_metadata_bytes,
@@ -300,9 +328,7 @@ pub fn zero_core_node(
 /// Copy the small host-specific digest catalog into the private caller
 /// fixture, including callers that run inside a mount namespace.
 pub fn copy_catalog(fixture: &Path) -> Result<PathBuf> {
-    let source = fixture_directory()?
-        .join(format!("fixture-toolchain-inputs-{CACHE_EPOCH}"))
-        .join("installation.catalog");
+    let source = seed_directory()?.join("installation.catalog");
     let destination = fixture.join("fixture-installation.catalog");
     fs::copy(source, &destination)?;
     Ok(destination)
@@ -346,13 +372,45 @@ pub fn service_command(binary: impl AsRef<Path>) -> Command {
     command
 }
 
-pub fn initialize(destination: &Path, space: SpacePolicy) -> Result<()> {
+pub fn garage_config() -> Option<PathBuf> {
+    let job = std::env::var_os("RUNNER_TEMP")
+        .map(PathBuf::from)
+        .map(|path| path.join("garage-cas-experiment/fixture.json"));
+    job.filter(|path| path.is_file()).or_else(|| {
+        let path = std::env::temp_dir().join(".sccache-garage.json");
+        path.is_file().then_some(path)
+    })
+}
+
+fn seed_directory() -> Result<PathBuf> {
+    let root = match garage_config() {
+        Some(config) => config.parent().context("Garage fixture parent")?.to_owned(),
+        None => fixture_directory()?,
+    };
+    Ok(root.join(format!("fixture-toolchain-inputs-{CACHE_EPOCH}")))
+}
+
+pub fn initialize(
+    destination: &Path,
+    space: SpacePolicy,
+    owner: sccache_peer_identity::PeerId,
+) -> Result<()> {
     let start = Instant::now();
-    let build = fixture_directory()?;
-    let seed = build.join(format!("fixture-toolchain-inputs-{CACHE_EPOCH}"));
+    let seed = seed_directory()?;
+    let build = seed.parent().context("seed directory parent")?;
     // Independent destination setup does not need exclusive seed access.
     let target_started = Instant::now();
-    let target = NativeStore::open_managed(CACHE_EPOCH, destination, destination, space)?;
+    let target = if let Some(connection) = garage_config() {
+        NativeStore::open_managed_garage(
+            CACHE_EPOCH,
+            destination,
+            destination,
+            space,
+            sccache::build_runtime::GarageStoreConfig { connection, owner },
+        )?
+    } else {
+        NativeStore::open_managed(CACHE_EPOCH, destination, destination, space)?
+    };
     let target_open = target_started.elapsed();
     let lock_started = Instant::now();
     let lock = OpenOptions::new()

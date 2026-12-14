@@ -256,7 +256,7 @@ impl<'a, 'b> EarlyCapture<'a, 'b> {
             }
             Err(error) => return Err(error),
         };
-        if lease.open_physical(blob.id)?.1 != NativeStore::physical_encoding() {
+        if lease.open_physical(blob.id)?.1 != self.store.storage_encoding() {
             return Ok(());
         }
         check()?;
@@ -312,7 +312,7 @@ impl<'a, 'b> EarlyCapture<'a, 'b> {
             // Content ingested by this capture uses the canonical encoding.
             let (file, encoding) = retained.lease.open_physical(blob.id)?;
             ensure!(
-                encoding == NativeStore::physical_encoding(),
+                encoding == self.store.storage_encoding(),
                 "early artifact encoding mismatch"
             );
             capture
@@ -487,6 +487,7 @@ mod tests {
 
     fn capture_buffer(root: &Path) -> Capture {
         Capture {
+            encoding: crate::BlobEncoding::ZstdChunks,
             files: BTreeMap::new(),
             staged: BTreeMap::new(),
             budget: None,

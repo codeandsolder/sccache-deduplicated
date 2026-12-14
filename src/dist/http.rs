@@ -2392,6 +2392,7 @@ mod server {
                 }))
             })),
         )
+        .with_garage_connection(handler.tree_ingress().store().garage_connection())
     }
 
     struct ServerRequester {

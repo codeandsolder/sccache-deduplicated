@@ -210,7 +210,7 @@ pub async fn sync_all(file: Arc<File>) -> io::Result<()> {
     clippy::future_not_send,
     reason = "runs only on the thread-local Compio completion driver"
 )]
-pub async fn seal_file(file: Arc<File>) -> Result<()> {
+pub async fn seal_file(file: Arc<File>, durable: bool) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let metadata_file = Arc::clone(&file);
     compio_runtime::spawn_blocking(move || {
@@ -218,7 +218,9 @@ pub async fn seal_file(file: Arc<File>) -> Result<()> {
     })
     .await
     .map_err(|error| anyhow::anyhow!("staging permission task failed: {error:?}"))??;
-    sync_all(file).await?;
+    if durable {
+        sync_all(file).await?;
+    }
     Ok(())
 }
 

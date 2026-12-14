@@ -288,7 +288,9 @@ pub use execution::{
 };
 
 #[cfg(all(target_os = "linux", feature = "store"))]
-pub use store::{InstallationMount, MountedTree, mountinfo_path};
+pub use store::{
+    GarageConnection, GarageStoreConfig, InstallationMount, MountedTree, mountinfo_path,
+};
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 mod tree_fs;
 #[cfg(all(target_os = "linux", feature = "mapping"))]

@@ -148,10 +148,15 @@ pub(super) enum ClockObservation {
 }
 
 impl AllocationPolicy {
+    #[cfg(test)]
     pub fn new(path: &Path) -> Result<Self> {
+        Self::for_backend(path, true)
+    }
+
+    pub fn for_backend(path: &Path, local_storage: bool) -> Result<Self> {
         let forecast = Forecast::new(path)?;
         #[cfg(target_os = "linux")]
-        let clock = if rustix::fs::statfs(path)?.f_type == 0x2fc1_2fc1 {
+        let clock = if local_storage && rustix::fs::statfs(path)?.f_type == 0x2fc1_2fc1 {
             let mountinfo = fs::read("/proc/self/mountinfo")?;
             let clock = zfs_clock(path, &mountinfo)?;
             Some(clock)
@@ -159,7 +164,10 @@ impl AllocationPolicy {
             None
         };
         #[cfg(not(target_os = "linux"))]
-        let clock = None;
+        let clock = {
+            let _ = local_storage;
+            None
+        };
         let policy = Self {
             forecast,
             clock,

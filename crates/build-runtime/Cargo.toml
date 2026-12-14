@@ -49,6 +49,7 @@ serde_json = "1.0.157"
 ureq = { version = "=3.5.2", default-features = false, optional = true }
 aws-sigv4 = { version = "=1.6.6", optional = true }
 aws-credential-types = { version = "=1.3.1", optional = true }
+quick-xml = { version = "=0.39.4", features = ["serialize"], optional = true }
 libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
@@ -66,7 +67,7 @@ async-io = ["store", "async-read", "dep:compio-buf", "dep:compio-driver", "dep:c
 gpu-cas = ["async-io", "dep:gpu-coprocessing-nvcomp", "gpu-coprocessing/cuda"]
 mapping = ["dep:sccache-atomic-file", "dep:tempfile", "dep:log", "dep:libc"]
 normalized-discovery = ["dep:nix", "dep:libc", "dep:tempfile", "dep:object"]
-store = ["archive", "mapping", "dep:bytes", "dep:tokio", "dep:rand", "dep:redb", "dep:flate2", "dep:lzma-rust2", "dep:sha2", "dep:tar", "dep:zstd", "dep:fuser", "dep:libc", "dep:lru", "dep:ureq", "dep:aws-sigv4", "dep:aws-credential-types"]
+store = ["archive", "mapping", "dep:bytes", "dep:tokio", "dep:rand", "dep:redb", "dep:flate2", "dep:lzma-rust2", "dep:sha2", "dep:tar", "dep:zstd", "dep:fuser", "dep:libc", "dep:lru", "dep:ureq", "dep:aws-sigv4", "dep:aws-credential-types", "dep:quick-xml"]
 
 [lints]
 workspace = true

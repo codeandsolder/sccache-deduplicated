@@ -218,6 +218,12 @@ impl NativeStore {
                 .ok()
                 .filter(std::fs::Metadata::is_file)
                 .map(|metadata| (metadata.len(), allocated));
+            #[cfg(target_os = "linux")]
+            let physical = if self.inner.garage.is_some() {
+                Some((logical, allocated))
+            } else {
+                physical
+            };
             let (usage, input, delivery) = {
                 let pins = self.inner.lock_pins()?;
                 let usage =

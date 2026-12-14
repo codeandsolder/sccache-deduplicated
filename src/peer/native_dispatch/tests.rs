@@ -14,6 +14,7 @@ fn worker_config(root: &std::path::Path, url: url::Url) -> NativeWorkerConfig {
         cache_url: HTTPUrl::from_url(url),
         directory: root.join("store"),
         index_directory: root.join("store"),
+        garage: None,
         space: SpacePolicy {
             min_available_bytes: 1 << 20,
             target_available_bytes: 2 << 20,

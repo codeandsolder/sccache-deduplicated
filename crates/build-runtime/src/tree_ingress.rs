@@ -436,6 +436,29 @@ impl TreeIngress {
         Ok(true)
     }
 
+    /// Verify a Garage transfer using the same sender-bound ingress reservation.
+    #[cfg(target_os = "linux")]
+    pub fn upload_garage(&self, ticket: Ticket, sender: PeerId, blob: BlobRef) -> Result<bool> {
+        let garage = self
+            .store
+            .garage_connection()
+            .context("Garage storage is not configured")?;
+        let (claim, stage) = match self.prepare_upload(ticket, sender, blob, BlobEncoding::Raw) {
+            Ok(prepared) => prepared,
+            Err(error) if error.is::<NativeUploadAlreadyStaged>() => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let classify = |error| {
+            crate::NativeInputRejected::classify(error, crate::NativeInputSource::Transport)
+        };
+        claim.finish(
+            garage
+                .stage_transfer(ticket, blob, stage)
+                .map_err(classify)?,
+        )?;
+        Ok(true)
+    }
+
     /// Commit only a fully verified closure. Resident admission is performed
     /// outside the session lock, and retryable pressure preserves all stages.
     /// A disconnected RPC waiter does not cancel the durable transaction.

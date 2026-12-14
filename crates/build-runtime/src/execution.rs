@@ -2410,6 +2410,7 @@ fn execute_inner(
         files: BTreeMap::new(),
         staged: BTreeMap::new(),
         budget,
+        encoding: store.storage_encoding(),
         remaining: policy.max_result_bytes,
         scratch: policy.scratch.clone(),
     };
@@ -2496,7 +2497,7 @@ fn capture_process_result(
         manifest,
         files: capture.files,
         staged: capture.staged,
-        encoding: NativeStore::physical_encoding(),
+        encoding: capture.encoding,
         incremental: None,
         _early_leases: early_leases,
     })
@@ -2506,6 +2507,7 @@ struct Capture {
     files: BTreeMap<ContentId, Arc<File>>,
     staged: BTreeMap<ContentId, CapturedStage>,
     budget: Option<StageBudget>,
+    encoding: BlobEncoding,
     remaining: u64,
     scratch: PathBuf,
 }
@@ -2574,11 +2576,15 @@ impl Capture {
             // from resident content or verified CAS-backed captures.
             self.budget = None;
             let mut physical = tempfile::tempfile_in(&self.scratch)?;
-            let reference = crate::encode_native_blob(
-                CheckedReader::new(&mut *reader, check),
-                &mut physical,
-                Some(size),
-            )?;
+            let reader = CheckedReader::new(&mut *reader, check);
+            let reference = match self.encoding {
+                BlobEncoding::Raw => {
+                    crate::encode_native_raw_blob(reader, &mut physical, Some(size))?
+                }
+                BlobEncoding::ZstdChunks => {
+                    crate::encode_native_blob(reader, &mut physical, Some(size))?
+                }
+            };
             physical.rewind()?;
             (reference, Arc::new(physical))
         };

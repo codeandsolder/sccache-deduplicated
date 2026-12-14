@@ -18,7 +18,7 @@ struct SeedLink {
     size: u64,
     encoding: BlobEncoding,
     allocated: u64,
-    metadata: fs::Metadata,
+    metadata: Option<fs::Metadata>,
 }
 
 impl NativeStore {
@@ -40,8 +40,9 @@ impl NativeStore {
     /// Same-filesystem, same-encoding immutable content uses hardlinks;
     /// otherwise use ordinary verified ingestion into the local encoding.
     /// Each store owns its own index and may evict its links independently.
-    /// The destination verifies every payload before publishing its tree;
-    /// neither action keys nor result history are ever copied.
+    /// Native ingestion verifies payloads; Garage uses conditional server-side
+    /// copies of the pinned, verified immutable objects. Neither action keys nor
+    /// result history are copied.
     ///
     /// # Errors
     /// Returns an error for a nonempty destination, invalid source content,
@@ -64,7 +65,39 @@ impl NativeStore {
         if same_filesystem && source.inner.has_unsettled(blobs.keys().copied())? {
             self.inner.allocation_policy.wait_for_completion()?;
         }
-        let (linked, staged) = self.prepare_seed_blobs(source, blobs, same_filesystem)?;
+        let same_filesystem = same_filesystem
+            && self.storage_encoding() == BlobEncoding::ZstdChunks
+            && source.storage_encoding() == BlobEncoding::ZstdChunks;
+        #[cfg(target_os = "linux")]
+        let garage_seed = self
+            .inner
+            .garage
+            .as_ref()
+            .zip(source.inner.garage.as_ref())
+            .filter(|(target, source)| target.can_copy_from(source));
+        #[cfg(target_os = "linux")]
+        let copy_garage = garage_seed.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let copy_garage = false;
+        let (linked, staged) = if copy_garage {
+            let linked = blobs
+                .iter()
+                .map(|(&id, &size)| {
+                    Ok((
+                        id,
+                        SeedLink {
+                            size,
+                            encoding: BlobEncoding::Raw,
+                            allocated: self.staging_forecast(size, BlobEncoding::Raw)?,
+                            metadata: None,
+                        },
+                    ))
+                })
+                .collect::<Result<BTreeMap<_, _>>>()?;
+            (linked, Vec::new())
+        } else {
+            self.prepare_seed_blobs(source, blobs, same_filesystem)?
+        };
         let (linked_bytes, linked_allocated) =
             linked
                 .values()
@@ -87,6 +120,10 @@ impl NativeStore {
         self.ensure_empty_seed_destination()?;
         let mut publication = Publication::default();
         publication.reservations.push(reservation);
+        #[cfg(target_os = "linux")]
+        if let Some((target, source)) = garage_seed {
+            target.seed_from(source, blobs)?;
+        }
         let write = self.inner.db.begin_write()?;
         {
             let mut live = write.open_table(BLOBS)?;
@@ -97,7 +134,12 @@ impl NativeStore {
             let temporary = tempfile::tempdir_in(self.root().join("staging"))?;
             let link = temporary.path().join("blob");
             for (&blob, input) in &linked {
-                link_seed_blob(self, source, blob, input, &link, &mut publication)?;
+                if input.metadata.is_some() {
+                    link_seed_blob(self, source, blob, input, &link, &mut publication)?;
+                } else {
+                    publication.changed.push(blob);
+                    publication.allocations.push((blob, None));
+                }
                 live.insert(&blob.0, input.size)?;
                 birth.insert(&blob.0, self.inner.demand_generation)?;
                 regret.admit(blob, input.size, super::space::now_ms())?;
@@ -141,10 +183,17 @@ impl NativeStore {
         let mut staged = Vec::new();
         for (&id, &size) in blobs {
             let encoding = Inner::indexed_encoding(&layouts, id)?;
-            let file = source
-                .inner
-                .open_blob_inode(id, encoding)?
-                .context("missing seed blob")?;
+            let file = if source.storage_encoding() == BlobEncoding::Raw {
+                let (reader, actual_encoding) =
+                    source.inner.open_reference(BlobRef { id, size })?;
+                ensure!(actual_encoding == encoding, "seed encoding changed");
+                reader.into_file()
+            } else {
+                source
+                    .inner
+                    .open_blob_inode(id, encoding)?
+                    .context("missing seed blob")?
+            };
             let metadata = file.metadata()?;
             ensure!(
                 metadata.is_file()
@@ -159,7 +208,7 @@ impl NativeStore {
                         size,
                         encoding,
                         allocated: allocation::bytes(&metadata)?,
-                        metadata,
+                        metadata: Some(metadata),
                     },
                 );
             } else {
@@ -191,10 +240,12 @@ fn link_seed_blob(
     // verifies the actual linked inode after the link changed its ctime.
     // No source metadata alone authorizes publication.
     let actual = fs::symlink_metadata(link)?;
+    let expected = input
+        .metadata
+        .as_ref()
+        .context("missing local seed inode")?;
     ensure!(
-        actual.is_file()
-            && actual.dev() == input.metadata.dev()
-            && actual.ino() == input.metadata.ino(),
+        actual.is_file() && actual.dev() == expected.dev() && actual.ino() == expected.ino(),
         "seed blob changed during linking"
     );
     ensure!(

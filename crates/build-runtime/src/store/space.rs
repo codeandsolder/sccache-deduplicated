@@ -332,6 +332,33 @@ impl NativeStore {
             index_directory,
             Some((policy, epoch)),
             crate::RESULT_EPOCH,
+            None,
+        )
+    }
+
+    /// Open a managed worker with Garage-owned durable content.
+    ///
+    /// # Errors
+    /// Invalid policy, backend binding or storage initialization failure.
+    #[cfg(target_os = "linux")]
+    pub fn open_managed_garage(
+        epoch: u64,
+        root: &std::path::Path,
+        index_directory: &std::path::Path,
+        policy: SpacePolicy,
+        config: super::GarageStoreConfig,
+    ) -> Result<Self> {
+        policy.validate()?;
+        ensure!(
+            policy.max_resident_bytes.is_some(),
+            "Garage requires an explicit owner retention quota"
+        );
+        Self::open_inner(
+            root,
+            index_directory,
+            Some((policy, epoch)),
+            crate::RESULT_EPOCH,
+            Some(config),
         )
     }
 
@@ -930,6 +957,7 @@ struct ReservingReader<'a, R> {
     budget: &'a mut StageBudget,
     seen: u64,
     bounded: bool,
+    encoding: crate::BlobEncoding,
 }
 impl<R: Read> Read for ReservingReader<'_, R> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
@@ -940,7 +968,7 @@ impl<R: Read> Read for ReservingReader<'_, R> {
             .ok_or_else(|| io::Error::other("native stage size overflow"))?;
         if !self.bounded {
             self.budget
-                .grow_for_blob(next, crate::BlobEncoding::ZstdChunks)
+                .grow_for_blob(next, self.encoding)
                 .map_err(io::Error::other)?;
         }
         self.seen = next;
@@ -998,23 +1026,29 @@ impl StageBudget {
 
     // Reserve capacity before writing the header, and grow the reservation
     // as unbounded generated content arrives. The budget owns its store.
-    fn encode_compressed(
+    fn encode_content(
         &mut self,
         reader: impl std::io::Read,
         bound: Option<u64>,
     ) -> Result<(tempfile::NamedTempFile, BlobRef)> {
-        self.grow_for_blob(bound.unwrap_or(0), crate::BlobEncoding::ZstdChunks)?;
+        let encoding = self.store.storage_encoding();
+        self.grow_for_blob(bound.unwrap_or(0), encoding)?;
         let mut file = tempfile::NamedTempFile::new_in(self.store.root().join("staging"))?;
-        let reference = crate::encode_native_blob(
-            ReservingReader {
-                source: reader,
-                budget: self,
-                seen: 0,
-                bounded: bound.is_some(),
-            },
-            file.as_file_mut(),
-            bound,
-        )?;
+        let reader = ReservingReader {
+            source: reader,
+            budget: self,
+            seen: 0,
+            bounded: bound.is_some(),
+            encoding,
+        };
+        let reference = match encoding {
+            crate::BlobEncoding::Raw => {
+                crate::encode_native_raw_blob(reader, file.as_file_mut(), bound)?
+            }
+            crate::BlobEncoding::ZstdChunks => {
+                crate::encode_native_blob(reader, file.as_file_mut(), bound)?
+            }
+        };
         Ok((file, reference))
     }
 
@@ -1024,11 +1058,14 @@ impl StageBudget {
         bound: Option<u64>,
     ) -> Result<super::StagedBlob> {
         use std::os::unix::fs::PermissionsExt as _;
-        let (file, reference) = self.encode_compressed(reader, bound)?;
+        let (file, reference) = self.encode_content(reader, bound)?;
         let (file, path) = file.into_parts();
         file.set_permissions(std::fs::Permissions::from_mode(0o400))?;
-        file.sync_all()?;
-        self.admit_verified_file(&file, path, reference, crate::BlobEncoding::ZstdChunks)
+        if self.store.local_payload_durability() {
+            file.sync_all()?;
+        }
+        let encoding = self.store.storage_encoding();
+        self.admit_verified_file(&file, path, reference, encoding)
     }
 
     // Standalone generated content and verified original archives share the
@@ -1042,11 +1079,11 @@ impl StageBudget {
     ) -> Result<super::StagedBlob> {
         let store = self.store.clone();
         let metadata = file.metadata()?;
-        let allocation = store.inner.allocation_policy.stage(&metadata)?;
+        let allocation = store.stage_allocation(&metadata, reference.size)?;
         let reservation = self.finish_verified(allocation.bytes())?;
         let mut stage = super::StagedBlob {
             #[cfg(target_os = "linux")]
-            garage_present: false,
+            garage_source: None,
             path,
             metadata,
             allocation,
@@ -1073,7 +1110,7 @@ impl StageBudget {
             .context("blob length overflow")?;
         let child = self.split(
             self.store
-                .staging_forecast(expected.size, crate::BlobEncoding::ZstdChunks)?,
+                .staging_forecast(expected.size, self.store.storage_encoding())?,
         )?;
         let staged = child.stage_compressed(reader.take(limit), Some(expected.size))?;
         expected.verify(staged.reference())?;
@@ -1112,7 +1149,7 @@ impl StageBudget {
         use std::os::unix::fs::PermissionsExt as _;
         let forecast = self
             .store
-            .staging_forecast(size, NativeStore::physical_encoding())?;
+            .staging_forecast(size, self.store.storage_encoding())?;
         match self.grow_to(forecast) {
             Ok(()) => (),
             Err(error) if error.is::<StageSpaceExhausted>() || error.is::<StageSpaceTooLarge>() => {
@@ -1122,8 +1159,8 @@ impl StageBudget {
         }
         let mut budget = self.split(forecast)?;
         let limit = size.checked_add(1).context("blob length overflow")?;
-        let encoding = NativeStore::physical_encoding();
-        let (file, reference) = budget.encode_compressed(reader.take(limit), Some(size))?;
+        let encoding = self.store.storage_encoding();
+        let (file, reference) = budget.encode_content(reader.take(limit), Some(size))?;
         ensure!(
             reference.size == size,
             crate::BlobIntegrityError::Length {
@@ -1134,10 +1171,10 @@ impl StageBudget {
         file.as_file()
             .set_permissions(std::fs::Permissions::from_mode(0o400))?;
         let metadata = file.as_file().metadata()?;
-        let allocation = self.store.inner.allocation_policy.stage(&metadata)?;
+        let allocation = self.store.stage_allocation(&metadata, reference.size)?;
         let stage = super::StagedBlob {
             #[cfg(target_os = "linux")]
-            garage_present: false,
+            garage_source: None,
             path: file.into_temp_path(),
             metadata,
             allocation,

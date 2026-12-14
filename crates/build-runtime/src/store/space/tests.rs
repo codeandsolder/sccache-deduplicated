@@ -270,7 +270,7 @@ fn reclamation_plan_counts_only_selected_demand_and_skips_pending_allocations() 
 fn reclamation_demand_distinguishes_historical_and_current_generations() -> Result<()> {
     let dir = crate::store::immediate_allocation_tempdir()?;
     let root = dir.path();
-    let open = |epoch| NativeStore::open_inner(root, root, Some((policy(), 18)), epoch);
+    let open = |epoch| NativeStore::open_inner(root, root, Some((policy(), 18)), epoch, None);
     let store = open(1)?;
     let stage = store.stage(b"retained generation witness".as_slice())?;
     let blob = stage.reference();
