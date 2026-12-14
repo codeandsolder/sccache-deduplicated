@@ -306,7 +306,32 @@ pub(super) fn configure_live(
     plan.spec.scratch.insert(control.clone());
     let mut relay_arguments = plan.spec.command.arguments.clone();
     insert_relay_argument(&mut relay_arguments, &relay);
+    let replay_scope = plan
+        .spec
+        .compiler_result
+        .map(|_| {
+            let environment = plan
+                .spec
+                .command
+                .environment
+                .iter()
+                .filter(|(name, _)| {
+                    crate::compiler::c_driver_environment::link_caller_variable(OsStr::from_bytes(
+                        name,
+                    ))
+                })
+                .collect::<BTreeMap<_, _>>();
+            Ok::<_, anyhow::Error>(crate::build_runtime::ContentId(
+                sccache_binary_codec::encoding().digest(
+                    b"native-link-lookup-coordinates-v1\0",
+                    &(&plan.spec.command.cwd, environment),
+                )?,
+            ))
+        })
+        .transpose()?;
     plan.spec.late_link = Some(crate::build_runtime::wire::LinkContinuation {
+        replay_scope,
+        selected: Vec::new(),
         control,
         relay_arguments,
         max_requests: u32::try_from(

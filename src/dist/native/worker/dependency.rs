@@ -28,6 +28,7 @@ pub(super) struct DependencyExecution<'a> {
     initial_inputs: BTreeSet<TreeId>,
     leases: Vec<Arc<TreeLease>>,
     requests: Vec<DependencyRequest>,
+    continuation: LinkContinuation,
 }
 
 impl<'a> DependencyExecution<'a> {
@@ -52,6 +53,11 @@ impl<'a> DependencyExecution<'a> {
             initial_inputs: context.spec.input_trees(),
             leases: inputs.to_vec(),
             requests: Vec::new(),
+            continuation: context
+                .spec
+                .late_link
+                .clone()
+                .context("missing linker continuation")?,
         })
     }
 
@@ -71,6 +77,7 @@ impl<'a> DependencyExecution<'a> {
                 self.lease.interrupted(),
                 Box::pin(self.request(&demand)),
             ))?;
+        self.continuation.record_selection(&resolution)?;
         self.root = resolution.root;
         self.outputs = resolution.outputs;
         self.requests.push(demand.request);
@@ -191,6 +198,7 @@ impl<'a> DependencyExecution<'a> {
         let discovery = DependencyDiscovery::from_execution(self.requests)?;
         let mut final_spec = self.context.spec.with_link_outputs(&self.outputs)?;
         final_spec.root = self.root;
+        final_spec.late_link = Some(self.continuation);
         final_spec.resolve_dependencies()?;
         Ok((final_spec.action_request()?, discovery))
     }

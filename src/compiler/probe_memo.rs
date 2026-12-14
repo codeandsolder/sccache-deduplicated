@@ -485,11 +485,16 @@ impl ProbeMemo {
         let Some(base) = self.managed_environment()? else {
             return Ok(None);
         };
-        if let Some(compiler) = base.compiler(executable)? {
-            return Ok(Some(ContentId(sccache_binary_codec::encoding().digest(
-                b"managed-compiler-fact-v1",
-                &(base.id(), compiler.digest),
-            )?)));
+        let installed = if let Some(compiler) = base.compiler(executable)? {
+            Some(compiler.digest)
+        } else {
+            base.file(executable)?.map(|blob| blob.id)
+        };
+        if let Some(digest) = installed {
+            return Ok(Some(ContentId(
+                sccache_binary_codec::encoding()
+                    .digest(b"managed-compiler-fact-v1", &(base.id(), digest))?,
+            )));
         }
         let Some(parent) = executable.parent() else {
             return Ok(None);

@@ -361,8 +361,8 @@ impl ActionRequest {
             return Ok(());
         }
         ensure!(
-            self.late_link.is_some() && self.result_fingerprint.is_none(),
-            "dynamic linker outputs require exact linker execution"
+            self.late_link.is_some(),
+            "dynamic linker outputs require a linker continuation"
         );
         dependency::validate_link_outputs(next)?;
         for (name, output) in previous {
@@ -466,19 +466,24 @@ impl ActionRequest {
         if let Some(continuation) = &self.late_link {
             continuation.validate()?;
             ensure!(
-                self.result_fingerprint.is_none(),
-                "late link requires exact action identity"
+                continuation.replay_scope.is_some() == self.result_fingerprint.is_some(),
+                "inconsistent linker result identity"
             );
+            let discovery = if let Some(scope) = continuation.replay_scope {
+                typed_digest(
+                    b"native-link-discovery-v7\0",
+                    &(&continuation.control, &continuation.relay_arguments, scope),
+                )?
+            } else {
+                typed_digest(
+                    b"native-link-discovery-v6\0",
+                    &(&continuation.control, &continuation.relay_arguments),
+                )?
+            };
             ensure!(
                 fingerprint
                     .components
-                    .insert(
-                        "native/link-discovery".into(),
-                        ContentId(typed_digest(
-                            b"native-link-discovery-v6\0",
-                            &(&continuation.control, &continuation.relay_arguments),
-                        )?),
-                    )
+                    .insert("native/link-discovery".into(), ContentId(discovery))
                     .is_none(),
                 "reserved linker discovery component"
             );
@@ -519,10 +524,17 @@ impl ActionRequest {
     /// No linker continuation is active.
     pub fn resolved_dependencies(&self) -> Result<Self> {
         let mut result = self.clone();
-        ensure!(
-            result.late_link.take().is_some(),
-            "missing linker continuation"
-        );
+        let continuation = result
+            .late_link
+            .take()
+            .context("missing linker continuation")?;
+        if let Some(fingerprint) = &mut result.result_fingerprint {
+            let semantic = fingerprint
+                .components
+                .get_mut("compiler/semantic")
+                .context("missing compiler semantic identity")?;
+            *semantic = continuation.result_identity(*semantic)?;
+        }
         Ok(result)
     }
 

@@ -252,6 +252,12 @@ impl NativeSessions {
         supply
             .resolution
             .validate(demand, &action.request.root, &link.outputs)?;
+        let mut continuation = action
+            .request
+            .late_link
+            .clone()
+            .context("missing linker continuation")?;
+        continuation.record_selection(&supply.resolution)?;
         let transition = supply.resolution.input_transition(
             &action.request.root,
             &link.initial_inputs,
@@ -296,6 +302,7 @@ impl NativeSessions {
                 action.request = request;
             }
         }
+        action.request.late_link = Some(continuation);
         link.record_resolution(sequence, supply.resolution, manifest_ids)?;
         state.changes.send_replace(());
         drop(state);

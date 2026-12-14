@@ -164,11 +164,21 @@ impl MappedTree {
     /// immutable environment. The environment is an independent root layer.
     /// Generated replacements and relocated sources remain explicit inputs.
     pub fn omit_environment<'a>(&mut self, entry: impl Fn(&[u8]) -> Option<&'a TreeEntry>) {
+        self.omit_environment_recording(entry, |_, _| {});
+    }
+
+    /// Omit immutable environment inputs while retaining their selected
+    /// content identities for the compiler result.
+    pub fn omit_environment_recording<'a>(
+        &mut self,
+        entry: impl Fn(&[u8]) -> Option<&'a TreeEntry>,
+        mut omitted: impl FnMut(&TreePath, &'a TreeEntry),
+    ) {
         self.entries.retain(|destination, source| {
             let Some(entry) = entry(destination.as_bytes()) else {
                 return true;
             };
-            !match (&*source, entry) {
+            let remove = match (&*source, entry) {
                 (Source::Directory(metadata), TreeEntry::Directory(base)) => metadata == base,
                 (
                     Source::File {
@@ -201,7 +211,11 @@ impl MappedTree {
                     },
                 ) => blob == base && metadata == base_metadata,
                 _ => false,
+            };
+            if remove {
+                omitted(destination, entry);
             }
+            !remove
         });
     }
 

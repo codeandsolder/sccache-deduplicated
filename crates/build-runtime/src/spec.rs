@@ -368,10 +368,13 @@ impl ExecutionSpec {
     /// # Errors
     /// Missing continuation or invalid final specification.
     pub fn resolve_dependencies(&mut self) -> Result<()> {
-        ensure!(
-            self.late_link.take().is_some(),
-            "missing linker continuation"
-        );
+        let continuation = self
+            .late_link
+            .take()
+            .context("missing linker continuation")?;
+        if let Some(identity) = &mut self.compiler_result {
+            identity.semantic = continuation.result_identity(identity.semantic)?;
+        }
         self.validate()
     }
 
@@ -438,8 +441,9 @@ impl ExecutionSpec {
         if let Some(continuation) = &self.late_link {
             continuation.validate()?;
             ensure!(
-                self.scratch.contains(&continuation.control) && self.compiler_result.is_none(),
-                "linker relay requires declared private scratch and exact action identity"
+                self.scratch.contains(&continuation.control)
+                    && continuation.replay_scope.is_some() == self.compiler_result.is_some(),
+                "linker relay requires declared scratch and consistent result identity"
             );
         }
         self.validate_mounts_and_scratch()?;
@@ -883,6 +887,8 @@ mod tests {
         let control = BuildPath::new(b"/relay".to_vec())?;
         initial.scratch.insert(control.clone());
         initial.late_link = Some(crate::wire::LinkContinuation {
+            replay_scope: None,
+            selected: Vec::new(),
             control,
             relay_arguments: vec![b"relay".to_vec()],
             max_requests: 4,
@@ -918,11 +924,53 @@ mod tests {
     }
 
     #[test]
+    fn linked_results_depend_on_selected_content_not_relay_coordinates() -> Result<()> {
+        let mut first = spec()?;
+        let control = BuildPath::new(b"/relay".to_vec())?;
+        first.scratch.insert(control.clone());
+        first.compiler_result = Some(CompilerResultIdentity {
+            semantic: ContentId::of(b"same Rust program"),
+        });
+        first.late_link = Some(crate::wire::LinkContinuation {
+            control,
+            relay_arguments: vec![b"relay".to_vec()],
+            max_requests: 4,
+            replay_scope: Some(ContentId::of(b"first execution coordinates")),
+            selected: vec![ContentId::of(b"selected native inputs")],
+        });
+        let mut relocated = first.clone();
+        relocated.command.cwd = BuildPath::new(b"/other".to_vec())?;
+        relocated
+            .late_link
+            .as_mut()
+            .context("missing relay")?
+            .replay_scope = Some(ContentId::of(b"other execution coordinates"));
+        let key = |spec: &ExecutionSpec| spec.action_request()?.action_fingerprint()?.key();
+        assert_ne!(key(&first)?, key(&relocated)?);
+        let mut changed_library = relocated.clone();
+        changed_library
+            .late_link
+            .as_mut()
+            .context("missing relay")?
+            .selected = vec![ContentId::of(b"changed native inputs")];
+        for action in [&mut first, &mut relocated, &mut changed_library] {
+            let request = action.action_request()?;
+            action.resolve_dependencies()?;
+            assert_eq!(request.resolved_dependencies()?, action.action_request()?);
+        }
+        assert_eq!(key(&first)?, key(&relocated)?);
+        assert_ne!(key(&first)?, key(&changed_library)?);
+        Ok(())
+    }
+
+    #[test]
     fn live_link_output_contract_matches_exact_worker_action() -> Result<()> {
         let mut initial = spec()?;
         let control = BuildPath::new(b"/relay".to_vec())?;
         initial.scratch.insert(control.clone());
         initial.late_link = Some(crate::wire::LinkContinuation {
+            replay_scope: None,
+            selected: Vec::new(),
             control,
             relay_arguments: vec![b"relay".to_vec()],
             max_requests: 4,
@@ -1564,6 +1612,8 @@ mod tests {
         let control = BuildPath::new(b"/relay".to_vec())?;
         action.scratch.insert(control.clone());
         action.late_link = Some(crate::wire::LinkContinuation {
+            replay_scope: None,
+            selected: Vec::new(),
             control,
             relay_arguments: vec![b"relay".to_vec()],
             max_requests: 1,

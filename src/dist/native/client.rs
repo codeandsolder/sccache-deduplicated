@@ -1094,6 +1094,10 @@ impl NativeCacheClient {
                 debug!("dependency receipt cannot be replayed: {error:#}");
                 return Ok(false);
             }
+            spec.late_link
+                .as_mut()
+                .context("missing linker continuation")?
+                .record_selection(&resolution)?;
             outputs = resolution.outputs;
             spec.root = resolution.root;
         }

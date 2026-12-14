@@ -6646,6 +6646,7 @@ fn live_link_cannot_replace_admitted_layers() -> Result<()> {
     });
     next.id = TreeId([12; 32]);
     let mut resolution = DependencyResolution {
+        link_identity: None,
         root: next,
         outputs: BTreeMap::new(),
         decision: DependencyDecision::Link(Box::new(command)),
@@ -6683,6 +6684,8 @@ fn dependency_publication(add_tree: bool) -> Result<()> {
     let sender = test_peer(3);
     let mut initial = request()?;
     initial.late_link = Some(LinkContinuation {
+        replay_scope: None,
+        selected: Vec::new(),
         control: BuildPath::new(b"/relay".to_vec())?,
         relay_arguments: vec![b"-Clinker=/relay/cc".to_vec()],
         max_requests: 2,
@@ -6762,6 +6765,7 @@ fn dependency_publication(add_tree: bool) -> Result<()> {
     };
     let probes = std::collections::BTreeSet::from([response_probe.clone(), object_probe.clone()]);
     let snapshot_decision = DependencyResolution {
+        link_identity: None,
         root: initial.root.clone(),
         outputs: BTreeMap::new(),
         decision: DependencyDecision::LinkSnapshot(probes),
@@ -6900,6 +6904,7 @@ fn dependency_publication(add_tree: bool) -> Result<()> {
         },
     )]);
     let resolution = DependencyResolution {
+        link_identity: None,
         root: root.clone(),
         outputs: link_outputs.clone(),
         decision: DependencyDecision::Link(Box::new(CommandSpec {

@@ -3180,6 +3180,8 @@ fn live_linker_probes_share_live_compiler_namespace() -> Result<()> {
     let control = BuildPath::new(b"/other".to_vec())?;
     spec.scratch.insert(control.clone());
     spec.late_link = Some(crate::wire::LinkContinuation {
+        replay_scope: None,
+        selected: Vec::new(),
         control: control.clone(),
         relay_arguments: spec.command.arguments.clone(),
         max_requests: 1,

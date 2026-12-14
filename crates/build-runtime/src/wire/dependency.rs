@@ -17,9 +17,36 @@ pub struct LinkContinuation {
     pub control: BuildPath,
     pub relay_arguments: Vec<Vec<u8>>,
     pub max_requests: u32,
+    /// Coordinates and linker-selection environment of this discovery lookup.
+    /// These are not part of the final reusable compiler result.
+    pub replay_scope: Option<ContentId>,
+    /// Selected linker inputs, in invocation order.
+    pub selected: Vec<ContentId>,
 }
 
 impl LinkContinuation {
+    pub(crate) fn result_identity(&self, base: ContentId) -> Result<ContentId> {
+        Ok(ContentId(crate::identity::typed_digest(
+            b"native-selected-link-result-v1\0",
+            &(base, &self.selected),
+        )?))
+    }
+
+    /// Extend the frontend result with one completed link selection.
+    /// Snapshot rounds do not select a linker invocation.
+    /// # Errors
+    /// The origin supplied a semantic identity for the wrong decision.
+    pub fn record_selection(&mut self, resolution: &DependencyResolution) -> Result<()> {
+        let expected = self.replay_scope.is_some()
+            && matches!(resolution.decision, DependencyDecision::Link(_));
+        ensure!(
+            resolution.link_identity.is_some() == expected,
+            "invalid linker semantic input identity"
+        );
+        self.selected.extend(resolution.link_identity);
+        Ok(())
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         self.control.validate()?;
         ensure!(
@@ -372,6 +399,9 @@ pub struct DependencyResolution {
     pub root: ExecutionRoot,
     pub outputs: LinkOutputs,
     pub decision: DependencyDecision,
+    /// Content identity of the selected native link inputs, not the staged
+    /// root extension. Present for a semantic compiler result.
+    pub link_identity: Option<ContentId>,
 }
 
 /// Change to the verified input contract, independently of the decision and outputs.

@@ -407,6 +407,55 @@ impl NativePreparation {
         self.client
             .prepare_mapping(mapping, &self.observed, self.live_link, None)
     }
+
+    fn prepare_link_mapping(
+        &self,
+        mut mapping: MappedTree,
+        toolchain: bool,
+        selected: Option<&mut link_inputs::LinkRecords>,
+    ) -> Result<PreparedTree> {
+        if let Some(records) = selected {
+            if let Some(environment) = self.managed_environment()? {
+                let layout = environment.layout()?;
+                let mut omitted = Vec::new();
+                mapping.omit_environment_recording(
+                    |path| layout.entry(path),
+                    |path, entry| {
+                        if !matches!(entry, TreeEntry::Directory(_)) {
+                            omitted.push((path.clone(), entry));
+                        }
+                    },
+                );
+                for (path, entry) in omitted {
+                    match entry {
+                        TreeEntry::Symlink { target, .. } => {
+                            records.record_alias(path, target.clone())
+                        }
+                        TreeEntry::File { blob, .. } => records.record_file(path, blob.id)?,
+                        TreeEntry::Hardlink(_) => {
+                            let absolute =
+                                Path::new("/").join(std::ffi::OsStr::from_bytes(path.as_bytes()));
+                            let blob = layout
+                                .file(&absolute)?
+                                .context("missing retained linker file")?;
+                            records.record_file(path, blob.id)?;
+                        }
+                        TreeEntry::Directory(_) => {}
+                    }
+                }
+            }
+            self.client.prepare_mapping(
+                mapping,
+                &self.observed,
+                self.live_link,
+                toolchain.then_some(self.client.toolchain_digests.as_ref()),
+            )
+        } else if toolchain {
+            self.prepare_toolchain_mapping(mapping)
+        } else {
+            self.prepare_mapping(mapping)
+        }
+    }
 }
 
 enum InputIdentity {
@@ -1235,7 +1284,7 @@ impl NativeCompilerClient {
                         (request, scope)
                     }
                 };
-                let decision =
+                let (decision, link_identity) =
                     current.resolve_live_link_round(&native, request.0, request.1, &mut pending)?;
                 if matches!(decision, DependencyDecision::Link(_)) {
                     let mut completed = current.clone();
@@ -1249,6 +1298,7 @@ impl NativeCompilerClient {
                     DependencyResolution {
                         root: current.spec.root.clone(),
                         outputs: current.live_companions.clone(),
+                        link_identity,
                         decision,
                     },
                     current.inputs[count..].to_vec(),
@@ -2461,10 +2511,13 @@ impl CompilerPlan {
         request: crate::build_runtime::wire::LinkRequest,
         scope: Arc<link_capture::LinkProbeScope>,
         pending: &mut Option<PendingLiveLink>,
-    ) -> Result<crate::build_runtime::wire::DependencyDecision> {
+    ) -> Result<(
+        crate::build_runtime::wire::DependencyDecision,
+        Option<ContentId>,
+    )> {
         use crate::build_runtime::wire::DependencyDecision;
         match self.resolve_live_link(native, &request, Arc::clone(&scope)) {
-            Ok(command) => Ok(DependencyDecision::Link(Box::new(command))),
+            Ok((command, identity)) => Ok((DependencyDecision::Link(Box::new(command)), identity)),
             Err(error) => {
                 let Some(need) = error.downcast_ref::<link_capture::NeedLinkProbe>() else {
                     return Err(error);
@@ -2479,7 +2532,7 @@ impl CompilerPlan {
                 );
                 let probes = need.0.clone();
                 *pending = Some((request, probes.clone(), scope));
-                Ok(DependencyDecision::LinkSnapshot(probes))
+                Ok((DependencyDecision::LinkSnapshot(probes), None))
             }
         }
     }
@@ -2489,7 +2542,7 @@ impl CompilerPlan {
         native: &NativePreparation,
         request: &crate::build_runtime::wire::LinkRequest,
         scope: Arc<link_capture::LinkProbeScope>,
-    ) -> Result<CommandSpec> {
+    ) -> Result<(CommandSpec, Option<ContentId>)> {
         let inputs = Arc::clone(
             self.live_link_inputs
                 .as_ref()
@@ -2503,12 +2556,20 @@ impl CompilerPlan {
             &generated,
             &native.client.toolchain_digests,
             Some(native),
+            self.spec.compiler_result.is_some(),
         )?;
+        let identity = prepared.semantic;
         let command = prepared.live_command(&capture, &self.spec.command)?;
         self.runtime_coordinates.push(prepared.coordinates);
         self.extend_inputs(prepared.trees)?;
         self.declare_link_outputs(&prepared.outputs, &prepared.linker_companions, &capture.cwd)?;
-        Ok(command)
+        self.spec
+            .late_link
+            .as_mut()
+            .context("missing linker continuation")?
+            .selected
+            .extend(identity);
+        Ok((command, identity))
     }
 
     fn extend_inputs(&mut self, additional: Vec<PreparedTree>) -> Result<()> {
@@ -2534,7 +2595,6 @@ impl CompilerPlan {
             self.spec.root = root.finish()?;
             self.inputs.extend(added);
         }
-        self.spec.compiler_result = None;
         self.spec.validate()
     }
 
@@ -3818,7 +3878,7 @@ mod tests {
         let scope = Arc::new(link_capture::LinkProbeScope::new(next)?);
         let mut pending = None;
         let invocation = request.invocation_id()?;
-        let mut decision =
+        let (mut decision, _) =
             next.resolve_live_link_round(native, request.clone(), scope, &mut pending)?;
         let command = loop {
             match decision {
@@ -3835,7 +3895,7 @@ mod tests {
                         "fixture response does not match pending probes"
                     );
                     request.append_response(response)?;
-                    decision =
+                    (decision, _) =
                         next.resolve_live_link_round(native, request, scope, &mut pending)?;
                 }
             }
