@@ -699,6 +699,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercise alternate replay generations, shared flights, refresh and disconnected owners"
+    )]
     async fn alternate_discovery_receipts_remain_resident_and_share_the_provisional_flight()
     -> Result<()> {
         let dir = tempfile::tempdir()?;

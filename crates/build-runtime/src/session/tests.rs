@@ -7987,7 +7987,7 @@ fn dependency_publication(observed: bool, add_tree: bool) -> Result<()> {
         replay_ticket,
         reader,
         None,
-        initial.clone(),
+        initial,
         ActionMode::Reuse.into(),
         BTreeMap::new(),
     ))?;
