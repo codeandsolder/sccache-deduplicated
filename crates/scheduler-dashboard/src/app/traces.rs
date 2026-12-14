@@ -10,7 +10,7 @@ use crate::{
 
 async fn post_json<T: serde::de::DeserializeOwned>(
     path: &str,
-    value: &impl serde::Serialize,
+    value: &(impl serde::Serialize + Sync),
 ) -> Result<T, String> {
     let response = gloo_net::http::Request::post(path)
         .json(value)
@@ -416,13 +416,13 @@ pub(super) fn TracePanel(data: super::DashboardSource) -> impl IntoView {
                 {move || detail.get().map(|result| match result {
                     Ok(Some(detail)) => view!{<Timeline detail=detail navigation=navigation/>}.into_any(),
                     Ok(None) => view!{<p class=styles::muted>"Select a request or open a trace ID."</p>}.into_any(),
-                    Err(error) => view!{<p class=styles::warning>{error.to_string()}</p>}.into_any(),
+                    Err(error) => view!{<p class=styles::warning>{error}</p>}.into_any(),
                 })}
             </Suspense>
             </div>}.into_any()}
             <Suspense fallback=move || view!{<p hidden=move || !matches!(navigation.view.get(), TraceView::Completed | TraceView::Phases)>"Loading traces…"</p>}>
                 {move || overview.get().map(|result| match result {
-                    Err(error) => view!{<p hidden=move || !matches!(navigation.view.get(), TraceView::Completed | TraceView::Phases) class=styles::warning>{error.to_string()}</p>}.into_any(),
+                    Err(error) => view!{<p hidden=move || !matches!(navigation.view.get(), TraceView::Completed | TraceView::Phases) class=styles::warning>{error}</p>}.into_any(),
                     Ok(data) => view!{
                         <div id="trace-completed" class=styles::trace_pane hidden=move || navigation.view.get() != TraceView::Completed>
                         <p class=styles::muted>"At most 100 completed requests. New spans may take a few seconds to appear."</p>

@@ -2,7 +2,7 @@ use super::display_count;
 use crate::{AdmissionStats, Job, MetricSeries, Sample};
 use sccache_build::wire::NativeJobPhase;
 
-pub(crate) fn admission_window(
+pub fn admission_window(
     history: &[Sample],
     now: u64,
     current: AdmissionStats,
@@ -26,11 +26,11 @@ fn hit_rate_value(counts: AdmissionStats) -> Option<f64> {
     (total > 0.0).then(|| 100.0 * display_count(counts.hits) / total)
 }
 
-pub(crate) fn hit_rate(counts: AdmissionStats) -> String {
+pub fn hit_rate(counts: AdmissionStats) -> String {
     hit_rate_value(counts).map_or_else(|| "—".into(), |rate| format!("{rate:.1}%"))
 }
 
-pub(crate) fn admission_history(history: &[Sample]) -> Vec<MetricSeries> {
+pub fn admission_history(history: &[Sample]) -> Vec<MetricSeries> {
     [(60, "1-minute hit rate"), (300, "5-minute hit rate")]
         .into_iter()
         .map(|(window, label)| {
@@ -56,7 +56,7 @@ pub(crate) fn admission_history(history: &[Sample]) -> Vec<MetricSeries> {
         .collect()
 }
 
-pub(crate) const fn worker_role(compiler_slots: u32) -> &'static str {
+pub const fn worker_role(compiler_slots: u32) -> &'static str {
     if compiler_slots != 0 {
         "CAS execution"
     } else {
@@ -64,7 +64,7 @@ pub(crate) const fn worker_role(compiler_slots: u32) -> &'static str {
     }
 }
 
-pub(crate) const fn phase_label(phase: NativeJobPhase) -> &'static str {
+pub const fn phase_label(phase: NativeJobPhase) -> &'static str {
     match phase {
         NativeJobPhase::Assigned => "Assigned",
         NativeJobPhase::Queued => "Queued",
@@ -78,7 +78,7 @@ pub(crate) const fn phase_label(phase: NativeJobPhase) -> &'static str {
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum JobSort {
+pub enum JobSort {
     #[default]
     Oldest,
     Newest,
@@ -88,7 +88,7 @@ pub(crate) enum JobSort {
 }
 
 impl JobSort {
-    pub(crate) const ALL: [(Self, &'static str, &'static str); 5] = [
+    pub const ALL: [(Self, &'static str, &'static str); 5] = [
         (Self::Oldest, "oldest", "Oldest first"),
         (Self::Newest, "newest", "Newest first"),
         (Self::InputBacklog, "input", "Largest input backlog"),
@@ -96,14 +96,14 @@ impl JobSort {
         (Self::Phase, "phase", "Execution phase"),
     ];
 
-    pub(crate) fn value(self) -> &'static str {
+    pub fn value(self) -> &'static str {
         Self::ALL
             .iter()
             .find(|(sort, _, _)| *sort == self)
             .map_or("oldest", |(_, value, _)| *value)
     }
 
-    pub(crate) fn from_value(value: &str) -> Self {
+    pub fn from_value(value: &str) -> Self {
         Self::ALL
             .iter()
             .find(|(_, key, _)| *key == value)
@@ -154,7 +154,7 @@ fn phase_rank(job: &Job) -> (bool, Option<NativeJobPhase>) {
     (phase.is_none(), phase)
 }
 
-pub(crate) const fn job_phase(job: &Job) -> &str {
+pub const fn job_phase(job: &Job) -> &str {
     match job.native_phase {
         Some(phase) => phase_label(phase),
         None => job.state.as_str(),
@@ -189,7 +189,7 @@ fn job_matches(job: &Job, terms: &[&str]) -> bool {
     terms.iter().all(|&term| text.contains(term))
 }
 
-pub(crate) fn matching_jobs(jobs: &[Job], query: &str, phase: &str, sort: JobSort) -> Vec<String> {
+pub fn matching_jobs(jobs: &[Job], query: &str, phase: &str, sort: JobSort) -> Vec<String> {
     let query = query.to_lowercase();
     let terms = query.split_whitespace().collect::<Vec<_>>();
     let mut matching: Vec<_> = jobs
@@ -200,7 +200,7 @@ pub(crate) fn matching_jobs(jobs: &[Job], query: &str, phase: &str, sort: JobSor
     matching.into_iter().map(|job| job.id.clone()).collect()
 }
 
-pub(crate) fn input_coverage(job: &Job) -> Option<f64> {
+pub fn input_coverage(job: &Job) -> Option<f64> {
     if job.native_phase == Some(NativeJobPhase::Terminal) {
         return None;
     }

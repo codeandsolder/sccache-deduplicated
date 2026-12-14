@@ -2,18 +2,18 @@ use crate::HostRole;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Point {
-    pub(crate) x: i32,
-    pub(crate) y: i32,
+pub struct Point {
+    pub x: i32,
+    pub y: i32,
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
-pub(crate) struct Layout {
-    pub(crate) points: BTreeMap<String, Point>,
-    pub(crate) height: i32,
+pub struct Layout {
+    pub points: BTreeMap<String, Point>,
+    pub height: i32,
 }
 
-pub(crate) fn layout(hosts: &[(String, HostRole)]) -> Layout {
+pub fn layout(hosts: &[(String, HostRole)]) -> Layout {
     let mut columns: [Vec<&str>; 3] = std::array::from_fn(|_| Vec::new());
     let mut nodes = Vec::new();
     for (id, role) in hosts {

@@ -332,7 +332,7 @@ fn browser_shell() -> String {
     )
 }
 
-fn trace_error(error: anyhow::Error) -> (StatusCode, String) {
+fn trace_error(error: &anyhow::Error) -> (StatusCode, String) {
     (StatusCode::BAD_REQUEST, error.to_string())
 }
 
@@ -349,14 +349,26 @@ fn router(
             "/api/trace_search",
             post(move |Json(search): Json<crate::traces::TraceSearch>| {
                 let traces = traces.clone();
-                async move { traces.search(search).await.map(Json).map_err(trace_error) }
+                async move {
+                    traces
+                        .search(search)
+                        .await
+                        .map(Json)
+                        .map_err(|error| trace_error(&error))
+                }
             }),
         )
         .route(
             "/api/trace_detail",
             post(move |Json(id): Json<String>| {
                 let traces = detail_service.clone();
-                async move { traces.detail(id).await.map(Json).map_err(trace_error) }
+                async move {
+                    traces
+                        .detail(id)
+                        .await
+                        .map(Json)
+                        .map_err(|error| trace_error(&error))
+                }
             }),
         )
         .route(

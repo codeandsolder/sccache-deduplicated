@@ -1,13 +1,13 @@
 //! Pure browser presentation logic, testable without a native UI runtime.
 use crate::TimeRange;
-pub(crate) mod chart;
-pub(crate) mod native;
-pub(crate) mod topology;
+pub mod chart;
+pub mod native;
+pub mod topology;
 
 /// Independent invalidation domains for the native SSE projection. A job
 /// update must not copy or rebuild the 900-sample history or cache analytics.
 #[derive(Clone, Copy)]
-pub(crate) enum Projection {
+pub enum Projection {
     Clock,
     Totals,
     History,
@@ -18,9 +18,9 @@ pub(crate) enum Projection {
     Error,
 }
 
-pub(crate) const PROJECTION_COUNT: usize = 8;
+pub const PROJECTION_COUNT: usize = 8;
 
-pub(crate) fn changed_projections(event: &crate::NativeEvent) -> [bool; PROJECTION_COUNT] {
+pub fn changed_projections(event: &crate::NativeEvent) -> [bool; PROJECTION_COUNT] {
     use crate::NativeEvent;
     match event {
         NativeEvent::Reset(_) => [true; PROJECTION_COUNT],
@@ -49,7 +49,7 @@ pub(crate) fn changed_projections(event: &crate::NativeEvent) -> [bool; PROJECTI
 /// The initial metrics query can fan out across many panels, while later
 /// updates are spaced by the selected sampling grid. A disabled backend is
 /// intentionally silent after its reset and must not be marked stalled.
-pub(crate) const fn metrics_watchdog(
+pub const fn metrics_watchdog(
     configured: bool,
     sampled: bool,
     connecting: bool,
@@ -73,11 +73,11 @@ pub(crate) const fn metrics_watchdog(
     clippy::cast_precision_loss,
     reason = "approximate display coordinates and labels"
 )]
-pub(crate) const fn display_count(value: u64) -> f64 {
+pub const fn display_count(value: u64) -> f64 {
     value as f64
 }
 
-pub(crate) fn timestamp(value: Option<u64>) -> String {
+pub fn timestamp(value: Option<u64>) -> String {
     value
         .and_then(|value| i64::try_from(value).ok())
         .and_then(|value| jiff::Timestamp::from_second(value).ok())

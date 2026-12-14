@@ -7,10 +7,7 @@ use crate::view_model::native::{
     JobSort, admission_history, admission_window, hit_rate, input_coverage, job_phase,
     matching_jobs, phase_label, worker_role,
 };
-use crate::{
-    AdmissionStats, Job, MetricSeries, NativeTelemetry, Sample, SessionStatus, Totals, Worker,
-    styles,
-};
+use crate::{Job, MetricSeries, NativeTelemetry, Sample, SessionStatus, Totals, Worker, styles};
 use leptos::prelude::*;
 
 const PAGE_SIZE: usize = 100;

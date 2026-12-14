@@ -5,24 +5,20 @@ use std::{
     time::Duration,
 };
 
-pub(crate) const COLORS: [&str; 10] = [
+pub const COLORS: [&str; 10] = [
     "#56b4e9", "#e69f00", "#009e73", "#cc79a7", "#f0e442", "#e76f51", "#88aaff", "#b2df8a",
     "#e78ac3", "#8dd3c7",
 ];
 
 #[derive(Clone, Copy, PartialEq)]
-pub(crate) struct Bounds {
-    pub(crate) start: f64,
-    pub(crate) end: f64,
-    pub(crate) min: f64,
-    pub(crate) max: f64,
+pub struct Bounds {
+    pub start: f64,
+    pub end: f64,
+    pub min: f64,
+    pub max: f64,
 }
 
-pub(crate) fn bounds(
-    series: &[MetricSeries],
-    unit: &str,
-    window: Option<(u64, u64)>,
-) -> Option<Bounds> {
+pub fn bounds(series: &[MetricSeries], unit: &str, window: Option<(u64, u64)>) -> Option<Bounds> {
     let (start, end) = window.map_or((f64::INFINITY, f64::NEG_INFINITY), |(start, end)| {
         (display_count(start), display_count(end))
     });
@@ -61,7 +57,7 @@ pub(crate) fn bounds(
     Some(bounds)
 }
 
-pub(crate) fn plot_path(points: &[(f64, Option<f64>)], bounds: Bounds, step: u64) -> String {
+pub fn plot_path(points: &[(f64, Option<f64>)], bounds: Bounds, step: u64) -> String {
     use std::fmt::Write;
     let mut path = String::new();
     let mut previous = None;
@@ -90,7 +86,7 @@ pub(crate) fn plot_path(points: &[(f64, Option<f64>)], bounds: Bounds, step: u64
     path
 }
 
-pub(crate) fn axis_time(time: f64, range: f64) -> String {
+pub fn axis_time(time: f64, range: f64) -> String {
     Duration::try_from_secs_f64(time)
         .ok()
         .and_then(|duration| {
@@ -113,7 +109,7 @@ pub(crate) fn axis_time(time: f64, range: f64) -> String {
         )
 }
 
-pub(crate) const PATTERNS: [(&str, &str); 5] = [
+pub const PATTERNS: [(&str, &str); 5] = [
     ("none", "━"),
     ("6 3", "┄"),
     ("2 3", "┈"),
@@ -121,7 +117,7 @@ pub(crate) const PATTERNS: [(&str, &str); 5] = [
     ("10 5", "╍"),
 ];
 
-pub(crate) fn reconcile_styles(
+pub fn reconcile_styles(
     keys: &[String],
     previous: Option<BTreeMap<String, usize>>,
 ) -> (BTreeMap<String, usize>, bool) {
@@ -148,7 +144,7 @@ pub(crate) fn reconcile_styles(
     (styles, changed)
 }
 
-pub(crate) fn current_value(series: &MetricSeries, end: f64) -> Option<f64> {
+pub fn current_value(series: &MetricSeries, end: f64) -> Option<f64> {
     series
         .points
         .last()
@@ -159,15 +155,15 @@ pub(crate) fn current_value(series: &MetricSeries, end: f64) -> Option<f64> {
 /// Current values come from a single evaluation point. Retained values after
 /// query failure remain explicitly stale; the version table is historical.
 #[derive(Clone, PartialEq)]
-pub(crate) struct MetricRow {
-    pub(crate) key: String,
-    pub(crate) label: String,
-    pub(crate) time: f64,
-    pub(crate) value: f64,
-    pub(crate) stale: bool,
+pub struct MetricRow {
+    pub key: String,
+    pub label: String,
+    pub time: f64,
+    pub value: f64,
+    pub stale: bool,
 }
 
-pub(crate) fn metric_rows(panel: &crate::MetricPanel, end: Option<u64>) -> Vec<MetricRow> {
+pub fn metric_rows(panel: &crate::MetricPanel, end: Option<u64>) -> Vec<MetricRow> {
     panel
         .series
         .iter()
