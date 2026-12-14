@@ -15,7 +15,7 @@ pub use model::{
 
 use crate::{DependencyKind, Graph, Manifest, Registries, Sources, TargetKind, Workspace};
 use anyhow::{Context, Result, ensure};
-pub(crate) use model::package_id;
+pub use model::package_id;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -79,7 +79,7 @@ impl PackagePaths<'_> {
     }
 }
 
-pub(crate) fn target_kind(target: &crate::Target) -> Vec<String> {
+pub fn target_kind(target: &crate::Target) -> Vec<String> {
     match target.kind {
         TargetKind::Library => target.crate_types.clone(),
         TargetKind::Binary => vec!["bin".into()],

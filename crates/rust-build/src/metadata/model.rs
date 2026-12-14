@@ -113,7 +113,7 @@ pub struct EdgeMetadata {
     pub kind: DependencyKind,
 }
 
-pub(crate) fn package_id(
+pub fn package_id(
     name: &str,
     version: &Version,
     source: Option<&str>,

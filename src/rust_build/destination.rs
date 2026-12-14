@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
-    ffi::{CString, OsStr, OsString},
+    ffi::{CString, OsString},
     fs::{self, File},
     io::{self, Read as _, Write},
     os::fd::AsRawFd as _,
