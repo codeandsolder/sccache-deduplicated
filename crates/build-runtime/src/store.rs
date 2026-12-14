@@ -1608,15 +1608,40 @@ impl Inner {
         if !blobs.is_empty()? {
             self.allocation_policy.settle_recovery()?;
         }
+        // Merge both digest-ordered indexes once. The inventory owns the
+        // selected encoding and measured allocation; missing live inodes
+        // intentionally retain their logical index entry with zero blocks.
+        let mut resident = BTreeMap::new();
         let mut stale_layouts = Vec::new();
         let mut stale_shards = [false; 256];
+        let mut live = blobs.iter()?;
+        let mut next = || -> Result<Option<ContentId>> {
+            Ok(live
+                .next()
+                .transpose()?
+                .map(|(id, _)| ContentId(*id.value())))
+        };
+        let mut current = next()?;
         for entry in layouts.iter()? {
-            let (id, _) = entry?;
-            if blobs.get(id.value())?.is_none() {
-                stale_shards[usize::from(id.value()[0])] = true;
-                stale_layouts.push(*id.value());
+            let (id, layout) = entry?;
+            let id = ContentId(*id.value());
+            ensure!(
+                current.is_none_or(|live| live >= id),
+                "missing indexed physical encoding for {current:?}"
+            );
+            if current == Some(id) {
+                resident.insert(id, (BlobEncoding::try_from(layout.value())?, 0));
+                current = next()?;
+            } else {
+                stale_shards[usize::from(id.0[0])] = true;
+                stale_layouts.push(id.0);
             }
         }
+        ensure!(
+            current.is_none(),
+            "missing indexed physical encoding for {current:?}"
+        );
+        drop(live);
         for shard in fs::read_dir(self.root.join("blobs"))? {
             let shard = shard?;
             ensure!(shard.file_type()?.is_dir(), "invalid blob shard");
@@ -1641,10 +1666,14 @@ impl Inner {
                         && entry.path() == self.physical_blob_path(id, encoding),
                     "invalid blob file"
                 );
-                if blobs.get(&id.0)?.is_none() || Self::indexed_encoding(&layouts, id)? != encoding
-                {
-                    fs::remove_file(entry.path())?;
-                    removed = true;
+                match resident.get_mut(&id) {
+                    Some((selected, allocated)) if *selected == encoding => {
+                        *allocated = allocation::measure(&entry.path())?;
+                    }
+                    _ => {
+                        fs::remove_file(entry.path())?;
+                        removed = true;
+                    }
                 }
             }
             // A previous process may have unlinked a pending blob without
@@ -1667,24 +1696,13 @@ impl Inner {
         let write = self.db.begin_write()?;
         {
             let read = self.db.begin_read()?;
-            let blobs = read.open_table(BLOBS)?;
-            let layouts = read.open_table(BLOB_LAYOUTS)?;
             let mut allocations = allocation::Ledger::open(&write)?;
             regret::recover_pending(&read, &write, &allocations, self.demand_generation)?;
-            allocations.reset()?;
-            for entry in blobs.iter()? {
-                let (id, _) = entry?;
-                let id = ContentId(*id.value());
-                allocations.transition(
-                    id,
-                    None,
-                    Some(allocation::Class::Live),
-                    Some(allocation::measure(&self.physical_blob_path(
-                        id,
-                        Self::indexed_encoding(&layouts, id)?,
-                    ))?),
-                )?;
-            }
+            allocations.recover_live(
+                resident
+                    .iter()
+                    .map(|(&id, &(_, allocated))| (id, allocated)),
+            )?;
             let mut layouts = write.open_table(BLOB_LAYOUTS)?;
             let mut attestations = write.open_table(integrity::ATTESTATIONS)?;
             for id in stale_layouts {
@@ -1694,9 +1712,9 @@ impl Inner {
             // Pending GC and interrupted older recovery have no surviving
             // leases. Retire demand and admission history with the content.
             for kind in space::DemandKind::ALL {
-                prune_blob_observations(&write, &blobs, kind.table())?;
+                prune_blob_observations(&write, &resident, kind.table())?;
             }
-            prune_blob_observations(&write, &blobs, BLOB_BIRTH)?;
+            prune_blob_observations(&write, &resident, BLOB_BIRTH)?;
             let mut pending = write.open_table(PENDING_DELETIONS)?;
             pending.retain(|_, _| false)?;
             let mut accounting = write.open_table(ACCOUNTING)?;
@@ -1744,20 +1762,12 @@ fn decode_demand(value: &[u8]) -> Result<space::UsageRecord> {
 
 fn prune_blob_observations<V: redb::Value + 'static>(
     write: &redb::WriteTransaction,
-    live: &impl ReadableTable<&'static [u8; 32], u64>,
+    live: &BTreeMap<ContentId, (BlobEncoding, u64)>,
     table: TableDefinition<'static, &'static [u8; 32], V>,
 ) -> Result<()> {
-    let mut table = write.open_table(table)?;
-    let mut stale = Vec::new();
-    for entry in table.iter()? {
-        let (id, _) = entry?;
-        if live.get(id.value())?.is_none() {
-            stale.push(*id.value());
-        }
-    }
-    for id in stale {
-        table.remove(&id)?;
-    }
+    write
+        .open_table(table)?
+        .retain(|id, _| live.contains_key(&ContentId(*id)))?;
     Ok(())
 }
 

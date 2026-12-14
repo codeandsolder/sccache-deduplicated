@@ -1464,6 +1464,67 @@ fn startup_keeps_only_indexed_representations_and_clears_abandoned_seed_staging(
 }
 
 #[test]
+fn startup_reconciles_changed_and_missing_live_allocations() -> Result<()> {
+    let directory = crate::store::immediate_allocation_tempdir()?;
+    let store = NativeStore::open(directory.path())?;
+    let payloads = [b"unchanged".as_slice(), b"removed", b"expanded", b"retired"];
+    let mut refs = Vec::new();
+    for (index, bytes) in payloads.iter().enumerate() {
+        let stage = stage_raw(&store, bytes)?;
+        let blob = stage.reference();
+        let published = store.publish(
+            &action(&format!("allocation-recovery-{index}")),
+            &result(blob),
+            vec![stage],
+            ActionMode::Reuse,
+        )?;
+        if index == 3 {
+            store.evict(published.action)?;
+        }
+        refs.push(blob);
+    }
+    let paths = refs
+        .iter()
+        .map(|blob| store.inner.physical_blob_path(blob.id, BlobEncoding::Raw))
+        .collect::<Vec<_>>();
+    drop(store);
+    fs::remove_file(&paths[1])?;
+    fs::set_permissions(&paths[2], fs::Permissions::from_mode(0o600))?;
+    fs::write(&paths[2], vec![0x42; 256 * 1024])?;
+    fs::set_permissions(&paths[2], fs::Permissions::from_mode(0o400))?;
+    let expected = allocation::measure(&paths[0])? + allocation::measure(&paths[2])?;
+    let store = NativeStore::open(directory.path())?;
+    assert_eq!(store.stats()?.allocated_bytes, expected);
+    assert_eq!(store.stats()?.blobs, 3);
+    assert_eq!(store.stats()?.pending_gc_blobs, 0);
+    assert_eq!(store.stats()?.pending_gc_allocated_bytes, 0);
+    assert!(!paths[3].exists());
+    assert!(
+        store
+            .lookup(action("allocation-recovery-0").key()?)?
+            .is_some()
+    );
+    for (index, blob) in refs.iter().copied().enumerate().take(3).skip(1) {
+        let fingerprint = action(&format!("allocation-recovery-{index}"));
+        assert!(store.lookup(fingerprint.key()?)?.is_none());
+        let stage = stage_raw(&store, payloads[index])?;
+        let lease =
+            store.publish_pinned(&fingerprint, &result(blob), vec![stage], ActionMode::Reuse)?;
+        let mut bytes = Vec::new();
+        lease.open_blob(blob.id)?.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, payloads[index]);
+    }
+    let expected = paths[..3]
+        .iter()
+        .map(|path| allocation::measure(path))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .sum::<u64>();
+    assert_eq!(store.stats()?.allocated_bytes, expected);
+    Ok(())
+}
+
+#[test]
 fn migration_rejects_legacy_cross_encoding_false_hits() -> Result<()> {
     let directory = crate::store::immediate_allocation_tempdir()?;
     let store = NativeStore::open(directory.path())?;
