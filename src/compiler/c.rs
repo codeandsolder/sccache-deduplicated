@@ -2273,7 +2273,18 @@ where
             // existing result cache owns both success and failure.
             let key = sccache_binary_codec::encoding().digest(
                 b"sccache-static-source-replay-v1\0",
-                &(generation, self.executable_digest, source.identity()),
+                &(
+                    generation,
+                    self.executable_digest,
+                    &self.executable,
+                    source.identity(),
+                    source.logical_input(),
+                    format!("{:?}", parsed_args.language),
+                    &parsed_args.common_args,
+                    &parsed_args.preprocessor_args,
+                    &parsed_args.arch_args,
+                    &env_vars,
+                ),
             )?;
             return Ok(HashResult {
                 key: ContentId(key),
@@ -4718,7 +4729,7 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
                 CPackagingPolicy::ExactSourceReplay
             }
         } else if matches!(self.source, CSourceInput::Probe(_)) {
-            CPackagingPolicy::ExactSourceReplay
+            CPackagingPolicy::RawProbe
         } else if matches!(
             self.compiler.kind(),
             CCompilerKind::Gcc | CCompilerKind::Clang

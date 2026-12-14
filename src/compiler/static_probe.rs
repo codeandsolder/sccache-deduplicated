@@ -157,16 +157,9 @@ pub(super) fn capture(
     let closed = super::canonical_native::project_coordinate(cwd)
         && closed_arguments(args, environment)
         && closed_source(&bytes);
-    // Uncertain file-based sources retain the existing semantic compiler
-    // path; do not replace its reusable key with physical-path identity.
-    if !closed
-        && (args.input != Path::new("-") && args.input != Path::new("/dev/null")
-            || args.common_args.iter().any(|a| {
-                a.as_encoded_bytes().starts_with(b"-g")
-                    && a != "-g0"
-                    && a != "-gno-record-gcc-switches"
-            }))
-    {
+    // The existing source replay path owns unproven source-level inputs
+    // (including relative headers, __TIMESTAMP__, and preprocessing output).
+    if !closed {
         return None;
     }
     Some(Source {
@@ -680,11 +673,10 @@ mod tests {
         assert!(capture(CCompilerKind::Gcc, &args, root, None, &[]).is_none());
         args.input = "-".into();
         let stdin: Arc<[u8]> = Arc::from(b"#include <stdio.h>\n".as_slice());
-        assert!(
-            !capture(CCompilerKind::Gcc, &args, root, Some(&stdin), &[])
-                .unwrap()
-                .closed
-        );
+        assert!(capture(CCompilerKind::Gcc, &args, root, Some(&stdin), &[]).is_none());
+        let stdin: Arc<[u8]> = Arc::from(b"int n = 1;".as_slice());
+        let source = capture(CCompilerKind::Gcc, &args, root, Some(&stdin), &[]).unwrap();
+        assert_eq!(source.logical_input(), Path::new("-"));
         args.dependency_args.push("-MD".into());
         assert!(capture(CCompilerKind::Gcc, &args, root, Some(&stdin), &[]).is_none());
     }

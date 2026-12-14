@@ -338,10 +338,6 @@ impl NativePreparation {
         environment: &[(std::ffi::OsString, std::ffi::OsString)],
         pool: &tokio::runtime::Handle,
     ) -> Result<bool> {
-        if !source.closed {
-            // Exact stdin replay retains the ordinary runtime closure.
-            return Ok(true);
-        }
         #[cfg(all(
             target_env = "gnu",
             any(target_arch = "x86_64", target_arch = "aarch64")
@@ -5998,7 +5994,7 @@ mod tests {
                     output,
                     Language::C,
                 );
-                args.common_args = flags.iter().map(OsString::from).collect();
+                args.common_args = flags.iter().copied().map(OsString::from).collect();
                 let source =
                     static_probe::capture(CCompilerKind::Gcc, &args, cwd, None, &environment)
                         .context("fixture should be statically closed")?;
