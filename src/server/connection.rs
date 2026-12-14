@@ -33,7 +33,7 @@ impl Default for ConnectionLimits {
 impl ConnectionLimits {
     // Allow multiple control/observation connections per outstanding job.
     // Shared private executors do not consume public listener slots.
-    pub(super) fn capacity(self, execution_capacity: usize) -> usize {
+    pub(crate) fn capacity(self, execution_capacity: usize) -> usize {
         self.max_connections.map_or_else(
             || {
                 execution_capacity
