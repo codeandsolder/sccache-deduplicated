@@ -2100,11 +2100,7 @@ fn run_worker_only_inputs(peer_source: bool) -> Result<()> {
             Duration::from_secs(10),
             1024 * 1024,
         )?;
-        let result = client
-            .run_action(&spec, &inputs, &destinations, &policy)
-            .with_context(|| {
-                format!("worker-only input action pass {pass}, peer source {peer_source}")
-            })?;
+        let result = client.run_action(&spec, &inputs, &destinations, &policy)?;
         assert_eq!(
             result.source,
             if pass == 2 {
