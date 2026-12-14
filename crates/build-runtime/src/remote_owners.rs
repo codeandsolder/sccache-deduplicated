@@ -712,6 +712,7 @@ impl OwnerDirectory {
             owner: tokio::sync::Mutex::new(Weak::new()),
         });
         searches.insert(id, Arc::downgrade(&search));
+        drop(searches);
         Ok(search)
     }
 
@@ -1164,6 +1165,7 @@ mod tests {
         let worker = Arc::new(LocalWorker {
             peer: PeerId::from_digest([1; 32]),
             service: OwnerLeases::new(store.clone(), Duration::from_secs(60), 1536)?,
+            opens: AtomicUsize::new(0),
             renewals: AtomicUsize::new(0),
             released: tokio::sync::Notify::new(),
             delay_open: Duration::ZERO,
