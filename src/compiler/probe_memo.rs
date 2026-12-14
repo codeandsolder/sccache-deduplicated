@@ -1249,6 +1249,48 @@ int main(int argc, char **argv) {
     }
 
     #[test]
+    fn evicted_large_probe_can_be_replaced_by_an_inline_answer() -> Result<()> {
+        use anyhow::Context as _;
+        use std::io::Read as _;
+        let directory = tempfile::tempdir()?;
+        let store = crate::build_runtime::NativeStore::open(directory.path())?;
+        let probes = Arc::new(ProbeStore::with_store(Some(store)));
+        let memo = ProbeMemo {
+            backend: Backend::Local(Arc::clone(&probes)),
+            ..ProbeMemo::default()
+        };
+        let key = [42; 32];
+        let large = serde_bytes::ByteBuf::from(vec![37; 2 * MAX_ENTRY_BYTES]);
+        let (first, hit) = memo.memo_immutable_value(key, false, || Ok(large.clone()), |_| true)?;
+        assert_eq!(first, large);
+        assert!(!hit);
+        let mut bytes = Vec::new();
+        probe_artifact::encode(&large)?.read_to_end(&mut bytes)?;
+        let blob = crate::build_runtime::BlobRef {
+            id: ContentId::of(&bytes),
+            size: bytes.len() as u64,
+        };
+        probes
+            .artifact_store()
+            .context("missing probe artifact store")?
+            .evict_tree(crate::build_runtime::NativeStore::blob_retention_manifest(blob)?.id()?)?;
+        let small = serde_bytes::ByteBuf::from(b"replacement".to_vec());
+        let (second, hit) =
+            memo.memo_immutable_value(key, false, || Ok(small.clone()), |_| true)?;
+        assert_eq!(second, small);
+        assert!(!hit);
+        let (third, hit) = memo.memo_immutable_value::<serde_bytes::ByteBuf>(
+            key,
+            false,
+            || anyhow::bail!("inline replacement was not retained"),
+            |_| true,
+        )?;
+        assert_eq!(third, small);
+        assert!(hit);
+        Ok(())
+    }
+
+    #[test]
     fn large_negative_immutable_query_is_reused() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let store = crate::build_runtime::NativeStore::open(directory.path())?;
