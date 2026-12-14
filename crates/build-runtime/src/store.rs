@@ -2142,6 +2142,19 @@ impl NativeStore {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    fn decoded_spools(
+        scratch: &Path,
+        policy: Option<SpacePolicy>,
+    ) -> Result<crate::content_spool::Cache> {
+        use crate::content_spool::{Cache, ContentLane, Limits};
+        Cache::new(
+            scratch,
+            Limits::for_store(scratch, policy)?,
+            ContentLane::new(1),
+        )
+    }
+
     fn open_inner(
         root: &Path,
         index_directory: &Path,
@@ -2195,12 +2208,7 @@ impl NativeStore {
             BlobEncoding::ZstdChunks
         };
         #[cfg(target_os = "linux")]
-        let decoded_spools = {
-            use crate::content_spool::{Cache, ContentLane, Limits};
-            let scratch = root.join("staging");
-            let limits = Limits::for_store(&scratch, space_policy)?;
-            Cache::new(&scratch, limits, ContentLane::new(1))?
-        };
+        let decoded_spools = Self::decoded_spools(&root.join("staging"), space_policy)?;
         #[cfg(target_os = "linux")]
         let incremental_generation = AtomicU64::new(incremental::generation(&db)?);
         #[cfg(target_os = "linux")]

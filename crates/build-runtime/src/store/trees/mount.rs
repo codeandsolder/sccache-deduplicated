@@ -316,6 +316,7 @@ impl VirtualFs {
             size: blob.size,
         });
         *opened = Arc::downgrade(&backing);
+        drop(opened);
         Ok(backing)
     }
 
