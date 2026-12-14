@@ -968,9 +968,8 @@ impl PreparedBuild {
             require_directory(&root, host_path(&path[1..]))?;
         }
         let incremental = IncrementalWorkspace::prepare(spec, store, scratch, &root, check)?;
-        // The relay is a worker-side implementation detail. Derive the
-        // incremental family from the original logical command, then lower
-        // the actual relay argv using the same response-file machinery.
+        // Derive the incremental family from the logical command before
+        // lowering its arguments into physical response files.
         let (physical_root, invocation) = response::lower(spec, store, &root, check)?;
         leases.insert(root_point.clone(), physical_root);
         let writable = writable_locations(spec, &leases)?;

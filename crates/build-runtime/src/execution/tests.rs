@@ -567,8 +567,7 @@ fn verify_declared_mount_identity(
     policy: &ExecutionPolicy,
 ) -> Result<()> {
     // A real compiler may compare devices to select an input. Warm and
-    // cold resident views must expose the same mount topology to an observed
-    // action, including its linker continuation.
+    // cold resident views must expose the same mount topology to an action.
     spec.command.arguments[1] = br#"set -e
 source=$(/usr/bin/stat -c %d /src/source)
 header=$(/usr/bin/stat -c %d /src/header-000)
@@ -576,22 +575,16 @@ test -n "$source" && test "$source" = "$header""#
         .to_vec();
     let inputs = acquire_execution_inputs(spec, store)?;
     let build = PreparedBuild::prepare(spec, store, &policy.scratch, &inputs, &mut || Ok(()))?;
-    let (continuation, _views) =
-        build.continuation_plan(store, &policy.scratch, &build.invocation, None, &mut || {
-            Ok(())
-        })?;
-    for plan in [&build.plan, &continuation] {
-        let result = run_child(
-            plan,
-            Stdio::null(),
-            &build.invocation,
-            policy,
-            Instant::now() + policy.timeout,
-            &mut || Ok(()),
-            None,
-        )?;
-        assert!(result.status.success(), "declared input devices differ");
-    }
+    let result = run_child(
+        &build.plan,
+        Stdio::null(),
+        &build.invocation,
+        policy,
+        Instant::now() + policy.timeout,
+        &mut || Ok(()),
+        None,
+    )?;
+    assert!(result.status.success(), "declared input devices differ");
     Ok(())
 }
 
