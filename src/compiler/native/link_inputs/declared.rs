@@ -464,7 +464,7 @@ impl LinkInputs {
         let tools = tool_paths(self, target, &fragment)?;
         let mut builder = self.package_builder();
         let managed = native.managed_environment()?;
-        let sdk = declared_tools(native, target, &tools, managed.as_ref(), &mut builder)?;
+        let sdk = declared_tools(native, target, &tools, managed.as_deref(), &mut builder)?;
         self.declare_environment_paths(&mut fragment);
         for root in &fragment.sdk_roots {
             capture_sdk_root(&mut builder, &self.physical(root)?)?;
