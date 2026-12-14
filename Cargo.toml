@@ -11,6 +11,11 @@ description = "Native distributed compiler caching with worker-owned content-add
 keywords = ["ccache", "distributed", "build-cache"]
 readme = "README.md"
 
+[package.metadata.cargo-machete]
+# The alias enables std/parallel on the same zlib-rs instance used by flate2.
+# Its purpose is feature unification, not a direct Rust import.
+ignored = ["zlib-rs-fast"]
+
 [[bin]]
 name = "sccache"
 
@@ -245,3 +250,4 @@ unnecessary_semicolon = "warn"
 zlib-rs = { git = "https://github.com/codeandsolder/zlib-rs-fast", rev = "98f76b3a242099f2229b048360eeb4707246a68f" }
 opentelemetry-proto = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/otlp-wire" }
 fuser = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/fuser-nix" }
+tracing-attributes = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/tracing-attributes" }
