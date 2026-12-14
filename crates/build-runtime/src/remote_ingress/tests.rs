@@ -147,18 +147,17 @@ async fn failed_candidate_reuses_exact_offer_on_next_worker() -> Result<()> {
     let routes = RouteSet::new("127.0.0.1:12345".parse()?, []);
     let manifest = empty_tree();
     let verified = VerifiedOwnerManifest::new(manifest.clone())?;
-    let session = Arc::new(Arc::clone(&offers.sessions).try_acquire_owned()?);
-    let (routed, entry) = offers
+    let (admitted, entry) = offers
         .create_offer(
             sender,
             verified,
             vec![(unavailable, routes.clone()), (transport.worker, routes)],
             None,
-            session,
+            Arc::new(Arc::clone(&offers.sessions).try_acquire_owned()?),
         )
         .await?;
-    assert_eq!(routed.worker, transport.worker);
-    assert_eq!(transport.ingress.refresh(routed.ticket)?.id, routed.id);
+    assert_eq!(admitted.worker, transport.worker);
+    assert_eq!(transport.ingress.refresh(admitted.ticket)?.id, admitted.id);
     let bodies = transport
         .offer_bodies
         .lock()
@@ -168,7 +167,7 @@ async fn failed_candidate_reuses_exact_offer_on_next_worker() -> Result<()> {
     assert_eq!(bodies[1].0, transport.worker);
     assert_eq!(bodies[0].1.as_ptr(), bodies[1].1.as_ptr());
     let expected = TreeIngressRequest::Offer {
-        ticket: routed.ticket,
+        ticket: admitted.ticket,
         sender,
         manifest: Arc::new(manifest),
     };

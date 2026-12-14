@@ -95,7 +95,7 @@ enum RetainedSource {
 }
 
 impl RetainedSource {
-    fn len(&self) -> u64 {
+    const fn len(&self) -> u64 {
         match self {
             Self::File { length, .. } => *length,
             Self::Stream(reader) => reader.unread(),
