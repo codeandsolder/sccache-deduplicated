@@ -3718,7 +3718,9 @@ fn parsed_action_reports(output: &std::process::Output) -> Result<Vec<ActionRepo
     Ok(reports)
 }
 
-fn action_reports(output: &std::process::Output) -> Result<Vec<(String, String)>> {
+type ActionReports = Vec<(String, String)>;
+
+fn action_reports(output: &std::process::Output) -> Result<ActionReports> {
     Ok(parsed_action_reports(output)?
         .into_iter()
         .map(|report| (report.key, report.source))
@@ -3924,7 +3926,7 @@ fn run_rust_link_argument_audit(
         directory.join("link_arg_audit.rs"),
         b"fn main() { if cfg!(feature = \"a\") { println!(\"a\"); } }\n",
     )?;
-    let compile = |flags: &[&str]| -> Result<(Vec<(String, String)>, Vec<u8>)> {
+    let compile = |flags: &[&str]| -> Result<(ActionReports, Vec<u8>)> {
         let output = compile_rust_argument_audit(
             service,
             directory,
@@ -6057,6 +6059,46 @@ fn run_parallel_warm_cargo(service: &LocalService, workspace: &Path, root: &Path
     })
 }
 
+fn run_cold_mixed_cargo(
+    service: &LocalService,
+    workspace: &Path,
+    root: &Path,
+    cold_target: &Path,
+    provenance: &Path,
+) -> Result<cargo_traffic::Traffic> {
+    run_mixed_cargo(
+        service,
+        workspace,
+        root,
+        cold_target,
+        "--cargo-final",
+        None,
+        &["build"],
+    )?;
+    let cold_build_traffic = cargo_traffic::Traffic::read(root)?;
+    cold_build_traffic.report("cold build", &cargo_traffic::Traffic::default());
+    cargo_traffic::verify_retained_dependency(
+        provenance.to_path_buf(),
+        &cold_target.join("debug/leased-mixed-app"),
+        &cold_build_traffic,
+    )?;
+    run_mixed_cargo(
+        service,
+        workspace,
+        root,
+        cold_target,
+        "--cargo-final",
+        None,
+        // The parallel warm session exercises Nextest against this graph;
+        // the full-export session exercises it again. A third execution
+        // here cannot establish a distinct reuse or lease contract.
+        &["test"],
+    )?;
+    let cold_traffic = cargo_traffic::Traffic::read(root)?;
+    cold_traffic.report("cold test", &cold_build_traffic);
+    Ok(cold_traffic)
+}
+
 #[test]
 #[ignore = "requires Linux FUSE, stock Cargo, GCC, ar and an isolated distributed test fleet"]
 fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
@@ -6077,38 +6119,9 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
     write_mixed_cargo_graph(&workspace)?;
     fs::write(root.join("direct.toml"), "client_side_mode = false\n")?;
     let cold_target = root.join("cold");
-    run_mixed_cargo(
-        &service,
-        &workspace,
-        &root,
-        &cold_target,
-        "--cargo-final",
-        None,
-        &["build"],
-    )?;
-    let cold_build_traffic = cargo_traffic::Traffic::read(&root)?;
-    cold_build_traffic.report("cold build", &cargo_traffic::Traffic::default());
-    cargo_traffic::verify_retained_dependency(
-        provenance.clone(),
-        &cold_target.join("debug/leased-mixed-app"),
-        &cold_build_traffic,
-    )?;
-    run_mixed_cargo(
-        &service,
-        &workspace,
-        &root,
-        &cold_target,
-        "--cargo-final",
-        None,
-        // The parallel warm session exercises Nextest against this graph;
-        // the full-export session exercises it again. A third execution
-        // here cannot establish a distinct reuse or lease contract.
-        &["test"],
-    )?;
+    let cold_traffic = run_cold_mixed_cargo(&service, &workspace, &root, &cold_target, &provenance)?;
     let cold = service.stats()?;
     let cold_evidence = cargo_traffic::ExecutionEvidence::read(&provenance)?;
-    let cold_traffic = cargo_traffic::Traffic::read(&root)?;
-    cold_traffic.report("cold test", &cold_build_traffic);
     assert_eq!(cold.dist_errors, 0);
     assert!(cold.dist_compiles.values().sum::<usize>() >= 3);
     run_parallel_warm_cargo(&service, &workspace, &root)?;
