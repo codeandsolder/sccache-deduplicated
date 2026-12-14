@@ -289,10 +289,15 @@ fn macro_state_after_unresolved_branches_does_not_inherit_stale_definitions() {
 
 #[test]
 fn gcc_options_distinguish_language_diagnostics_unknown_options_and_negation() {
-    use compiler_probe_parser::options::{OptionCatalog, OptionSpec, OptionStatus};
+    use compiler_probe_parser::options::{
+        ArgumentRules, ClassificationRules, OptionCatalog, OptionSpec, OptionStatus, ValueRules,
+    };
     use std::collections::{BTreeMap, BTreeSet};
     let detailed = OptionSpec {
-        detailed: true,
+        classification: ClassificationRules {
+            detailed: true,
+            ..Default::default()
+        },
         ..OptionSpec::default()
     };
     let catalog = OptionCatalog {
@@ -301,22 +306,31 @@ fn gcc_options_distinguish_language_diagnostics_unknown_options_and_negation() {
             (
                 "-Wextra-semi".into(),
                 OptionSpec {
+                    classification: ClassificationRules {
+                        warning: true,
+                        ..detailed.classification
+                    },
                     languages: BTreeSet::from(["C++".into()]),
-                    warning: true,
                     ..detailed.clone()
                 },
             ),
             (
                 "-Wformat".into(),
                 OptionSpec {
-                    warning: true,
+                    classification: ClassificationRules {
+                        warning: true,
+                        ..detailed.classification
+                    },
                     ..detailed.clone()
                 },
             ),
             (
                 "-Werror=".into(),
                 OptionSpec {
-                    joined: true,
+                    arguments: ArgumentRules {
+                        joined: true,
+                        ..detailed.arguments
+                    },
                     ..detailed.clone()
                 },
             ),
@@ -324,17 +338,26 @@ fn gcc_options_distinguish_language_diagnostics_unknown_options_and_negation() {
             (
                 "-I".into(),
                 OptionSpec {
-                    joined: true,
-                    separate: true,
+                    arguments: ArgumentRules {
+                        joined: true,
+                        separate: true,
+                        ..detailed.arguments
+                    },
                     ..detailed.clone()
                 },
             ),
             (
                 "-mcpu=".into(),
                 OptionSpec {
-                    joined: true,
-                    values: Some(BTreeSet::from(["cortex-a53".into()])),
-                    open_values: true,
+                    arguments: ArgumentRules {
+                        joined: true,
+                        ..detailed.arguments
+                    },
+                    domain: ValueRules {
+                        values: Some(BTreeSet::from(["cortex-a53".into()])),
+                        open_values: true,
+                        ..Default::default()
+                    },
                     ..detailed
                 },
             ),
@@ -376,14 +399,17 @@ fn gcc_options_distinguish_language_diagnostics_unknown_options_and_negation() {
 #[test]
 fn header_probe_and_scalar_option_probe_get_complete_semantic_answers() {
     use compiler_probe_parser::analyze_invocation;
-    use compiler_probe_parser::options::{OptionCatalog, OptionSpec};
+    use compiler_probe_parser::options::{ClassificationRules, OptionCatalog, OptionSpec};
     use std::collections::BTreeMap;
     let catalog = OptionCatalog {
         complete: true,
         options: BTreeMap::from([(
             "-c".into(),
             OptionSpec {
-                detailed: true,
+                classification: ClassificationRules {
+                    detailed: true,
+                    ..Default::default()
+                },
                 ..OptionSpec::default()
             },
         )]),
@@ -784,7 +810,7 @@ fn bound_admission_checks_driver_options_and_namespace_witness() {
         admission::{BoundProfile, Context, Decline, DriverProfile, Request},
         artifact::{ObjectConfig, Target},
         namespace::{Lookup, Namespace, Observation},
-        options::{OptionCatalog, OptionSpec},
+        options::{ArgumentRules, ClassificationRules, OptionCatalog, OptionSpec},
     };
     use std::{
         collections::BTreeMap,
@@ -821,7 +847,10 @@ fn bound_admission_checks_driver_options_and_namespace_witness() {
         catalog.options.insert(
             name.into(),
             OptionSpec {
-                detailed: true,
+                classification: ClassificationRules {
+                    detailed: true,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
         );
@@ -830,9 +859,15 @@ fn bound_admission_checks_driver_options_and_namespace_witness() {
         catalog.options.insert(
             name.into(),
             OptionSpec {
-                detailed: true,
-                joined: true,
-                separate: true,
+                arguments: ArgumentRules {
+                    joined: true,
+                    separate: true,
+                    ..Default::default()
+                },
+                classification: ClassificationRules {
+                    detailed: true,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
         );

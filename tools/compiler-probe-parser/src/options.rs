@@ -2,25 +2,46 @@ use crate::Language;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// How the driver consumes the option's argument.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ArgumentRules {
+    pub joined: bool,
+    pub separate: bool,
+    pub optional: bool,
+}
+
+/// Independent classification flags from GCC's generated inventory.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ClassificationRules {
+    pub reject_negative: bool,
+    pub warning: bool,
+    pub detailed: bool,
+}
+
+/// The target-specific value domain.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ValueRules {
+    pub values: Option<BTreeSet<String>>,
+    pub open_values: bool,
+    pub unsigned: bool,
+}
+
 /// GCC's generated option inventory describes spellings. The .opt source
 /// supplies argument and language rules; target-specific value domains are
 /// supplied separately from the corresponding target tables.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
-// These flags are independent properties of GCC's generated option
-// inventory, not mutually exclusive states.
-#[allow(clippy::struct_excessive_bools)]
 pub struct OptionSpec {
-    pub joined: bool,
-    pub separate: bool,
-    pub optional: bool,
-    pub reject_negative: bool,
-    pub warning: bool,
+    #[serde(flatten)]
+    pub arguments: ArgumentRules,
+    #[serde(flatten)]
+    pub classification: ClassificationRules,
     pub languages: BTreeSet<String>,
-    pub values: Option<BTreeSet<String>>,
-    pub open_values: bool,
-    pub unsigned: bool,
-    pub detailed: bool,
+    #[serde(flatten)]
+    pub domain: ValueRules,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -70,7 +91,7 @@ impl OptionCatalog {
         // -Wformat=2 wins over -Wformat.
         for (end, _) in arg.char_indices().rev() {
             if let Some((name, spec)) = self.options.get_key_value(&arg[..end])
-                && spec.joined
+                && spec.arguments.joined
             {
                 return Some((name, spec, Some(&arg[end..])));
             }
@@ -85,7 +106,7 @@ impl OptionCatalog {
         }
         let positive = format!("{prefix}{}", rest.strip_prefix("no-")?);
         let (spelling, spec, value) = self.lookup(&positive)?;
-        if spec.reject_negative || !spec.detailed {
+        if spec.classification.reject_negative || !spec.classification.detailed {
             return None;
         }
         // Recover references from the catalog, not the temporary spelling.
@@ -112,7 +133,7 @@ impl OptionCatalog {
         value: Option<&str>,
         language: Language,
     ) -> OptionStatus {
-        if !spec.detailed {
+        if !spec.classification.detailed {
             return OptionStatus::Recognized;
         }
         if !spec.languages.is_empty()
@@ -135,17 +156,18 @@ impl OptionCatalog {
         match value {
             Some(value) => {
                 if spec
+                    .domain
                     .values
                     .as_ref()
                     .is_some_and(|values| !values.contains(value))
                 {
-                    return if spec.open_values {
+                    return if spec.domain.open_values {
                         OptionStatus::Recognized
                     } else {
                         OptionStatus::InvalidArgument
                     };
                 }
-                if spec.unsigned && value.parse::<u64>().is_err() {
+                if spec.domain.unsigned && value.parse::<u64>().is_err() {
                     return OptionStatus::InvalidArgument;
                 }
                 if spelling == "-O" && value.parse::<u32>().is_err() {
@@ -153,8 +175,8 @@ impl OptionCatalog {
                 }
                 // Value domains that depend on the target or on other options
                 // remain recognition-only until the corresponding table is known.
-                if spec.values.is_some()
-                    || spec.unsigned
+                if spec.domain.values.is_some()
+                    || spec.domain.unsigned
                     || spelling == "-O"
                     || matches!(
                         spelling,
@@ -178,7 +200,9 @@ impl OptionCatalog {
                     OptionStatus::Recognized
                 }
             }
-            None if (spec.joined || spec.separate) && !spec.optional => {
+            None if (spec.arguments.joined || spec.arguments.separate)
+                && !spec.arguments.optional =>
+            {
                 OptionStatus::InvalidArgument
             }
             None => OptionStatus::Accepted,
@@ -203,7 +227,7 @@ impl OptionCatalog {
                 .map(|(name, spec, value)| (name, spec, value.map(str::to_owned)))
                 .or_else(|| self.negative(arg));
             let (spelling, value, status) = if let Some((spelling, spec, mut value)) = found {
-                if value.is_none() && spec.separate && !spec.optional {
+                if value.is_none() && spec.arguments.separate && !spec.arguments.optional {
                     value = args.next().cloned();
                 }
                 let status = self.status(spec, spelling, value.as_deref(), language);

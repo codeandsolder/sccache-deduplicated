@@ -4,7 +4,7 @@ use crate::{
     Profile, TypeLayout,
     admission::{BoundProfile, Context, DriverProfile},
     artifact::{FunctionPolicy, ObjectConfig, Target},
-    options::{OptionCatalog, OptionSpec},
+    options::{ArgumentRules, ClassificationRules, OptionCatalog, OptionSpec},
     syntax,
 };
 use serde::Deserialize;
@@ -385,7 +385,10 @@ pub fn produce(driver: [u8; 32], evidence: Evidence) -> Result<DriverProfile, St
                 .options
                 .entry(option.clone())
                 .or_insert_with(|| OptionSpec {
-                    detailed: true,
+                    classification: ClassificationRules {
+                        detailed: true,
+                        ..Default::default()
+                    },
                     ..OptionSpec::default()
                 });
         }
@@ -396,9 +399,15 @@ pub fn produce(driver: [u8; 32], evidence: Evidence) -> Result<DriverProfile, St
             .options
             .entry(option.into())
             .or_insert_with(|| OptionSpec {
-                joined: true,
-                separate: true,
-                detailed: true,
+                arguments: ArgumentRules {
+                    joined: true,
+                    separate: true,
+                    ..Default::default()
+                },
+                classification: ClassificationRules {
+                    detailed: true,
+                    ..Default::default()
+                },
                 ..OptionSpec::default()
             });
     }

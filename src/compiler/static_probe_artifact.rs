@@ -380,7 +380,7 @@ mod tests {
             Profile,
             admission::{Context, DriverProfile},
             artifact::{FunctionPolicy, ObjectConfig, Target},
-            options::{OptionCatalog, OptionSpec},
+            options::{ClassificationRules, OptionCatalog, OptionSpec},
         };
         use object::{Object, ObjectSection, ObjectSymbol};
         use std::collections::{BTreeMap, BTreeSet};
@@ -405,7 +405,10 @@ mod tests {
                 options: BTreeMap::from([(
                     "-w".into(),
                     OptionSpec {
-                        detailed: true,
+                        classification: ClassificationRules {
+                            detailed: true,
+                            ..Default::default()
+                        },
                         ..Default::default()
                     },
                 )]),
