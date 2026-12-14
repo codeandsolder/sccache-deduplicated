@@ -123,7 +123,6 @@ cc = "1.0"
 jiff = "1"
 predicates = "3.1.4"
 serial_test = "4.0"
-temp-env = "0.3.6"
 test-case = "3.3.1"
 
 # The Linux executables must not require a separate C++ runtime DSO.
