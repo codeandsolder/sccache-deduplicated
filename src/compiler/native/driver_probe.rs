@@ -937,7 +937,7 @@ impl DriverProbe {
             closed_environment(&self.environment)
         };
         let identity = if let Some(managed) = &self.managed {
-            if self.shape.scalar {
+            if self.shape.scalar && self.rust_release.is_none() {
                 managed
                     .compiler_identity(&self.executable)
                     .context("missing admitted driver identity")?
@@ -964,14 +964,7 @@ impl DriverProbe {
         let key = if let Some((_, release)) = &self.rust_release {
             sccache_binary_codec::encoding().digest(
                 b"sccache-global-rust-planner-fact-v1",
-                &(
-                    self.client.policy.platform,
-                    identity,
-                    release,
-                    &self.args,
-                    &env,
-                    &stdin,
-                ),
+                &(identity, release, &self.args, &env, &stdin),
             )?
         } else {
             sccache_binary_codec::encoding().digest(
