@@ -162,10 +162,16 @@ fn transfer_demand_excludes_terminal_and_confirmed_closures_but_counts_unobserve
     );
     let unseen = NativeInputBlobs::from([(unobserved, 50)]);
     assert!(additional_inputs(&assigned, &placement, &recent, &unseen).is_empty());
-    assert_eq!(
-        confirmed_inputs(&assigned, &placement),
-        HashSet::from([resident])
-    );
+    let confirmed = confirmed_inputs(&assigned, &placement);
+    assert!(confirmed.contains(resident, 10));
+    for (id, size) in [
+        (staged, 20),
+        (backlog, 30),
+        (terminal, 40),
+        (unobserved, 50),
+    ] {
+        assert!(!confirmed.contains(id, size));
+    }
 }
 
 #[test]
@@ -259,7 +265,50 @@ fn native_pipeline_waits_for_staging_slots_and_reuses_future_content() {
         .jobs
         .insert(JobId(1), progress(NativeJobPhase::Ready, Duration::ZERO, 0));
     assert_eq!(start(&placement, &assigned, &inputs, 2.0), 1.0);
-    assert!(confirmed_inputs(&assigned, &placement).contains(&shared));
+    assert!(confirmed_inputs(&assigned, &placement).contains(shared, 1_000));
+}
+
+#[test]
+fn confirmed_shared_tree_is_resident_without_flattening_and_expires_with_lease() {
+    let mut placement = placement();
+    let sdk = (0_u32..8192)
+        .map(|index| (ContentId::of(&index.to_le_bytes()), u64::from(index) + 1))
+        .collect::<NativeInputBlobs>();
+    let sdk_id = ContentId::of(&42_u32.to_le_bytes());
+    let mut assigned = phase_assignments(
+        &mut placement,
+        &sdk,
+        [
+            (JobId(1), NativeJobPhase::Ready),
+            (JobId(2), NativeJobPhase::Staging),
+        ],
+    );
+    let shared = assigned[&JobId(1)].inputs.clone();
+    assigned.get_mut(&JobId(2)).unwrap().inputs = shared.clone();
+    placement.queue.jobs.insert(
+        JobId(2),
+        progress(NativeJobPhase::Staging, Duration::ZERO, 10),
+    );
+    let tree = shared.trees()[0].as_ref();
+    let mut recent = RecentResidency::default();
+    let confirmed = WorkerResidency::new(&assigned, &placement, &recent);
+    assert!(confirmed.contains_tree(tree));
+    assert!(confirmed.contains(sdk_id, 43));
+    assert!(!confirmed.contains(sdk_id, 44));
+    assert!(confirmed.missing(tree).is_empty());
+    assert_eq!(confirmed.confirmed.large.len(), 1);
+    assert!(confirmed.confirmed.small.is_empty());
+    placement.queue.jobs.insert(
+        JobId(1),
+        progress(NativeJobPhase::Terminal, Duration::ZERO, 0),
+    );
+    let cold = WorkerResidency::new(&assigned, &placement, &recent);
+    assert!(!cold.contains_tree(tree));
+    assert!(!cold.contains(sdk_id, 43));
+    recent.record_inputs(&shared, Instant::now());
+    let recent = WorkerResidency::new(&assigned, &placement, &recent);
+    assert!(recent.contains_tree(tree));
+    assert!(recent.missing(tree).is_empty());
 }
 
 #[test]
