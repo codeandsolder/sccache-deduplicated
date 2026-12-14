@@ -3539,6 +3539,7 @@ pub(super) struct NativeLinkDiscovery {
     pub linker: Option<OsString>,
     pub flavor: Option<String>,
     pub lld: Option<bool>,
+    pub native_search: Vec<PathBuf>,
     pub pre_link_args: Vec<OsString>,
     pub link_args: Vec<OsString>,
 }
@@ -3552,6 +3553,11 @@ pub(super) fn native_link_discovery(args: &[OsString]) -> Result<NativeLinkDisco
             Some(Target(target)) => discovery.target = Some(target.clone().into_arg_os_string()),
             Some(Sysroot(path)) => discovery.sysroot = Some(path.clone()),
             Some(CrateName(name)) => discovery.crate_name = Some(name.clone()),
+            Some(LinkPath(ArgLinkPath { kind, path }))
+                if matches!(kind.as_str(), "native" | "all") =>
+            {
+                discovery.native_search.push(path.clone());
+            }
             Some(CodeGen(ArgAssignment {
                 key: opt,
                 value: Some(value),

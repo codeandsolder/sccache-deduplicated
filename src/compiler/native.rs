@@ -3320,29 +3320,31 @@ fn prepare_dispatch(
     Ok((outputs, layout, packagers))
 }
 
-/// Configure the final execution's live linker continuation. The same
-/// resolver handles split and whole linking, including receipt replay.
-fn prepare_live_link(
+/// Complete the native link contract before admission. Rustc invokes its
+/// selected linker normally, in the same worker as code generation.
+fn prepare_declared_link(
     native: &NativePreparation,
     plan: &mut CompilerPlan,
-    inputs: Arc<link_inputs::LinkInputs>,
+    inputs: &link_inputs::LinkInputs,
 ) -> Result<()> {
-    let relay = inputs.relay()?;
-    if !plan.spec.working_inputs.is_empty()
-        && !plan.spec.command.arguments.iter().any(|arg| {
-            arg.windows(b"codegen-backend".len())
-                .any(|part| part == b"codegen-backend")
-        })
-    {
-        plan.project_link_sources(&BTreeSet::new(), relay.is_none())?;
-        // The linker continuation is append-only. It cannot replace a
-        // source layer already admitted by the running compiler.
+    let arguments = plan
+        .spec
+        .command
+        .arguments
+        .iter()
+        .filter(|arg| arg.as_slice() != crate::build_runtime::RUST_INCREMENTAL_ARGUMENT.as_bytes())
+        .map(|arg| <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(arg.clone()))
+        .collect::<Vec<_>>();
+    if let Some(declared) = inputs.prepare_declared(native, &arguments)? {
+        let semantic = plan.spec.compiler_result.take();
+        inputs.configure_link_search(&mut plan.spec.command)?;
+        plan.extend_inputs(vec![declared.tree])?;
+        plan.spec.compiler_result =
+            semantic.map(|identity| extend_compiler_identity(identity, Some(declared.identity)));
+        let cwd = plan.spec.command.cwd.as_path().to_owned();
+        plan.declare_link_outputs(&declared.outputs, &declared.outputs, &cwd)?;
     }
-    if let Some((basename, expected)) = relay {
-        link_capture::configure_live(plan, &basename, expected, &native.client.toolchain_digests)?;
-        plan.live_link_inputs = Some(inputs);
-    }
-    Ok(())
+    plan.spec.validate()
 }
 
 fn deliver_compiler_messages(
@@ -3428,7 +3430,7 @@ async fn execute_split_link(
             .scope(super::preparation::blocking(pool, move || {
                 let (mut link_plan, artifact) =
                     link.plan(&plan, &manifest, generated_key, &lease.provider)?;
-                prepare_live_link(&preparation, &mut link_plan, Arc::clone(&link.inputs))?;
+                prepare_declared_link(&preparation, &mut link_plan, &link.inputs)?;
                 let dep_text = dep_path
                     .as_ref()
                     .map(|path| link.worker_dep_info(&manifest, &lease.provider, path))
@@ -3479,12 +3481,11 @@ async fn prepare_whole_link(
     inputs: Arc<link_inputs::LinkInputs>,
     pool: &tokio::runtime::Handle,
 ) -> Result<CompilerPlan> {
-    inputs.configure_link_alias(&mut plan.spec.command);
     let native = invocation.clone();
     let admission = invocation.client.acquire_preparation().await?;
     plan = admission
         .scope(super::preparation::blocking(pool, move || {
-            prepare_live_link(&native, &mut plan, inputs)?;
+            prepare_declared_link(&native, &mut plan, &inputs)?;
             Ok::<_, anyhow::Error>(plan)
         }))
         .await??;
@@ -4187,7 +4188,7 @@ mod tests {
         verify_metadata_retention(&link_plan)?;
         verify_static_fixture_selection(&link_plan, cwd, static_fixture)?;
         let native = test_preparation(&config()?)?;
-        prepare_live_link(&native, &mut link_plan, Arc::clone(&link.inputs))?;
+        prepare_declared_link(&native, &mut link_plan, &link.inputs)?;
         let policy = ExecutionPolicy {
             platform: link_plan.spec.platform,
             bubblewrap: "/usr/bin/bwrap".into(),

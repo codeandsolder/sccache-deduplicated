@@ -147,6 +147,55 @@ impl PreparedEnvironment {
         &self.residual
     }
 
+    /// Native ABI libraries in the admitted SDK's search namespace.
+    /// The caller has already selected the target, so unrelated image
+    /// components (Python, Rust targets, headers, etc.) do not enter this key.
+    pub(crate) fn native_sdk_identity(
+        &self,
+        arch: Option<&str>,
+    ) -> Result<crate::build_runtime::ContentId> {
+        use crate::build_runtime::ContentId;
+        let mut libraries = BTreeMap::new();
+        let triple = match arch {
+            Some("x86_64") => "x86_64-linux-gnu",
+            Some("aarch64") => "aarch64-linux-gnu",
+            Some("x86") => "i386-linux-gnu",
+            Some(other) => other,
+            None => std::env::consts::ARCH,
+        };
+        let collect =
+            |prefix: &[u8], tree: &PreparedTree, libraries: &mut BTreeMap<Vec<u8>, ContentId>| {
+                for (relative, entry) in &tree.manifest().entries {
+                    let TreeEntry::File { blob, .. } = entry else {
+                        continue;
+                    };
+                    let path = if prefix.is_empty() {
+                        relative.as_bytes().to_vec()
+                    } else {
+                        [prefix, b"/", relative.as_bytes()].concat()
+                    };
+                    let name = path.rsplit(|byte| *byte == b'/').next().unwrap_or_default();
+                    if (path.starts_with(format!("usr/lib/{triple}/").as_bytes())
+                        || path.starts_with(format!("lib/{triple}/").as_bytes()))
+                        && (name.ends_with(b".a")
+                            || name.ends_with(b".so")
+                            || name.ends_with(b".o")
+                            || name.windows(4).any(|part| part == b".so."))
+                    {
+                        libraries.insert(path, blob.id);
+                    }
+                }
+            };
+        collect(b"", &self.residual, &mut libraries);
+        for (prefix, tree) in &self.components {
+            collect(prefix.as_bytes(), tree, &mut libraries);
+        }
+        Ok(ContentId(sccache_binary_codec::encoding().digest(
+            b"managed-native-abi-sdk-v1",
+            &(triple, libraries),
+        )?))
+    }
+
     fn location<'a, 'p>(
         &'a self,
         path: &'p [u8],

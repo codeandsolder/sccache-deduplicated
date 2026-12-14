@@ -674,6 +674,27 @@ pub(super) fn explicit_output_paths(
         .collect())
 }
 
+pub(super) fn declared_paths(words: Vec<OsString>) -> Result<super::DeclaredPaths> {
+    let mut plan = CoffInputs::parse(words)?;
+    let mut files: BTreeSet<_> = plan
+        .files
+        .into_iter()
+        .chain(plan.direct_files)
+        .chain(plan.definition)
+        .chain(plan.native_definition)
+        .chain(plan.pdb.sources())
+        .collect();
+    files.extend(
+        plan.default_libraries
+            .into_iter()
+            .filter(|path| path.components().count() > 1),
+    );
+    Ok(super::DeclaredPaths {
+        files,
+        search: plan.search.into_iter().collect(),
+    })
+}
+
 pub(super) fn ignores_environment(words: &[OsString]) -> Result<bool> {
     Ok(CoffInputs::parse(words.to_vec())?
         .flags

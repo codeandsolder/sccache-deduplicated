@@ -1,72 +1,24 @@
-//! Capture rustc's actual native linker command in a live worker continuation.
-//! The relay pauses until the origin has resolved the exact linker inputs.
+//! Link invocation and response representation used by the direct driver planner.
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     os::unix::ffi::{OsStrExt, OsStringExt},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
 use anyhow::{Context, Result, ensure};
 
-use crate::{
-    build_runtime::{
-        BuildPath, MappedTree, PreparedTree, SourceDigestCache, TreeManifest, TreeMetadata,
-        TreePath,
-        runtime_receipt::{
-            ObservedPath,
-            namespace::{ManifestNamespace, NamespaceLookup},
-        },
-        wire::{LinkProbe, LinkProbeKind, LinkProbeOutcome},
+use crate::build_runtime::{
+    BuildPath, PreparedTree, TreeManifest,
+    runtime_receipt::{
+        ObservedPath,
+        namespace::{ManifestNamespace, NamespaceLookup},
     },
-    dist::pkg,
+    wire::{LinkProbe, LinkProbeKind, LinkProbeOutcome},
 };
 
 use super::CompilerPlan;
-
-const CAPTURE_ROOT: &str = "/__sccache_link_capture";
-const CAPTURE_OUTPUT: &str = "/__sccache_link_capture/out";
-
-// The relay is part of the immutable toolchain. It records the exact
-// invocation and waits for the worker to return real linker diagnostics.
-const RELAY_HEADER: &str = r#"set -eu
-base=/__sccache_link_capture/out
-n=0
-while :; do
-    out="$base/invocation-$n"
-    if /usr/bin/mkdir "$out" 2>/dev/null; then break; fi
-    test -d "$out" || exit 1
-    n=$((n + 1))
-done
-printf '%s\0' "$#" "$@" > "$out/argv"
-pwd -P > "$out/cwd"
-/usr/bin/env -0 > "$out/environment"
-: > "$out/existing-paths"
-: > "$out/resolved-paths"
-"#;
-
-const RELAY_COMPLETE: &str = r#": > "$out/complete"
-"#;
-
-fn live_capture_script() -> Vec<u8> {
-    format!("#!/bin/sh\n{RELAY_HEADER}{RELAY_COMPLETE}").into_bytes()
-}
-
-const LIVE_WAIT: &str = r#"
-/usr/bin/mkfifo -m 600 "$out/reply"
-exec 3<>"$out/reply"
-printf '%s\n' "$n" > "$base/requests"
-read -r kind value <&3
-exec 3>&-
-/usr/bin/cat "$out/stdout"
-/usr/bin/cat "$out/stderr" >&2
-case "$kind" in
-    exit) exit "$value" ;;
-    signal) kill -"$value" "$$"; exit 1 ;;
-    *) exit 1 ;;
-esac
-"#;
 
 #[derive(Clone)]
 pub(super) struct CapturedInvocation {
@@ -233,91 +185,6 @@ fn need_probe(path: &Path, kind: LinkProbeKind) -> Result<NeedLinkProbe> {
     }])))
 }
 
-fn package_relay(
-    plan: &mut CompilerPlan,
-    basename: &OsStr,
-    cache: &SourceDigestCache,
-) -> Result<PathBuf> {
-    let mut components = Path::new(basename).components();
-    ensure!(
-        matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none(),
-        "invalid linker relay basename"
-    );
-    let relay = Path::new(CAPTURE_ROOT).join("bin").join(basename);
-    let directories = crate::build_runtime::TreeMetadata::COMPILER_DIRECTORY;
-    let relative =
-        |path: &Path| TreePath::new(path.strip_prefix("/")?.as_os_str().as_bytes().to_vec());
-    let mut mapping = MappedTree::new(directories);
-    mapping.add_directory(relative(Path::new(CAPTURE_OUTPUT))?)?;
-    let mut script = live_capture_script();
-    script.extend_from_slice(LIVE_WAIT.as_bytes());
-    mapping.add_bytes(
-        relative(&relay)?,
-        script,
-        TreeMetadata {
-            mode: 0o755,
-            modified: directories.modified,
-        },
-    )?;
-    let mut tools = pkg::ToolchainPackageBuilder::new();
-    for path in [
-        "/bin/sh",
-        "/usr/bin/env",
-        "/usr/bin/cat",
-        "/usr/bin/mkdir",
-        "/usr/bin/mkfifo",
-    ] {
-        // These relay utilities are internal, with no caller-specific
-        // loader search contract. Package the system runtime closure.
-        tools.add_executable_and_deps(PathBuf::from(path), &[], Path::new("/"))?;
-    }
-    plan.extend_inputs(vec![
-        mapping.prepare()?,
-        tools
-            .into_native_mapping()?
-            .prepare_with_cache(cache, None)?,
-    ])?;
-
-    Ok(relay)
-}
-
-fn insert_relay_argument(arguments: &mut Vec<Vec<u8>>, relay: &Path) {
-    let mut linker = b"-Clinker=".to_vec();
-    linker.extend_from_slice(relay.as_os_str().as_bytes());
-    let index = arguments
-        .iter()
-        .position(|arg| arg == b"--")
-        .unwrap_or(arguments.len());
-    arguments.insert(index, linker);
-}
-
-pub(super) fn configure_live(
-    plan: &mut CompilerPlan,
-    basename: &OsStr,
-    expected: usize,
-    cache: &SourceDigestCache,
-) -> Result<()> {
-    ensure!(
-        expected > 0,
-        "live relay must expect at least one invocation"
-    );
-    let relay = package_relay(plan, basename, cache)?;
-    let control = BuildPath::new(CAPTURE_OUTPUT.as_bytes().to_vec())?;
-    plan.spec.scratch.insert(control.clone());
-    let mut relay_arguments = plan.spec.command.arguments.clone();
-    insert_relay_argument(&mut relay_arguments, &relay);
-    plan.spec.late_link = Some(crate::build_runtime::wire::LinkContinuation {
-        control,
-        relay_arguments,
-        max_requests: u32::try_from(
-            expected
-                .checked_mul(4)
-                .context("link request limit overflow")?,
-        )?,
-    });
-    plan.spec.validate()
-}
-
 impl CapturedInvocation {
     pub(super) fn from_request(request: &crate::build_runtime::LinkRequest) -> Result<Self> {
         request.validate()?;
@@ -468,6 +335,7 @@ impl CapturedInvocation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::build_runtime::{MappedTree, TreeMetadata, TreePath};
 
     #[test]
     fn readonly_nested_mount_masks_writable_parent() -> Result<()> {
@@ -638,39 +506,6 @@ mod tests {
             capture.existing_paths[path],
             Path::new("/tmp/libgenerated.a")
         );
-        Ok(())
-    }
-
-    #[test]
-    fn live_relay_captures_invocation_without_speculative_path_inventory() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let root = directory.path().canonicalize()?;
-        let output = root.join("out");
-        let libraries = root.join("libraries");
-        std::fs::create_dir(&output)?;
-        std::fs::create_dir(&libraries)?;
-        for index in 0..64 {
-            std::fs::write(libraries.join(format!("lib{index}.a")), b"unrelated")?;
-        }
-        std::fs::write(root.join("response"), b"@nested-response")?;
-        std::fs::write(root.join("generated.o"), b"worker output")?;
-        let relay = String::from_utf8(live_capture_script())?
-            .replace(CAPTURE_OUTPUT, output.to_str().context("non-UTF8 output")?);
-        let args = ["@response", "-L", "libraries", "-l17", "generated.o"];
-        let status = std::process::Command::new("/bin/sh")
-            .current_dir(&root)
-            .env_clear()
-            .arg("-c")
-            .arg(relay)
-            .arg("relay")
-            .args(args)
-            .status()?;
-        assert!(status.success());
-        let captured = CapturedInvocation::read(&output.join("invocation-0"), 4096)?;
-        assert_eq!(captured.arguments, args.map(OsString::from));
-        assert_eq!(captured.cwd, root);
-        assert!(captured.existing_paths.is_empty());
-        assert!(captured.responses.is_empty());
         Ok(())
     }
 

@@ -50,6 +50,46 @@ pub(super) fn explicit_output_paths(
         .collect())
 }
 
+/// Explicit linker file operands and search roots. This is a declaration,
+/// not an attempt to reproduce the eventual linker's resolution algorithm.
+#[derive(Default)]
+pub(super) struct DeclaredPaths {
+    pub files: BTreeSet<PathBuf>,
+    pub search: BTreeSet<PathBuf>,
+}
+
+pub(super) fn declared_paths(words: Vec<OsString>, coff: bool) -> Result<DeclaredPaths> {
+    if coff {
+        return coff::declared_paths(words);
+    }
+    let (plan, _) = CommandInputs::parse_words(
+        words,
+        InformationOptions::Unknown,
+        None,
+        ArgumentPhase::RawResponse,
+    )?;
+    let mut result = DeclaredPaths::default();
+    result.search.extend(plan.rpath_link);
+    for operand in plan.operands {
+        match operand {
+            Operand::File(path, _)
+            | Operand::Script(path, _)
+            | Operand::OpaqueFile(path)
+            | Operand::SymbolsOrDirectory(path, _) => {
+                result.files.insert(path);
+            }
+            Operand::Plugin(path) => {
+                result.files.insert(path.into());
+            }
+            Operand::Search(path) => {
+                result.search.insert(path);
+            }
+            Operand::Library(..) | Operand::NoStandardLibraries => {}
+        }
+    }
+    Ok(result)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 enum LibraryMode {
     #[default]
