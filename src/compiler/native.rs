@@ -120,6 +120,7 @@ pub(super) struct NativePreparation {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     selected_driver: Option<Arc<super::wrapper::SelectedDriver>>,
+    planned: Option<Arc<crate::build_runtime::CompilerPlanRequest>>,
 }
 
 impl NativePreparation {
@@ -129,6 +130,7 @@ impl NativePreparation {
             observed: Arc::default(),
             live_link: false,
             literal_paths: BTreeSet::new(),
+            planned: None,
             #[cfg(all(
                 target_env = "gnu",
                 any(target_arch = "x86_64", target_arch = "aarch64")
@@ -168,14 +170,11 @@ impl NativePreparation {
         &self.literal_paths
     }
 
-    /// The retry must discover and hash the newly realized action, not
-    /// retain a digest memo from an abandoned namespace.
+    /// Replan coordinates without discarding physical inode observations.
+    /// The memo validates the current descriptor version independently of
+    /// the namespace projection and never spans compiler invocations.
     pub(super) fn constrain_literal_path(&mut self, path: PathBuf) -> bool {
-        if !self.literal_paths.insert(path) {
-            return false;
-        }
-        self.observed = Arc::default();
-        true
+        self.literal_paths.insert(path)
     }
 
     /// One resolver for installed-file fingerprints and compiler dependency
@@ -216,6 +215,72 @@ impl NativePreparation {
             .into_iter()
             .map(|identity| identity.context("missing installed digest"))
             .collect()
+    }
+
+    pub(super) fn with_plan(
+        mut self,
+        planned: Option<crate::build_runtime::CompilerPlanRequest>,
+    ) -> Self {
+        self.planned = planned.map(Arc::new);
+        self
+    }
+
+    pub(super) fn planned(&self) -> Option<&crate::build_runtime::CompilerPlanRequest> {
+        self.planned.as_deref()
+    }
+
+    fn registry_layer(
+        &self,
+        transformer: &dist::PathTransformer,
+    ) -> Result<Option<(PreparedTree, TreeLayer)>> {
+        let Some(plan) = self.planned() else {
+            return Ok(None);
+        };
+        let Some(reference) = &plan.registry else {
+            return Ok(None);
+        };
+        let source = plan.source.as_path();
+        let stem = source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("registry source has no package stem")?;
+        let tree = match &self.client.endpoint {
+            Endpoint::Direct(endpoint) => {
+                let group = endpoint
+                    .intermediates
+                    .get(rustix::process::geteuid().as_raw(), reference.session)?;
+                let package = group.retained_package(reference.receipt)?;
+                let provider = ReferenceBlobProvider::retained(reference.session, move |blob| {
+                    Ok(Box::new(group.read(blob)?))
+                });
+                package.index.prepare(reference, stem, &provider)?
+            }
+            Endpoint::Namespace { .. } => {
+                let package = crate::dist::native::intermediate::retained_package(reference)?;
+                package.prepare(
+                    reference,
+                    stem,
+                    &crate::dist::native::intermediate::session_source(reference.session),
+                )?
+            }
+        };
+        let logical = transformer
+            .logical_absolute_path(source)
+            .context("registry source has no logical placement")?;
+        let destination = TreePath::new(
+            logical
+                .strip_prefix('/')
+                .context("registry source must be absolute")?
+                .as_bytes()
+                .to_vec(),
+        )?;
+        let layer = TreeLayer {
+            tree: tree.id(),
+            source: Some(TreePath::new(stem.as_bytes().to_vec())?),
+            destination: Some(destination),
+            kind: TreeLayerKind::Immutable,
+        };
+        Ok(Some((tree, layer)))
     }
 
     pub(super) fn installed_file_digests(&self, paths: &[PathBuf]) -> Result<Vec<BlobRef>> {
@@ -1099,6 +1164,7 @@ impl NativeCompilerClient {
     fn dependency_resolver(
         self: &Arc<Self>,
         plan: &CompilerPlan,
+        observed: Arc<InvocationDigests>,
         resolved: &Arc<std::sync::Mutex<Option<CompilerPlan>>>,
     ) -> Option<crate::dist::native::OriginDependencyResolver> {
         plan.spec.discovers_dependencies().then(|| {
@@ -1113,6 +1179,7 @@ impl NativeCompilerClient {
             let mut verified_replay = None;
             let mut native = NativePreparation::new(Arc::clone(self));
             native.live_link = true;
+            native.observed = observed;
             let resolved = Arc::clone(resolved);
             Box::new(
                 move |demand: &crate::build_runtime::wire::DependencyDemand| {
@@ -1131,11 +1198,6 @@ impl NativeCompilerClient {
                         current = initial.clone();
                         attempt_root = current.spec.root.id;
                         attempt_outputs.clone_from(&current.live_companions);
-                        // The invocation memo rechecks mature inode versions. A
-                        // verified replay can reuse those digests during preflight.
-                        if seed.is_none() && verified_replay.is_none() {
-                            native.observed = Arc::default();
-                        }
                         pending_link = None;
                         *resolved
                             .lock()
@@ -1302,6 +1364,7 @@ impl NativeCompilerClient {
     async fn execute(
         self: Arc<Self>,
         plan: CompilerPlan,
+        observed: Arc<InvocationDigests>,
         mode: ActionMode,
         retained: BTreeSet<crate::build_runtime::wire::Ticket>,
         pool: &tokio::runtime::Handle,
@@ -1314,7 +1377,7 @@ impl NativeCompilerClient {
             }
         });
         let resolved = Arc::new(std::sync::Mutex::new(None));
-        let dependency_resolver = self.dependency_resolver(&plan, &resolved);
+        let dependency_resolver = self.dependency_resolver(&plan, observed, &resolved);
         let key = record_native_command(&plan)?;
         let provenance_directory = self.provenance_directory.clone();
         let provenance_limit = self.policy.max_metadata_bytes;
@@ -2036,6 +2099,10 @@ struct CachedRuntimeNamespace {
 }
 
 #[derive(Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent execution and artifact delivery policies"
+)]
 struct CompilerPlan {
     environment: Option<Arc<crate::server::shared::installations::PreparedEnvironment>>,
     runtime_namespace: Option<CachedRuntimeNamespace>,
@@ -2057,6 +2124,8 @@ struct CompilerPlan {
     runtime_private_outputs: BTreeSet<BuildPath>,
     runtime_projected_dirs: BTreeSet<BuildPath>,
     runtime_private_roots: BTreeSet<BuildPath>,
+    runtime_immutable_roots: BTreeSet<BuildPath>,
+    graph_owned_search_dirs: bool,
     spec: ExecutionSpec,
     inputs: Vec<PreparedTree>,
     destinations: BTreeMap<String, PathBuf>,
@@ -3263,6 +3332,17 @@ impl CompilerPlan {
     ) -> Result<Self> {
         let coordinates =
             capture_coordinates(native.map(|native| native.client.as_ref()), &transformer)?;
+        let registry = native
+            .map(|native| native.registry_layer(&transformer))
+            .transpose()?
+            .flatten();
+        let runtime_immutable_roots = registry
+            .as_ref()
+            .and_then(|(_, layer)| layer.destination.as_ref())
+            .map(|path| BuildPath::new([b"/".as_slice(), path.as_bytes()].concat()))
+            .transpose()?
+            .into_iter()
+            .collect();
         let source_coordinates = transformer.fork_layout().into_layout();
         let mut layout = pkg::CompilerInputs::new(transformer);
         layout.directory(cwd)?;
@@ -3325,7 +3405,12 @@ impl CompilerPlan {
                 toolchain.installed,
                 toolchain.environment.as_deref(),
             ),
-            (&source_coordinates, &toolchain.coordinates, inputs),
+            (
+                &source_coordinates,
+                &toolchain.coordinates,
+                inputs,
+                registry,
+            ),
         )?;
         let compiler_result = prepare_compiler_identity(
             compiler_result,
@@ -3373,6 +3458,8 @@ impl CompilerPlan {
             runtime_private_outputs: BTreeSet::new(),
             runtime_projected_dirs: compiler_projected_dirs,
             runtime_private_roots: private_roots,
+            runtime_immutable_roots,
+            graph_owned_search_dirs: native.is_some_and(|native| native.planned().is_some()),
             spec,
             inputs,
             destinations,
@@ -3433,10 +3520,11 @@ fn prepare_execution_layout(
         Vec<PreparedTree>,
         Option<&crate::server::shared::installations::PreparedEnvironment>,
     ),
-    (source_coordinates, toolchain_coordinates, inputs): (
+    (source_coordinates, toolchain_coordinates, inputs, registry): (
         &dist::PathLayout,
         &dist::PathLayout,
         PreparedTree,
+        Option<(PreparedTree, TreeLayer)>,
     ),
 ) -> Result<PreparedExecutionLayout> {
     let (paths, private_roots) = outputs;
@@ -3477,8 +3565,13 @@ fn prepare_execution_layout(
         inputs.push(private.prepare()?);
     }
     let (mut recipe, mounts) = if let Some(image) = environment {
-        let excluded =
+        let mut excluded =
             image_mount_exclusions(scratch, paths, [source_coordinates, toolchain_coordinates])?;
+        if let Some((_, layer)) = &registry
+            && let Some(destination) = &layer.destination
+        {
+            excluded.insert(BuildPath::new([b"/", destination.as_bytes()].concat())?);
+        }
         let (layers, mounts) = image.apply(&mut inputs, &excluded)?;
         (
             TreeRecipe {
@@ -3494,6 +3587,10 @@ fn prepare_execution_layout(
             BTreeMap::new(),
         )
     };
+    if let Some((tree, layer)) = registry {
+        recipe.layers.push(layer);
+        inputs.push(tree);
+    }
     if observes_runtime {
         recipe.capture_hardlinks(&inputs)?;
     }
@@ -3772,7 +3869,9 @@ impl NativeLink {
         plan.spec.runtime_dependencies = runtime_dependencies::policy(true);
         // Link-only execution can invoke arbitrary external code; the
         // compiler-selected crate search projection applies to codegen only.
-        plan.runtime_projected_dirs.clear();
+        if !plan.graph_owned_search_dirs {
+            plan.runtime_projected_dirs.clear();
+        }
         plan.spec.command.arguments = self
             .workspace
             .link_arguments(&artifact)
@@ -3837,6 +3936,42 @@ impl NativeLink {
             std::fs::rename(source, destination)?;
         }
         Ok(())
+    }
+
+    fn worker_dep_info(
+        &self,
+        generated: &ResultManifest,
+        provider: &ReferenceBlobProvider,
+        path: &Path,
+    ) -> Result<String> {
+        use std::io::Read;
+        for (index, (_, physical, _)) in self.workspace.outputs().enumerate() {
+            let Ok(relative) = path.strip_prefix(physical) else {
+                continue;
+            };
+            let Artifact::GeneratedTree(tree) = generated
+                .outputs
+                .get(&format!("codegen-{index}"))
+                .context("missing codegen tree")?
+            else {
+                anyhow::bail!("unexpected codegen result kind");
+            };
+            let relative = TreePath::new(relative.as_os_str().as_bytes().to_vec())?;
+            let Some(TreeEntry::File { blob, .. }) = tree.entries.get(&relative) else {
+                anyhow::bail!("missing worker dependency file");
+            };
+            let mut data = Vec::new();
+            provider
+                .open(*blob)?
+                .take(blob.size + 1)
+                .read_to_end(&mut data)?;
+            ensure!(
+                data.len() as u64 == blob.size && ContentId::of(&data) == blob.id,
+                "invalid worker dependency file"
+            );
+            return Ok(String::from_utf8(data)?);
+        }
+        anyhow::bail!("dependency file outside declared codegen roots")
     }
 
     fn publish(&self, artifact: &Path) -> Result<()> {
@@ -3933,7 +4068,10 @@ fn prepare_dispatch(
             layout.clone(),
             remote,
             &transformer,
-            expected,
+            expected
+                .into_iter()
+                .filter(|output| layout.dep_info.as_ref() != Some(&output.path))
+                .collect(),
             cwd.to_owned(),
             aliases,
         )?;
@@ -4047,6 +4185,29 @@ fn deliver_compiler_messages(
     output
 }
 
+struct PlannedDepInfo<'a> {
+    plan: &'a crate::build_runtime::CompilerPlanRequest,
+    path: &'a Path,
+    transformer: dist::PathTransformer,
+    omit_target: bool,
+}
+
+impl PlannedDepInfo<'_> {
+    fn publish(&self, text: &str) -> Result<()> {
+        use std::io::Write;
+        let text = super::rust::relocate_planned_dep_info(
+            text,
+            self.plan,
+            &self.transformer,
+            self.omit_target,
+        )?;
+        sccache_atomic_file::replace(self.path, sccache_atomic_file::Durability::Atomic, |file| {
+            file.write_all(text.as_bytes()).map_err(Into::into)
+        })?;
+        Ok(())
+    }
+}
+
 async fn execute_split_link(
     native: &NativePreparation,
     plan: CompilerPlan,
@@ -4054,6 +4215,7 @@ async fn execute_split_link(
     mode: ActionMode,
     pool: &tokio::runtime::Handle,
     reports: &mut Vec<crate::protocol::NativeCompileReport>,
+    dep_info: Option<&PlannedDepInfo<'_>>,
 ) -> Result<NativeBuildResult> {
     use crate::protocol::{NativeCompileReport, NativeStage};
     let client = &native.client;
@@ -4066,7 +4228,13 @@ async fn execute_split_link(
     codegen.destinations.clear();
     codegen.codegen_provenance = true;
     let (mut generated, generated_key) = Arc::clone(client)
-        .execute(codegen, mode, BTreeSet::from([lease.token]), pool)
+        .execute(
+            codegen,
+            Arc::clone(&native.observed),
+            mode,
+            BTreeSet::from([lease.token]),
+            pool,
+        )
         .await?;
     reports.push(crate::server::activity::native_stage(NativeCompileReport {
         key: generated_key,
@@ -4084,19 +4252,30 @@ async fn execute_split_link(
         let admission = client.acquire_preparation().await?;
         crate::server::activity::phase(crate::server::activity::Phase::PlanCompile);
         let preparation = native.clone();
-        let (link, link_plan, artifact) = admission
+        let dep_path = dep_info.map(|dep| dep.path.to_owned());
+        let (link, link_plan, artifact, dep_text) = admission
             .scope(super::preparation::blocking(pool, move || {
                 let (mut link_plan, artifact) =
                     link.plan(&plan, &manifest, generated_key, &lease.provider)?;
                 prepare_live_link(&preparation, &mut link_plan, Arc::clone(&link.inputs))?;
-                Ok::<_, anyhow::Error>((link, link_plan, artifact))
+                let dep_text = dep_path
+                    .as_ref()
+                    .map(|path| link.worker_dep_info(&manifest, &lease.provider, path))
+                    .transpose()?;
+                Ok::<_, anyhow::Error>((link, link_plan, artifact, dep_text))
             }))
             .await??;
         drop(admission);
         let stage_start = Instant::now();
         crate::server::activity::phase(crate::server::activity::Phase::RunDistributed);
         let (mut linked, key) = Arc::clone(client)
-            .execute(link_plan, mode, BTreeSet::new(), pool)
+            .execute(
+                link_plan,
+                Arc::clone(&native.observed),
+                mode,
+                BTreeSet::new(),
+                pool,
+            )
             .await?;
         reports.push(crate::server::activity::native_stage(NativeCompileReport {
             key,
@@ -4109,6 +4288,9 @@ async fn execute_split_link(
         if linked.output.status.success() {
             pool.spawn_blocking(move || link.publish(&artifact))
                 .await??;
+            if let Some((dep, text)) = dep_info.zip(dep_text.as_deref()) {
+                dep.publish(text)?;
+            }
         }
         generated.output.stdout.append(&mut linked.output.stdout);
         generated.output.stderr.append(&mut linked.output.stderr);
@@ -4207,9 +4389,20 @@ pub(super) async fn compile(
     crate::server::activity::phase(crate::server::activity::Phase::PlanCompile);
     let mut transformer = dist::PathTransformer::new();
     let mut remote = compilation.generate_native_command(&mut transformer)?;
+    let dep_info = invocation.planned().and_then(|plan| {
+        plan.dep_info.as_ref().map(|path| PlannedDepInfo {
+            plan,
+            path: path.as_path(),
+            transformer: transformer.fork_layout(),
+            omit_target: compilation.native_omit_dep_info_target(),
+        })
+    });
     let native = invocation.clone();
     let directory = cwd.clone();
-    let early_metadata = !delivery.1.is_empty();
+    let early_metadata = !delivery.1.is_empty()
+        || invocation
+            .planned()
+            .is_some_and(|plan| !plan.early_outputs.is_empty());
     let (mut plan, split, stdout_artifact, direct_link) = preparation
         .scope(super::preparation::blocking(pool, move || {
             let mut split = None;
@@ -4261,6 +4454,7 @@ pub(super) async fn compile(
             mode,
             pool,
             reports,
+            dep_info.as_ref(),
         ))
         .await?
     } else {
@@ -4269,7 +4463,13 @@ pub(super) async fn compile(
         }
         let stage_start = Instant::now();
         let result = Arc::clone(client)
-            .execute(plan, mode, BTreeSet::new(), pool)
+            .execute(
+                plan,
+                Arc::clone(&invocation.observed),
+                mode,
+                BTreeSet::new(),
+                pool,
+            )
             .await;
         // Preserve completed stages even when their delivered result needs a
         // physical replay. The successful compiler work already happened.
@@ -4310,7 +4510,13 @@ pub(super) async fn compile(
             ))
             .await;
         }
-        result?.0
+        let result = result?.0;
+        if result.output.status.success()
+            && let Some(dep) = &dep_info
+        {
+            dep.publish(&std::fs::read_to_string(dep.path)?)?;
+        }
+        result
     };
     report_source_reuse(&invocation);
     if let Some(artifact) = stdout_artifact {
@@ -6195,7 +6401,7 @@ void payload(void) {
         let client = test_preparation(&fixture.config)?.client;
         let resolved = Arc::new(std::sync::Mutex::new(None));
         let mut resolve = client
-            .dependency_resolver(initial, &resolved)
+            .dependency_resolver(initial, Arc::default(), &resolved)
             .context("missing runtime resolver")?;
         let (lookup, _, _) = resolve(&DependencyDemand {
             sequence: 0,
@@ -6810,7 +7016,7 @@ pub mod stable;
         let client = test_preparation(&fixture.config)?.client;
         let resolved = Arc::new(std::sync::Mutex::new(None));
         let mut resolve = client
-            .dependency_resolver(plan, &resolved)
+            .dependency_resolver(plan, Arc::default(), &resolved)
             .context("missing runtime resolver")?;
         let demand = DependencyDemand {
             sequence: 0,

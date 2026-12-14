@@ -488,6 +488,8 @@ impl NativeStore {
     /// # Errors
     /// Returns an error if the usage index is unavailable.
     pub fn checkpoint_usage(&self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        self.flush_input_demand()?;
         let _mutation = self.inner.lock_mutations()?;
         self.checkpoint_usage_locked(false)
     }
@@ -563,6 +565,8 @@ impl NativeStore {
             }
         };
         let started = Instant::now();
+        #[cfg(target_os = "linux")]
+        self.flush_input_demand()?;
         self.reconcile_allocations(4096)?;
         self.inner.checkpoint_integrity(true)?;
         #[cfg(target_os = "linux")]
@@ -861,6 +865,26 @@ impl super::Pins {
 
     pub(super) fn demand_observations(&self, id: ContentId) -> [Option<UsageRecord>; 2] {
         DemandKind::ALL.map(|kind| self.usage.get(&UsageRoot::Blob(id, kind)).copied())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn touch_input_count(
+        &mut self,
+        id: ContentId,
+        first: u64,
+        last: u64,
+        count: u32,
+        generation: u64,
+    ) {
+        self.touch_blob(id, DemandKind::Input, first, generation);
+        let record = self
+            .usage
+            .entry(UsageRoot::Blob(id, DemandKind::Input))
+            .or_default();
+        record.hits = record
+            .hits
+            .saturating_add(u64::from(count.saturating_sub(1)));
+        record.last_used_ms = last;
     }
 
     pub(super) fn touch_successful_input(&mut self, id: ContentId, observed: u64, generation: u64) {

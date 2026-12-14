@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail, ensure};
+use sccache_build::{CompilerSource, RegistryProjection};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -138,7 +139,7 @@ impl<K: Ord, V: Clone> Memo<K, V> {
 }
 
 type IndexDownload<'a> = dyn Fn(&str) -> Result<Vec<u8>> + Sync + 'a;
-type PackageProjection<'a> = dyn Fn(&RegistryRequest) -> Result<PathBuf> + Sync + 'a;
+type PackageProjection<'a> = dyn Fn(&RegistryRequest) -> Result<RegistryProjection> + Sync + 'a;
 
 struct CachedWorkspace {
     workspace: Workspace,
@@ -216,7 +217,7 @@ pub struct Sources<'a> {
     pub package_tree: Option<&'a PackageProjection<'a>>,
     registries: Registries,
     registry_requests: Memo<usize, Arc<RegistryRequest>>,
-    registry_trees: Memo<RegistryArchive, PathBuf>,
+    registry_trees: Memo<RegistryArchive, Arc<RegistryProjection>>,
     manifests: Memo<PathBuf, Arc<LocatedManifest>>,
     source_workspaces: Memo<PathBuf, Arc<CachedWorkspace>>,
     local_observations: Mutex<LocalObservations>,
@@ -436,16 +437,27 @@ impl<'a> Sources<'a> {
 
     /// # Errors
     /// Invalid source identity or checkout/workspace discovery failure.
-    pub fn source_root(&self, manifest: &Manifest, source: Option<&str>) -> Result<PathBuf> {
-        if let Some(source) = source.filter(|s| s.starts_with("git+")) {
-            self.git_checkout(source)
-        } else if source.is_none() {
-            Ok(self
-                .located_manifest(&manifest.root)?
-                .workspace_root
-                .clone())
-        } else {
-            Ok(manifest.root.clone())
+    pub fn source_root(&self, manifest: &Manifest, source: Option<&str>) -> Result<CompilerSource> {
+        match source {
+            Some(source) if source.starts_with("git+") => {
+                Ok(CompilerSource::Filesystem(self.git_checkout(source)?))
+            }
+            None => Ok(CompilerSource::Filesystem(
+                self.located_manifest(&manifest.root)?
+                    .workspace_root
+                    .clone(),
+            )),
+            Some(source) => {
+                let locked = self
+                    .locked_parent(manifest, Some(source))?
+                    .context("registry package absent from lockfile")?;
+                let projection = self.registry(locked)?;
+                ensure!(
+                    projection.root() == manifest.root,
+                    "registry manifest escapes its verified projection"
+                );
+                Ok(CompilerSource::Registry(projection))
+            }
         }
     }
 
@@ -528,7 +540,7 @@ impl<'a> Sources<'a> {
         let locked = candidate.context("missing unique dependency candidate")?;
         let root = match locked.source.as_deref() {
             Some(source) if source.starts_with("registry+") || source.starts_with("sparse+") => {
-                self.registry(locked)?
+                self.registry(locked)?.root().to_owned()
             }
             Some(source) if source.starts_with("git+") => self.git(locked)?,
             None => self.patched_path(dep, locked)?,
@@ -683,20 +695,23 @@ impl<'a> Sources<'a> {
         })
     }
 
-    pub(crate) fn registry(&self, package: &LockedPackage) -> Result<PathBuf> {
+    pub(crate) fn registry(&self, package: &LockedPackage) -> Result<Arc<RegistryProjection>> {
         let request = self.registry_request(package)?;
         self.registry_trees.get(request.archive().clone(), || {
             let tree = self
                 .package_tree
                 .context("registry resolution requires a verified package-tree provider")?;
-            let root = tree(&request)?;
+            let projection = tree(&request)?;
+            let root = projection.root();
             ensure!(
-                root.file_name()
-                    .is_some_and(|name| name == request.archive().stem())
+                projection.receipt().source.identity == request.archive().identity()
+                    && root
+                        .file_name()
+                        .is_some_and(|name| name == request.archive().stem())
                     && root.join("Cargo.toml").is_file(),
-                "verified package tree lacks its exact manifest root"
+                "verified package tree differs from the requested archive"
             );
-            Ok(root)
+            Ok(Arc::new(projection))
         })
     }
 
@@ -907,7 +922,7 @@ mod lockfile_tests {
             packages: vec![original.clone(), same_bytes_other_root.clone()],
         };
         let count = AtomicUsize::new(0);
-        let project = |request: &RegistryRequest| -> Result<PathBuf> {
+        let project = |request: &RegistryRequest| -> Result<RegistryProjection> {
             count.fetch_add(1, Ordering::Relaxed);
             let archive = request.archive();
             let path = archive
@@ -915,7 +930,7 @@ mod lockfile_tests {
                 .join(archive.stem());
             fs::create_dir_all(&path)?;
             fs::write(path.join("Cargo.toml"), "fixture")?;
-            Ok(path)
+            crate::test_support::registry_projection(&path, request)
         };
         let mut sources = Sources::new(&workspace, lock.clone(), None, root.join("scratch"));
         sources.package_tree = Some(&project);
@@ -1004,9 +1019,9 @@ mod lockfile_tests {
         let repeated = sources.manifest(&b)?;
         assert_eq!(repeated.package.version, Version::new(2, 0, 0));
         assert_eq!(repeated.package.edition, "2024");
-        assert_eq!(sources.source_root(&second.manifest, None)?, shared);
+        assert_eq!(sources.source_root(&second.manifest, None)?.path(), shared);
         let manifest = sources.manifest(&excluded)?;
-        assert_eq!(sources.source_root(&manifest, None)?, excluded);
+        assert_eq!(sources.source_root(&manifest, None)?.path(), excluded);
         Ok(())
     }
 

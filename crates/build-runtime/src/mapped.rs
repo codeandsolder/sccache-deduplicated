@@ -998,8 +998,8 @@ enum PreparedContent {
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct RetainedTreeMetadata {
     id: TreeId,
-    manifest: TreeManifest,
-    blobs: BTreeMap<ContentId, u64>,
+    manifest: Arc<TreeManifest>,
+    blobs: Arc<BTreeMap<ContentId, u64>>,
 }
 
 impl RetainedTreeMetadata {
@@ -1011,8 +1011,8 @@ impl RetainedTreeMetadata {
         let (id, blobs) = manifest.identity_and_blobs()?;
         Ok(Self {
             id,
-            manifest,
-            blobs,
+            manifest: Arc::new(manifest),
+            blobs: Arc::new(blobs),
         })
     }
 
@@ -1022,7 +1022,7 @@ impl RetainedTreeMetadata {
     }
 
     #[must_use = "the manifest describes the indexed generation"]
-    pub const fn manifest(&self) -> &TreeManifest {
+    pub fn manifest(&self) -> &TreeManifest {
         &self.manifest
     }
 
@@ -1032,8 +1032,8 @@ impl RetainedTreeMetadata {
     pub fn from_lease(lease: &crate::TreeLease) -> Self {
         Self {
             id: lease.id(),
-            manifest: lease.manifest().clone(),
-            blobs: lease.blobs().clone(),
+            manifest: lease.shared_manifest(),
+            blobs: lease.shared_blobs(),
         }
     }
 
@@ -1046,16 +1046,113 @@ impl RetainedTreeMetadata {
     /// Reuse an indexed immutable generation. The owner has already
     /// validated the tree and its blob closure. Do not hash it again.
     #[must_use = "the prepared tree retains the content provider"]
-    pub fn prepare(self, provider: &ReferenceBlobProvider) -> PreparedTree {
+    pub fn prepare(&self, provider: &ReferenceBlobProvider) -> PreparedTree {
         PreparedTree {
             id: self.id,
-            manifest: Arc::new(self.manifest),
+            manifest: Arc::clone(&self.manifest),
             content: PreparedContent::Retained {
-                blobs: Arc::new(self.blobs),
+                blobs: Arc::clone(&self.blobs),
                 provider: provider.clone(),
             },
             hardlink_sources: Arc::default(),
         }
+    }
+}
+
+/// An exact package receipt and its shared immutable tree index. Constructed
+/// once by the retaining owner and sent over authenticated local IPC.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct IndexedRegistryPackage {
+    receipt: crate::PackageReceipt,
+    stem: String,
+    tree: RetainedTreeMetadata,
+}
+
+impl IndexedRegistryPackage {
+    /// Index the archive's package root and content once, before publication.
+    ///
+    /// # Errors
+    /// Invalid package root, archive provenance or tree.
+    pub fn new(package: crate::RetainedPackage) -> Result<Self> {
+        let receipt = package.receipt;
+        let (root, _) = package
+            .manifest
+            .entries
+            .first_key_value()
+            .context("empty registry package")?;
+        let stem = std::str::from_utf8(root.as_bytes())?.to_owned();
+        let blobs = package
+            .verify_registry(receipt.source.identity, &stem)?
+            .shared_blobs();
+        Ok(Self {
+            receipt,
+            stem,
+            tree: RetainedTreeMetadata {
+                id: receipt.tree,
+                manifest: Arc::new(package.manifest),
+                blobs,
+            },
+        })
+    }
+
+    #[must_use = "identifies the retained archive"]
+    pub const fn receipt(&self) -> crate::PackageReceipt {
+        self.receipt
+    }
+
+    #[must_use = "the retained content closure"]
+    pub fn blobs(&self) -> &BTreeMap<ContentId, u64> {
+        &self.tree.blobs
+    }
+
+    fn require_stem(&self, stem: &str) -> Result<()> {
+        ensure!(self.stem == stem, "registry package stem mismatch");
+        Ok(())
+    }
+
+    /// Bind owner-indexed metadata to the caller's private source projection.
+    ///
+    /// # Errors
+    /// Incorrect package identity, root or stem.
+    pub fn project(
+        &self,
+        root: PathBuf,
+        session: crate::wire::Ticket,
+        identity: crate::PackageIdentity,
+        stem: &str,
+    ) -> Result<crate::RegistryProjection> {
+        self.receipt.source.verify(identity, None)?;
+        self.require_stem(stem)?;
+        crate::RegistryProjection::from_indexed(
+            root,
+            session,
+            self.receipt,
+            stem,
+            Arc::clone(&self.tree.manifest),
+            Arc::clone(&self.tree.blobs),
+        )
+    }
+
+    /// Prepare the already indexed package without enumerating its contents.
+    ///
+    /// # Errors
+    /// Incorrect package receipt, stem or provider session.
+    pub fn prepare(
+        &self,
+        reference: &crate::RegistrySourceRef,
+        stem: &str,
+        provider: &ReferenceBlobProvider,
+    ) -> Result<PreparedTree> {
+        ensure!(
+            reference.receipt == self.receipt,
+            "registry package receipt mismatch"
+        );
+        ensure!(
+            provider.session == Some(reference.session),
+            "registry provider belongs to another lease"
+        );
+        self.require_stem(stem)?;
+        Ok(self.tree.prepare(provider))
     }
 }
 
@@ -1266,8 +1363,8 @@ impl PreparedTree {
             );
             return Ok(RetainedTreeMetadata {
                 id,
-                manifest,
-                blobs,
+                manifest: Arc::new(manifest),
+                blobs: Arc::new(blobs),
             }
             .prepare(provider));
         }
@@ -1853,6 +1950,126 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercise one complete retained package projection and content lifecycle"
+    )]
+    fn registry_snapshot_prepares_from_lease_without_touching_projection() -> Result<()> {
+        use crate::{
+            PackageCompression, PackageIdentity, PackageReceipt, PackageSource, RegistryProjection,
+            RetainedPackage, TreeLayer, TreeLayerKind, TreeRecipe, wire::Ticket,
+        };
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().join("package-1.0.0");
+        let stem = TreePath::new(b"package-1.0.0".to_vec())?;
+        let data = b"[package]";
+        let blob = BlobRef {
+            id: ContentId::of(data),
+            size: data.len() as u64,
+        };
+        let metadata = TreeMetadata::compiler_file(0o644);
+        let manifest = TreeManifest {
+            root: TreeMetadata::COMPILER_DIRECTORY,
+            entries: BTreeMap::from([
+                (
+                    stem.clone(),
+                    TreeEntry::Directory(TreeMetadata::COMPILER_DIRECTORY),
+                ),
+                (
+                    stem.join(b"Cargo.toml")?,
+                    TreeEntry::File { blob, metadata },
+                ),
+            ]),
+        };
+        let identity = PackageIdentity {
+            sha256: [7; 32],
+            compression: PackageCompression::Gzip,
+        };
+        let receipt = PackageReceipt {
+            source: PackageSource { identity, size: 19 },
+            tree: manifest.id()?,
+        };
+        let package = RetainedPackage { receipt, manifest };
+        let session = Ticket([3; 32]);
+        let wrong_identity = PackageIdentity {
+            sha256: [8; 32],
+            ..identity
+        };
+        assert!(
+            RegistryProjection::new(
+                root.clone(),
+                session,
+                package.clone(),
+                wrong_identity,
+                "package-1.0.0"
+            )
+            .is_err()
+        );
+        let mut corrupt = package.clone();
+        corrupt.receipt.tree = TreeId([0; 32]);
+        assert!(
+            RegistryProjection::new(root.clone(), session, corrupt, identity, "package-1.0.0")
+                .is_err()
+        );
+        let indexed = IndexedRegistryPackage::new(package)?;
+        let projection = indexed.project(root.clone(), session, identity, "package-1.0.0")?;
+        assert!(!root.exists());
+        let reference = crate::RegistrySourceRef { session, receipt };
+        let provider = ReferenceBlobProvider::retained(session, |_| {
+            anyhow::bail!("preparation must not read bytes")
+        });
+        let other =
+            ReferenceBlobProvider::retained(Ticket([4; 32]), |_| anyhow::bail!("wrong lease"));
+        assert!(
+            indexed
+                .prepare(&reference, "package-1.0.0", &other)
+                .is_err()
+        );
+        assert!(
+            indexed
+                .prepare(&reference, "wrong-1.0.0", &provider)
+                .is_err()
+        );
+        let tree = indexed.prepare(&reference, "package-1.0.0", &provider)?;
+        let repeated = indexed.prepare(&reference, "package-1.0.0", &provider)?;
+        assert_eq!(tree.id(), receipt.tree);
+        assert!(std::ptr::eq(tree.manifest(), projection.manifest()));
+        assert!(std::ptr::eq(tree.manifest(), repeated.manifest()));
+        let bytes = sccache_binary_codec::encoding().encode(&indexed)?;
+        let decoded: IndexedRegistryPackage = sccache_binary_codec::encoding().decode(&bytes)?;
+        let namespace_tree = decoded.prepare(&reference, "package-1.0.0", &provider)?;
+        assert_eq!(namespace_tree.id(), tree.id());
+        assert_eq!(namespace_tree.manifest(), tree.manifest());
+        assert_eq!(
+            namespace_tree.referenced_blobs().collect::<Vec<_>>(),
+            vec![blob]
+        );
+        assert_eq!(
+            tree.retained_sessions(blob).collect::<Vec<_>>(),
+            vec![session]
+        );
+        let recipe = TreeRecipe {
+            directories: TreeMetadata::COMPILER_DIRECTORY,
+            hardlinks: BTreeSet::new(),
+            layers: vec![TreeLayer {
+                tree: tree.id(),
+                kind: TreeLayerKind::Immutable,
+                source: Some(stem),
+                destination: Some(TreePath::new(b"build".to_vec())?),
+            }],
+        };
+        let composed = recipe.compose(&BTreeMap::from([(tree.id(), tree.manifest())]))?;
+        assert_eq!(
+            composed
+                .entries
+                .get(&TreePath::new(b"build/Cargo.toml".to_vec())?),
+            Some(&TreeEntry::File { blob, metadata })
+        );
+        assert_eq!(composed.entries.len(), 2);
+        Ok(())
+    }
+
+    #[test]
     fn retained_tree_metadata_preserves_exact_lazy_blob_membership() -> Result<()> {
         let metadata = TreeMetadata::compiler_file(0o644);
         let first = BlobRef {
@@ -1885,6 +2102,12 @@ mod tests {
         };
         let indexed = RetainedTreeMetadata::new(manifest)?;
         let bytes = sccache_binary_codec::encoding().encode(&indexed)?;
+        let expected = sccache_binary_codec::encoding().encode(&(
+            indexed.id(),
+            indexed.manifest(),
+            indexed.blobs.as_ref(),
+        ))?;
+        assert_eq!(bytes, expected);
         let decoded: RetainedTreeMetadata = sccache_binary_codec::encoding().decode(&bytes)?;
         let provider = ReferenceBlobProvider::new(move |blob| {
             ensure!(blob == first, "unexpected blob request");

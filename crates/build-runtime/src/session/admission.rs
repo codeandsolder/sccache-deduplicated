@@ -425,6 +425,10 @@ impl NativeSessions {
             .await
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one admission transaction owns result lookup, lease publication and compiler negotiation"
+    )]
     async fn admit_inner(
         self: &Arc<Self>,
         claim: &Claim,
@@ -448,15 +452,36 @@ impl NativeSessions {
             discovers || policy.rejected_discoveries.is_empty(),
             "resolved admission cannot exclude discovery receipts"
         );
-        let (admission, discovery_generation) = self
-            .results
-            .admit_selected(
-                trace,
-                fingerprint,
-                policy.mode,
-                discovers.then_some(&policy.rejected_discoveries),
-            )
-            .await?;
+        let (admission, discovery_generation) = if policy.lookup_only {
+            ensure!(
+                !discovers && policy.mode == crate::ActionMode::Reuse && declared.is_empty(),
+                "lookup-only admission requires a resolved reuse request without input declarations"
+            );
+            match self.results.probe_exact(key).await? {
+                crate::owner_results::ExactProbe::Available(admission) => (admission, None),
+                crate::owner_results::ExactProbe::Missing(missing) => {
+                    let owner = missing.map(|(previous, evidence)| {
+                        AdmissionOwnerEvidence::Unavailable { previous, evidence }
+                    });
+                    return Ok(AdmissionDecision {
+                        action: key,
+                        reply: NativeAdmission::LookupMiss,
+                        reason: AdmissionReason::LookupMiss,
+                        owner,
+                        negotiation_elapsed: None,
+                    });
+                }
+            }
+        } else {
+            self.results
+                .admit_selected(
+                    trace,
+                    fingerprint,
+                    policy.mode,
+                    discovers.then_some(&policy.rejected_discoveries),
+                )
+                .await?
+        };
         let (reply, reason, owner) = match admission {
             OwnerAdmission::InFlight(observation) => {
                 let reply = NativeAdmission::InFlight {

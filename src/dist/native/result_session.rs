@@ -1,8 +1,16 @@
 //! A build-scoped lease for immutable intermediate artifacts.
 use super::{NativeCacheClient, RetainedFile, renewal::Renewal};
-use crate::build_runtime::{BlobRef, ContentId, ResultManifest, wire::Ticket};
+use crate::build_runtime::{
+    BlobRef, ContentId, IndexedRegistryPackage, PackageReceipt, ResultManifest, wire::Ticket,
+};
 use anyhow::{Context, Result, ensure};
-use std::{collections::BTreeMap, sync::Mutex, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    os::fd::AsRawFd,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 pub(super) fn early_groups(
     names: BTreeMap<String, Ticket>,
@@ -36,11 +44,34 @@ pub(super) fn resolve_groups(
         .collect()
 }
 
+/// One immutable index and one encoded IPC frame, owned by the build lease.
+pub struct RetainedRegistryPackage {
+    pub index: IndexedRegistryPackage,
+    encoded: File,
+}
+
+impl RetainedRegistryPackage {
+    fn new(index: IndexedRegistryPackage) -> Result<Self> {
+        let encoded = crate::server::shared::probe_artifact::encode(&index)?;
+        Ok(Self { index, encoded })
+    }
+
+    // Reopen the sealed descriptor rather than dup it: concurrent IPC
+    // readers must have independent file offsets.
+    pub fn open_metadata(&self) -> Result<File> {
+        Ok(File::open(format!(
+            "/proc/self/fd/{}",
+            self.encoded.as_raw_fd()
+        ))?)
+    }
+}
+
 pub struct NativeResultSession {
     client: NativeCacheClient,
     group: Ticket,
     renewals: Option<Renewal>,
     blobs: Mutex<BTreeMap<ContentId, u64>>,
+    packages: Mutex<BTreeMap<PackageReceipt, Arc<RetainedRegistryPackage>>>,
 }
 
 impl NativeResultSession {
@@ -52,6 +83,7 @@ impl NativeResultSession {
             group,
             renewals: None,
             blobs: Mutex::new(BTreeMap::new()),
+            packages: Mutex::new(BTreeMap::new()),
         };
         let renewals = Renewal::start_retention(session.client.clone(), group, interval)?;
 
@@ -125,7 +157,7 @@ impl NativeResultSession {
         upstream: String,
         path: String,
         offline: bool,
-    ) -> Result<Option<crate::build_runtime::RetainedPackage>> {
+    ) -> Result<Option<Arc<RetainedRegistryPackage>>> {
         self.check()?;
         let locator = super::PackageLocator {
             identity,
@@ -150,11 +182,44 @@ impl NativeResultSession {
                 .retain_package(self.group, &package)
                 .map_err(|error| self.client.recover_error(error))?
             {
-                self.record_blobs(package.manifest.blobs()?)?;
+                let receipt = package.receipt;
+                let retained = self
+                    .packages
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("intermediate package map poisoned"))?
+                    .get(&receipt)
+                    .cloned();
+                if let Some(retained) = retained {
+                    return Ok(Some(retained));
+                }
+                let index = IndexedRegistryPackage::new(package)?;
+                self.record_blobs(index.blobs().clone())?;
+                let package = Arc::new(RetainedRegistryPackage::new(index)?);
+                let mut retained = self
+                    .packages
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("intermediate package map poisoned"))?;
+                let package = Arc::clone(retained.entry(receipt).or_insert(package));
+                drop(retained);
                 return Ok(Some(package));
             }
         }
         anyhow::bail!("package owner disappeared before build retention")
+    }
+
+    /// Return only a package receipt acquired by this live retention group.
+    /// No registry request or new scheduler acquisition is needed.
+    pub fn retained_package(
+        &self,
+        receipt: PackageReceipt,
+    ) -> Result<Arc<RetainedRegistryPackage>> {
+        self.check()?;
+        self.packages
+            .lock()
+            .map_err(|_| anyhow::anyhow!("intermediate package map poisoned"))?
+            .get(&receipt)
+            .cloned()
+            .context("package receipt not retained by this build")
     }
 
     /// Authorize exact originals before deriving any link-facing view.
