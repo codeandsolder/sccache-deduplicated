@@ -6,6 +6,7 @@ use std::fmt;
 /// The compiler frontend has selected its worker executable, arguments and
 /// environment. Output delivery permissions belong to the invocation, not to
 /// this command or its execution identity.
+#[derive(Clone)]
 pub struct NativeCommand {
     pub address_space: crate::build_runtime::AddressSpaceLayout,
     pub executable: String,

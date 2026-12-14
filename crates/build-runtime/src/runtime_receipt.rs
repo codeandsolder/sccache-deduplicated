@@ -165,10 +165,6 @@ pub struct RuntimeReceipt {
     /// replay actual operations, but these are not caller input candidates.
     /// The origin must authorize every mount from the execution spec.
     pub private_mounts: std::collections::BTreeMap<crate::BuildPath, crate::TreeManifest>,
-    /// Proof accompanying a restored incremental work-product session.
-    /// This is not authorization: the origin compares it against the
-    /// current execution's external dependency evidence.
-    pub incremental_guard: Option<crate::ContentId>,
     pub observations: Vec<RuntimeObservation>,
 }
 
@@ -187,14 +183,6 @@ impl RuntimeReceipt {
     }
 
     fn validate_private_mounts(&self) -> Result<()> {
-        ensure!(
-            self.incremental_guard.is_none()
-                || self
-                    .private_mounts
-                    .keys()
-                    .any(|path| path.as_bytes() == crate::RUST_INCREMENTAL_DIRECTORY.as_bytes()),
-            "incremental guard without a private incremental mount"
-        );
         for (path, manifest) in &self.private_mounts {
             ensure!(
                 path.as_bytes() != b"/"

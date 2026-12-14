@@ -19,9 +19,8 @@ Admitted tree ownership is established by the fixed sandbox UID/GID; modes, link
 Stock rustc owns incremental dependency invalidation. An exact result is
 keyed by current compilation inputs, independently of the retained native
 incremental session. Compatible sessions survive ordinary source and extern
-revision changes. Runtime-discovered inputs outside the compiler declaration
-remain a separate invalidation boundary, and historical runtime observations
-are used only to account for inputs omitted from a warm execution.
+revision changes. The declared input tree and selected toolchain determine action identity before
+execution. A warm incremental session is not an alternate source of dependencies.
 
 ## Content identity and lookup contract
 
@@ -2298,12 +2297,14 @@ request through their credential-isolated executor: the requester owns input
 capture and output/receipt delivery, and only the daemon's private broker
 holds scheduler credentials. The public socket does not expose the privileged
 native transfer or observation RPCs. This is an exact action, not a
-compiler-semantic fingerprint or an automatic shell cache. For example:
+compiler-semantic fingerprint or an automatic shell cache. The execution
+platform is selected by the authenticated daemon session, not by the action
+manifest. An admitted environment uses its actual immutable CAS components.
+For example:
 
 ```json
 {
   "reproducible": true,
-  "platform_contract": "your-configured-native-platform",
   "executable": "/usr/bin/sh",
   "arguments": ["/src/generate.sh"],
   "cwd": "/src",
@@ -2472,7 +2473,10 @@ Launcher-injected account files, site wrappers and project bind directories
 remain ordinary runtime inputs.
 
 A declared native action can specify `"environment_root": "/path/to/managed-mount"`
-to use this tree as its read-only sandbox root layer. Its usual project
+to use this tree as its read-only sandbox base. Independent environment
+components are mounted directly from their admitted CAS tree IDs; only
+components intersecting dynamic mount or writable coordinates are composed
+into the root. Its usual project
 mounts, explicit output and scratch directories, and stdin remain separate
 action inputs. The base selection path is not a cache input: the actual
 immutable tree is. The caller does not capture or hash its installed files.

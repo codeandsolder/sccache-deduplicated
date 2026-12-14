@@ -585,15 +585,6 @@ pub trait Compilation: Send {
         path_transformer: &mut dist::PathTransformer,
     ) -> Result<crate::compiler::NativeCommand>;
 
-    /// Recover from an actual artifact or execution-coordinate relocation
-    /// failure. A speculative argument substitution supplies the original key
-    /// and may also retry on compiler failure. Diagnostic streams never
-    /// require replay.
-    #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    fn native_exact_replay(&self) -> Option<(Box<dyn Compilation>, Option<ContentId>)> {
-        None
-    }
-
     /// Rebind a location-independent, compiler-produced probe diagnostic
     /// to the current source operand. This is a delivery-only coordinate.
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -617,16 +608,6 @@ pub trait Compilation: Send {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_scratch_directories(&self) -> Vec<PathBuf> {
         Vec::new()
-    }
-
-    /// Artifacts delivered by the origin before worker execution, not
-    /// part of the worker input namespace or output collection.
-    #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    fn native_caller_outputs(&self) -> Vec<PathBuf> {
-        self.outputs()
-            .filter(|output| output.key == "d")
-            .map(|output| output.path)
-            .collect()
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -2935,24 +2916,20 @@ LLVM version: 6.0",
             Installations::fixture_with_compilers(mount, BTreeSet::new(), descriptors)?,
         ));
         let (transport, broker) = test_transport(ContentId::of(b"compiler-role-table"), probes)?;
-        let environment =
-            crate::server::shared::installations::prepared_installation(&mounted, |descriptor| {
-                transport.installation(descriptor)
-            })?;
-        let tool = TreePath::new(b"bin/gcc".to_vec())?;
-        let crate::build_runtime::TreeEntry::File { blob, .. } =
-            environment.manifest().entries[&tool]
-        else {
-            anyhow::bail!("managed environment lacks compiler");
-        };
-        assert_eq!(blob.id, ContentId::of(b"gcc"));
-        assert!(environment.open_blob(blob.id).is_ok());
-        drop(environment);
         let environment = crate::server::shared::installations::ManagedEnvironment::select(
             &mounted,
             |descriptor| transport.installation(descriptor),
         )?
         .context("missing environment")?;
+        let layout = environment.layout()?;
+        let tool = TreePath::new(b"bin/gcc".to_vec())?;
+        let crate::build_runtime::TreeEntry::File { blob, .. } =
+            layout.residual().manifest().entries[&tool]
+        else {
+            anyhow::bail!("managed environment lacks compiler");
+        };
+        assert_eq!(blob.id, ContentId::of(b"gcc"));
+        assert!(layout.residual().open_blob(blob.id).is_ok());
         let metadata_only = crate::server::shared::installations::ManagedEnvironment::select(
             &mounted,
             |descriptor| {
@@ -2980,6 +2957,7 @@ LLVM version: 6.0",
         assert!(matches!(alias.driver, D::Gcc { cxx: true, .. }));
         assert_eq!(alias.digest, ContentId::of(b"gcc"));
         assert!(environment.file(Path::new("/bin/missing"))?.is_none());
+        drop(layout);
         drop(environment);
         let discovery = CompilerDiscovery {
             native_digests: Some(Arc::default()),

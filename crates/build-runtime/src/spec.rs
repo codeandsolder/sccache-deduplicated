@@ -367,7 +367,6 @@ impl ExecutionSpec {
         crate::wire::DependencyLimits::new(
             self.late_link.as_ref(),
             self.runtime_dependencies,
-            self.rust_incremental_enabled(),
             self.early_outputs.len(),
         )
     }
@@ -619,9 +618,8 @@ impl ExecutionSpec {
     pub fn with_link_outputs(&self, outputs: &crate::wire::LinkOutputs) -> Result<Self> {
         crate::wire::validate_link_outputs(outputs)?;
         ensure!(
-            outputs.is_empty()
-                || (self.late_link.is_some() && self.runtime_dependencies.observes()),
-            "dynamic linker outputs require observed execution"
+            outputs.is_empty() || self.late_link.is_some(),
+            "dynamic linker outputs require a linker continuation"
         );
         let mut spec = self.clone();
         for (name, output) in outputs {
@@ -982,8 +980,6 @@ mod tests {
             relay_arguments: vec![b"relay".to_vec()],
             max_requests: 4,
         });
-        initial.runtime_dependencies =
-            crate::wire::RuntimeDependencies::Observe { max_attempts: 4 };
         let path = BuildPath::new(b"/reports/program.map".to_vec())?;
         let name = crate::wire::link_output_name(&path);
         let mut companions = BTreeMap::from([(
@@ -1153,25 +1149,16 @@ mod tests {
     }
 
     #[test]
-    fn incremental_sessions_require_the_same_dependency_contract() -> Result<()> {
-        use crate::wire::RuntimeDependencies;
+    fn incremental_sessions_require_declared_inputs() -> Result<()> {
         let mut action = spec()?;
         action.command.executable = BuildPath::new(b"/bin/rustc".to_vec())?;
         action
             .command
             .arguments
             .insert(0, crate::RUST_INCREMENTAL_ARGUMENT.as_bytes().to_vec());
-        let ordinary = action
-            .rust_incremental_identity()?
-            .context("static session")?;
-        action.runtime_dependencies = RuntimeDependencies::Observe { max_attempts: 2 };
-        let observed = action
-            .rust_incremental_identity()?
-            .context("observed session")?;
-        assert_eq!(ordinary.family(), observed.family());
-        assert_ne!(ordinary, observed);
-        action.resolve_dependencies(Some(ContentId::of(b"verified closure")))?;
-        assert_eq!(action.rust_incremental_identity()?, Some(observed));
+        assert!(action.rust_incremental_identity()?.is_some());
+        action.runtime_dependencies = crate::wire::RuntimeDependencies::Observe { max_attempts: 2 };
+        assert!(action.rust_incremental_identity().is_err());
         Ok(())
     }
 

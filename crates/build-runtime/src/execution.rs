@@ -6,7 +6,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
-    fs::{self, File},
+    fs::File,
     io::{Read, Seek, SeekFrom},
     os::{
         fd::AsRawFd,
@@ -107,33 +107,6 @@ impl CapturedExecution {
             .is_some_and(|workspace| workspace.seeded)
     }
 
-    /// Attach the complete approved dependency discovery to the retained work products.
-    /// A warm attempt may carry forward its revalidated cold proof only after approval.
-    ///
-    /// # Errors
-    /// The observed compiler did not supply the approved discovery.
-    pub fn qualify_incremental(
-        &mut self,
-        discovery: &crate::wire::DependencyDiscovery,
-    ) -> Result<()> {
-        let Some(workspace) = &mut self.incremental else {
-            return Ok(());
-        };
-        let Some(guard) = workspace.guard else {
-            return Ok(());
-        };
-        let crate::wire::DependencyDiscovery::Runtime(replay) = discovery else {
-            anyhow::bail!("missing runtime discovery for incremental work products");
-        };
-        let proof = crate::wire::IncrementalProof {
-            guard,
-            replay: (**replay).clone(),
-        };
-        proof.validate()?;
-        workspace.proof = Some(proof);
-        Ok(())
-    }
-
     /// Retain the successful compiler's advisory session in the ordinary CAS.
     /// Call after committing the exact result; this is never part of its identity.
     ///
@@ -160,19 +133,6 @@ impl CapturedExecution {
                 last_space: None,
                 progress: &mut progress,
             };
-            ensure!(
-                workspace.guard == workspace.proof.as_ref().map(|proof| proof.guard),
-                "incremental retention lacks its approved dependency proof"
-            );
-            if let Some(proof) = workspace.proof {
-                // The proof belongs to the CAS session, never to rustc.
-                let path = workspace.tree.root().join(INCREMENTAL_PROOF_FILE);
-                let mut file = fs::OpenOptions::new()
-                    .create_new(true)
-                    .write(true)
-                    .open(path)?;
-                sccache_binary_codec::encoding().encode_into(&mut file, &proof)?;
-            }
             let lease =
                 store.capture_tree_checked(workspace.tree.root(), &mut || control.check())?;
             // The capture checked its deadline immediately before publishing.
@@ -523,78 +483,6 @@ impl GeneratedBaseline {
     }
 }
 
-// The proof travels with the CAS tree, including cross-worker seed
-// replication. It is never mounted into rustc's private directory.
-const INCREMENTAL_PROOF_FILE: &str = ".sccache-runtime-proof-v3";
-
-/// Exact pinned CAS session offered for origin preflight. The origin may
-/// authorize this proof, not another head published while it was resolving.
-pub struct ObservedIncrementalSeed {
-    lease: TreeLease,
-    identity: crate::incremental::IncrementalIdentity,
-    proof: crate::wire::IncrementalProof,
-}
-
-impl ObservedIncrementalSeed {
-    /// Acquire a candidate without restoring or executing any work product.
-    ///
-    /// # Errors
-    /// Invalid retained proof or failure to acquire its exact CAS lease.
-    pub fn select(
-        spec: &ExecutionSpec,
-        store: &NativeStore,
-        metadata_limit: u64,
-    ) -> Result<Option<Self>> {
-        ensure!(
-            spec.runtime_dependencies.observes(),
-            "observed seed requires runtime discovery"
-        );
-        let Some(identity) = spec.rust_incremental_identity()? else {
-            return Ok(None);
-        };
-        let Some(lease) = store.incremental_seed(identity)? else {
-            return Ok(None);
-        };
-        let Some(entry) = lease
-            .manifest()
-            .entries
-            .get(INCREMENTAL_PROOF_FILE.as_bytes())
-        else {
-            return Ok(None);
-        };
-        let TreeEntry::File { blob, .. } = entry else {
-            anyhow::bail!("invalid retained incremental proof");
-        };
-        ensure!(
-            blob.size <= metadata_limit,
-            "retained incremental proof exceeds metadata limit"
-        );
-        let mut bytes = Vec::new();
-        lease
-            .open_blob(blob.id)?
-            .take(blob.size.saturating_add(1))
-            .read_to_end(&mut bytes)?;
-        blob.verify(BlobRef {
-            id: ContentId::of(&bytes),
-            size: u64::try_from(bytes.len())?,
-        })?;
-        let proof: crate::wire::IncrementalProof =
-            sccache_binary_codec::decode(&bytes, metadata_limit)?;
-        proof.validate()?;
-        Ok(Some(Self {
-            lease,
-            identity,
-            proof,
-        }))
-    }
-
-    /// The prior approved closure which must be revalidated by the origin.
-    #[must_use = "the proof must be revalidated by the origin"]
-    pub const fn proof(&self) -> &crate::wire::IncrementalProof {
-        &self.proof
-    }
-}
-
 struct IncrementalWorkspace {
     tree: crate::MaterializedTree,
     #[cfg(all(
@@ -607,39 +495,14 @@ struct IncrementalWorkspace {
     identity: crate::incremental::IncrementalIdentity,
     generation: u64,
     seeded: bool,
-    guard: Option<ContentId>,
-    proof: Option<crate::wire::IncrementalProof>,
 }
 
 impl IncrementalWorkspace {
-    fn local_seed(
-        spec: &ExecutionSpec,
-        store: &NativeStore,
-        identity: crate::incremental::IncrementalIdentity,
-    ) -> Option<TreeLease> {
-        if spec.runtime_dependencies.observes() {
-            return None;
-        }
-        match store.incremental_seed(identity) {
-            Ok(seed) => seed.filter(|seed| {
-                !seed
-                    .manifest()
-                    .entries
-                    .contains_key(INCREMENTAL_PROOF_FILE.as_bytes())
-            }),
-            Err(error) => {
-                log::warn!("incremental candidate lookup failed: {error:#}");
-                None
-            }
-        }
-    }
-
     fn prepare(
         spec: &ExecutionSpec,
         store: &NativeStore,
         scratch: &Path,
         root: &TreeLease,
-        approved_seed: Option<&ObservedIncrementalSeed>,
         check: &mut Checkpoint<'_>,
     ) -> Result<Option<Self>> {
         let Some(identity) = spec.rust_incremental_identity()? else {
@@ -656,15 +519,12 @@ impl IncrementalWorkspace {
         let directory = tempfile::Builder::new()
             .prefix("build-mutable-rust-incremental-")
             .tempdir_in(scratch)?;
-        let local_seed = Self::local_seed(spec, store, identity);
-        let (seed, guard) = if let Some(candidate) = approved_seed {
-            ensure!(
-                spec.runtime_dependencies.observes() && candidate.identity == identity,
-                "approved incremental seed belongs to another compiler session"
-            );
-            (Some(&candidate.lease), Some(candidate.proof.guard))
-        } else {
-            (local_seed.as_ref(), None)
+        let seed = match store.incremental_seed(identity) {
+            Ok(seed) => seed,
+            Err(error) => {
+                log::warn!("incremental candidate lookup failed: {error:#}");
+                None
+            }
         };
         let restored = seed
             .as_ref()
@@ -694,7 +554,7 @@ impl IncrementalWorkspace {
             target_env = "gnu",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        let mut initial_manifest = if seeded {
+        let initial_manifest = if seeded {
             seed.as_ref()
                 .context("missing restored incremental seed")?
                 .manifest()
@@ -706,17 +566,6 @@ impl IncrementalWorkspace {
             }
         };
         tree.mark_writable(Path::new(""));
-        if seeded && guard.is_some() {
-            fs::remove_file(tree.root().join(INCREMENTAL_PROOF_FILE))?;
-            #[cfg(all(
-                feature = "normalized-discovery",
-                target_env = "gnu",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
-            initial_manifest
-                .entries
-                .remove(INCREMENTAL_PROOF_FILE.as_bytes());
-        }
         Ok(Some(Self {
             tree,
             #[cfg(all(
@@ -729,8 +578,6 @@ impl IncrementalWorkspace {
             identity,
             generation,
             seeded,
-            guard: if seeded { guard } else { None },
-            proof: None,
         }))
     }
 }
@@ -740,6 +587,7 @@ struct PreparedBuild {
     plan: SandboxPlan,
     stdin: Stdio,
     outputs: BTreeMap<String, OutputLocation>,
+    late_outputs: std::cell::RefCell<(crate::wire::LinkOutputs, BTreeMap<String, OutputLocation>)>,
     views: BTreeMap<BuildPath, MountedTree>,
     root: Arc<TreeLease>,
     writable: BTreeSet<BuildPath>,
@@ -1079,7 +927,6 @@ impl PreparedBuild {
         store: &NativeStore,
         scratch: &Path,
         inputs: &[Arc<TreeLease>],
-        approved_seed: Option<&ObservedIncrementalSeed>,
         check: &mut Checkpoint<'_>,
     ) -> Result<Self> {
         check()?;
@@ -1112,8 +959,7 @@ impl PreparedBuild {
         ]) {
             require_directory(&root, host_path(&path[1..]))?;
         }
-        let incremental =
-            IncrementalWorkspace::prepare(spec, store, scratch, &root, approved_seed, check)?;
+        let incremental = IncrementalWorkspace::prepare(spec, store, scratch, &root, check)?;
         // The relay is a worker-side implementation detail. Derive the
         // incremental family from the original logical command, then lower
         // the actual relay argv using the same response-file machinery.
@@ -1159,6 +1005,7 @@ impl PreparedBuild {
             plan,
             stdin,
             outputs,
+            late_outputs: std::cell::RefCell::new((BTreeMap::new(), BTreeMap::new())),
             views,
             root,
             writable,
@@ -1576,6 +1423,56 @@ impl LinkExecution<'_> {
         Ok(snapshots)
     }
 
+    /// Admit linker sidecars into existing writable mounts before the
+    /// linker executes. Capture them with the same compiler invocation.
+    /// # Errors
+    /// Invalid or conflicting output declaration, or missing writable parent.
+    pub fn declare_outputs(
+        &self,
+        outputs: &crate::wire::LinkOutputs,
+        check: &mut Checkpoint<'_>,
+    ) -> Result<()> {
+        crate::wire::validate_link_outputs(outputs)?;
+        let mut late = self.build.late_outputs.borrow_mut();
+        for (name, output) in outputs {
+            if let Some(previous) = late.0.get_mut(name) {
+                ensure!(
+                    previous.path == output.path && previous.kind == output.kind,
+                    "linker output changed during execution"
+                );
+                previous.required |= output.required;
+                continue;
+            }
+            ensure!(
+                !self.build.outputs.contains_key(name),
+                "linker output replaces compiler output"
+            );
+            check()?;
+            let parent = self
+                .build
+                .writable
+                .iter()
+                .filter(|path| output.path.within(path.as_bytes()))
+                .max_by_key(|path| path.as_bytes().len())
+                .context("linker output has no declared writable parent")?;
+            let (point, view) = backing(&self.build.views, parent)?;
+            let mut location = OutputLocation {
+                directory: File::open(view.writable_path(relative(parent, point)?)?)?,
+                relative: relative(&output.path, parent)?.to_owned(),
+                baseline: None,
+                previous_file: None,
+            };
+            let caller_input = view
+                .manifest()
+                .entries
+                .contains_key(relative(&output.path, point)?.as_os_str().as_bytes());
+            location.observe_file(output.kind, caller_input)?;
+            late.0.insert(name.clone(), output.clone());
+            late.1.insert(name.clone(), location);
+        }
+        Ok(())
+    }
+
     /// Run a resolved linker in the original prepared namespace. The
     /// caller must have verified the complete immutable input closure.
     ///
@@ -1881,11 +1778,7 @@ enum ExecutionMode<'a, 'b> {
     target_env = "gnu",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-pub type RuntimeApproval<'a> = dyn FnMut(
-        ExitStatus,
-        crate::runtime_receipt::RuntimeReceipt,
-        &mut Checkpoint<'_>,
-    ) -> Result<Option<ContentId>>
+pub type RuntimeApproval<'a> = dyn FnMut(ExitStatus, crate::runtime_receipt::RuntimeReceipt, &mut Checkpoint<'_>) -> Result<bool>
     + 'a;
 
 /// Origin approval for one exact early artifact and its completed observation prefix.
@@ -1910,7 +1803,6 @@ pub type RuntimeEarlyApproval<'a> = dyn FnMut(
 ))]
 pub struct ObservationAttempt<'a, 'b> {
     pub metadata_limit: u64,
-    pub incremental_seed: Option<&'a ObservedIncrementalSeed>,
     pub linker: Option<&'a mut LiveLinker<'b>>,
     pub approve: &'a mut RuntimeApproval<'a>,
     pub early: Option<EarlyArtifactObserver<'a>>,
@@ -1998,7 +1890,6 @@ fn observe_with_early(
     command: std::process::Command,
     stderr: &File,
     session: &crate::discovery::runtime::ObservationSession,
-    guard: Option<ContentId>,
     early: Option<(
         &mut EarlyCapture<'_, '_>,
         Option<&mut RuntimeEarlyApproval<'_>>,
@@ -2017,10 +1908,9 @@ fn observe_with_early(
                 let Some(approve) = approve else {
                     return Ok(true);
                 };
-                let Some(mut receipt) = session.prefix()? else {
+                let Some(receipt) = session.prefix()? else {
                     return Ok(false);
                 };
-                receipt.incremental_guard = guard;
                 approve(artifact, receipt, check)
             })?;
         }
@@ -2101,7 +1991,7 @@ fn run_traced_process(
     (policy, deadline): (&ExecutionPolicy, Instant),
     session: &crate::discovery::runtime::ObservationSession,
     linker: Option<&mut LiveLinker<'_>>,
-    (guard, early): (Option<ContentId>, TracedEarly<'_, '_, '_, '_>),
+    early: TracedEarly<'_, '_, '_, '_>,
     check: &mut Checkpoint<'_>,
 ) -> Result<ProcessResult> {
     if let Some(linker) = linker {
@@ -2126,28 +2016,27 @@ fn run_traced_process(
         let mut resolve = |request: &LinkRequest, check: &mut Checkpoint<'_>| {
             (linker.resolve)(request, &context, check)
         };
-        let status =
-            observe_with_early(command, &files.stderr, session, guard, early, &mut || {
-                check()?;
-                drain_link_requests(&mut relay, check, &mut resolve, &mut |pending, result| {
-                    let permit = session.path_permit()?;
-                    pending.reply(result, &mut |index, name| {
-                        let suffix = format!("/invocation-{index}/{name}");
-                        session.created_node(
-                            &BuildPath::new([control.as_bytes(), suffix.as_bytes()].concat())?,
-                            libc::S_IFREG,
-                        )
-                    })?;
-                    drop(permit);
-                    Ok(())
-                })
-            })?;
+        let status = observe_with_early(command, &files.stderr, session, early, &mut || {
+            check()?;
+            drain_link_requests(&mut relay, check, &mut resolve, &mut |pending, result| {
+                let permit = session.path_permit()?;
+                pending.reply(result, &mut |index, name| {
+                    let suffix = format!("/invocation-{index}/{name}");
+                    session.created_node(
+                        &BuildPath::new([control.as_bytes(), suffix.as_bytes()].concat())?,
+                        libc::S_IFREG,
+                    )
+                })?;
+                drop(permit);
+                Ok(())
+            })
+        })?;
         context.late.into_inner().finish(check)?;
         files.finish(status, check)
     } else {
         let ChildLaunch { command, files } =
             ChildLaunch::new(&build.plan, stdin, &build.invocation, policy, check, true)?;
-        let status = observe_with_early(command, &files.stderr, session, guard, early, check)?;
+        let status = observe_with_early(command, &files.stderr, session, early, check)?;
         files.finish(status, check)
     }
 }
@@ -2174,7 +2063,7 @@ fn run_static_traced(
         limits,
         &session,
         linker,
-        (None, early.map(|capture| (capture, None))),
+        early.map(|capture| (capture, None)),
         check,
     )
 }
@@ -2192,12 +2081,8 @@ fn run_observed_attempt(
     attempt: ObservationAttempt<'_, '_>,
     early: Option<&mut EarlyCapture<'_, '_>>,
     check: &mut Checkpoint<'_>,
-) -> Result<Option<(ProcessResult, ContentId)>> {
+) -> Result<Option<ProcessResult>> {
     let session = prepare_observation(build, Some(attempt.metadata_limit))?;
-    let guard = build
-        .incremental
-        .as_ref()
-        .and_then(|workspace| workspace.guard);
     let result = run_traced_process(
         build,
         store,
@@ -2205,13 +2090,12 @@ fn run_observed_attempt(
         (policy, deadline),
         &session,
         attempt.linker,
-        (guard, early.map(|capture| (capture, attempt.approve_early))),
+        early.map(|capture| (capture, attempt.approve_early)),
         check,
     )?;
     log::debug!(target: "native_runtime_observation", "observed compiler process completed");
-    let mut receipt = session.finish()?;
-    receipt.incremental_guard = guard;
-    Ok((attempt.approve)(result.status, receipt, check)?.map(|guard| (result, guard)))
+    let receipt = session.finish()?;
+    Ok((attempt.approve)(result.status, receipt, check)?.then_some(result))
 }
 
 #[expect(
@@ -2286,23 +2170,7 @@ fn execute_inner(
     };
     let mut check = || control.check();
     check()?;
-    let approved_seed = match &mode {
-        #[cfg(all(
-            feature = "normalized-discovery",
-            target_env = "gnu",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
-        ExecutionMode::Observed(attempt) => attempt.incremental_seed,
-        _ => None,
-    };
-    let mut build = PreparedBuild::prepare(
-        spec,
-        store,
-        &policy.scratch,
-        inputs,
-        approved_seed,
-        &mut check,
-    )?;
+    let mut build = PreparedBuild::prepare(spec, store, &policy.scratch, inputs, &mut check)?;
     check()?;
     let mut early = early
         .filter(|observer| !observer.outputs.is_empty())
@@ -2385,7 +2253,7 @@ fn execute_inner(
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         ExecutionMode::Observed(attempt) => {
-            let Some((result, guard)) = run_observed_attempt(
+            let Some(result) = run_observed_attempt(
                 &build,
                 store,
                 stdin,
@@ -2397,9 +2265,6 @@ fn execute_inner(
             else {
                 return Ok(None);
             };
-            if let Some(workspace) = &mut build.incremental {
-                workspace.guard = Some(guard);
-            }
             result
         }
     };
@@ -2414,10 +2279,16 @@ fn execute_inner(
         remaining: policy.max_result_bytes,
         scratch: policy.scratch.clone(),
     };
+    let (late_outputs, locations) = std::mem::take(build.late_outputs.get_mut());
+    let completed_spec = if late_outputs.is_empty() {
+        std::borrow::Cow::Borrowed(spec)
+    } else {
+        std::borrow::Cow::Owned(spec.with_link_outputs(&late_outputs)?)
+    };
     let mut result = capture_process_result(
         process_result,
-        spec,
-        &build.outputs,
+        &completed_spec,
+        (&build.outputs, &locations),
         capture,
         early,
         &mut check,
@@ -2454,7 +2325,10 @@ fn record_timings(
 fn capture_process_result(
     process: ProcessResult,
     spec: &ExecutionSpec,
-    locations: &BTreeMap<String, OutputLocation>,
+    locations: (
+        &BTreeMap<String, OutputLocation>,
+        &BTreeMap<String, OutputLocation>,
+    ),
     mut capture: Capture,
     early: Option<EarlyCapture<'_, '_>>,
     check: &mut Checkpoint<'_>,
@@ -2703,7 +2577,10 @@ impl Capture {
 
     fn remaining_outputs(
         &mut self,
-        locations: &BTreeMap<String, OutputLocation>,
+        (locations, late_locations): (
+            &BTreeMap<String, OutputLocation>,
+            &BTreeMap<String, OutputLocation>,
+        ),
         spec: &ExecutionSpec,
         mut outputs: BTreeMap<String, Artifact>,
         check: &mut Checkpoint<'_>,
@@ -2726,6 +2603,7 @@ impl Capture {
             }
             let location = locations
                 .get(name)
+                .or_else(|| late_locations.get(name))
                 .context("declared output location missing")?;
             let file = location
                 .open(output.kind, output.required)

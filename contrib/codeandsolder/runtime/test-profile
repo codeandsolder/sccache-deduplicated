@@ -49,6 +49,16 @@ reject() {
     "$@" > "$root/rejection" 2>&1 || status=$?
     [[ $status == "$expected" ]] || { cat "$root/rejection" >&2; printf 'Expected %s, got %s\n' "$expected" "$status" >&2; exit 1; }
 }
+# Dispatch both roots with exact argument boundaries in the existing helper.
+cat > "$root/bin/native-root-resolver" <<'MOCK'
+#!/usr/bin/env bash
+[[ $1 == --native-repository-roots && $# == 3 ]] || exit 99
+printf '%s\0' "$2" "$3"
+MOCK
+chmod +x "$root/bin/native-root-resolver"
+"$profile" roots "$root/bin/native-root-resolver" "$root/working dir" "$root/project dir" > "$root/roots"
+mapfile -d '' -t roots < "$root/roots"
+[[ ${#roots[@]} == 2 && ${roots[0]} == "$root/working dir" && ${roots[1]} == "$root/project dir" ]]
 # A single inspection binds all fields to the selected immutable image.
 : > "$root/inspect-calls"
 [[ $("$profile" verify "$image" "$root/empty") == "$image|$key" ]]
