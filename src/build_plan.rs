@@ -578,22 +578,19 @@ mod tests {
         let started = Mutex::new(0);
         let all_started = Condvar::new();
         dispatch(graph, session.build_dispatch_capacity(), |_, _| {
-            let mut count = started
-                .lock()
-                .map_err(|_| anyhow::anyhow!("start counter poisoned"))?;
-            *count += 1;
-            if *count == READY {
-                drop(count);
+            let ready = {
+                let mut count = started
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("start counter poisoned"))?;
+                *count += 1;
                 all_started.notify_all();
-                return Ok(());
-            }
-            let (remaining, _) = all_started
-                .wait_timeout_while(count, std::time::Duration::from_secs(10), |count| {
-                    *count < READY
-                })
-                .map_err(|_| anyhow::anyhow!("start counter poisoned"))?;
-            let ready = *remaining == READY;
-            drop(remaining);
+                let (count, _) = all_started
+                    .wait_timeout_while(count, std::time::Duration::from_secs(10), |count| {
+                        *count < READY
+                    })
+                    .map_err(|_| anyhow::anyhow!("start counter poisoned"))?;
+                *count == READY
+            };
             ensure!(ready, "ready work was throttled");
             Ok(())
         })
