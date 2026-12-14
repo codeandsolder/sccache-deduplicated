@@ -3896,7 +3896,7 @@ where
             let unstable_options = effective_arguments.iter().any(|arg| {
                 matches!(arg.get_data(), Some(Unstable(ArgAssignment { key: opt, .. })) if opt == "unstable-options")
             });
-            match (super::rust_target::TargetQuery {
+            match super::rust_target::TargetQuery {
                 creator,
                 query: CompilerQuery {
                     executable: &self.executable,
@@ -3911,7 +3911,7 @@ where
                 unstable_options,
             }
             .discover()
-            .await?)
+            .await?
             {
                 super::rust_target::ResolvedTarget::Builtin(spec) => (None, Some(spec)),
                 super::rust_target::ResolvedTarget::Custom(spec) => (Some(spec), None),
