@@ -2372,19 +2372,30 @@ where
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let native_source = false;
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let source_memo =
-            native
-                .as_ref()
-                .zip(known_executables.as_ref())
-                .and_then(|(_, executables)| {
-                    (!super::c_driver_environment::opaque_driver_extension(
-                        &self.original_arguments,
-                    ))
-                    .then(|| super::source_preprocessing::Policy {
-                        executables: executables.clone(),
-                        native_target: native_resolution.as_ref().map(|target| target.fingerprint),
-                    })
-                });
+        let source_executables = if let Some(preparation) = &native {
+            if let Some(environment) = preparation.managed_environment()?
+                && environment.compiler(&self.executable)?.is_some()
+            {
+                Some(super::source_preprocessing::Executables::Installed(
+                    environment,
+                ))
+            } else {
+                known_executables
+                    .clone()
+                    .map(super::source_preprocessing::Executables::Discovered)
+            }
+        } else {
+            None
+        };
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let source_memo = source_executables.as_ref().and_then(|executables| {
+            (!super::c_driver_environment::opaque_driver_extension(&self.original_arguments)).then(
+                || super::source_preprocessing::Policy {
+                    executables: executables.clone(),
+                    native_target: native_resolution.as_ref().map(|target| target.fingerprint),
+                },
+            )
+        });
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let (source_result, source_observation, env_vars, source_query) = if native_source {
             let arguments = parsed_args
@@ -2420,11 +2431,11 @@ where
                 )
             })
             .await??;
-            let opaque_executable = known_executables.as_ref().is_some_and(|known| {
-                paths.executed_files.iter().any(|path| {
-                    path.canonicalize()
-                        .map_or(true, |path| !known.contains(&path))
-                })
+            let opaque_executable = source_executables.as_ref().is_some_and(|known| {
+                paths
+                    .executed_files
+                    .iter()
+                    .any(|path| !known.contains(path))
             });
             let mut environment = super::c_driver_environment::link_environment(
                 &arguments,
@@ -2580,11 +2591,11 @@ where
                 hash_length_prefixed(&mut digest, value.as_os_str().as_encoded_bytes());
             }
             extra_hashes.push(digest.finish());
-            let opaque_executable = known_executables.as_ref().is_some_and(|known| {
-                paths.executed_files.iter().any(|path| {
-                    path.canonicalize()
-                        .map_or(true, |path| !known.contains(&path))
-                })
+            let opaque_executable = source_executables.as_ref().is_some_and(|known| {
+                paths
+                    .executed_files
+                    .iter()
+                    .any(|path| !known.contains(path))
             });
             (
                 Some(output),
