@@ -12,7 +12,7 @@ use crate::build_runtime::{CompilerPlanRequest, ContentId};
 use std::{
     collections::{BTreeSet, HashMap},
     ffi::{OsStr, OsString},
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 
 impl RustHasher {
@@ -314,6 +314,7 @@ mod tests {
         mock_command::{CommandCreatorSync, MockCommandCreator},
         session::CompilationSession,
     };
+    use std::path::Path;
     use std::sync::Arc;
 
     #[test]
