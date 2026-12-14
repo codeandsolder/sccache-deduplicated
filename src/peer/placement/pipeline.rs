@@ -82,12 +82,12 @@ impl<'a> WorkerResidency<'a> {
 
     pub(super) fn contains(&self, id: ContentId, size: u64) -> bool {
         self.confirmed.contains(&id)
-            || self.recent.contains(id, size, self.now)
             || self
                 .placement
                 .residency
                 .as_ref()
                 .is_some_and(|filter| filter.may_contain(id))
+            || self.recent.contains(id, size, self.now)
     }
 
     fn missing(&self, requested: &NativeInputBlobs) -> NativeInputBlobs {
