@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{BlobSourceRequest, NativeCacheClient, codec};
+use super::{BlobSourceRequest, NativeCacheClient, codec, result_target::ResultTarget};
 use crate::{
     build_runtime::{
         BlobDestinationError, BlobEncoding, BlobRef, ContentId,
@@ -574,17 +574,18 @@ impl NativeCacheClient {
         blob: BlobRef,
         file: std::fs::File,
     ) -> Result<ProtectedFile> {
-        let file = crate::http_client::io_runtime()?.block_on(self.download_owner_file(
+        let file = crate::http_client::io_runtime()?.block_on(self.download_owner_target(
             OwnerRead::Result,
             ticket,
             blob,
-            Some(Arc::new(ProtectedFile::open(|| {
+            Some(ResultTarget::from_file(ProtectedFile::open(|| {
                 Ok::<_, std::io::Error>(file)
             })?)),
             Instant::now() + self.timeout,
             None,
         ))?;
-        std::sync::Arc::try_unwrap(file).map_err(|_| anyhow::anyhow!("shared result descriptor"))
+        std::sync::Arc::try_unwrap(file.into_file()?)
+            .map_err(|_| anyhow::anyhow!("shared result descriptor"))
     }
 
     fn prime_sources(&self, plan: &BlobSourcePlan) {
@@ -1054,7 +1055,7 @@ impl<'a> ResultDelivery<'a> {
 
     pub(super) fn download_batch(
         &mut self,
-        files: &[(BlobRef, ProtectedFile)],
+        files: &[(BlobRef, ResultTarget)],
         check: &super::LeaseCheck<'_>,
     ) -> Result<()> {
         use super::client::{RESULT_BATCH_WIDTH, valid_result_batch};
@@ -1075,13 +1076,13 @@ impl<'a> ResultDelivery<'a> {
         let jobs = files
             .iter()
             .map(|(blob, file)| {
-                Ok((
+                (
                     *blob,
                     self.plans.get(&blob.id).and_then(Option::as_ref),
-                    std::sync::Arc::new(file.try_clone()?),
-                ))
+                    file.clone(),
+                )
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Vec<_>>();
         let client = self.client;
         let ticket = self.ticket;
         let trace = self.trace;
@@ -1146,22 +1147,12 @@ fn thread_cpu_ns() -> u64 {
         .saturating_add(u64::try_from(time.tv_nsec).unwrap_or_default())
 }
 
-fn verify_into(
-    reader: impl std::io::Read,
-    encoding: BlobEncoding,
-    blob: BlobRef,
-    file: &std::fs::File,
-) -> Result<()> {
-    super::reset_file(file)?;
-    crate::build_runtime::transfer_native_blob(reader, std::io::sink(), file, blob, encoding)
-}
-
 async fn verify_file(
     reader: MeasuredReader<AsyncResponseReader>,
     encoding: BlobEncoding,
     blob: BlobRef,
-    destination: Option<Arc<ProtectedFile>>,
-) -> Result<(DecodeTiming, Arc<ProtectedFile>)> {
+    destination: Option<ResultTarget>,
+) -> Result<(DecodeTiming, ResultTarget)> {
     // Bridge only the existing synchronous CAS decoder/write sink. Buffer
     // small frame-header reads rather than crossing the runtime for each one.
     let reader =
@@ -1174,12 +1165,10 @@ async fn verify_file(
         #[cfg(feature = "dist-client")]
         let cpu = thread_cpu_ns();
         let file = match destination {
-            Some(file) => file,
-            None => std::sync::Arc::new(
-                ProtectedFile::open(tempfile::tempfile).context(BlobDestinationError)?,
-            ),
+            Some(target) => target,
+            None => ResultTarget::temporary()?,
         };
-        verify_into(reader, encoding, blob, &file)?;
+        file.transfer(reader, encoding, blob)?;
         Ok((
             DecodeTiming {
                 #[cfg(feature = "dist-client")]
@@ -1198,11 +1187,11 @@ async fn verify_file(
 fn local_verified_content(
     content: crate::dist::WorkerBlobSource,
     blob: BlobRef,
-    destination: Option<Arc<ProtectedFile>>,
-) -> Result<Arc<ProtectedFile>> {
+    destination: Option<ResultTarget>,
+) -> Result<ResultTarget> {
     use crate::dist::WorkerBlobSource;
     use rustix::fs::{OFlags, fcntl_getfl};
-    use std::{io::Seek, sync::Arc};
+    use std::io::Seek;
     let content = match content {
         WorkerBlobSource::Physical(mut file, BlobEncoding::Raw)
             if destination.is_none() && fcntl_getfl(&file)? & OFlags::ACCMODE == OFlags::RDONLY =>
@@ -1212,21 +1201,33 @@ fn local_verified_content(
             file.rewind()?;
             super::copy_verified(&mut file, blob, std::io::sink())?;
             file.rewind()?;
-            return Ok(Arc::new(ProtectedFile::open(|| {
+            return Ok(ResultTarget::from_file(ProtectedFile::open(|| {
                 Ok::<_, std::io::Error>(file)
             })?));
         }
         content => content,
     };
-    let file = match destination {
-        Some(file) => file,
-        None => Arc::new(ProtectedFile::open(tempfile::tempfile).context(BlobDestinationError)?),
+    let target = match destination {
+        Some(target) => target,
+        None => ResultTarget::temporary()?,
     };
     match content {
-        WorkerBlobSource::Physical(reader, encoding) => verify_into(reader, encoding, blob, &file)?,
-        WorkerBlobSource::Logical(reader) => verify_into(reader, BlobEncoding::Raw, blob, &file)?,
+        WorkerBlobSource::Physical(mut reader, BlobEncoding::Raw) => {
+            if let Some(file) = target.as_file() {
+                super::stage_local_candidate(
+                    crate::build_runtime::OpenedBlob::File(reader),
+                    blob,
+                    file,
+                )?;
+            } else {
+                reader.rewind()?;
+                target.transfer(reader, BlobEncoding::Raw, blob)?;
+            }
+        }
+        WorkerBlobSource::Physical(reader, encoding) => target.transfer(reader, encoding, blob)?,
+        WorkerBlobSource::Logical(reader) => target.transfer(reader, BlobEncoding::Raw, blob)?,
     }
-    Ok(file)
+    Ok(target)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1387,7 +1388,7 @@ impl NativeCacheClient {
         let wall = crate::latency_trace::unix_nanos();
         let mut stats = BlobDeliveryStats::default();
         let result = self
-            .download_owner_file(
+            .download_owner_target(
                 OwnerRead::Retained,
                 group,
                 blob,
@@ -1396,6 +1397,7 @@ impl NativeCacheClient {
                 Some(&mut stats),
             )
             .await
+            .and_then(ResultTarget::into_file)
             .and_then(RetainedFile::new);
         stats.report_retained(blob, wall, started.elapsed(), result.is_err());
         result
@@ -1406,8 +1408,8 @@ impl NativeCacheClient {
         &self,
         plan: &BlobSourcePlan,
         deadline: Instant,
-        destination: Option<Arc<ProtectedFile>>,
-    ) -> Result<Option<(DecodeTiming, Arc<ProtectedFile>)>> {
+        destination: Option<ResultTarget>,
+    ) -> Result<Option<(DecodeTiming, ResultTarget)>> {
         use crate::build_runtime::wire::BlobRecipient;
         self.check_action()?;
         let Some(source) = plan
@@ -1428,8 +1430,8 @@ impl NativeCacheClient {
         let local = local.clone();
         let blob = plan.blob;
         let queued = Instant::now();
-        let result = tokio::task::spawn_blocking(
-            move || -> Result<Option<(DecodeTiming, Arc<ProtectedFile>)>> {
+        let result =
+            tokio::task::spawn_blocking(move || -> Result<Option<(DecodeTiming, ResultTarget)>> {
                 if Instant::now() >= deadline {
                     return Ok(None);
                 }
@@ -1448,9 +1450,8 @@ impl NativeCacheClient {
                     },
                     file,
                 )))
-            },
-        )
-        .await;
+            })
+            .await;
         match result {
             Ok(Ok(timing)) => {
                 self.check_action()?;
@@ -1466,13 +1467,13 @@ impl NativeCacheClient {
         }
     }
 
-    async fn try_result_file(
+    async fn try_result_target(
         &self,
         plan: &BlobSourcePlan,
         deadline: Instant,
-        destination: Option<Arc<ProtectedFile>>,
+        destination: Option<ResultTarget>,
         stats: Option<&mut PeerDownloadStats>,
-    ) -> Result<Option<(DecodeTiming, Arc<ProtectedFile>)>> {
+    ) -> Result<Option<(DecodeTiming, ResultTarget)>> {
         #[cfg(all(feature = "dist-client", feature = "dist-server"))]
         if let Some((timing, file)) = self
             .try_local_content(plan, deadline, destination.clone())
@@ -1491,15 +1492,15 @@ impl NativeCacheClient {
 
     /// Recover exact owner grants without relaying payloads through the
     /// scheduler. Verification writes into the caller's private descriptor.
-    pub(super) async fn download_owner_file(
+    pub(super) async fn download_owner_target(
         &self,
         operation: OwnerRead,
         ticket: Ticket,
         blob: BlobRef,
-        destination: Option<Arc<ProtectedFile>>,
+        destination: Option<ResultTarget>,
         deadline: Instant,
         mut stats: Option<&mut BlobDeliveryStats>,
-    ) -> Result<Arc<ProtectedFile>> {
+    ) -> Result<ResultTarget> {
         let mut delay = Duration::from_millis(10);
         loop {
             self.check_action()?;
@@ -1536,8 +1537,11 @@ impl NativeCacheClient {
                         let peer_stats = stats.as_deref_mut().map(|stats| &mut stats.peer);
                         let read = self
                             .retained_reads
-                            .retrieve(blob, deadline, move || {
-                                self.try_result_file(plan, deadline, None, peer_stats)
+                            .retrieve(blob, deadline, move || async move {
+                                self.try_result_target(plan, deadline, None, peer_stats)
+                                    .await?
+                                    .map(|(timing, target)| Ok((timing, target.into_file()?)))
+                                    .transpose()
                             })
                             .await;
                         if let Some(stats) = stats.as_deref_mut() {
@@ -1545,8 +1549,9 @@ impl NativeCacheClient {
                             stats.retained_shared = read.shared;
                         }
                         read.result?
+                            .map(|(timing, file)| (timing, ResultTarget::File(file)))
                     } else {
-                        self.try_result_file(
+                        self.try_result_target(
                             plan,
                             deadline,
                             destination.clone(),
@@ -1589,17 +1594,17 @@ async fn download_file(
     blob: BlobRef,
     plan: Option<&BlobSourcePlan>,
     publication: &tokio::sync::Mutex<Option<Instant>>,
-    destination: Arc<ProtectedFile>,
+    destination: ResultTarget,
     stats: &mut BlobDeliveryStats,
 ) -> Result<()> {
     let deadline = Instant::now() + client.timeout;
     if let Some(plan) = plan
         && plan.blob == blob
         && let Some((timing, _)) = client
-            .try_result_file(
+            .try_result_target(
                 plan,
                 deadline,
-                Some(std::sync::Arc::clone(&destination)),
+                Some(destination.clone()),
                 Some(&mut stats.peer),
             )
             .await?
@@ -1619,7 +1624,7 @@ async fn download_file(
     }
     stats.publication_wait += started.elapsed();
     client
-        .download_owner_file(
+        .download_owner_target(
             OwnerRead::Result,
             ticket,
             blob,
@@ -1836,7 +1841,8 @@ mod tests {
             WorkerBlobSource::Physical(file, BlobEncoding::Raw),
             blob,
             None,
-        )?;
+        )?
+        .into_file()?;
         assert_eq!(file.metadata()?.ino(), expected.ino());
         assert_eq!(file.metadata()?.dev(), expected.dev());
         std::fs::remove_file(&path)?;
@@ -1849,6 +1855,46 @@ mod tests {
                 WorkerBlobSource::Physical(std::fs::File::open(path)?, BlobEncoding::Raw),
                 blob,
                 None
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "dist-server")]
+    #[test]
+    fn local_raw_result_delivery_preserves_private_destination() -> Result<()> {
+        use crate::dist::WorkerBlobSource;
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("resident");
+        let output = root.path().join("output");
+        let bytes = b"immutable local result";
+        std::fs::write(&path, bytes)?;
+        std::fs::write(&output, b"old longer result to replace")?;
+        let blob = BlobRef {
+            id: ContentId::of(bytes),
+            size: bytes.len() as u64,
+        };
+        let destination = Arc::new(ProtectedFile::open(|| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&output)
+        })?);
+        local_verified_content(
+            WorkerBlobSource::Physical(std::fs::File::open(&path)?, BlobEncoding::Raw),
+            blob,
+            Some(ResultTarget::File(Arc::clone(&destination))),
+        )?;
+        assert_eq!(std::fs::read(&output)?, bytes);
+        std::fs::write(&output, b"caller mutation")?;
+        assert_eq!(std::fs::read(&path)?, bytes);
+        std::fs::write(&path, b"invalid local result")?;
+        assert!(
+            local_verified_content(
+                WorkerBlobSource::Physical(std::fs::File::open(&path)?, BlobEncoding::Raw),
+                blob,
+                Some(ResultTarget::File(destination)),
             )
             .is_err()
         );
@@ -1989,10 +2035,10 @@ mod tests {
         });
         let mut stats = PeerDownloadStats::default();
         let error = client
-            .try_result_file(
+            .try_result_target(
                 &with_alternate,
                 Instant::now() + Duration::from_secs(2),
-                Some(read_only),
+                Some(ResultTarget::File(read_only)),
                 Some(&mut stats),
             )
             .await
@@ -2084,10 +2130,10 @@ mod tests {
         for grant in ["physical", "projected"] {
             let mut stats = PeerDownloadStats::default();
             let result = client
-                .try_result_file(
+                .try_result_target(
                     &plan(grant),
                     Instant::now() + Duration::from_secs(2),
-                    Some(Arc::clone(&destination)),
+                    Some(ResultTarget::File(Arc::clone(&destination))),
                     Some(&mut stats),
                 )
                 .await?;
@@ -2109,7 +2155,7 @@ mod tests {
                     .try_local_content(
                         &plan(grant),
                         Instant::now() + Duration::from_secs(2),
-                        Some(Arc::clone(&destination))
+                        Some(ResultTarget::File(Arc::clone(&destination)))
                     )
                     .await?
                     .is_none()
@@ -2126,7 +2172,7 @@ mod tests {
                 .try_local_content(
                     &plan("physical"),
                     Instant::now() + Duration::from_secs(2),
-                    Some(Arc::clone(&destination)),
+                    Some(ResultTarget::File(Arc::clone(&destination))),
                 )
                 .await?
                 .is_none(),

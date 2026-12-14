@@ -166,7 +166,7 @@ impl NativeIndexAudit {
         let input = count(DemandKind::Input);
         let delivery = count(DemandKind::Delivery);
         let roots = usage.len() - input.unwrap_or(0) - delivery.unwrap_or(0);
-        let plan = super::space::preview_reclamation(read, usage, root_limit, observed)?;
+        let plan = super::space::preview_reclamation(&read, &usage, root_limit, observed)?;
         Ok(ReclamationPreview {
             evaluated_at_unix_ms: observed,
             root_limit,

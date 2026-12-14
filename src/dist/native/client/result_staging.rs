@@ -1,11 +1,12 @@
 //! Plan private output files before performing bounded, unique-content fetches.
+use super::super::{result_target::ResultTarget, stage_local_candidate};
 use super::{
     LocalInputs, StageDirectories, StagedFile, StagedOutput, StagedResult, delivery_mode,
-    delivery_tree, generated_file_destination, reset_file, validate_manifest,
+    delivery_tree, generated_file_destination, validate_manifest,
 };
 use crate::build_runtime::{
     Artifact, BlobDestinationError, BlobEncoding, BlobRef, ContentId, ExecutionSpec, OpenedBlob,
-    OutputKind, ResultManifest, TreeEntry, transfer_native_blob,
+    OutputKind, ResultManifest, TreeEntry,
 };
 use crate::server::activity::{IntervalKind, TraceInterval};
 use anyhow::{Context, Result, bail, ensure};
@@ -13,7 +14,7 @@ use sccache_build::process_spawn::ProtectedFile;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{self, Read, Seek, Write},
+    io::{Read, Seek, Write},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
@@ -45,27 +46,28 @@ enum FileTarget {
 }
 
 impl FileTarget {
-    fn open(&self, plan: &ResultPlan<'_>, create: bool) -> Result<ProtectedFile> {
+    fn open(&self, plan: &ResultPlan<'_>, create: bool) -> Result<ResultTarget> {
         match self {
-            Self::Output(index) => plan
-                .outputs
-                .get(*index)
-                .context("missing staged output")?
-                .0
-                .file(),
+            Self::Output(index) => Ok(ResultTarget::from_file(
+                plan.outputs
+                    .get(*index)
+                    .context("missing staged output")?
+                    .0
+                    .file()?,
+            )),
             Self::Diagnostic(index) => Ok(plan
                 .diagnostics
                 .get(*index)
                 .and_then(Option::as_ref)
                 .context("missing diagnostic target")?
-                .try_clone()?),
-            Self::New(path) => Ok(ProtectedFile::open(|| {
+                .clone()),
+            Self::New(path) => Ok(ResultTarget::from_file(ProtectedFile::open(|| {
                 fs::OpenOptions::new()
                     .read(true)
                     .write(true)
                     .create_new(create)
                     .open(path)
-            })?),
+            })?)),
         }
     }
 }
@@ -131,7 +133,7 @@ impl ArtifactDelivery<'_> {
 /// A result owns only private staging until every requested byte is verified.
 struct ResultPlan<'a> {
     exit_code: u8,
-    diagnostics: [Option<ProtectedFile>; 2],
+    diagnostics: [Option<ResultTarget>; 2],
     directories: StageDirectories,
     outputs: Vec<(PendingOutput<'a>, PathBuf)>,
     pending: Vec<PendingBlob>,
@@ -172,7 +174,7 @@ impl<'a> ResultPlan<'a> {
                     existing: None,
                     target: FileTarget::Diagnostic(index),
                 });
-                plan.diagnostics[index] = Some(ProtectedFile::open(tempfile::tempfile)?);
+                plan.diagnostics[index] = Some(ResultTarget::buffered(blob)?);
             }
         }
         for (name, artifact) in &manifest.outputs {
@@ -323,13 +325,8 @@ impl<'a> ResultPlan<'a> {
             None => Ok(()),
         }
         .context(crate::compiler::artifact_relocation::RelocationFailure::Companion)?;
-        let diagnostic = |file: Option<ProtectedFile>| -> Result<Vec<u8>> {
-            let mut bytes = Vec::new();
-            if let Some(mut file) = file {
-                file.rewind()?;
-                file.read_to_end(&mut bytes)?;
-            }
-            Ok(bytes)
+        let diagnostic = |target: Option<ResultTarget>| -> Result<Vec<u8>> {
+            target.map_or_else(|| Ok(Vec::new()), ResultTarget::into_bytes)
         };
         let [stdout, stderr] = self.diagnostics;
         Ok(StagedResult {
@@ -363,58 +360,6 @@ fn existing_source(path: &Path, blob: BlobRef) -> Option<OpenedBlob> {
         return None;
     }
     Some(OpenedBlob::File(file.open_data().ok()?))
-}
-
-/// A local candidate is not yet a trusted result. Verify the actual
-/// private COW snapshot, never hash the mutable original and then clone it.
-fn stage_local_candidate(
-    source: OpenedBlob,
-    blob: BlobRef,
-    mut destination: &fs::File,
-) -> Result<()> {
-    reset_file(destination)?;
-    match source {
-        OpenedBlob::File(mut source) => {
-            // A clone error may originate at either descriptor. Use the same
-            // source's checked copy to establish which side actually failed.
-            // A successful clone is verified from the private destination.
-            let cloned = match crate::build_runtime::try_reflink(&source, destination) {
-                Ok(cloned) => cloned,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::StorageFull
-                            | io::ErrorKind::ReadOnlyFilesystem
-                            | io::ErrorKind::QuotaExceeded
-                            | io::ErrorKind::FileTooLarge
-                    ) =>
-                {
-                    return Err(anyhow::Error::from(error).context(BlobDestinationError));
-                }
-                Err(error) => {
-                    debug!("native result clone failed; verifying source by copy: {error}");
-                    false
-                }
-            };
-            if cloned {
-                destination.rewind().context(BlobDestinationError)?;
-                ensure!(
-                    crate::build_runtime::hash_descriptor(destination)
-                        .context(BlobDestinationError)?
-                        == blob,
-                    "cloned native result digest or length mismatch"
-                );
-                return Ok(());
-            }
-            // An unsupported clone may have partially modified the file.
-            reset_file(destination)?;
-            source.rewind()?;
-            transfer_native_blob(source, io::sink(), destination, blob, BlobEncoding::Raw)
-        }
-        OpenedBlob::Reader(source) => {
-            transfer_native_blob(source, io::sink(), destination, blob, BlobEncoding::Raw)
-        }
-    }
 }
 
 /// Keep the first private output as the verified source for all aliases.
@@ -473,7 +418,18 @@ impl MissingContent {
         let file = primary.open(plan, true)?;
         let aliases: Vec<_> = targets.collect();
         for candidate in sources {
-            match stage_local_candidate(candidate, blob, &file) {
+            let result = if let Some(destination) = file.as_file() {
+                stage_local_candidate(candidate, blob, destination)
+            } else {
+                match candidate {
+                    OpenedBlob::File(mut source) => (|| {
+                        source.rewind()?;
+                        file.transfer(source, BlobEncoding::Raw, blob)
+                    })(),
+                    OpenedBlob::Reader(source) => file.transfer(source, BlobEncoding::Raw, blob),
+                }
+            };
+            match result {
                 Ok(()) => {
                     copy_aliases(&file, &aliases, plan)?;
                     return Ok(None);
@@ -482,7 +438,7 @@ impl MissingContent {
                 Err(error) => debug!("local result source rejected: {error:#}"),
             }
         }
-        reset_file(&file)?;
+        file.reset()?;
         Ok(Some(Self {
             blob,
             primary,
@@ -491,22 +447,32 @@ impl MissingContent {
     }
 }
 
-fn copy_aliases(mut file: &fs::File, aliases: &[FileTarget], plan: &ResultPlan<'_>) -> Result<()> {
-    let size = file.metadata()?.len();
+fn copy_aliases(
+    source: &ResultTarget,
+    aliases: &[FileTarget],
+    plan: &ResultPlan<'_>,
+) -> Result<()> {
+    let size = source.len()?;
     for alias in aliases {
         let mut destination = alias.open(plan, true)?;
-        if !crate::build_runtime::try_reflink(file, &destination)? {
-            reset_file(&destination)?;
-            file.rewind()?;
-            ensure!(
-                io::copy(&mut file, &mut destination)? == size,
-                "incomplete result alias copy"
-            );
+        let cloned = match (source.as_file(), destination.as_file()) {
+            (Some(source), Some(destination)) => {
+                crate::build_runtime::try_reflink(source, destination)?
+            }
+            _ => false,
+        };
+        if !cloned {
+            destination.reset()?;
+            match (source.as_file(), destination.as_file()) {
+                (Some(source), Some(destination)) => {
+                    let mut source = &**source;
+                    source.rewind()?;
+                    std::io::copy(&mut source, &mut &**destination)?;
+                }
+                _ => source.write_to(&mut destination)?,
+            }
         }
-        ensure!(
-            destination.metadata()?.len() == size,
-            "result alias length mismatch"
-        );
+        ensure!(destination.len()? == size, "result alias length mismatch");
     }
     Ok(())
 }
@@ -526,7 +492,7 @@ impl PreparedResult<'_> {
 
     pub(in crate::dist::native) fn download(
         self,
-        mut download: impl FnMut(&mut [(BlobRef, ProtectedFile)]) -> Result<()>,
+        mut download: impl FnMut(&mut [(BlobRef, ResultTarget)]) -> Result<()>,
     ) -> Result<StagedResult> {
         let _interval = TraceInterval::new(IntervalKind::ResultDownload);
         let Self { plan, missing } = self;
@@ -626,7 +592,7 @@ pub(in crate::dist::native) fn fetch_result(
     inputs: &LocalInputs<'_>,
     max_result_bytes: u64,
     delivery_umask: Option<u32>,
-    download: impl FnMut(&mut [(BlobRef, ProtectedFile)]) -> Result<()>,
+    download: impl FnMut(&mut [(BlobRef, ResultTarget)]) -> Result<()>,
 ) -> Result<StagedResult> {
     let (prepared, _) = prepare_result(
         spec,
@@ -696,7 +662,9 @@ mod tests {
             pending: Vec::new(),
             relocation: None,
         };
-        copy_aliases(&file, &[FileTarget::New(alias.clone())], &plan)?;
+        let source_target =
+            ResultTarget::from_file(ProtectedFile::open(|| Ok::<_, std::io::Error>(file))?);
+        copy_aliases(&source_target, &[FileTarget::New(alias.clone())], &plan)?;
         assert_eq!(fs::read(&alias)?, b"verified output");
         fs::write(&source, b"replaced")?;
         assert_eq!(fs::read(&alias)?, b"verified output");

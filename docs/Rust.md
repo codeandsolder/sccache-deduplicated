@@ -209,17 +209,19 @@ The native observer understands the structured `libtest-json-plus` 0.1
 stream from the pinned Nextest 0.9.152 release. It does not interpret
 Nextest's filter DSL, reschedule tests or execute a second test pass.
 
-A diagnostic invocation is:
+The optional observer consumes a **prebuilt** Nextest inventory and its
+matching package metadata. It never starts Cargo or builds a second graph.
+The managed native frontend is the ordinary build/test execution path.
+For a separately prepared Nextest inventory, a diagnostic invocation is:
 
 ```sh
-cargo nextest list --message-format json [shared build and filter arguments] > listing.json
-sccache --native-nextest-observe listing.json report.json 67108864 -- [same build and filter arguments]
+cargo-nextest nextest list --cargo-metadata metadata.json --binaries-metadata binaries.json --message-format json [filter arguments] > listing.json
+sccache --native-nextest-observe listing.json report.json 67108864 metadata.json binaries.json -- [same filter arguments]
 ```
 
-Use a fresh report path. Supply the actual profile, features, target and
-filter arguments to both commands. Managed Cargo may place test binaries in
-leases outside its nominal target directory; their reported absolute paths
-are delivery coordinates, not native execution authority. The second command invokes Nextest once
+Use a fresh report path and the same prebuilt metadata, profile and filter
+selection for listing and execution. Inventory paths must remain live for
+the entire run. The observer invokes the standalone Nextest executable once
 with its structured reporter, forwarding stdout/stderr and returning its
 actual exit code. The optional JSON observation retains exact admitted
 test IDs, terminal status, retry count, final-attempt duration and missing

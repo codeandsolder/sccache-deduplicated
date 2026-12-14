@@ -355,6 +355,7 @@ impl NativeStore {
         // A single transaction updates the head and the invalidation list.
         // The reverse relation permits identical snapshots in several families.
         let mut announcement = None;
+        let mut changes = super::space::ReclamationChanges::default();
         let superseded = {
             let mut index = HeadIndex::open(&write)?;
             let current = index.current(family)?;
@@ -371,6 +372,10 @@ impl NativeStore {
                     disambiguator: identity.disambiguator,
                     generation,
                 };
+                changes.root(super::space::EvictionTarget::Tree(id));
+                if let Some(previous) = current {
+                    changes.root(super::space::EvictionTarget::Tree(previous.tree));
+                }
                 index.transition(family, current, Some(head))?;
                 announcement = Some(replace_announcement(
                     &mut index.outbox,
@@ -392,7 +397,7 @@ impl NativeStore {
                 generations.insert(0, generation)?;
             }
         }
-        write.commit()?;
+        self.inner.reclamation_changes.commit(write, changes)?;
         if announcement.is_some() {
             self.inner
                 .incremental_announcements_pending
@@ -484,6 +489,7 @@ impl NativeStore {
     pub fn retire_incremental(&self, family: ContentId, expected: IncrementalHead) -> Result<bool> {
         let mutation = self.inner.lock_mutations()?;
         let write = self.inner.db.begin_write()?;
+        let mut changes = super::space::ReclamationChanges::default();
         let obsolete = {
             let mut index = HeadIndex::open(&write)?;
             let Some(current) = index.current(family)? else {
@@ -492,10 +498,11 @@ impl NativeStore {
             if current.stamp(self.inner.incremental_incarnation) != expected {
                 return Ok(false);
             }
+            changes.root(super::space::EvictionTarget::Tree(current.tree));
             index.transition(family, Some(current), None)?;
             index.retire_unreferenced(current.tree)?
         };
-        write.commit()?;
+        self.inner.reclamation_changes.commit(write, changes)?;
         drop(mutation);
         self.finish_incremental_retirement(obsolete)?;
         Ok(true)

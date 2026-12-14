@@ -4,7 +4,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
-    io::{self, Read, Seek},
+    io::Read,
     os::unix::fs::{FileExt, PermissionsExt},
     sync::{Arc, MutexGuard},
 };
@@ -174,17 +174,9 @@ impl PackageArchiveLease {
     /// Open the retained original while its package root is pinned.
     /// # Errors
     /// Returns an error for an unavailable archive or filesystem failure.
-    pub fn open_file(&self) -> Result<std::fs::File> {
-        let (mut decoded, _) = self.tree.open_reference(self.archive.blob)?;
-        if !decoded.is_encoded() {
-            return Ok(decoded.into_file());
-        }
-        // CAS identity is the original byte hash, independent of physical encoding.
-        // A generated blob may have been stored under the same digest earlier.
-        let mut original = tempfile::tempfile()?;
-        io::copy(&mut decoded, &mut original)?;
-        original.rewind()?;
-        Ok(original)
+    pub fn open(&self) -> Result<crate::BlobReader> {
+        let (reader, _) = self.tree.open_reference(self.archive.blob)?;
+        Ok(reader)
     }
 }
 

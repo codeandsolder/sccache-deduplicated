@@ -182,8 +182,9 @@ mod blob_codec;
 mod physical_io;
 #[cfg(feature = "store")]
 pub use blob_codec::{
-    BlobDestinationError, BlobEncoding, BlobReader, BlobWireEncoder, encode as encode_native_blob,
-    encode_raw as encode_native_raw_blob, transfer as transfer_native_blob,
+    BlobDestinationError, BlobEncoding, BlobReader, BlobWireEncoder, WireFrame,
+    encode as encode_native_blob, encode_raw as encode_native_raw_blob,
+    transfer as transfer_native_blob,
 };
 
 #[cfg(all(unix, feature = "async-io"))]

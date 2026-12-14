@@ -236,6 +236,18 @@ exec tar -C / --numeric-owner \
 // Obtain version and driver grammar from the installed package metadata.
 // Neither image acquisition nor a compilation request runs a compiler probe.
 const COMPILERS: &str = r#"
+package_version() {
+    target=$(readlink -f "$1")
+    owner=$(dpkg-query -S "$target" | sed -n '1s/: .*//p')
+    [ -n "$owner" ] || return 1
+    version=$(dpkg-query -W -f='${Version}' "$owner")
+    version=${version##*:}
+    version=${version%%-*}
+    version=${version%%+*}
+    version=${version%%~*}
+    [ -n "$version" ] || return 1
+    printf '%s' "$version"
+}
 for path in /usr/bin/* /usr/local/bin/* /bin/*; do
     [ -x "$path" ] && [ -f "$path" ] || continue
     name=${path##*/}
@@ -255,16 +267,25 @@ for path in /usr/bin/* /usr/local/bin/* /bin/*; do
             esac ;;
         *) continue ;;
     esac
-    target=$(readlink -f "$path")
-    owner=$(dpkg-query -S "$target" | sed -n '1s/: .*//p')
-    [ -n "$owner" ]
-    version=$(dpkg-query -W -f='${Version}' "$owner")
-    version=${version##*:}
-    version=${version%%-*}
-    version=${version%%+*}
-    version=${version%%~*}
-    [ -n "$version" ]
+    version=$(package_version "$path")
     printf '%s\0%s\0%s\0' "$role" "$path" "$version"
+done
+# CUDA packages are admitted using their release-owned Debian metadata.
+# Include the stable /usr/local/cuda alias and versioned installations.
+for directory in /usr/local/cuda /usr/local/cuda-* /usr/lib/nvidia-cuda-toolkit; do
+    [ -d "$directory" ] || continue
+    for path in "$directory"/bin/nvcc "$directory"/bin/cudafe++ "$directory"/bin/ptxas "$directory"/nvvm/bin/cicc; do
+        [ -x "$path" ] && [ -f "$path" ] || continue
+        name=${path##*/}
+        version=$(package_version "$path")
+        case "$name" in
+            nvcc) role=nvcc; version="$version|$(package_version /usr/bin/gcc)" ;;
+            cudafe++) role=cudafe ;;
+            cicc) role=cicc ;;
+            ptxas) role=ptxas ;;
+        esac
+        printf '%s\0%s\0%s\0' "$role" "$path" "$version"
+    done
 done
 for compiler in /opt/sccache-rustup/toolchains/*/bin/rustc; do
     [ -x "$compiler" ] || continue
@@ -322,6 +343,23 @@ fn parse_compilers(bytes: &[u8]) -> Result<CompilerDescriptors> {
                 cxx: role == "clang++",
                 apple: false,
             },
+            "nvcc" => {
+                let (version, host_version) = version
+                    .split_once('|')
+                    .context("missing CUDA host compiler release metadata")?;
+                ensure!(
+                    !version.is_empty() && !host_version.is_empty() && !host_version.contains('|'),
+                    "invalid CUDA compiler release metadata"
+                );
+                CompilerDriver::Nvcc {
+                    version: version.to_owned(),
+                    host: crate::build_runtime::CudaHost::Gcc,
+                    host_version: host_version.to_owned(),
+                }
+            }
+            "cudafe" => CompilerDriver::CudaFrontend { version },
+            "cicc" => CompilerDriver::CudaOptimizer { version },
+            "ptxas" => CompilerDriver::CudaAssembler { version },
             "rust" | "clippy" => CompilerDriver::Rust {
                 verbose_version: version,
                 clippy_metadata: (role == "clippy")
@@ -340,6 +378,35 @@ fn parse_compilers(bytes: &[u8]) -> Result<CompilerDescriptors> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cuda_image_roles_bind_exact_release_and_host() -> Result<()> {
+        let roles = parse_compilers(
+            b"nvcc\0/usr/local/cuda/bin/nvcc\x0013.5.79|16.2.0\0cudafe\0/usr/local/cuda/bin/cudafe++\x0013.5.79\0cicc\0/usr/local/cuda/nvvm/bin/cicc\x0013.5.79\0ptxas\0/usr/local/cuda/bin/ptxas\x0013.5.79\0",
+        )?;
+        assert_eq!(
+            roles.get(b"usr/local/cuda/bin/nvcc".as_slice()),
+            Some(&CompilerDriver::Nvcc {
+                version: "13.5.79".into(),
+                host: crate::build_runtime::CudaHost::Gcc,
+                host_version: "16.2.0".into(),
+            })
+        );
+        assert!(matches!(
+            roles.get(b"usr/local/cuda/bin/cudafe++".as_slice()),
+            Some(CompilerDriver::CudaFrontend { version }) if version == "13.5.79"
+        ));
+        assert!(matches!(
+            roles.get(b"usr/local/cuda/nvvm/bin/cicc".as_slice()),
+            Some(CompilerDriver::CudaOptimizer { .. })
+        ));
+        assert!(matches!(
+            roles.get(b"usr/local/cuda/bin/ptxas".as_slice()),
+            Some(CompilerDriver::CudaAssembler { .. })
+        ));
+        assert!(parse_compilers(b"nvcc\0/usr/local/cuda/bin/nvcc\x0013.5.79\0").is_err());
+        Ok(())
+    }
+
     #[test]
     fn exact_image_digest_and_invoked_compiler_roles() -> Result<()> {
         assert!(image_digest("latest").is_err());

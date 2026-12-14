@@ -44,7 +44,9 @@ fn main() -> Result<()> {
     let mut rest = data.as_slice();
     while !rest.is_empty() {
         let (frame, remaining) = rest.split_at(encoder.next_frame_size());
-        wire.extend(encoder.frame(frame)?);
+        for chunk in encoder.frame(&mut frame.to_vec())?.into_chunks() {
+            wire.extend_from_slice(&chunk);
+        }
         rest = remaining;
     }
     let mut decoded = Vec::new();

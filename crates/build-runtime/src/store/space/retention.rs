@@ -159,7 +159,7 @@ impl NativeStore {
             }
             drop(index);
             drop(read);
-            if let Some(claim) = self
+            if let Some(mut claim) = self
                 .inner
                 .claim_evictions(mutation, valid.iter().copied().map(Root::Tree))?
             {
@@ -168,7 +168,8 @@ impl NativeStore {
                 let mut retired = Vec::new();
                 for tree in valid {
                     if claimed.contains(&Root::Tree(tree))
-                        && let Some(bytes) = Self::retire_tree(&write, tree)?
+                        && let Some(bytes) =
+                            Self::retire_tree(&write, tree, &mut claim.reclamation)?
                     {
                         ensure!(bytes == 0, "redundant retention would unreference content");
                         retired.push(UsageRoot::Tree(tree));

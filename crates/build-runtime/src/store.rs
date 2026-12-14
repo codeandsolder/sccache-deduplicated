@@ -26,7 +26,7 @@ use tempfile::{NamedTempFile, TempPath};
 
 use super::{
     ActionFingerprint, ActionKey, ActionMode, BlobDestinationError, BlobEncoding, BlobReader,
-    BlobRef, ContentId, ResultId, ResultManifest, blob_codec,
+    BlobRef, ContentId, ResultId, ResultManifest, TreeId, blob_codec,
 };
 
 mod allocation;
@@ -63,6 +63,10 @@ const TREE_PACKAGES: MultimapTableDefinition<'static, &[u8; 32], &[u8; 32]> =
 const TREES: TableDefinition<'static, &[u8; 32], &[u8]> = TableDefinition::new("trees_v1");
 const BLOBS: TableDefinition<'static, &[u8; 32], u64> = TableDefinition::new("blobs_v1");
 const USAGE: TableDefinition<'static, &[u8; 33], &[u8]> = TableDefinition::new("usage_v2");
+// Advisory policy observations are independent of content, result identity,
+// and the existing demand counters. Checkpoint them in the same transaction.
+const RETENTION_HINTS: TableDefinition<'static, &[u8; 33], (u64, u64)> =
+    TableDefinition::new("retention_hints_v1");
 // Content demand is independent of root publication/lookup counters and of
 // the result namespace. Its rows disappear only when content is collected.
 const BLOB_DEMAND: TableDefinition<'static, &[u8; 32], &[u8]> =
@@ -74,6 +78,14 @@ const BLOB_BIRTH: TableDefinition<'static, &[u8; 32], u64> = TableDefinition::ne
 const BLOB_LAYOUTS: TableDefinition<'static, &[u8; 32], u8> =
     TableDefinition::new("blob_layouts_v1");
 // Local storage policy is independent of wire encoding.
+fn physical_encoding_for(path: &Path) -> Result<BlobEncoding> {
+    Ok(if is_native_zfs(path)? {
+        BlobEncoding::Raw
+    } else {
+        BlobEncoding::ZstdChunks
+    })
+}
+
 #[cfg(target_os = "linux")]
 fn is_native_zfs(path: &Path) -> Result<bool> {
     Ok(rustix::fs::statfs(path)?.f_type == 0x2fc1_2fc1)
@@ -721,6 +733,8 @@ struct Pins {
     usage: BTreeMap<space::UsageRoot, space::UsageRecord>,
     dirty_usage: BTreeSet<space::UsageRoot>,
     last_usage_checkpoint: Option<Instant>,
+    reclamation_usage: Option<BTreeSet<space::UsageRoot>>,
+    pin_changes: Option<space::ReclamationChanges>,
 }
 
 impl Pins {
@@ -751,6 +765,7 @@ impl Pins {
                 },
             });
             self.results.insert(result, Arc::downgrade(&content));
+            self.reclamation_root_pin(space::EvictionTarget::Result(result));
             content
         } else {
             return Ok(None);
@@ -770,9 +785,56 @@ impl Pins {
             );
         }
         for &id in ids {
-            *self.blobs.entry(id).or_default() += 1;
+            let count = self.blobs.entry(id).or_default();
+            *count += 1;
+            if *count == 1 {
+                self.reclamation_blob_pin(id);
+            }
         }
         Ok(())
+    }
+
+    fn reclamation_blob_pin(&mut self, id: ContentId) {
+        if let Some(changes) = &mut self.pin_changes {
+            changes.blob(id);
+            if changes.oversized() {
+                self.pin_changes = None;
+            }
+        }
+    }
+
+    fn reclamation_root_pin(&mut self, root: space::EvictionTarget) {
+        if let Some(changes) = &mut self.pin_changes {
+            changes.root(root);
+            if changes.oversized() {
+                self.pin_changes = None;
+            }
+        }
+    }
+
+    fn release_blob(&mut self, id: &ContentId) {
+        let last = self.blobs.get(id) == Some(&1);
+        release_pin(&mut self.blobs, id);
+        if last {
+            self.reclamation_blob_pin(*id);
+        }
+    }
+
+    fn pin_tree(&mut self, id: TreeId) -> Result<()> {
+        let count = self.trees.entry(id).or_default();
+        *count = count.checked_add(1).context("tree pin count overflow")?;
+        if *count == 1 {
+            self.reclamation_root_pin(space::EvictionTarget::Tree(id));
+        }
+        Ok(())
+    }
+
+    fn release_tree(&mut self, id: TreeId) {
+        let last = self.trees.get(&id) == Some(&1);
+        release_pin(&mut self.trees, &id);
+        if last {
+            self.reclamation_root_pin(space::EvictionTarget::Tree(id));
+        }
     }
 }
 
@@ -785,10 +847,15 @@ fn persist_usage(db: &Database, records: &[(space::UsageRoot, space::UsageRecord
     let write = db.begin_write()?;
     {
         let mut usage = write.open_table(USAGE)?;
+        let mut hints = write.open_table(RETENTION_HINTS)?;
         let mut input = write.open_table(BLOB_DEMAND)?;
         let mut delivery = write.open_table(BLOB_DELIVERY)?;
         let mut regret = regret::Journal::open(&write)?;
         for (root, record) in records {
+            hints.insert(
+                &root.key(),
+                (record.recent_hits_q16, record.regeneration_ms),
+            )?;
             if let space::UsageRoot::Blob(id, kind) = root {
                 let bytes = encoding().encode(&(record, record.demand_generation))?;
                 let table = match kind {
@@ -873,6 +940,8 @@ struct Inner {
     deferred_allocations: Mutex<allocation::Deferred>,
     space: Mutex<space::SpaceState>,
     space_maintenance: Mutex<()>,
+    reclamation: Mutex<space::ReclamationIndex>,
+    reclamation_changes: space::ReclamationJournal,
     retention_sweep: Mutex<space::RetentionSweep>,
     demand_generation: u64,
     space_wakeup: tokio::sync::Notify,
@@ -987,6 +1056,7 @@ struct Publication {
     changed: Vec<ContentId>,
     allocations: Vec<(ContentId, Option<u64>)>,
     retired_results: BTreeSet<ResultId>,
+    reclamation: space::ReclamationChanges,
     // One physical observation per exact content reference while the mutation
     // lock excludes reclamation and replacement. A successful installation
     // updates the observation; no proof survives the publication.
@@ -1053,10 +1123,13 @@ impl Publication {
         if !self.retired_results.is_empty() {
             let results = write.open_table(RESULTS)?;
             let mut usage = write.open_table(USAGE)?;
+            let mut hints = write.open_table(RETENTION_HINTS)?;
             let mut retired = BTreeSet::new();
             for result in self.retired_results {
                 if results.get(&result.0)?.is_none() {
-                    usage.remove(&space::UsageRoot::Result(result).key())?;
+                    let key = space::UsageRoot::Result(result).key();
+                    usage.remove(&key)?;
+                    hints.remove(&key)?;
                     retired.insert(result);
                 }
             }
@@ -1066,7 +1139,9 @@ impl Publication {
         // A commit error does not prove that the old index is authoritative.
         // Leave the files in place for exclusive startup recovery in that case.
         self.uncommitted.0.clear();
-        write.commit()?;
+        inner
+            .reclamation_changes
+            .commit(write, std::mem::take(&mut self.reclamation))?;
         #[cfg(target_os = "linux")]
         for lease in self.fresh_leases.drain(..) {
             lease.commit();
@@ -1091,6 +1166,7 @@ impl Publication {
 struct EvictionClaim<'a> {
     inner: &'a Inner,
     retired_usage: Vec<space::UsageRoot>,
+    reclamation: space::ReclamationChanges,
     _mutation: MutexGuard<'a, ()>,
 }
 
@@ -1114,13 +1190,17 @@ impl EvictionClaim<'_> {
     ) -> Result<()> {
         {
             let mut usage = write.open_table(USAGE)?;
+            let mut hints = write.open_table(RETENTION_HINTS)?;
             for root in &retired {
                 usage.remove(&root.key())?;
+                hints.remove(&root.key())?;
             }
         }
         // Durable deletion intent precedes physical deletion and removal of
         // the in-memory usage record. Failed transactions retain both.
-        write.commit()?;
+        self.inner
+            .reclamation_changes
+            .commit(write, std::mem::take(&mut self.reclamation))?;
         self.retired_usage = retired;
         Ok(())
     }
@@ -1200,6 +1280,7 @@ impl Inner {
         Ok(Some(EvictionClaim {
             inner: self,
             retired_usage: Vec::new(),
+            reclamation: space::ReclamationChanges::default(),
             _mutation: mutation,
         }))
     }
@@ -1764,6 +1845,7 @@ impl Inner {
                 prune_blob_observations(&write, &resident, kind.table())?;
             }
             prune_blob_observations(&write, &resident, BLOB_BIRTH)?;
+            prune_retention_hints(&write, &resident)?;
             let mut pending = write.open_table(PENDING_DELETIONS)?;
             pending.retain(|_, _| false)?;
             let mut accounting = write.open_table(ACCOUNTING)?;
@@ -1800,6 +1882,27 @@ fn read_usage_records(
             }
         }
     }
+    // Old snapshots need no migration of their content or access counters.
+    // Missing policy observations use the same estimate as a new record.
+    let hints = match read.open_table(RETENTION_HINTS) {
+        Ok(table) => Some(table),
+        Err(redb::TableError::TableDoesNotExist(_)) => None,
+        Err(error) => return Err(error.into()),
+    };
+    for (root, record) in &mut usage {
+        if let Some((heat, cost)) = hints
+            .as_ref()
+            .map(|table| table.get(&root.key()))
+            .transpose()?
+            .flatten()
+            .map(|value| value.value())
+        {
+            record.recent_hits_q16 = heat;
+            record.regeneration_ms = cost;
+        } else {
+            record.recent_hits_q16 = record.prior_heat();
+        }
+    }
     Ok(usage)
 }
 
@@ -1807,6 +1910,32 @@ fn decode_demand(value: &[u8]) -> Result<space::UsageRecord> {
     let (mut record, generation): (space::UsageRecord, u64) = encoding().decode(value)?;
     record.demand_generation = generation;
     Ok(record)
+}
+
+fn prune_retention_hints(
+    write: &WriteTransaction,
+    live: &BTreeMap<ContentId, (BlobEncoding, u64)>,
+) -> Result<()> {
+    write.open_table(RETENTION_HINTS)?.retain(|key, _| {
+        key[0] < 2 || live.contains_key(&ContentId(std::array::from_fn(|i| key[i + 1])))
+    })?;
+    Ok(())
+}
+
+fn forget_blob_observations(write: &WriteTransaction, completed: &[ContentId]) -> Result<()> {
+    let mut demand = write.open_table(BLOB_DEMAND)?;
+    let mut delivery = write.open_table(BLOB_DELIVERY)?;
+    let mut hints = write.open_table(RETENTION_HINTS)?;
+    let mut birth = write.open_table(BLOB_BIRTH)?;
+    for id in completed {
+        demand.remove(&id.0)?;
+        delivery.remove(&id.0)?;
+        birth.remove(&id.0)?;
+        for kind in space::DemandKind::ALL {
+            hints.remove(&space::UsageRoot::Blob(*id, kind).key())?;
+        }
+    }
+    Ok(())
 }
 
 fn prune_blob_observations<V: redb::Value + 'static>(
@@ -2071,6 +2200,7 @@ impl NativeStore {
         // result reuse. Discard only those advisory counters, never payloads.
         write.delete_table(TableDefinition::<&[u8; 33], &[u8]>::new("usage_v1"))?;
         write.open_table(USAGE)?;
+        write.open_table(RETENTION_HINTS)?;
         for kind in space::DemandKind::ALL {
             write.open_table(kind.table())?;
         }
@@ -2168,7 +2298,12 @@ impl NativeStore {
                 );
                 // Shared input trees and package roots keep their content;
                 // only exclusively result-owned bytes become pending GC.
-                Self::detach_blobs(write, id.value(), manifest.blobs()?)?;
+                Self::detach_blobs(
+                    write,
+                    id.value(),
+                    manifest.blobs()?,
+                    &mut space::ReclamationChanges::default(),
+                )?;
             }
         }
         write.open_table(ACTIONS)?.retain(|_, _| false)?;
@@ -2176,6 +2311,9 @@ impl NativeStore {
         write.delete_multimap_table(RESULT_ACTIONS)?;
         write.open_multimap_table(RESULT_ACTIONS)?;
         write.open_table(USAGE)?.retain(|key, _| key[0] != 0)?;
+        write
+            .open_table(RETENTION_HINTS)?
+            .retain(|key, _| key[0] != 0)?;
         Ok(())
     }
 
@@ -2261,11 +2399,7 @@ impl NativeStore {
         let pins = Self::load_usage(&db)?;
         let result_history_limit = history::configured_limit(&db)?;
         let allocation_policy = allocation::AllocationPolicy::new(&root.join("staging"))?;
-        let physical_encoding = if is_native_zfs(&root.join("staging"))? {
-            BlobEncoding::Raw
-        } else {
-            BlobEncoding::ZstdChunks
-        };
+        let physical_encoding = physical_encoding_for(&root.join("staging"))?;
         #[cfg(target_os = "linux")]
         let decoded_spools = Self::decoded_spools(&root.join("staging"), space_policy)?;
         #[cfg(target_os = "linux")]
@@ -2298,6 +2432,8 @@ impl NativeStore {
             deferred_allocations: Mutex::default(),
             space: Mutex::default(),
             space_maintenance: Mutex::default(),
+            reclamation: Mutex::default(),
+            reclamation_changes: space::ReclamationJournal::default(),
             retention_sweep: Mutex::default(),
             demand_generation,
             space_wakeup: tokio::sync::Notify::new(),
@@ -2557,7 +2693,7 @@ impl NativeStore {
         if !unavailable.is_empty() {
             let mut pins = self.inner.lock_pins()?;
             for id in &unavailable {
-                release_pin(&mut pins.blobs, id);
+                pins.release_blob(id);
             }
             drop(pins);
             reservation
@@ -3125,6 +3261,9 @@ impl NativeStore {
             if !existing_result {
                 blob_roots.insert(&id.0, root)?;
             }
+            if !existing_result || disposition != Attachment::Live {
+                publication.reclamation.blob(id);
+            }
         }
         regret.finish()?;
         Self::account_attachments(write, added, pending_removed)
@@ -3283,7 +3422,7 @@ impl NativeStore {
     /// # Errors
     /// Returns an error for inconsistent metadata or storage failures.
     pub fn evict(&self, action: ActionKey) -> Result<Eviction> {
-        let Some(claim) = self.inner.claim_eviction(space::Root::Action(action))? else {
+        let Some(mut claim) = self.inner.claim_eviction(space::Root::Action(action))? else {
             return Ok(Eviction::Pinned);
         };
         let write = self.inner.db.begin_write()?;
@@ -3316,6 +3455,7 @@ impl NativeStore {
                 &mut result_actions,
                 action,
                 record.result,
+                &mut claim.reclamation,
             )?;
         }
         claim.commit(
@@ -3330,11 +3470,12 @@ impl NativeStore {
     // action leases for the entire selected generation.
     #[cfg(test)]
     fn evict_result(&self, result: ResultId) -> Result<(Eviction, u64)> {
-        let Some(claim) = self.inner.claim_eviction(space::Root::Result(result))? else {
+        let Some(mut claim) = self.inner.claim_eviction(space::Root::Result(result))? else {
             return Ok((Eviction::Pinned, 0));
         };
         let write = self.inner.db.begin_write()?;
-        let Some((bytes, count)) = self.retire_result(&write, result)? else {
+        let Some((bytes, count)) = self.retire_result(&write, result, &mut claim.reclamation)?
+        else {
             return Ok((Eviction::Missing, 0));
         };
         Ok((
@@ -3347,6 +3488,7 @@ impl NativeStore {
         &self,
         write: &WriteTransaction,
         result: ResultId,
+        changes: &mut space::ReclamationChanges,
     ) -> Result<Option<(u64, u64)>> {
         let (manifest, count) = {
             let mut results = write.open_table(RESULTS)?;
@@ -3372,7 +3514,8 @@ impl NativeStore {
             }
             (manifest, count)
         };
-        let unreferenced_logical_bytes = Self::detach_blobs(write, &result.0, manifest.blobs()?)?;
+        let unreferenced_logical_bytes =
+            Self::detach_blobs(write, &result.0, manifest.blobs()?, changes)?;
         Ok(Some((unreferenced_logical_bytes, count)))
     }
 
@@ -3382,6 +3525,7 @@ impl NativeStore {
         aliases: &mut redb::MultimapTable<'_, &[u8; 32], &[u8; 32]>,
         action: ActionKey,
         result: ResultId,
+        changes: &mut space::ReclamationChanges,
     ) -> Result<(u64, Option<ResultId>)> {
         ensure!(
             aliases.remove(&result.0, &action.0)?,
@@ -3395,7 +3539,7 @@ impl NativeStore {
             .context("missing indexed result")?;
         let manifest: ResultManifest = encoding().decode(manifest.value())?;
         Ok((
-            Self::detach_blobs(write, &result.0, manifest.blobs()?)?,
+            Self::detach_blobs(write, &result.0, manifest.blobs()?, changes)?,
             Some(result),
         ))
     }
@@ -3404,6 +3548,7 @@ impl NativeStore {
         write: &WriteTransaction,
         root: &[u8; 32],
         blobs: BTreeMap<ContentId, u64>,
+        changes: &mut space::ReclamationChanges,
     ) -> Result<u64> {
         let mut blob_table = write.open_table(BLOBS)?;
         let mut blob_roots = write.open_multimap_table(BLOB_ROOTS)?;
@@ -3412,6 +3557,7 @@ impl NativeStore {
         let mut allocations = allocation::Ledger::open(write)?;
         let mut unreferenced_logical_bytes = 0_u64;
         for (id, size) in blobs {
+            changes.blob(id);
             ensure!(
                 blob_roots.remove(&id.0, root)?,
                 "missing blob reverse reference"
@@ -3545,9 +3691,7 @@ impl NativeStore {
                 let mut pending = write.open_table(PENDING_DELETIONS)?;
                 let mut layouts = write.open_table(BLOB_LAYOUTS)?;
                 let mut attestations = write.open_table(integrity::ATTESTATIONS)?;
-                let mut demand = write.open_table(BLOB_DEMAND)?;
-                let mut delivery = write.open_table(BLOB_DELIVERY)?;
-                let mut birth = write.open_table(BLOB_BIRTH)?;
+                forget_blob_observations(&write, &completed)?;
                 let mut accounting = write.open_table(ACCOUNTING)?;
                 let mut allocations = allocation::Ledger::open(&write)?;
                 let mut regret = regret::Journal::open(&write)?;
@@ -3581,9 +3725,6 @@ impl NativeStore {
                         "missing physical encoding for removed blob"
                     );
                     attestations.remove(&id.0)?;
-                    demand.remove(&id.0)?;
-                    delivery.remove(&id.0)?;
-                    birth.remove(&id.0)?;
                 }
                 regret.prune(now, |id| {
                     Ok(self.inner.lock_pins()?.demand_observations(id))
@@ -3746,7 +3887,7 @@ impl Drop for UploadReservation {
         match self.inner.lock_pins() {
             Ok(mut pins) => {
                 for id in &self.reserved {
-                    release_pin(&mut pins.blobs, id);
+                    pins.release_blob(id);
                 }
             }
             Err(error) => {
@@ -3780,7 +3921,7 @@ impl Drop for ResultContent {
         match self.data.inner.lock_pins() {
             Ok(mut pins) => {
                 for id in self.data.blobs.keys() {
-                    release_pin(&mut pins.blobs, id);
+                    pins.release_blob(id);
                 }
                 // A new generation can be installed after our strong count
                 // reaches zero but before this destructor acquires the lock.
@@ -3791,6 +3932,7 @@ impl Drop for ResultContent {
                     .is_some_and(|weak| std::ptr::eq(weak.as_ptr(), self))
                 {
                     pins.results.remove(&self.id);
+                    pins.reclamation_root_pin(space::EvictionTarget::Result(self.id));
                 }
             }
             Err(error) => log::error!("could not release native result content pin: {error:#}"),
@@ -3802,6 +3944,18 @@ impl ResultLease {
     #[must_use = "the manifest identifies the leased result"]
     pub fn manifest(&self) -> &ResultManifest {
         &self.content.manifest
+    }
+
+    /// Record the actual elapsed worker cost of regenerating this immutable
+    /// result. An observed execution is not an extra access or identity input.
+    /// # Errors
+    /// Returns an error if the observation mutex is unavailable.
+    pub fn record_regeneration(&self, elapsed: Duration) -> Result<()> {
+        let root = space::UsageRoot::Result(self.content.id);
+        let mut pins = self.content.data.inner.lock_pins()?;
+        pins.record_regeneration(root, elapsed);
+        drop(pins);
+        Ok(())
     }
 
     /// Allocated bytes for each distinct blob held by this result lease.

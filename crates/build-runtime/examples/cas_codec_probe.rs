@@ -76,7 +76,9 @@ mod linux {
                 .read_window(&mut encoder, Arc::clone(&input.file), offset, (), None)
                 .await?;
             while let Some((frame, width)) = window.next_frame().await? {
-                wire.extend_from_slice(&frame);
+                for chunk in frame.into_chunks() {
+                    wire.extend_from_slice(&chunk);
+                }
                 offset = offset
                     .checked_add(u64::try_from(width)?)
                     .context("probe file offset overflow")?;
