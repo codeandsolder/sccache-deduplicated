@@ -1785,7 +1785,8 @@ fn placement_retries_preserve_overlapping_input_tree_closures() -> Result<()> {
     assert_eq!(placement.blobs.as_ref(), &expected);
     assert_eq!(placement.trees.len(), 2);
     assert!(placement.trees.iter().all(|tree| tree.len() == 4096));
-    let encoded = placement.query.encoded()?;
+    assert!(placement.query.get().is_none());
+    let encoded = placement.package_query(placement.blobs()).encoded()?;
     assert_eq!(
         sccache_binary_codec::decode::<Vec<BlobRef>>(&encoded, encoded.len() as u64)?,
         expected
@@ -1870,7 +1871,11 @@ fn verify_placement_retry_failures(
         };
         assert!(Arc::ptr_eq(placement, reservation.placement_inputs()));
         assert_eq!(
-            reservation.placement_inputs().query.encoded()?.as_ptr(),
+            reservation
+                .placement_inputs()
+                .package_query(placement.blobs())
+                .encoded()?
+                .as_ptr(),
             encoded.as_ptr()
         );
         assert_eq!(preparation_counts(service), (1, 8192));
@@ -2892,7 +2897,8 @@ fn placement_package_discovery_is_fresh_across_retries() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let service = service(directory.path())?;
     let bytes = b"package payload".repeat(4096);
-    let tree = input_tree(&[("payload", &bytes)])?;
+    let other = b"unrelated archive payload";
+    let tree = input_tree(&[("payload", &bytes), ("other", other)])?;
     let id = tree.id()?;
     let mut request = request()?;
     request.root = ExecutionRoot {
@@ -2917,25 +2923,45 @@ fn placement_package_discovery_is_fresh_across_retries() -> Result<()> {
     };
     let preparation = Arc::clone(first.placement_inputs());
     assert_eq!(
-        run(service.placement_package_catalog(&preparation))
+        run(service.placement_package_catalog(&preparation, preparation.blobs()))
             .archives()
             .count(),
         0
     );
     drop(first);
     let (_package, archive) = import_fixture_package(&service.worker, &bytes)?;
+    let (_other, other_archive) = import_fixture_package(&service.worker, other)?;
     let SchedulePreparation::Dispatch(retry) =
         service.prepare_schedule(ticket, &request, test_peer(9), selection())?
     else {
         bail!("expected retry");
     };
     assert!(Arc::ptr_eq(&preparation, retry.placement_inputs()));
-    assert!(
-        run(service.placement_package_catalog(retry.placement_inputs()))
+    let missing = Arc::new(BTreeMap::from([(
+        ContentId::of(&bytes),
+        u64::try_from(bytes.len())?,
+    )]));
+    let selected = run(service.placement_package_catalog(retry.placement_inputs(), &missing));
+    assert_eq!(
+        selected
             .archives()
-            .any(|offer| offer.blob == archive)
+            .map(|offer| offer.blob.id)
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([archive.id])
     );
-    assert_eq!(preparation_counts(&service), (1, 1));
+    let all = run(service.placement_package_catalog(retry.placement_inputs(), preparation.blobs()));
+    assert_eq!(
+        all.archives()
+            .map(|offer| offer.blob.id)
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([archive.id, other_archive.id])
+    );
+    assert!(
+        run(service
+            .placement_package_catalog(retry.placement_inputs(), &Arc::new(BTreeMap::new()),))
+        .is_empty()
+    );
+    assert_eq!(preparation_counts(&service), (1, 2));
     drop(retry);
     service.close(ticket, Publisher::Client)?;
     drop(service);

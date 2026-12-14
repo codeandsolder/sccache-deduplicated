@@ -384,6 +384,11 @@ pub(super) async fn package_response(
     native_response(operation, result)
 }
 
+type PackageInputsPlanner = dyn Fn(&crate::dist::NativeAssignment) -> Result<Arc<crate::dist::NativeInputBlobs>>
+    + Send
+    + Sync
+    + 'static;
+
 pub(super) type QuotePlanner = dyn Fn(
         &crate::dist::NativeAssignment,
         NetworkSnapshot,
@@ -465,6 +470,11 @@ where
     let observe_result: Arc<ResultObserver<'static>> = Arc::new(observe_result);
     let watch_registrations = register_native_watches(&tls, &sessions, &observe_result, &gate)?;
     let source_plan: Arc<SourcePlanner<'static>> = Arc::new(source_plan);
+    let package_inputs: Arc<PackageInputsPlanner> = {
+        let scheduler = Arc::clone(&scheduler);
+        Arc::new(move |assignment| scheduler.placement_package_inputs(assignment))
+    };
+    let quote_package_inputs = Arc::clone(&package_inputs);
     let commit_routes = CommitRoutes {
         sessions: Arc::clone(&sessions),
         worker_name: Arc::new(move |peer| scheduler.handle_get_worker_name(peer).ok().flatten()),
@@ -510,6 +520,7 @@ where
                     Arc::clone(&schedule_sessions),
                     Arc::clone(&schedule_network),
                     Arc::clone(&allocate),
+                    Arc::clone(&package_inputs),
                     metadata_limit,
                     sccache_timing::timeouts().scheduler_allocation(),
                 )
@@ -520,6 +531,7 @@ where
                     Arc::clone(&quote_sessions),
                     Arc::clone(&quote_network),
                     Arc::clone(&quote),
+                    Arc::clone(&quote_package_inputs),
                     metadata_limit,
                 )
             },
@@ -1883,6 +1895,7 @@ async fn quote_response(
     sessions: Arc<NativeSessions>,
     network: Arc<NetworkMeter>,
     quote: Arc<QuotePlanner>,
+    package_inputs: Arc<PackageInputsPlanner>,
     limit: usize,
 ) -> Response {
     if request.header("Content-Type") != Some("application/octet-stream") {
@@ -1928,26 +1941,31 @@ async fn quote_response(
                 return encode(&RecomputeQuoteReply::Unavailable, limit);
             }
         };
+        let assignment = crate::dist::NativeAssignment {
+            scheduler_incarnation: 0,
+            trace: None,
+            ticket,
+            spec,
+            input_blobs: Arc::clone(prepared.placement.blobs()),
+            input_closure: crate::dist::NativeInputClosure::from_trees(Arc::clone(
+                prepared.placement.trees(),
+            )),
+            estimated_result_bytes: None,
+            receiver: Some((requester, receiver)),
+            delivery_profile: Some(profile),
+            recompute: None,
+        };
+        let (assignment, missing) = tokio::task::spawn_blocking(move || {
+            let missing = package_inputs(&assignment)?;
+            Ok::<_, anyhow::Error>((assignment, missing))
+        })
+        .await??;
         let packages = sessions
-            .placement_package_catalog(&prepared.placement)
+            .placement_package_catalog(&prepared.placement, &missing)
             .await;
         let (reply, prepared) = tokio::task::spawn_blocking(move || {
             let mut snapshot = network.snapshot();
             snapshot.interfaces = crate::dist::cluster::interface_report();
-            let assignment = crate::dist::NativeAssignment {
-                scheduler_incarnation: 0,
-                trace: None,
-                ticket,
-                spec,
-                input_blobs: Arc::clone(prepared.placement.blobs()),
-                input_closure: crate::dist::NativeInputClosure::from_trees(Arc::clone(
-                    prepared.placement.trees(),
-                )),
-                estimated_result_bytes: None,
-                receiver: Some((requester, receiver)),
-                delivery_profile: Some(profile),
-                recompute: None,
-            };
             let reply = quote(
                 &assignment,
                 snapshot,
@@ -1977,6 +1995,7 @@ async fn schedule_response<A, Fut>(
     sessions: Arc<NativeSessions>,
     network: Arc<NetworkMeter>,
     allocate: Arc<A>,
+    package_inputs: Arc<PackageInputsPlanner>,
     limit: usize,
     allocation_timeout: Duration,
 ) -> Response
@@ -2016,13 +2035,21 @@ where
         let result = tokio::time::timeout(allocation_timeout, async {
             let placement_sessions = Arc::clone(&sessions);
             let prepared = tokio::task::spawn_blocking(move || {
-                prepare_schedule(&sessions, &network, requester, schedule)
+                Ok::<_, anyhow::Error>(
+                    match prepare_schedule(&sessions, &network, requester, schedule)? {
+                        Ok((reservation, assignment, snapshot)) => {
+                            let missing = package_inputs(&assignment)?;
+                            Ok((reservation, assignment, snapshot, missing))
+                        }
+                        Err(replay) => Err(replay),
+                    },
+                )
             })
             .await??;
             match prepared {
-                Ok((reservation, assignment, snapshot)) => {
+                Ok((reservation, assignment, snapshot, missing)) => {
                     let packages = placement_sessions
-                        .placement_package_catalog(reservation.placement_inputs())
+                        .placement_package_catalog(reservation.placement_inputs(), &missing)
                         .await;
                     drop(placement_sessions);
                     let reply = allocate(assignment, snapshot, Arc::new(packages)).await;
