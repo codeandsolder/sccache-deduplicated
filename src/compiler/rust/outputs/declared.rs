@@ -290,7 +290,7 @@ mod tests {
         for (extra, expected) in [
             (
                 &["--emit=link,dep-info", "--out-dir=out"][..],
-                vec!["out/libsample.rlib", "out/sample.d"],
+                vec!["libsample.rlib"],
             ),
             (
                 &[
@@ -328,13 +328,6 @@ mod tests {
             let actual = plan(&cwd, &arguments, &elf, "sample")?
                 .context("expected declared output layout")?;
             let actual = actual.into_iter().collect::<BTreeSet<_>>();
-            // The first invocation uses ordinary basename delivery; dep-info
-            // is synthesized by the existing non-exact frontend.
-            let expected = if extra[0] == "--emit=link,dep-info" && extra.len() == 2 {
-                vec!["libsample.rlib"]
-            } else {
-                expected
-            };
             assert_eq!(
                 actual,
                 expected.into_iter().map(str::to_owned).collect(),
