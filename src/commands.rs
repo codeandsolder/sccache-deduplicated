@@ -1113,6 +1113,27 @@ impl<'a> CompileSession<'a> {
     }
 
     #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    pub(crate) fn build_dispatch_capacity(&self) -> usize {
+        let local = self.jobserver.capacity();
+        let execution_capacity = self.config.shared_daemon.as_ref().map_or(local, |shared| {
+            shared.max_executors.map_or_else(
+                || local.saturating_mul(6).max(1),
+                std::num::NonZeroUsize::get,
+            )
+        });
+        // A caller-owned compile uses a separate observation connection.
+        // Leave one public slot for control requests.
+        let connections_per_action = if self.config.client_side_mode { 2 } else { 1 };
+        (self
+            .config
+            .connection_limits
+            .capacity(execution_capacity)
+            .saturating_sub(1)
+            / connections_per_action)
+            .max(1)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
     pub(crate) const fn script_timeout_secs(&self) -> u64 {
         self.config.compile_limits.execution_timeout_secs
     }
