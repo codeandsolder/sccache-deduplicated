@@ -166,13 +166,43 @@ impl NativeResultSession {
             path,
         };
         locator.validate()?;
+        let Some(package) = self.acquire_retained_package(&locator, offline)? else {
+            return Ok(None);
+        };
+        let receipt = package.receipt;
+        let retained = self
+            .packages
+            .lock()
+            .map_err(|_| anyhow::anyhow!("intermediate package map poisoned"))?
+            .get(&receipt)
+            .cloned();
+        if let Some(retained) = retained {
+            return Ok(Some(retained));
+        }
+        let index = IndexedRegistryPackage::new(package)?;
+        self.record_blobs(index.blobs().clone())?;
+        let package = Arc::new(RetainedRegistryPackage::new(index)?);
+        let mut retained = self
+            .packages
+            .lock()
+            .map_err(|_| anyhow::anyhow!("intermediate package map poisoned"))?;
+        let package = Arc::clone(retained.entry(receipt).or_insert(package));
+        drop(retained);
+        Ok(Some(package))
+    }
+
+    pub(crate) fn acquire_retained_package(
+        &self,
+        locator: &super::PackageLocator,
+        offline: bool,
+    ) -> Result<Option<crate::build_runtime::RetainedPackage>> {
         for _ in 0..3 {
             self.check()?;
             let runtime = crate::http_client::io_runtime()?;
             let package = if offline {
-                runtime.block_on(self.client.lookup_package_tree(identity))?
+                runtime.block_on(self.client.lookup_package_tree(locator.identity))?
             } else {
-                Some(runtime.block_on(self.client.acquire_package_tree(&locator))?)
+                Some(runtime.block_on(self.client.acquire_package_tree(locator))?)
             };
             let Some(package) = package else {
                 return Ok(None);
@@ -182,29 +212,28 @@ impl NativeResultSession {
                 .retain_package(self.group, &package)
                 .map_err(|error| self.client.recover_error(error))?
             {
-                let receipt = package.receipt;
-                let retained = self
-                    .packages
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("intermediate package map poisoned"))?
-                    .get(&receipt)
-                    .cloned();
-                if let Some(retained) = retained {
-                    return Ok(Some(retained));
-                }
-                let index = IndexedRegistryPackage::new(package)?;
-                self.record_blobs(index.blobs().clone())?;
-                let package = Arc::new(RetainedRegistryPackage::new(index)?);
-                let mut retained = self
-                    .packages
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("intermediate package map poisoned"))?;
-                let package = Arc::clone(retained.entry(receipt).or_insert(package));
-                drop(retained);
                 return Ok(Some(package));
             }
         }
         anyhow::bail!("package owner disappeared before build retention")
+    }
+
+    #[cfg(feature = "dist-server")]
+    pub(crate) fn retain_installation_original(
+        &self,
+        locator: &super::PackageLocator,
+        source: crate::build_runtime::PackageSource,
+        tree: crate::build_runtime::TreeId,
+        offline: bool,
+    ) -> Result<()> {
+        let original = self
+            .acquire_retained_package(locator, offline)?
+            .context("original Rust installer unavailable")?;
+        ensure!(
+            original.receipt.source == source && original.receipt.tree == tree,
+            "Rust installer provenance changed during acquisition"
+        );
+        self.record_blobs(original.manifest.blobs()?)
     }
 
     /// Return only a package receipt acquired by this live retention group.

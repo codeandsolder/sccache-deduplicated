@@ -3,6 +3,7 @@
 //! No external Cargo process, Cargo job queue or Cargo fingerprint database.
 mod destination;
 mod fix;
+mod managed_toolchain;
 mod metadata;
 
 use crate::{build_plan, commands::CompileSession, config::Config};
@@ -118,6 +119,8 @@ pub struct RustBuildArgs {
     rustc: Option<PathBuf>,
     #[arg(long, conflicts_with_all = ["rustc", "toolchain"])]
     toolchain_root: Option<PathBuf>,
+    #[arg(long, hide = true)]
+    managed_installation: Option<PathBuf>,
     #[arg(long)]
     import_root: Option<PathBuf>,
     #[arg(long)]
@@ -479,6 +482,23 @@ fn project_directory(args: &RustBuildArgs, cwd: &Path) -> Result<PathBuf> {
     }
 }
 
+/// The planner exports its physical intermediate root to build scripts and
+/// test processes. Recursive native invocations own a new namespace; their
+/// publication target must not be inherited from the parent compiler lease.
+fn frontend_environment(
+    mut environment: std::collections::BTreeMap<OsString, OsString>,
+) -> std::collections::BTreeMap<OsString, OsString> {
+    if let Some(root) = environment.remove(OsStr::new("SCCACHE_CANONICAL_TARGET_ROOT")) {
+        for name in ["CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"] {
+            if environment.get(OsStr::new(name)) == Some(&root) {
+                environment.remove(OsStr::new(name));
+            }
+        }
+    }
+    environment.remove(OsStr::new("SCCACHE_CANONICAL_BUILD_ROOT"));
+    environment
+}
+
 fn execute(mut args: RustBuildArgs, purpose: Purpose, handoff: Option<PathBuf>) -> Result<i32> {
     args.normalize_fix()?;
     if args.frozen {
@@ -504,7 +524,7 @@ fn execute_once(
     }
 
     let cwd = std::env::current_dir()?;
-    let environment: std::collections::BTreeMap<_, _> = std::env::vars_os().collect();
+    let environment = frontend_environment(std::env::vars_os().collect());
     let import = import_root(args, &cwd, &environment);
     let WorkspaceSnapshot {
         workspace,
@@ -549,13 +569,8 @@ fn execute_once(
         }
         return Ok(0);
     }
-    let installation = args.toolchain_root.as_deref().or_else(|| {
-        if args.rustc.is_none() && args.toolchain.is_none() {
-            settings.toolchain_root()
-        } else {
-            None
-        }
-    });
+    let managed = managed_toolchain::select(args, &cwd, &settings, args.offline)?;
+    let installation = managed.as_ref().map(managed_toolchain::Installation::root);
     if args.mode == Mode::Fmt {
         return metadata::format_sources(
             &workspace,
@@ -602,10 +617,15 @@ fn selected_compiler(
     cwd: &Path,
     installation: Option<&Path>,
 ) -> Result<CompilerIdentity> {
-    installation.map_or_else(
-        || CompilerIdentity::discover(cwd, args.rustc.as_deref(), args.toolchain.as_deref()),
-        |root| CompilerIdentity::from_root(cwd, root),
-    )
+    if let Some(root) = installation {
+        CompilerIdentity::from_root(cwd, root)
+    } else {
+        let explicit = args
+            .rustc
+            .as_deref()
+            .context("managed Rust installation required")?;
+        CompilerIdentity::from_executable(cwd, explicit)
+    }
 }
 
 const RESOLUTION_FILE: &str = "resolution";
@@ -1049,7 +1069,7 @@ fn execute_plan(
     Ok(0)
 }
 
-fn parse(mut args: Vec<OsString>, purpose: Purpose, handoff: Option<PathBuf>) -> Result<i32> {
+fn normalize_toolchain_prefix(mut args: Vec<OsString>) -> Vec<OsString> {
     if let Some(toolchain) = args
         .get(1)
         .and_then(|arg| arg.to_str())
@@ -1062,6 +1082,11 @@ fn parse(mut args: Vec<OsString>, purpose: Purpose, handoff: Option<PathBuf>) ->
             [OsString::from("--toolchain"), OsString::from(toolchain)],
         );
     }
+    args
+}
+
+fn parse(args: Vec<OsString>, purpose: Purpose, handoff: Option<PathBuf>) -> Result<i32> {
+    let args = normalize_toolchain_prefix(args);
     // Cargo accepts options both before and after the command. Clap handles
     // these identically; toolchain insertion must precede application args.
     match RustBuildArgs::try_parse_from(args) {
@@ -1106,6 +1131,7 @@ pub fn run_if_requested() -> Option<Result<i32>> {
     let mut args: Vec<_> = std::env::args_os().collect();
     let first = args.get(1)?.to_str()?;
     let purpose = match first {
+        "--native-toolchain-run" => return Some(managed_toolchain::run_runtime(&args[2..])),
         "--native-project-directory" => Purpose::ProjectDirectory,
         "--native-runtime-packages" => Purpose::RuntimePackages,
         "--native-rust" => Purpose::Execute,
@@ -1164,6 +1190,35 @@ pub fn run_if_requested() -> Option<Result<i32>> {
 mod tests {
     use super::*;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    #[test]
+    fn nested_frontend_ignores_only_inherited_compiler_coordinates() {
+        let input = |target: &str| {
+            std::collections::BTreeMap::from([
+                ("SCCACHE_CANONICAL_BUILD_ROOT".into(), "/project".into()),
+                (
+                    "SCCACHE_CANONICAL_TARGET_ROOT".into(),
+                    "/lease/intermediates".into(),
+                ),
+                (
+                    "CARGO_BUILD_BUILD_DIR".into(),
+                    "/lease/intermediates".into(),
+                ),
+                ("CARGO_TARGET_DIR".into(), target.into()),
+                ("CARGO_HOME".into(), "/registry".into()),
+            ])
+        };
+        let inherited = frontend_environment(input("/lease/intermediates"));
+        assert_eq!(
+            inherited,
+            std::collections::BTreeMap::from([("CARGO_HOME".into(), "/registry".into())])
+        );
+        let explicit = frontend_environment(input("/explicit"));
+        assert_eq!(
+            explicit.get(OsStr::new("CARGO_TARGET_DIR")),
+            Some(&OsString::from("/explicit"))
+        );
+    }
 
     #[test]
     fn project_directory_uses_only_frontend_manifest_selection() -> Result<()> {
