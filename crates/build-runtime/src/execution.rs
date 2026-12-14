@@ -6,7 +6,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
-    fs::{self, File},
+    fs::File,
     io::{Read, Seek, SeekFrom},
     os::{
         fd::AsRawFd,
