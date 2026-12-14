@@ -503,7 +503,7 @@ mod tests {
 
     #[tokio::test]
     async fn large_spool_reclaims_oldest_idle_slots_and_preserves_pinned_content() -> Result<()> {
-        let scratch = tempfile::tempdir()?;
+        let scratch = crate::store::immediate_allocation_tempdir()?;
         let fragment = rfs::statvfs(scratch.path())?.f_frsize;
         let cache = Arc::new(Cache::new(
             scratch.path(),

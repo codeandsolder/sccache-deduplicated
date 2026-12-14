@@ -779,7 +779,7 @@ target watermark. Each growth obtains both capacity and free space from one
 filesystem observation; fixed-length reservations stay exact. Decoded scratch
 eviction selects oldest idle victims in one ordered pass, checks the real
 filesystem after a batch, and never evicts pinned readers. Retrieval-flight
-registry cleanup is amortized across new keys.
+registry cleanup is amortized across new keys. Existing open FUSE backing descriptors and completed decoded spools are reused before opening the durable CAS pathname.
 
 The application currently bounds sessions, transfer sizes and concurrent
 uploads. Store admission uses allocatable filesystem bytes (statvfs), not
