@@ -1202,17 +1202,16 @@ pub trait SchedulerIncoming: Send + Sync + 'static {
         blobs: &std::collections::BTreeMap<crate::build_runtime::ContentId, u64>,
         trusted: &std::collections::BTreeSet<ServerId>,
     ) -> ExtResult<Option<ServerId>, Error>;
-    /// Select likely sources for a missing exact blob without allocating a job.
+    /// Rank and authorize an ordered batch of exact blobs using shared fleet evidence.
     /// # Errors
     /// The scheduler could not access worker state or sign a source capability.
-    fn native_blob_sources(
+    fn native_blob_source_batch(
         &self,
-        blob: crate::build_runtime::BlobRef,
+        blobs: &[(crate::build_runtime::BlobRef, Option<ServerId>)],
         requester: Option<ServerId>,
         recipient: crate::build_runtime::wire::BlobRecipient,
-        producer: Option<ServerId>,
         recovery_network: Option<&crate::build_runtime::NetworkSnapshot>,
-    ) -> ExtResult<Vec<NativeBlobSource>, Error>;
+    ) -> ExtResult<Vec<Vec<NativeBlobSource>>, Error>;
     /// Record advisory producer residency for the current worker epoch.
     fn observe_native_lifecycle(
         &self,
