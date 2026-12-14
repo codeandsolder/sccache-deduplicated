@@ -794,7 +794,9 @@ mod tests {
             anyhow::bail!("all candidates were rejected");
         };
         drop(abandoned);
-        assert_eq!(results.stats()?.entries, 4);
+        let stats = results.stats()?;
+        assert_eq!(stats.entries, 2);
+        assert_eq!(stats.discovery_entries, 2);
 
         // Refresh is exclusive and never returns a discovery hit. A reuse
         // waiter can still acquire historical results while it runs.
@@ -815,7 +817,9 @@ mod tests {
         );
         let renewed_generation = discovery_hit(&results, &provisional, &rejected, &second).await?;
         assert!(renewed_generation > second_generation);
-        assert_eq!(results.stats()?.entries, 4);
+        let stats = results.stats()?;
+        assert_eq!(stats.entries, 2);
+        assert_eq!(stats.discovery_entries, 2);
 
         // A newer metadata candidate survives loss of its worker. Its exact
         // result still requires a live owner; the origin can try an older receipt.
