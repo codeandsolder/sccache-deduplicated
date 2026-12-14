@@ -33,6 +33,7 @@ impl RustHasher {
         mut arguments: Vec<Argument<ArgData>>,
         mut canonical_paths: Option<CanonicalRustPaths>,
         target_spec: Option<PathBuf>,
+        builtin_target: Option<super::super::rust_target::LinkTargetSpec>,
         dlltool: Option<super::super::rust_dlltool::DlltoolPlan>,
         clippy_policy: Option<super::super::clippy_policy::ClippyPolicy>,
         external_linkers: usize,
@@ -146,15 +147,16 @@ impl RustHasher {
         // Keep real dep-info emission. Its records describe this execution,
         // not an approximation produced by a no-codegen origin-side probe.
         let native_link = (self.parsed_args.link_mode != RustLinkMode::None).then(|| {
-            super::super::rust_link::NativeLinkLayout::new(
-                plan.dep_info.as_ref().map(|path| path.as_path().to_owned()),
-                env_vars.clone(),
-                BTreeSet::new(),
-                BTreeSet::new(),
-                BTreeSet::new(),
+            super::super::rust_link::NativeLinkLayout {
+                dep_info: plan.dep_info.as_ref().map(|path| path.as_path().to_owned()),
+                environment: env_vars.clone(),
+                codegen_only: BTreeSet::new(),
+                link_metadata: BTreeSet::new(),
+                link_archives: BTreeSet::new(),
                 external_linkers,
-                self.parsed_args.link_mode == RustLinkMode::Split,
-            )
+                split_codegen: self.parsed_args.link_mode == RustLinkMode::Split,
+                builtin_target,
+            }
         });
         Ok(HashResult {
             // The exact observed result fingerprint is owned by the native

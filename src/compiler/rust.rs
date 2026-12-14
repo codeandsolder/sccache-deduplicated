@@ -960,7 +960,7 @@ where
         environment: env_vars,
         pool: &tokio::runtime::Handle::current(),
     }
-    .source_fact(creator, &arguments, stdin, identity, |stdout| {
+    .parsed_fact(creator, &arguments, stdin, identity, |stdout| {
         let output = std::str::from_utf8(stdout).context("Error parsing rustc output")?;
         Ok(output.lines().map(str::to_owned).collect::<Vec<_>>())
     })
@@ -2258,9 +2258,9 @@ impl CompilerQuery<'_> {
             .await
     }
 
-    /// Reuse a parsed source-dependent fact, not the raw compiler output.
+    /// Reuse a parsed compiler fact, not the raw compiler output.
     /// Key the original arguments before creating any private response file.
-    async fn source_fact<T, V>(
+    async fn parsed_fact<T, V>(
         &self,
         creator: &T,
         arguments: &[OsString],
@@ -2335,12 +2335,44 @@ impl CompilerQuery<'_> {
             .position(|arg| arg == "--")
             .unwrap_or(arguments.len());
         arguments.insert(position, "--print=crate-name".into());
-        self.source_fact(creator, &arguments, stdin, identity, |stdout| {
+        self.parsed_fact(creator, &arguments, stdin, identity, |stdout| {
             let name = std::str::from_utf8(stdout)?.trim();
             anyhow::ensure!(!name.is_empty(), "rustc did not report a crate name");
             Ok(name.to_owned())
         })
         .await
+    }
+
+    /// A single compact catalog supplies built-in target membership and
+    /// linker metadata. Crate names, custom target search paths, and sysroot
+    /// overrides do not affect rustc's built-in definitions.
+    pub(super) async fn builtin_target_catalog<T: CommandCreatorSync>(
+        &self,
+        creator: &T,
+        compiler_identity: ContentId,
+    ) -> Result<BTreeMap<String, super::rust_target::LinkTargetSpec>> {
+        let environment = synthetic_query_environment(self.environment, false);
+        let query = CompilerQuery {
+            environment: &environment,
+            ..*self
+        };
+        query
+            .parsed_fact(
+                creator,
+                &[
+                    "-Zunstable-options".into(),
+                    "--print=all-target-specs-json".into(),
+                ],
+                None,
+                Some(compiler_identity),
+                |stdout| {
+                    let catalog: BTreeMap<String, super::rust_target::LinkTargetSpec> =
+                        serde_json::from_slice(stdout)?;
+                    anyhow::ensure!(!catalog.is_empty(), "rustc reported no built-in targets");
+                    Ok(catalog)
+                },
+            )
+            .await
     }
 
     pub(super) async fn target_fact<T: CommandCreatorSync>(
@@ -3860,11 +3892,11 @@ where
         let target = compilation_target(&effective_arguments, &self.host, &cwd)?;
         crate::server::activity::compiler_details(&self.version, &self.host, &target);
         let compiler_identity = compiler_query_identity(&compiler_shlibs_digests);
-        let named_target = if explicit_target.is_none() && target != self.host {
+        let (named_target, builtin_target) = if explicit_target.is_none() && target != self.host {
             let unstable_options = effective_arguments.iter().any(|arg| {
                 matches!(arg.get_data(), Some(Unstable(ArgAssignment { key: opt, .. })) if opt == "unstable-options")
             });
-            super::rust_target::TargetQuery {
+            let resolved = super::rust_target::TargetQuery {
                 creator,
                 query: CompilerQuery {
                     executable: &self.executable,
@@ -3879,10 +3911,16 @@ where
                 unstable_options,
             }
             .discover()
-            .await?
+            .await?;
+            match resolved {
+                super::rust_target::ResolvedTarget::Builtin(spec) => (None, Some(spec)),
+                super::rust_target::ResolvedTarget::Custom(spec) => (Some(spec), None),
+            }
         } else {
-            None
+            (None, None)
         };
+        #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+        let _ = builtin_target;
         let target_spec = explicit_target
             .as_ref()
             .or_else(|| named_target.as_ref().map(|spec| &spec.path));
@@ -4136,6 +4174,24 @@ where
             } else {
                 0
             };
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let builtin_link_target = if external_linkers != 0 && target_spec.is_none() {
+            Some(match builtin_target {
+                Some(spec) => spec,
+                None => CompilerQuery {
+                    executable: &self.executable,
+                    cwd: &cwd,
+                    environment: &env_vars,
+                    pool,
+                }
+                .builtin_target_catalog(creator, compiler_identity)
+                .await?
+                .remove(&target)
+                .context("missing built-in linker target")?,
+            })
+        } else {
+            None
+        };
         let output_dir = cwd.join(&self.parsed_args.output_dir);
         // rustc creates --out-dir even when dep-info is not requested.
         // Establish that output directory before packaging its topology.
@@ -4252,6 +4308,7 @@ where
                 effective_arguments,
                 canonical_paths,
                 target_spec.cloned(),
+                builtin_link_target,
                 dlltool_plan,
                 clippy_policy,
                 external_linkers,
@@ -5802,15 +5859,16 @@ where
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let native_link = (self.parsed_args.link_mode != RustLinkMode::None).then(|| {
             if self.parsed_args.link_mode == RustLinkMode::Whole {
-                return super::rust_link::NativeLinkLayout::new(
-                    None,
-                    env_vars.clone(),
-                    BTreeSet::new(),
-                    BTreeSet::new(),
-                    BTreeSet::new(),
+                return super::rust_link::NativeLinkLayout {
+                    dep_info: None,
+                    environment: env_vars.clone(),
+                    codegen_only: BTreeSet::new(),
+                    link_metadata: BTreeSet::new(),
+                    link_archives: BTreeSet::new(),
                     external_linkers,
-                    false,
-                );
+                    split_codegen: false,
+                    builtin_target: builtin_link_target,
+                };
             }
             let mut retained = abs_externs
                 .iter()
@@ -5895,18 +5953,20 @@ where
                 .filter(|path| !retained.contains(*path))
                 .cloned()
                 .collect();
-            super::rust_link::NativeLinkLayout::new(
-                self.parsed_args
+            super::rust_link::NativeLinkLayout {
+                dep_info: self
+                    .parsed_args
                     .dep_info
                     .as_ref()
                     .map(|name| cwd.join(&self.parsed_args.output_dir).join(name)),
-                env_vars.clone(),
+                environment: env_vars.clone(),
                 codegen_only,
                 link_metadata,
                 link_archives,
                 external_linkers,
-                true,
-            )
+                split_codegen: true,
+                builtin_target: builtin_link_target,
+            }
         });
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let standalone_source_projection = native_discovery
@@ -7997,20 +8057,7 @@ mod test {
                     let CompilerArguments::Ok(parsed) = parsed else {
                         anyhow::bail!("fixture compilation was not parsed");
                     };
-                    assert!(
-                        super::super::rust_target::TargetQuery {
-                            creator: &creator,
-                            query: query(),
-                            compiler_identity: identity,
-                            target,
-                            sysroot: None,
-                            crate_name: name,
-                            unstable_options: false,
-                        }
-                        .discover()
-                        .await?
-                        .is_none()
-                    );
+                    assert_builtin_link_spec(&creator, query(), identity, target, name).await?;
                     let types = crate_types::discover(
                         &parsed.arguments,
                         None,
@@ -8040,10 +8087,59 @@ mod test {
                         Some(archive.canonicalize()?)
                     );
                     assert_eq!(memo.hits(), if name == "first" { 0 } else { 3 });
+                    if name == "second" {
+                        assert_builtin_link_spec(
+                            &creator,
+                            query(),
+                            identity,
+                            "aarch64-unknown-linux-musl",
+                            name,
+                        )
+                        .await?;
+                        assert_eq!(memo.hits(), 4);
+                    }
                 }
                 Ok(())
             })
             .await
+    }
+
+    #[cfg(all(
+        feature = "dist-client",
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    async fn assert_builtin_link_spec<T: CommandCreatorSync>(
+        creator: &T,
+        query: CompilerQuery<'_>,
+        identity: ContentId,
+        target: &str,
+        name: &str,
+    ) -> Result<()> {
+        let super::super::rust_target::ResolvedTarget::Builtin(spec) =
+            (super::super::rust_target::TargetQuery {
+                creator,
+                query,
+                compiler_identity: identity,
+                target,
+                sysroot: None,
+                crate_name: name,
+                unstable_options: false,
+            })
+            .discover()
+            .await?
+        else {
+            anyhow::bail!("built-in target resolved to caller file");
+        };
+        assert_eq!(spec.arch.as_deref(), target.split('-').next());
+        assert_eq!(spec.os.as_deref(), Some("linux"));
+        assert!(
+            spec.linker_flavor
+                .as_deref()
+                .is_some_and(|flavor| flavor.starts_with("gnu"))
+        );
+        Ok(())
     }
 
     #[cfg(all(
