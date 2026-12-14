@@ -874,7 +874,8 @@ impl DriverProbe {
             }
         } else {
             crate::compiler::c::CToolchainPackager::probe_toolchain(
-                self.kind,
+                self.kind
+                    .context("missing C compiler family for source query")?,
                 &command.clone().into_spec()?,
             )?
         };

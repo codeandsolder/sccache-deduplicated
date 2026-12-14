@@ -5500,9 +5500,17 @@ where
             ));
         }
 
+        // Keep the original extern operands for rustc's diagnostics and resolution,
+        // but only stage their contents when the dependency inventory selected them.
+        // Opaque compiler extensions and incomplete inventories retain all externs.
         let inputs = source_files
             .iter()
-            .chain(abs_externs.iter())
+            .chain(
+                abs_externs
+                    .iter()
+                    .zip(&extern_hashes)
+                    .filter_map(|(path, digest)| digest.is_some().then_some(path)),
+            )
             .chain(abs_staticlibs.iter())
             .chain(archive_lookup_paths.iter())
             .chain(archive_members.iter())
