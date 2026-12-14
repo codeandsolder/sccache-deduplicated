@@ -17656,7 +17656,6 @@ fn declared_command_manifest(root: &Path) -> Result<(PathBuf, serde_json::Value)
     mounts.insert("/src".into(), serde_json::json!({"source":source}));
     let manifest = serde_json::json!({
         "reproducible": true,
-        "platform_contract": PLATFORM,
         "executable": "/usr/bin/sh",
         "arguments": ["-c", "set -eu; if test -e optional; then echo failed >&2; exit 7; fi; IFS= read -r data < input; IFS= read -r supplied; printf '%s:%s:%s' \"$PREFIX\" \"$data\" \"$supplied\" > /out/generated; /usr/bin/stat -c %Y input > /out/timestamp; if test -x input; then printf executable > /out/mode; else printf ordinary > /out/mode; fi; /usr/bin/touch -d @12345 /out/generated /out/timestamp /out/mode /out; printf 'stdout\\n'; printf 'stderr\\n' >&2"],
         "cwd": "/src",

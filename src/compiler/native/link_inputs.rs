@@ -3,6 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
 
@@ -624,6 +625,18 @@ fn managed_compound_driver_uses_installed_tools_and_captures_external_ones() -> 
         managed_driver_environment(&input, driver, &closure, capture, Some(&managed))
     };
     assert!(covered(&driver, &capture)?);
+    let layout = managed.layout()?;
+    let builder = pkg::ToolchainPackageBuilder::new();
+    let retained =
+        |builder: &pkg::ToolchainPackageBuilder, projected: Option<&Path>, path: &Path| {
+            LinkInputs::retained_link_input(builder, Some(&layout), projected, path)
+        };
+    assert_eq!(
+        retained(&builder, None, Path::new("/bin/clang"))?.map(|blob| blob.id),
+        Some(crate::build_runtime::ContentId::of(b"clang"))
+    );
+    assert!(retained(&builder, None, Path::new("/bin/nonexistent"))?.is_none());
+    assert!(retained(&builder, Some(Path::new("/bin")), Path::new("/bin/clang"))?.is_none());
     let custom = root.join("custom-assembler");
     driver.tools.insert(custom.clone());
     assert!(!covered(&driver, &capture)?);
@@ -632,6 +645,7 @@ fn managed_compound_driver_uses_installed_tools_and_captures_external_ones() -> 
         .environment
         .insert("LD_LIBRARY_PATH".into(), root.as_os_str().to_owned());
     assert!(!covered(&driver, &capture)?);
+    drop(layout);
     drop(managed);
     drop(transport);
     broker.join().expect("installation broker panicked")?;
@@ -1594,6 +1608,33 @@ impl LinkInputs {
         Ok(())
     }
 
+    fn retained_link_input(
+        inputs: &pkg::ToolchainPackageBuilder,
+        environment: Option<&crate::server::shared::installations::PreparedEnvironment>,
+        relative_root: Option<&Path>,
+        physical: &Path,
+    ) -> Result<Option<crate::build_runtime::BlobRef>> {
+        let Some(environment) = environment else {
+            return Ok(None);
+        };
+        let unchanged = |path: &Path| {
+            !relative_root.is_some_and(|root| path.starts_with(root))
+                && path.strip_prefix("/").is_ok_and(|relative| {
+                    inputs.native_path(path).is_ok_and(|destination| {
+                        destination.as_bytes() == relative.as_os_str().as_encoded_bytes()
+                    })
+                })
+        };
+        if !unchanged(physical) {
+            return Ok(None);
+        }
+        let Some((resolved, blob)) = environment.file_location(physical)? else {
+            return Ok(None);
+        };
+        let resolved = Path::new(OsStr::from_bytes(resolved.as_bytes()));
+        Ok(unchanged(resolved).then_some(blob))
+    }
+
     fn add_selected_link_inputs(
         &self,
         inputs: &mut pkg::ToolchainPackageBuilder,
@@ -1601,6 +1642,10 @@ impl LinkInputs {
         closure: &mut closure::LinkClosure,
         generated_paths: &BTreeSet<PathBuf>,
         mut normalized: BTreeMap<PathBuf, Vec<u8>>,
+        (environment, relative_root): (
+            Option<&crate::server::shared::installations::PreparedEnvironment>,
+            Option<&Path>,
+        ),
     ) -> Result<()> {
         let generated = |path: &Path| {
             generated_paths.contains(path) || driver.compilation.generated.contains(path)
@@ -1629,7 +1674,12 @@ impl LinkInputs {
             if !generated(&file) {
                 // Package the exact bytes used to establish the execution
                 // contract, not a later read of the same pathname.
-                inputs.add_file_bytes(&self.physical(&file)?, bytes)?;
+                let physical = self.physical(&file)?;
+                if Self::retained_link_input(inputs, environment, relative_root, &physical)?
+                    .is_none_or(|blob| blob.id != crate::build_runtime::ContentId::of(&bytes))
+                {
+                    inputs.add_file_bytes(&physical, bytes)?;
+                }
             }
         }
         for file in files
@@ -1645,6 +1695,11 @@ impl LinkInputs {
         {
             if !generated(&file) {
                 let physical = self.physical(&file)?;
+                if Self::retained_link_input(inputs, environment, relative_root, &physical)?
+                    .is_some()
+                {
+                    continue;
+                }
                 if !normalized.is_empty()
                     && let Some(bytes) = normalized.remove(&physical.canonicalize()?)
                 {
@@ -1695,14 +1750,19 @@ impl LinkInputs {
             self.discover_link_closure(&driver, capture, driver.search.clone(), &generated)?;
         let preserve_search =
             preserve_search || closure.incomplete || driver.compilation.incomplete;
-        let environment = native
+        let environment_layout = native
             .map(super::NativePreparation::managed_environment)
             .transpose()?
             .flatten();
-        let mut managed =
-            managed_driver_environment(self, &driver, &closure, capture, environment.as_deref())?;
+        let mut managed = managed_driver_environment(
+            self,
+            &driver,
+            &closure,
+            capture,
+            environment_layout.as_deref(),
+        )?;
         let needs_lto_discovery = if managed
-            && let Some(environment) = &environment
+            && let Some(environment) = &environment_layout
             && let Some(lto) = &driver.gcc_lto
             && driver.plugin_loader != driver::PluginLoader::Ignored
         {
@@ -1728,7 +1788,7 @@ impl LinkInputs {
                     &driver,
                     &closure,
                     capture,
-                    environment.as_deref(),
+                    environment_layout.as_deref(),
                 )?;
             }
         }
@@ -1792,12 +1852,22 @@ impl LinkInputs {
             &generated,
             native,
         )?;
+        let retained_environment = environment_layout
+            .as_ref()
+            .map(|environment| environment.layout())
+            .transpose()?;
+        // A projected root may be an alias of its real directory. Match the
+        // same coordinate used by the package builder's relocation.
+        let projected_root = relative_root
+            .as_ref()
+            .map(|root| root.canonicalize().unwrap_or_else(|_| root.clone()));
         self.add_selected_link_inputs(
             &mut inputs,
             &mut driver,
             &mut closure,
             generated_paths,
             normalized,
+            (retained_environment.as_deref(), projected_root.as_deref()),
         )?;
         let linker_companions = linker_companion_outputs(&closure);
         let (inputs, projected_arguments) =

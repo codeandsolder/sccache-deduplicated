@@ -2916,24 +2916,20 @@ LLVM version: 6.0",
             Installations::fixture_with_compilers(mount, BTreeSet::new(), descriptors)?,
         ));
         let (transport, broker) = test_transport(ContentId::of(b"compiler-role-table"), probes)?;
-        let environment =
-            crate::server::shared::installations::prepared_installation(&mounted, |descriptor| {
-                transport.installation(descriptor)
-            })?;
-        let tool = TreePath::new(b"bin/gcc".to_vec())?;
-        let crate::build_runtime::TreeEntry::File { blob, .. } =
-            environment.manifest().entries[&tool]
-        else {
-            anyhow::bail!("managed environment lacks compiler");
-        };
-        assert_eq!(blob.id, ContentId::of(b"gcc"));
-        assert!(environment.open_blob(blob.id).is_ok());
-        drop(environment);
         let environment = crate::server::shared::installations::ManagedEnvironment::select(
             &mounted,
             |descriptor| transport.installation(descriptor),
         )?
         .context("missing environment")?;
+        let layout = environment.layout()?;
+        let tool = TreePath::new(b"bin/gcc".to_vec())?;
+        let crate::build_runtime::TreeEntry::File { blob, .. } =
+            layout.residual().manifest().entries[&tool]
+        else {
+            anyhow::bail!("managed environment lacks compiler");
+        };
+        assert_eq!(blob.id, ContentId::of(b"gcc"));
+        assert!(layout.residual().open_blob(blob.id).is_ok());
         let metadata_only = crate::server::shared::installations::ManagedEnvironment::select(
             &mounted,
             |descriptor| {
@@ -2961,6 +2957,7 @@ LLVM version: 6.0",
         assert!(matches!(alias.driver, D::Gcc { cxx: true, .. }));
         assert_eq!(alias.digest, ContentId::of(b"gcc"));
         assert!(environment.file(Path::new("/bin/missing"))?.is_none());
+        drop(layout);
         drop(environment);
         let discovery = CompilerDiscovery {
             native_digests: Some(Arc::default()),
