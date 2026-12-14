@@ -20,6 +20,11 @@ pub(super) struct Admission {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     probes: Option<Arc<super::probe_memo::ProbeMemo>>,
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    client: Option<Arc<super::NativeCompilerClient>>,
 }
 
 impl Default for Admission {
@@ -33,6 +38,11 @@ impl Default for Admission {
                 any(target_arch = "x86_64", target_arch = "aarch64")
             ))]
             probes: None,
+            #[cfg(all(
+                target_env = "gnu",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            client: None,
         }
     }
 }
@@ -52,6 +62,11 @@ impl Admission {
                 any(target_arch = "x86_64", target_arch = "aarch64")
             ))]
             probes: None,
+            #[cfg(all(
+                target_env = "gnu",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            client: None,
         }
     }
 
@@ -64,6 +79,16 @@ impl Admission {
         self
     }
 
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(super) fn with_client(mut self, client: &Arc<super::NativeCompilerClient>) -> Self {
+        self = self.with_probes(client.compiler_probes());
+        self.client = Some(Arc::clone(client));
+        self
+    }
+
     pub(super) async fn scope<F: Future>(&self, future: F) -> F::Output {
         ADMISSION.scope(self.clone(), future).await
     }
@@ -73,7 +98,7 @@ impl Admission {
 // still use the configured deadline and output budget. Do not retain a
 // preparation permit across a potentially reentrant compiler wrapper.
 pub async fn limit_detection<F: Future>(
-    client: &super::NativeCompilerClient,
+    client: &Arc<super::NativeCompilerClient>,
     future: F,
 ) -> F::Output {
     let admission = Admission::new(None, client.namespace_policy());
@@ -81,7 +106,7 @@ pub async fn limit_detection<F: Future>(
         target_env = "gnu",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
-    let admission = admission.with_probes(client.compiler_probes());
+    let admission = admission.with_client(client);
     admission.scope(future).await
 }
 
@@ -97,6 +122,17 @@ tokio::task_local! {
 pub(super) fn probe_memo() -> Option<Arc<super::probe_memo::ProbeMemo>> {
     ADMISSION
         .try_with(|admission| admission.probes.clone())
+        .ok()
+        .flatten()
+}
+
+#[cfg(all(
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(super) fn native_client() -> Option<Arc<super::NativeCompilerClient>> {
+    ADMISSION
+        .try_with(|admission| admission.client.clone())
         .ok()
         .flatten()
 }

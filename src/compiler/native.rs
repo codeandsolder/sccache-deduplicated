@@ -42,6 +42,21 @@ use crate::{
 
 use super::{Compilation, NativePackaging};
 
+#[cfg(all(
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod driver_probe;
+#[cfg(all(
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub use driver_probe::DriverProbe;
+#[cfg(all(
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(super) use driver_probe::driver_fact_environment;
 mod provenance_capture;
 pub(super) mod runtime_dependencies;
 
@@ -679,7 +694,9 @@ impl NativeCompilerClient {
         Arc::clone(&self.compiler_probes)
     }
 
-    pub(super) async fn acquire_preparation(&self) -> Result<super::preparation::Admission> {
+    pub(super) async fn acquire_preparation(
+        self: &Arc<Self>,
+    ) -> Result<super::preparation::Admission> {
         let permit = if let Some(budget) = &self.preparation {
             crate::server::activity::phase(crate::server::activity::Phase::PreparationAdmission);
             Some(budget.acquire().await?)
@@ -691,7 +708,7 @@ impl NativeCompilerClient {
             target_env = "gnu",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        let admission = admission.with_probes(self.compiler_probes());
+        let admission = admission.with_client(self);
         Ok(admission)
     }
 
@@ -1289,6 +1306,61 @@ impl NativeCompilerClient {
         })
     }
 
+    /// Dispatch an already declared action through the ordinary global result
+    /// cache, without compiler discovery or a second result-store protocol.
+    async fn execute_action(
+        self: Arc<Self>,
+        submission: broker::ActionSubmission,
+        pool: &tokio::runtime::Handle,
+    ) -> Result<NativeBuildResult> {
+        match &self.endpoint {
+            Endpoint::Direct(_) => {
+                let action = crate::dist::native::action::ActionControl::new(Duration::from_secs(
+                    self.policy.build_timeout_secs,
+                ))?;
+                let mut task = crate::dist::native::action::ActionTask::spawn(
+                    pool,
+                    action.clone(),
+                    crate::server::activity::inherit_blocking(move || {
+                        let Endpoint::Direct(endpoint) = &self.endpoint else {
+                            unreachable!()
+                        };
+                        let mut policy = self.policy.build_policy(submission.mode);
+                        policy.delivery_umask = crate::util::current_umask();
+                        policy.relocate_split_dwarf = submission.relocate_split_dwarf;
+                        policy.gcov_delivery = submission.gcov_delivery;
+                        self.connect_http()?.for_action(action).run_action_retained(
+                            &submission.spec,
+                            &submission.inputs,
+                            &submission.destinations,
+                            &policy,
+                            (
+                                &endpoint.intermediates,
+                                // SAFETY: geteuid only queries process credentials.
+                                unsafe { libc::geteuid() },
+                            ),
+                            (submission.retained, submission.dependency_resolver),
+                        )
+                    }),
+                );
+                task.join().await
+            }
+            Endpoint::Namespace {
+                connection,
+                chunk_bytes,
+            } => {
+                broker::run_action(
+                    Arc::clone(connection),
+                    *chunk_bytes,
+                    self.policy.clone(),
+                    submission,
+                )
+                .await
+            }
+        }
+        .context(crate::errors::DistributedActionError)
+    }
+
     async fn execute(
         self: Arc<Self>,
         plan: CompilerPlan,
@@ -1316,62 +1388,22 @@ impl NativeCompilerClient {
         } else {
             Vec::new()
         };
-        let result = match &self.endpoint {
-            Endpoint::Direct(_) => {
-                let action = crate::dist::native::action::ActionControl::new(Duration::from_secs(
-                    self.policy.build_timeout_secs,
-                ))?;
-                let mut task = crate::dist::native::action::ActionTask::spawn(
-                    pool,
-                    action.clone(),
-                    crate::server::activity::inherit_blocking(move || {
-                        let Endpoint::Direct(endpoint) = &self.endpoint else {
-                            unreachable!()
-                        };
-                        let mut policy = self.policy.build_policy(mode);
-                        policy.delivery_umask = crate::util::current_umask();
-                        policy.relocate_split_dwarf = plan.relocate_split_dwarf;
-                        policy.gcov_delivery = plan.gcov_delivery;
-                        self.connect_http()?.for_action(action).run_action_retained(
-                            &plan.spec,
-                            &plan.inputs,
-                            &plan.destinations,
-                            &policy,
-                            (
-                                &endpoint.intermediates,
-                                // SAFETY: geteuid only queries process credentials.
-                                unsafe { libc::geteuid() },
-                            ),
-                            (retained, dependency_resolver),
-                        )
-                    }),
-                );
-                task.join().await
-            }
-            Endpoint::Namespace {
-                connection,
-                chunk_bytes,
-            } => {
-                broker::run_action(
-                    Arc::clone(connection),
-                    *chunk_bytes,
-                    self.policy.clone(),
-                    broker::ActionSubmission {
-                        dependency_resolver,
-                        spec: plan.spec,
-                        mode,
-                        inputs: plan.inputs,
-                        destinations: plan.destinations,
-                        retained,
-                        native_descriptors: self.native_descriptors.clone(),
-                        relocate_split_dwarf: plan.relocate_split_dwarf,
-                        gcov_delivery: plan.gcov_delivery,
-                    },
-                )
-                .await
-            }
-        }
-        .context(crate::errors::DistributedActionError)?;
+        let result = Arc::clone(&self)
+            .execute_action(
+                broker::ActionSubmission {
+                    dependency_resolver,
+                    spec: plan.spec,
+                    mode,
+                    inputs: plan.inputs,
+                    destinations: plan.destinations,
+                    retained,
+                    native_descriptors: self.native_descriptors.clone(),
+                    relocate_split_dwarf: plan.relocate_split_dwarf,
+                    gcov_delivery: plan.gcov_delivery,
+                },
+                pool,
+            )
+            .await?;
         let resolved = resolved
             .lock()
             .map_err(|_| anyhow::anyhow!("resolved link plan poisoned"))?
@@ -2084,6 +2116,11 @@ struct CompilerPlan {
     seen_live_companions: crate::build_runtime::wire::LinkOutputs,
     retained_runtime: Option<Box<runtime_dependencies::RetainedRuntimeProof>>,
     runtime_bootstrap: BTreeSet<PathBuf>,
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    probe_bootstrap: Option<super::CCompilerKind>,
     runtime_private_outputs: BTreeSet<BuildPath>,
     runtime_projected_dirs: BTreeSet<BuildPath>,
     runtime_private_roots: BTreeSet<BuildPath>,
@@ -3038,6 +3075,20 @@ impl CompilerPlan {
         if !discovery.is_some_and(|verified| self.seed_cold_runtime(verified.plan))
             && !retained_cold.is_some_and(|candidate| self.seed_cold_runtime(candidate))
         {
+            #[cfg(all(
+                target_env = "gnu",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            if let Some(kind) = self.probe_bootstrap {
+                let toolchain =
+                    super::c::CToolchainPackager::probe_bootstrap(kind, &self.spec.command)?;
+                let tree = match native {
+                    Some(native) => native.prepare_toolchain_mapping(toolchain.mapping)?,
+                    None => toolchain.mapping.prepare()?,
+                };
+                self.extend_inputs_inner(vec![tree], TreeLayerKind::RuntimeContent, true)?;
+                self.runtime_bootstrap.extend(toolchain.runtime_bootstrap);
+            }
             runtime_dependencies::seed_bootstrap(self, native)?;
         }
         Ok(DependencyDecision::Preflight { reuse: false })
@@ -3399,6 +3450,11 @@ impl CompilerPlan {
             seen_live_companions: BTreeMap::new(),
             retained_runtime: None,
             runtime_bootstrap: toolchain.runtime_bootstrap,
+            #[cfg(all(
+                target_env = "gnu",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            probe_bootstrap: None,
             runtime_private_outputs: BTreeSet::new(),
             runtime_projected_dirs: compiler_projected_dirs,
             runtime_private_roots: private_roots,

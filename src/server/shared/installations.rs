@@ -602,6 +602,20 @@ impl ManagedEnvironment {
         Ok(Arc::clone(self.layout.get_or_init(|| Arc::new(layout))))
     }
 
+    /// Compiler grammar is indexed at installation time. The fast query
+    /// path need not construct the full tree just to recognize a driver.
+    pub(crate) fn driver(
+        &self,
+        executable: &Path,
+    ) -> Option<&crate::build_runtime::CompilerDriver> {
+        let relative = executable.strip_prefix("/").ok()?;
+        self.proof
+            .index
+            .compilers
+            .get(relative.as_os_str().as_encoded_bytes())
+            .map(|compiler| &compiler.driver)
+    }
+
     /// The invocation name, not the symlink's target basename, selects
     /// compiler grammar (gcc/g++, clang/clang++, etc.).
     pub fn compiler(&self, executable: &Path) -> Result<Option<ManagedCompiler>> {

@@ -14,8 +14,34 @@ use std::{
 };
 
 #[derive(Clone)]
+pub(super) enum Executables {
+    Installed(std::sync::Arc<crate::server::shared::installations::ManagedEnvironment>),
+    Discovered(HashSet<PathBuf>),
+}
+
+impl Executables {
+    pub(super) fn contains(&self, path: &Path) -> bool {
+        match self {
+            Self::Installed(environment) => environment.file(path).is_ok_and(|blob| blob.is_some()),
+            Self::Discovered(paths) => path.canonicalize().is_ok_and(|path| paths.contains(&path)),
+        }
+    }
+
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn generation(&self) -> Option<crate::build_runtime::TreeId> {
+        match self {
+            Self::Installed(environment) => Some(environment.id()),
+            Self::Discovered(_) => None,
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct Policy {
-    pub(super) executables: HashSet<PathBuf>,
+    pub(super) executables: Executables,
     pub(super) native_target: Option<crate::build_runtime::ContentId>,
 }
 
@@ -200,10 +226,10 @@ mod retained {
 
     fn known(paths: &DiscoveryPaths, policy: &Policy) -> bool {
         !paths.executed_files.is_empty()
-            && paths.executed_files.iter().all(|path| {
-                path.canonicalize()
-                    .is_ok_and(|path| policy.executables.contains(&path))
-            })
+            && paths
+                .executed_files
+                .iter()
+                .all(|path| policy.executables.contains(path))
     }
 
     fn regular_output(path: &Path) -> Result<()> {
@@ -430,12 +456,13 @@ mod retained {
             memo: &super::super::probe_memo::ProbeMemo,
         ) -> Result<(Output, DiscoveryPaths)> {
             let key = sccache_binary_codec::encoding().digest(
-                b"c-source-preprocessing-observation-v1",
+                b"c-source-preprocessing-observation-v2",
                 &(
                     self.executable,
                     super::super::invocation_argv0(self.executable.as_os_str()),
                     self.arguments,
                     policy.native_target,
+                    policy.executables.generation(),
                     self.cwd,
                     self.environment,
                     self.stdin.map(ContentId::of),

@@ -712,7 +712,7 @@ mod target {
                 self.environment,
                 arguments.clone(),
                 self.pool,
-                super::super::compiler_query::Reuse::Verified,
+                super::super::compiler_query::Reuse::DriverInformation,
             )
             .await
             .ok()?;
@@ -1259,7 +1259,7 @@ mod target {
                 self.environment,
                 arguments,
                 self.pool,
-                super::super::compiler_query::Reuse::Verified,
+                super::super::compiler_query::Reuse::DriverInformation,
             )
             .await
             .ok()?;

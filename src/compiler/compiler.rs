@@ -797,7 +797,7 @@ pub enum CacheControl {
 
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 impl CacheControl {
-    fn native_mode(self) -> Result<crate::build_runtime::ActionMode> {
+    pub(crate) fn native_mode(self) -> Result<crate::build_runtime::ActionMode> {
         use crate::build_runtime::ActionMode;
         match self {
             Self::Default => Ok(ActionMode::Reuse),
@@ -884,25 +884,89 @@ fn is_nvidia_ptxas<P: AsRef<Path>>(p: P) -> bool {
 /// Returns true if the given path looks like a c compiler program
 ///
 /// This does not check c compilers, it only report programs that are definitely not rustc
+fn is_gnu_driver_name(p: &Path) -> bool {
+    let Some(name) = p.file_name().and_then(OsStr::to_str) else {
+        return false;
+    };
+    let name = name.to_ascii_lowercase();
+    let name = name.strip_suffix(".exe").unwrap_or(&name);
+    // GNU and LLVM distribute target-prefixed and version-suffixed drivers.
+    // This is only query routing: their actual family is still determined by
+    // the C discovery query, not inferred from the executable spelling.
+    let driver = name.rsplit_once('-').map_or(name, |(prefix, suffix)| {
+        if !suffix.is_empty()
+            && suffix
+                .split('.')
+                .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+        {
+            prefix
+        } else {
+            name
+        }
+    });
+    ["gcc", "g++", "clang", "clang++", "clang-cl", "cc", "c++"]
+        .iter()
+        .any(|family| {
+            driver == *family
+                || driver
+                    .strip_suffix(family)
+                    .is_some_and(|target| target.ends_with('-'))
+        })
+}
+
 fn is_known_c_compiler<P: AsRef<Path>>(p: P) -> bool {
-    matches!(
-        p.as_ref()
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_lowercase())
-            .as_deref(),
-        Some(
-            "cc" | "c++"
-                | "gcc"
-                | "g++"
-                | "clang"
-                | "clang++"
-                | "clang-cl"
-                | "cl"
-                | "nvc"
-                | "nvc++"
-                | "nvcc"
-        )
-    )
+    let p = p.as_ref();
+    is_gnu_driver_name(p)
+        || p.file_stem().and_then(OsStr::to_str).is_some_and(|name| {
+            matches!(
+                name.to_ascii_lowercase().as_str(),
+                "cl" | "nvc" | "nvc++" | "nvcc"
+            )
+        })
+}
+
+/// Version and sysroot discovery of the known Rust driver does not run
+/// source or build scripts. Preserve Rustup selection only at the proxy
+/// boundary, and leave explicitly arbitrary wrappers to their own contract.
+#[cfg(all(
+    feature = "dist-client",
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn rust_discovery_environment<'a>(
+    executable: &Path,
+    arguments: &[OsString],
+    environment: &'a [(OsString, OsString)],
+) -> Cow<'a, [(OsString, OsString)]> {
+    if !is_rustc_like(executable)
+        || !matches!(arguments, [arg] if arg == "-vV" || arg == "--print=sysroot")
+        || !crate::build_runtime::executable::script_interpreter(executable)
+            .is_ok_and(|script| script.is_none())
+        || environment.iter().any(|(name, value)| {
+            !value.is_empty() && matches!(name.to_str(), Some("LD_PRELOAD" | "LD_AUDIT"))
+        })
+    {
+        return Cow::Borrowed(environment);
+    }
+    let direct = executable
+        .parent()
+        .and_then(Path::parent)
+        .is_some_and(|root| root.join("lib/rustlib").is_dir());
+    let mut effective = super::rust::fact_environment(environment, false);
+    effective.retain(|(name, _)| name != "RUSTC_BOOTSTRAP");
+    if !direct {
+        effective.extend(
+            environment
+                .iter()
+                .filter(|(name, _)| {
+                    name.as_encoded_bytes().starts_with(b"RUSTUP_")
+                        || matches!(name.to_str(), Some("HOME" | "CARGO_HOME" | "USERPROFILE"))
+                })
+                .cloned(),
+        );
+    }
+    Cow::Owned(effective)
 }
 
 /// Installed compiler inputs needed during discovery. Native compilation
@@ -940,10 +1004,15 @@ impl CompilerDiscovery {
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         if let Some(memo) = &self.native_probes {
+            let environment = if source.is_none() {
+                rust_discovery_environment(executable, &arguments, environment)
+            } else {
+                Cow::Borrowed(environment)
+            };
             let invocation = super::probe_memo::Invocation::new(
                 executable,
                 cwd,
-                environment,
+                &environment,
                 arguments,
                 source.map(super::probe_memo::ProbeInput::SourceFile),
             );
@@ -1574,11 +1643,29 @@ compiler_version=__VERSION__
     let resolved_executable = resolve_compiler_avoiding_wrapper(executable, &env);
     let mut probe_arguments = vendor_detection_arguments(arguments);
     probe_arguments.push("-E".into());
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    let probe_environment = if discovery.uses_native_identity()
+        && is_gnu_driver_name(&resolved_executable)
+        && !env
+            .iter()
+            .any(|(name, value)| name == "CCC_OVERRIDE_OPTIONS" && !value.is_empty())
+        && super::c::validate_automatic_c_toolchain(&resolved_executable, &env).is_ok()
+    {
+        let mut effective =
+            super::c_driver_environment::link_environment(&probe_arguments, env.clone(), false);
+        // The vendor-identification source contains no clock macros.
+        effective.retain(|(name, _)| name != "SOURCE_DATE_EPOCH");
+        effective
+    } else {
+        env.clone()
+    };
+    #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+    let probe_environment = env.clone();
     let output = if let Some(output) = discovery
         .native_probe(
             &resolved_executable,
             cwd,
-            &env,
+            &probe_environment,
             probe_arguments.clone(),
             Some(test.clone()),
             &pool,
@@ -2060,8 +2147,13 @@ mod test {
         let f = TestFixture::new();
         let runtime = single_threaded_runtime();
         let pool = runtime.handle();
-        for (kind, integrated_as) in [("gcc", false), ("clang", true)] {
-            let compiler = f.mk_bin(kind)?;
+        for (name, kind, integrated_as) in [
+            ("gcc", "gcc", false),
+            ("clang", "clang", true),
+            ("mips-openwrt-linux-musl-gcc-14.2", "gcc", false),
+            ("aarch64-linux-gnu-clang-21", "clang", true),
+        ] {
+            let compiler = f.mk_bin(name)?;
             let creator = new_creator();
             next_command(
                 &creator,
