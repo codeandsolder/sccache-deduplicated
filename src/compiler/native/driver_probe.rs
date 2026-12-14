@@ -955,8 +955,13 @@ impl DriverProbe {
         report: bool,
     ) -> Result<ProbeAnswer> {
         let started = Instant::now();
-        let mut inputs = if let Some(managed) = &self.managed {
-            vec![managed.tree()?]
+        let image = self
+            .managed
+            .as_ref()
+            .map(|managed| managed.layout())
+            .transpose()?;
+        let mut inputs = if image.is_some() {
+            Vec::new()
         } else {
             // Scalar version facts need only the real driver and its runtime.
             let mut builder = crate::dist::pkg::ToolchainPackageBuilder::new();
@@ -1017,7 +1022,30 @@ impl DriverProbe {
         if self.shape.compile {
             scratch.insert(BuildPath::new(b"/tmp".to_vec())?);
         }
-        let root_inputs = inputs.len();
+        let directories = TreeMetadata::COMPILER_DIRECTORY;
+        let (recipe, mounts) = if let Some(image) = &image {
+            let coordinates = crate::dist::PathLayout::default();
+            let excluded =
+                super::image_mount_exclusions(&scratch, &outputs, [&coordinates, &coordinates])?;
+            let (layers, mounts) = image.apply(&mut inputs, &excluded)?;
+            (
+                TreeRecipe {
+                    directories,
+                    layers,
+                    hardlinks: BTreeSet::new(),
+                },
+                mounts,
+            )
+        } else {
+            (
+                TreeRecipe::union(
+                    directories,
+                    inputs.iter().map(crate::build_runtime::PreparedTree::id),
+                ),
+                BTreeMap::new(),
+            )
+        };
+        let root = ExecutionRoot::resolve_prepared(recipe, &inputs)?;
         if let Some(bytes) = stdin {
             let mut mapping = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
             let path = TreePath::new(b"probe-stdin".to_vec())?;
@@ -1033,20 +1061,11 @@ impl DriverProbe {
             });
             inputs.push(tree);
         }
-        let root = ExecutionRoot::resolve_prepared(
-            TreeRecipe::union(
-                TreeMetadata::COMPILER_DIRECTORY,
-                inputs[..root_inputs]
-                    .iter()
-                    .map(crate::build_runtime::PreparedTree::id),
-            ),
-            &inputs,
-        )?;
         let spec = ExecutionSpec {
             platform: self.client.policy.platform,
             root,
             command,
-            mounts: BTreeMap::new(),
+            mounts,
             outputs,
             unkeyed_environment: BTreeSet::from([b"SOURCE_DATE_EPOCH".to_vec()]),
             late_link: None,
