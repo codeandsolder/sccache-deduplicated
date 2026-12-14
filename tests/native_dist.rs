@@ -5409,32 +5409,7 @@ fn native_fresh_producer_chain_reuses_verified_outputs() -> Result<()> {
     Ok(())
 }
 
-/// Retained results must survive both an idle owner connection and the
-/// completion of an independent concurrent native build.
-#[test]
-#[ignore = "requires Linux FUSE and an isolated distributed test fleet"]
-fn native_intermediate_leases_survive_idle_and_overlapping_builds() -> Result<()> {
-    use sccache::build_runtime::{PinnedInput, intermediate_fs::intermediate_reference};
-    use std::num::NonZeroU64;
-
-    let temp = tempfile::Builder::new()
-        .prefix("native-lease-")
-        .tempdir_in("/tmp")?;
-    let root = temp.path().canonicalize()?;
-    let fleet = Fleet::start_warm(&root, 120)?;
-    let idle = NonZeroU64::MIN.saturating_add(4);
-    let mut service = cargo_fixture_service(
-        &root,
-        &fleet,
-        None,
-        ConnectionLimits {
-            idle_request_timeout_secs: idle,
-            ..Default::default()
-        },
-        None,
-    )?;
-    let config = root.join("direct.toml");
-    fs::write(&config, "client_side_mode = false\n")?;
+fn prepare_overlapping_native_leases(root: &Path) -> Result<()> {
     for role in ["left", "right"] {
         let workspace = root.join(role);
         fs::create_dir_all(workspace.join("src"))?;
@@ -5487,6 +5462,36 @@ fn main() {
 "#,
         )?;
     }
+    Ok(())
+}
+
+/// Retained results must survive both an idle owner connection and the
+/// completion of an independent concurrent native build.
+#[test]
+#[ignore = "requires Linux FUSE and an isolated distributed test fleet"]
+fn native_intermediate_leases_survive_idle_and_overlapping_builds() -> Result<()> {
+    use sccache::build_runtime::{PinnedInput, intermediate_fs::intermediate_reference};
+    use std::num::NonZeroU64;
+
+    let temp = tempfile::Builder::new()
+        .prefix("native-lease-")
+        .tempdir_in("/tmp")?;
+    let root = temp.path().canonicalize()?;
+    let fleet = Fleet::start_warm(&root, 120)?;
+    let idle = NonZeroU64::MIN.saturating_add(4);
+    let mut service = cargo_fixture_service(
+        &root,
+        &fleet,
+        None,
+        ConnectionLimits {
+            idle_request_timeout_secs: idle,
+            ..Default::default()
+        },
+        None,
+    )?;
+    let config = root.join("direct.toml");
+    fs::write(&config, "client_side_mode = false\n")?;
+    prepare_overlapping_native_leases(&root)?;
 
     let spawn = |role: &str| -> Result<Process> {
         let log = root.join(format!("{role}.log"));
