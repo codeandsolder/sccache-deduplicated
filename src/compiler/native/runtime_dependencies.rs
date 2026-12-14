@@ -1791,7 +1791,8 @@ mod tests {
             let recipe =
                 crate::build_runtime::TreeRecipe::union(metadata, [environment.id(), project.id()]);
             let inputs = [environment.clone(), project];
-            let namespace = PreparedComposition::new(recipe, &inputs)?.finish_namespace()?;
+            let namespace = crate::build_runtime::PreparedComposition::new(recipe, &inputs)?
+                .finish_namespace()?;
             let content = BTreeSet::from([BuildPath::new(b"/project/used".to_vec())?]);
             let empty = BTreeSet::new();
             projected_runtime_evidence(
