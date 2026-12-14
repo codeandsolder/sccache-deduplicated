@@ -1081,13 +1081,173 @@ pub(super) fn seed_bootstrap(
     Ok(())
 }
 
+/// Current-origin capture of a historical seed. The seed itself is only
+/// a set of coordinates; these trees retain the actual prepared content.
+pub(super) struct RuntimeSeedSnapshot {
+    base: Option<crate::build_runtime::ExecutionRoot>,
+    witnesses: BTreeMap<BuildPath, Candidate>,
+    replacements: BTreeSet<BuildPath>,
+    files: BTreeMap<BuildPath, bool>,
+    clock: Option<crate::build_runtime::MetadataClock>,
+    members: PreparedTree,
+    content: PreparedTree,
+}
+
+impl RuntimeSeedSnapshot {
+    fn blob(&self, path: &BuildPath) -> Option<crate::build_runtime::BlobRef> {
+        let entries = &self.content.manifest().entries;
+        let mut entry = entries.get(&path.as_bytes()[1..])?;
+        if let TreeEntry::Hardlink(target) = entry {
+            entry = entries.get(target)?;
+        }
+        match entry {
+            TreeEntry::File { blob, .. } => Some(*blob),
+            _ => None,
+        }
+    }
+
+    fn verify(&self, plan: &CompilerPlan) -> Result<bool> {
+        if self
+            .base
+            .as_ref()
+            .is_some_and(|base| base != &plan.spec.root)
+        {
+            return Ok(false);
+        }
+        let mut capture = Capture::new(plan);
+        capture.observed_replacements.clone_from(&self.replacements);
+        let clock_current = self
+            .clock
+            .is_some_and(crate::build_runtime::MetadataClock::is_current);
+        let referenced = self
+            .content
+            .referenced_blobs()
+            .map(|blob| blob.id)
+            .collect::<BTreeSet<_>>();
+        let mut reread = BTreeSet::new();
+        for (path, previous) in &self.witnesses {
+            if capture.candidate(path)? != *previous {
+                return Ok(false);
+            }
+            let Some(mature) = self.files.get(path) else {
+                continue;
+            };
+            let Candidate::Present {
+                physical, version, ..
+            } = previous
+            else {
+                return Ok(false);
+            };
+            let Some(blob) = self.blob(path) else {
+                return Ok(false);
+            };
+            // The currently selected immutable attachment directly identifies
+            // the prepared bytes. Its earlier provider is retained by the
+            // snapshot, so no download or generation-specific memo is needed.
+            if let Some((actual, reference)) =
+                crate::build_runtime::intermediate_fs::intermediate_path_observation(
+                    physical, false,
+                )?
+            {
+                if actual != **version || reference.reference.blob != blob {
+                    return Ok(false);
+                }
+                continue;
+            }
+            if *mature && clock_current && !referenced.contains(&blob.id) {
+                continue;
+            }
+            // Fresh ordinary files have no reusable timestamp proof.
+            // Re-read only their distinct inodes, not the whole namespace.
+            if reread.insert((**version, blob.id)) {
+                let pinned = crate::build_runtime::PinnedInput::open(physical, false)?;
+                if FileVersion::from(&pinned.file().metadata()?) != **version
+                    || crate::build_runtime::hash_descriptor(&pinned.open_data()?)? != blob
+                {
+                    return Ok(false);
+                }
+                pinned.verify()?;
+            }
+        }
+        // Verify all path selections after the necessary fresh reads.
+        if !reread.is_empty() {
+            for (path, previous) in &self.witnesses {
+                if capture.candidate(path)? != *previous {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(!clock_current
+            || self
+                .clock
+                .is_some_and(crate::build_runtime::MetadataClock::is_current))
+    }
+
+    pub(super) fn current(&self, plan: &CompilerPlan) -> bool {
+        match self.verify(plan) {
+            Ok(valid) => valid,
+            Err(error) => {
+                debug!("retained runtime seed changed: {error:#}");
+                false
+            }
+        }
+    }
+
+    /// A working-producer replay may have temporarily installed historical
+    /// codegen bytes. Retain only newly captured caller layers outside that
+    /// generated namespace; neither its base recipe nor its link plan is
+    /// allowed to become a cold execution input.
+    pub(super) fn external(mut self, roots: &BTreeSet<TreePath>) -> Result<Self> {
+        let external = |path: &[u8]| {
+            !roots.iter().any(|root| {
+                path == root.as_bytes()
+                    || path
+                        .strip_prefix(root.as_bytes())
+                        .is_some_and(|suffix| suffix.starts_with(b"/"))
+            })
+        };
+        let project = |tree: &PreparedTree| -> Result<PreparedTree> {
+            tree.select_matching(|path, _| external(path.as_bytes()))?
+                .map_or_else(|| MappedTree::new(tree.manifest().root).prepare(), Ok)
+        };
+        self.members = project(&self.members)?;
+        self.content = project(&self.content)?;
+        self.witnesses
+            .retain(|path, _| external(&path.as_bytes()[1..]));
+        self.files.retain(|path, _| external(&path.as_bytes()[1..]));
+        self.replacements
+            .retain(|path| external(&path.as_bytes()[1..]));
+        self.base = None;
+        Ok(self)
+    }
+
+    pub(super) fn apply(&self, plan: &mut CompilerPlan) -> Result<()> {
+        plan.extend_runtime_inputs(self.members.clone(), self.content.clone())
+    }
+}
+
 /// Reconstruct only the final attempt's retained caller nodes. No old
 /// provisional lookups or bytes are needed to reproduce a cache identity.
+#[cfg(test)]
 pub(super) fn restore_seed(
     plan: &mut CompilerPlan,
     native: Option<&NativePreparation>,
     seed: &crate::build_runtime::wire::RuntimeSeed,
 ) -> Result<()> {
+    restore_seed_captured(plan, native, seed, false).map(|_| ())
+}
+
+/// Capture the caller's seed once, optionally retaining a freshness witness
+/// for later exact-miss preflight. This does not authorize an exact result.
+pub(super) fn restore_seed_captured(
+    plan: &mut CompilerPlan,
+    native: Option<&NativePreparation>,
+    seed: &RuntimeSeed,
+    retain: bool,
+) -> Result<Option<RuntimeSeedSnapshot>> {
+    let clock = retain
+        .then(crate::build_runtime::MetadataClock::capture)
+        .flatten();
     let namespace = plan.runtime_namespace()?;
     let base = &namespace.prepared;
     let mut capture = Capture::new(plan);
@@ -1133,8 +1293,37 @@ pub(super) fn restore_seed(
             "retained directory member disappeared: {path:?}"
         );
     }
+    let witnesses = retain.then(|| {
+        let files = capture
+            .content_paths
+            .iter()
+            .filter_map(|path| match capture.witnesses.get(path) {
+                Some(Candidate::Present {
+                    kind: PathKind::File,
+                    version,
+                    ..
+                }) => Some((path.clone(), version.is_mature())),
+                _ => None,
+            })
+            .collect();
+        (
+            capture.witnesses.clone(),
+            capture.observed_replacements.clone(),
+            files,
+        )
+    });
     let (members, tree) = capture.prepare_trees(native)?;
-    plan.extend_runtime_inputs(members, tree)
+    let snapshot = witnesses.map(|(witnesses, replacements, files)| RuntimeSeedSnapshot {
+        base: Some(plan.spec.root.clone()),
+        witnesses,
+        replacements,
+        files,
+        clock: clock.filter(|clock| clock.is_current()),
+        members: members.clone(),
+        content: tree.clone(),
+    });
+    plan.extend_runtime_inputs(members, tree)?;
+    Ok(snapshot)
 }
 
 // Keep execution-root identity separate from reusable result identity.

@@ -1176,7 +1176,7 @@ impl NativeCompilerClient {
             let mut attempt_root = initial.spec.root.id;
             let mut attempt_outputs = initial.live_companions.clone();
             let mut pending_link = None;
-            let mut verified_replay = None;
+            let mut verified_replay: Option<VerifiedReplay> = None;
             let mut native = NativePreparation::new(Arc::clone(self));
             native.live_link = true;
             native.observed = observed;
@@ -1210,7 +1210,15 @@ impl NativeCompilerClient {
                     let count = current.inputs.len();
                     let decision = match &demand.request {
                         DependencyRequest::Preflight(proof) => {
-                            let decision = current.preflight_runtime(Some(&native), proof.as_deref(), replay_seed.as_deref())?;
+                            let (receipt, snapshot) = match replay_seed.as_ref() {
+                                Some(VerifiedReplay::Runtime { receipt, snapshot }) => (Some(receipt.as_ref()), snapshot.as_deref()),
+                                Some(VerifiedReplay::Working(snapshot)) => {
+                                    snapshot.seed_cold(&mut current);
+                                    (None, None)
+                                }
+                                None => (None, None),
+                            };
+                            let decision = current.preflight_runtime(Some(&native), proof.as_deref(), receipt, snapshot)?;
                             attempt_root = current.spec.root.id;
                             attempt_outputs.clone_from(&current.live_companions);
                             current.seen_live_companions.clear();
@@ -1247,8 +1255,13 @@ impl NativeCompilerClient {
                             decision
                         }
                         DependencyRequest::ReplayWorking(replay) => {
-                            match current.replay_working_runtime(&native, replay) {
-                                Ok(decision) => decision,
+                            match current.replay_working_runtime_captured(&native, replay, verified_replay.is_none()) {
+                                Ok((decision, snapshot)) => {
+                                    if matches!(decision, DependencyDecision::Verified { .. }) && verified_replay.is_none() {
+                                        verified_replay = snapshot.map(|snapshot| VerifiedReplay::Working(Box::new(snapshot)));
+                                    }
+                                    decision
+                                }
                                 Err(error) => {
                                     debug!("working producer receipt no longer matches caller: {error:#}");
                                     DependencyDecision::Retry
@@ -1256,13 +1269,12 @@ impl NativeCompilerClient {
                             }
                         }
                         DependencyRequest::Replay(replay) => {
-                            match current.replay_runtime(Some(&native), replay) {
-                                Ok(decision) => {
-                                    if matches!(decision, DependencyDecision::Verified { .. }) {
-                                        // Keep the newest eligible historical candidate (the
-                                        // scheduler's first verified replay), even if later
-                                        // alternatives fail to verify.
-                                        verified_replay.get_or_insert_with(|| replay.clone());
+                            match current.replay_runtime_captured(Some(&native), replay, None, verified_replay.is_none()) {
+                                Ok((decision, snapshot)) => {
+                                    if matches!(decision, DependencyDecision::Verified { .. }) && verified_replay.is_none() {
+                                        // Keep the newest eligible replay and its current
+                                        // prepared closure, not just historical coordinates.
+                                        verified_replay = Some(VerifiedReplay::Runtime { receipt: replay.clone(), snapshot: snapshot.map(Box::new) });
                                     }
                                     decision
                                 }
@@ -2139,6 +2151,45 @@ struct CompilerPlan {
     gnu_driver_arguments: bool,
     relocate_split_dwarf: bool,
     gcov_delivery: Option<Arc<super::artifact_relocation::gcov::CoverageDelivery>>,
+}
+
+/// Prepared external runtime inputs from a verified current-origin replay.
+struct RuntimeReplaySnapshot {
+    seed: runtime_dependencies::RuntimeSeedSnapshot,
+    // With no live linker planning, retain the composed namespace too.
+    // Linker search itself must still be checked in the caller's view.
+    restored: Option<Box<CompilerPlan>>,
+}
+
+struct WorkingReplaySnapshot {
+    producer: crate::build_runtime::wire::WorkingProducer,
+    seed: runtime_dependencies::RuntimeSeedSnapshot,
+}
+
+impl WorkingReplaySnapshot {
+    fn seed_cold(&self, plan: &mut CompilerPlan) -> bool {
+        if plan.spec.working_producer != Some(self.producer.action)
+            || plan.spec.working_inputs != self.producer.roots
+            || !self.seed.current(plan)
+        {
+            return false;
+        }
+        let mut candidate = plan.clone();
+        if let Err(error) = self.seed.apply(&mut candidate) {
+            debug!("retained external working seed conflicts with current producer: {error:#}");
+            return false;
+        }
+        *plan = candidate;
+        true
+    }
+}
+
+enum VerifiedReplay {
+    Runtime {
+        receipt: Box<crate::build_runtime::wire::RuntimeReplay>,
+        snapshot: Option<Box<RuntimeReplaySnapshot>>,
+    },
+    Working(Box<WorkingReplaySnapshot>),
 }
 
 /// A historical observation revalidated against current caller inputs.
@@ -3036,11 +3087,16 @@ impl CompilerPlan {
         native: Option<&NativePreparation>,
         proof: Option<&crate::build_runtime::wire::IncrementalProof>,
         replay: Option<&crate::build_runtime::wire::RuntimeReplay>,
+        snapshot: Option<&RuntimeReplaySnapshot>,
     ) -> Result<crate::build_runtime::wire::DependencyDecision> {
         use crate::build_runtime::wire::DependencyDecision;
         let retained = proof.and_then(|proof| {
-            self.revalidate_runtime_seed(native, &proof.replay)
-                .map(|verified| (proof, verified))
+            self.revalidate_runtime_seed(
+                native,
+                &proof.replay,
+                snapshot.filter(|_| replay == Some(&proof.replay)),
+            )
+            .map(|verified| (proof, verified))
         });
         let retained_cold = if let Some((proof, mut verified)) = retained {
             let reuse = verified.incremental_guard == proof.guard;
@@ -3071,7 +3127,7 @@ impl CompilerPlan {
         // twice or discard a valid retained closure on a failed alternative.
         let discovery = replay
             .filter(|replay| proof.is_none_or(|proof| &proof.replay != *replay))
-            .and_then(|replay| self.revalidate_runtime_seed(native, replay));
+            .and_then(|replay| self.revalidate_runtime_seed(native, replay, snapshot));
         if !discovery.is_some_and(|verified| self.seed_cold_runtime(verified.plan))
             && !retained_cold.is_some_and(|candidate| self.seed_cold_runtime(candidate))
         {
@@ -3101,20 +3157,24 @@ impl CompilerPlan {
         &self,
         native: Option<&NativePreparation>,
         replay: &crate::build_runtime::wire::RuntimeReplay,
+        snapshot: Option<&RuntimeReplaySnapshot>,
     ) -> Option<RevalidatedRuntime> {
         use crate::build_runtime::wire::DependencyDecision;
         let mut candidate = self.clone();
-        match candidate.replay_runtime(native, replay) {
-            Ok(DependencyDecision::Verified {
-                evidence,
-                incremental_guard,
-                ..
-            }) => Some(RevalidatedRuntime {
+        match candidate.replay_runtime_captured(native, replay, snapshot, false) {
+            Ok((
+                DependencyDecision::Verified {
+                    evidence,
+                    incremental_guard,
+                    ..
+                },
+                _,
+            )) => Some(RevalidatedRuntime {
                 plan: candidate,
                 evidence,
                 incremental_guard,
             }),
-            Ok(decision) => {
+            Ok((decision, _)) => {
                 debug!("runtime replay seed no longer verifies: {decision:?}");
                 None
             }
@@ -3148,11 +3208,25 @@ impl CompilerPlan {
     /// The historical manifest is used only while validating a cache-hit
     /// candidate. An exact-result miss resets the dependency transaction
     /// before admitting any worker, which must receive the current tree.
+    #[cfg(test)]
     fn replay_working_runtime(
         &mut self,
         native: &NativePreparation,
         replay: &crate::build_runtime::wire::WorkingRuntimeReplay,
     ) -> Result<crate::build_runtime::wire::DependencyDecision> {
+        self.replay_working_runtime_captured(native, replay, false)
+            .map(|(decision, _)| decision)
+    }
+
+    fn replay_working_runtime_captured(
+        &mut self,
+        native: &NativePreparation,
+        replay: &crate::build_runtime::wire::WorkingRuntimeReplay,
+        retain: bool,
+    ) -> Result<(
+        crate::build_runtime::wire::DependencyDecision,
+        Option<WorkingReplaySnapshot>,
+    )> {
         ensure!(
             self.spec.working_producer == Some(replay.producer.action)
                 && self.spec.working_inputs == replay.producer.roots
@@ -3180,35 +3254,100 @@ impl CompilerPlan {
             }
         }
         self.install_composition(PreparedComposition::new(recipe, &self.inputs)?, false)?;
-        self.replay_runtime(Some(native), &replay.runtime)
+        let (decision, snapshot) =
+            self.replay_runtime_captured(Some(native), &replay.runtime, None, retain)?;
+        let snapshot =
+            snapshot.and_then(
+                |snapshot| match snapshot.seed.external(&replay.producer.roots) {
+                    Ok(seed) => Some(WorkingReplaySnapshot {
+                        producer: replay.producer.clone(),
+                        seed,
+                    }),
+                    Err(error) => {
+                        debug!("could not retain external working seed: {error:#}");
+                        None
+                    }
+                },
+            );
+        Ok((decision, snapshot))
     }
 
+    #[cfg(test)]
     fn replay_runtime(
         &mut self,
         native: Option<&NativePreparation>,
         replay: &crate::build_runtime::wire::RuntimeReplay,
     ) -> Result<crate::build_runtime::wire::DependencyDecision> {
+        self.replay_runtime_captured(native, replay, None, false)
+            .map(|(decision, _)| decision)
+    }
+
+    fn replay_runtime_captured(
+        &mut self,
+        native: Option<&NativePreparation>,
+        replay: &crate::build_runtime::wire::RuntimeReplay,
+        previous: Option<&RuntimeReplaySnapshot>,
+        retain: bool,
+    ) -> Result<(
+        crate::build_runtime::wire::DependencyDecision,
+        Option<RuntimeReplaySnapshot>,
+    )> {
         ensure!(
             self.spec.runtime_dependencies.observes(),
             "runtime replay requires observed action"
         );
-        if let Some(source) = &mut self.live_link_source {
-            source.constrain_replay(&replay.seed);
-        }
-        for request in &replay.links {
-            self.resolve_live_link(
-                native.context("missing linker preparation for replay")?,
-                request,
-                Arc::new(link_capture::LinkProbeScope::new(self)?),
-                Some(&replay.seed),
-            )?;
-        }
-        runtime_dependencies::restore_seed(self, native, &replay.seed)?;
+        let restored = previous.and_then(|snapshot| {
+            snapshot
+                .restored
+                .as_deref()
+                .filter(|_| snapshot.seed.current(self))
+        });
+        let seed = if let Some(restored) = restored {
+            *self = restored.clone();
+            log::trace!(target: "sccache_namespace", "reuse reconstructed runtime replay namespace");
+            None
+        } else {
+            if let Some(source) = &mut self.live_link_source {
+                source.constrain_replay(&replay.seed);
+            }
+            for request in &replay.links {
+                self.resolve_live_link(
+                    native.context("missing linker preparation for replay")?,
+                    request,
+                    Arc::new(link_capture::LinkProbeScope::new(self)?),
+                    Some(&replay.seed),
+                )?;
+            }
+            if let Some(snapshot) = previous
+                .filter(|snapshot| snapshot.restored.is_none() && snapshot.seed.current(self))
+            {
+                snapshot.seed.apply(self)?;
+                log::trace!(target: "sccache_namespace", "reuse prepared runtime seed layers");
+                None
+            } else {
+                runtime_dependencies::restore_seed_captured(self, native, &replay.seed, retain)?
+            }
+        };
         let mut receipt = replay.receipt.clone();
         // Replaying an approved result does not restore an incremental
         // seed. Its original work-product proof was checked at publication.
         receipt.incremental_guard = None;
-        runtime_dependencies::resolve(self, native, &receipt)
+        // Reconcile current negative lookups and directory observations even
+        // when all previously captured file bytes are still current.
+        let decision = runtime_dependencies::resolve(self, native, &receipt)?;
+        let snapshot = seed
+            .filter(|_| {
+                matches!(
+                    decision,
+                    crate::build_runtime::wire::DependencyDecision::Verified { .. }
+                )
+            })
+            .map(|seed| RuntimeReplaySnapshot {
+                seed,
+                restored: (replay.links.is_empty() && self.spec.working_inputs.is_empty())
+                    .then(|| Box::new(self.clone())),
+            });
+        Ok((decision, snapshot))
     }
 
     fn bind_runtime_hardlinks(&mut self) -> Result<()> {
@@ -4830,7 +4969,7 @@ mod tests {
         // observations again, without a new planning action.
         let mut seeded = plan.clone();
         let verified = seeded
-            .revalidate_runtime_seed(Some(native), replay)
+            .revalidate_runtime_seed(Some(native), replay, None)
             .context("live link receipt did not qualify cold execution")?;
         assert!(seeded.seed_cold_runtime(verified.plan));
         let DependencyDecision::Verified { evidence, .. } =
@@ -4895,6 +5034,7 @@ mod tests {
             current.preflight_runtime(
                 native.as_ref(),
                 seed.as_ref().map(ObservedIncrementalSeed::proof),
+                None,
                 None,
             )?,
             DependencyDecision::Preflight { reuse: true }
@@ -6388,6 +6528,26 @@ void payload(void) {
         Ok(())
     }
 
+    fn assert_replayed_payload_reused(
+        lookup: &[PreparedTree],
+        preflight: &[PreparedTree],
+    ) -> Result<()> {
+        let payload = crate::build_runtime::BlobRef {
+            id: ContentId::of(b"modified-asm-payload"),
+            size: u64::try_from(b"modified-asm-payload".len())?,
+        };
+        let captured = lookup
+            .iter()
+            .find(|tree| tree.contains_blob(payload))
+            .context("lookup did not capture the assembler payload")?;
+        assert!(
+            preflight
+                .iter()
+                .any(|tree| std::ptr::eq(tree.manifest(), captured.manifest()))
+        );
+        Ok(())
+    }
+
     fn verify_revalidated_cold_preflight(
         fixture: &CompilerPlanFixture,
         initial: &CompilerPlan,
@@ -6403,6 +6563,27 @@ void payload(void) {
         let mut resolve = client
             .dependency_resolver(initial, Arc::default(), &resolved)
             .context("missing runtime resolver")?;
+        let (lookup, lookup_trees, _) = resolve(&DependencyDemand {
+            sequence: 0,
+            request: DependencyRequest::Replay(Box::new(record.clone())),
+        })?;
+        assert!(matches!(
+            lookup.decision,
+            DependencyDecision::Verified { .. }
+        ));
+        let (unchanged, prepared, _) = resolve(&DependencyDemand {
+            sequence: 0,
+            request: DependencyRequest::Preflight(None),
+        })?;
+        assert_eq!(
+            unchanged.decision,
+            DependencyDecision::Preflight { reuse: false }
+        );
+        assert_eq!(unchanged.root, lookup.root);
+        // A real captured assembler payload must be reused, not prepared
+        // a second time. Check the shared immutable manifest actually
+        // delivered to preflight, rather than a synthetic call counter.
+        assert_replayed_payload_reused(&lookup_trees, &prepared)?;
         let (lookup, _, _) = resolve(&DependencyDemand {
             sequence: 0,
             request: DependencyRequest::Replay(Box::new(record.clone())),
@@ -6421,7 +6602,7 @@ void payload(void) {
             request: DependencyRequest::Replay(invalid),
         })?;
         assert!(matches!(rejected.decision, DependencyDecision::Retry));
-        std::fs::write(cwd.join("blob7.bin"), b"newer-asm-payload")?;
+        std::fs::write(cwd.join("blob7.bin"), b"replaced-asm-payload")?;
         let (preflight, trees, outputs) = resolve(&DependencyDemand {
             sequence: 0,
             request: DependencyRequest::Preflight(None),
@@ -6463,8 +6644,8 @@ void payload(void) {
         captured.open_blob(blob.id)?.read_to_end(&mut object)?;
         assert!(
             object
-                .windows(b"newer-asm-payload".len())
-                .any(|bytes| bytes == b"newer-asm-payload")
+                .windows(b"replaced-asm-payload".len())
+                .any(|bytes| bytes == b"replaced-asm-payload")
         );
         Ok(actual)
     }
@@ -6940,10 +7121,10 @@ pub mod stable;
     ) -> Result<()> {
         use crate::build_runtime::wire::DependencyDecision;
         let mut expected = plan.clone();
-        expected.preflight_runtime(None, None, None)?;
+        expected.preflight_runtime(None, None, None, None)?;
         let mut candidate = plan.clone();
         assert_eq!(
-            candidate.preflight_runtime(None, Some(proof), Some(&proof.replay))?,
+            candidate.preflight_runtime(None, Some(proof), Some(&proof.replay), None)?,
             DependencyDecision::Preflight { reuse: false }
         );
         assert_eq!(candidate.spec, expected.spec);
@@ -6977,7 +7158,7 @@ pub mod stable;
         use crate::build_runtime::wire::DependencyDecision;
         let mut candidate = plan.clone();
         assert_eq!(
-            candidate.preflight_runtime(None, Some(proof), replay)?,
+            candidate.preflight_runtime(None, Some(proof), replay, None)?,
             DependencyDecision::Preflight { reuse: false }
         );
         // Re-observation can partition the same physical namespace into
@@ -7510,11 +7691,38 @@ pub fn value() -> u32 { 42 }
         );
         let native = test_preparation(&config()?)?;
         let mut candidate = cold_linked.provisional.clone();
-        let crate::build_runtime::wire::DependencyDecision::Verified { evidence, .. } =
-            candidate.replay_working_runtime(&native, &warm_linked.replay)?
+        let (decision, snapshot) =
+            candidate.replay_working_runtime_captured(&native, &warm_linked.replay, true)?;
+        let crate::build_runtime::wire::DependencyDecision::Verified { evidence, .. } = decision
         else {
             anyhow::bail!("independent codegen tree could not reuse link result");
         };
+        let snapshot = snapshot.context("verified working replay lost external seed")?;
+        let mut seeded = cold_linked.provisional.clone();
+        let working = |plan: &CompilerPlan| {
+            plan.spec
+                .root
+                .recipe
+                .layers
+                .iter()
+                .filter(|layer| {
+                    layer
+                        .destination
+                        .as_ref()
+                        .is_some_and(|path| plan.spec.working_inputs.contains(path))
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let original = working(&seeded);
+        // Current link coordinates may differ from the historical
+        // linker invocation, but no seed application may replace the
+        // actual producer's declared working trees.
+        assert!(
+            snapshot.seed_cold(&mut seeded),
+            "current working producer must accept unchanged external seed"
+        );
+        assert_eq!(working(&seeded), original);
         candidate.spec.resolve_dependencies(Some(evidence))?;
         verify_fixture_replay_identity(&candidate, &warm_linked.verified)?;
         let mut changed = cold_linked.provisional;
