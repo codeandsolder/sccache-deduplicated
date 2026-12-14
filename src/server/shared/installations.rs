@@ -20,7 +20,7 @@ use std::{
 mod images;
 mod layout;
 mod libraries;
-pub use layout::PreparedImageLayout;
+pub use layout::PreparedEnvironment;
 use libraries::Groups;
 pub use libraries::LibraryGroup;
 
@@ -565,7 +565,7 @@ pub const ENVIRONMENT_ROOT: &str = "/run/sccache-environment";
 /// A complete immutable build environment, not a mutable compiler inventory.
 pub struct ManagedEnvironment {
     proof: Proof,
-    tree: std::sync::OnceLock<crate::build_runtime::PreparedTree>,
+    layout: std::sync::OnceLock<Arc<PreparedEnvironment>>,
 }
 
 impl ManagedEnvironment {
@@ -581,7 +581,7 @@ impl ManagedEnvironment {
         let proof = admit(&descriptor)?.context("selected build environment is not admitted")?;
         Ok(Some(Self {
             proof,
-            tree: std::sync::OnceLock::new(),
+            layout: std::sync::OnceLock::new(),
         }))
     }
 
@@ -589,23 +589,17 @@ impl ManagedEnvironment {
         self.proof.index.tree
     }
 
-    pub fn tree(&self) -> Result<crate::build_runtime::PreparedTree> {
-        if let Some(tree) = self.tree.get() {
-            return Ok(tree.clone());
+    /// All consumers share one decoded component index per executor.
+    /// Whole-tree metadata is needed only for a nonpartitioned installation.
+    pub fn layout(&self) -> Result<Arc<PreparedEnvironment>> {
+        if let Some(layout) = self.layout.get() {
+            return Ok(Arc::clone(layout));
         }
-        let tree = prepare_generation(&self.proof)?;
-        // A concurrent consumer can only publish the same generation.
-        Ok(self.tree.get_or_init(|| tree).clone())
-    }
-
-    /// Reuse the broker's independently indexed image filesystem components.
-    pub fn layout(&self) -> Result<Option<PreparedImageLayout>> {
-        self.proof
-            .index
-            .layout
-            .as_ref()
-            .map(|layout| layout.prepare(&self.proof))
-            .transpose()
+        let layout = match &self.proof.index.layout {
+            Some(layout) => layout.prepare(&self.proof)?,
+            None => PreparedEnvironment::whole(prepare_generation(&self.proof)?),
+        };
+        Ok(Arc::clone(self.layout.get_or_init(|| Arc::new(layout))))
     }
 
     /// The invocation name, not the symlink's target basename, selects
@@ -635,12 +629,10 @@ impl ManagedEnvironment {
     /// Resolve regular files using the immutable namespace, including its
     /// symlink/hardlink topology. No installed file is opened or hashed.
     pub fn file(&self, path: &Path) -> Result<Option<BlobRef>> {
-        use std::os::unix::ffi::OsStrExt;
         if !path.is_absolute() {
             return Ok(None);
         }
-        let tree = self.tree()?;
-        regular_file(tree.manifest(), path.as_os_str().as_bytes())
+        self.layout()?.file(path)
     }
 }
 
