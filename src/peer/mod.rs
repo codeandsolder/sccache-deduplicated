@@ -1350,6 +1350,50 @@ impl ServerDetails {
         removed
     }
 
+    fn apply_reported_progress(
+        &mut self,
+        id: JobId,
+        progress: Option<dist::NativeJobProgress>,
+        completed: Option<Instant>,
+        now: Instant,
+    ) {
+        let raw = progress.map(|progress| progress.phase);
+        let queue = &mut self.capabilities.native_placement.queue;
+        let previous = queue.jobs.get(&id).map(|progress| progress.phase);
+        if let Some(progress) = progress {
+            queue.jobs.insert(id, progress);
+            self.phase_origins.insert(id, now);
+        } else {
+            queue.jobs.remove(&id);
+            self.phase_origins.remove(&id);
+        }
+        let assigned = self.jobs_assigned.get_mut(&id);
+        let owned = assigned.is_some();
+        if let Some(assigned) = assigned {
+            if let Some(milestone) = assigned.milestone
+                && milestone.apply(queue, id, now)
+            {
+                self.phase_origins.insert(id, now);
+            }
+            if let Some(progress) = queue.jobs.get(&id) {
+                assigned.release_staging_catalog(progress.phase);
+            }
+        }
+        if raw.is_some()
+            && let Some(completed) = completed
+            && placement::Milestone::reached(
+                sccache::build_runtime::wire::NativeJobPhase::Terminal,
+                completed,
+            )
+            .apply(queue, id, now)
+        {
+            self.phase_origins.insert(id, now);
+        }
+        let effective = queue.jobs.get(&id).map(|progress| progress.phase);
+        self.queue_observation
+            .replace(id, previous, effective, raw, owned);
+    }
+
     fn phase_age(&self, id: JobId, progress: &dist::NativeJobProgress, now: Instant) -> u64 {
         let origin = self
             .phase_origins
@@ -3086,51 +3130,22 @@ impl SchedulerIncoming for Scheduler {
             .chain(delta.removed.into_iter().map(|id| (id, None)))
         {
             let raw = progress.map(|progress| progress.phase);
-            {
-                let queue = &mut details.capabilities.native_placement.queue;
-                let previous = queue.jobs.get(&id).map(|progress| progress.phase);
-                if let Some(progress) = progress {
-                    queue.jobs.insert(id, progress);
-                    details.phase_origins.insert(id, now);
-                } else {
-                    queue.jobs.remove(&id);
-                    details.phase_origins.remove(&id);
-                }
-                let assigned = details.jobs_assigned.get_mut(&id);
-                let owned = assigned.is_some();
-                if let Some(assigned) = assigned {
-                    if let Some(milestone) = assigned.milestone
-                        && milestone.apply(queue, id, now)
-                    {
-                        details.phase_origins.insert(id, now);
-                    }
-                    if let Some(progress) = queue.jobs.get(&id) {
-                        assigned.release_staging_catalog(progress.phase);
-                    }
-                }
-                if raw.is_some()
-                    && let Some(&(owner, completed)) = acks.recent.get(&id)
-                    && owner == server_id
-                    && placement::Milestone::reached(
-                        sccache::build_runtime::wire::NativeJobPhase::Terminal,
-                        completed,
-                    )
-                    .apply(queue, id, now)
-                {
-                    details.phase_origins.insert(id, now);
-                }
-                let effective = queue.jobs.get(&id).map(|progress| progress.phase);
-                details
-                    .queue_observation
-                    .replace(id, previous, effective, raw, owned);
-            }
+            details.apply_reported_progress(
+                id,
+                progress,
+                acks.recent
+                    .get(&id)
+                    .filter(|(owner, _)| *owner == server_id)
+                    .map(|(_, at)| *at),
+                now,
+            );
             if details.jobs_assigned.contains_key(&id)
                 && stale_assignment(
                     details,
                     &mut jobs,
                     server_id,
                     id,
-                    raw.is_some_and(|phase| phase.active()),
+                    raw.is_some_and(sccache::build_runtime::wire::NativeJobPhase::active),
                     now,
                 )
             {
@@ -4616,6 +4631,10 @@ mod scheduler_tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single ordered distributed lifecycle scenario"
+    )]
     async fn native_jobs_queue_at_zero_cpu_and_wait_for_real_reservation_capacity() -> Result<()> {
         use sccache::build_runtime::ContentId;
         let scheduler = Arc::new(Scheduler::new());
@@ -4707,7 +4726,7 @@ mod scheduler_tests {
         let delta = dist::NativeQueueDelta {
             header: queue.header(),
             changed: queue.jobs,
-            removed: Default::default(),
+            removed: std::collections::BTreeSet::new(),
         };
         assert!(
             scheduler
@@ -4729,6 +4748,10 @@ mod scheduler_tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single ordered distributed lifecycle scenario"
+    )]
     async fn sparse_queue_reports_preserve_untouched_ages_and_completion_capacity() -> Result<()> {
         use sccache::build_runtime::wire::NativeJobPhase as Phase;
         let scheduler = Arc::new(Scheduler::new());
@@ -4769,18 +4792,20 @@ mod scheduler_tests {
                 &nonce,
                 report(
                     BTreeMap::from([(first, executing), (second, executing)]),
-                    Default::default(),
+                    std::collections::BTreeSet::new(),
                     header.clone(),
                 ),
             )?
             .context("missing delta acknowledgment")?;
-        assert!(accepted.is_empty());
+        assert_eq!(accepted, [] as [JobId; 0]);
         let before = {
             let servers = scheduler.servers.lock().unwrap();
             let worker = &servers[&peer];
             assert_eq!(worker.native_headroom(), 14);
             let observed = &worker.capabilities.native_placement.queue.jobs[&second];
-            worker.phase_age(second, observed, Instant::now())
+            let age = worker.phase_age(second, observed, Instant::now());
+            drop(servers);
+            age
         };
         scheduler.handle_update_job_state(first, peer, JobState::Complete)?;
         let invalid = report(
@@ -4791,7 +4816,7 @@ mod scheduler_tests {
                     ..executing
                 },
             )]),
-            Default::default(),
+            std::collections::BTreeSet::new(),
             header.clone(),
         );
         assert!(
@@ -4805,7 +4830,7 @@ mod scheduler_tests {
                 &nonce,
                 report(
                     BTreeMap::from([(first, executing)]),
-                    Default::default(),
+                    std::collections::BTreeSet::new(),
                     header.clone(),
                 ),
             )?
@@ -4820,6 +4845,7 @@ mod scheduler_tests {
             assert_eq!(worker.native_headroom(), 15);
             assert!(worker.phase_age(second, &queue.jobs[&second], Instant::now()) >= before);
             assert_eq!(queue.jobs[&second].phase, Phase::Executing);
+            drop(servers);
         }
         header.compiler_active = 1;
         scheduler.handle_worker_queue_delta(
