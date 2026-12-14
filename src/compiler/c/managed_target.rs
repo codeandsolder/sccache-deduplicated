@@ -160,22 +160,23 @@ pub(super) fn lower(
     )?;
     // The local memo is tied to the submitting CPU, unlike the globally
     // shared compiler generation. No temporary path is part of the key.
-    memo.memo_value(key, || {
-        let directory = tempfile::tempdir()?;
-        for input in &projected.inputs {
-            std::fs::write(directory.path().join(input), [])?;
-        }
-        let parsed = DirectTargetArguments::parse(projected.arguments)?;
-        resolve_direct_target_flags(
-            &parsed,
-            executable,
-            directory.path(),
-            &environment,
-            kind,
-            super::super::compiler_query::Reuse::CaptureOnly,
-        )
-    })
-    .map(Some)
+    memo.host_facts()
+        .memo_value(key, || {
+            let directory = tempfile::tempdir()?;
+            for input in &projected.inputs {
+                std::fs::write(directory.path().join(input), [])?;
+            }
+            let parsed = DirectTargetArguments::parse(projected.arguments)?;
+            resolve_direct_target_flags(
+                &parsed,
+                executable,
+                directory.path(),
+                &environment,
+                kind,
+                super::super::compiler_query::Reuse::CaptureOnly,
+            )
+        })
+        .map(Some)
 }
 
 #[cfg(test)]

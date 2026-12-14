@@ -13,14 +13,6 @@ cat >"$root/bin/fake-sccache" <<'EOF'
 printf 'uds=%s port=%s canonical=%s start=%s no_auto=%s\n' "${SCCACHE_SERVER_UDS:-}" "${SCCACHE_SERVER_PORT:-}" "${SCCACHE_EXPERIMENTAL_CANONICAL_RUST:-}" "$SCCACHE_START_SERVER" "$SCCACHE_NO_AUTO_START_SERVER"
 printf 'arg=<%s>\n' "$@"
 EOF
-cat >"$root/bin/rustup" <<'EOF'
-#!/usr/bin/env bash
-case "$*" in
-    'which rustc') printf '/fixture/toolchain/rustc\n' ;;
-    'which clippy-driver') printf '/fixture/toolchain/clippy-driver\n' ;;
-    *) exit 1 ;;
-esac
-EOF
 cat >"$root/bin/systemctl" <<'EOF'
 #!/usr/bin/env bash
 exit 3
@@ -50,13 +42,13 @@ EOF
 # shellcheck source=contrib/codeandsolder/sccache-client
 source contrib/codeandsolder/sccache-client
 route() (
-    sccache_wrapper_main "$1" "$2" "$root/wrapper.conf" "$root/bin/fake-sccache" "$root/bin/rustup" "${@:3}"
+    sccache_wrapper_main "$1" "$2" "$root/wrapper.conf" "$root/bin/fake-sccache" "${@:3}"
 )
 
 unset SCCACHE_SERVER_PORT SCCACHE_SERVER_UDS SCCACHE_CANONICAL_TARGET_ROOT CARGO_TARGET_DIR CARGO_BUILD_BUILD_DIR CARGO_MANIFEST_DIR OUT_DIR SCCACHE_EXPERIMENTAL_CANONICAL_RUST
 output="$(route compiler 1000 rustc 'space and "quote"')"
 rg -Fxq "uds=$root/listener.sock port= canonical= start=0 no_auto=1" <<<"$output"
-rg -Fxq 'arg=</fixture/toolchain/rustc>' <<<"$output"
+rg -Fxq 'arg=<rustc>' <<<"$output"
 rg -Fxq 'arg=<space and "quote">' <<<"$output"
 output="$(CARGO_TARGET_DIR="$root/target" route compiler 0 rustc --version)"
 rg -Fxq "uds= port=$port canonical=1 start=0 no_auto=1" <<<"$output"

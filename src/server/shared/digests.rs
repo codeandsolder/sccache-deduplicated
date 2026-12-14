@@ -170,6 +170,7 @@ pub(in crate::server) struct Broker {
 pub(in crate::server) struct Scope {
     files: ContentId,
     probes: ContentId,
+    facts: ContentId,
 }
 
 impl Scope {
@@ -178,7 +179,19 @@ impl Scope {
         let probes = ContentId::of(
             &sccache_binary_codec::encoding().encode(&(files, peer.credentials.umask))?,
         );
-        Ok(Self { files, probes })
+        // A compiler fact of admitted immutable code is independent of the
+        // submitting mount/PID namespace. Keep the existing credential
+        // boundary and the daemon's host-local lifetime.
+        let credentials = &peer.credentials;
+        let facts = ContentId(sccache_binary_codec::encoding().digest(
+            b"sccache-host-compiler-facts-v1",
+            &(credentials.uid, credentials.gid, &credentials.groups),
+        )?);
+        Ok(Self {
+            files,
+            probes,
+            facts,
+        })
     }
 
     /// The ordinary daemon serves caller-owned preparation only for its
@@ -253,6 +266,7 @@ impl Broker {
             &self.memo,
             || self.catalogs.snapshot(),
             scope.probes,
+            scope.facts,
             &self.probes,
         )
     }
@@ -267,12 +281,18 @@ fn send_descriptors(stream: &UnixStream, files: &[&File]) -> Result<()> {
 /// A probe lookup and publication are distinct exchanges on their channel.
 #[derive(serde::Serialize, serde::Deserialize)]
 enum ProbeRequest {
-    Begin([u8; 32]),
+    Begin {
+        key: [u8; 32],
+        host_fact: bool,
+    },
     Complete {
         ticket: u64,
         update: Update,
     },
-    BeginArtifact([u8; 32]),
+    BeginArtifact {
+        key: [u8; 32],
+        host_fact: bool,
+    },
     PublishArtifact {
         ticket: u64,
     },
@@ -374,6 +394,7 @@ pub(super) fn serve(
     memo: &DescriptorMemo,
     load_catalogs: impl Fn() -> Result<Arc<SourceDigestCache>>,
     probe_scope: ContentId,
+    fact_scope: ContentId,
     probes: &ProbeStore,
 ) -> Result<()> {
     let mut stats = DigestStats::default();
@@ -422,11 +443,11 @@ pub(super) fn serve(
                     direct,
                 )?;
             }
-            MemoRequest::Probe(ProbeRequest::Begin(key)) => {
+            MemoRequest::Probe(ProbeRequest::Begin { key, host_fact }) => {
                 offer_probe(
                     &mut stream,
                     probes,
-                    probe_scope,
+                    if host_fact { fact_scope } else { probe_scope },
                     key,
                     &mut pending,
                     &mut next_ticket,
@@ -447,11 +468,11 @@ pub(super) fn serve(
                 };
                 reply(&mut stream, result)?;
             }
-            MemoRequest::Probe(ProbeRequest::BeginArtifact(key)) => {
+            MemoRequest::Probe(ProbeRequest::BeginArtifact { key, host_fact }) => {
                 offer_artifact(
                     &mut stream,
                     probes,
-                    probe_scope,
+                    if host_fact { fact_scope } else { probe_scope },
                     key,
                     &mut artifacts,
                     &mut next_ticket,
@@ -787,6 +808,7 @@ fn local_digests(count: usize, resolve: &mut DescriptorMiss<'_>) -> Result<Vec<B
 #[derive(Clone)]
 pub struct MemoTransport {
     stream: Arc<Mutex<Option<UnixStream>>>,
+    host_fact: bool,
 }
 
 #[cfg(all(
@@ -835,6 +857,18 @@ impl MemoTransport {
     pub(super) fn new(stream: UnixStream) -> Self {
         Self {
             stream: Arc::new(Mutex::new(Some(stream))),
+            host_fact: false,
+        }
+    }
+
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn host_facts(&self) -> Self {
+        Self {
+            stream: Arc::clone(&self.stream),
+            host_fact: true,
         }
     }
 
@@ -1043,7 +1077,10 @@ impl MemoTransport {
         work: impl FnOnce(Option<&[u8]>) -> Result<(T, Update)>,
     ) -> Result<T> {
         let Some(offer) =
-            self.probe_exchange::<ProbeOffer<serde_bytes::ByteBuf>>(&ProbeRequest::Begin(key))?
+            self.probe_exchange::<ProbeOffer<serde_bytes::ByteBuf>>(&ProbeRequest::Begin {
+                key,
+                host_fact: self.host_fact,
+            })?
         else {
             return work(None).map(|(result, _)| result);
         };
@@ -1080,20 +1117,26 @@ impl MemoTransport {
         work: impl FnOnce(probe_artifact::Offer) -> Result<(T, probe_artifact::ArtifactUpdate)>,
     ) -> Result<T> {
         use probe_artifact::{ArtifactUpdate, Offer};
-        let offer = self.exchange(&ProbeRequest::BeginArtifact(key), |stream| {
-            let offer: Reply<ProbeOffer<probe_artifact::Reference>> = read_sync_frame(stream)?;
-            let offer = offer.map_err(anyhow::Error::msg)?;
-            let artifact = offer
-                .candidate
-                .map(|reference| {
-                    Ok::<_, anyhow::Error>(probe_artifact::Artifact {
-                        reference,
-                        file: receive_artifact_file(stream)?,
+        let offer = self.exchange(
+            &ProbeRequest::BeginArtifact {
+                key,
+                host_fact: self.host_fact,
+            },
+            |stream| {
+                let offer: Reply<ProbeOffer<probe_artifact::Reference>> = read_sync_frame(stream)?;
+                let offer = offer.map_err(anyhow::Error::msg)?;
+                let artifact = offer
+                    .candidate
+                    .map(|reference| {
+                        Ok::<_, anyhow::Error>(probe_artifact::Artifact {
+                            reference,
+                            file: receive_artifact_file(stream)?,
+                        })
                     })
-                })
-                .transpose()?;
-            Ok((offer.ticket, artifact))
-        })?;
+                    .transpose()?;
+                Ok((offer.ticket, artifact))
+            },
+        )?;
         let Some((ticket, candidate)) = offer else {
             return work(Offer::Unavailable).map(|(result, _)| result);
         };
@@ -1212,6 +1255,15 @@ pub fn test_transport(
     scope: ContentId,
     probes: Arc<ProbeStore>,
 ) -> Result<(MemoTransport, std::thread::JoinHandle<Result<()>>)> {
+    test_transport_scopes(scope, scope, probes)
+}
+
+#[cfg(test)]
+fn test_transport_scopes(
+    scope: ContentId,
+    facts: ContentId,
+    probes: Arc<ProbeStore>,
+) -> Result<(MemoTransport, std::thread::JoinHandle<Result<()>>)> {
     let (client, server) = UnixStream::pair()?;
     let thread = std::thread::spawn(move || {
         serve(
@@ -1220,6 +1272,7 @@ pub fn test_transport(
             &DescriptorMemo::default(),
             || Ok(Arc::default()),
             scope,
+            facts,
             &probes,
         )
     });
@@ -1239,6 +1292,47 @@ mod tests {
             .map(|file| (Path::new("/test"), *file))
             .collect::<Vec<_>>();
         provider(&inputs, &mut |index| hash_descriptor(files[index]))
+    }
+
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn host_facts_cross_namespaces_but_filesystem_observations_do_not() -> Result<()> {
+        let probes = Arc::new(ProbeStore::default());
+        let facts = ContentId::of(b"same host account");
+        let (one, server_one) =
+            test_transport_scopes(ContentId::of(b"container one"), facts, Arc::clone(&probes))?;
+        let (two, server_two) =
+            test_transport_scopes(ContentId::of(b"container two"), facts, Arc::clone(&probes))?;
+        let (other, server_other) = test_transport_scopes(
+            ContentId::of(b"container three"),
+            ContentId::of(b"other account"),
+            probes,
+        )?;
+        let key = [73; 32];
+        one.host_facts().probe(key, |candidate| {
+            assert!(candidate.is_none());
+            Ok(((), Update::PublishImmutable(b"compiler fact".to_vec())))
+        })?;
+        two.host_facts().probe(key, |candidate| {
+            assert_eq!(candidate, Some(b"compiler fact".as_slice()));
+            Ok(((), Update::Keep))
+        })?;
+        two.probe(key, |candidate| {
+            assert!(candidate.is_none());
+            Ok(((), Update::Discard))
+        })?;
+        other.host_facts().probe(key, |candidate| {
+            assert!(candidate.is_none());
+            Ok(((), Update::Discard))
+        })?;
+        drop((one, two, other));
+        for server in [server_one, server_two, server_other] {
+            server.join().expect("memo server panicked")?;
+        }
+        Ok(())
     }
 
     #[cfg(all(
@@ -1427,7 +1521,10 @@ mod tests {
         let key = [51; 32];
         let (transport, broker) = test_transport(scope, Arc::clone(&probes))?;
         let offer = transport
-            .probe_exchange::<ProbeOffer<serde_bytes::ByteBuf>>(&ProbeRequest::Begin(key))?
+            .probe_exchange::<ProbeOffer<serde_bytes::ByteBuf>>(&ProbeRequest::Begin {
+                key,
+                host_fact: false,
+            })?
             .context("broker closed")?;
         assert!(offer.ticket.is_some());
         assert!(offer.candidate.is_none());
@@ -1561,6 +1658,7 @@ mod tests {
                 &DescriptorMemo::default(),
                 || Ok(Arc::default()),
                 scope,
+                scope,
                 &ProbeStore::default(),
             )
         });
@@ -1657,6 +1755,7 @@ mod tests {
                     &memo,
                     || Ok(Arc::clone(&catalog)),
                     scope,
+                    scope,
                     &ProbeStore::default(),
                 )
             });
@@ -1714,6 +1813,7 @@ mod tests {
                 ContentId::of(b"namespace three"),
                 &memo,
                 || Ok(Arc::clone(&catalog)),
+                ContentId::of(b"namespace three"),
                 ContentId::of(b"namespace three"),
                 &ProbeStore::default(),
             )
@@ -1853,6 +1953,7 @@ mod tests {
                         observations_for_server.fetch_add(1, Ordering::Relaxed);
                         Ok(Arc::default())
                     },
+                    scope,
                     scope,
                     &ProbeStore::default(),
                 )

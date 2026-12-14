@@ -53,7 +53,7 @@ validate_bind_path() {
         exit 64
     }
     local protected
-    for protected in /usr /bin /sbin /lib /lib64 /etc /opt/sccache-rustup /run /dev /proc /sys /var/lib /var/cache; do
+    for protected in /usr /bin /sbin /lib /lib64 /etc /run /dev /proc /sys /var/lib /var/cache; do
         if [[ $path == "$protected" || $path == "$protected/"* || $protected == "$path/"* ]]; then
             printf 'Runtime bind overlaps immutable/system path: %s\n' "$path" >&2
             exit 64
@@ -380,7 +380,11 @@ if [[ $host_toolchain == true ]]; then
     done < <(compgen -e)
     # Keep the image's compiler and site wrappers first. Project and CI
     # helper executables remain accessible without importing host /usr.
-    runtime_path=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    runtime_path=/usr/local/sbin:/usr/local/bin
+    if [[ -n $managed_rust_root ]]; then
+        runtime_path+=":$managed_rust_root/bin"
+    fi
+    runtime_path+=:/usr/sbin:/usr/bin:/sbin:/bin
     IFS=: read -r -a path_entries <<< "$PATH"
     for entry in "${path_entries[@]}"; do
         [[ $entry == /* ]] || continue

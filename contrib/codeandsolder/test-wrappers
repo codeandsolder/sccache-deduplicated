@@ -52,6 +52,7 @@ export DISCOVERY_LOG="$root/discovery.log"
 export CODEANDSOLDER_REAL_RUSTUP="$root/bin/rustup"
 export CODEANDSOLDER_CARGO_WRAPPER="$root/bin/cargo"
 
+export PATH="$root/bin:$PATH"
 contrib/codeandsolder/rustup-wrapper show active-toolchain
 contrib/codeandsolder/rustup-wrapper run nightly rustc --version
 contrib/codeandsolder/rustup-wrapper run 1.99.0 cargo test --locked
@@ -61,9 +62,8 @@ contrib/codeandsolder/rustup-wrapper run --install nightly rustc --version
 CODEANDSOLDER_RUSTUP_STOCK_CARGO=1 contrib/codeandsolder/rustup-wrapper run stable cargo build
 
 rg -Fxq 'show active-toolchain ' "$RUSTUP_LOG"
-rg -Fxq 'run nightly rustc --version ' "$RUSTUP_LOG"
-rg -Fxq 'run --install nightly rustc --version ' "$RUSTUP_LOG"
-[[ "$(wc -l <"$RUSTUP_LOG")" -eq 3 ]]
+[[ $(rg -Fxc 'args=+nightly rustc --version ' "$CARGO_REAL_LOG") == 2 ]]
+[[ "$(wc -l <"$RUSTUP_LOG")" -eq 1 ]]
 rg -Fxq 'args=+1.99.0 test --locked ' "$CARGO_LOG"
 rg -Fxq 'args=+nightly check ' "$CARGO_LOG"
 rg -Fxq 'args=+stable build ' "$CARGO_LOG"
@@ -92,7 +92,7 @@ touch "$root/marker"
 rg -Fxq 'args=--native-rust -- +1.99.0 test --locked ' "$CARGO_REAL_LOG"
 # No discovery, rustup lookup or outer runtime for a nested build.
 [[ $(wc -l <"$DISCOVERY_LOG") == 1 ]]
-[[ $(wc -l <"$RUSTUP_LOG") == 3 ]]
+[[ $(wc -l <"$RUSTUP_LOG") == 1 ]]
 if (cargo_wrapper_main "$root/bin/sccache" "$root/absent-runtime" "$root/absent-marker" +1.99.0 build); then
     echo 'missing runtime unexpectedly succeeded' >&2
     exit 1
@@ -119,7 +119,7 @@ rg -Fq -- "--project-dir $(printf '%q' "$root/project with spaces/rust") --host-
 (cargo_wrapper_main "$root/bin/sccache" "$root/bin/sccache-runtime" "$root/marker" +1.99.0 test --manifest-path "$root/project with spaces/rust/Cargo.toml")
 rg -Fxq "args=--native-rust -- +1.99.0 test --manifest-path $(printf '%q' "$root/project with spaces/rust/Cargo.toml") " "$CARGO_REAL_LOG"
 [[ $(wc -l <"$DISCOVERY_LOG") == 3 ]]
-[[ $(wc -l <"$RUSTUP_LOG") == 3 ]]
+[[ $(wc -l <"$RUSTUP_LOG") == 1 ]]
 # With no explicit toolchain the native frontend, not the wrapper, selects it.
 (cd "$root/empty-project"; cargo_wrapper_main "$root/bin/sccache" "$root/bin/sccache-runtime" "$root/absent-marker" build --locked)
 rg -Fxq "args=--project-dir $(printf '%q' "$root/empty-project") --host-toolchain -- native-rust build --locked " "$RUNTIME_LOG"
