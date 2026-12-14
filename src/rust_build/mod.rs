@@ -3,6 +3,7 @@
 //! No external Cargo process, Cargo job queue or Cargo fingerprint database.
 mod destination;
 mod fix;
+mod managed_toolchain;
 mod metadata;
 
 use crate::{build_plan, commands::CompileSession, config::Config};
@@ -118,6 +119,8 @@ pub struct RustBuildArgs {
     rustc: Option<PathBuf>,
     #[arg(long, conflicts_with_all = ["rustc", "toolchain"])]
     toolchain_root: Option<PathBuf>,
+    #[arg(long, hide = true)]
+    managed_installation: Option<PathBuf>,
     #[arg(long)]
     import_root: Option<PathBuf>,
     #[arg(long)]
@@ -570,13 +573,8 @@ fn execute_once(
         }
         return Ok(0);
     }
-    let installation = args.toolchain_root.as_deref().or_else(|| {
-        if args.rustc.is_none() && args.toolchain.is_none() {
-            settings.toolchain_root()
-        } else {
-            None
-        }
-    });
+    let managed = managed_toolchain::select(args, &cwd, &settings, args.offline)?;
+    let installation = managed.as_ref().map(managed_toolchain::Installation::root);
     if args.mode == Mode::Fmt {
         return metadata::format_sources(
             &workspace,
@@ -623,10 +621,15 @@ fn selected_compiler(
     cwd: &Path,
     installation: Option<&Path>,
 ) -> Result<CompilerIdentity> {
-    installation.map_or_else(
-        || CompilerIdentity::discover(cwd, args.rustc.as_deref(), args.toolchain.as_deref()),
-        |root| CompilerIdentity::from_root(cwd, root),
-    )
+    if let Some(root) = installation {
+        CompilerIdentity::from_root(cwd, root)
+    } else {
+        let explicit = args
+            .rustc
+            .as_deref()
+            .context("managed Rust installation required")?;
+        CompilerIdentity::from_executable(cwd, explicit)
+    }
 }
 
 const RESOLUTION_FILE: &str = "resolution";
@@ -1074,7 +1077,7 @@ fn execute_plan(
     Ok(0)
 }
 
-fn parse(mut args: Vec<OsString>, purpose: Purpose, handoff: Option<PathBuf>) -> Result<i32> {
+fn normalize_toolchain_prefix(mut args: Vec<OsString>) -> Vec<OsString> {
     if let Some(toolchain) = args
         .get(1)
         .and_then(|arg| arg.to_str())
@@ -1087,6 +1090,11 @@ fn parse(mut args: Vec<OsString>, purpose: Purpose, handoff: Option<PathBuf>) ->
             [OsString::from("--toolchain"), OsString::from(toolchain)],
         );
     }
+    args
+}
+
+fn parse(args: Vec<OsString>, purpose: Purpose, handoff: Option<PathBuf>) -> Result<i32> {
+    let args = normalize_toolchain_prefix(args);
     // Cargo accepts options both before and after the command. Clap handles
     // these identically; toolchain insertion must precede application args.
     match RustBuildArgs::try_parse_from(args) {
@@ -1131,6 +1139,7 @@ pub fn run_if_requested() -> Option<Result<i32>> {
     let mut args: Vec<_> = std::env::args_os().collect();
     let first = args.get(1)?.to_str()?;
     let purpose = match first {
+        "--native-toolchain-run" => return Some(managed_toolchain::run_runtime(&args[2..])),
         "--native-project-directory" => Purpose::ProjectDirectory,
         "--native-runtime-packages" => Purpose::RuntimePackages,
         "--native-rust" => Purpose::Execute,

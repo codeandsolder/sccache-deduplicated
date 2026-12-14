@@ -80,19 +80,23 @@ impl PackageLocator {
     /// # Errors
     /// Returns an error for invalid base or locator.
     pub fn resolve(&self, base: &url::Url) -> Result<url::Url> {
-        self.validate()?;
-        validate_upstream_base(base)?;
-        let mut url = base.clone();
-        url.path_segments_mut()
-            .map_err(|()| anyhow::anyhow!("upstream URL cannot hold path segments"))?
-            .pop_if_empty()
-            .extend(self.path.split('/'));
-        ensure!(
-            url.origin() == base.origin() && url.path().starts_with(base.path()),
-            "package locator escaped repository prefix"
-        );
-        Ok(url)
+        resolve_upstream_path(&self.upstream, &self.path, base)
     }
+}
+
+fn resolve_upstream_path(upstream: &str, path: &str, base: &url::Url) -> Result<url::Url> {
+    PackageOrigin::validate_parts(upstream, path)?;
+    validate_upstream_base(base)?;
+    let mut url = base.clone();
+    url.path_segments_mut()
+        .map_err(|()| anyhow::anyhow!("upstream URL cannot hold path segments"))?
+        .pop_if_empty()
+        .extend(path.split('/'));
+    ensure!(
+        url.origin() == base.origin() && url.path().starts_with(base.path()),
+        "package locator escaped repository prefix"
+    );
+    Ok(url)
 }
 
 /// Validate a repository base URL, including its immutable path prefix.
@@ -226,6 +230,19 @@ impl PackageView for InstallationManifest {
 }
 
 impl NativeCacheClient {
+    #[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
+    pub(crate) fn rust_release_manifest(&self, path: &str) -> Result<Vec<u8>> {
+        let (local, sender) = self
+            .local_worker(self.identity)?
+            .context("Rust toolchain provisioning requires a local node package service")?;
+        let service = local.package(sender)?;
+        crate::http_client::io_runtime()?.block_on(service.origin_access().0.read_metadata(
+            "rust",
+            path,
+            64 * 1024 * 1024,
+        ))
+    }
+
     async fn package_workers(&self, identity: PackageIdentity) -> Result<Vec<PackageWorker>> {
         let workers: BTreeMap<PeerId, RouteSet> =
             self.admission_control_async("package_workers", &()).await?;

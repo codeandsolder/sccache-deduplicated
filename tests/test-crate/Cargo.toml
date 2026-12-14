@@ -4,6 +4,10 @@ name = "test-crate"
 version = "0.1.0"
 edition = "2024"
 
+[package.metadata.cargo-machete]
+# Intentionally unreferenced dependency: tests exercise Cargo dependency builds.
+ignored = ["itoa"]
+
 [dependencies]
 # Arbitrary crate dependency that doesn't pull in any transitive dependencies.
 itoa = "0.3.4"

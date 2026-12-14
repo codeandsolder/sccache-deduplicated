@@ -42,6 +42,12 @@ mod output_staging;
 mod runtime_requirements;
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
 mod rust_build;
+#[cfg(all(
+    target_os = "linux",
+    any(feature = "dist-client", feature = "dist-server")
+))]
+#[doc(hidden)]
+pub mod rust_toolchain;
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
 mod script_supervisor;
 pub mod session;
