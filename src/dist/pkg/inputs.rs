@@ -150,17 +150,6 @@ impl CompilerInputs {
         self.into_native_mapping()?.discovery_sandbox(root)
     }
 
-    /// Run a metadata-only query against precisely this input placement.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn projected_discovery(
-        self,
-        invocation: &crate::build_runtime::sandbox::SandboxInvocation,
-        control: &crate::build_runtime::QueryControl<'_>,
-    ) -> Result<std::process::Output> {
-        self.into_native_mapping()?
-            .projected_discovery(invocation, control)
-    }
-
     #[cfg(target_os = "linux")]
     pub fn into_native_mapping(self) -> Result<crate::build_runtime::MappedTree> {
         Ok(self.into_native_input_plan()?.mapping)

@@ -7573,32 +7573,7 @@ fn test_native_rust_toolchain_ignores_only_installation_ledger() -> Result<()> {
     );
     fs::remove_dir_all(rustlib.join("rustc-src"))?;
 
-    for tree in [&compiler, &opaque] {
-        assert!(
-            !tree
-                .manifest()
-                .entries
-                .contains_key(b"rust/bin/cargo".as_slice())
-        );
-        assert!(
-            !tree
-                .manifest()
-                .entries
-                .contains_key(b"rust/bin/cargo.real".as_slice())
-        );
-    }
-    assert!(
-        !compiler
-            .manifest()
-            .entries
-            .contains_key(b"rust/bin/rustdoc".as_slice())
-    );
-    assert!(
-        opaque
-            .manifest()
-            .entries
-            .contains_key(b"rust/bin/rustdoc".as_slice())
-    );
+    verify_rust_toolchain_executables(&compiler, &opaque);
     // Updating or installing Cargo cannot change the compiler package.
     fs::copy("/bin/false", bins.join("cargo"))?;
     fs::copy("/bin/true", bins.join("cargo.real"))?;
@@ -7622,6 +7597,35 @@ fn test_native_rust_toolchain_ignores_only_installation_ledger() -> Result<()> {
     fs::write(std.join("libstd.rlib"), b"changed std")?;
     assert_ne!(compiler.id(), tree(RustToolchainScope::Compiler)?.id());
     Ok(())
+}
+
+#[cfg(all(
+    test,
+    feature = "dist-client",
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn verify_rust_toolchain_executables(
+    compiler: &crate::build_runtime::PreparedTree,
+    opaque: &crate::build_runtime::PreparedTree,
+) {
+    for tree in [compiler, opaque] {
+        for executable in [b"rust/bin/cargo".as_slice(), b"rust/bin/cargo.real"] {
+            assert!(!tree.manifest().entries.contains_key(executable));
+        }
+    }
+    assert!(
+        !compiler
+            .manifest()
+            .entries
+            .contains_key(b"rust/bin/rustdoc".as_slice())
+    );
+    assert!(
+        opaque
+            .manifest()
+            .entries
+            .contains_key(b"rust/bin/rustdoc".as_slice())
+    );
 }
 
 #[cfg(test)]
