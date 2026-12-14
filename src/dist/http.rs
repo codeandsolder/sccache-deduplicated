@@ -2226,7 +2226,11 @@ mod server {
             let job_watch = register_job_watch(&credentials, &handler, &job_authorizer)?;
             let worker_leases = register_worker_leases(tls.mesh(), &handler)?;
             let scheduler_id = peer.scheduler_id();
+            let registrations = Arc::new(RegistrationWaiters::default());
+            let receipt_ack =
+                register_receipt_ack(tls.mesh(), scheduler_id, Arc::clone(&registrations))?;
             let requester = Arc::new(ServerRequester {
+                registrations,
                 routes,
                 peer: Arc::clone(&peer),
             });
@@ -2286,7 +2290,7 @@ mod server {
                 }),
             )?;
             let runner = Box::pin(async move {
-                let _mesh_services = (job_watch, worker_leases);
+                let _mesh_services = (job_watch, worker_leases, receipt_ack);
                 tokio::select! {
                     result = server.run_async(stop.cancelled_owned(), Some(ListenerKind::Worker)) => result,
                     () = reporter.run() => Err(anyhow!("worker report publisher terminated")),
@@ -2394,7 +2398,66 @@ mod server {
         )
     }
 
+    type RegistrationWaiters = Mutex<
+        HashMap<crate::build_runtime::wire::Ticket, ([u8; 16], tokio::sync::oneshot::Sender<()>)>,
+    >;
+
+    struct ReceiptRegistration {
+        pending: Arc<RegistrationWaiters>,
+        id: crate::build_runtime::wire::Ticket,
+    }
+
+    impl Drop for ReceiptRegistration {
+        fn drop(&mut self) {
+            self.pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.id);
+        }
+    }
+
+    fn register_receipt_ack(
+        mesh: &Arc<sccache_cluster_identity::mesh::Mesh>,
+        scheduler: ServerId,
+        pending: Arc<RegistrationWaiters>,
+    ) -> Result<sccache_cluster_identity::mesh::ServiceRegistration> {
+        use crate::build_runtime::wire::{MESH_RECEIPT_REGISTERED, Ticket};
+        use sccache_cluster_identity::mesh::Lane;
+        mesh.register_connected(
+            MESH_RECEIPT_REGISTERED,
+            Lane::Control,
+            move |peer, link, body| {
+                let pending = Arc::clone(&pending);
+                async move {
+                    anyhow::ensure!(
+                        peer.role == Role::Scheduler && peer.id == scheduler,
+                        "receipt registration requires the configured scheduler"
+                    );
+                    let id: Ticket = sccache_cluster_identity::mesh::decode(&body)?;
+                    let mut waiters = pending
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    anyhow::ensure!(
+                        waiters
+                            .get(&id)
+                            .is_some_and(|(connection, _)| *connection == link.info().connection),
+                        "unknown receipt registration on this connection"
+                    );
+                    let (_, waiter) = waiters
+                        .remove(&id)
+                        .context("receipt registration cancelled")?;
+                    drop(waiters);
+                    waiter
+                        .send(())
+                        .map_err(|()| anyhow!("receipt registration cancelled"))?;
+                    Ok(Vec::new())
+                }
+            },
+        )
+    }
+
     struct ServerRequester {
+        registrations: Arc<RegistrationWaiters>,
         routes: Arc<ClusterRoutes>,
         peer: Arc<PeerCredentials>,
     }
@@ -2461,6 +2524,22 @@ mod server {
                 subscription: id,
                 claims,
             })?;
+            let (registered, acknowledged) = tokio::sync::oneshot::channel();
+            {
+                let mut pending = self
+                    .registrations
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let std::collections::hash_map::Entry::Vacant(entry) = pending.entry(id) else {
+                    anyhow::bail!("duplicate receipt registration")
+                };
+                entry.insert((link.info().connection, registered));
+                drop(pending);
+            }
+            let registration = ReceiptRegistration {
+                pending: Arc::clone(&self.registrations),
+                id,
+            };
             let closed = tokio_util::sync::CancellationToken::new();
             let lifetime = closed.clone().drop_guard();
             let open_link = Arc::clone(&link);
@@ -2470,6 +2549,11 @@ mod server {
                     debug!("receipt subscription interrupted: {error:#}");
                 }
             }));
+            tokio::select! {
+                () = closed.cancelled() => anyhow::bail!("receipt subscription closed before registration"),
+                result = tokio::time::timeout(sccache_timing::timeouts().cluster_control(), acknowledged) => result??,
+            }
+            drop(registration);
             Ok(Box::new(MeshReceiptSubscription {
                 link,
                 id,

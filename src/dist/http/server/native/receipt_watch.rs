@@ -7,9 +7,12 @@ use futures::{
     future::{AbortHandle, Abortable, BoxFuture},
     stream::FuturesUnordered,
 };
-use sccache_cluster_identity::{ClusterListener, PeerId, Role, mesh::ServiceRegistration};
+use sccache_cluster_identity::{
+    ClusterListener, PeerId, Role,
+    mesh::{Lane, ServiceRegistration},
+};
 use std::{
-    collections::{HashMap, HashSet, hash_map::Entry},
+    collections::{BTreeMap, HashMap, hash_map::Entry},
     future::Future,
     sync::{Arc, Mutex, PoisonError},
 };
@@ -19,21 +22,57 @@ use tokio_util::sync::CancellationToken;
 use crate::build_runtime::{
     NativeSessions,
     wire::{
-        MESH_RECEIPT_EVENTS, MESH_UPDATE_RECEIPTS, MESH_WATCH_RECEIPTS, ReceiptClaim,
-        ReceiptWatchDelta, ReceiptWatchOpen, ReceiptWatchUpdate, Ticket,
+        MAX_RECEIPT_EVENT_BATCH, MESH_RECEIPT_EVENTS, MESH_RECEIPT_REGISTERED,
+        MESH_UPDATE_RECEIPTS, MESH_WATCH_RECEIPTS, ReceiptClaim, ReceiptWatchDelta,
+        ReceiptWatchOpen, ReceiptWatchUpdate, Ticket,
     },
 };
 
 const MAX_CLAIMS: usize = crate::dist::NativeQueueSnapshot::MAX_CAPACITY as usize;
 static WATCH_BUDGET: Semaphore = Semaphore::const_new(262_144);
 
-type Key = (PeerId, Ticket);
+type Key = (PeerId, [u8; 16], Ticket);
 type Update = (ReceiptWatchDelta, oneshot::Sender<()>);
 type Observation = BoxFuture<'static, (ReceiptClaim, Option<Result<()>>)>;
 
+#[derive(Default)]
+struct ReleaseQueue {
+    sequence: u64,
+    ordered: BTreeMap<u64, ReceiptClaim>,
+    by_claim: HashMap<ReceiptClaim, u64>,
+}
+
+impl ReleaseQueue {
+    fn insert(&mut self, claim: ReceiptClaim) -> Result<()> {
+        if let Entry::Vacant(entry) = self.by_claim.entry(claim) {
+            self.sequence = self
+                .sequence
+                .checked_add(1)
+                .context("receipt event sequence exhausted")?;
+            entry.insert(self.sequence);
+            self.ordered.insert(self.sequence, claim);
+        }
+        Ok(())
+    }
+
+    fn remove(&mut self, claim: &ReceiptClaim) {
+        if let Some(sequence) = self.by_claim.remove(claim) {
+            self.ordered.remove(&sequence);
+        }
+    }
+
+    fn batch(&self) -> Vec<ReceiptClaim> {
+        self.ordered
+            .values()
+            .take(MAX_RECEIPT_EVENT_BATCH)
+            .copied()
+            .collect()
+    }
+}
+
 struct Subscription {
     updates: mpsc::Sender<Update>,
-    releases: Mutex<HashSet<ReceiptClaim>>,
+    releases: Mutex<ReleaseQueue>,
     changed: Notify,
     closed: CancellationToken,
 }
@@ -48,9 +87,7 @@ impl Subscription {
                 .releases
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .iter()
-                .copied()
-                .collect();
+                .batch();
             if !released.is_empty() {
                 return Ok(released);
             }
@@ -73,7 +110,6 @@ impl Subscription {
 #[derive(Default)]
 struct Hub {
     subscriptions: Mutex<HashMap<Key, Arc<Subscription>>>,
-    changed: Notify,
 }
 
 struct Open<'a> {
@@ -104,7 +140,6 @@ impl Hub {
         };
         slot.insert(Arc::clone(&subscription));
         drop(subscriptions);
-        self.changed.notify_waiters();
         Ok(Open {
             hub: self,
             key,
@@ -112,22 +147,13 @@ impl Hub {
         })
     }
 
-    async fn get(&self, key: Key) -> Arc<Subscription> {
-        loop {
-            let changed = self.changed.notified();
-            tokio::pin!(changed);
-            let _ = changed.as_mut().enable();
-            let subscription = self
-                .subscriptions
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(&key)
-                .cloned();
-            if let Some(subscription) = subscription {
-                return subscription;
-            }
-            changed.await;
-        }
+    fn get(&self, key: Key) -> Result<Arc<Subscription>> {
+        self.subscriptions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .cloned()
+            .context("unknown or closed receipt subscription")
     }
 }
 
@@ -213,7 +239,7 @@ impl Claims {
                 .releases
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .insert(claim);
+                .insert(claim)?;
             subscription.changed.notify_waiters();
         }
         Ok(())
@@ -223,22 +249,13 @@ impl Claims {
 async fn run<F, Fut>(
     subscription: &Subscription,
     mut updates: mpsc::Receiver<Update>,
-    initial: Vec<ReceiptClaim>,
+    mut claims: Claims,
     observe: F,
 ) -> Result<()>
 where
     F: Fn(ReceiptClaim) -> Fut + Send + Sync,
     Fut: Future<Output = Result<()>> + Send + 'static,
 {
-    let mut claims = Claims::default();
-    claims.update(
-        subscription,
-        ReceiptWatchDelta {
-            added: initial,
-            removed: Vec::new(),
-        },
-        &observe,
-    )?;
     loop {
         tokio::select! {
             result = claims.pending.next(), if !claims.pending.is_empty() => {
@@ -264,9 +281,10 @@ pub(super) fn register(
     let hub = Arc::new(Hub::default());
     let open_hub = Arc::clone(&hub);
     let sessions = Arc::downgrade(sessions);
-    let open = tls
-        .mesh()
-        .register(MESH_WATCH_RECEIPTS, move |peer, body| {
+    let open = tls.mesh().register_connected(
+        MESH_WATCH_RECEIPTS,
+        Lane::Ordinary,
+        move |peer, link, body| {
             let hub = Arc::clone(&open_hub);
             let sessions = sessions.clone();
             async move {
@@ -285,19 +303,44 @@ pub(super) fn register(
                     changed: Notify::new(),
                     closed: CancellationToken::new(),
                 });
-                let _open = hub.open((peer.id, request.subscription), Arc::clone(&subscription))?;
-                run(&subscription, receiver, request.claims, move |claim| {
+                let observe = move |claim| {
                     let sessions = Arc::clone(&sessions);
                     async move { sessions.wait_receipt_release(claim, peer.id).await }
-                })
-                .await?;
+                };
+                let mut claims = Claims::default();
+                claims.update(
+                    &subscription,
+                    ReceiptWatchDelta {
+                        added: request.claims,
+                        removed: Vec::new(),
+                    },
+                    &observe,
+                )?;
+                let _open = hub.open(
+                    (peer.id, link.info().connection, request.subscription),
+                    Arc::clone(&subscription),
+                )?;
+                // Registration is acknowledged only after all initial observers
+                // and the exact physical-link hub entry exist. The original
+                // open RPC still owns cancellation of every observer.
+                tokio::time::timeout(
+                    sccache_timing::timeouts().cluster_control(),
+                    link.call_control(
+                        MESH_RECEIPT_REGISTERED,
+                        sccache_cluster_identity::mesh::encode(&request.subscription)?,
+                    ),
+                )
+                .await??;
+                run(&subscription, receiver, claims, observe).await?;
                 Ok(Vec::new())
             }
-        })?;
+        },
+    )?;
     let update_hub = Arc::clone(&hub);
-    let update = tls
-        .mesh()
-        .register(MESH_UPDATE_RECEIPTS, move |peer, body| {
+    let update = tls.mesh().register_connected(
+        MESH_UPDATE_RECEIPTS,
+        Lane::Ordinary,
+        move |peer, link, body| {
             let hub = Arc::clone(&update_hub);
             async move {
                 ensure!(
@@ -305,16 +348,17 @@ pub(super) fn register(
                     "receipt ownership requires worker identity"
                 );
                 let request: ReceiptWatchUpdate = sccache_cluster_identity::mesh::decode(&body)?;
-                hub.get((peer.id, request.subscription))
-                    .await
+                hub.get((peer.id, link.info().connection, request.subscription))?
                     .update(request.delta)
                     .await?;
                 Ok(Vec::new())
             }
-        })?;
-    let events = tls
-        .mesh()
-        .register(MESH_RECEIPT_EVENTS, move |peer, body| {
+        },
+    )?;
+    let events = tls.mesh().register_connected(
+        MESH_RECEIPT_EVENTS,
+        Lane::Ordinary,
+        move |peer, link, body| {
             let hub = Arc::clone(&hub);
             async move {
                 ensure!(
@@ -322,17 +366,21 @@ pub(super) fn register(
                     "receipt ownership requires worker identity"
                 );
                 let id: Ticket = sccache_cluster_identity::mesh::decode(&body)?;
-                let released = hub.get((peer.id, id)).await.released().await?;
+                let released = hub
+                    .get((peer.id, link.info().connection, id))?
+                    .released()
+                    .await?;
                 sccache_cluster_identity::mesh::encode(&released)
             }
-        })?;
+        },
+    )?;
     Ok([open, update, events])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use std::{collections::HashSet, time::Duration};
 
     #[tokio::test]
     async fn membership_deltas_preserve_other_live_lease_observers() -> Result<()> {
@@ -353,7 +401,7 @@ mod tests {
         let (release, releases) = tokio::sync::watch::channel(HashSet::new());
         let actor = Arc::clone(&subscription);
         let task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-            run(&actor, receiver, vec![first], move |claim| {
+            let observe = move |claim| {
                 let started = started.clone();
                 let mut releases = releases.clone();
                 async move {
@@ -365,8 +413,17 @@ mod tests {
                         releases.changed().await?;
                     }
                 }
-            })
-            .await
+            };
+            let mut claims = Claims::default();
+            claims.update(
+                &actor,
+                ReceiptWatchDelta {
+                    added: vec![first],
+                    removed: Vec::new(),
+                },
+                &observe,
+            )?;
+            run(&actor, receiver, claims, observe).await
         }));
         let wait = Duration::from_secs(2);
         assert_eq!(
