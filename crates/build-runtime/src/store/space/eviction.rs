@@ -207,6 +207,7 @@ impl ReclamationJournal {
             }
             let read = db.begin_read()?;
             let changes = pending.membership.replace(MembershipChanges::default());
+            drop(pending);
             (read, changes)
         };
         let result = cache.refresh(&read, changes);

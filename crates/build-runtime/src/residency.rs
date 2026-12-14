@@ -67,7 +67,7 @@ impl BlobResidency {
 // counters are enough for nearly all cells; exact sparse overflow counts
 // handle arbitrary collisions, including adversarially selected digests.
 #[cfg(all(unix, feature = "store"))]
-pub(crate) struct CountingResidency {
+pub(super) struct CountingResidency {
     counters: Vec<u8>,
     overflow: std::collections::HashMap<usize, u32>,
     bits: Vec<u8>,
@@ -79,7 +79,7 @@ pub(crate) struct CountingResidency {
 impl CountingResidency {
     const MAX_COUNT: u64 = (BlobResidency::MAX_BYTES as u64 * 8) / 12;
 
-    pub(crate) fn for_count(count: u64) -> Option<Self> {
+    pub(super) fn for_count(count: u64) -> Option<Self> {
         if count > Self::MAX_COUNT {
             return None;
         }
@@ -95,16 +95,16 @@ impl CountingResidency {
         })
     }
 
-    pub(crate) const fn fits(&self, count: u64) -> bool {
+    pub(super) const fn fits(&self, count: u64) -> bool {
         let capacity = (self.bits.len() as u64 * 8) / 12;
         count <= capacity && (self.bits.len() == 64 || count >= capacity / 2)
     }
 
-    pub(crate) const fn count(&self) -> u64 {
+    pub(super) const fn count(&self) -> u64 {
         self.count
     }
 
-    pub(crate) fn insert(&mut self, id: ContentId) {
+    pub(super) fn insert(&mut self, id: ContentId) {
         for position in BlobResidency::positions(self.bits.len(), id) {
             let cell = &mut self.counters[position / 2];
             let shift = (position % 2) * 4;
@@ -122,7 +122,7 @@ impl CountingResidency {
         self.count += 1;
     }
 
-    pub(crate) fn remove(&mut self, id: ContentId) -> anyhow::Result<()> {
+    pub(super) fn remove(&mut self, id: ContentId) -> anyhow::Result<()> {
         anyhow::ensure!(self.count != 0, "residency count underflow");
         for position in BlobResidency::positions(self.bits.len(), id) {
             if let std::collections::hash_map::Entry::Occupied(mut overflow) =
@@ -148,7 +148,7 @@ impl CountingResidency {
         Ok(())
     }
 
-    pub(crate) fn snapshot(&mut self) -> BlobResidency {
+    pub(super) fn snapshot(&mut self) -> BlobResidency {
         self.snapshot
             .get_or_insert_with(|| BlobResidency {
                 bits: Arc::from(self.bits.as_slice()),
