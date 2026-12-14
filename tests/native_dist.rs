@@ -3374,6 +3374,11 @@ fn verify_rust_single_execution_traces(collector: &TraceCollector) -> Result<()>
                 .len()
         };
         assert_eq!(count("rust_discovery_compiler"), 1, "{outcome}: discovery");
+        assert_eq!(
+            count("rust_output_discovery"),
+            0,
+            "{outcome}: redundant output query"
+        );
         assert_eq!(count("native_stage"), 1, "{outcome}: compiler stage");
     }
     Ok(())

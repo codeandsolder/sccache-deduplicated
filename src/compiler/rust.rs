@@ -385,6 +385,7 @@ struct RustDepInfoRequest<'a, T> {
     pool: &'a tokio::runtime::Handle,
     probe: DependencyProbe,
     link_names: Option<LinkOutputNames>,
+    exact_probe: Option<outputs::Probe>,
     trace_reads: bool,
     normalize_metadata: bool,
 }
@@ -428,11 +429,11 @@ fn dependency_probe_arguments(
 async fn normalized_dependency_query<T: CommandCreatorSync>(
     request: &RustDepInfoRequest<'_, T>,
     prepared: super::rust_response::PreparedArguments<'_>,
-    private: tempfile::TempDir,
+    private: Arc<tempfile::TempDir>,
 ) -> Result<(
     process::Output,
     super::discovery::DiscoveryPaths,
-    tempfile::TempDir,
+    Arc<tempfile::TempDir>,
 )> {
     // The native prepass observes the actual environment and successful
     // metadata probes. Keep all scratch paths alive for the blocking query.
@@ -488,16 +489,35 @@ where
         pool,
         probe,
         link_names,
+        ref exact_probe,
         trace_reads,
         normalize_metadata,
     } = request;
     let start = time::Instant::now();
-    let temp_dir = tempfile::Builder::new()
-        .prefix("sccache")
-        .tempdir()
-        .context("Failed to create temp dir")?;
+    let temp_dir = if let Some(exact) = exact_probe {
+        Arc::clone(&exact.scratch)
+    } else {
+        Arc::new(
+            tempfile::Builder::new()
+                .prefix("sccache")
+                .tempdir()
+                .context("Failed to create temp dir")?,
+        )
+    };
     let dep_file = temp_dir.path().join("deps.d");
-    let spawn_arguments = dependency_probe_arguments(arguments, temp_dir.path(), &dep_file, probe);
+    let spawn_arguments = if exact_probe.is_some() {
+        let mut arguments = arguments.to_vec();
+        if probe.expands_libraries() {
+            let position = arguments
+                .iter()
+                .position(|arg| arg == "--")
+                .unwrap_or(arguments.len());
+            arguments.insert(position, "-Zunpretty=expanded".into());
+        }
+        arguments
+    } else {
+        dependency_probe_arguments(arguments, temp_dir.path(), &dep_file, probe)
+    };
     let prepared = super::rust_response::prepare(executable, &spawn_arguments)?;
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     let compiler_interval = crate::server::activity::TraceInterval::new(
@@ -541,9 +561,17 @@ where
     );
     let cwd = cwd.to_owned();
     let name = crate_name.to_owned();
+    let exact_probe = request.exact_probe;
     let parsed = crate::util::blocking_input_work(pool, move || {
-        let mut parsed = parse_dep_file(&dep_file, &cwd, link_names)
-            .with_context(|| format!("Failed to parse dep info for {name}"))?;
+        let parsed = if let Some(exact) = exact_probe {
+            let (outputs, text) = exact.read(&discovery.stdout)?;
+            let mut parsed = parse_dep_text(text, &dep_file, &cwd, None)?;
+            parsed.linked_outputs = Some(outputs);
+            Ok(parsed)
+        } else {
+            parse_dep_file(&dep_file, &cwd, link_names)
+        };
+        let mut parsed = parsed.with_context(|| format!("Failed to parse dep info for {name}"))?;
         // Keep observations separate until the dependency roles are known.
         parsed.observed_files = observed_files;
         let libraries = if probe.expands_libraries() {
@@ -586,7 +614,15 @@ fn parse_dep_file(
     cwd: &Path,
     link_names: Option<LinkOutputNames>,
 ) -> Result<ParsedDepFile> {
-    let text = fs::read_to_string(file)?;
+    parse_dep_text(fs::read_to_string(file)?, file, cwd, link_names)
+}
+
+fn parse_dep_text(
+    text: String,
+    file: &Path,
+    cwd: &Path,
+    link_names: Option<LinkOutputNames>,
+) -> Result<ParsedDepFile> {
     let rules = dep_info_rules(&text)?;
     let files = rules.source_paths(cwd);
     let absolute_prerequisites = rules
@@ -4687,7 +4723,19 @@ where
                 || !self.parsed_args.crate_link_paths.is_empty();
             let trace_reads =
                 native_discovery && (known_opaque || !binary_dependencies || may_load_externs);
-            let mut probe_arguments = filtered_arguments.clone();
+            let exact_probe = (binary_dependencies && self.parsed_args.exact_outputs)
+                .then(|| outputs::Probe::combined(&self.parsed_args, &effective_arguments, &cwd))
+                .transpose()?;
+            let mut probe_arguments = exact_probe.as_ref().map_or_else(
+                || filtered_arguments.clone(),
+                |probe| {
+                    probe
+                        .arguments
+                        .iter()
+                        .flat_map(Argument::iter_os_strings)
+                        .collect()
+                },
+            );
             let source_clippy = clippy_invocation.as_ref().filter(|_| !known_opaque);
             if let Some(invocation) = source_clippy {
                 invocation.source_probe(&mut probe_arguments, &clippy_response_arguments);
@@ -4723,6 +4771,7 @@ where
                         discover_native_libraries,
                     ),
                     link_names,
+                    exact_probe,
                     trace_reads,
                     normalize_metadata: native_discovery,
                 })
@@ -10203,6 +10252,7 @@ c:/foo/bar.rs:
                 link_names: link.then_some(LinkOutputNames {
                     omit_dep_info_target: false,
                 }),
+                exact_probe: None,
                 trace_reads: false,
                 normalize_metadata: false,
                 cwd: root,
@@ -10293,6 +10343,7 @@ c:/foo/bar.rs:
                 link_names: Some(LinkOutputNames {
                     omit_dep_info_target: false,
                 }),
+                exact_probe: None,
                 trace_reads: true,
                 normalize_metadata: true,
                 cwd: root,
