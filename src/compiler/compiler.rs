@@ -877,24 +877,34 @@ fn is_nvidia_ptxas<P: AsRef<Path>>(p: P) -> bool {
 ///
 /// This does not check c compilers, it only report programs that are definitely not rustc
 fn is_known_c_compiler<P: AsRef<Path>>(p: P) -> bool {
-    matches!(
-        p.as_ref()
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_lowercase())
-            .as_deref(),
-        Some(
-            "cc" | "c++"
-                | "gcc"
-                | "g++"
-                | "clang"
-                | "clang++"
-                | "clang-cl"
-                | "cl"
-                | "nvc"
-                | "nvc++"
-                | "nvcc"
-        )
-    )
+    let Some(name) = p.as_ref().file_name().and_then(OsStr::to_str) else {
+        return false;
+    };
+    let name = name.to_ascii_lowercase();
+    let name = name.strip_suffix(".exe").unwrap_or(&name);
+    // GNU and LLVM distribute target-prefixed and version-suffixed drivers.
+    // This is only query routing: their actual family is still determined by
+    // the C discovery query, not inferred from the executable spelling.
+    let driver = name.rsplit_once('-').map_or(name, |(prefix, suffix)| {
+        if !suffix.is_empty()
+            && suffix
+                .split('.')
+                .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+        {
+            prefix
+        } else {
+            name
+        }
+    });
+    ["gcc", "g++", "clang", "clang++", "clang-cl", "cc", "c++"]
+        .iter()
+        .any(|family| {
+            driver == *family
+                || driver
+                    .strip_suffix(family)
+                    .is_some_and(|target| target.ends_with('-'))
+        })
+        || matches!(name, "cl" | "nvc" | "nvc++" | "nvcc")
 }
 
 /// Installed compiler inputs needed during discovery. Native compilation
@@ -2052,8 +2062,13 @@ mod test {
         let f = TestFixture::new();
         let runtime = single_threaded_runtime();
         let pool = runtime.handle();
-        for (kind, integrated_as) in [("gcc", false), ("clang", true)] {
-            let compiler = f.mk_bin(kind)?;
+        for (name, kind, integrated_as) in [
+            ("gcc", "gcc", false),
+            ("clang", "clang", true),
+            ("mips-openwrt-linux-musl-gcc-14.2", "gcc", false),
+            ("aarch64-linux-gnu-clang-21", "clang", true),
+        ] {
+            let compiler = f.mk_bin(name)?;
             let creator = new_creator();
             next_command(
                 &creator,

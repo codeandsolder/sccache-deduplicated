@@ -4204,7 +4204,13 @@ fn native_driver_probe_replay() -> Result<()> {
         b"#include \"feature.h\"\n_Static_assert(VALUE == 1, \"unavailable\");\n",
     )?;
     fs::write(directory.join("feature.h"), b"#define VALUE 1\n")?;
-    let check = || query(&directory, "syntax", &["-fsyntax-only", "feature.c"]);
+    let check = || {
+        query(
+            &directory,
+            "syntax",
+            &["-std=gnu11", "-fwrapv", "-fsyntax-only", "feature.c"],
+        )
+    };
     let first = check()?;
     let (key, _) = action_report(&first).context("initial source syntax probe")?;
     assert_eq!(action_report(&check()?)?, (key, "hit".into()));

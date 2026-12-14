@@ -88,7 +88,6 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
     let mut syntax_only = false;
     let mut discard_output = false;
     let mut output_count = 0;
-    let mut simple = true;
     let mut global_safe = true;
     for arg in ArgsIter::new(args.iter().cloned(), (gcc::ARGS, clang::ARGS)).with_double_dashes() {
         let arg = arg.ok()?;
@@ -141,7 +140,8 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
             || matches!(
                 arg.get_data(),
                 Some(
-                    ArgData::PreprocessorArgumentPath(_)
+                    ArgData::Standard(_)
+                        | ArgData::PreprocessorArgumentPath(_)
                         | ArgData::PreprocessorArgumentFlag
                         | ArgData::PreprocessorArgument(_)
                 )
@@ -182,7 +182,6 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
         // Queries with additional driver extensions or operands are still
         // memoized against the caller's observed environment, not treated
         // as a fact of the installed compiler alone.
-        simple &= simple_arg;
         global_safe &= simple_arg
             || matches!(
                 flag,
@@ -256,6 +255,12 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
                 | b"-Wl"
                 | b"-Wp"
                 | b"-Xpreprocessor"
+                | b"-Xassembler"
+                | b"-Xlinker"
+                | b"-Xclang"
+                | b"-Xclangas"
+                | b"-mllvm"
+                | b"-mmlir"
                 | b"-aux-info"
                 | b"-save-temps"
                 | b"--save-temps"
@@ -283,7 +288,6 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
         shape.source_action =
             syntax_only || shape.stdin || discard_output || (shape.closed && null_source);
         if !shape.compile
-            || !simple
             || output_count > 1
             || (output_count != 1 && !syntax_only)
             || !(shape.source_action || (shape.closed && null_source))
