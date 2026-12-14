@@ -8,7 +8,7 @@ set -euo pipefail
 [[ "$CARGO_TARGET_DIR" == /* ]]
 args=(--locked --workspace --target x86_64-unknown-linux-gnu
       --no-default-features
-      --features "sccache/dist-tests,sccache/gpu-cas,sccache/direct-metrics,sccache/scheduler-dashboard,sccache-dashboard/ssr"
+      --features "sccache/dist-tests,sccache/gpu-cas,sccache/direct-metrics,sccache/scheduler-dashboard,sccache-dashboard/server"
       )
 # Deny warnings only when compiling our own test graph, never in the
 # independent Cargo fixtures that intentionally exercise warnings.

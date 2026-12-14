@@ -87,6 +87,7 @@ impl InputTraffic {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Delivery {
     pub traffic: InputTraffic,
     pub processing: Duration,

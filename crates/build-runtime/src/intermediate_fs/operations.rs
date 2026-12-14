@@ -513,11 +513,15 @@ impl Filesystem for IntermediateFs {
         _: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        let bytes = bytes.to_vec();
-        self.inode_work(
+        self.inode_work_with(
             ino,
             true,
-            move |state, node, pin| state.write_file(node, fh, offset, &bytes, pin.as_deref()),
+            bytes,
+            |bytes, state, node, pin| state.write_file(node, fh, offset, bytes, pin.as_deref()),
+            |bytes| {
+                let bytes = bytes.to_vec();
+                move |state, node, pin| state.write_file(node, fh, offset, &bytes, pin.as_deref())
+            },
             move |result| match result {
                 Ok(n) => reply.written(n),
                 Err(error) => reply.error(fs_error(&error)),

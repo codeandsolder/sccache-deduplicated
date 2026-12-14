@@ -8,7 +8,7 @@ use crate::server::shared::{
     probe_artifact::{self, ArtifactUpdate, Offer},
     probe_store::{MAX_ENTRY_BYTES, ProbeStore, Update},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -290,6 +290,106 @@ pub struct ProbeMemo {
     environment: std::sync::Mutex<Option<SelectedEnvironment>>,
     #[cfg(test)]
     hits: std::sync::atomic::AtomicUsize,
+}
+
+/// A planner owns one admitted installation and one authenticated memo
+/// connection for all cfg fixed points and filename signatures.
+pub struct PlannerQueries {
+    memo: ProbeMemo,
+    executable: PathBuf,
+    targets: BTreeSet<String>,
+    identity: Option<ContentId>,
+}
+
+impl std::fmt::Debug for PlannerQueries {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PlannerQueries")
+            .field("executable", &self.executable)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PlannerQueries {
+    pub fn new(memo: ProbeMemo, root: &Path) -> Result<Self> {
+        use crate::server::shared::installations::VerifiedRoot;
+        let root = root.canonicalize()?;
+        let executable = root.join("bin/rustc");
+        let file = std::fs::File::open(&root)?;
+        let proof = memo
+            .installation(&file)?
+            .context("planner compiler root is not admitted")?;
+        let verified = VerifiedRoot::new(root, file, proof)?;
+        let root_id = verified.proof.index.tree;
+        let targets = verified.proof.index.targets;
+        // The execution base identifies the loader and immutable system
+        // libraries as well as the selected Rust release. Preflight
+        // outside that base uses the verified query path instead.
+        let identity = memo
+            .managed_environment()?
+            .map(|base| {
+                sccache_binary_codec::encoding()
+                    .digest(b"native-rust-planner-query-v1", &(root_id, base.id()))
+                    .map(ContentId)
+            })
+            .transpose()?;
+        Ok(Self {
+            memo,
+            executable,
+            targets,
+            identity,
+        })
+    }
+}
+
+impl sccache_rust_build::settings::CompilerQueries for PlannerQueries {
+    fn query(&self, command: &mut Command) -> Result<Output> {
+        let executable = Path::new(command.get_program());
+        ensure!(
+            executable == self.executable,
+            "planner query changed compiler"
+        );
+        let cwd = command
+            .get_current_dir()
+            .context("planner query missing working directory")?;
+        let arguments = command.get_args().map(OsString::from).collect::<Vec<_>>();
+        let mut environment = command
+            .get_envs()
+            .filter_map(|(name, value)| value.map(|value| (name.to_owned(), value.to_owned())))
+            .collect::<BTreeMap<_, _>>();
+        let clean_loader = !environment.iter().any(|(name, value)| {
+            !value.is_empty()
+                && (name.as_encoded_bytes().starts_with(b"LD_")
+                    || matches!(
+                        name.to_str(),
+                        Some(
+                            "GLIBC_TUNABLES"
+                                | "DYLD_LIBRARY_PATH"
+                                | "DYLD_FALLBACK_LIBRARY_PATH"
+                                | "RUST_TARGET_PATH"
+                        )
+                    ))
+        });
+        let closed = clean_loader && super::rust::closed_planner_query(&arguments, &self.targets);
+        if closed {
+            // These source-free queries execute the absolute installed rustc,
+            // not a linker or a wrapper. Only the bootstrap policy can
+            // affect the accepted language/compiler options.
+            environment.retain(|name, _| name == "RUSTC_BOOTSTRAP");
+        }
+        let invocation = Invocation::from_environment(
+            executable,
+            cwd,
+            environment,
+            arguments,
+            Some(ProbeInput::Stdin(Vec::new())),
+        );
+        if closed && let Some(identity) = self.identity {
+            self.memo.run_immutable(&invocation, identity)
+        } else {
+            self.memo.run_sync(&invocation)
+        }
+    }
 }
 
 impl Default for ProbeMemo {

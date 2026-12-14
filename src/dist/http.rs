@@ -1468,22 +1468,38 @@ mod server {
                                 assignment, &snapshot, &packages, witness, fraction,
                             )
                         },
-                        source_plan: move |blob, recipient, producer| {
+                        source_plan: move |blobs: &[(BlobRef, Option<ServerId>)], recipient| {
                             let requester = match recipient {
                                 crate::build_runtime::wire::BlobRecipient::Node(peer) => Some(peer),
                                 crate::build_runtime::wire::BlobRecipient::Scheduler => None,
                             };
                             let sources = source_handler
-                                .native_blob_sources(blob, requester, recipient, producer, None)?;
+                                .native_blob_source_batch(blobs, requester, recipient, None)?;
+                            let mut routes = std::collections::HashMap::new();
                             Ok(sources
                                 .into_iter()
-                                .filter_map(|source| {
-                                    let routes = source_routes.addresses(source.server).ok()?;
-                                    Some(crate::build_runtime::wire::BlobSource {
-                                        peer: source.server,
-                                        routes,
-                                        token: source.token,
-                                    })
+                                .zip(blobs)
+                                .map(|(sources, (blob, _))| {
+                                    let sources = sources
+                                        .into_iter()
+                                        .filter_map(|source| {
+                                            let addresses = routes
+                                                .entry(source.server)
+                                                .or_insert_with(|| {
+                                                    source_routes.addresses(source.server).ok()
+                                                })
+                                                .as_ref()?;
+                                            Some(crate::build_runtime::wire::BlobSource {
+                                                peer: source.server,
+                                                routes: addresses.clone(),
+                                                token: source.token,
+                                            })
+                                        })
+                                        .collect();
+                                    crate::build_runtime::wire::BlobSourcePlan {
+                                        blob: *blob,
+                                        sources,
+                                    }
                                 })
                                 .collect())
                         },
@@ -1829,14 +1845,14 @@ mod server {
                 else {
                     return Ok(None);
                 };
-                let mut plans = Vec::with_capacity(leased.blobs().len());
-                for (&id, &size) in leased.blobs() {
-                    if Instant::now() >= deadline || !leased.valid() {
-                        return Ok(None);
-                    }
-                    let blob = BlobRef { id, size };
-                    let sources = source_plan(blob, BlobRecipient::Node(target), Some(producer))?;
-                    plans.push(BlobSourcePlan { blob, sources });
+                let blobs = leased
+                    .blobs()
+                    .iter()
+                    .map(|(&id, &size)| (BlobRef { id, size }, Some(producer)))
+                    .collect::<Vec<_>>();
+                let plans = source_plan(&blobs, BlobRecipient::Node(target))?;
+                if Instant::now() >= deadline || !leased.valid() {
+                    return Ok(None);
                 }
                 Ok(Some((target, plans)))
             },
@@ -1898,6 +1914,23 @@ mod server {
                     Instant::now() + sccache_timing::timeouts().cluster_assignment(),
                 )
                 .await
+            })
+        }
+
+        fn offer<'a>(
+            &'a self,
+            worker: ServerId,
+            request: &'a crate::build_runtime::TreeOfferRequest,
+        ) -> crate::build_runtime::TreeIngressFuture<'a> {
+            Box::pin(async move {
+                self.worker_control_encoded(
+                    worker,
+                    "/api/v1/distserver/tree_ingress",
+                    request.encoded()?,
+                    Instant::now() + sccache_timing::timeouts().cluster_assignment(),
+                )
+                .await
+                .map_err(crate::dist::native::classify_worker_ingress_error)
             })
         }
 

@@ -2525,6 +2525,12 @@ fn capture_process_result(
         stdout,
         stderr,
     } = process;
+    if !matches!(status.code(), Some(0..=125)) {
+        // Non-cacheable failures are delivered once, never published. Their
+        // private original diagnostic files are already the required bytes.
+        capture.budget = None;
+        capture.encoding = BlobEncoding::Raw;
+    }
     let stdout = capture.diagnostic(stdout, check)?;
     if !spec.early_outputs.is_empty() {
         early::strip_artifact_messages(&stderr, check)?;
@@ -2576,8 +2582,21 @@ struct Capture {
 impl Capture {
     fn diagnostic(&mut self, file: File, check: &mut Checkpoint<'_>) -> Result<Option<BlobRef>> {
         check()?;
-        if file.metadata()?.len() == 0 {
+        let stat = rustix::fs::fstat(&file)?;
+        let size = u64::try_from(stat.st_size)?;
+        if size == 0 {
             Ok(None)
+        } else if self.budget.is_none() && self.encoding == BlobEncoding::Raw {
+            ensure!(size <= self.remaining, "native result byte limit exceeded");
+            let reference = crate::source::hash_file(&file, &stat, check)?;
+            // Keep only an independent read-only descriptor of the private
+            // child capture; the process and every writer have exited.
+            let readonly = File::open(crate::source::descriptor_path(&file))?;
+            self.files
+                .entry(reference.id)
+                .or_insert_with(|| Arc::new(readonly));
+            self.remaining -= size;
+            Ok(Some(reference))
         } else {
             self.file(file, check).map(Some)
         }
@@ -2605,6 +2624,14 @@ impl Capture {
         let reference = if normalize {
             let mut reader = crate::archive::normalized_reader(&mut file, size)?;
             self.capture_bytes(&mut reader, size, check)?
+        } else if self.encoding == BlobEncoding::Raw && self.budget.is_some() {
+            let budget = self.budget.as_mut().context("missing capture budget")?;
+            if let Some(stage) = budget.try_stage_capture_file(size, &mut file, check)? {
+                self.record_stage(stage)
+            } else {
+                self.budget = None;
+                self.capture_bytes(&mut file, size, check)?
+            }
         } else {
             self.capture_bytes(&mut file, size, check)?
         };
@@ -2612,6 +2639,15 @@ impl Capture {
         check()?;
         self.remaining -= size;
         Ok(reference)
+    }
+
+    fn record_stage(&mut self, stage: CapturedStage) -> BlobRef {
+        let reference = stage.reference();
+        self.files
+            .entry(reference.id)
+            .or_insert_with(|| stage.file());
+        self.staged.entry(reference.id).or_insert(stage);
+        reference
     }
 
     fn capture_bytes(
@@ -2627,9 +2663,8 @@ impl Capture {
             .transpose()?
             .flatten();
         let (reference, physical) = if let Some(stage) = stage {
-            let reference = stage.reference();
-            let physical = stage.file();
-            self.staged.entry(reference.id).or_insert(stage);
+            let reference = self.record_stage(stage);
+            let physical = Arc::clone(&self.files[&reference.id]);
             (reference, physical)
         } else {
             // Failure diagnostics must remain deliverable even when the

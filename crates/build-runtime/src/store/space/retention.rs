@@ -11,12 +11,13 @@ use redb::{ReadTransaction, ReadableDatabase, ReadableMultimapTable, ReadableTab
 
 use super::{Root, UsageRoot};
 use crate::{
-    TreeId, TreeManifest,
-    store::{BLOB_ROOTS, NativeStore, TREE_PACKAGES, TREES, encoding},
+    TreeId,
+    store::{BLOB_ROOTS, NativeStore, SINGLETON_TREES, TREE_PACKAGES, TREES},
 };
 
 pub(super) struct RetentionIndex {
     trees: redb::ReadOnlyTable<&'static [u8; 32], &'static [u8]>,
+    singletons: redb::ReadOnlyTable<&'static [u8; 32], (&'static [u8; 32], u64)>,
     packages: redb::ReadOnlyMultimapTable<&'static [u8; 32], &'static [u8; 32]>,
     owners: redb::ReadOnlyMultimapTable<&'static [u8; 32], &'static [u8; 32]>,
     #[cfg(target_os = "linux")]
@@ -29,6 +30,7 @@ impl RetentionIndex {
     pub(super) fn new(read: &ReadTransaction) -> Result<Self> {
         Ok(Self {
             trees: read.open_table(TREES)?,
+            singletons: read.open_table(SINGLETON_TREES)?,
             packages: read.open_multimap_table(TREE_PACKAGES)?,
             owners: read.open_multimap_table(BLOB_ROOTS)?,
             #[cfg(target_os = "linux")]
@@ -52,23 +54,13 @@ impl RetentionIndex {
         if !self.packages.get(&singleton.0)?.is_empty() || self.is_incremental(&singleton.0)? {
             return Ok(false);
         }
-        let Some(record) = self.trees.get(&singleton.0)? else {
+        let Some(record) = self.singletons.get(&singleton.0)? else {
             return Ok(false);
         };
-        // Only graph-identified canonical singleton roots reach this path.
-        // Resolve their one immutable direct reference, not the normalized
-        // package owner: an archive reference alone is not durable tree coverage.
-        let manifest: TreeManifest = encoding().decode(record.value())?;
-        let contents = manifest.blobs()?;
-        let Some((&blob, _)) = contents.first_key_value() else {
-            return Ok(false);
-        };
-        if contents.len() != 1 {
-            return Ok(false);
-        }
+        let (blob, _) = record.value();
         let mut has_singleton = false;
         let mut has_durable = false;
-        for owner in self.owners.get(&blob.0)? {
+        for owner in self.owners.get(blob)? {
             let owner = owner?;
             if owner.value() == &singleton.0 {
                 has_singleton = true;

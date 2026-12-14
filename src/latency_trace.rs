@@ -167,24 +167,24 @@ impl Drop for SpanGuard {
 /// Invalid endpoints or failure to initialize the export thread.
 pub fn configure(config: Option<&TraceConfig>) -> anyhow::Result<()> {
     let Some(config) = config else { return Ok(()) };
-    #[cfg(feature = "http-client")]
+    #[cfg(feature = "trace-export")]
     {
         export::configure(config)
     }
-    #[cfg(not(feature = "http-client"))]
+    #[cfg(not(feature = "trace-export"))]
     {
         let _ = config;
-        anyhow::bail!("trace export requires the http-client feature")
+        anyhow::bail!("trace export requires the trace-export feature")
     }
 }
 
 #[must_use = "skip export work when tracing has not been configured"]
 pub fn enabled() -> bool {
-    #[cfg(feature = "http-client")]
+    #[cfg(feature = "trace-export")]
     {
         export::enabled()
     }
-    #[cfg(not(feature = "http-client"))]
+    #[cfg(not(feature = "trace-export"))]
     {
         false
     }
@@ -192,25 +192,32 @@ pub fn enabled() -> bool {
 
 /// Persist queued traces before a graceful client daemon shutdown.
 pub fn flush() {
-    #[cfg(feature = "http-client")]
+    #[cfg(feature = "trace-export")]
     export::flush();
 }
 
 pub fn submit(spans: Vec<LatencySpan>) {
-    #[cfg(feature = "http-client")]
+    #[cfg(feature = "trace-export")]
     export::submit(spans);
-    #[cfg(not(feature = "http-client"))]
+    #[cfg(not(feature = "trace-export"))]
     drop(spans);
 }
 
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
 pub(crate) fn instance() -> Option<&'static str> {
-    export::instance()
+    #[cfg(feature = "trace-export")]
+    {
+        export::instance()
+    }
+    #[cfg(not(feature = "trace-export"))]
+    {
+        None
+    }
 }
 
-#[cfg(feature = "http-client")]
+#[cfg(feature = "trace-export")]
 mod export;
-#[cfg(feature = "http-client")]
+#[cfg(feature = "trace-export")]
 mod spool;
 
 /// Records successive worker phases, including queue and publication waits.

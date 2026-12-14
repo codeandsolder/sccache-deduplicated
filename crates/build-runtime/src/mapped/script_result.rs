@@ -419,7 +419,9 @@ touch -h -d @12345 out/sub/data out/link out/sub out
                 blob,
                 ReferenceBlobProvider::retained(crate::wire::Ticket([3; 32]), move |requested| {
                     ensure!(requested == blob, "unexpected blob");
-                    Ok(Box::new(std::io::Cursor::new(b"data")))
+                    Ok(crate::OpenedBlob::Reader(Box::new(std::io::Cursor::new(
+                        b"data",
+                    ))))
                 }),
             )))
         })?;

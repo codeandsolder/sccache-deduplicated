@@ -69,7 +69,6 @@ checksum = "1384d3fe1eecb464229fcf6eebb72306591c56bf27b373561489458a7c73027d"
 dependencies = [
  "futures",
  "thiserror",
- "tokio",
  "wasm-bindgen-futures",
 ]
 
@@ -207,7 +206,6 @@ dependencies = [
  "matchit",
  "memchr",
  "mime",
- "multer",
  "percent-encoding",
  "pin-project-lite",
  "serde_core",
@@ -1435,11 +1433,9 @@ version = "0.3.2"
 source = "git+https://github.com/codeandsolder/cargo-patches.git?branch=generated%2Fleptos-modernization#384076aed65962c3973aa339a07b8a99d62c8a94"
 dependencies = [
  "futures",
- "js-sys",
  "pin-project-lite",
  "serde",
  "throw_error",
- "wasm-bindgen",
 ]
 
 [[package]]
@@ -1595,15 +1591,6 @@ name = "interpolator"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "71dd52191aae121e8611f1e8dc3e324dd0dd1dee1e6dd91d10ee07a3cfb4d9d8"
-
-[[package]]
-name = "inventory"
-version = "0.3.25"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6928282826c822ad91bf1c9a1cb90a30ba1c26770749929b4656cd6be829cd7c"
-dependencies = [
- "rustversion",
-]
 
 [[package]]
 name = "io-uring"
@@ -1768,7 +1755,6 @@ version = "0.8.23"
 source = "git+https://github.com/codeandsolder/cargo-patches.git?branch=generated%2Fleptos-modernization#384076aed65962c3973aa339a07b8a99d62c8a94"
 dependencies = [
  "any_spawner",
- "base64",
  "cfg-if",
  "either_of",
  "futures",
@@ -1780,7 +1766,6 @@ dependencies = [
  "leptos_macro",
  "leptos_server",
  "oco_ref",
- "rand",
  "reactive_graph",
  "rustc-hash",
  "rustc_version",
@@ -1799,27 +1784,6 @@ dependencies = [
  "wasm-bindgen-futures",
  "wasm_split_helpers",
  "web-sys",
-]
-
-[[package]]
-name = "leptos_axum"
-version = "0.8.10"
-source = "git+https://github.com/codeandsolder/cargo-patches.git?branch=generated%2Fleptos-modernization#384076aed65962c3973aa339a07b8a99d62c8a94"
-dependencies = [
- "any_spawner",
- "axum",
- "futures",
- "hydration_context",
- "leptos",
- "leptos_integration_utils",
- "leptos_macro",
- "leptos_meta",
- "leptos_router",
- "server_fn",
- "tachys",
- "tokio",
- "tower",
- "tower-http",
 ]
 
 [[package]]
@@ -1865,21 +1829,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "leptos_integration_utils"
-version = "0.8.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd93f4fd62ee9845cc50b0925272bccce6fd18e8168c4ad8a4f50eef9a93f747"
-dependencies = [
- "futures",
- "hydration_context",
- "leptos",
- "leptos_config",
- "leptos_meta",
- "leptos_router",
- "reactive_graph",
-]
-
-[[package]]
 name = "leptos_macro"
 version = "0.8.20"
 source = "git+https://github.com/codeandsolder/cargo-patches.git?branch=generated%2Fleptos-modernization#384076aed65962c3973aa339a07b8a99d62c8a94"
@@ -1899,53 +1848,6 @@ dependencies = [
  "server_fn_macro",
  "syn 3.0.10",
  "uuid",
-]
-
-[[package]]
-name = "leptos_meta"
-version = "0.8.7"
-source = "git+https://github.com/codeandsolder/cargo-patches.git?branch=generated%2Fleptos-modernization#384076aed65962c3973aa339a07b8a99d62c8a94"
-dependencies = [
- "futures",
- "indexmap",
- "leptos",
- "send_wrapper",
- "wasm-bindgen",
- "web-sys",
-]
-
-[[package]]
-name = "leptos_router"
-version = "0.8.17"
-source = "git+https://github.com/codeandsolder/cargo-patches.git?branch=generated%2Fleptos-modernization#384076aed65962c3973aa339a07b8a99d62c8a94"
-dependencies = [
- "any_spawner",
- "either_of",
- "futures",
- "gloo-net",
- "js-sys",
- "leptos",
- "leptos_router_macro",
- "percent-encoding",
- "reactive_graph",
- "rustc_version",
- "send_wrapper",
- "tachys",
- "thiserror",
- "url",
- "wasm-bindgen",
- "web-sys",
-]
-
-[[package]]
-name = "leptos_router_macro"
-version = "0.8.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1bb5c81012dcab0d5cc032a2da0a364a18ce74a0fbeb88f091e9b53a0679bc85"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -2143,23 +2045,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "21909324aa58f5c284d91cac514c6d081210901dc372d7c8ea6a9d7e0406097a"
 
 [[package]]
-name = "multer"
-version = "3.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83e87776546dc87511aa5ee218730c92b666d7264ab6ed41f9d215af9cd5224b"
-dependencies = [
- "bytes",
- "encoding_rs",
- "futures-util",
- "http",
- "httparse",
- "memchr",
- "mime",
- "spin",
- "version_check",
-]
-
-[[package]]
 name = "multiversion_no_op"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2249,13 +2134,12 @@ dependencies = [
 [[package]]
 name = "num_enum_derive"
 version = "0.7.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "680998035259dcfcafe653688bf2aa6d3e2dc05e98be6ab46afb089dc84f1df8"
+source = "git+https://github.com/codeandsolder/cargo-patches.git?branch=generated%2Fsyn3-native-derives#ed5cf77acb03e8820f12d163e84dc5eaa5e2d68c"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -2552,14 +2436,13 @@ dependencies = [
 [[package]]
 name = "prost-derive"
 version = "0.14.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
+source = "git+https://github.com/codeandsolder/cargo-patches.git?branch=generated%2Fsyn3-native-derives#ed5cf77acb03e8820f12d163e84dc5eaa5e2d68c"
 dependencies = [
  "anyhow",
  "itertools",
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -2916,7 +2799,6 @@ dependencies = [
  "tempfile",
  "test-case",
  "tokio",
- "tokio-serde",
  "tokio-util",
  "toml",
  "tower",
@@ -3030,15 +2912,13 @@ dependencies = [
 name = "sccache-dashboard"
 version = "0.1.0"
 dependencies = [
- "any_spawner",
  "anyhow",
  "axum",
  "futures",
  "gloo-events",
+ "gloo-net",
  "jiff",
  "leptos",
- "leptos_axum",
- "leptos_meta",
  "log",
  "object",
  "sccache-bounded-io",
@@ -3318,7 +3198,6 @@ name = "server_fn"
 version = "0.8.13"
 source = "git+https://github.com/codeandsolder/cargo-patches.git?branch=generated%2Fleptos-modernization#384076aed65962c3973aa339a07b8a99d62c8a94"
 dependencies = [
- "axum",
  "base64",
  "bytes",
  "const-str",
@@ -3326,9 +3205,6 @@ dependencies = [
  "futures",
  "gloo-net",
  "http",
- "http-body-util",
- "hyper",
- "inventory",
  "js-sys",
  "pin-project-lite",
  "rustc_version",
@@ -3340,8 +3216,6 @@ dependencies = [
  "server_fn_macro_default",
  "thiserror",
  "throw_error",
- "tower",
- "tower-layer",
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
@@ -3664,7 +3538,6 @@ checksum = "3f6221d9a6003c78398e3b239969f352578258df48c8eb051caadae0015bc840"
 dependencies = [
  "filetime",
  "libc",
- "xattr",
 ]
 
 [[package]]
@@ -3827,18 +3700,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
-]
-
-[[package]]
-name = "tokio-serde"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "caf600e7036b17782571dd44fa0a5cea3c82f60db5137f774a325a76a0d6852b"
-dependencies = [
- "bytes",
- "futures-core",
- "futures-sink",
- "pin-project",
 ]
 
 [[package]]
@@ -4488,16 +4349,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
-name = "xattr"
-version = "1.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "963d6fab92d5504b971dc8bd90ca743c2575e590bc8071ea5bc571598667ae08"
-dependencies = [
- "libc",
- "rustix",
-]
-
-[[package]]
 name = "xxhash-rust"
 version = "0.8.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4538,12 +4389,11 @@ dependencies = [
 [[package]]
 name = "zerocopy-derive"
 version = "0.8.66"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f89bca3b96ceb3cfcb4572790402f977442270d252b9a8504ebc258760c55f94"
+source = "git+https://github.com/codeandsolder/cargo-patches.git?branch=generated%2Fsyn3-native-derives#ed5cf77acb03e8820f12d163e84dc5eaa5e2d68c"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]

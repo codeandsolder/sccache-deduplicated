@@ -196,8 +196,8 @@ fn active_jobs(dispatcher: &NativeDispatcher) -> Vec<JobId> {
     dispatcher
         .snapshot()
         .jobs
-        .into_iter()
-        .filter_map(|(id, job)| job.phase.active().then_some(id))
+        .iter()
+        .filter_map(|(&id, job)| job.phase.active().then_some(id))
         .collect()
 }
 

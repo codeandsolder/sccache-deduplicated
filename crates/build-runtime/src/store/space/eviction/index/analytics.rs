@@ -12,7 +12,7 @@ use crate::{
     analytics::{
         CacheBucket, CacheDistribution, CacheWeight, DemandCohort, log_bucket, record_age_bucket,
     },
-    store::{BLOB_BIRTH, BLOB_LAYOUTS, Inner, NativeStore},
+    store::{BLOB_BIRTH, BLOB_LAYOUTS, Inner, LayoutRecord},
 };
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -32,37 +32,27 @@ impl Measurement {
     }
 }
 
-pub(super) struct Measurements<'a> {
+pub(super) struct Measurements {
     birth: redb::ReadOnlyTable<&'static [u8; 32], u64>,
-    layouts: redb::ReadOnlyTable<&'static [u8; 32], u8>,
-    store: &'a NativeStore,
+    layouts: redb::ReadOnlyTable<&'static [u8; 32], LayoutRecord>,
     generation: u64,
 }
 
-impl<'a> Measurements<'a> {
-    pub(super) fn new(
-        read: &ReadTransaction,
-        store: &'a NativeStore,
-        generation: Option<u64>,
-    ) -> Result<Self> {
+impl Measurements {
+    pub(super) fn new(read: &ReadTransaction, generation: Option<u64>) -> Result<Self> {
         Ok(Self {
             birth: read.open_table(BLOB_BIRTH)?,
             layouts: read.open_table(BLOB_LAYOUTS)?,
-            store,
             generation: generation.unwrap_or_default(),
         })
     }
 
     pub(super) fn measure(&self, id: ContentId, installed: Option<u64>) -> Result<Measurement> {
-        let stored = if let Some(length) = installed {
-            Some(length)
-        } else {
-            let encoding = Inner::indexed_encoding(&self.layouts, id)?;
-            std::fs::symlink_metadata(self.store.inner.physical_blob_path(id, encoding))
-                .ok()
-                .filter(std::fs::Metadata::is_file)
-                .map(|metadata| metadata.len())
+        let length = match installed {
+            Some(length) => length,
+            None => Inner::indexed_layout(&self.layouts, id)?.physical_len,
         };
+        let stored = (length != u64::MAX).then_some(length);
         Ok(Measurement {
             stored_bytes: stored.unwrap_or_default(),
             measured: stored.is_some(),
@@ -339,13 +329,12 @@ impl Graph {
     pub(in crate::store::space::eviction) fn enable_analytics(
         &mut self,
         read: &ReadTransaction,
-        store: &NativeStore,
     ) -> Result<()> {
         if self.analytics.is_some() {
             return Ok(());
         }
         let mut totals = Totals::default();
-        let measurements = Measurements::new(read, store, self.generation)?;
+        let measurements = Measurements::new(read, self.generation)?;
         for (&id, blob) in &mut self.blobs {
             let group = self
                 .groups

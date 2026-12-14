@@ -940,7 +940,7 @@ impl NativeDispatcher {
                 .unwrap_or(NativeQueueSnapshot::MAX_CAPACITY),
             receipt_credits: u32::try_from(reservations.receipt_credits())
                 .unwrap_or(NativeQueueSnapshot::MAX_CAPACITY),
-            jobs: std::collections::BTreeMap::new(),
+            jobs: sccache::dist::JobMap::new(),
         }
     }
 

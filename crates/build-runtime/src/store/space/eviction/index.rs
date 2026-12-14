@@ -19,7 +19,7 @@ use crate::{
     analytics::CacheWeight,
     store::{
         BLOB_ROOTS, BLOBS, DEMAND_GENERATION_KEY, NativeStore, PACKAGES, RESULT_ACTIONS, RESULTS,
-        STORE_EPOCH, TREE_PACKAGES, TREES, encoding,
+        SINGLETON_TREES, STORE_EPOCH, TREE_PACKAGES, TREES, encoding,
         packages::PackageRecord,
         space::{
             DemandKind, EvictionTarget, UsageRecord, UsageRoot, retention::RetentionIndex,
@@ -345,6 +345,7 @@ fn reference_count(read: &ReadTransaction, root: EvictionTarget) -> Result<u64> 
 struct OwnerReader {
     results: redb::ReadOnlyTable<&'static [u8; 32], &'static [u8]>,
     trees: redb::ReadOnlyTable<&'static [u8; 32], &'static [u8]>,
+    singletons: redb::ReadOnlyTable<&'static [u8; 32], (&'static [u8; 32], u64)>,
     packages: redb::ReadOnlyTable<&'static [u8; 32], &'static [u8]>,
     aliases: redb::ReadOnlyMultimapTable<&'static [u8; 32], &'static [u8; 32]>,
     cache: HashMap<[u8; 32], EvictionTarget>,
@@ -355,6 +356,7 @@ impl OwnerReader {
         Ok(Self {
             results: read.open_table(RESULTS)?,
             trees: read.open_table(TREES)?,
+            singletons: read.open_table(SINGLETON_TREES)?,
             packages: read.open_table(PACKAGES)?,
             aliases: read.open_multimap_table(RESULT_ACTIONS)?,
             cache: HashMap::new(),
@@ -371,7 +373,7 @@ impl OwnerReader {
                 "missing native result alias"
             );
             EvictionTarget::Result(ResultId(id))
-        } else if self.trees.get(&id)?.is_some() {
+        } else if self.trees.get(&id)?.is_some() || self.singletons.get(&id)?.is_some() {
             EvictionTarget::Tree(TreeId(id))
         } else {
             let record = self
@@ -469,7 +471,6 @@ impl Graph {
         &mut self,
         read: &ReadTransaction,
         mut changes: ReclamationChanges,
-        store: &NativeStore,
     ) -> Result<ReclamationChanges> {
         if changes.is_empty() {
             return Ok(changes);
@@ -482,7 +483,7 @@ impl Graph {
         let measurements = self
             .analytics
             .as_ref()
-            .map(|_| Measurements::new(read, store, self.generation))
+            .map(|_| Measurements::new(read, self.generation))
             .transpose()?;
         let mut affected_groups = HashSet::new();
         for (id, installed) in changes.blobs.drain() {
@@ -580,7 +581,7 @@ impl Graph {
         }
         let previous = self.blobs.get(&id).copied();
         self.remove_blob(id)?;
-        let group = self.ensure_group(read, reference, roots, touched)?;
+        let group = self.ensure_group(read, roots, touched)?;
         let blob = BlobState {
             group,
             size,
@@ -606,14 +607,12 @@ impl Graph {
     fn ensure_group(
         &mut self,
         read: &ReadTransaction,
-        reference: BlobRef,
         roots: Vec<EvictionTarget>,
         mut touched: Option<&mut ReclamationChanges>,
     ) -> Result<GroupId> {
         if let Some(&group) = self.owner_groups.get(roots.as_slice()) {
             return Ok(group);
         }
-        let BlobRef { id, size } = reference;
         let group = self.next_group;
         self.next_group = self
             .next_group
@@ -626,7 +625,7 @@ impl Graph {
                 // once per root, not once per blob on every pressure pass.
                 let singleton = match root {
                     EvictionTarget::Tree(tree) => {
-                        NativeStore::blob_retention_manifest(BlobRef { id, size })?.id()? == tree
+                        read.open_table(SINGLETON_TREES)?.get(&tree.0)?.is_some()
                     }
                     EvictionTarget::Result(_) => false,
                 };

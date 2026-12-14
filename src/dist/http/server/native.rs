@@ -30,7 +30,7 @@ use crate::{
         Peer, RecomputePreparation, SchedulePreparation, ScheduleReservation, TreeId, TreeManifest,
         VerifiedPackage,
         wire::{
-            AdmissionPolicy, BlobRecipient, BlobSource, BlobSourcePlan, Publisher, RecomputeQuote,
+            AdmissionPolicy, BlobRecipient, BlobSourcePlan, Publisher, RecomputeQuote,
             RecomputeQuoteReply, RecomputeQuoteRequest, RecomputeReserveRequest, RecomputeWitness,
             ScheduleReply, Ticket, UploadHeader,
         },
@@ -51,7 +51,7 @@ mod network;
 mod receipt_watch;
 pub(super) use maintenance::MaintenanceGate;
 
-pub(super) type SourcePlanner<'a> = dyn Fn(BlobRef, BlobRecipient, Option<crate::dist::ServerId>) -> Result<Vec<BlobSource>>
+pub(super) type SourcePlanner<'a> = dyn Fn(&[(BlobRef, Option<crate::dist::ServerId>)], BlobRecipient) -> Result<Vec<BlobSourcePlan>>
     + Send
     + Sync
     + 'a;
@@ -422,7 +422,10 @@ pub(super) fn spawn<Fut>(
     + Sync
     + 'static,
     publication: PublicationCallbacks<
-        impl Fn(BlobRef, BlobRecipient, Option<crate::dist::ServerId>) -> Result<Vec<BlobSource>>
+        impl Fn(
+            &[(BlobRef, Option<crate::dist::ServerId>)],
+            BlobRecipient,
+        ) -> Result<Vec<BlobSourcePlan>>
         + Send
         + Sync
         + 'static,
@@ -1514,19 +1517,21 @@ async fn package_pin_response(
             .sessions
             .pin_packages(ticket, publisher, &selected)
             .await?;
-        let mut sources = Vec::new();
-        for selection in confirmed {
-            if let Some(source) = (routes.source_plan)(
-                selection.blob,
-                BlobRecipient::Node(peer),
-                Some(selection.owner),
-            )?
+        let requested = confirmed
+            .iter()
+            .map(|selection| (selection.blob, Some(selection.owner)))
+            .collect::<Vec<_>>();
+        let plans = (routes.source_plan)(&requested, BlobRecipient::Node(peer))?;
+        let sources = confirmed
             .into_iter()
-            .find(|source| source.peer == selection.owner)
-            {
-                sources.push((selection.blob, source));
-            }
-        }
+            .zip(plans)
+            .filter_map(|(selection, plan)| {
+                plan.sources
+                    .into_iter()
+                    .find(|source| source.peer == selection.owner)
+                    .map(|source| (selection.blob, source))
+            })
+            .collect::<Vec<_>>();
         encode(&sources, limit)
     }
     .await;
@@ -2221,16 +2226,8 @@ fn dispatch(
                 sessions.authorize_blob_sources(ticket, publisher, &blobs)?
             };
             let recipient = BlobRecipient::Node(request.id());
-            let plans = blobs
-                .into_iter()
-                .zip(producers)
-                .map(|(blob, producer)| {
-                    Ok(BlobSourcePlan {
-                        blob,
-                        sources: source_plan(blob, recipient, producer)?,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
+            let requested = blobs.into_iter().zip(producers).collect::<Vec<_>>();
+            let plans = source_plan(&requested, recipient)?;
             encode(&plans, limit)
         }
         "tree_open" if matches!(publisher, Publisher::Worker { .. }) => {

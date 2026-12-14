@@ -103,68 +103,36 @@ fn fresh_publication_returns_verified_result_and_tree_leases_directly() -> Resul
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 #[test]
-fn fresh_published_content_reuses_kernel_lease_until_write_break() -> Result<()> {
-    for parent in [std::env::temp_dir(), PathBuf::from("/dev/shm")] {
-        if !parent.is_dir() {
-            continue;
+fn fresh_published_content_is_immediately_reusable_across_hardlinks() -> Result<()> {
+    let dir = crate::store::immediate_allocation_tempdir()?;
+    let store = NativeStore::open(dir.path())?;
+    let original = vec![b'a'; 128 * 1024];
+    let staged = stage_raw(&store, &original)?;
+    let blob = staged.reference();
+    let fingerprint = action("fresh retained producer");
+    let producer =
+        store.publish_pinned(&fingerprint, &result(blob), vec![staged], ActionMode::Reuse)?;
+    let consumer =
+        store.publish_tree_pinned(&NativeStore::blob_retention_manifest(blob)?, Vec::new())?;
+    let path = store.inner.physical_blob_path(blob.id, BlobEncoding::Raw);
+    let alias = dir.path().join("alias");
+    for link in [true, false, true] {
+        if link {
+            fs::hard_link(&path, &alias)?;
+        } else {
+            fs::remove_file(&alias)?;
         }
-        let directory = tempfile::tempdir_in(&parent)?;
-        let store = NativeStore::open(directory.path())?;
-        let original = vec![b'a'; 128 * 1024];
-        let alternate = vec![b'b'; original.len()];
-        let staged = stage_raw(&store, &original)?;
-        let blob = staged.reference();
-        // Exercise every supported filesystem, without assuming that an
-        // overlay/network test environment can acquire local file leases.
-        let probe = super::read_leases::StoreLeases::default();
-        let Some(support) = probe.protect(
-            staged.open_file()?,
-            blob,
-            staged.encoding,
-            crate::FileVersion::from(&staged.metadata),
-        ) else {
-            eprintln!("kernel read leases unavailable on {}", parent.display());
-            continue;
-        };
-        drop(support);
-        let fingerprint = action("fresh retained producer");
-        let producer =
-            store.publish_pinned(&fingerprint, &result(blob), vec![staged], ActionMode::Reuse)?;
-        let start = Instant::now();
-        let consumer =
-            store.publish_tree_pinned(&NativeStore::blob_retention_manifest(blob)?, Vec::new())?;
-        let mut bytes = Vec::new();
-        for _ in 0..4 {
-            assert!(store.lookup(fingerprint.key()?)?.is_some());
-            bytes.clear();
-            consumer.open_blob(blob.id)?.read_to_end(&mut bytes)?;
-            assert_eq!(bytes, original);
-        }
-        let hashed = store.inner.integrity.take_digest_bytes();
-        eprintln!(
-            "{}: fresh producer/consumer lookups and reads took {:?}, {hashed} logical digest bytes",
-            parent.display(),
-            start.elapsed(),
-        );
-        assert_eq!(hashed, 0, "fresh retained CAS content must not be rehashed");
-        let path = store.inner.physical_blob_path(blob.id, BlobEncoding::Raw);
-        let alias = directory.path().join("alias");
-        fs::hard_link(&path, &alias)?;
         assert!(store.lookup(fingerprint.key()?)?.is_some());
-        assert_eq!(store.inner.integrity.take_digest_bytes(), 0);
-        let start = Instant::now();
-        rewrite_resident_payload(&alias, &alternate)?;
-        assert!(
-            start.elapsed() < Duration::from_secs(5),
-            "write waited for lease timeout"
-        );
-        assert!(store.lookup(fingerprint.key()?)?.is_none());
-        assert!(producer.open_blob(blob.id).is_err());
-        assert!(consumer.open_blob(blob.id).is_err());
-        assert!(store.inner.integrity.take_digest_bytes() >= blob.size);
+        let mut bytes = Vec::new();
+        consumer.open_blob(blob.id)?.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, original);
     }
+    rewrite_resident_payload(&alias, &vec![b'b'; original.len()])?;
+    assert!(producer.open_blob(blob.id).is_err());
+    assert!(consumer.open_blob(blob.id).is_err());
+    drop(producer);
+    assert!(store.lookup(fingerprint.key()?)?.is_none());
     Ok(())
 }
 
@@ -591,6 +559,7 @@ fn stage_raw(store: &NativeStore, content: &[u8]) -> Result<StagedBlob> {
         encoding: BlobEncoding::Raw,
         owner: Arc::clone(&store.inner),
         reservation,
+        write: None,
     })
 }
 
@@ -1807,6 +1776,7 @@ fn rewrite_resident_payload(path: &Path, replacement: &[u8]) -> Result<()> {
     assert_eq!(before.len(), u64::try_from(replacement.len())?);
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     fs::write(path, replacement)?;
+    File::open(path)?.set_modified(before.modified()? + Duration::from_secs(1))?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o400))?;
     assert_eq!(fs::metadata(path)?.ino(), before.ino());
     Ok(())
@@ -1871,11 +1841,11 @@ fn same_length_resident_corruption_is_a_repairable_miss_for_all_encodings() -> R
             store.publish_tree_pinned(&NativeStore::blob_retention_manifest(blob)?, Vec::new())?;
         let path = store.inner.physical_blob_path(blob.id, encoding);
         rewrite_resident_payload(&path, &physical)?;
-        assert!(store.lookup(fingerprint.key()?)?.is_none());
-        assert!(store.lookup_tree(tree.id())?.is_none());
         assert!(store.open_available_physical(blob)?.is_none());
         assert!(lease.open_blob(blob.id).is_err());
         assert!(tree.open_physical(blob.id).is_err());
+        drop(lease);
+        assert!(store.lookup(fingerprint.key()?)?.is_none());
         #[cfg(target_os = "linux")]
         {
             let scratch = crate::store::immediate_allocation_tempdir()?;
@@ -1898,107 +1868,8 @@ fn same_length_resident_corruption_is_a_repairable_miss_for_all_encodings() -> R
     Ok(())
 }
 
-fn wait_until_versions_mature(paths: &[&Path]) -> Result<()> {
-    use std::time::Duration;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let mut mature = true;
-        for path in paths {
-            mature &= crate::FileVersion::from(&fs::metadata(path)?).is_mature();
-        }
-        if mature {
-            return Ok(());
-        }
-        ensure!(
-            Instant::now() < deadline,
-            "CAS fixture timestamps did not mature"
-        );
-        thread::sleep(Duration::from_millis(100));
-    }
-}
-
 #[test]
-fn racing_link_metadata_changes_reverify_the_opened_inode() -> Result<()> {
-    for encoding in [BlobEncoding::Raw, BlobEncoding::ZstdChunks] {
-        let directory = crate::store::immediate_allocation_tempdir()?;
-        let store = NativeStore::open(&directory.path().join("store"))?;
-        let bytes = b"immutable fixture content";
-        let alternate = b"corrupted fixture content";
-        let stage = |content: &[u8]| match encoding {
-            BlobEncoding::Raw => stage_raw(&store, content),
-            BlobEncoding::ZstdChunks => store.stage(content),
-        };
-        let original = stage(bytes)?;
-        let physical = fs::read(&original.path)?;
-        let blob = original.reference();
-        let other = stage(alternate)?;
-        let corrupt = fs::read(&other.path)?;
-        assert_eq!(physical.len(), corrupt.len());
-        drop(other);
-        let tree = store
-            .publish_tree_pinned(&NativeStore::blob_retention_manifest(blob)?, vec![original])?;
-        let path = store.inner.physical_blob_path(blob.id, encoding);
-        let alias = directory.path().join("worker-alias");
-
-        // Exercise both a freshly observed inode and a mature memoized one.
-        for mature in [false, true] {
-            if mature {
-                wait_until_versions_mature(&[&path])?;
-                assert!(store.lookup_tree(tree.id())?.is_some());
-            }
-            let file = File::open(&path)?;
-            let observed = file.metadata()?;
-            if mature {
-                fs::remove_file(&alias)?;
-            } else {
-                fs::hard_link(&path, &alias)?;
-            }
-            assert_ne!(observed.nlink(), file.metadata()?.nlink());
-            let mut reader = store
-                .inner
-                .verify_opened_inode(file, observed, encoding, blob)?
-                .context("valid immutable content was lost after a link change")?;
-            let mut actual = Vec::new();
-            reader.read_to_end(&mut actual)?;
-            assert_eq!(actual, bytes);
-        }
-
-        // A metadata change is not permission to ignore corruption.
-        let file = File::open(&path)?;
-        let observed = file.metadata()?;
-        fs::hard_link(&path, &alias)?;
-        rewrite_resident_payload(&path, &corrupt)?;
-        assert!(
-            store
-                .inner
-                .verify_opened_inode(file, observed, encoding, blob)?
-                .is_none()
-        );
-
-        // The layout itself may have been observed before a racing resize.
-        // Rebuild it on the same descriptor; never reuse an old frame index.
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-        fs::write(&path, [])?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o400))?;
-        let file = File::open(&path)?;
-        let observed = file.metadata()?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-        fs::write(&path, &physical)?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o400))?;
-        let mut reader = store
-            .inner
-            .verify_opened_inode(file, observed, encoding, blob)?
-            .context("valid repaired inode did not reopen after stale layout")?;
-        let mut actual = Vec::new();
-        reader.read_to_end(&mut actual)?;
-        assert_eq!(actual, bytes);
-    }
-    Ok(())
-}
-
-#[test]
-fn mature_attestations_survive_restart_and_shared_inode_mutations_invalidate_both_stores()
--> Result<()> {
+fn seeded_hardlinks_survive_restart_and_obvious_changes_are_repairable() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let source_path = directory.path().join("source");
     let seed_path = directory.path().join("seed");
@@ -2016,7 +1887,6 @@ fn mature_attestations_survive_restart_and_shared_inode_mutations_invalidate_bot
     let second = seed.inner.generated_blob_path(blob.id);
     assert_eq!(fs::metadata(&first)?.ino(), fs::metadata(&second)?.ino());
 
-    wait_until_versions_mature(&[&first, &second])?;
     for store in [&source, &seed] {
         let mut actual = Vec::new();
         store
@@ -2024,13 +1894,6 @@ fn mature_attestations_survive_restart_and_shared_inode_mutations_invalidate_bot
             .context("missing seeded content")?
             .read_to_end(&mut actual)?;
         assert_eq!(actual, bytes);
-        store.maintain_space()?;
-        let read = store.inner.db.begin_read()?;
-        assert!(
-            read.open_table(integrity::ATTESTATIONS)?
-                .get(&blob.id.0)?
-                .is_some()
-        );
     }
     drop(lease);
     drop(source);
@@ -2039,9 +1902,6 @@ fn mature_attestations_survive_restart_and_shared_inode_mutations_invalidate_bot
     let seed = NativeStore::open(&seed_path)?;
     for store in [&source, &seed] {
         assert!(store.lookup_tree(id)?.is_some());
-        // A persisted mature verification avoids a new content hash and
-        // does not generate another checkpoint on ordinary reuse.
-        assert!(!store.inner.integrity.checkpoint_due(true));
     }
 
     let replacement = source.stage(alternate.as_slice())?;
@@ -2071,49 +1931,38 @@ fn mature_attestations_survive_restart_and_shared_inode_mutations_invalidate_bot
         assert_eq!(actual, bytes);
         assert!(matches!(store.evict_tree(id)?, Eviction::Removed { .. }));
         assert_eq!(store.collect_garbage(8)?.blobs, 1);
-        let read = store.inner.db.begin_read()?;
-        assert!(
-            read.open_table(integrity::ATTESTATIONS)?
-                .get(&blob.id.0)?
-                .is_none()
-        );
     }
     Ok(())
 }
 
 #[test]
-fn fresh_verified_version_does_not_age_into_a_trusted_hit() -> Result<()> {
-    let directory = tempfile::tempdir()?;
+fn encoding_only_index_is_replaced_without_losing_resident_content() -> Result<()> {
+    let directory = crate::store::immediate_allocation_tempdir()?;
     let store = NativeStore::open(directory.path())?;
-    let staged = stage_raw(&store, b"original raw")?;
+    let staged = stage_raw(&store, b"immutable local content")?;
     let blob = staged.reference();
-    let fingerprint = action("fresh-version");
+    let fingerprint = action("layout migration");
     store.publish(&fingerprint, &result(blob), vec![staged], ActionMode::Reuse)?;
-    let path = store.inner.physical_blob_path(blob.id, BlobEncoding::Raw);
-    // Refresh ctime immediately before the observation; a fresh verification
-    // may authorize this open but not a future reuse of the same version.
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o400))?;
-    assert!(!crate::FileVersion::from(&fs::metadata(&path)?).is_mature());
-    assert!(store.lookup(fingerprint.key()?)?.is_some());
-    store.maintain_space()?;
-    {
-        let read = store.inner.db.begin_read()?;
-        assert!(
-            read.open_table(integrity::ATTESTATIONS)?
-                .get(&blob.id.0)?
-                .is_none()
-        );
-    }
-    rewrite_resident_payload(&path, b"modified raw")?;
-    wait_until_versions_mature(&[&path])?;
-    assert!(store.lookup(fingerprint.key()?)?.is_none());
-    let repair = stage_raw(&store, b"original raw")?;
-    let repaired =
-        store.publish_pinned(&fingerprint, &result(blob), vec![repair], ActionMode::Reuse)?;
+    let write = store.inner.db.begin_write()?;
+    write
+        .open_table(LEGACY_BLOB_LAYOUTS)?
+        .insert(&blob.id.0, BlobEncoding::Raw as u8)?;
+    write.delete_table(BLOB_LAYOUTS)?;
+    write.commit()?;
+    drop(store);
+    let store = NativeStore::open(directory.path())?;
+    let lease = store
+        .lookup(fingerprint.key()?)?
+        .context("resident content lost in layout migration")?;
     let mut actual = Vec::new();
-    repaired.open_blob(blob.id)?.read_to_end(&mut actual)?;
-    assert_eq!(actual, b"original raw");
+    lease.open_blob(blob.id)?.read_to_end(&mut actual)?;
+    assert_eq!(actual, b"immutable local content");
+    let read = store.inner.db.begin_read()?;
+    assert!(
+        !read
+            .list_tables()?
+            .any(|table| table.name() == LEGACY_BLOB_LAYOUTS.name())
+    );
     Ok(())
 }
 
@@ -2279,6 +2128,37 @@ fn restart_reclaims_pending_garbage_including_empty_files() -> Result<()> {
 }
 
 #[test]
+fn resident_presence_and_physical_delivery_do_not_decode_payloads() -> Result<()> {
+    let dir = crate::store::immediate_allocation_tempdir()?;
+    let store = NativeStore::open(dir.path())?;
+    let stage = store.stage(b"immutable encoded content".as_slice())?;
+    let blob = stage.reference();
+    let fingerprint = action("metadata-only availability");
+    store.publish(&fingerprint, &result(blob), vec![stage], ActionMode::Reuse)?;
+    let path = store.inner.encoded_blob_path(blob.id);
+    let modified = path.metadata()?.modified()?;
+    let mut physical = fs::read(&path)?;
+    // Out-of-contract modification with exactly the original physical shape.
+    // The cheap local probe must not read the payload; decoding and ingress
+    // must still report malformed framing.
+    physical[32..36].fill(0);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    fs::write(&path, physical)?;
+    File::open(&path)?.set_modified(modified)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o400))?;
+    assert!(store.lookup(fingerprint.key()?)?.is_some());
+    let (physical, encoding) = store
+        .open_available_physical(blob)?
+        .context("missing physical content")?;
+    assert!(crate::blob_codec::transfer(physical, io::sink(), io::sink(), blob, encoding).is_err());
+    let mut reader = store
+        .open_available_blob(blob)?
+        .context("missing logical reader")?;
+    assert!(reader.read_to_end(&mut Vec::new()).is_err());
+    Ok(())
+}
+
+#[test]
 fn malformed_physical_payloads_are_repaired_for_live_and_pending_content() -> Result<()> {
     for pending in [false, true] {
         let dir = crate::store::immediate_allocation_tempdir()?;
@@ -2341,7 +2221,7 @@ fn pending_publication_does_not_ignore_invalid_index_encoding() -> Result<()> {
     let write = store.inner.db.begin_write()?;
     write
         .open_table(BLOB_LAYOUTS)?
-        .insert(&blob.id.0, u8::MAX)?;
+        .insert(&blob.id.0, (u8::MAX, 0, 0, 0))?;
     write.commit()?;
     for remove in [false, true] {
         if remove {
@@ -3031,7 +2911,7 @@ fn refresh_retains_shared_aliases_and_old_result_leases() -> Result<()> {
 }
 
 #[test]
-fn shared_result_snapshot_still_detects_missing_physical_content() -> Result<()> {
+fn shared_result_snapshot_detects_missing_content_at_open_and_repairs() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = NativeStore::open(dir.path())?;
     let staged = store.stage(&b"content"[..])?;
@@ -3046,7 +2926,10 @@ fn shared_result_snapshot_still_detects_missing_physical_content() -> Result<()>
     )?;
     let key = fingerprint.key()?;
     fs::remove_file(store.inner.generated_blob_path(blob.id))?;
-    assert!(store.lookup(key)?.is_none());
+    assert!(lease.open_blob(blob.id).is_err());
+    let shared = store.lookup(key)?.context("active snapshot missing")?;
+    assert!(shared.open_blob(blob.id).is_err());
+    drop(shared);
     let repaired = store.stage(&b"content"[..])?;
     let replacement = store.publish_pinned(
         &fingerprint,
@@ -3980,7 +3863,6 @@ fn local_input_seed_rejects_corruption_and_imports_both_physical_encodings() -> 
         let original = stage(expected)?;
         let alternate = stage(b"corrupted input")?;
         let blob = original.reference();
-        let physical = fs::read(&original.path)?;
         let replacement = fs::read(&alternate.path)?;
         drop(alternate);
         let id = source
@@ -3999,7 +3881,10 @@ fn local_input_seed_rejects_corruption_and_imports_both_physical_encodings() -> 
         assert_eq!(stats.allocated_bytes, 0);
         assert!(!destination.inner.encoded_blob_path(blob.id).exists());
 
-        rewrite_resident_payload(&path, &physical)?;
+        source.publish_tree(
+            &NativeStore::blob_retention_manifest(blob)?,
+            vec![stage(expected)?],
+        )?;
         assert_eq!(destination.seed_input_tree(&source, id)?, id);
         let received = destination
             .lookup_tree(id)?

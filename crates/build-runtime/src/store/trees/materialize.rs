@@ -73,7 +73,7 @@ impl TreeLease {
         for (index, path) in plan.files.iter().enumerate() {
             check()?;
             let Some(TreeEntry::File { blob, metadata }) =
-                overlays.lease.manifest.entries.get(path)
+                overlays.lease.manifest().entries.get(path)
             else {
                 anyhow::bail!("overlay source must be a regular file");
             };
@@ -119,13 +119,13 @@ impl TreeLease {
         stats: &mut MaterializationStats,
         check: &mut crate::Checkpoint<'_>,
     ) -> Result<()> {
-        let Some(TreeEntry::Directory(root_metadata)) = self.manifest.entries.get(anchor) else {
+        let Some(TreeEntry::Directory(root_metadata)) = self.manifest().entries.get(anchor) else {
             anyhow::bail!("overlay anchor must be a directory");
         };
         fs::create_dir(destination)?;
         let mut links = Vec::new();
         let mut dirs = Vec::new();
-        for (_, entry, remainder) in anchor.descendants(&self.manifest.entries) {
+        for (_, entry, remainder) in anchor.descendants(&self.manifest().entries) {
             check()?;
             let physical = destination.join(OsStr::from_bytes(remainder));
             match entry {
@@ -179,7 +179,7 @@ impl TreeLease {
         check: &mut crate::Checkpoint<'_>,
     ) -> Result<MaterializedTree> {
         let mut stats = MaterializationStats::default();
-        let mut tree = materialize_tree(&self.manifest, parent, check, |blob, path, check| {
+        let mut tree = materialize_tree(self.manifest(), parent, check, |blob, path, check| {
             self.materialize_file(blob, path, &mut stats, check)
         })?;
         tree.stats = stats;
@@ -284,7 +284,7 @@ mod cleanup_tests {
         };
         // Model a storage read failure after the region root, nested
         // directories and preceding regular files have been created.
-        fs::remove_file(lease.data.inner.generated_blob_path(blob.id))?;
+        fs::remove_file(lease.state.data.inner.generated_blob_path(blob.id))?;
         let scratch = temp.path().join("scratch");
         fs::create_dir(&scratch)?;
         let plan = OverlayPlan {

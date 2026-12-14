@@ -42,6 +42,13 @@ impl Exploration {
         }
     }
 
+    pub(in crate::peer) fn proposal_available(&self, forecast: &Self, now: Instant) -> bool {
+        forecast
+            .proposal
+            .as_ref()
+            .is_none_or(|(question, _)| self.available(question, now))
+    }
+
     pub(in crate::peer) fn commit(&mut self, forecast: Self) {
         if let Some((question, now)) = forecast.proposal
             && self.available(&question, now)

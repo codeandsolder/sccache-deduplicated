@@ -8,6 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use bytes::Bytes;
 use tokio::{runtime::Handle, sync::mpsc};
 
 use crate::{
@@ -18,8 +19,8 @@ use crate::{
 use super::NativeDescriptors;
 use crate::dist::native::action::{ActionControl, ActionTask};
 
-type Sender = mpsc::Sender<Vec<u8>>;
-type Receiver = mpsc::Receiver<Vec<u8>>;
+type Sender = mpsc::Sender<Bytes>;
+type Receiver = mpsc::Receiver<Bytes>;
 
 fn io_error(error: impl std::fmt::Display) -> io::Error {
     io::Error::other(error.to_string())
@@ -45,7 +46,7 @@ impl Deadline {
 
 struct Reader {
     incoming: Receiver,
-    bytes: Cursor<Vec<u8>>,
+    bytes: Cursor<Bytes>,
     deadline: Deadline,
 }
 
@@ -110,19 +111,29 @@ impl Read for DaemonStream {
     }
 }
 
+pub(super) trait OwnedSink: Write {
+    fn send_owned(&mut self, bytes: Bytes) -> io::Result<()>;
+}
+
+impl OwnedSink for DaemonStream {
+    fn send_owned(&mut self, mut bytes: Bytes) -> io::Result<()> {
+        self.deadline.wait(async {
+            while !bytes.is_empty() {
+                let chunk = bytes.split_to(bytes.len().min(self.chunk_bytes));
+                self.outgoing.send(chunk).await.map_err(io_error)?;
+            }
+            Ok(())
+        })
+    }
+}
+
 impl Write for DaemonStream {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let count = bytes.len().min(self.chunk_bytes);
         if count == 0 {
             return Ok(0);
         }
-        self.deadline.wait(async {
-            self.outgoing
-                .send(bytes[..count].to_vec())
-                .await
-                .map_err(io_error)?;
-            Ok(())
-        })?;
+        self.send_owned(Bytes::copy_from_slice(&bytes[..count]))?;
         Ok(count)
     }
 
@@ -163,7 +174,7 @@ impl NativeExchange {
         let stream = DaemonStream {
             reader: SharedReader(Arc::new(Mutex::new(Reader {
                 incoming: reader,
-                bytes: Cursor::new(Vec::new()),
+                bytes: Cursor::new(Bytes::new()),
                 deadline: deadline.clone(),
             }))),
             outgoing: writer,
@@ -183,7 +194,7 @@ impl NativeExchange {
         })
     }
 
-    pub async fn write(&mut self, bytes: Vec<u8>) -> Result<()> {
+    pub async fn write(&mut self, bytes: Bytes) -> Result<()> {
         ensure!(
             !bytes.is_empty() && bytes.len() <= self.chunk_bytes,
             "invalid native stream chunk"
@@ -205,7 +216,7 @@ impl NativeExchange {
         Ok(())
     }
 
-    pub async fn read(&mut self) -> Result<Vec<u8>> {
+    pub async fn read(&mut self) -> Result<Bytes> {
         if let Some(bytes) = self
             .control
             .run(async { Ok(self.incoming.recv().await) })
@@ -244,7 +255,7 @@ impl Drop for NativeExchange {
 pub(super) struct CallerStream<'a> {
     connection: &'a mut ServerConnection,
     chunk_bytes: usize,
-    bytes: Cursor<Vec<u8>>,
+    bytes: Cursor<Bytes>,
     descriptors: Option<Arc<NativeDescriptors>>,
     action: ActionControl,
 }
@@ -263,7 +274,7 @@ impl<'a> CallerStream<'a> {
         Self {
             connection,
             chunk_bytes,
-            bytes: Cursor::new(Vec::new()),
+            bytes: Cursor::new(Bytes::new()),
             descriptors,
             action,
         }
@@ -299,19 +310,37 @@ impl Read for CallerStream<'_> {
     }
 }
 
+impl OwnedSink for CallerStream<'_> {
+    fn send_owned(&mut self, mut bytes: Bytes) -> io::Result<()> {
+        while !bytes.is_empty() {
+            let chunk = bytes.split_to(bytes.len().min(self.chunk_bytes));
+            let response = self
+                .connection
+                .transfer(TransferRequest::NativeWrite(chunk))
+                .map_err(io_error)?;
+            if !matches!(response, TransferReply::Ack) {
+                return Err(io_error("unexpected native stream write response"));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl OwnedSink for Vec<u8> {
+    fn send_owned(&mut self, bytes: Bytes) -> io::Result<()> {
+        self.extend_from_slice(&bytes);
+        Ok(())
+    }
+}
+
 impl Write for CallerStream<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let count = self.chunk_bytes.min(bytes.len());
         if count == 0 {
             return Ok(0);
         }
-        let response = self
-            .connection
-            .transfer(TransferRequest::NativeWrite(bytes[..count].to_vec()))
-            .map_err(io_error)?;
-        if !matches!(response, TransferReply::Ack) {
-            return Err(io_error("unexpected native stream write response"));
-        }
+        self.send_owned(Bytes::copy_from_slice(&bytes[..count]))?;
         Ok(count)
     }
 
@@ -333,11 +362,11 @@ mod tests {
             stream.write_all(&bytes)?;
             Ok(())
         })?;
-        assert!(exchange.write(vec![]).await.is_err());
-        assert!(exchange.write(vec![0; 4]).await.is_err());
-        exchange.write(b"abc".to_vec()).await?;
-        exchange.write(b"def".to_vec()).await?;
-        let mut output = exchange.read().await?;
+        assert!(exchange.write(Bytes::new()).await.is_err());
+        assert!(exchange.write(vec![0; 4].into()).await.is_err());
+        exchange.write(Bytes::from_static(b"abc")).await?;
+        exchange.write(Bytes::from_static(b"def")).await?;
+        let mut output = exchange.read().await?.to_vec();
         output.extend(exchange.read().await?);
         assert_eq!(output, b"fedcba");
         exchange.finish().await
@@ -358,8 +387,8 @@ mod tests {
                 })?;
             running.await?;
             if write {
-                exchange.write(vec![1]).await?;
-                exchange.write(vec![2]).await?;
+                exchange.write(Bytes::from_static(&[1])).await?;
+                exchange.write(Bytes::from_static(&[2])).await?;
             }
             let control = exchange.control.clone();
             let cancel = async {
@@ -368,7 +397,7 @@ mod tests {
             };
             let operation = async {
                 if write {
-                    exchange.write(vec![3]).await
+                    exchange.write(Bytes::from_static(&[3])).await
                 } else {
                     exchange.read().await.map(drop)
                 }
