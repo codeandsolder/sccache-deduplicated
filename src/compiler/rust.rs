@@ -4662,7 +4662,7 @@ where
             let mut probe_arguments = filtered_arguments.clone();
             let source_clippy = clippy_invocation.as_ref().filter(|_| !known_opaque);
             if let Some(invocation) = source_clippy {
-                invocation.source_probe(&mut probe_arguments);
+                invocation.source_probe(&mut probe_arguments, &clippy_response_arguments);
             }
             let (
                 ParsedDepFile {

@@ -124,10 +124,14 @@ impl Invocation {
 
     /// Discover source dependencies with the actual effective frontend flags,
     /// without injecting driver bookkeeping into source observations.
-    pub(super) fn source_probe(&self, arguments: &mut Vec<OsString>) {
+    pub(super) fn source_probe(&self, arguments: &mut Vec<OsString>, expanded: &[OsString]) {
         if self.mode != Mode::Rustc {
             arguments.insert(0, "--rustc".into());
-            arguments.extend(self.arguments.iter().cloned());
+            arguments.extend_from_slice(if expanded.is_empty() {
+                &self.arguments
+            } else {
+                expanded
+            });
         }
     }
 
