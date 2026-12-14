@@ -28,43 +28,58 @@ The JSONL tool accepts an optional `object` request, for example
 It is an explicit experiment, independent of the reported driver-option
 observations; it does not implicitly validate the original argv.
 
-## Production integration boundary
+## Managed driver admission
 
-Inspected sccache main f90646dc7 (2026-12-14). There are two separate
-paths:
+`admission::BoundProfile` binds a release-supplied `DriverProfile` to the
+compiler executable content digest, immutable installation generation and
+profile content digest. Each context declares exact effective option vectors,
+complete predefined object/function macros, ordered include search roots, ABI
+and object configuration. Do not mark the exploratory corpus inventories
+complete or install them as release profiles. Ordered -D/-U operations are
+applied independently of the selected context. Unsupported options decline
+admission, even if they are valid GCC options.
 
-- `src/compiler/probe_memo.rs` and `compiler_query.rs` capture explicit
-  information/discovery queries; they return process streams/status, not
-  the compile output requested by a build system.
-- Ordinary configure compile/link invocations use `src/compiler/c.rs`
-  and the native action planner in `src/compiler/native.rs`. Compound
-  driver link planning is in `native/direct_link.rs` and
-  `native/link_inputs/compile/projection.rs`; it already discovers
-  actual linker operands, startup objects, and final link closure.
+The caller supplies a `namespace::Namespace` for the actual invocation.
+Header resolution records successful canonical file identities and failed
+lookups, including source-relative quoted includes, __has_include and exact
+#include_next search positions. Unknown lookups decline artifact admission.
+The receipt includes source, driver, generation, profile, options, input
+witness and output digest; its identity domain is distinct from byte-exact
+compiler actions. The caller must validate mutable observations immediately
+before publication. Input and macro expansion limits bound evaluator work.
 
-A production implementation should use a single typed artifact admission
-in that latter path. After resolving the exact compiler installation
-and effective driver options, bind the evaluator/profile version,
-target, invocation semantics, source and complete included-file
-dependencies into the existing action identity. Use the existing
-managed-installation identity for immutable toolchain headers and the
-native input identity/witness for caller-owned files. Do not retain or
-reuse exploratory host-derived predefines as authoritative profiles.
-Use the normal output descriptor/publication path for the synthesized
-object, not direct writes from a discovery-probe memo.
+The research branch incorporates main df7816c84 and attaches admission to
+`src/compiler/native/driver_probe/static_probe.rs`. An admitted installation
+may contain `/usr/share/sccache/probe-profiles/<driver-blake3-hex>.json`.
+The managed environment resolves this file via the immutable image manifest,
+reads the content through its blob provider, verifies the digest, and caches
+the decoded profile by driver identity. The initial route is explicit closed
+GCC C object compilation from stdin or /dev/null, with one declared output.
+Live header resolution must agree with the managed manifest and is rechecked
+before using existing `deliver_probe` staged publication. No compiler or
+assembler process is needed for an admitted object. A missing or unsuitable
+profile or unmodelled invocation continues through the normal native driver
+route; no profile is installed by this change.
 
+Profile JSON shape is `{"schema":1,"driver":[32 digest bytes],"catalog":
+<complete OptionCatalog>,"contexts":[{"options":[...],"profile":<Profile>,
+"object":{"target":"x86_64","common":false,"no_plt":false}}]}`.
+The release producer must obtain authoritative predefines, search paths and
+ABI metadata for each context and certify the supported output semantics.
+The compiler and profile identities are derived from actual installed bytes,
+not the compiler version string. No heuristic corpus profile is authorized.
+
+## Remaining integration
+
+Regular file-based C compilation still uses `src/compiler/c.rs` and the
+native action planner in `src/compiler/native.rs`. Compound driver links use
+`native/direct_link.rs` and `native/link_inputs/compile/projection.rs`.
 For a link action, materialize the generated relocatable as an admitted
-input to the existing native linker plan, replacing the compiler/assembler
-subaction only; keep linker flags, startup objects, ordered libraries,
-archive extraction, relocations and output ownership unchanged. A linker
-success or failure is then a real result. A runtime-output prediction is
-separate from link success and must not replace an executable unless
-the execution contract is explicitly modeled.
+input to the existing native linker plan, replacing only compiler/assembler
+subactions; preserve flags, startup objects, ordered libraries, relocations,
+and output ownership. A runtime prediction cannot replace an executable.
 
-Before enabling automatic admission, extend the typed option contract to
-cover all relevant target options, diagnostics/Werror, instrumentation,
-unwind/debug sections, TLS and attributes; pin the initial macro model
-to the exact installed toolchain and add an include lookup witness.
-The present research implementation is intentionally not called by
-production compilation. This avoids conflating a matching historical
-exit status with a correct arbitrary compiler artifact.
+Before expanding automatic admission, provide real release profiles,
+validate end-to-end managed delivery, and model diagnostic/Werror,
+instrumentation, unwind/debug, TLS and attributes. Profile contexts must
+not authorize flags or compiler defaults whose output contract is absent.

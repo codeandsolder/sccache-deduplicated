@@ -566,6 +566,18 @@ pub const ENVIRONMENT_ROOT: &str = "/run/sccache-environment";
 pub struct ManagedEnvironment {
     proof: Proof,
     layout: std::sync::OnceLock<Arc<PreparedEnvironment>>,
+    #[cfg(all(
+        feature = "dist-client",
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    static_profiles: std::sync::Mutex<
+        BTreeMap<
+            crate::build_runtime::ContentId,
+            Option<Arc<compiler_probe_parser::admission::BoundProfile>>,
+        >,
+    >,
 }
 
 impl ManagedEnvironment {
@@ -582,6 +594,13 @@ impl ManagedEnvironment {
         Ok(Some(Self {
             proof,
             layout: std::sync::OnceLock::new(),
+            #[cfg(all(
+                feature = "dist-client",
+                target_os = "linux",
+                target_env = "gnu",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            static_profiles: std::sync::Mutex::new(BTreeMap::new()),
         }))
     }
 
@@ -600,6 +619,56 @@ impl ManagedEnvironment {
             None => PreparedEnvironment::whole(prepare_generation(&self.proof)?),
         };
         Ok(Arc::clone(self.layout.get_or_init(|| Arc::new(layout))))
+    }
+
+    /// Optional release-provided probe semantics. The profile lives inside
+    /// the exact admitted image and is keyed by the installed driver's bytes.
+    #[cfg(all(
+        feature = "dist-client",
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn static_probe_profile(
+        &self,
+        driver: crate::build_runtime::ContentId,
+    ) -> Result<Option<Arc<compiler_probe_parser::admission::BoundProfile>>> {
+        let mut profiles = self
+            .static_profiles
+            .lock()
+            .map_err(|_| anyhow::anyhow!("static probe profile lock poisoned"))?;
+        if let Some(profile) = profiles.get(&driver) {
+            return Ok(profile.clone());
+        }
+        let path = std::path::PathBuf::from(format!(
+            "/usr/share/sccache/probe-profiles/{}.json",
+            driver.to_hex()
+        ));
+        let profile = if let Some(blob) = self.file(&path)? {
+            if blob.size > 32 * 1024 * 1024 {
+                None
+            } else {
+                let bytes = sccache_bounded_io::read(self.proof.provider.open(blob)?, blob.size)?;
+                if bytes.len() as u64 != blob.size
+                    || crate::build_runtime::ContentId::of(&bytes) != blob.id
+                {
+                    None
+                } else {
+                    compiler_probe_parser::admission::BoundProfile::decode(
+                        &bytes,
+                        blob.id.0,
+                        driver.0,
+                        self.id().0,
+                    )
+                    .ok()
+                    .map(Arc::new)
+                }
+            }
+        } else {
+            None
+        };
+        profiles.insert(driver, profile.clone());
+        Ok(profile)
     }
 
     /// Compiler grammar is indexed at installation time. The fast query

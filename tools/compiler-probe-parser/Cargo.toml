@@ -5,12 +5,12 @@ edition = "2024"
 publish = false
 license = "Apache-2.0"
 
-# Research executable, deliberately independent of the production graph.
+# Independently testable evaluator and corpus tooling.
 [workspace]
 
 [dependencies]
 blake3 = "1"
-object = { version = "=0.41.0", default-features = false, features = ["elf", "read_core", "write_std"] }
+object = { version = "0.41", default-features = false, features = ["elf", "read_core", "write_std"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0.157"
 tree-sitter = "=0.25.10"

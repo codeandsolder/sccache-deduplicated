@@ -3,6 +3,7 @@
 //! The supervisor memo is a read-through acceleration of these same answers,
 //! not a second distributed cache or a compiler execution admission.
 use super::{NativeCompilerClient, broker};
+mod static_probe;
 use crate::{
     build_runtime::{
         ActionMode, BuildPath, CommandSpec, ContentId, ExecutionRoot, ExecutionSpec, MappedTree,
@@ -672,6 +673,35 @@ impl DriverProbe {
         let overrides = self.environment.iter().any(|(name, value)| {
             caller_override(name, value) && !(self.shape.scalar && name == "STAGING_DIR")
         });
+        if self.shape.compile
+            && self.shape.closed
+            && !overrides
+            && self.kind == CCompilerKind::Gcc
+            && let Some(managed) = &self.managed
+            && let Some(admitted) = static_probe::synthesize(
+                managed,
+                &self.executable,
+                &self.cwd,
+                &self.args,
+                stdin.as_deref(),
+            )
+            .unwrap_or_else(|error| {
+                trace!("static C probe admission unavailable: {error:#}");
+                None
+            })
+        {
+            if let Some(destination) = &self.destination {
+                deliver_probe(&admitted.artifact.bytes, destination)?;
+            }
+            trace!(
+                "static C probe artifact: {}",
+                blake3::Hash::from_bytes(admitted.receipt.identity()).to_hex()
+            );
+            return Ok(CompileFinished {
+                retcode: Some(0),
+                ..CompileFinished::default()
+            });
+        }
         let closed = self.shape.closed && stdin.as_ref().is_none_or(Vec::is_empty) && !overrides;
         let global = closed
             && self.shape.compiler_fact

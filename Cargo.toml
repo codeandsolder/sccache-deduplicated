@@ -34,6 +34,7 @@ inherits = "release"
 lto = "off"
 
 [dependencies]
+compiler-probe-parser = { path = "tools/compiler-probe-parser", optional = true }
 sccache-binary-codec = { path = "crates/binary-codec" }
 sccache-bounded-io = { path = "crates/bounded-io", features = ["async"] }
 anyhow = { version = "1.0", features = ["backtrace"] }
@@ -172,6 +173,7 @@ gpu-cas = ["native-store", "sccache-build/gpu-cas"]
 http-client = ["dep:wreq", "dep:url", "dep:opentelemetry-proto", "dep:prost"]
 # Enables distributed support in the sccache client
 dist-client = [
+  "dep:compiler-probe-parser",
   "dep:flate2",
   "dep:gimli",
   "dep:sccache-rust-build",
@@ -206,7 +208,7 @@ scheduler-dashboard = ["dist-server", "dep:sccache-dashboard"]
 dist-tests = ["dist-client", "dist-server"]
 
 [workspace]
-exclude = ["tests/test-crate"]
+exclude = ["tests/test-crate", "tools/compiler-probe-parser"]
 members = ["crates/atomic-file", "crates/binary-codec", "crates/bounded-io", "crates/rust-build", "crates/build-runtime", "crates/cluster-identity", "crates/peer-identity", "crates/timing", "crates/scheduler-dashboard", "tools/cpu-target-profile", "tools/release-schema"]
 
 [workspace.package]
