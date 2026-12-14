@@ -1036,6 +1036,41 @@ impl GccLtoPlan {
         self.plugin.as_deref() == Some(plugin)
     }
 
+    /// Reuse installed LTO tools without asking the driver for another plan.
+    /// Explicit helper search overrides can select a different LTRANS
+    /// frontend from the one already identified in the normal driver plan.
+    pub(super) fn managed_tools(
+        &self,
+        input: &LinkInputs,
+        capture: &CapturedInvocation,
+        managed: &crate::server::shared::installations::ManagedEnvironment,
+    ) -> Result<bool> {
+        if self
+            .search_arguments
+            .iter()
+            .any(|arg| arg.as_encoded_bytes().starts_with(b"-B"))
+            || capture.environment.iter().any(|(name, value)| {
+                !value.is_empty()
+                    && matches!(
+                        name.to_str(),
+                        Some("GCC_EXEC_PREFIX" | "COMPILER_PATH" | "MAKE")
+                    )
+            })
+        {
+            return Ok(false);
+        }
+        let cwd = input.physical(&capture.cwd)?;
+        let mut environment = environment(input, capture)?;
+        environment.extend(self.collect_environment.clone());
+        for name in [&self.driver, &self.wrapper] {
+            let path = locate(name, &cwd, &environment, input)?;
+            if managed.file(&path)?.is_none() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     pub(super) fn extend_tools(
         &self,
         input: &LinkInputs,
