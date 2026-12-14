@@ -143,7 +143,7 @@ fn installation_commands(command: ClapCommand) -> ClapCommand {
             .arg(flag_infer_long("recipe-output").value_parser(clap::value_parser!(PathBuf)).required(true))
             .arg(flag_infer_long("jobs").value_parser(clap::value_parser!(std::num::NonZeroUsize)).default_value("2")),
     );
-    let command = command.subcommand(
+    command.subcommand(
         ClapCommand::new("native-sync-rust")
             .about("Acquire original packages for an installed Rustup sysroot and emit its recipe and verified catalog")
             .arg(flag_infer_long("root").value_parser(clap::value_parser!(PathBuf)).required(true))
@@ -162,8 +162,7 @@ fn installation_commands(command: ClapCommand) -> ClapCommand {
                 .help("Trusted relative file or directory under root; capture actual bytes without package provenance"))
             .group(ArgGroup::new("installation_input").args(["manifest", "recipe", "local-path"]).required(true))
             .arg(flag_infer_long("output").value_parser(clap::value_parser!(PathBuf)).required(true)),
-    );
-    command
+    )
 }
 
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
