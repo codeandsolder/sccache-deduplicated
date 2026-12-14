@@ -58,6 +58,7 @@ pub(super) fn declare_temp(
     layout: &mut MappedTree,
     scratch: &mut BTreeSet<BuildPath>,
     inputs: &[&crate::build_runtime::TreeManifest],
+    environment: Option<&crate::server::shared::installations::PreparedEnvironment>,
     outputs: &BTreeMap<String, crate::build_runtime::OutputSpec>,
 ) -> Result<()> {
     let temp = BuildPath::new(TEMP_DIRECTORY.as_bytes().to_vec())?;
@@ -68,6 +69,7 @@ pub(super) fn declare_temp(
         inputs
             .iter()
             .all(|tree| !tree.contains_path_or_descendant(&relative))
+            && environment.is_none_or(|image| image.entry(relative.as_bytes()).is_none())
             && outputs
                 .values()
                 .all(|output| !output.path.within(TEMP_DIRECTORY.as_bytes())
@@ -478,7 +480,7 @@ pub(super) struct RetainedRuntimeProof {
 }
 
 struct Capture<'a> {
-    environment: Option<&'a PreparedTree>,
+    environment: Option<&'a crate::server::shared::installations::PreparedEnvironment>,
     coordinates: Coordinates<'a>,
     spec: &'a ExecutionSpec,
     private_outputs: &'a BTreeSet<BuildPath>,
@@ -546,7 +548,10 @@ fn retry_capture<T>(attempts: u32, mut capture: impl FnMut() -> Result<T>) -> Re
     capture()
 }
 
-fn immutable_image_directory(tree: &TreeManifest, path: &Path) -> bool {
+fn immutable_image_directory(
+    image: &crate::server::shared::installations::PreparedEnvironment,
+    path: &Path,
+) -> bool {
     let sealed = [
         "/usr",
         "/bin",
@@ -561,7 +566,7 @@ fn immutable_image_directory(tree: &TreeManifest, path: &Path) -> bool {
     sealed
         && path.strip_prefix("/").is_ok_and(|relative| {
             matches!(
-                tree.entries.get(relative.as_os_str().as_bytes()),
+                image.entry(relative.as_os_str().as_bytes()),
                 Some(TreeEntry::Directory(_))
             )
         })
@@ -570,7 +575,7 @@ fn immutable_image_directory(tree: &TreeManifest, path: &Path) -> bool {
 impl<'a> Capture<'a> {
     fn new(plan: &'a CompilerPlan) -> Self {
         Self {
-            environment: plan.environment_tree(),
+            environment: plan.environment.as_deref(),
             coordinates: Coordinates(&plan.runtime_coordinates),
             spec: &plan.spec,
             private_outputs: &plan.runtime_private_outputs,
@@ -658,7 +663,7 @@ impl<'a> Capture<'a> {
             if physical == host_path(path)
                 && self
                     .environment
-                    .is_some_and(|tree| immutable_image_directory(tree.manifest(), &physical))
+                    .is_some_and(|tree| immutable_image_directory(tree, &physical))
             {
                 // All names in this directory belong to the immutable
                 // image and are already present in the baseline.
@@ -1207,7 +1212,10 @@ impl ClosureAudit {
 }
 
 fn projected_runtime_evidence<'a>(
-    (root, environment): (&'a TreeManifest, Option<&PreparedTree>),
+    (root, environment): (
+        &'a TreeManifest,
+        Option<&crate::server::shared::installations::PreparedEnvironment>,
+    ),
     inodes: &BTreeMap<TreePath, Vec<TreePath>>,
     [content, metadata, topology]: [&BTreeSet<BuildPath>; 3],
     negative: ContentId,
@@ -1238,10 +1246,7 @@ fn projected_runtime_evidence<'a>(
         let Some((path, entry)) = root.entries.get_key_value(selected) else {
             continue;
         };
-        if environment.is_some_and(|tree| match (entry, tree.manifest().entries.get(path)) {
-            (TreeEntry::Directory(_), Some(TreeEntry::Directory(_))) => true,
-            (entry, original) => original == Some(entry),
-        }) {
+        if environment.is_some_and(|image| image.matches_entry(path, entry)) {
             continue;
         }
 
@@ -1264,7 +1269,7 @@ fn projected_runtime_evidence<'a>(
         projected.insert(path, entry);
     }
     Ok(RuntimeProjection {
-        environment: environment.map(PreparedTree::id),
+        environment: environment.map(crate::server::shared::installations::PreparedEnvironment::id),
         root: root.root,
         entries: projected,
         negative,
@@ -1753,16 +1758,15 @@ mod tests {
             environment.add_directory(path("usr/local")?)?;
             environment.add_directory(path("etc")?)?;
             environment.add_directory(path("opt/project")?)?;
-            let environment = environment.prepare()?;
+            let environment = crate::server::shared::installations::PreparedEnvironment::whole(
+                environment.prepare()?,
+            );
             assert!(immutable_image_directory(
-                environment.manifest(),
+                &environment,
                 Path::new("/usr/lib")
             ));
             for path in ["/usr/local", "/etc", "/opt/project"] {
-                assert!(!immutable_image_directory(
-                    environment.manifest(),
-                    Path::new(path)
-                ));
+                assert!(!immutable_image_directory(&environment, Path::new(path)));
             }
             let mut project = MappedTree::new(metadata);
             for (name, data) in [("project/used", used), ("project/unused", unused)] {
@@ -1775,7 +1779,7 @@ mod tests {
             let project = project.prepare()?;
             let recipe =
                 crate::build_runtime::TreeRecipe::union(metadata, [environment.id(), project.id()]);
-            let inputs = [environment.clone(), project];
+            let inputs = [environment.residual().clone(), project];
             let namespace = crate::build_runtime::PreparedComposition::new(recipe, &inputs)?
                 .finish_namespace()?;
             let content = BTreeSet::from([BuildPath::new(b"/project/used".to_vec())?]);
