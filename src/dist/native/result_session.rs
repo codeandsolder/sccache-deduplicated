@@ -1,11 +1,13 @@
 //! A build-scoped lease for immutable intermediate artifacts.
 use super::{NativeCacheClient, RetainedFile, renewal::Renewal};
 use crate::build_runtime::{
-    BlobRef, ContentId, PackageReceipt, ResultManifest, RetainedPackage, wire::Ticket,
+    BlobRef, ContentId, IndexedRegistryPackage, PackageReceipt, ResultManifest, wire::Ticket,
 };
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::BTreeMap,
+    fs::File,
+    os::fd::AsRawFd,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -42,12 +44,34 @@ pub(super) fn resolve_groups(
         .collect()
 }
 
+/// One immutable index and one encoded IPC frame, owned by the build lease.
+pub struct RetainedRegistryPackage {
+    pub index: IndexedRegistryPackage,
+    encoded: File,
+}
+
+impl RetainedRegistryPackage {
+    fn new(index: IndexedRegistryPackage) -> Result<Self> {
+        let encoded = crate::server::shared::probe_artifact::encode(&index)?;
+        Ok(Self { index, encoded })
+    }
+
+    // Reopen the sealed descriptor rather than dup it: concurrent IPC
+    // readers must have independent file offsets.
+    pub fn open_metadata(&self) -> Result<File> {
+        Ok(File::open(format!(
+            "/proc/self/fd/{}",
+            self.encoded.as_raw_fd()
+        ))?)
+    }
+}
+
 pub struct NativeResultSession {
     client: NativeCacheClient,
     group: Ticket,
     renewals: Option<Renewal>,
     blobs: Mutex<BTreeMap<ContentId, u64>>,
-    packages: Mutex<BTreeMap<PackageReceipt, Arc<RetainedPackage>>>,
+    packages: Mutex<BTreeMap<PackageReceipt, Arc<RetainedRegistryPackage>>>,
 }
 
 impl NativeResultSession {
@@ -133,7 +157,7 @@ impl NativeResultSession {
         upstream: String,
         path: String,
         offline: bool,
-    ) -> Result<Option<Arc<RetainedPackage>>> {
+    ) -> Result<Option<Arc<RetainedRegistryPackage>>> {
         self.check()?;
         let locator = super::PackageLocator {
             identity,
@@ -158,15 +182,24 @@ impl NativeResultSession {
                 .retain_package(self.group, &package)
                 .map_err(|error| self.client.recover_error(error))?
             {
-                self.record_blobs(package.manifest.blobs()?)?;
-                let package = Arc::new(package);
+                let receipt = package.receipt;
+                if let Some(retained) = self
+                    .packages
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("intermediate package map poisoned"))?
+                    .get(&receipt)
+                    .cloned()
+                {
+                    return Ok(Some(retained));
+                }
+                let index = IndexedRegistryPackage::new(package)?;
+                self.record_blobs(index.blobs().clone())?;
+                let package = Arc::new(RetainedRegistryPackage::new(index)?);
                 let mut retained = self
                     .packages
                     .lock()
                     .map_err(|_| anyhow::anyhow!("intermediate package map poisoned"))?;
-                // Distinct upstream archives can normalize to the same tree.
-                // Keep each exact receipt, not just its portable content ID.
-                retained.insert(package.receipt, Arc::clone(&package));
+                let package = Arc::clone(retained.entry(receipt).or_insert(package));
                 drop(retained);
                 return Ok(Some(package));
             }
@@ -176,7 +209,10 @@ impl NativeResultSession {
 
     /// Return only a package receipt acquired by this live retention group.
     /// No registry request or new scheduler acquisition is needed.
-    pub fn retained_package(&self, receipt: PackageReceipt) -> Result<Arc<RetainedPackage>> {
+    pub fn retained_package(
+        &self,
+        receipt: PackageReceipt,
+    ) -> Result<Arc<RetainedRegistryPackage>> {
         self.check()?;
         self.packages
             .lock()

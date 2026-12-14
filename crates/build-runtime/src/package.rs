@@ -240,6 +240,11 @@ impl<'a> VerifiedRegistryPackage<'a> {
         self.manifest
     }
 
+    #[cfg(all(target_os = "linux", feature = "mapping"))]
+    pub(crate) fn shared_blobs(&self) -> Arc<std::collections::BTreeMap<crate::ContentId, u64>> {
+        Arc::clone(&self.blobs)
+    }
+
     #[must_use = "use the verified content closure"]
     pub fn blobs(&self) -> &std::collections::BTreeMap<crate::ContentId, u64> {
         &self.blobs
@@ -314,16 +319,34 @@ impl RegistryProjection {
         identity: PackageIdentity,
         stem: &str,
     ) -> Result<Self> {
+        let blobs = package.verify_registry(identity, stem)?.blobs;
+        Self::from_indexed(
+            root,
+            session,
+            package.receipt,
+            stem,
+            Arc::new(package.manifest),
+            blobs,
+        )
+    }
+
+    pub(crate) fn from_indexed(
+        root: PathBuf,
+        session: crate::wire::Ticket,
+        receipt: PackageReceipt,
+        stem: &str,
+        manifest: Arc<crate::TreeManifest>,
+        blobs: Arc<std::collections::BTreeMap<crate::ContentId, u64>>,
+    ) -> Result<Self> {
         ensure!(
             root.is_absolute() && root.file_name().is_some_and(|name| name == stem),
             "registry projection has an invalid package root"
         );
-        let blobs = package.verify_registry(identity, stem)?.blobs;
         Ok(Self {
             root,
             session,
-            receipt: package.receipt,
-            manifest: Arc::new(package.manifest),
+            receipt,
+            manifest,
             blobs,
         })
     }
@@ -343,16 +366,6 @@ impl RegistryProjection {
     #[must_use = "identifies the projected source tree"]
     pub fn manifest(&self) -> &crate::TreeManifest {
         &self.manifest
-    }
-
-    #[cfg(all(target_os = "linux", feature = "mapping"))]
-    pub(crate) fn shared_manifest(&self) -> Arc<crate::TreeManifest> {
-        Arc::clone(&self.manifest)
-    }
-
-    #[cfg(all(target_os = "linux", feature = "mapping"))]
-    pub(crate) fn shared_blobs(&self) -> Arc<std::collections::BTreeMap<crate::ContentId, u64>> {
-        Arc::clone(&self.blobs)
     }
 
     #[must_use = "returns the verified source metadata"]

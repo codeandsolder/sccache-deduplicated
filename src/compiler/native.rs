@@ -227,7 +227,12 @@ impl NativePreparation {
         let Some(reference) = &plan.registry else {
             return Ok(None);
         };
-        let (package, provider) = match &self.client.endpoint {
+        let source = plan.source.as_path();
+        let stem = source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("registry source has no package stem")?;
+        let tree = match &self.client.endpoint {
             Endpoint::Direct(endpoint) => {
                 let group = endpoint
                     .intermediates
@@ -236,26 +241,17 @@ impl NativePreparation {
                 let provider = ReferenceBlobProvider::retained(reference.session, move |blob| {
                     Ok(Box::new(group.read(blob)?))
                 });
-                ((*package).clone(), provider)
+                package.index.prepare(reference, stem, &provider)?
             }
-            Endpoint::Namespace { .. } => (
-                crate::dist::native::intermediate::retained_package(reference)?,
-                crate::dist::native::intermediate::session_source(reference.session),
-            ),
+            Endpoint::Namespace { .. } => {
+                let package = crate::dist::native::intermediate::retained_package(reference)?;
+                package.prepare(
+                    reference,
+                    stem,
+                    &crate::dist::native::intermediate::session_source(reference.session),
+                )?
+            }
         };
-        let source = plan.source.as_path();
-        let stem = source
-            .file_name()
-            .and_then(|name| name.to_str())
-            .context("registry source has no package stem")?;
-        let projection = crate::build_runtime::RegistryProjection::new(
-            source.to_owned(),
-            reference.session,
-            package,
-            reference.receipt.source.identity,
-            stem,
-        )?;
-        let tree = PreparedTree::from_registry_projection(&projection, &provider)?;
         let logical = transformer
             .logical_absolute_path(source)
             .context("registry source has no logical placement")?;

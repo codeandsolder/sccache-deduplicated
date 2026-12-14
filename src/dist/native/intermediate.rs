@@ -2,8 +2,8 @@
 //! cross the existing daemon connection.
 use crate::{
     build_runtime::{
-        Artifact, ContentId, ExecutionSpec, OutputKind, ReferenceBlobProvider, RegistryProjection,
-        ResultManifest, RetainedPackage, TreeEntry,
+        Artifact, ContentId, ExecutionSpec, IndexedRegistryPackage, OutputKind,
+        ReferenceBlobProvider, RegistryProjection, ResultManifest, TreeEntry,
         intermediate_fs::{
             IntermediateContent, IntermediateReference, RegistryPublisher, attach_intermediate,
             create_intermediate, intermediate_session,
@@ -108,22 +108,17 @@ impl Content {
             return Ok(None);
         };
         let mut reader = RetainedReader::started(connection, length);
-        let package: RetainedPackage =
+        let package: IndexedRegistryPackage =
             sccache_binary_codec::encoding().decode_from(&mut reader, length)?;
         ensure!(reader.unread() == 0, "trailing package tree metadata");
         ensure!(
             locator
                 .expected_size
-                .is_none_or(|size| size == package.receipt.source.size),
+                .is_none_or(|size| size == package.receipt().source.size),
             "incorrect original package length"
         );
-        let projection = RegistryProjection::new(
-            destination.join(stem),
-            self.session,
-            package,
-            locator.identity,
-            stem,
-        )?;
+        let projection =
+            package.project(destination.join(stem), self.session, locator.identity, stem)?;
         let verified = projection.verified();
         {
             // The daemon already authorized every member of this exact
@@ -272,7 +267,7 @@ pub fn open() -> Result<(Ticket, ServerConnection)> {
 /// The public intermediate connection is independent of the action stream.
 pub(crate) fn retained_package(
     reference: &crate::build_runtime::RegistrySourceRef,
-) -> Result<RetainedPackage> {
+) -> Result<IndexedRegistryPackage> {
     let mut conn = connection()?;
     let TransferReply::ReadStarted(Some(length)) =
         conn.transfer(TransferRequest::IntermediatePackageReceipt {
@@ -283,10 +278,10 @@ pub(crate) fn retained_package(
         anyhow::bail!("unexpected retained package receipt reply");
     };
     let mut reader = RetainedReader::started(conn, length);
-    let package: RetainedPackage =
+    let package: IndexedRegistryPackage =
         sccache_binary_codec::encoding().decode_from(&mut reader, length)?;
     ensure!(
-        reader.unread() == 0 && package.receipt == reference.receipt,
+        reader.unread() == 0 && package.receipt() == reference.receipt,
         "retained package receipt mismatch"
     );
     Ok(package)

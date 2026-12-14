@@ -998,8 +998,8 @@ enum PreparedContent {
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct RetainedTreeMetadata {
     id: TreeId,
-    manifest: TreeManifest,
-    blobs: BTreeMap<ContentId, u64>,
+    manifest: Arc<TreeManifest>,
+    blobs: Arc<BTreeMap<ContentId, u64>>,
 }
 
 impl RetainedTreeMetadata {
@@ -1011,8 +1011,8 @@ impl RetainedTreeMetadata {
         let (id, blobs) = manifest.identity_and_blobs()?;
         Ok(Self {
             id,
-            manifest,
-            blobs,
+            manifest: Arc::new(manifest),
+            blobs: Arc::new(blobs),
         })
     }
 
@@ -1032,8 +1032,8 @@ impl RetainedTreeMetadata {
     pub fn from_lease(lease: &crate::TreeLease) -> Self {
         Self {
             id: lease.id(),
-            manifest: lease.manifest().clone(),
-            blobs: lease.blobs().clone(),
+            manifest: Arc::new(lease.manifest().clone()),
+            blobs: Arc::new(lease.blobs().clone()),
         }
     }
 
@@ -1046,16 +1046,113 @@ impl RetainedTreeMetadata {
     /// Reuse an indexed immutable generation. The owner has already
     /// validated the tree and its blob closure. Do not hash it again.
     #[must_use = "the prepared tree retains the content provider"]
-    pub fn prepare(self, provider: &ReferenceBlobProvider) -> PreparedTree {
+    pub fn prepare(&self, provider: &ReferenceBlobProvider) -> PreparedTree {
         PreparedTree {
             id: self.id,
-            manifest: Arc::new(self.manifest),
+            manifest: Arc::clone(&self.manifest),
             content: PreparedContent::Retained {
-                blobs: Arc::new(self.blobs),
+                blobs: Arc::clone(&self.blobs),
                 provider: provider.clone(),
             },
             hardlink_sources: Arc::default(),
         }
+    }
+}
+
+/// An exact package receipt and its shared immutable tree index. Constructed
+/// once by the retaining owner and sent over authenticated local IPC.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct IndexedRegistryPackage {
+    receipt: crate::PackageReceipt,
+    stem: String,
+    tree: RetainedTreeMetadata,
+}
+
+impl IndexedRegistryPackage {
+    /// Index the archive's package root and content once, before publication.
+    ///
+    /// # Errors
+    /// Invalid package root, archive provenance or tree.
+    pub fn new(package: crate::RetainedPackage) -> Result<Self> {
+        let receipt = package.receipt;
+        let (root, _) = package
+            .manifest
+            .entries
+            .first_key_value()
+            .context("empty registry package")?;
+        let stem = std::str::from_utf8(root.as_bytes())?.to_owned();
+        let blobs = package
+            .verify_registry(receipt.source.identity, &stem)?
+            .shared_blobs();
+        Ok(Self {
+            receipt,
+            stem,
+            tree: RetainedTreeMetadata {
+                id: receipt.tree,
+                manifest: Arc::new(package.manifest),
+                blobs,
+            },
+        })
+    }
+
+    #[must_use = "identifies the retained archive"]
+    pub const fn receipt(&self) -> crate::PackageReceipt {
+        self.receipt
+    }
+
+    #[must_use = "the retained content closure"]
+    pub fn blobs(&self) -> &BTreeMap<ContentId, u64> {
+        &self.tree.blobs
+    }
+
+    fn require_stem(&self, stem: &str) -> Result<()> {
+        ensure!(self.stem == stem, "registry package stem mismatch");
+        Ok(())
+    }
+
+    /// Bind owner-indexed metadata to the caller's private source projection.
+    ///
+    /// # Errors
+    /// Incorrect package identity, root or stem.
+    pub fn project(
+        &self,
+        root: PathBuf,
+        session: crate::wire::Ticket,
+        identity: crate::PackageIdentity,
+        stem: &str,
+    ) -> Result<crate::RegistryProjection> {
+        self.receipt.source.verify(identity, None)?;
+        self.require_stem(stem)?;
+        crate::RegistryProjection::from_indexed(
+            root,
+            session,
+            self.receipt,
+            stem,
+            Arc::clone(&self.tree.manifest),
+            Arc::clone(&self.tree.blobs),
+        )
+    }
+
+    /// Prepare the already indexed package without enumerating its contents.
+    ///
+    /// # Errors
+    /// Incorrect package receipt, stem or provider session.
+    pub fn prepare(
+        &self,
+        reference: &crate::RegistrySourceRef,
+        stem: &str,
+        provider: &ReferenceBlobProvider,
+    ) -> Result<PreparedTree> {
+        ensure!(
+            reference.receipt == self.receipt,
+            "registry package receipt mismatch"
+        );
+        ensure!(
+            provider.session == Some(reference.session),
+            "registry provider belongs to another lease"
+        );
+        self.require_stem(stem)?;
+        Ok(self.tree.prepare(provider))
     }
 }
 
@@ -1120,30 +1217,6 @@ impl PreparedTree {
         provider: &ReferenceBlobProvider,
     ) -> Result<Self> {
         Ok(RetainedTreeMetadata::new(manifest)?.prepare(provider))
-    }
-
-    /// Prepare a registry snapshot directly from its retained immutable
-    /// metadata. The provider must belong to the same build lease.
-    ///
-    /// # Errors
-    /// The provider belongs to another lease.
-    pub fn from_registry_projection(
-        projection: &crate::RegistryProjection,
-        provider: &ReferenceBlobProvider,
-    ) -> Result<Self> {
-        ensure!(
-            provider.session == Some(projection.session()),
-            "registry provider belongs to another lease"
-        );
-        Ok(Self {
-            id: projection.receipt().tree,
-            manifest: projection.shared_manifest(),
-            content: PreparedContent::Retained {
-                blobs: projection.shared_blobs(),
-                provider: provider.clone(),
-            },
-            hardlink_sources: Arc::default(),
-        })
     }
 
     #[must_use = "the identity names the manifest"]
@@ -1934,26 +2007,39 @@ mod tests {
             RegistryProjection::new(root.clone(), session, corrupt, identity, "package-1.0.0")
                 .is_err()
         );
-        let projection =
-            RegistryProjection::new(root.clone(), session, package, identity, "package-1.0.0")?;
+        let indexed = IndexedRegistryPackage::new(package)?;
+        let projection = indexed.project(root.clone(), session, identity, "package-1.0.0")?;
         assert!(!root.exists());
+        let reference = crate::RegistrySourceRef { session, receipt };
         let provider = ReferenceBlobProvider::retained(session, |_| {
             anyhow::bail!("preparation must not read bytes")
         });
         let other =
             ReferenceBlobProvider::retained(Ticket([4; 32]), |_| anyhow::bail!("wrong lease"));
-        assert!(PreparedTree::from_registry_projection(&projection, &other).is_err());
         assert!(
-            PreparedTree::from_registry_projection(
-                &projection,
-                &ReferenceBlobProvider::new(|_| anyhow::bail!("no lease"))
-            )
-            .is_err()
+            indexed
+                .prepare(&reference, "package-1.0.0", &other)
+                .is_err()
         );
-        let tree = PreparedTree::from_registry_projection(&projection, &provider)?;
+        assert!(
+            indexed
+                .prepare(&reference, "wrong-1.0.0", &provider)
+                .is_err()
+        );
+        let tree = indexed.prepare(&reference, "package-1.0.0", &provider)?;
+        let repeated = indexed.prepare(&reference, "package-1.0.0", &provider)?;
         assert_eq!(tree.id(), receipt.tree);
         assert!(std::ptr::eq(tree.manifest(), projection.manifest()));
-        assert_eq!(tree.referenced_blobs().collect::<Vec<_>>(), vec![blob]);
+        assert!(std::ptr::eq(tree.manifest(), repeated.manifest()));
+        let bytes = sccache_binary_codec::encoding().encode(&indexed)?;
+        let decoded: IndexedRegistryPackage = sccache_binary_codec::encoding().decode(&bytes)?;
+        let namespace_tree = decoded.prepare(&reference, "package-1.0.0", &provider)?;
+        assert_eq!(namespace_tree.id(), tree.id());
+        assert_eq!(namespace_tree.manifest(), tree.manifest());
+        assert_eq!(
+            namespace_tree.referenced_blobs().collect::<Vec<_>>(),
+            vec![blob]
+        );
         assert_eq!(
             tree.retained_sessions(blob).collect::<Vec<_>>(),
             vec![session]

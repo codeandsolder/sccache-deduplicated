@@ -155,10 +155,13 @@ impl NativeTransfer {
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "keep the intermediate transfer state machine and its ownership transitions together"
-    )]
+    fn begin_package_read(&mut self, file: std::fs::File) -> Result<TransferReply> {
+        let size = file.metadata()?.len();
+        ensure!(size > 0, "empty retained package metadata");
+        self.intermediate_read = Some(IntermediateRead::new(file, size, None));
+        Ok(TransferReply::ReadStarted(Some(size)))
+    }
+
     async fn handle_intermediate(
         &mut self,
         request: TransferRequest,
@@ -213,7 +216,6 @@ impl NativeTransfer {
                 path,
                 offline,
             } => {
-                use std::io::Seek;
                 ensure!(
                     self.intermediate_read.is_none(),
                     "intermediate read already active"
@@ -224,40 +226,22 @@ impl NativeTransfer {
                     else {
                         return Ok::<_, anyhow::Error>(None);
                     };
-                    let mut file = tempfile::tempfile()?;
-                    sccache_binary_codec::encoding().encode_into(&mut file, package.as_ref())?;
-                    file.rewind()?;
-                    Ok(Some(file))
+                    Ok(Some(package.open_metadata()?))
                 })
                 .await??;
                 let Some(file) = file else {
                     return Ok(TransferReply::ReadStarted(None));
                 };
-                let size = file.metadata()?.len();
-                if size != 0 {
-                    self.intermediate_read = Some(IntermediateRead::new(file, size, None));
-                }
-                Ok(TransferReply::ReadStarted(Some(size)))
+                self.begin_package_read(file)
             }
             TransferRequest::IntermediatePackageReceipt { session, receipt } => {
-                use std::io::Seek;
                 ensure!(
                     self.intermediate_read.is_none(),
                     "intermediate read already active"
                 );
                 let group = self.client.intermediate(uid, session)?;
                 let package = group.retained_package(receipt)?;
-                let file = tokio::task::spawn_blocking(move || {
-                    let mut file = tempfile::tempfile()?;
-                    sccache_binary_codec::encoding().encode_into(&mut file, package.as_ref())?;
-                    file.rewind()?;
-                    Ok::<_, anyhow::Error>(file)
-                })
-                .await??;
-                let size = file.metadata()?.len();
-                ensure!(size > 0, "empty retained package metadata");
-                self.intermediate_read = Some(IntermediateRead::new(file, size, None));
-                Ok(TransferReply::ReadStarted(Some(size)))
+                self.begin_package_read(package.open_metadata()?)
             }
             TransferRequest::IntermediateChunk => {
                 let reader = self
