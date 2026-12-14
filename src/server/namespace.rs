@@ -166,7 +166,7 @@ impl NativeTransfer {
         }
     }
 
-    fn owns_lease(&self) -> bool {
+    const fn owns_lease(&self) -> bool {
         #[cfg(feature = "dist-server")]
         if self.rust_toolchain.is_some() {
             return true;

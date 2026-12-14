@@ -21,7 +21,7 @@ mod images;
 mod layout;
 mod libraries;
 #[cfg(feature = "dist-server")]
-pub(crate) mod rust;
+pub(in crate::server) mod rust;
 pub use layout::PreparedEnvironment;
 use libraries::Groups;
 pub use libraries::LibraryGroup;
@@ -447,7 +447,7 @@ impl Installations {
             if let Some(mounted) = self.rust.get(generation)? {
                 return Ok(Some(mounted));
             }
-            return self.images.get(generation);
+            self.images.get(generation)
         }
         #[cfg(not(feature = "dist-server"))]
         Ok(None)

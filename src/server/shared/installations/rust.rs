@@ -40,7 +40,7 @@ impl State {
 }
 
 #[derive(Default)]
-pub(crate) struct RustInstallations {
+pub(in crate::server) struct RustInstallations {
     state: Arc<Mutex<State>>,
     // Cold acquisition is serialized separately from warm mount lookup.
     provisioning: Mutex<()>,
@@ -56,7 +56,7 @@ impl Drop for MountDirectory {
     }
 }
 
-pub(crate) struct RustMountLease {
+pub(in crate::server) struct RustMountLease {
     root: PathBuf,
     mounted: Option<Arc<Mounted>>,
     state: Arc<Mutex<State>>,
@@ -199,6 +199,7 @@ impl RustInstallations {
         state
             .mounts
             .insert(tree, (generation, Arc::clone(&mounted)));
+        drop(state);
         Ok(RustMountLease {
             root,
             mounted: Some(mounted),
