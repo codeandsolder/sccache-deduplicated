@@ -1159,6 +1159,16 @@ async fn failed_tree_acquisition_releases_waiters_and_rejects_foreign_leases() -
             .await
             .is_err()
     );
+    let wrong = store.stage(&b"different tree"[..])?;
+    let wrong_tree = sample_tree(wrong.reference())?;
+    let wrong = store.publish_tree_pinned(&wrong_tree, vec![wrong])?;
+    assert!(
+        store
+            .acquire_tree(id, deadline, pending(), || async { Ok(wrong) })
+            .await
+            .is_err()
+    );
+    assert!(store.lookup_tree(id)?.is_none());
     let (started, running) = tokio::sync::oneshot::channel();
     let (release, released) = tokio::sync::oneshot::channel::<()>();
     let leader_store = store.clone();

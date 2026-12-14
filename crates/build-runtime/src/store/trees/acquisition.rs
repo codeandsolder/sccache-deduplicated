@@ -156,17 +156,10 @@ impl NativeStore {
 
     pub(super) fn remember_tree_value(&self, lease: TreeLease) -> Result<TreeLease> {
         let id = lease.id();
-        let lease = self
-            .inner
+        self.inner
             .tree_slots
             .slot(id, TreeSlot::is_live)?
-            .remember(self, id, lease)?;
-        self.inner.lock_pins()?.touch(UsageRoot::Tree(id));
-        Ok(lease)
-    }
-
-    pub(crate) fn remember_shared_tree(&self, lease: TreeLease) -> Result<Arc<TreeLease>> {
-        Ok(Arc::new(self.remember_tree_value(lease)?))
+            .remember(self, id, lease)
     }
 
     /// Acquire an exact blob through the shared per-content tree flight.
@@ -263,9 +256,14 @@ impl NativeStore {
                         return Ok::<_, anyhow::Error>(lease);
                     }
                     let lease = fetch().await?;
+                    ensure!(
+                        lease.id() == id && lease.belongs_to(self) && lease.is_indexed(),
+                        "tree acquisition returned unrelated or unindexed content"
+                    );
                     reused = false;
-                    let store = self.clone();
-                    tokio::task::spawn_blocking(move || store.remember_shared_tree(lease)).await?
+                    // Every complete indexed lease already registered its
+                    // shared state during lookup or durable publication.
+                    Ok(Arc::new(lease))
                 })
                 .await?;
             Ok((Arc::clone(lease), reused))

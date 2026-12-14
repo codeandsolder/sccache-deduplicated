@@ -501,12 +501,10 @@ impl TreeIngress {
             return Err(error);
         }
         let Pending { tree, transfer } = *pending;
-        let published = async {
-            let lease = transfer.publish_async(&self.store, tree).await?;
-            let store = self.store.clone();
-            tokio::task::spawn_blocking(move || store.remember_shared_tree(lease)).await?
-        }
-        .await;
+        let published = transfer
+            .publish_async(&self.store, tree)
+            .await
+            .map(Arc::new);
         let mut state = Self::session(&session)?;
         ensure!(
             matches!(state.phase, Phase::Publishing(_)),

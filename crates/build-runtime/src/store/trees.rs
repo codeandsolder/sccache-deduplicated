@@ -603,7 +603,14 @@ impl NativeStore {
         manifest: Arc<TreeManifest>,
         blobs: Arc<BTreeMap<ContentId, u64>>,
     ) -> Result<TreeLease> {
-        let pin = self.pin_indexed_tree(id, self.inner.lock_pins()?)?;
+        let mut pins = self.inner.lock_pins()?;
+        pins.pin_tree(id)?;
+        pins.touch(UsageRoot::Tree(id));
+        drop(pins);
+        let pin = TreePin {
+            inner: Arc::clone(&self.inner),
+            id,
+        };
         self.remember_tree_value(TreeLease::indexed(pin, manifest, blobs))
     }
 
