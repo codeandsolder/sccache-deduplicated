@@ -279,7 +279,10 @@ fn release_metadata(
         else {
             anyhow::bail!("invalid retained Rust release manifest");
         };
-        return sccache_bounded_io::read(lease.open_decoded(blob.id)?, 64 * 1024 * 1024);
+        return Ok(sccache_bounded_io::read(
+            lease.open_decoded(blob.id)?,
+            64 * 1024 * 1024,
+        )?);
     }
     ensure!(!offline, "Rust release manifest not cached for offline use");
     let bytes = client.rust_release_manifest(path)?;
