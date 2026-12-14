@@ -358,12 +358,9 @@ Real sandbox tests verify cross-version query-graph loading, byte-identical
 warm/cold metadata and rlibs, and a fat-LTO consumer of a normalized archive.
 Stock Clippy also loads the previous query graph and produces identical
 warm/cold current-source diagnostics. Split-link codegen publishes the original compiler-generated tree, including
-the opaque .rlink and all referenced files. Link discovery is indexed by the
-verified producer action and the remaining link declaration; a historical
-coherent tree is retained as a metadata witness for lookup. The previous
-runtime receipt is revalidated against current external dependencies using
-that witness. An exact-result miss executes the current unmodified generated
-tree. No private serialization, filename or compiler revision qualification
+the opaque .rlink and all referenced files. The link action uses the actual declared generated tree and native linker
+inputs. The live linker continuation may append immutable linker operands,
+but never repeats code generation or substitutes a historical working tree. No private serialization, filename or compiler revision qualification
 is involved. Byte-level intermediate reproducibility is not a cache contract.
 Stock Clippy integration, dependency-change workloads and workload
 speedup require further qualification.

@@ -644,7 +644,7 @@ mod tests {
             packages.insert(id, component);
             recipe.layers.push(crate::TreeLayer {
                 tree: id,
-                kind: crate::TreeLayerKind::Immutable,
+
                 source: None,
                 destination: Some(mount.clone()),
             });

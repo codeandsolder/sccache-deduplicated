@@ -166,12 +166,6 @@ fn project_node(
     let mut edges = BTreeMap::new();
     let coordinates = WorkspaceMapping::from_coordinates(repository, action.coordinates())?;
     graph.visit_inputs(id, |input| {
-        if let Some((root, producers)) = graph.opaque_working_set(action, &input)? {
-            let location = InputLocation::Root(root);
-            ensure!(!producers.contains(&id), "self-produced working set");
-            edges.entry(location).or_insert_with(|| producers.clone());
-            return Ok(());
-        }
         let role = classify(action, &coordinates, &input)?;
         let identity = match &role {
             Role::Source { path, kind } => {

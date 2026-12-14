@@ -1,11 +1,11 @@
 //! Portable declarations for late-bound native dependency discovery.
 use super::{
-    BTreeMap, BTreeSet, BlobRef, ContentId, Deserialize, EarlyArtifactReceipt, ExecutionRoot,
-    Result, ResultManifest, Serialize, TreeId, TreeManifest, ensure,
+    BTreeMap, BTreeSet, BlobRef, ContentId, Deserialize, ExecutionRoot, Result, ResultManifest,
+    Serialize, TreeId, TreeManifest, ensure,
 };
 use crate::{
-    Artifact, BuildPath, CommandSpec, OutputKind, OutputSpec, TreeEntry, TreePath,
-    runtime_receipt::{ObservedPath, RuntimeReceipt},
+    Artifact, BuildPath, CommandSpec, OutputKind, OutputSpec,
+    runtime_receipt::ObservedPath,
     spec::{validate_arguments, validate_environment_entry},
 };
 use anyhow::Context;
@@ -241,128 +241,20 @@ impl LinkRequest {
 }
 
 /// Runtime dependency discovery is a distinct cache contract.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RuntimeDependencies {
-    #[default]
-    Static,
-    Observe {
-        max_attempts: u32,
-    },
-    /// A replayed or origin-approved receipt, never an executable policy.
-    Verified {
-        evidence: ContentId,
-    },
-}
-
-impl RuntimeDependencies {
-    pub(crate) fn validate(self) -> Result<()> {
-        if let Self::Observe { max_attempts } = self {
-            ensure!(max_attempts > 0, "zero runtime observation attempts");
-        }
-        Ok(())
-    }
-
-    pub(crate) fn validate_contract(
-        self,
-        semantic_identity: bool,
-        link_continuation: bool,
-        root: &ExecutionRoot,
-    ) -> Result<()> {
-        self.validate()?;
-        ensure!(
-            self != Self::Static
-                || !root
-                    .recipe
-                    .layers
-                    .iter()
-                    .any(|layer| layer.kind.is_runtime()),
-            "static action contains runtime-discovered layers"
-        );
-        if self != Self::Static {
-            ensure!(
-                !(semantic_identity && link_continuation),
-                "runtime discovery requires exact live-link identity"
-            );
-            ensure!(
-                !matches!(self, Self::Verified { .. }) || !link_continuation,
-                "verified runtime lookup cannot contain an executable relay"
-            );
-        }
-        Ok(())
-    }
-
-    pub(crate) const fn requires_discovery(self, late_link: bool) -> bool {
-        late_link || self.observes()
-    }
-
-    pub(crate) fn resolved(self, late_link: bool, evidence: Option<ContentId>) -> Result<Self> {
-        ensure!(
-            self.requires_discovery(late_link),
-            "not a dependency discovery action"
-        );
-        ensure!(
-            self.observes() == evidence.is_some(),
-            "missing or unexpected runtime approval"
-        );
-        Ok(evidence.map_or(Self::Static, |evidence| Self::Verified { evidence }))
-    }
-
-    #[must_use = "observed actions require the discovery lifecycle"]
-    pub const fn observes(self) -> bool {
-        matches!(self, Self::Observe { .. })
-    }
-}
-
-/// Separate request limits for each execution attempt.
+/// Maximum number of linker invocations in a single compiler execution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DependencyLimits {
-    pub links_per_attempt: u32,
-    pub runtime_attempts: u32,
-    pub early_per_attempt: u32,
+    pub max_requests: u32,
 }
 
 impl DependencyLimits {
-    /// Derive the request budget from the immutable execution declaration.
-    ///
-    /// # Errors
-    /// Invalid or overflowing request limits.
-    pub fn new(
-        link: Option<&LinkContinuation>,
-        runtime: RuntimeDependencies,
-        early_outputs: usize,
-    ) -> Result<Self> {
-        runtime.validate()?;
-        let limits = Self {
-            early_per_attempt: if runtime.observes() {
-                u32::try_from(early_outputs)?
-            } else {
-                0
+    #[must_use = "the linker continuation must respect the declared request limit"]
+    pub const fn new(link: Option<&LinkContinuation>) -> Self {
+        Self {
+            max_requests: match link {
+                Some(link) => link.max_requests,
+                None => 0,
             },
-            links_per_attempt: link.map_or(0, |link| link.max_requests),
-            runtime_attempts: match runtime {
-                RuntimeDependencies::Observe { max_attempts } => max_attempts,
-                _ => 0,
-            },
-        };
-        limits.max_initial_requests()?;
-        Ok(limits)
-    }
-
-    /// Maximum number of invocations and attempt-ending requests.
-    /// Response-file rounds consume the independent aggregate metadata budget.
-    ///
-    /// # Errors
-    /// Overflow in the declared limits.
-    fn max_initial_requests(self) -> Result<u32> {
-        if self.runtime_attempts == 0 {
-            Ok(self.links_per_attempt)
-        } else {
-            self.links_per_attempt
-                .checked_add(self.early_per_attempt)
-                .and_then(|per_attempt| per_attempt.checked_add(1))
-                .and_then(|per_attempt| per_attempt.checked_mul(self.runtime_attempts))
-                .and_then(|requests| requests.checked_add(1))
-                .ok_or_else(|| anyhow::anyhow!("dependency request budget overflow"))
         }
     }
 }
@@ -373,9 +265,7 @@ impl DependencyLimits {
 #[cfg(all(unix, feature = "store"))]
 #[derive(Clone, Copy, Default)]
 pub struct DependencySequence {
-    attempts: u32,
     links: u32,
-    early: u32,
     pub(crate) active_link: Option<ContentId>,
 }
 
@@ -384,27 +274,16 @@ impl DependencySequence {
     pub(crate) fn advance(
         mut self,
         limits: DependencyLimits,
-        index: usize,
         request: &DependencyRequest,
     ) -> Result<Self> {
-        ensure!(
-            limits.runtime_attempts == 0 || self.attempts < limits.runtime_attempts,
-            "runtime observation attempt limit exceeded"
-        );
         match request {
-            DependencyRequest::Preflight => {
-                ensure!(
-                    limits.runtime_attempts != 0 && index == 0,
-                    "runtime preflight must precede all observed requests"
-                );
-            }
             DependencyRequest::Link(request) => {
                 ensure!(
                     request.snapshots.is_empty(),
                     "initial linker invocation contains unrequested snapshots"
                 );
                 ensure!(
-                    self.links < limits.links_per_attempt,
+                    self.links < limits.max_requests,
                     "linker request limit exceeded"
                 );
                 self.active_link = Some(request.invocation_id()?);
@@ -416,92 +295,34 @@ impl DependencySequence {
                     "response outside active linker invocation"
                 );
             }
-            DependencyRequest::EarlyArtifact(_) => {
-                ensure!(
-                    self.early < limits.early_per_attempt,
-                    "unexpected early artifact observation"
-                );
-                self.early += 1;
-            }
-            DependencyRequest::Runtime(_) => {
-                self.active_link = None;
-                ensure!(
-                    self.attempts < limits.runtime_attempts,
-                    "unexpected runtime receipt"
-                );
-                self.attempts += 1;
-                self.links = 0;
-                self.early = 0;
-            }
-            DependencyRequest::Replay(_) | DependencyRequest::ReplayWorking(_) => {
-                anyhow::bail!("origin replay is not a worker request")
-            }
         }
         Ok(self)
     }
 }
 
-/// Runtime evidence for one exact immutable metadata artifact.
-///
-/// Approval is independent of final publication authorization and cannot
-/// change the executing attempt's namespace.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EarlyArtifactProof {
-    pub artifact: EarlyArtifactReceipt,
-    pub receipt: RuntimeReceipt,
-}
-
-impl EarlyArtifactProof {
-    fn validate(&self) -> Result<()> {
-        ensure!(
-            !self.artifact.name.is_empty()
-                && !self.artifact.name.contains('\0')
-                && self.artifact.mode <= 0o777,
-            "invalid early artifact declaration"
-        );
-        self.receipt.validate()
-    }
-}
-
-/// One observed dependency demand from the assigned worker.
+/// The only late inputs are requested by the linker in the running compilation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DependencyRequest {
-    /// Establish known bootstrap inputs before starting the compiler.
-    Preflight,
     Link(Box<LinkRequest>),
     LinkResponse(Box<LinkResponse>),
-    Runtime(Box<RuntimeReceipt>),
-    EarlyArtifact(Box<EarlyArtifactProof>),
-    /// Cache lookup only; never accepted from an executing worker.
-    Replay(Box<RuntimeReplay>),
-    ReplayWorking(Box<WorkingRuntimeReplay>),
 }
 
 impl DependencyRequest {
-    /// Return the identity of the active linker invocation, if any.
-    ///
     /// # Errors
-    /// The invocation cannot be serialized.
-    pub fn link_invocation(&self) -> Result<Option<ContentId>> {
+    /// Invalid invocation identity.
+    pub fn link_invocation(&self) -> Result<ContentId> {
         match self {
-            Self::Link(request) => Ok(Some(request.invocation_id()?)),
-            Self::LinkResponse(response) => Ok(Some(response.invocation)),
-            _ => Ok(None),
+            Self::Link(request) => request.invocation_id(),
+            Self::LinkResponse(response) => Ok(response.invocation),
         }
     }
 
     /// # Errors
-    /// Malformed linker request or runtime observation.
+    /// Invalid invocation or response snapshot.
     pub fn validate(&self) -> Result<()> {
         match self {
-            Self::Preflight => Ok(()),
             Self::Link(request) => request.validate(),
             Self::LinkResponse(response) => response.validate(),
-            Self::Runtime(receipt) => receipt.validate(),
-            Self::EarlyArtifact(prefix) => prefix.validate(),
-            Self::Replay(_) | Self::ReplayWorking(_) => {
-                anyhow::bail!("origin replay is not a worker request")
-            }
         }
     }
 }
@@ -513,26 +334,11 @@ pub struct DependencyDemand {
     pub request: DependencyRequest,
 }
 
-/// The origin either resolves a linker invocation, requests a fresh execution
-/// with an expanded root, or approves the completed runtime receipt.
+/// Resolve the linker or request additional operands from the live namespace.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DependencyDecision {
-    /// Preflight only. The restored caller closure may be used for a cold
-    /// attempt too, but this decision never approves any compiler output.
-    Preflight,
     Link(Box<CommandSpec>),
-    /// Request independent operands selected by the real linker dialect.
     LinkSnapshot(BTreeSet<LinkProbe>),
-    /// An independent prefix approval, never final action approval.
-    EarlyArtifact {
-        approved: bool,
-    },
-    Retry,
-    Verified {
-        evidence: ContentId,
-        /// Only the inputs consumed by the approved attempt are needed for replay.
-        seed: Box<RuntimeSeed>,
-    },
 }
 
 /// The complete additional file contract approved by the origin for the
@@ -613,47 +419,21 @@ impl DependencyResolution {
         }
     }
 
-    fn preserves_immutable_inputs(&self, previous: &ExecutionRoot) -> bool {
-        self.root
-            .recipe
-            .layers
-            .iter()
-            .filter(|layer| !layer.kind.is_runtime())
-            .eq(previous
-                .recipe
-                .layers
-                .iter()
-                .filter(|layer| !layer.kind.is_runtime()))
-    }
-
     fn validate_link_extension(
         &self,
         previous: &ExecutionRoot,
         previous_outputs: &LinkOutputs,
-        observes: bool,
     ) -> Result<()> {
-        if observes {
-            // Observed execution restarts whenever its approved root changes.
-            // A linker may therefore refine speculative caller inputs before
-            // the next attempt, but cannot rewrite any immutable layer.
+        ensure!(
+            self.root.recipe.layers.starts_with(&previous.recipe.layers)
+                && self.root.recipe.hardlinks == previous.recipe.hardlinks,
+            "live linker cannot replace admitted layers or inode equivalences"
+        );
+        for layer in &self.root.recipe.layers[previous.recipe.layers.len()..] {
             ensure!(
-                self.preserves_immutable_inputs(previous),
-                "observed linker replaces a non-runtime input"
+                layer.source.is_none() && layer.destination.is_none(),
+                "late linker input is not an immutable root extension"
             );
-        } else {
-            ensure!(
-                self.root.recipe.layers.starts_with(&previous.recipe.layers)
-                    && self.root.recipe.hardlinks == previous.recipe.hardlinks,
-                "live linker cannot replace admitted layers or inode equivalences"
-            );
-            for layer in &self.root.recipe.layers[previous.recipe.layers.len()..] {
-                ensure!(
-                    !layer.kind.is_membership()
-                        && layer.source.is_none()
-                        && layer.destination.is_none(),
-                    "late linker input is not a root extension"
-                );
-            }
         }
         ensure!(
             previous_outputs.iter().all(|(name, old)| {
@@ -666,7 +446,7 @@ impl DependencyResolution {
         Ok(())
     }
 
-    /// Validate a live extension or a whole-attempt runtime refinement.
+    /// Validate a live linker extension without changing admitted inputs.
     ///
     /// # Errors
     /// Changed previous recipe, unsupported placement, mismatched decision,
@@ -675,29 +455,16 @@ impl DependencyResolution {
         &self,
         demand: &DependencyDemand,
         previous: &ExecutionRoot,
-        attempt_root: TreeId,
         previous_outputs: &LinkOutputs,
-        attempt_outputs: &LinkOutputs,
-        observes: bool,
     ) -> Result<()> {
         self.root.recipe.validate()?;
         validate_link_outputs(&self.outputs)?;
         let same_outputs = &self.outputs == previous_outputs;
-        let stable_attempt = &self.outputs == attempt_outputs;
         ensure!(
             self.root.recipe.directories == previous.recipe.directories,
             "dependency root changes directory metadata"
         );
         match (&demand.request, &self.decision) {
-            (DependencyRequest::Preflight, DependencyDecision::Preflight) => {
-                ensure!(
-                    demand.sequence == 0
-                        && previous.id == attempt_root
-                        && self.preserves_immutable_inputs(previous)
-                        && same_outputs,
-                    "invalid runtime preflight resolution"
-                );
-            }
             (
                 DependencyRequest::Link(_) | DependencyRequest::LinkResponse(_),
                 DependencyDecision::LinkSnapshot(probes),
@@ -715,47 +482,15 @@ impl DependencyResolution {
                 DependencyRequest::Link(_) | DependencyRequest::LinkResponse(_),
                 DependencyDecision::Link(command),
             ) => {
-                self.validate_link_extension(previous, previous_outputs, observes)?;
+                self.validate_link_extension(previous, previous_outputs)?;
                 command.validate()?;
                 ensure!(
                     command.stdin.is_none()
-                        && Some(invocation_id(&command.cwd, &command.arguments)?)
+                        && invocation_id(&command.cwd, &command.arguments)?
                             == demand.request.link_invocation()?,
                     "resolved linker differs from observed invocation"
                 );
             }
-            (
-                DependencyRequest::EarlyArtifact(_),
-                DependencyDecision::EarlyArtifact { approved },
-            ) => {
-                ensure!(
-                    &self.root == previous
-                        && same_outputs
-                        && (!approved || (previous.id == attempt_root && stable_attempt)),
-                    "early approval requires an unchanged attempt namespace"
-                );
-            }
-            (DependencyRequest::Runtime(_), DependencyDecision::Retry) => {
-                ensure!(
-                    self.preserves_immutable_inputs(previous),
-                    "runtime retry replaces a non-runtime input"
-                );
-                ensure!(
-                    self.root.id != attempt_root || !stable_attempt,
-                    "runtime retry must change the attempt contract"
-                );
-            }
-            (DependencyRequest::Runtime(_), DependencyDecision::Verified { seed, .. }) => {
-                seed.validate()?;
-                ensure!(
-                    &self.root == previous
-                        && self.root.id == attempt_root
-                        && same_outputs
-                        && stable_attempt,
-                    "runtime approval requires one unchanged immutable attempt root"
-                );
-            }
-            _ => anyhow::bail!("dependency decision does not match the observed request"),
         }
         Ok(())
     }
@@ -766,179 +501,8 @@ impl DependencyResolution {
 /// up the complete action identity.
 pub const DEPENDENCY_DISCOVERY_OUTPUT: &str = "dependency-discovery";
 
-/// The retained runtime input coordinates from the approved execution.
-///
-/// Paths, not content digests or caller inode numbers, are replayed against
-/// the current origin. Directory topology is retained explicitly.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RuntimeSeed {
-    pub directories: BTreeSet<TreePath>,
-    pub content: BTreeSet<TreePath>,
-    pub membership: BTreeSet<TreePath>,
-    /// Paths of the final attempt actually supplied in a qualified archive
-    /// representation. Re-derive their bytes from current caller inputs;
-    /// exact entries are not silently upgraded during receipt replay.
-    pub archive_projections: BTreeSet<TreePath>,
-}
-
-impl RuntimeSeed {
-    /// Select the replay coordinates from an already reconciled attempt.
-    /// The admitted execution root is not modified: unconsumed speculative
-    /// inputs have no bearing on the completed result.
-    ///
-    /// # Errors
-    /// A runtime layer is missing or the selected coordinates conflict.
-    pub fn selected<'a>(
-        root: &ExecutionRoot,
-        mut manifest: impl FnMut(TreeId) -> Result<&'a TreeManifest>,
-        content: &BTreeSet<TreePath>,
-        topology: &BTreeSet<TreePath>,
-    ) -> Result<Self> {
-        let mut seed = Self::default();
-        for layer in &root.recipe.layers {
-            if !layer.kind.is_runtime() {
-                continue;
-            }
-            for (path, entry) in &manifest(layer.tree)?.entries {
-                let read = content.contains(path) || layer.kind.is_link_source();
-                if !read && !topology.contains(path) {
-                    continue;
-                }
-                if matches!(entry, TreeEntry::Directory(_)) {
-                    seed.directories.insert(path.clone());
-                } else if matches!(entry, TreeEntry::File { .. })
-                    && (layer.kind.is_membership() || !read)
-                {
-                    seed.membership.insert(path.clone());
-                } else {
-                    seed.content.insert(path.clone());
-                    if layer.kind == crate::TreeLayerKind::RuntimeLinkProjection {
-                        seed.archive_projections.insert(path.clone());
-                    }
-                }
-                for parent in path.ancestors() {
-                    seed.directories.insert(TreePath::new(parent.to_vec())?);
-                }
-            }
-        }
-        seed.membership.retain(|path| !seed.content.contains(path));
-        seed.validate()?;
-        Ok(seed)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn from_root<'a>(
-        root: &ExecutionRoot,
-        mut manifest: impl FnMut(TreeId) -> Result<&'a TreeManifest>,
-    ) -> Result<Self> {
-        let mut all = BTreeSet::new();
-        for layer in &root.recipe.layers {
-            if layer.kind.is_runtime() {
-                all.extend(manifest(layer.tree)?.entries.keys().cloned());
-            }
-        }
-        Self::selected(root, manifest, &all, &all)
-    }
-
-    fn validate(&self) -> Result<()> {
-        ensure!(
-            self.content.is_disjoint(&self.membership)
-                && self.directories.is_disjoint(&self.content)
-                && self.directories.is_disjoint(&self.membership)
-                && self.archive_projections.is_subset(&self.content),
-            "overlapping or unbound runtime seed entries"
-        );
-        Ok(())
-    }
-}
-
-/// The producer action and all placement roots identify one opaque working set.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkingProducer {
-    pub action: crate::ActionKey,
-    pub roots: BTreeSet<TreePath>,
-}
-
-impl WorkingProducer {
-    /// Return the exact immutable layers making up this producer's result.
-    /// # Errors
-    /// Missing, duplicate or invalid working layer.
-    pub fn layers<'a>(&self, root: &'a ExecutionRoot) -> Result<Vec<&'a crate::TreeLayer>> {
-        ensure!(!self.roots.is_empty(), "empty working producer");
-        self.roots
-            .iter()
-            .map(|path| {
-                path.validate()?;
-                let mut matching = root
-                    .recipe
-                    .layers
-                    .iter()
-                    .filter(|layer| layer.destination.as_ref() == Some(path));
-                let layer = matching.next().context("missing producer layer")?;
-                ensure!(
-                    matching.next().is_none()
-                        && layer.source.is_none()
-                        && layer.kind == crate::TreeLayerKind::Immutable,
-                    "invalid producer layer"
-                );
-                Ok(layer)
-            })
-            .collect()
-    }
-}
-
-/// A historical coherent tree is a metadata witness for cache lookup, never
-/// an alternative set of execution inputs. External observations are replayed
-/// against this witness exactly as they were captured.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkingRuntimeReplay {
-    pub producer: WorkingProducer,
-    pub trees: BTreeMap<TreePath, TreeManifest>,
-    pub runtime: RuntimeReplay,
-}
-
-impl WorkingRuntimeReplay {
-    fn validate(&self) -> Result<()> {
-        ensure!(
-            !self.trees.is_empty() && self.trees.keys().eq(self.producer.roots.iter()),
-            "incomplete working producer witness"
-        );
-        for (path, tree) in &self.trees {
-            path.validate()?;
-            tree.validate()?;
-        }
-        self.runtime.validate()
-    }
-}
-
-/// Only the approved attempt is used for runtime replay.
-///
-/// Only the linker invocations in that attempt establish preflight
-/// dependencies and coordinate mappings. Earlier attempts are discarded.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RuntimeReplay {
-    pub links: Vec<LinkRequest>,
-    pub seed: RuntimeSeed,
-    pub receipt: RuntimeReceipt,
-}
-
-impl RuntimeReplay {
-    fn validate(&self) -> Result<()> {
-        self.seed.validate()?;
-        self.receipt.validate()?;
-        for link in &self.links {
-            link.validate()?;
-        }
-        Ok(())
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DependencyDiscovery {
-    Link(Vec<LinkRequest>),
-    Runtime(Box<RuntimeReplay>),
-    WorkingRuntime(Box<WorkingRuntimeReplay>),
-}
+pub struct DependencyDiscovery(pub Vec<LinkRequest>);
 
 impl DependencyDiscovery {
     /// Distinct verified receipts under one provisional action must own
@@ -950,7 +514,7 @@ impl DependencyDiscovery {
         result: crate::ResultId,
     ) -> crate::ActionFingerprint {
         crate::ActionFingerprint {
-            schema: "native-dependency-discovery-receipt-v1".into(),
+            schema: "native-dependency-discovery-receipt-v2".into(),
             components: BTreeMap::from([
                 ("action".into(), ContentId(provisional.0)),
                 ("receipt".into(), ContentId(result.0)),
@@ -959,101 +523,27 @@ impl DependencyDiscovery {
     }
 
     /// Build the same discovery artifact at worker and scheduler from the
-    /// authenticated final root and actual requests.
+    /// authenticated linker requests.
     /// # Errors
-    /// Missing manifest, invalid request or absent final observation.
-    pub fn from_execution<'a>(
-        requests: impl IntoIterator<Item = DependencyRequest>,
-        root: &ExecutionRoot,
-        working: Option<&WorkingProducer>,
-        seed: Option<RuntimeSeed>,
-        mut manifest: impl FnMut(TreeId) -> Result<&'a TreeManifest>,
-    ) -> Result<Self> {
-        let mut links = Vec::new();
-        let mut receipt = None;
-        let mut preflight = false;
+    /// Invalid request or response without an invocation.
+    pub fn from_execution(requests: impl IntoIterator<Item = DependencyRequest>) -> Result<Self> {
+        let mut links = Vec::<LinkRequest>::new();
         for request in requests {
             match request {
-                DependencyRequest::Preflight => {
-                    ensure!(!preflight, "multiple runtime preflights");
-                    preflight = true;
-                }
-                DependencyRequest::Link(link) => {
-                    if receipt.take().is_some() {
-                        links.clear();
-                    }
-                    links.push(*link);
-                }
-                DependencyRequest::LinkResponse(response) => {
-                    ensure!(
-                        receipt.is_none(),
-                        "response after completed runtime observation"
-                    );
-                    links
-                        .last_mut()
-                        .context("response without linker invocation")?
-                        .append_response(*response)?;
-                }
-                DependencyRequest::EarlyArtifact(_) => {}
-                DependencyRequest::Runtime(observation) => {
-                    if receipt.replace(observation).is_some() {
-                        links.clear();
-                    }
-                }
-                DependencyRequest::Replay(_) | DependencyRequest::ReplayWorking(_) => {
-                    anyhow::bail!("origin replay is not an execution receipt")
-                }
+                DependencyRequest::Link(link) => links.push(*link),
+                DependencyRequest::LinkResponse(response) => links
+                    .last_mut()
+                    .context("response without linker invocation")?
+                    .append_response(*response)?,
             }
         }
-        let discovery = if let Some(receipt) = receipt {
-            let runtime = RuntimeReplay {
-                links,
-                seed: seed.context("missing approved runtime replay seed")?,
-                receipt: *receipt,
-            };
-            if let Some(producer) = working {
-                let trees = producer
-                    .layers(root)?
-                    .into_iter()
-                    .map(|layer| {
-                        let tree = manifest(layer.tree)?;
-                        ensure!(
-                            tree.id()? == layer.tree,
-                            "working witness identity mismatch"
-                        );
-                        Ok((
-                            layer
-                                .destination
-                                .clone()
-                                .context("missing working destination")?,
-                            tree.clone(),
-                        ))
-                    })
-                    .collect::<Result<_>>()?;
-                Self::WorkingRuntime(Box::new(WorkingRuntimeReplay {
-                    producer: producer.clone(),
-                    trees,
-                    runtime,
-                }))
-            } else {
-                Self::Runtime(Box::new(runtime))
-            }
-        } else {
-            Self::Link(links)
-        };
+        let discovery = Self(links);
         discovery.validate()?;
         Ok(discovery)
     }
 
     fn validate(&self) -> Result<()> {
-        let links = match self {
-            // A compiler error before the linker (or a crate with no
-            // actual external link) has a legitimate empty continuation.
-            Self::Link(links) => links,
-            Self::Runtime(replay) => return replay.validate(),
-            Self::WorkingRuntime(replay) => return replay.validate(),
-        };
-        for link in links {
+        for link in &self.0 {
             link.validate()?;
         }
         Ok(())
@@ -1068,26 +558,9 @@ impl DependencyDiscovery {
 
     /// # Errors
     /// Malformed, empty or oversized discovery.
-    pub fn decode(bytes: &[u8], runtime: RuntimeDependencies, has_link: bool) -> Result<Self> {
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
         let discovery: Self = sccache_binary_codec::decode(bytes, u64::try_from(bytes.len())?)?;
         discovery.validate()?;
-        // Historical receipts describe completed work, not a new execution.
-        // The metadata byte limit bounds decoding; the request/attempt budget
-        // is enforced only on actual worker continuation requests.
-        match &discovery {
-            Self::Link(_) => ensure!(
-                runtime == RuntimeDependencies::Static && has_link,
-                "unexpected linker discovery"
-            ),
-            Self::Runtime(replay) => ensure!(
-                runtime.observes() && (has_link || replay.links.is_empty()),
-                "unexpected runtime discovery"
-            ),
-            Self::WorkingRuntime(replay) => ensure!(
-                runtime.observes() && (has_link || replay.runtime.links.is_empty()),
-                "unexpected working runtime discovery"
-            ),
-        }
         Ok(discovery)
     }
 

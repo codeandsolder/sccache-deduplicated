@@ -21,7 +21,7 @@ use crate::{
         DescriptorDigestProvider, ExecutionSpec, InvocationDigests, MAX_DESCRIPTOR_BATCH,
         MappedTree, OutputKind, OutputSpec, PreparedComposition, PreparedTree,
         ReferenceBlobProvider, ResultManifest, SourceDigestCache, TreeEntry, TreeLayer,
-        TreeLayerKind, TreeManifest, TreePath, TreeRecipe,
+        TreeManifest, TreePath, TreeRecipe,
         intermediate_fs::{IntermediateReference, intermediate_reference},
         wire::Ticket,
     },
@@ -251,7 +251,6 @@ impl NativePreparation {
             tree: tree.id(),
             source: Some(TreePath::new(stem.as_bytes().to_vec())?),
             destination: Some(destination),
-            kind: TreeLayerKind::Immutable,
         };
         Ok(Some((tree, layer)))
     }
@@ -1212,13 +1211,12 @@ impl NativeCompilerClient {
                         request.append_response((**response).clone())?;
                         (request, scope)
                     }
-                    _ => anyhow::bail!("only a live linker can request additional inputs"),
                 };
                 let decision =
                     current.resolve_live_link_round(&native, request.0, request.1, &mut pending)?;
                 if matches!(decision, DependencyDecision::Link(_)) {
                     let mut completed = current.clone();
-                    completed.spec.resolve_dependencies(None)?;
+                    completed.spec.resolve_dependencies()?;
                     *resolved
                         .lock()
                         .map_err(|_| anyhow::anyhow!("resolved linker plan poisoned"))? =
@@ -1347,7 +1345,7 @@ impl NativeCompilerClient {
         let key = if resolved.is_none()
             && let Some(mut initial) = initial_link_spec
         {
-            initial.resolve_dependencies(None)?;
+            initial.resolve_dependencies()?;
             initial.action_request()?.action_fingerprint()?.key()?
         } else {
             verified_action_key(key, resolved.as_ref())?
@@ -2501,7 +2499,6 @@ impl CompilerPlan {
             let tree = tree.select_paths(selected)?;
             root = root.append(
                 TreeLayer {
-                    kind: TreeLayerKind::Immutable,
                     tree: tree.id(),
                     source: None,
                     destination: None,
@@ -2609,13 +2606,11 @@ impl CompilerPlan {
         let spec = ExecutionSpec {
             unkeyed_environment,
             late_link: None,
-            runtime_dependencies: crate::build_runtime::wire::RuntimeDependencies::Static,
             rust_argument_offset,
             incremental_toolchain: rust_argument_offset.map(|_| toolchain.incremental_identity),
             early_outputs: std::collections::BTreeSet::new(),
             compiler_result,
             working_inputs: BTreeSet::new(),
-            working_producer: None,
             scratch,
             platform: identity.0,
             root,
@@ -2979,7 +2974,6 @@ impl NativeLink {
             let destination =
                 TreePath::new(logical.strip_prefix("/")?.as_os_str().as_bytes().to_vec())?;
             recipe.layers.push(TreeLayer {
-                kind: crate::build_runtime::TreeLayerKind::Immutable,
                 tree: prepared.id(),
                 source: None,
                 destination: Some(destination.clone()),
@@ -2992,8 +2986,6 @@ impl NativeLink {
         // Linking uses the exact action contract, including all link arguments,
         // external dependencies, and generated codegen content.
         plan.spec.compiler_result = None;
-        plan.spec.working_producer = None;
-        plan.spec.runtime_dependencies = crate::build_runtime::wire::RuntimeDependencies::Static;
         plan.spec.command.arguments = self
             .workspace
             .link_arguments(&artifact)
@@ -3785,7 +3777,6 @@ mod tests {
                     decision =
                         next.resolve_live_link_round(native, request, scope, &mut pending)?;
                 }
-                _ => anyhow::bail!("unexpected fixture linker decision"),
             }
         };
         execution.declare_outputs(&next.live_companions, checkpoint)?;
@@ -3838,7 +3829,7 @@ mod tests {
             },
         )?;
         assert_eq!(launches, 1);
-        plan.spec.resolve_dependencies(None)?;
+        plan.spec.resolve_dependencies()?;
         Ok(captured)
     }
 
@@ -4155,11 +4146,11 @@ mod tests {
                 String::from_utf8_lossy(&stderr)
             );
         }
-        let (root, members) = link_plan
+        let root = link_plan
             .spec
             .root
             .recipe
-            .compose_prepared_membership(&link_plan.inputs)?;
+            .compose_prepared(&link_plan.inputs)?;
         {
             let source_path = TreePath::new(
                 cwd.join(name)
@@ -4169,7 +4160,7 @@ mod tests {
                     .to_vec(),
             )?;
             assert!(plan.codegen_only.contains(&source_path));
-            assert!(!root.entries.contains_key(&source_path) || members.contains(&source_path));
+            assert!(!root.entries.contains_key(&source_path));
         }
         publish_fixture_trees(&link_plan, &linked)?;
         NativeLink::join_companions(NativeLink::stage_companions(&link_plan))?;
