@@ -364,10 +364,8 @@ impl ActionRequest {
             return Ok(());
         }
         ensure!(
-            self.late_link.is_some()
-                && self.runtime_dependencies.observes()
-                && self.result_fingerprint.is_none(),
-            "dynamic linker outputs require observed exact execution"
+            self.late_link.is_some() && self.result_fingerprint.is_none(),
+            "dynamic linker outputs require exact linker execution"
         );
         dependency::validate_link_outputs(next)?;
         for (name, output) in previous {

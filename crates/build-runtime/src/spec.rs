@@ -1022,8 +1022,6 @@ mod tests {
             relay_arguments: vec![b"relay".to_vec()],
             max_requests: 4,
         });
-        initial.runtime_dependencies =
-            crate::wire::RuntimeDependencies::Observe { max_attempts: 4 };
         let path = BuildPath::new(b"/reports/program.map".to_vec())?;
         let name = crate::wire::link_output_name(&path);
         let mut companions = BTreeMap::from([(

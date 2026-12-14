@@ -1448,6 +1448,7 @@ impl NativeCompilerClient {
         let resolved = Arc::new(std::sync::Mutex::new(None));
         let dependency_resolver = self.dependency_resolver(&plan, observed, &resolved);
         let key = record_native_command(&plan)?;
+        let initial_link_spec = plan.spec.late_link.is_some().then(|| plan.spec.clone());
         let provenance_directory = self.provenance_directory.clone();
         let provenance_limit = self.policy.max_metadata_bytes;
         let provenance_plan = provenance_directory.as_ref().map(|_| plan.clone());
@@ -1477,7 +1478,14 @@ impl NativeCompilerClient {
             .lock()
             .map_err(|_| anyhow::anyhow!("resolved link plan poisoned"))?
             .take();
-        let key = verified_action_key(key, resolved.as_ref())?;
+        let key = if resolved.is_none()
+            && let Some(mut initial) = initial_link_spec
+        {
+            initial.resolve_dependencies(None)?;
+            initial.action_request()?.action_fingerprint()?.key()?
+        } else {
+            verified_action_key(key, resolved.as_ref())?
+        };
         if split_link && result.output.status.success() {
             // Live discovery can add or withdraw companions. Rejoin only
             // those in the final approved delivery contract, including hits.
@@ -6484,57 +6492,20 @@ mod tests {
         Ok(())
     }
 
-    /// Recheck multiple real observation prefixes, then the complete receipt,
-    /// against a prepared closure. Prefix approval is not result approval.
-    fn verify_observed_prefixes(
-        mut plan: CompilerPlan,
-        verified: &CompilerPlan,
-        replay: &crate::build_runtime::wire::RuntimeReplay,
-    ) -> Result<()> {
-        use crate::build_runtime::wire::DependencyDecision;
-        let _ = env_logger::builder().is_test(true).try_init();
-        runtime_dependencies::restore_seed(&mut plan, None, &replay.seed)?;
-        let root = plan.spec.root.clone();
-        let receipt = replay.receipt.clone();
-        let len = receipt.observations.len();
-        for end in [len / 3, 2 * len / 3, len] {
-            let mut prefix = receipt.clone();
-            prefix.observations.truncate(end);
-            prefix.validate()?;
-            assert!(matches!(
-                runtime_dependencies::resolve_early(&mut plan, root.id, &prefix),
-                DependencyDecision::EarlyArtifact { approved: true }
-            ));
-            assert_eq!(plan.spec.root, root);
-        }
-        let DependencyDecision::Verified { evidence, .. } =
-            runtime_dependencies::resolve(&mut plan, None, &receipt)?
-        else {
-            anyhow::bail!("complete receipt could not be verified after prefixes");
-        };
-        assert_eq!(plan.spec.root, root);
-        plan.spec.resolve_dependencies(Some(evidence))?;
-        assert_eq!(
-            plan.spec.action_request()?.action_fingerprint()?,
-            verified.spec.action_request()?.action_fingerprint()?
-        );
-        Ok(())
-    }
-
     #[test]
     #[ignore = "requires GCC, ldd and Linux Bubblewrap"]
-    fn native_substituted_assembler_observation_replays_and_invalidates() -> Result<()> {
-        use crate::build_runtime::wire::DependencyDecision;
+    fn native_substituted_assembler_declares_inputs_and_invalidates() -> Result<()> {
         let fixture = CompilerPlanFixture::new()?;
         let temp = tempfile::tempdir_in(fixture.root.path())?;
         let cwd = temp.path().canonicalize()?;
-        let source = r#"
+        std::fs::write(
+            cwd.join("input.c"),
+            r#"
 void payload(void) {
     asm volatile (".pushsection .rodata\n.incbin \"blob%c0.bin\"\n.popsection" : : "i"(7));
 }
-"#;
-        std::fs::write(cwd.join("input.c"), source)?;
-        std::fs::write(cwd.join("blob7.bin"), b"original-asm-payload")?;
+"#,
+        )?;
         let args = ["-c", "input.c", "-o", "input.o"].map(OsString::from);
         let environment = vec![("PATH".into(), "/usr/bin:/bin".into())];
         let prepare = || -> Result<CompilerPlan> {
@@ -6547,192 +6518,44 @@ void payload(void) {
                 &environment,
                 &fixture.config,
             )?;
-            let (mut plan, _) =
+            let (plan, _) =
                 plan_fixture_compilation(hash, &cwd, &fixture.config, false, &fixture.digests)?;
-            // A compiler may use its source directory as writable scratch.
-            // That must not hide an undeclared caller input in that directory.
-            plan.spec.scratch.insert(plan.spec.command.cwd.clone());
-            plan.spec.validate()?;
             Ok(plan)
         };
-        let initial = prepare()?;
-        assert!(initial.spec.runtime_dependencies.observes());
-        let policy = ExecutionPolicy {
-            platform: initial.spec.platform,
-            bubblewrap: "/usr/bin/bwrap".into(),
-            scratch: fixture.root.path().to_owned(),
-            timeout: Duration::from_secs(60),
-            max_result_bytes: 64 * 1024 * 1024,
-            compiler_cgroup: None,
-        };
-        let (captured, verified, receipts, discovery) =
-            execute_observed_fixture_with_discovery(&initial, &fixture.store, &policy)?;
-        assert!(
-            receipts.len() >= 2,
-            "substituted file should require a runtime extension"
-        );
-        let output = captured
-            .successful_result()
-            .context("assembler fixture failed")?;
-        let mut object = Vec::new();
-        let Artifact::File { blob, .. } =
-            output.outputs.values().next().context("missing output")?
-        else {
-            anyhow::bail!("expected object file");
-        };
-        captured.open_blob(blob.id)?.read_to_end(&mut object)?;
-        assert!(
-            object
-                .windows(b"original-asm-payload".len())
-                .any(|bytes| bytes == b"original-asm-payload")
-        );
-        let record = cold_fixture_runtime_replay(discovery)?;
-        verify_observed_prefixes(prepare()?, &verified, &record)?;
-        let replay = |mut current: CompilerPlan| -> Result<CompilerPlan> {
-            let DependencyDecision::Verified { evidence, .. } =
-                current.replay_runtime(None, &record)?
-            else {
-                anyhow::bail!("final assembler receipt could not be replayed");
+        let mut previous = None;
+        for payload in [
+            b"original-asm-payload".as_slice(),
+            b"modified-asm-payload".as_slice(),
+        ] {
+            std::fs::write(cwd.join("blob7.bin"), payload)?;
+            let plan = prepare()?;
+            assert!(!plan.spec.discovers_dependencies());
+            let key = plan.spec.action_request()?.action_fingerprint()?;
+            assert_ne!(previous.as_ref(), Some(&key));
+            let policy = ExecutionPolicy {
+                platform: plan.spec.platform,
+                bubblewrap: "/usr/bin/bwrap".into(),
+                scratch: fixture.root.path().to_owned(),
+                timeout: Duration::from_secs(60),
+                max_result_bytes: 64 << 20,
+                compiler_cgroup: None,
             };
-            current.spec.resolve_dependencies(Some(evidence))?;
-            Ok(current)
-        };
-        let key = verified.spec.action_request()?.action_fingerprint()?;
-        let warm = replay(prepare()?)?;
-        assert_eq!(key, warm.spec.action_request()?.action_fingerprint()?);
-        // An independent fresh execution must produce the same identity,
-        // not an identity salted by newly allocated compiler temp names.
-        let (_, refreshed, _) = execute_observed_fixture(&prepare()?, &fixture.store, &policy)?;
-        assert_eq!(key, refreshed.spec.action_request()?.action_fingerprint()?);
-
-        std::fs::write(cwd.join("blob7.bin"), b"modified-asm-payload")?;
-        let changed = prepare()?;
-        assert_eq!(
-            initial.spec.action_request()?.action_fingerprint()?,
-            changed.spec.action_request()?.action_fingerprint()?
-        );
-        let actual = verify_revalidated_cold_preflight(&fixture, &initial, &record, &cwd, &policy)?;
-        let changed = replay(prepare()?)?;
-        let exact = actual.spec.action_request()?.action_fingerprint()?;
-        assert_ne!(key, exact);
-        assert_eq!(exact, changed.spec.action_request()?.action_fingerprint()?);
+            let captured = execute_declared_once(&plan, &fixture.store, &policy)?;
+            let result = captured
+                .successful_result()
+                .context("assembler fixture failed")?;
+            let Artifact::File { blob, .. } =
+                result.outputs.values().next().context("missing object")?
+            else {
+                anyhow::bail!("expected object")
+            };
+            let mut object = Vec::new();
+            captured.open_blob(blob.id)?.read_to_end(&mut object)?;
+            assert!(object.windows(payload.len()).any(|part| part == payload));
+            assert_eq!(key, prepare()?.spec.action_request()?.action_fingerprint()?);
+            previous = Some(key);
+        }
         Ok(())
-    }
-
-    fn assert_replayed_payload_reused(
-        lookup: &[PreparedTree],
-        preflight: &[PreparedTree],
-    ) -> Result<()> {
-        let payload = crate::build_runtime::BlobRef {
-            id: ContentId::of(b"modified-asm-payload"),
-            size: u64::try_from(b"modified-asm-payload".len())?,
-        };
-        let captured = lookup
-            .iter()
-            .find(|tree| tree.contains_blob(payload))
-            .context("lookup did not capture the assembler payload")?;
-        assert!(
-            preflight
-                .iter()
-                .any(|tree| std::ptr::eq(tree.manifest(), captured.manifest()))
-        );
-        Ok(())
-    }
-
-    fn verify_revalidated_cold_preflight(
-        fixture: &CompilerPlanFixture,
-        initial: &CompilerPlan,
-        record: &crate::build_runtime::wire::RuntimeReplay,
-        cwd: &Path,
-        policy: &ExecutionPolicy,
-    ) -> Result<CompilerPlan> {
-        use crate::build_runtime::wire::{DependencyDecision, DependencyDemand, DependencyRequest};
-        // A successful lookup may be followed by failed historical alternatives,
-        // and admission can wait for a competing producer while caller files change.
-        let client = test_preparation(&fixture.config)?.client;
-        let resolved = Arc::new(std::sync::Mutex::new(None));
-        let mut resolve = client
-            .dependency_resolver(initial, Arc::default(), &resolved)
-            .context("missing runtime resolver")?;
-        let (lookup, lookup_trees, _) = resolve(&DependencyDemand {
-            sequence: 0,
-            request: DependencyRequest::Replay(Box::new(record.clone())),
-        })?;
-        assert!(matches!(
-            lookup.decision,
-            DependencyDecision::Verified { .. }
-        ));
-        let (unchanged, prepared, _) = resolve(&DependencyDemand {
-            sequence: 0,
-            request: DependencyRequest::Preflight,
-        })?;
-        assert_eq!(unchanged.decision, DependencyDecision::Preflight);
-        assert_eq!(unchanged.root, lookup.root);
-        // A real captured assembler payload must be reused, not prepared
-        // a second time. Check the shared immutable manifest actually
-        // delivered to preflight, rather than a synthetic call counter.
-        assert_replayed_payload_reused(&lookup_trees, &prepared)?;
-        let (lookup, _, _) = resolve(&DependencyDemand {
-            sequence: 0,
-            request: DependencyRequest::Replay(Box::new(record.clone())),
-        })?;
-        assert!(matches!(
-            lookup.decision,
-            DependencyDecision::Verified { .. }
-        ));
-        let mut invalid = Box::new(record.clone());
-        invalid
-            .seed
-            .content
-            .insert(TreePath::new(b"nonexistent-1416-replay-input".to_vec())?);
-        let (rejected, _, _) = resolve(&DependencyDemand {
-            sequence: 0,
-            request: DependencyRequest::Replay(invalid),
-        })?;
-        assert!(matches!(rejected.decision, DependencyDecision::Retry));
-        std::fs::write(cwd.join("blob7.bin"), b"replaced-asm-payload")?;
-        let (preflight, trees, outputs) = resolve(&DependencyDemand {
-            sequence: 0,
-            request: DependencyRequest::Preflight,
-        })?;
-        assert!(matches!(preflight.decision, DependencyDecision::Preflight));
-        assert!(outputs.is_empty());
-        preflight.validate(
-            &DependencyDemand {
-                sequence: 0,
-                request: DependencyRequest::Preflight,
-            },
-            &initial.spec.root,
-            initial.spec.root.id,
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-            initial.spec.runtime_dependencies.observes(),
-        )?;
-        let mut seeded = initial.clone();
-        seeded.spec.root = preflight.root;
-        seeded.inputs.extend(trees);
-        let (captured, actual, receipts) =
-            execute_observed_fixture(&seeded, &fixture.store, policy)?;
-        assert_eq!(receipts.len(), 1, "valid closure must execute only once");
-        assert!(!captured.incremental_seed_used());
-        let Artifact::File { blob, .. } = captured
-            .successful_result()
-            .context("missing seeded result")?
-            .outputs
-            .values()
-            .next()
-            .context("missing seeded object")?
-        else {
-            anyhow::bail!("expected seeded object file");
-        };
-        let mut object = Vec::new();
-        captured.open_blob(blob.id)?.read_to_end(&mut object)?;
-        assert!(
-            object
-                .windows(b"replaced-asm-payload".len())
-                .any(|bytes| bytes == b"replaced-asm-payload")
-        );
-        Ok(actual)
     }
 
     /// Manual qualification of an external compiler invocation without
@@ -6873,10 +6696,6 @@ pub fn value() -> u32 { 42 }
 "#;
         let (plan, _) =
             incremental_fixture_plan(&fixture, &cwd, &rustc, &args, &environment, source, false)?;
-        assert!(
-            plan.runtime_bootstrap
-                .contains(Path::new("/etc/ld.so.cache"))
-        );
         let policy = ExecutionPolicy {
             platform: plan.spec.platform,
             bubblewrap: "/usr/bin/bwrap".into(),
@@ -6885,52 +6704,11 @@ pub fn value() -> u32 { 42 }
             max_result_bytes: 64 << 20,
             compiler_cgroup: None,
         };
-        let mut unseeded = plan.clone();
-        unseeded.runtime_bootstrap.clear();
-        let (old, old_plan, old_receipts) =
-            execute_observed_fixture(&unseeded, &fixture.store, &policy)?;
-        let unused = fixture
-            .root
-            .path()
-            .canonicalize()?
-            .join("unobserved-runtime-input");
-        std::fs::write(&unused, b"speculative input")?;
-        let unused_path = TreePath::new(unused.as_os_str().as_encoded_bytes()[1..].to_vec())?;
-        let mut speculative = plan.clone();
-        runtime_dependencies::restore_seed(
-            &mut speculative,
-            None,
-            &crate::build_runtime::wire::RuntimeSeed {
-                content: BTreeSet::from([unused_path.clone()]),
-                ..Default::default()
-            },
-        )?;
-        let (new, new_plan, new_receipts, discovery) =
-            execute_observed_fixture_with_discovery(&speculative, &fixture.store, &policy)?;
+        assert!(!plan.spec.discovers_dependencies());
+        let captured = execute_declared_once(&plan, &fixture.store, &policy)?;
         assert!(
-            old_receipts.len() > 1,
-            "baseline did not reproduce loader retries"
-        );
-        assert_eq!(
-            new_receipts.len(),
-            1,
-            "unused speculative input caused a compiler retry"
-        );
-        let replay = cold_fixture_runtime_replay(discovery)?;
-        assert!(!replay.seed.content.contains(&unused_path));
-        std::fs::remove_file(unused)?;
-        verify_observed_prefixes(plan, &new_plan, &replay)?;
-        assert_eq!(
-            old.successful_result()
-                .context("missing baseline result")?
-                .outputs,
-            new.successful_result()
-                .context("missing preflight result")?
-                .outputs,
-        );
-        assert_eq!(
-            old_plan.spec.action_request()?.action_fingerprint()?,
-            new_plan.spec.action_request()?.action_fingerprint()?,
+            captured.status().success(),
+            "declared Rust loader/toolchain closure failed"
         );
         Ok(())
     }

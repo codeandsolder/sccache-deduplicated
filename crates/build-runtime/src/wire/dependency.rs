@@ -1047,10 +1047,9 @@ impl DependencyDiscovery {
 
     fn validate(&self) -> Result<()> {
         let links = match self {
-            Self::Link(links) => {
-                ensure!(!links.is_empty(), "empty linker discovery");
-                links
-            }
+            // A compiler error before the linker (or a crate with no
+            // actual external link) has a legitimate empty continuation.
+            Self::Link(links) => links,
             Self::Runtime(replay) => return replay.validate(),
             Self::WorkingRuntime(replay) => return replay.validate(),
         };

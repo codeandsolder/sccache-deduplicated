@@ -7550,18 +7550,14 @@ fn dependency_publication(observed: bool, add_tree: bool) -> Result<()> {
     };
     let companion_path = BuildPath::new(b"/out/link.map".to_vec())?;
     let companion_name = crate::wire::link_output_name(&companion_path);
-    let link_outputs = if observed {
-        BTreeMap::from([(
-            companion_name.clone(),
-            crate::OutputSpec {
-                path: companion_path,
-                required: true,
-                kind: crate::OutputKind::File,
-            },
-        )])
-    } else {
-        BTreeMap::new()
-    };
+    let link_outputs = BTreeMap::from([(
+        companion_name.clone(),
+        crate::OutputSpec {
+            path: companion_path,
+            required: true,
+            kind: crate::OutputKind::File,
+        },
+    )]);
     let resolution = DependencyResolution {
         root: root.clone(),
         outputs: link_outputs.clone(),
@@ -7663,11 +7659,9 @@ fn dependency_publication(observed: bool, add_tree: bool) -> Result<()> {
     resolved.replace_link_outputs(&BTreeMap::new(), &link_outputs)?;
     let mut resolved = resolved.resolved_dependencies(evidence)?;
     let mut output = output;
-    if observed {
-        assert!(service.begin(ticket, worker, output.clone()).is_err());
-        let companion = output.outputs["obj"].clone();
-        output.outputs.insert(companion_name, companion);
-    }
+    assert!(service.begin(ticket, worker, output.clone()).is_err());
+    let companion = output.outputs["obj"].clone();
+    output.outputs.insert(companion_name, companion);
     resolved.root = root;
     if add_tree {
         resolved.input_trees.insert(extension_id);

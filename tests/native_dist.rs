@@ -96,7 +96,7 @@ impl Process {
         let mut filter = if role == "node" {
             "info,sccache::server=debug,sccache::compiler=debug,sccache_build::discovery=debug,native_command_arguments=trace,native_placement_replay=trace,native_body_transfer=trace".to_owned()
         } else {
-            "info,native_placement_replay=trace,native_body_transfer=trace,native_runtime_observation=debug".to_owned()
+            "info,native_placement_replay=trace,native_body_transfer=trace,native_runtime_observation=debug,sccache_build::execution=debug".to_owned()
         };
         if profile {
             filter.push_str(",native_digest_read=trace,sccache::compiler::probe_memo=trace");
@@ -6767,7 +6767,6 @@ pub fn value() -> u32 { 42 }
             "probe.rs",
         ];
         let compile = |expected: &[u8], refresh: bool| -> Result<(String, String)> {
-            let scheduler_offset = fs::metadata(fixture.root.join("scheduler.log"))?.len();
             let worker_offset = fs::metadata(fixture.root.join("server.log"))?.len();
             let output = fixture.run_configured(&fixture.rustc, &args, None, |command| {
                 if refresh {
@@ -6782,9 +6781,11 @@ pub fn value() -> u32 { 42 }
             );
             fs::remove_file(artifact)?;
             let report = action_report(&output)?;
-            if report.1 == "worker" {
-                assert_verified_continuation_work(fixture.root, scheduler_offset, worker_offset)?;
-            }
+            assert_compiler_executions(
+                &fixture.root.join("server.log"),
+                worker_offset,
+                usize::from(report.1 == "worker"),
+            )?;
             Ok(report)
         };
         let (key, origin) = compile(b"rust-global-asm-original", false)?;
@@ -6883,83 +6884,21 @@ fn log_since(path: &Path, offset: u64) -> Result<String> {
     Ok(text)
 }
 
-// These are real operation traces, not a reconstruction from decision types.
-fn assert_verified_continuation_work(
-    root: &Path,
-    scheduler_offset: u64,
-    worker_offset: u64,
-) -> Result<()> {
-    let scheduler = log_since(&root.join("scheduler.log"), scheduler_offset)?;
-    let worker = log_since(&root.join("server.log"), worker_offset)?;
-    let mut verified = 0;
-    for segment in scheduler.split("scheduler dependency resolution ").skip(1) {
-        if segment
-            .lines()
-            .next()
-            .is_some_and(|line| line.ends_with(": verified"))
-        {
-            verified += 1;
-            assert_eq!(
-                segment
-                    .matches("scheduler continuation root composition")
-                    .count(),
-                0,
-                "{segment}"
-            );
-            assert_eq!(
-                segment
-                    .matches("scheduler continuation root identity and blob closure")
-                    .count(),
-                0,
-                "{segment}"
-            );
-        }
-    }
-    assert!(
-        verified > 0,
-        "missing verified scheduler decision: {scheduler}"
-    );
-    let mut worker_verified = 0;
-    for segment in worker.split("worker verified continuation begin").skip(1) {
-        let (operations, _) = segment
-            .split_once("worker verified continuation end")
-            .context("worker verified continuation did not finish")?;
-        assert_eq!(
-            operations.matches("worker inputs staged RPC").count(),
-            0,
-            "{operations}"
-        );
-        worker_verified += 1;
-    }
-    assert_eq!(worker_verified, verified, "{worker}");
-    Ok(())
-}
-
-fn assert_runtime_attempts(path: &Path, offset: u64, attempts: usize) -> Result<()> {
+// Each completed execution reports its actual process timing. A result
+// cache hit must not launch a compiler; a changed declaration launches one.
+fn assert_compiler_executions(path: &Path, offset: u64, expected: usize) -> Result<()> {
     let text = log_since(path, offset)?;
     assert_eq!(
-        text.matches("observed compiler process completed").count(),
-        attempts,
+        text.matches("native execution phases:").count(),
+        expected,
         "{text}"
     );
-    assert_eq!(
-        text.lines()
-            .filter(|line| line.contains("dependency request ") && line.ends_with(": runtime"))
-            .count(),
-        attempts,
-        "{text}"
-    );
-    assert_eq!(
-        text.lines()
-            .filter(|line| line.contains("dependency request ") && line.ends_with(": preflight"))
-            .count(),
-        usize::from(attempts != 0),
-        "{text}"
-    );
+    assert!(!text.contains("dependency request 0: preflight"), "{text}");
+    assert!(!text.contains(": runtime\n"), "{text}");
     Ok(())
 }
 
-fn runtime_dependency_replay_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+fn declared_assembler_input_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
     let cwd = fixture.cwd;
     let compiler = Path::new("/usr/bin/gcc");
     fs::create_dir(cwd.join("first"))?;
@@ -6975,29 +6914,21 @@ void payload(void) {
     let later = cwd.join("second/blob7.bin");
     let earlier = cwd.join("first/blob7.bin");
     let worker_log = fixture.root.join("server.log");
-    let origin_log = &fixture
-        .service
-        .process
-        .as_ref()
-        .context("missing origin process")?
-        .log;
     let run = |payload: &[u8],
                refresh: bool,
                expected_attempts: Option<usize>|
      -> Result<(String, String)> {
         let before = fs::metadata(&worker_log)?.len();
-        let scheduler_offset = fs::metadata(fixture.root.join("scheduler.log"))?.len();
         let report = action_report(&fixture.run_configured(compiler, &args, None, |command| {
             if refresh {
                 command.env("SCCACHE_RECACHE", "1");
             }
         })?)?;
-        if report.1 == "worker" {
-            assert_verified_continuation_work(fixture.root, scheduler_offset, before)?;
-        }
-        if let Some(expected) = expected_attempts {
-            assert_runtime_attempts(&worker_log, before, expected)?;
-        }
+        assert_compiler_executions(
+            &worker_log,
+            before,
+            expected_attempts.unwrap_or(usize::from(report.1 == "worker")),
+        )?;
         let bytes = fs::read(&object)?;
         assert!(bytes.windows(payload.len()).any(|part| part == payload));
         fs::remove_file(&object)?;
@@ -7011,13 +6942,7 @@ void payload(void) {
         (initial.clone(), "hit".into())
     );
     fs::write(&later, b"later-changed-payload")?;
-    let origin_before = fs::metadata(origin_log)?.len();
     let (modified, origin) = run(b"later-changed-payload", false, Some(1))?;
-    let text = log_since(origin_log, origin_before)?;
-    assert!(
-        text.contains("verified runtime replay seeded cold execution"),
-        "{text}"
-    );
     assert_ne!(initial, modified);
     assert_eq!(origin, "worker");
     assert_eq!(
@@ -7025,18 +6950,13 @@ void payload(void) {
         (modified.clone(), "hit".into())
     );
 
-    // Refresh remains an observed cold execution rather than a lookup hit.
-    let origin_before = fs::metadata(origin_log)?.len();
+    // Refresh executes the declared action once.
     assert_eq!(
         run(b"later-changed-payload", true, None)?,
         (modified.clone(), "worker".into())
     );
-    assert!(
-        !log_since(origin_log, origin_before)?
-            .contains("verified runtime replay seeded cold execution")
-    );
 
-    verify_concurrent_runtime_replay(fixture, &args, &later, &modified)?;
+    verify_concurrent_declared_compile(fixture, &args, &later, &modified)?;
 
     // Introducing an earlier search candidate must invalidate the receipt
     // even though the previously selected file's contents have not changed.
@@ -7062,7 +6982,7 @@ void payload(void) {
     Ok(())
 }
 
-fn verify_concurrent_runtime_replay(
+fn verify_concurrent_declared_compile(
     fixture: &DirectCompilerFixture<'_>,
     args: &[&str],
     later: &Path,
@@ -7107,7 +7027,7 @@ fn verify_concurrent_runtime_replay(
             .any(|part| part == b"later-concurrent-payload")
     );
     fs::remove_file(&object)?;
-    assert_runtime_attempts(&worker_log, before, 1)?;
+    assert_compiler_executions(&worker_log, before, 1)?;
 
     Ok(())
 }
@@ -7413,8 +7333,8 @@ fn native_driver_wrapper_contracts() -> Result<()> {
                 native_nonterminal_script_driver,
             ),
             (
-                "verified runtime closure exact misses",
-                runtime_dependency_replay_contract,
+                "declared assembler inputs and cache invalidation",
+                declared_assembler_input_contract,
             ),
         ],
     )

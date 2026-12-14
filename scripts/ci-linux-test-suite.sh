@@ -51,12 +51,11 @@ case "$tier" in
       execution::tests::concurrent_namespace_operations_preserve_observation_order
       execution::tests::process_aliases_resolve_through_caller_symlinks_without_importing_procfs
       execution::tests::descriptor_aliases_preserve_unnamed_and_unlinked_inodes
-      compiler::native::tests::native_observed_rust_cross_edit_reuses_verified_work_products
+      compiler::native::tests::native_rust_incremental_reuses_only_validated_work_products
       execution::tests::distinct_roots_execute_their_own_source_bytes_via_cached_file_overlays
-      compiler::native::tests::native_substituted_assembler_observation_replays_and_invalidates
+      compiler::native::tests::native_substituted_assembler_declares_inputs_and_invalidates
+      compiler::native::tests::native_c_header_probe_compiles_once_and_tracks_header_changes
       compiler::native::tests::native_runtime_loader_bootstrap_executes_once
-      compiler::native::tests::native_runtime_incremental_external_input_mutation
-      compiler::native::tests::native_runtime_incremental_dual_role_input_mutation
       execution::tests::incremental_split_link_capture_replays_opaque_results
       execution::tests::incremental_split_link_capture_preserves_explicit_auxiliary_outputs
       execution::tests::split_link_capture_preserves_colliding_immutable_input
