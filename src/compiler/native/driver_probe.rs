@@ -34,6 +34,10 @@ use std::{
 use tokio::runtime::Handle;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent dimensions of the driver invocation, not states of a single protocol"
+)]
 struct QueryShape {
     stdin: bool,
     /// No source files or caller search coordinates participate.
@@ -46,6 +50,10 @@ struct QueryShape {
     compile: bool,
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one traversal of the parsed driver grammar determines operands and effects"
+)]
 fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
     if !matches!(kind, CCompilerKind::Gcc | CCompilerKind::Clang)
         || c_driver_environment::opaque_driver_extension(args)
@@ -91,10 +99,10 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
             b"-dumpmachine" | b"-dumpversion" | b"-dumpfullversion" => scalar = true,
             b"--version" if kind == CCompilerKind::Gcc => scalar = true,
             b"--version" | b"-v" | b"-V" | b"-version" | b"-qversion" => {
-                shape.compiler_fact = false
+                shape.compiler_fact = false;
             }
             value if value.starts_with(b"-print-") && !value.starts_with(b"-print-multi-") => {
-                shape.compiler_fact = false
+                shape.compiler_fact = false;
             }
             _ => {}
         }
@@ -180,7 +188,7 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
             // Dry runs do not create the requested output; all other file
             // producers keep the existing artifact-aware compiler route.
             Some(ArgData::Output(_)) if args.iter().any(|arg| arg == "-###") => {
-                shape.closed = false
+                shape.closed = false;
             }
             Some(
                 ArgData::Output(_)
@@ -225,19 +233,17 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
             return None;
         }
     }
-    if !driver_query {
-        if !shape.compile
-            || !shape.closed
-            || !null_source
-            || shape.stdin
-            || !simple
-            || output_count > 1
-            || (output_count != 1 && !args.iter().any(|arg| arg == "-fsyntax-only"))
-        {
-            return None;
-        }
-    } else {
+    if driver_query {
         shape.compile = false;
+    } else if !shape.compile
+        || !shape.closed
+        || !null_source
+        || shape.stdin
+        || !simple
+        || output_count > 1
+        || (output_count != 1 && !args.iter().any(|arg| arg == "-fsyntax-only"))
+    {
+        return None;
     }
     shape.compiler_fact &= global_safe;
     shape.scalar = scalar
@@ -349,7 +355,7 @@ fn closed_environment(environment: &[(OsString, OsString)]) -> Vec<(OsString, Os
 /// The native target expansion is consumed as target flags, not as the
 /// driver transcript's host-specific paths. Its complete immutable toolchain
 /// and normalized invocation are sufficient within the originating host.
-pub(in crate::compiler) fn native_target_environment(
+pub fn native_target_environment(
     memo: &crate::compiler::probe_memo::ProbeMemo,
     executable: &Path,
     args: &[OsString],
@@ -378,7 +384,7 @@ pub(in crate::compiler) fn native_target_environment(
     Ok((None, environment))
 }
 
-pub(crate) struct DriverProbe {
+pub struct DriverProbe {
     client: Arc<NativeCompilerClient>,
     executable: PathBuf,
     cwd: PathBuf,
@@ -394,6 +400,10 @@ pub(crate) struct DriverProbe {
 impl NativeCompilerClient {
     /// Recognize indexed drivers before ordinary compiler detection. For an
     /// unmanaged compiler the caller supplies the detected grammar instead.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit compiler invocation and execution policy"
+    )]
     pub(crate) async fn prepare_driver_probe(
         self: &Arc<Self>,
         executable: PathBuf,
@@ -608,6 +618,10 @@ impl DriverProbe {
         })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "construct and submit the complete native action and return its result"
+    )]
     fn execute_global(
         self,
         environment: Vec<(OsString, OsString)>,
@@ -630,7 +644,7 @@ impl DriverProbe {
             ]
         };
         let mut command = CommandSpec {
-            address_space: Default::default(),
+            address_space: crate::build_runtime::AddressSpaceLayout::Inherited,
             umask: 0o022,
             executable: BuildPath::new(self.executable.as_os_str().as_bytes().to_vec())?,
             argv0: crate::compiler::invocation_argv0(self.executable.as_os_str())
@@ -696,7 +710,9 @@ impl DriverProbe {
         let root = ExecutionRoot::resolve_prepared(
             TreeRecipe::union(
                 TreeMetadata::COMPILER_DIRECTORY,
-                inputs[..root_inputs].iter().map(|tree| tree.id()),
+                inputs[..root_inputs]
+                    .iter()
+                    .map(crate::build_runtime::PreparedTree::id),
             ),
             &inputs,
         )?;

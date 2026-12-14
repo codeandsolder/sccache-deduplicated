@@ -51,7 +51,7 @@ mod driver_probe;
     target_env = "gnu",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-pub(crate) use driver_probe::DriverProbe;
+pub use driver_probe::DriverProbe;
 #[cfg(all(
     target_env = "gnu",
     any(target_arch = "x86_64", target_arch = "aarch64")
