@@ -554,7 +554,17 @@ root access counts, alias counts and age distributions per ownership group,
 without rewalking durable reverse references or acquiring the pin mutex for
 each blob. Actual ages are derived from absolute observation timestamps when
 sampled, so idle content ages without background per-object expiry work.
-Explicit integrity/recovery checks remain separate. The
+Explicit integrity/recovery checks remain separate.
+
+Healthy-space retention compaction also uses the shared graph: only changed
+ownership groups and affected tree classifications update the candidate set.
+A canonical single-blob retention tree is eligible only when another direct
+durable tree still owns its content; package-only archive references, active
+and retired incremental heads, and result roots do not qualify. Unchanged
+inventory requires no repeated blob scan, and the next maintenance pass can
+process new coverage or a released pin without a periodic sweep delay.
+Candidates are bounded and rotated across passes; direct ownership and pins
+are revalidated under the mutation claim before the zero-byte retirement. The
 optional resident watermarks count allocated blocks (st_blocks × 512) of distinct
 live and pending-GC inodes, not logical content lengths. For a quota-managed dataset,
 filesystem free-space watermarks additionally account for metadata, temporary files,
