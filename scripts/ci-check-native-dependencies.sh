@@ -27,6 +27,11 @@ packages="$(env -u RUSTC -u RUSTDOC cargo tree --color never --locked --no-defau
   --features dist-client,dist-server,direct-metrics,scheduler-dashboard \
   --edges normal --prefix none --format '{p}')"
 # These alternate application stacks were deliberately removed.
+# Native scheduler HTTP must not require the browser rendering stack.
+if rg -q '^(leptos|leptos_axum|leptos_meta|leptos_router|stylance) v' <<<"$packages"; then
+  printf '%s\n' 'Unexpected native browser framework dependency' >&2
+  exit 1
+fi
 printf '%s\n' "$packages" | awk '
   $1 ~ /^(rouille|tiny_http|ureq|ureq-proto|native-tls|hyper-tls|tokio-native-tls|ring|aws-lc-rs|aws-lc-sys|rsa|openssl|openssl-sys|rustls|tokio-rustls|hyper-rustls|reqwest|miniz_oxide|libmount|version-compare)$/ {
     print "Unexpected release dependency: " $0 > "/dev/stderr"; invalid=1
