@@ -13,8 +13,8 @@ use std::{
 };
 
 const MANIFEST_MAGIC: &[u8] = b"sccache-installation-manifest-v3\0";
-const RECIPE_MAGIC: &[u8] = b"sccache-installation-recipe-v3\0";
-const COMPILER_MAGIC: &[u8] = b"sccache-installation-compilers-v1\0";
+const RECIPE_MAGIC: &[u8] = b"sccache-installation-recipe-v4\0";
+const COMPILER_MAGIC: &[u8] = b"sccache-installation-compilers-v2\0";
 pub const COMPILER_METADATA_PATH: &str = ".sccache-compilers";
 
 pub type CompilerDescriptors = BTreeMap<TreePath, CompilerDriver>;
@@ -149,7 +149,6 @@ pub struct InstalledComponent {
 pub enum CompilerDriver {
     Rust {
         verbose_version: String,
-        clippy_metadata: Option<String>,
     },
     Gcc {
         version: String,
@@ -413,10 +412,7 @@ impl InstallationRecipe {
                     ),
                 "compiler descriptor does not name an executable installation entry"
             );
-            if let CompilerDriver::Rust {
-                verbose_version, ..
-            } = driver
-            {
+            if let CompilerDriver::Rust { verbose_version } = driver {
                 ensure!(
                     verbose_version.starts_with("rustc ")
                         && verbose_version.lines().any(|line| line

@@ -1795,15 +1795,6 @@ fn hash_observable_source_records(
 }
 
 pub(super) use crate::build_runtime::rust_response::is_clippy_driver;
-use crate::build_runtime::rust_response::is_native_clippy_driver;
-
-fn clippy_metadata_contract(executable: &Path, arguments: &[Argument<ArgData>]) -> bool {
-    let supplied = arguments
-        .iter()
-        .any(|arg| matches!(arg.get_data(), Some(ClippyMetadata(_))));
-    is_native_clippy_driver(executable) == supplied
-}
-
 /// Match Clippy's wrapper protocol: its first operand is discarded when
 /// the path's file stem is rustc. An ordinary rustc source named rustc
 /// is not a wrapper operand.
@@ -2680,13 +2671,6 @@ where
             cwd,
             native_link_policy,
         ) {
-            CompilerArguments::Ok(args)
-                if !clippy_metadata_contract(&self.executable, &args.arguments) =>
-            {
-                cannot_cache!(
-                    "native Clippy driver and metadata operand must be selected together"
-                );
-            }
             CompilerArguments::Ok(args) => CompilerArguments::Ok(Box::new(RustHasher {
                 executable: self.executable.clone(), // if rustup exists, this must already contain the true resolved compiler path
                 host: self.host.clone(),
@@ -3038,7 +3022,6 @@ ArgData! {
     Stdin,
     OutputFile(PathBuf),
     Sysroot(PathBuf),
-    ClippyMetadata(PathBuf),
     NotCompilationFlag,
     NotCompilation(OsString),
     LinkLibrary(ArgAssignment<String>),
@@ -3057,9 +3040,9 @@ ArgData! {
 }
 
 use self::ArgData::{
-    ClippyMetadata, CodeGen, Color, CrateName, CrateType, Emit, Extern, Json, LinkLibrary,
-    LinkPath, NotCompilation, NotCompilationFlag, OutDir, OutputFile, PassThrough, Stdin, Sysroot,
-    Target, Unstable,
+    CodeGen, Color, CrateName, CrateType, Emit, Extern, Json, LinkLibrary, LinkPath,
+    NotCompilation, NotCompilationFlag, OutDir, OutputFile, PassThrough, Stdin, Sysroot, Target,
+    Unstable,
 };
 
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -3142,12 +3125,6 @@ static ARGS: &[ArgInfo<ArgData>] = &[
         OsString,
         CanBeSeparated(b'='),
         PassThrough
-    ),
-    take_arg!(
-        "--sccache-clippy-metadata",
-        PathBuf,
-        CanBeSeparated(b'='),
-        ClippyMetadata
     ),
     take_arg!("--sysroot", PathBuf, CanBeSeparated(b'='), Sysroot),
     take_arg!("--target", ArgTarget, CanBeSeparated(b'='), Target),
@@ -3369,7 +3346,6 @@ fn parse_arguments(
     let mut output_file: Option<PathBuf> = None;
     let mut explicit_emits = false;
     let mut explicit_sysroot = false;
-    let mut clippy_metadata = false;
     let mut crate_name = None;
     let mut crate_types = CrateTypes {
         rlib: false,
@@ -3414,12 +3390,6 @@ fn parse_arguments(
         let arg = try_or_cannot_cache!(arg, "argument parse");
         match arg.get_data() {
             Some(Sysroot(_)) => explicit_sysroot = true,
-            Some(ClippyMetadata(path)) => {
-                if std::mem::replace(&mut clippy_metadata, true) || path.as_os_str().is_empty() {
-                    cannot_cache!("invalid native Clippy metadata input");
-                }
-            }
-
             Some(Stdin) => {
                 if input.replace("-".into()).is_some() {
                     cannot_cache!("multiple input files");
@@ -3860,7 +3830,7 @@ pub(super) fn is_compiler_query(args: &[OsString], cwd: &Path) -> bool {
 /// linker options, repeated options, and option spellings remain exact.
 #[cfg(target_os = "linux")]
 pub(super) fn native_link_stage_input(
-    mut expanded: Vec<OsString>,
+    expanded: Vec<OsString>,
     cwd: &Path,
     resolve_directory: impl FnMut(&Path, &Path) -> Result<PathBuf>,
 ) -> Result<super::rust_link::RustLinkStages> {
@@ -3875,7 +3845,6 @@ pub(super) fn native_link_stage_input(
     let mut output_file = None;
     let mut explicit_outputs = Vec::new();
     let mut codegen_arguments = Vec::with_capacity(expanded.len());
-    let mut clippy_metadata = None;
     let mut previous = 0;
     for argument in ArgsIter::new(
         expanded
@@ -3893,14 +3862,6 @@ pub(super) fn native_link_stage_input(
         // but exclude them from the generated-tree action identity.
         if !native_link_only_argument(&argument) {
             codegen_arguments.extend_from_slice(&expanded[previous..end]);
-        }
-        // The link-only stage uses rustc, not clippy-driver. This option
-        // belongs exclusively to the Clippy frontend and its diagnostics.
-        if matches!(argument.get_data(), Some(ClippyMetadata(_))) {
-            ensure!(
-                clippy_metadata.replace(previous..end).is_none(),
-                "multiple Clippy metadata operands"
-            );
         }
         previous = end;
         match &argument {
@@ -3946,13 +3907,7 @@ pub(super) fn native_link_stage_input(
         emit.unwrap_or(true),
         "Rust invocation does not emit a linked artifact"
     );
-    let mut input = input.context("missing Rust source operand")?;
-    if let Some(range) = clippy_metadata {
-        if range.end <= input {
-            input -= range.len();
-        }
-        expanded.drain(range);
-    }
+    let input = input.context("missing Rust source operand")?;
     super::rust_link::RustLinkStages::from_parsed(
         super::rust_link::ParsedLinkArguments {
             original: expanded,
@@ -4591,25 +4546,7 @@ where
             .map(cargo_manifest_declared_inputs)
             .transpose()?
             .unwrap_or_default();
-        let mut declared_inputs = declarations.files;
-        if let Some(path) =
-            effective_arguments
-                .iter()
-                .find_map(|argument| match argument.get_data() {
-                    Some(ClippyMetadata(path)) => Some(cwd.join(path)),
-                    _ => None,
-                })
-        {
-            anyhow::ensure!(
-                fs::metadata(&path)?.is_file(),
-                "native Clippy metadata is not a regular file"
-            );
-            // The input is authoritative even when a dep-info-only probe
-            // never reaches Clippy's late lint pass. Hash and package it as
-            // an independent input, not a filesystem observation heuristic.
-            declared_inputs.push(path);
-        }
-
+        let declared_inputs = declarations.files;
         let has_dynamic_extern = self
             .parsed_args
             .externs
@@ -6206,14 +6143,24 @@ impl Compilation for RustCompilation {
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_scratch_directories(&self) -> Vec<PathBuf> {
-        if !self.exact_outputs {
-            return Vec::new();
+        let mut directories = if self.exact_outputs {
+            exact_rust_scratch_directories(
+                &self.arguments,
+                &self.cwd,
+                self.outputs.values().map(|output| output.path.as_path()),
+            )
+        } else {
+            Vec::new()
+        };
+        if self.planned
+            && is_clippy_driver(&self.executable)
+            && let Some((_, home)) = self.env_vars.iter().find(|(name, _)| name == "CARGO_HOME")
+        {
+            directories.push(PathBuf::from(home));
         }
-        exact_rust_scratch_directories(
-            &self.arguments,
-            &self.cwd,
-            self.outputs.values().map(|output| output.path.as_path()),
-        )
+        directories.sort();
+        directories.dedup();
+        directories
     }
 
     fn generate_native_command(
@@ -6345,6 +6292,14 @@ impl Compilation for RustCompilation {
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         let runtime = RustRuntimeSearch {
+            cargo: if planned && is_clippy_driver(&executable) {
+                env_vars
+                    .iter()
+                    .find(|(name, _)| name == "CARGO")
+                    .map(|(_, path)| PathBuf::from(path))
+            } else {
+                None
+            },
             executable,
             cwd,
             environment: env_vars,
@@ -7161,6 +7116,7 @@ pub(super) struct RustToolchainPackager {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 struct RustRuntimeSearch {
+    cargo: Option<PathBuf>,
     executable: PathBuf,
     cwd: PathBuf,
     environment: Vec<(OsString, OsString)>,
@@ -7183,9 +7139,14 @@ impl RustRuntimeSearch {
         use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
         let rustc = sysroot.join(BINS_DIR).join("rustc");
-        let executables = std::iter::once(rustc)
-            .chain(std::iter::once(self.executable.clone()))
-            .collect::<Vec<_>>();
+        let mut executables = vec![rustc, self.executable.clone()];
+        if let Some(cargo) = &self.cargo {
+            anyhow::ensure!(
+                cargo == &sysroot.join(BINS_DIR).join("cargo"),
+                "Clippy Cargo must belong to the selected Rust release"
+            );
+            executables.push(cargo.clone());
+        }
         if opaque || self.preserve_libraries {
             for executable in executables {
                 builder.add_executable_and_deps(executable, &self.environment, &self.cwd)?;
@@ -7373,6 +7334,7 @@ fn fixture_rust_toolchain(
 ) -> RustToolchainPackager {
     RustToolchainPackager {
         runtime: RustRuntimeSearch {
+            cargo: None,
             executable,
             cwd: sysroot.to_owned(),
             environment: Vec::new(),
@@ -7418,9 +7380,12 @@ fn test_native_toolchain_contains_only_required_installed_targets() -> Result<()
     }
     fs::write(lib.join("other_runtime"), b"needed")?;
     fs::copy("/bin/true", bin.join("rustc"))?;
-    fs::copy("/bin/true", bin.join("sccache-clippy-driver"))?;
+    fs::copy("/bin/true", bin.join("clippy-driver"))?;
+    fs::copy("/bin/true", bin.join("cargo"))?;
     fs::copy("/bin/true", bin.join("unrelated-tool"))?;
-    let tree = fixture_rust_toolchain(&sysroot, host, target, bin.join("sccache-clippy-driver"))
+    let mut packager = fixture_rust_toolchain(&sysroot, host, target, bin.join("clippy-driver"));
+    packager.runtime.cargo = Some(bin.join("cargo"));
+    let tree = packager
         .package_builder(RustToolchainScope::Compiler)?
         .into_native_toolchain()?
         .mapping
@@ -7436,7 +7401,8 @@ fn test_native_toolchain_contains_only_required_installed_targets() -> Result<()
             .iter()
             .any(|path| path.to_string_lossy().ends_with(fragment))
     };
-    assert!(includes("rust/bin/sccache-clippy-driver"));
+    assert!(includes("rust/bin/clippy-driver"));
+    assert!(includes("rust/bin/cargo"));
     assert!(!includes("rust/bin/unrelated-tool"));
     assert!(includes("rust/lib/other_runtime"));
     assert!(includes(&format!(
@@ -7467,7 +7433,12 @@ impl RustToolchainPackager {
     ) -> Result<bool> {
         use std::os::unix::ffi::OsStrExt;
         let layout = environment.layout()?;
-        for dependency in self.dlltool_files.iter().chain(&self.declared_inputs) {
+        for dependency in self
+            .dlltool_files
+            .iter()
+            .chain(&self.declared_inputs)
+            .chain(self.runtime.cargo.iter())
+        {
             let Ok(path) = dependency.strip_prefix("/") else {
                 return Ok(false);
             };
@@ -9676,12 +9647,7 @@ LLVM version: 15.0.2
                 "--crate-type=lib",
             ]
             .map(OsString::from);
-            for driver in [
-                "clippy-driver",
-                "clippy-driver.exe",
-                "sccache-clippy-driver",
-                "sccache-clippy-driver.exe",
-            ] {
+            for driver in ["clippy-driver", "clippy-driver.exe"] {
                 let normalized = clippy_compiler_arguments(Path::new(driver), &arguments);
                 assert_eq!(normalized, &arguments[1..]);
                 assert!(matches!(
@@ -11016,116 +10982,6 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             .wait()
             .unwrap();
         result.key
-    }
-
-    #[test]
-    fn native_clippy_driver_requires_its_metadata_operand() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let arguments = [
-            "--emit=metadata",
-            "foo.rs",
-            "--out-dir",
-            "out",
-            "--crate-name",
-            "foo",
-            "--crate-type=lib",
-        ];
-        for supplied in [false, true] {
-            let mut args = arguments.map(OsString::from).to_vec();
-            if supplied {
-                args.extend(["--sccache-clippy-metadata".into(), "lint.json".into()]);
-            }
-            let CompilerArguments::Ok(parsed) =
-                parse_arguments(&args, root.path(), NativeLinkPolicy::Unsupported)
-            else {
-                bail!("fixture arguments rejected");
-            };
-            for executable in [
-                "rustc",
-                "clippy-driver",
-                "sccache-clippy-driver",
-                "SCCACHE-CLIPPY-DRIVER.EXE",
-            ] {
-                let expected = supplied == executable.to_ascii_lowercase().starts_with("sccache-");
-                assert_eq!(
-                    clippy_metadata_contract(Path::new(executable), &parsed.arguments),
-                    expected
-                );
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn native_clippy_metadata_is_an_explicit_cache_input() {
-        let fixture = TestFixture::new();
-        let args = [
-            "--emit",
-            "metadata",
-            "foo.rs",
-            "--out-dir",
-            "out",
-            "--crate-name",
-            "foo",
-            "--crate-type",
-            "lib",
-            "--sccache-clippy-metadata",
-            "lint.json",
-        ];
-        let key = |contents: &[u8]| {
-            hash_key_for_compiler(
-                &fixture,
-                &args,
-                &[],
-                |root| {
-                    fs::write(root.join("lint.json"), contents)?;
-                    Ok(())
-                },
-                "sccache-clippy-driver",
-            )
-        };
-        let original = key(b"first graph");
-        assert_eq!(original, key(b"first graph"));
-        assert_ne!(original, key(b"changed graph"));
-    }
-
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn native_clippy_metadata_is_not_a_linker_operand() -> Result<()> {
-        use super::super::rust_link::RustLinkStages;
-        let root = tempfile::tempdir()?;
-        let out = root.path().join("out");
-        fs::create_dir(&out)?;
-        let artifact = out.join("foo.rlink");
-        for (before, separate) in [(true, true), (true, false), (false, true), (false, false)] {
-            let mut args = vec![
-                "--emit=link".into(),
-                "--out-dir".into(),
-                out.clone().into_os_string(),
-                "foo.rs".into(),
-            ];
-            let metadata: Vec<OsString> = if separate {
-                vec!["--sccache-clippy-metadata".into(), "lint.json".into()]
-            } else {
-                vec!["--sccache-clippy-metadata=lint.json".into()]
-            };
-            let index = if before { 0 } else { args.len() };
-            args.splice(index..index, metadata);
-            let stages = RustLinkStages::new(&args, root.path())?;
-            assert_eq!(stages.codegen_arguments()[2..], args);
-            assert_eq!(
-                stages.link_arguments(&artifact),
-                vec![
-                    "-Z".into(),
-                    "link-only".into(),
-                    "--emit=link".into(),
-                    "--out-dir".into(),
-                    out.clone().into_os_string(),
-                    artifact.clone().into_os_string()
-                ]
-            );
-        }
-        Ok(())
     }
 
     #[test]
