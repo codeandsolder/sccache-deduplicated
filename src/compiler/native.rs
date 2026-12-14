@@ -1851,6 +1851,147 @@ impl RuntimeNamespace {
     }
 }
 
+/// Reopen an admitted namespace only when a new layer actually changes it.
+/// Additional linker and runtime inputs often overlap an already admitted
+/// tree, especially when an immutable environment supplies the selected file.
+enum ExtensionRoot {
+    Existing(Arc<RuntimeNamespace>),
+    Composing(PreparedComposition),
+}
+
+impl ExtensionRoot {
+    fn composition(self) -> PreparedComposition {
+        match self {
+            Self::Existing(namespace) => namespace.prepared.composition(),
+            Self::Composing(composition) => composition,
+        }
+    }
+
+    fn append(self, layer: TreeLayer, tree: &PreparedTree) -> Result<Self> {
+        Ok(Self::Composing(self.composition().append(layer, tree)?))
+    }
+
+    fn entry(&self, path: &TreePath) -> (Option<&TreeEntry>, bool) {
+        match self {
+            Self::Existing(namespace) => (
+                namespace.prepared.entry(path),
+                namespace.prepared.is_membership(path),
+            ),
+            Self::Composing(composition) => {
+                (composition.entry(path), composition.is_membership(path))
+            }
+        }
+    }
+
+    fn select(&self, prepared: &PreparedTree) -> Result<Vec<TreePath>> {
+        let mut selected = Vec::new();
+        for (path, entry) in &prepared.manifest().entries {
+            let (existing, membership) = self.entry(path);
+            let Some(existing) = existing else {
+                selected.push(path.clone());
+                continue;
+            };
+            if membership {
+                ensure!(
+                    matches!(entry, TreeEntry::File { .. }),
+                    "runtime directory member changed type"
+                );
+                selected.push(path.clone());
+                continue;
+            }
+            let equal = match (existing, entry) {
+                (TreeEntry::Directory(_), TreeEntry::Directory(_)) => true,
+                (
+                    TreeEntry::File {
+                        blob: a,
+                        metadata: am,
+                    },
+                    TreeEntry::File {
+                        blob: b,
+                        metadata: bm,
+                    },
+                ) => a == b && am.mode & 0o100 == bm.mode & 0o100,
+                (TreeEntry::Symlink { target: a, .. }, TreeEntry::Symlink { target: b, .. }) => {
+                    a == b
+                }
+                _ => existing == entry,
+            };
+            ensure!(
+                equal,
+                "additional native input conflicts with existing snapshot: {path:?}"
+            );
+        }
+        Ok(selected)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn runtime_extension_preserves_admitted_inputs_and_materializes_members() -> Result<()> {
+    use crate::build_runtime::TreeMetadata;
+    let metadata = TreeMetadata::COMPILER_DIRECTORY;
+    let path = |name: &str| TreePath::new(name.as_bytes().to_vec());
+    let file = |name: &str, bytes: &[u8], attributes| -> Result<PreparedTree> {
+        let mut mapping = MappedTree::new(metadata);
+        mapping.add_bytes(path(name)?, bytes.to_vec(), attributes)?;
+        mapping.prepare()
+    };
+    let attributes = TreeMetadata::compiler_file(0o644);
+    let first = file("original", b"existing", attributes)?;
+    let alias = file("alias", b"existing", attributes)?;
+    let member = file("member", b"", TreeMetadata::MEMBERSHIP_FILE)?;
+    let mut recipe = TreeRecipe::union(metadata, [first.id(), alias.id()]);
+    recipe.hardlinks.insert((path("alias")?, path("original")?));
+    let namespace = PreparedComposition::new(recipe, &[first.clone(), alias.clone()])?
+        .append(
+            TreeLayer {
+                tree: member.id(),
+                kind: TreeLayerKind::RuntimeMembership,
+                source: None,
+                destination: None,
+            },
+            &member,
+        )?
+        .finish_namespace()?;
+    let original = namespace.root().clone();
+    let namespace = Arc::new(RuntimeNamespace::new(namespace)?);
+    let extension = ExtensionRoot::Existing(Arc::clone(&namespace));
+    // Both names already refer to the admitted inode, including the alias
+    // whose physical representation was rewritten by cross-layer binding.
+    assert_eq!(extension.select(&first)?, Vec::<TreePath>::new());
+    assert_eq!(extension.select(&alias)?, Vec::<TreePath>::new());
+    assert!(
+        extension
+            .select(&file("original", b"changed", attributes)?)
+            .is_err()
+    );
+    let materialized = file("member", b"actual bytes", attributes)?;
+    assert_eq!(extension.select(&materialized)?, vec![path("member")?]);
+    let extended = extension.append(
+        TreeLayer {
+            tree: materialized.id(),
+            kind: TreeLayerKind::RuntimeContent,
+            source: None,
+            destination: None,
+        },
+        &materialized,
+    )?;
+    assert_eq!(extended.select(&materialized)?, Vec::<TreePath>::new());
+    let final_root = extended.composition().finish_namespace()?;
+    assert_ne!(original.id, final_root.root().id);
+    assert_eq!(namespace.prepared.root(), &original);
+    assert_eq!(
+        final_root.manifest().entries.get(&path("member")?),
+        materialized.manifest().entries.get(&path("member")?),
+    );
+    assert!(!final_root.is_membership(&path("member")?));
+    assert_eq!(
+        final_root.manifest().entries.get(&path("original")?),
+        Some(&TreeEntry::Hardlink(path("alias")?)),
+    );
+    Ok(())
+}
+
 #[derive(Clone)]
 struct CachedRuntimeNamespace {
     namespace: Arc<RuntimeNamespace>,
@@ -2999,9 +3140,12 @@ impl CompilerPlan {
             return Ok(false);
         }
         let mut root = if self.spec.runtime_dependencies.observes() {
-            self.runtime_namespace()?.prepared.composition()
+            ExtensionRoot::Existing(self.runtime_namespace()?)
         } else {
-            PreparedComposition::new(self.spec.root.recipe.clone(), &self.inputs)?
+            ExtensionRoot::Composing(PreparedComposition::new(
+                self.spec.root.recipe.clone(),
+                &self.inputs,
+            )?)
         };
         let mut added = Vec::new();
         if let Some(tree) = membership {
@@ -3017,43 +3161,7 @@ impl CompilerPlan {
             added.push(tree);
         }
         for prepared in additional {
-            let mut selected = Vec::new();
-            for (path, entry) in &prepared.manifest().entries {
-                let Some(existing) = root.entry(path) else {
-                    selected.push(path.clone());
-                    continue;
-                };
-                if root.is_membership(path) {
-                    ensure!(
-                        matches!(entry, TreeEntry::File { .. }),
-                        "runtime directory member changed type"
-                    );
-                    selected.push(path.clone());
-                    continue;
-                }
-                let equal = match (existing, entry) {
-                    (TreeEntry::Directory(_), TreeEntry::Directory(_)) => true,
-                    (
-                        TreeEntry::File {
-                            blob: a,
-                            metadata: am,
-                        },
-                        TreeEntry::File {
-                            blob: b,
-                            metadata: bm,
-                        },
-                    ) => a == b && am.mode & 0o100 == bm.mode & 0o100,
-                    (
-                        TreeEntry::Symlink { target: a, .. },
-                        TreeEntry::Symlink { target: b, .. },
-                    ) => a == b,
-                    _ => existing == entry,
-                };
-                ensure!(
-                    equal,
-                    "additional native input conflicts with existing snapshot: {path:?}"
-                );
-            }
+            let selected = root.select(&prepared)?;
             if selected.is_empty() {
                 continue;
             }
@@ -3071,6 +3179,7 @@ impl CompilerPlan {
         }
         let changed = !added.is_empty();
         if changed {
+            let mut root = root.composition();
             if bind_hardlinks {
                 root.capture_hardlinks(self.inputs.iter().chain(&added))?;
             }
