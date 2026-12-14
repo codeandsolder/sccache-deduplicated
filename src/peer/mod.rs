@@ -2876,7 +2876,7 @@ impl SchedulerIncoming for Scheduler {
                         .map_or(0.0, |plan| plan.score(*id, blob.size)),
                 });
             }
-            options.sort_unstable_by(|a, b| {
+            let rank = |a: &BlobSourceCandidate, b: &BlobSourceCandidate| {
                 b.local
                     .cmp(&a.local)
                     .then_with(|| b.locality.cmp(&a.locality))
@@ -2884,7 +2884,12 @@ impl SchedulerIncoming for Scheduler {
                     .then_with(|| b.rate.cmp(&a.rate))
                     .then_with(|| b.seen.cmp(&a.seen))
                     .then_with(|| a.id.cmp(&b.id))
-            });
+            };
+            if options.len() > limit {
+                options.select_nth_unstable_by(limit, rank);
+                options.truncate(limit);
+            }
+            options.sort_unstable_by(rank);
             let sources = options
                 .iter()
                 .take(limit)
@@ -2910,7 +2915,8 @@ impl SchedulerIncoming for Scheduler {
         let servers = self
             .servers
             .lock()
-            .map_err(|_| anyhow::anyhow!("servers mutex poisoned"))?;
+            .map_err(|_| anyhow::anyhow!("servers mutex poisoned"))?
+            .clone();
         let plans = signed
             .into_iter()
             .zip(blobs)
