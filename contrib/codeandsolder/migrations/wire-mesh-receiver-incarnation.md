@@ -12,3 +12,5 @@ clients and workers together. Distributed protocol 50 reserves protocol 49
 for the independently pending scheduler discovery metadata migration.
 Rollback also requires coordinated draining. Persistent CAS and result
 indexes are unchanged.
+
+Schema-change: d3ef1028f228d70316f11a62daf8416c610ba2adcfc7b1f8b7c19b602293f62c
