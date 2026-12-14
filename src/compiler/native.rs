@@ -114,7 +114,6 @@ pub(super) struct NativePreparation {
     client: Arc<NativeCompilerClient>,
     observed: Arc<InvocationDigests>,
     live_link: bool,
-    literal_paths: BTreeSet<PathBuf>,
     #[cfg(all(
         target_env = "gnu",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -129,7 +128,6 @@ impl NativePreparation {
             client,
             observed: Arc::default(),
             live_link: false,
-            literal_paths: BTreeSet::new(),
             planned: None,
             #[cfg(all(
                 target_env = "gnu",
@@ -164,17 +162,6 @@ impl NativePreparation {
             DistInfo::SchedulerStatus(_, status)
                 if status.nonrandomized_address_space_platforms.contains(&self.client.policy.platform)
         )
-    }
-
-    pub(super) const fn literal_paths(&self) -> &BTreeSet<PathBuf> {
-        &self.literal_paths
-    }
-
-    /// Replan coordinates without discarding physical inode observations.
-    /// The memo validates the current descriptor version independently of
-    /// the namespace projection and never spans compiler invocations.
-    pub(super) fn constrain_literal_path(&mut self, path: PathBuf) -> bool {
-        self.literal_paths.insert(path)
     }
 
     /// One resolver for installed-file fingerprints and compiler dependency

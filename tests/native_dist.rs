@@ -3303,6 +3303,18 @@ fn trace_rust_closure_pair(
                     && trace_attribute(stage, "sccache.outcome").as_deref() == Some(outcome)
             })
             .context("missing completed Rust stage")?;
+        let discoveries = spans
+            .iter()
+            .filter(|span| {
+                span.trace_id == stage.trace_id && span.name == "rust_discovery_compiler"
+            })
+            .map(|span| &span.span_id)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            discoveries.len(),
+            1,
+            "direct Rust request must prepare only once"
+        );
         let closure =
             verified_closure_span(&spans, stage).context("missing verified closure audit")?;
         let fields = serde_json::from_str::<Vec<(String, String)>>(
@@ -11747,14 +11759,16 @@ fn compile_opaque_lease_consumer(
     let middle = format!("middle={}", directory.join("libmiddle.rmeta").display());
     let identity = format!("identity={}", directory.join("libidentity.so").display());
     let search = format!("dependency={}", directory.display());
-    let result = compile_lease_rust(
-        fixture,
-        directory,
+    let result = fixture.run_configured(
+        &fixture.rustc,
         &[
             "--crate-name",
             "consumer",
             "--crate-type=rlib",
             "--emit=metadata,dep-info",
+            "--edition=2024",
+            "--out-dir",
+            directory.to_str().context("output directory")?,
             "--extern",
             &middle,
             "--extern",
@@ -11763,6 +11777,14 @@ fn compile_opaque_lease_consumer(
             &search,
             "consumer.rs",
         ],
+        None,
+        |cmd| {
+            // The output operand identifies the marked lease. Keep the
+            // compiler-visible environment identical: an arbitrary proc macro
+            // could observe CARGO_TARGET_DIR even without an env-dep record.
+            cmd.env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
+                .env_remove("CARGO_TARGET_DIR");
+        },
     )?;
     Ok((
         action_report(&result)?,

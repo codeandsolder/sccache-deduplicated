@@ -73,10 +73,6 @@ impl Invocation {
         matches!(self.mode, Mode::Enabled)
     }
 
-    pub(super) const fn tracks_driver_environment(&self) -> bool {
-        !matches!(self.mode, Mode::Rustc)
-    }
-
     pub(super) const fn arguments(&self) -> &[OsString] {
         self.arguments.as_slice()
     }
@@ -126,13 +122,6 @@ impl Invocation {
         }
     }
 
-    /// The driver's passthrough mode uses the same rustc frontend without
-    /// inserting the driver's artificial Cargo environment dependencies.
-    pub(super) fn source_probe(&self, arguments: &mut Vec<OsString>) {
-        arguments.insert(0, "--rustc".into());
-        arguments.extend(self.arguments.iter().cloned());
-    }
-
     /// The compiler does not list response files in dep-info. They are
     /// nevertheless inputs to the effective driver argument sequence.
     pub(super) fn response_inputs(
@@ -160,34 +149,6 @@ impl Invocation {
         // appended Clippy arguments can contribute new response operands.
         expanded.drain(..arguments.len());
         Ok((files, expanded))
-    }
-
-    pub(super) fn synthetic_environment(&self, name: &OsStr) -> bool {
-        self.tracks_driver_environment()
-            && (name == "CLIPPY_ARGS" || (self.enabled() && name == "CLIPPY_CONF_DIR"))
-    }
-
-    /// A successful passthrough must agree with the driver on every
-    /// non-driver observation. Otherwise the raw driver records remain
-    /// authoritative; an ambiguous source observation cannot be discarded.
-    pub(super) fn separate_environment(
-        &self,
-        driver: &mut super::EnvDependencies,
-        source: &[(OsString, Option<OsString>)],
-        policy_known: bool,
-    ) {
-        if !source.iter().all(|entry| driver.contains(entry))
-            || !driver
-                .iter()
-                .all(|entry| self.synthetic_environment(&entry.0) || source.contains(entry))
-        {
-            return;
-        }
-        driver.retain(|(name, _)| {
-            !self.synthetic_environment(name)
-                || (name == "CLIPPY_CONF_DIR" && !policy_known)
-                || source.iter().any(|(source_name, _)| name == source_name)
-        });
     }
 }
 
@@ -220,8 +181,6 @@ mod tests {
         let disabled = Invocation::new(&args, &flags);
         assert!(!disabled.enabled());
         assert_eq!(disabled.arguments(), [] as [OsString; 0]);
-        assert!(disabled.synthetic_environment(OsStr::new("CLIPPY_ARGS")));
-        assert!(!disabled.synthetic_environment(OsStr::new("CLIPPY_CONF_DIR")));
         let args = ["--cap-lints=allow", "--force-warn", "clippy::unwrap_used"].map(OsString::from);
         let mut env = flags.to_vec();
         assert!(!Invocation::new(&args, &env).enabled());
@@ -231,21 +190,6 @@ mod tests {
         assert_eq!(
             enabled.arguments(),
             ["-Dwarnings", "--cfg", "clippy"].map(OsString::from)
-        );
-        assert!(enabled.synthetic_environment(OsStr::new("CLIPPY_CONF_DIR")));
-        let mut probe = vec!["source.rs".into(), "--emit=dep-info".into()];
-        enabled.source_probe(&mut probe);
-        assert_eq!(
-            probe,
-            [
-                "--rustc",
-                "source.rs",
-                "--emit=dep-info",
-                "-Dwarnings",
-                "--cfg",
-                "clippy"
-            ]
-            .map(OsString::from)
         );
     }
 
@@ -262,7 +206,6 @@ mod tests {
         ];
         let invocation = Invocation::new(&arguments, &environment);
         assert!(!invocation.enabled());
-        assert!(!invocation.tracks_driver_environment());
         assert_eq!(invocation.arguments(), [] as [OsString; 0]);
         // A Clippy-only response operand may be absent without preventing a
         // rustc passthrough compilation. The original source env observations
@@ -272,35 +215,7 @@ mod tests {
             invocation.response_inputs(&arguments, directory.path())?,
             (Vec::new(), Vec::new())
         );
-        for (name, value) in environment {
-            assert!(!invocation.synthetic_environment(&name));
-            let original = vec![(name, Some(value))];
-            let mut observed = original.clone();
-            invocation.separate_environment(&mut observed, &original, true);
-            assert_eq!(observed, original);
-        }
         Ok(())
-    }
-
-    #[test]
-    fn separates_only_verified_driver_observations() {
-        let invocation = Invocation::new(&[], &[]);
-        let args = ("CLIPPY_ARGS".into(), Some("flags".into()));
-        let policy = ("CLIPPY_CONF_DIR".into(), Some("policy".into()));
-        let other = ("VALUE".into(), Some("42".into()));
-        let original = vec![args.clone(), policy.clone(), other.clone()];
-        let mut driver = original.clone();
-        invocation.separate_environment(&mut driver, std::slice::from_ref(&other), true);
-        assert_eq!(driver, std::slice::from_ref(&other));
-        let mut driver = original.clone();
-        invocation.separate_environment(&mut driver, &[args.clone(), other.clone()], true);
-        assert_eq!(driver, [args, other.clone()]);
-        let mut driver = original.clone();
-        invocation.separate_environment(&mut driver, std::slice::from_ref(&other), false);
-        assert_eq!(driver, [policy, other]);
-        let mut driver = original.clone();
-        invocation.separate_environment(&mut driver, &[], true);
-        assert_eq!(driver, original);
     }
 
     #[test]
