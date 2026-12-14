@@ -552,7 +552,7 @@ where
 
 fn spawn_native_listener(
     server: Listener,
-    watch_registrations: [sccache_cluster_identity::mesh::ServiceRegistration; 11],
+    watch_registrations: [sccache_cluster_identity::mesh::ServiceRegistration; 10],
 ) -> Result<()> {
     thread::Builder::new()
         .name("native-cache-http".into())
@@ -570,12 +570,11 @@ fn register_native_watches(
     sessions: &Arc<NativeSessions>,
     observe: &Arc<ResultObserver<'static>>,
     gate: &Arc<MaintenanceGate>,
-) -> Result<[sccache_cluster_identity::mesh::ServiceRegistration; 11]> {
+) -> Result<[sccache_cluster_identity::mesh::ServiceRegistration; 10]> {
     let [receipt_open, receipt_update, receipt_events] = receipt_watch::register(tls, sessions)?;
     Ok([
         register_publication_watch(tls, sessions)?,
         register_input_watch(tls, sessions)?,
-        register_dependency_watch(tls, sessions)?,
         receipt_open,
         receipt_update,
         receipt_events,
@@ -697,40 +696,6 @@ fn register_publication_watch(
         })
 }
 
-fn register_dependency_watch(
-    tls: &ClusterListener,
-    sessions: &Arc<NativeSessions>,
-) -> Result<sccache_cluster_identity::mesh::ServiceRegistration> {
-    use crate::build_runtime::wire::{DependencyWatch, MESH_WAIT_DEPENDENCY};
-    let sessions = Arc::downgrade(sessions);
-    tls.mesh()
-        .register(MESH_WAIT_DEPENDENCY, move |peer, body| {
-            let sessions = sessions.clone();
-            async move {
-                ensure!(
-                    peer.role == Role::Node,
-                    "dependency observation requires node identity"
-                );
-                let request: DependencyWatch = codec().with_limit(128).decode(&body)?;
-                let sessions = sessions
-                    .upgrade()
-                    .context("native cache is shutting down")?;
-                let result = sessions
-                    .wait_dependency(
-                        request.ticket,
-                        Publisher::Worker {
-                            peer: peer.id,
-                            job: request.job,
-                        },
-                        request.sequence,
-                    )
-                    .await;
-                drop(sessions);
-                sccache_cluster_identity::mesh::encode(&lease_watch_result(result)?)
-            }
-        })
-}
-
 fn register_input_watch(
     tls: &ClusterListener,
     sessions: &Arc<NativeSessions>,
@@ -796,8 +761,7 @@ fn native_admission_class((_, operation): &(String, String)) -> AdmissionClass {
     match operation.as_str() {
         "admit" | "status" | "poll_input" | "input_prefetch" | "retain_add" | "blob_sources"
         | "retain_sources" | "tree_offer" | "tree_open" | "package_discover" | "package_pin"
-        | "package_workers" | "trace_live" | "begin" | "dependency_request"
-        | "dependency_supply" | "dependency_begin" => AdmissionClass::Metadata,
+        | "package_workers" | "trace_live" | "begin" => AdmissionClass::Metadata,
         _ => AdmissionClass::Bulk,
     }
 }
@@ -2186,23 +2150,6 @@ fn dispatch(
         "input_prefetch" if matches!(publisher, Publisher::Worker { .. }) => {
             let InputPrefetchRequest { ticket, missing } = metadata(request, limit)?;
             sessions.request_inputs(ticket, publisher, missing)?;
-            encode(&(), limit)
-        }
-        "dependency_request" if matches!(publisher, Publisher::Worker { .. }) => {
-            let (ticket, demand) = metadata(request, limit)?;
-            encode(
-                &sessions.dependency_request(ticket, publisher, demand)?,
-                limit,
-            )
-        }
-        "dependency_supply" if publisher == Publisher::Client => {
-            let (ticket, supply) = metadata(request, limit)?;
-            sessions.dependency_supply(ticket, request.id(), supply)?;
-            encode(&(), limit)
-        }
-        "dependency_begin" if matches!(publisher, Publisher::Worker { .. }) => {
-            let (ticket, manifest) = metadata(request, limit)?;
-            sessions.dependency_begin(ticket, publisher, &manifest)?;
             encode(&(), limit)
         }
         "status" if publisher == Publisher::Client => {

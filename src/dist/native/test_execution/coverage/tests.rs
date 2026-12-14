@@ -27,7 +27,6 @@ fn case(name: &str) -> Result<TestCase> {
     let spec = ProfileMode::Exit.configure(
         ExecutionSpec {
             unkeyed_environment: std::collections::BTreeSet::new(),
-            late_link: None,
             incremental_auxiliary: None,
             rust_argument_offset: None,
             incremental_toolchain: None,

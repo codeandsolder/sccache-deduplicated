@@ -10,7 +10,6 @@ pub(super) struct InputSources {
     // Each prepared tree already owns its verified content index. Admission
     // only registers roots; look up the requested digest when needed.
     trees: BTreeMap<TreeId, Vec<PreparedTree>>,
-    initial: BTreeMap<TreeId, usize>,
 }
 
 impl InputSources {
@@ -23,29 +22,10 @@ impl InputSources {
             sources.trees.keys().copied().eq(expected.iter().copied()),
             "prepared native inputs differ from the action declaration"
         );
-        sources.initial = sources
-            .trees
-            .iter()
-            .map(|(&id, variants)| (id, variants.len()))
-            .collect();
         Ok(sources)
     }
 
-    /// The origin resolver also resets its plan on sequence zero. Drop
-    /// snapshots from rejected receipt replays rather than accumulating
-    /// file descriptors and source variants over historical candidates.
-    pub(super) fn reset_dependencies(&mut self) {
-        self.trees.retain(|id, variants| {
-            if let Some(&count) = self.initial.get(id) {
-                variants.truncate(count);
-                true
-            } else {
-                false
-            }
-        });
-    }
-
-    pub(super) fn insert(&mut self, tree: PreparedTree) -> Result<()> {
+    fn insert(&mut self, tree: PreparedTree) -> Result<()> {
         let variants = self.trees.entry(tree.id()).or_default();
         if let Some(first) = variants.first() {
             ensure!(
@@ -166,9 +146,9 @@ mod tests {
         let id = physical.id();
         let other_id = alternative.id();
         let unrelated_id = unrelated.id();
-        let mut sources = InputSources::new(
-            &[physical, retained, unrelated],
-            &BTreeSet::from([id, unrelated_id]),
+        let sources = InputSources::new(
+            &[physical, retained, unrelated, alternative],
+            &BTreeSet::from([id, unrelated_id, other_id]),
         )?;
         let mut actual = Vec::new();
         sources
@@ -178,9 +158,8 @@ mod tests {
             .read_to_end(&mut actual)?;
         assert_eq!(actual, bytes);
         // Losing the requested tree's local inode must not cause a network
-        // fetch when a newly declared linker tree carries the same digest.
+        // fetch when another declared tree carries the same digest.
         std::fs::remove_file(file)?;
-        sources.insert(alternative)?;
         actual.clear();
         sources
             .open(id, blob)?
@@ -202,8 +181,7 @@ mod tests {
         );
         assert_eq!(sources.local(blob).count(), 1);
         assert_eq!(calls.load(Ordering::Relaxed), 0);
-        sources.reset_dependencies();
-        assert!(sources.tree(other_id).is_err());
+        assert!(sources.tree(other_id).is_ok());
         assert!(sources.tree(id).is_ok());
         assert!(sources.tree(unrelated_id).is_ok());
         Ok(())

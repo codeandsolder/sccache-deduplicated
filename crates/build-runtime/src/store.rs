@@ -4176,7 +4176,6 @@ mod duplicate_results;
 mod history;
 #[cfg(target_os = "linux")]
 mod incremental;
-pub use history::AbsenceWitness;
 pub use history::Retirement;
 pub use history::{ResultCatalog, ResultReceipt};
 mod space;

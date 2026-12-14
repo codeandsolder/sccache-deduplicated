@@ -252,27 +252,20 @@ When no crate type is passed, rustc's root parser supplies the effective
 crate attributes (including injected attributes), and its target query
 filters unsupported crate types. The linker invocation count is carried
 with the compilation plan rather than reconstructed from argv.
-The complete source action uses a live linker continuation when the target
-requires an external linker. The compiler waits at the relay while the origin
-resolves native linker operands; the worker invokes the linker in the same
-execution and captures its named sidecars. It does not restart the compiler to
-qualify the linker closure. Whole-source execution needs no unstable flags or
-bootstrap override.
+The complete source action declares the selected toolchain, native linker
+inputs, and companion outputs before admission. The worker runs rustc and its
+normal linker invocation once. Whole-source execution needs no unstable flags
+or bootstrap override.
 
 Internal compiler introspection may use unstable print-only options to
 discover crate types, target properties and output names. Source dependency
 discovery retains the caller's compiler permission.
 
-Discovery records precisely selected operands, including driver-wrapped
-options. Private generated files remain worker-owned; the caller does not
-search for them. The driver's print-only planning query represents verified
-worker-generated operands with private, existence-only placeholders; a query
-that reads their contents is rejected, and the reported operands are mapped
-back into the worker namespace before closure discovery. COFF targets such
-as UEFI use the selected linker's case-insensitive slash/dash option grammar
-and response-file quoting, not GNU ld path heuristics. Explicit search paths,
-input files, and output operands are classified separately; original linker
-arguments are retained.
+Origin preparation resolves declared native inputs, including response files,
+linker scripts and thin-archive references. Private generated files remain
+worker-owned. COFF targets such as UEFI use the selected linker's grammar and
+response-file quoting. Explicit search paths, input files, and output operands
+are classified separately; original linker arguments are retained.
 
 Planned mutable packages select the crate source operand and its module/include
 closure before execution. Other targets in the same package do not implicitly
@@ -284,11 +277,9 @@ package metadata. Immutable registry packages retain their selected source
 tree, and their reachable Rust sources select the program environment inputs.
 Native link candidates and the selected toolchain are inputs to the action.
 
-A live continuation publishes its approved linker invocation snapshots for
-cache lookup. The final result is keyed by the resolved link inputs. A warm
-link receipt is revalidated against current origin inputs. One cold
-whole-source compilation has one compiler execution, regardless of the
-number of linker operands. Statistics count completed actions.
+One cold whole-source compilation has one compiler execution, regardless of
+the number of linker operands. Cache lookup uses the declared result identity;
+there is no linker discovery receipt or replay. Statistics count completed actions.
 
 See [native compilation architecture](Architecture.md) and
 [native cache](NativeCache.md).
@@ -364,8 +355,7 @@ warm/cold metadata and rlibs, and a fat-LTO consumer of a normalized archive.
 Stock Clippy also loads the previous query graph and produces identical
 warm/cold current-source diagnostics. Split-link codegen publishes the original compiler-generated tree, including
 the opaque .rlink and all referenced files. The link action uses the actual declared generated tree and native linker
-inputs. The live linker continuation may append immutable linker operands,
-but never repeats code generation or substitutes a historical working tree. No private serialization, filename or compiler revision qualification
+inputs. All linker operands are declared before execution. No private serialization, filename or compiler revision qualification
 is involved. Byte-level intermediate reproducibility is not a cache contract.
 Stock Clippy integration, dependency-change workloads and workload
 speedup require further qualification.

@@ -48,7 +48,6 @@ fn environment_hashing_preserves_bytes_and_empty_values() -> Result<()> {
 
 #[test]
 fn observed_and_executed_commands_agree_on_native_byte_inputs() -> Result<()> {
-    use crate::wire::LinkRequest;
     let valid = CommandSpec {
         address_space: crate::AddressSpaceLayout::Inherited,
         argv0: None,
@@ -58,14 +57,6 @@ fn observed_and_executed_commands_agree_on_native_byte_inputs() -> Result<()> {
         arguments: vec![Vec::new(), vec![0xff]],
         environment: BTreeMap::from([(vec![0xfe], Vec::new()), (b"VALUE".to_vec(), vec![0xff])]),
         stdin: None,
-    };
-    let observed = |spec: &CommandSpec| LinkRequest {
-        arguments: spec.arguments.clone(),
-        cwd: spec.cwd.clone(),
-        environment: spec.environment.clone(),
-        responses: BTreeMap::new(),
-        snapshots: BTreeMap::new(),
-        existing_paths: BTreeMap::new(),
     };
     let direct = |spec: &CommandSpec| {
         SandboxInvocation::new(
@@ -85,7 +76,6 @@ fn observed_and_executed_commands_agree_on_native_byte_inputs() -> Result<()> {
             spec.umask,
         )
     };
-    observed(&valid).validate()?;
     assert_eq!(SandboxInvocation::from_spec(&valid)?, direct(&valid)?);
     assert_eq!(
         SandboxInvocation::from_spec(&valid)?.input_components()?,
@@ -107,7 +97,6 @@ fn observed_and_executed_commands_agree_on_native_byte_inputs() -> Result<()> {
     }
     for spec in invalid {
         assert!(spec.validate().is_err());
-        assert!(observed(&spec).validate().is_err());
         assert!(SandboxInvocation::from_spec(&spec).is_err());
         assert!(direct(&spec).is_err());
     }

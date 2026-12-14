@@ -792,7 +792,7 @@ impl Resolver<'_> {
             self.file_state,
             self.physical,
         )? {
-            InputPresence::Shadowed | InputPresence::Missing => Ok(RecordedInput::Absent),
+            InputPresence::Missing => Ok(RecordedInput::Absent),
             InputPresence::Generated => {
                 self.closure.paths.opaque = true;
                 self.possible_exports = true;
@@ -875,16 +875,6 @@ pub(super) fn discover(
     let mut closure = LinkClosure::default();
     plan.read_definitions(cwd, read_contents, &mut budget, &mut closure.snapshots)?;
     let search = plan.search_paths(cwd, configuration, physical, &mut closure)?;
-    // Direct names and the initial cwd candidate of positional files do
-    // not depend on archive extraction or ordered fallback searches.
-    super::preflight_paths(
-        cwd,
-        plan.direct_files
-            .iter()
-            .chain(&plan.files)
-            .map(PathBuf::as_path),
-        file_state,
-    )?;
     let mut resolver = Resolver {
         observed: configuration.missing == super::MissingInputPolicy::Observed,
         cwd,

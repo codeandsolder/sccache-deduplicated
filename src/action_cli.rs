@@ -330,7 +330,6 @@ fn prepare(
     )?;
     let spec = ExecutionSpec {
         unkeyed_environment: std::collections::BTreeSet::new(),
-        late_link: None,
         incremental_auxiliary: None,
         rust_argument_offset: None,
         incremental_toolchain: None,
@@ -365,7 +364,6 @@ fn prepare(
     let receipt = validate_delivery(base, declaration.receipt, &destinations, &physical_inputs)?;
     Ok((
         ActionSubmission {
-            dependency_resolver: None,
             spec,
             mode: ActionMode::Reuse,
             inputs,

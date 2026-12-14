@@ -1197,7 +1197,7 @@ impl NativeCompilerClient {
                                 // SAFETY: geteuid only queries process credentials.
                                 unsafe { libc::geteuid() },
                             ),
-                            (submission.retained, submission.dependency_resolver),
+                            submission.retained,
                         )
                     }),
                 );
@@ -1246,7 +1246,6 @@ impl NativeCompilerClient {
         let result = Arc::clone(&self)
             .execute_action(
                 broker::ActionSubmission {
-                    dependency_resolver: None,
                     spec: plan.spec,
                     mode,
                     inputs: plan.inputs,
@@ -1844,7 +1843,6 @@ fn select_additional_inputs<'a>(
 #[derive(Clone)]
 struct CompilerPlan {
     runtime_coordinates: Vec<dist::PathLayout>,
-    live_companions: crate::build_runtime::wire::LinkOutputs,
     runtime_private_roots: BTreeSet<BuildPath>,
     spec: ExecutionSpec,
     inputs: Vec<PreparedTree>,
@@ -2199,14 +2197,12 @@ impl CompilerPlan {
             } else {
                 self.spec.outputs.insert(name.clone(), declared);
             }
-            if let Some(previous) = self.destinations.insert(name.clone(), destination.clone()) {
+            if let Some(previous) = self.destinations.insert(name, destination.clone()) {
                 ensure!(
                     previous == destination,
                     "linker companion destination changed"
                 );
             }
-            self.live_companions
-                .insert(name.clone(), self.spec.outputs[&name].clone());
         }
         self.spec.validate()
     }
@@ -2428,7 +2424,6 @@ impl CompilerPlan {
         .map(|identity| extend_compiler_identity(identity, link_identity));
         let spec = ExecutionSpec {
             unkeyed_environment,
-            late_link: None,
             rust_argument_offset,
             incremental_toolchain: rust_argument_offset.map(|_| toolchain.incremental_identity),
             incremental_auxiliary,
@@ -2445,7 +2440,6 @@ impl CompilerPlan {
         spec.validate()?;
         Ok(Self {
             runtime_coordinates: vec![source_coordinates, toolchain.coordinates],
-            live_companions: BTreeMap::new(),
             runtime_private_roots: private_roots,
             spec,
             inputs,
@@ -4960,7 +4954,6 @@ void payload(void) {
         ] {
             std::fs::write(cwd.join("blob7.bin"), payload)?;
             let plan = prepare()?;
-            assert!(!plan.spec.discovers_dependencies());
             let key = plan.spec.action_request()?.action_fingerprint()?;
             assert_ne!(previous.as_ref(), Some(&key));
             let policy = ExecutionPolicy {
@@ -5112,7 +5105,6 @@ pub fn value() -> u32 { 42 }
             max_result_bytes: 64 << 20,
             compiler_cgroup: None,
         };
-        assert!(!plan.spec.discovers_dependencies());
         let captured = execute_declared_once(&plan, &fixture.store, &policy)?;
         assert!(
             captured.status().success(),

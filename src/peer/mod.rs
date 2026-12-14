@@ -4484,7 +4484,6 @@ mod scheduler_tests {
             recompute: None,
             spec: ExecutionSpec {
                 unkeyed_environment: std::collections::BTreeSet::new(),
-                late_link: None,
                 incremental_auxiliary: None,
                 rust_argument_offset: None,
                 incremental_toolchain: None,
