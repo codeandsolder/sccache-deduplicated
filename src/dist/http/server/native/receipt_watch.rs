@@ -437,7 +437,9 @@ mod tests {
                 },
                 &observe,
             )?;
-            run(&actor, receiver, claims, observe).await
+            let result = run(&actor, receiver, &mut claims, observe).await;
+            drop(claims);
+            result
         }));
         let wait = Duration::from_secs(2);
         assert_eq!(
