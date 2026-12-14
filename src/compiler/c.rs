@@ -1283,6 +1283,34 @@ struct CCompilation<I: CCompilerImpl> {
     env_vars: Vec<(OsString, OsString)>,
 }
 
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) fn static_probe_compilation<I: CCompilerImpl>(
+    compiler: I,
+    executable: PathBuf,
+    parsed_args: ParsedArguments,
+    source: super::static_probe::Source,
+    cwd: PathBuf,
+    env_vars: Vec<(OsString, OsString)>,
+) -> Box<dyn Compilation> {
+    let relocate_native_object = super::canonical_native::relocatable_object(&parsed_args);
+    Box::new(CCompilation {
+        parsed_args,
+        eligibility: NativeEligibility::Ready,
+        native_resolution: None,
+        address_space: crate::build_runtime::AddressSpaceLayout::Inherited,
+        relocate_native_object,
+        relocate_split_dwarf: false,
+        gcov_delivery: None,
+        source: CSourceInput::Probe(source),
+        known_executables: Some(HashSet::new()),
+        empty_translation_unit: None,
+        executable,
+        compiler,
+        cwd,
+        env_vars,
+    })
+}
+
 /// Supported C compilers.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum CCompilerKind {
@@ -2247,25 +2275,16 @@ where
                 b"sccache-static-source-replay-v1\0",
                 &(generation, self.executable_digest, source.identity()),
             )?;
-            let relocate_native_object = super::canonical_native::relocatable_object(&parsed_args);
             return Ok(HashResult {
                 key: ContentId(key),
-                compilation: Box::new(CCompilation {
+                compilation: static_probe_compilation(
+                    self.compiler.clone(),
+                    self.executable.clone(),
                     parsed_args,
-                    eligibility: NativeEligibility::Ready,
-                    native_resolution: None,
-                    address_space: crate::build_runtime::AddressSpaceLayout::Inherited,
-                    relocate_native_object,
-                    relocate_split_dwarf: false,
-                    gcov_delivery: None,
-                    source: CSourceInput::Probe(source),
-                    known_executables: Some(HashSet::new()),
-                    empty_translation_unit: None,
-                    executable: self.executable.clone(),
-                    compiler: self.compiler.clone(),
+                    source,
                     cwd,
                     env_vars,
-                }),
+                ),
             });
         }
         #[cfg(all(feature = "dist-client", target_os = "linux"))]

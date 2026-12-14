@@ -99,6 +99,12 @@ pub(super) fn capture(
         || super::canonical_native::serialized_compiler_paths(args)
         || !ordinary_options(args)
         || !ordinary_environment(environment)
+        || args
+            .preprocessor_args
+            .iter()
+            .chain(&args.common_args)
+            .chain(&args.arch_args)
+            .any(|arg| memchr::memmem::find(arg.as_encoded_bytes(), ROOT.as_bytes()).is_some())
     {
         return None;
     }
@@ -138,6 +144,14 @@ pub(super) fn capture(
         && args.input != Path::new("/dev/null")
         && args.input.file_name().and_then(|n| n.to_str()).is_none()
     {
+        return None;
+    }
+    let mut has_token = false;
+    let _ = tokens_are_closed(&bytes, true, &mut |_| {
+        has_token = true;
+        true
+    });
+    if !has_token && closed_source(&bytes) {
         return None;
     }
     let closed = super::canonical_native::project_coordinate(cwd)
@@ -180,57 +194,23 @@ fn ordinary_options(args: &ParsedArguments) -> bool {
             let Ok(arg) = arg else {
                 return false;
             };
-            if matches!(arg, Argument::Raw(_)) {
+            if matches!(arg, Argument::Raw(_)) || super::c::is_native_codegen_arg(arg.flag_or_raw())
+            {
                 return false;
             }
             let flag = arg.flag_or_raw().as_encoded_bytes();
-            if [
-                b"-fdiagnostics-".as_slice(),
-                b"-fdump-",
-                b"-save-temps",
-                b"-Wp,",
-                b"-Wa,",
-                b"-Wl,",
-                b"-X",
-                b"-frecord-",
-                b"-grecord-",
-                b"-fstack-usage",
-                b"-fcallgraph-info",
-                b"-fprofile",
-                b"-fmodule",
-                b"-flto",
-                b"-gsplit",
-                b"-B",
-                b"-specs",
-                b"--specs",
-                b"--config",
-                b"-fplugin",
-                b"-fpass-plugin",
-                b"-fdebug-prefix-map",
-                b"-ffile-prefix-map",
-                b"-fmacro-prefix-map",
-                b"-fdebug-compilation-dir",
-                b"-fcoverage-compilation-dir",
-            ]
-            .iter()
-            .any(|prefix| flag.starts_with(prefix))
-                || super::c::is_native_codegen_arg(arg.flag_or_raw())
-                || matches!(
-                    flag,
-                    b"-v"
-                        | b"-###"
-                        | b"-Q"
-                        | b"-H"
-                        | b"-E"
-                        | b"-S"
-                        | b"-M"
-                        | b"-MM"
-                        | b"-dM"
-                        | b"-dD"
-                        | b"-dN"
-                        | b"-P"
-                        | b"-fsyntax-only"
-                )
+            // The typed parser strips the comma from forwarding options.
+            // Neither their raw spelling nor their parsed form is scalar.
+            if matches!(flag, b"-Wp" | b"-Wa" | b"-Wl" | b"-mllvm" | b"-mmlir")
+                || [
+                    b"-Wp,".as_slice(),
+                    b"-Wa,",
+                    b"-Wl,",
+                    b"-X",
+                    b"-fdiagnostics-",
+                ]
+                .iter()
+                .any(|p| flag.starts_with(p))
             {
                 return false;
             }
@@ -246,16 +226,26 @@ fn ordinary_options(args: &ParsedArguments) -> bool {
                 || flag.starts_with(b"-O")
                 || flag.starts_with(b"-m")
                 || flag.starts_with(b"-std=")
-                || flag.starts_with(b"-g")
-                || flag.starts_with(b"-D")
-                || flag.starts_with(b"-U")
                 || matches!(
                     flag,
                     b"-pipe"
                         | b"-pedantic"
                         | b"-pedantic-errors"
-                        | b"-fno-record-gcc-switches"
+                        | b"-g0"
                         | b"-gno-record-gcc-switches"
+                        | b"-fno-record-gcc-switches"
+                        | b"-fPIC"
+                        | b"-fpic"
+                        | b"-fPIE"
+                        | b"-fpie"
+                        | b"-fno-pic"
+                        | b"-fno-pie"
+                        | b"-fno-builtin"
+                        | b"-ffreestanding"
+                        | b"-fno-strict-aliasing"
+                        | b"-fno-stack-protector"
+                        | b"-fstack-protector"
+                        | b"-fstack-protector-strong"
                 )
         })
 }
@@ -368,7 +358,27 @@ pub(super) fn closed_source(bytes: &[u8]) -> bool {
 }
 
 fn closed_tokens(bytes: &[u8], comments: bool) -> bool {
-    tokens_are_closed(bytes, comments, &mut |word| !word.starts_with(b"__"))
+    tokens_are_closed(bytes, comments, &mut |word| !location_builtin(word))
+}
+
+fn location_builtin(word: &[u8]) -> bool {
+    matches!(
+        word,
+        b"__FILE__"
+            | b"__BASE_FILE__"
+            | b"__FILE_NAME__"
+            | b"__LINE__"
+            | b"__INCLUDE_LEVEL__"
+            | b"__TIMESTAMP__"
+            | b"__DATE__"
+            | b"__TIME__"
+            | b"__COUNTER__"
+            | b"__asm"
+            | b"__asm__"
+            | b"__pragma"
+    ) || word.starts_with(b"__builtin_")
+        || word.starts_with(b"__has_")
+        || word.starts_with(b"__is_")
 }
 
 fn tokens_are_closed(
@@ -386,8 +396,12 @@ fn tokens_are_closed(
     {
         return false;
     }
+    let mut line_start = true;
     while let Some(&first) = bytes.first() {
         if first.is_ascii_whitespace() {
+            if first == b'\n' {
+                line_start = true;
+            }
             bytes = &bytes[1..];
             continue;
         }
@@ -405,9 +419,45 @@ fn tokens_are_closed(
             if memchr::memmem::find(&bytes[2..2 + end], b"/*").is_some() {
                 return false;
             }
+            if bytes[..end + 4].contains(&b'\n') {
+                line_start = true;
+            }
             bytes = &bytes[end + 4..];
             continue;
         }
+        if first == b'#' && comments && line_start {
+            // Inspect every branch, not just the branch selected by a
+            // guessed preprocessor. These directives cannot introduce a
+            // filesystem read or change source coordinates; their complete
+            // token bodies are still checked, including unused definitions.
+            let rest = &bytes[1..];
+            let rest = &rest[rest
+                .iter()
+                .take_while(|&&b| matches!(b, b' ' | b'\t'))
+                .count()..];
+            let n = word_len(rest);
+            if !matches!(
+                &rest[..n],
+                b"define"
+                    | b"undef"
+                    | b"if"
+                    | b"ifdef"
+                    | b"ifndef"
+                    | b"elif"
+                    | b"elifdef"
+                    | b"elifndef"
+                    | b"else"
+                    | b"endif"
+                    | b"error"
+                    | b"warning"
+            ) {
+                return false;
+            }
+            bytes = &rest[n..];
+            line_start = false;
+            continue;
+        }
+        line_start = false;
         if matches!(first, b'#' | b'\\' | b'@' | 0x60 | b'$') {
             return false;
         }
@@ -492,7 +542,7 @@ pub(super) fn macros_are_closed(source: &[u8], definitions: &[u8]) -> bool {
         proven: &mut BTreeSet<Vec<u8>>,
         depth: usize,
     ) -> bool {
-        if depth > 64 {
+        if depth > 64 || location_builtin(name) {
             return false;
         }
         if proven.contains(name) {
@@ -587,6 +637,7 @@ mod tests {
             "/* #include \"missing\" */ int x;",
             "int x = sizeof(\"__FILE__\");",
             "template<class T> struct X{T v;};",
+            "#define N 42\n#if N > 1\nint a[N];\n#else\nint a[1];\n#endif\n",
         ] {
             assert!(closed_source(src.as_bytes()), "{src}");
         }
@@ -604,6 +655,9 @@ mod tests {
             "R\"(file)\"",
             "import std;",
             "export module example;",
+            "#define CAT(a,b) a ## b\nint x;",
+            "#if 0\n#include <other.h>\n#endif\nint x;",
+            "#line 100 \"other.c\"\nint x;",
         ] {
             assert!(!closed_source(src.as_bytes()), "{src}");
         }
@@ -636,6 +690,10 @@ mod tests {
     }
     #[test]
     fn actual_macro_inventory_rejects_transitive_path_dependencies() {
+        assert!(macros_are_closed(
+            b"#if __SIZEOF_INT__ == 4\nint x;\n#else\nint y;\n#endif",
+            b"#define __SIZEOF_INT__ 4\n"
+        ));
         assert!(macros_are_closed(
             b"int n = VALUE;",
             b"#define VALUE OTHER\n#define OTHER 123\n"
