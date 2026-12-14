@@ -385,10 +385,7 @@ impl PendingAction {
         };
         let manifest = self.result.context("missing result declaration")?;
         let lease = if let Some(dependency) = self.dependency {
-            let fingerprint = self
-                .request
-                .resolved_dependencies(dependency.evidence())?
-                .action_fingerprint()?;
+            let fingerprint = self.request.resolved_dependencies()?.action_fingerprint()?;
             self.permit
                 .publish_discovery(
                     peer,

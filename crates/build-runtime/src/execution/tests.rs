@@ -212,14 +212,12 @@ fn shell_output_fixture(
     let spec = ExecutionSpec {
         unkeyed_environment: std::collections::BTreeSet::new(),
         late_link: None,
-        runtime_dependencies: crate::wire::RuntimeDependencies::Static,
         incremental_auxiliary: None,
         rust_argument_offset: None,
         incremental_toolchain: Some(ContentId::of(b"test-toolchain")),
         early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
         working_inputs: std::collections::BTreeSet::new(),
-        working_producer: None,
         scratch: std::collections::BTreeSet::new(),
         platform,
         root: ExecutionRoot {
@@ -307,7 +305,7 @@ fn composed_caller_hardlinks_retain_worker_inode_and_write_propagation() -> Resu
         0,
         crate::TreeLayer {
             tree: shell,
-            kind: crate::TreeLayerKind::Immutable,
+
             source: None,
             destination: None,
         },
@@ -652,10 +650,10 @@ fn distinct_roots_execute_their_own_source_bytes_via_cached_file_overlays() -> R
     drop(view);
     assert_eq!(output(&spec)?, b"second");
 
-    verify_observed_mount_identity(&mut spec, &store, &policy)
+    verify_declared_mount_identity(&mut spec, &store, &policy)
 }
 
-fn verify_observed_mount_identity(
+fn verify_declared_mount_identity(
     spec: &mut ExecutionSpec,
     store: &NativeStore,
     policy: &ExecutionPolicy,
@@ -663,7 +661,6 @@ fn verify_observed_mount_identity(
     // A real compiler may compare devices to select an input. Warm and
     // cold resident views must expose the same mount topology to an observed
     // action, including its linker continuation.
-    spec.runtime_dependencies = crate::wire::RuntimeDependencies::Observe { max_attempts: 2 };
     spec.command.arguments[1] = br#"set -e
 source=$(/usr/bin/stat -c %d /src/source)
 header=$(/usr/bin/stat -c %d /src/header-000)
@@ -685,7 +682,7 @@ test -n "$source" && test "$source" = "$header""#
             &mut || Ok(()),
             None,
         )?;
-        assert!(result.status.success(), "observed input devices differ");
+        assert!(result.status.success(), "declared input devices differ");
     }
     Ok(())
 }
@@ -713,14 +710,12 @@ fn executes_from_content_addressed_inputs_and_captures_outputs_without_archives(
     let mut spec = ExecutionSpec {
         unkeyed_environment: std::collections::BTreeSet::new(),
         late_link: None,
-        runtime_dependencies: crate::wire::RuntimeDependencies::Static,
         incremental_auxiliary: None,
         rust_argument_offset: None,
         incremental_toolchain: Some(ContentId::of(b"test-toolchain")),
         early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
         working_inputs: std::collections::BTreeSet::new(),
-        working_producer: None,
         scratch: std::collections::BTreeSet::new(),
         platform, root: ExecutionRoot { id: root, recipe: TreeRecipe::union(metadata(0o755), [root]) },
         mounts: BTreeMap::from([(BuildPath::new(b"/src".to_vec())?, src)]),
@@ -950,14 +945,12 @@ fn rejects_symlink_and_fifo_outputs_without_following_or_blocking() -> Result<()
     let spec = ExecutionSpec {
         unkeyed_environment: std::collections::BTreeSet::new(),
         late_link: None,
-        runtime_dependencies: crate::wire::RuntimeDependencies::Static,
         incremental_auxiliary: None,
         rust_argument_offset: None,
         incremental_toolchain: Some(ContentId::of(b"test-toolchain")),
         early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
         working_inputs: std::collections::BTreeSet::new(),
-        working_producer: None,
         scratch: std::collections::BTreeSet::new(),
         platform: ContentId::of(b"platform"),
         root: ExecutionRoot {
@@ -1029,7 +1022,6 @@ fn generated_identity_spec() -> Result<ExecutionSpec> {
     Ok(ExecutionSpec {
         unkeyed_environment: std::collections::BTreeSet::new(),
         late_link: None,
-        runtime_dependencies: crate::wire::RuntimeDependencies::Static,
         incremental_auxiliary: None,
         rust_argument_offset: None,
         incremental_toolchain: Some(ContentId::of(b"test-toolchain")),
@@ -1038,7 +1030,6 @@ fn generated_identity_spec() -> Result<ExecutionSpec> {
             semantic: ContentId::of(b"compiler"),
         }),
         working_inputs: std::collections::BTreeSet::new(),
-        working_producer: None,
         scratch: std::collections::BTreeSet::new(),
         platform: ContentId::of(b"platform"),
         root: ExecutionRoot {
@@ -1828,7 +1819,6 @@ fn dependent_action_consumes_owned_inputs_and_preserves_immutable_inputs() -> Re
     let stage = store.publish_tree(tree, staged)?;
     let mut recipe = codegen.root.recipe.clone();
     recipe.layers.push(TreeLayer {
-        kind: crate::TreeLayerKind::Immutable,
         tree: stage,
         source: None,
         destination: Some(TreePath::new(b"out".to_vec())?),
@@ -2848,7 +2838,11 @@ fn assert_live_link_probes(
     ] {
         expected.insert(
             query(shadowed, LinkProbeKind::Contents)?,
-            if execution.build.observed {
+            if cfg!(all(
+                feature = "normalized-discovery",
+                target_env = "gnu",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )) {
                 LinkProbeOutcome::Shadowed
             } else {
                 LinkProbeOutcome::Missing
@@ -2858,11 +2852,7 @@ fn assert_live_link_probes(
     for kind in [LinkProbeKind::RegularFile, LinkProbeKind::Contents] {
         expected.insert(
             query(b"/tmp/not-regular", kind)?,
-            if execution.build.observed {
-                LinkProbeOutcome::Shadowed
-            } else {
-                LinkProbeOutcome::Missing
-            },
+            LinkProbeOutcome::Shadowed,
         );
     }
     assert_eq!(
@@ -3172,7 +3162,7 @@ fn assert_modified_link_probes(
 ))]
 #[test]
 #[ignore = "requires Linux Bubblewrap, ptrace and ldd"]
-fn observed_linker_probes_share_live_compiler_namespace() -> Result<()> {
+fn live_linker_probes_share_live_compiler_namespace() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = NativeStore::open(&dir.path().join("store"))?;
     let root = shell_root_with_tools(&store, LIVE_LINK_TOOLS)?;
@@ -3189,7 +3179,6 @@ fn observed_linker_probes_share_live_compiler_namespace() -> Result<()> {
     spec.root = live_link_mutable_inputs(&store, root)?;
     let control = BuildPath::new(b"/other".to_vec())?;
     spec.scratch.insert(control.clone());
-    spec.runtime_dependencies = crate::wire::RuntimeDependencies::Observe { max_attempts: 2 };
     spec.late_link = Some(crate::wire::LinkContinuation {
         control: control.clone(),
         relay_arguments: spec.command.arguments.clone(),
@@ -3197,20 +3186,26 @@ fn observed_linker_probes_share_live_compiler_namespace() -> Result<()> {
     });
     let inputs = acquire_execution_inputs(&spec, &store)?;
     let mut count = 0;
-    let mut approved = false;
-    let execution = execute_observed(
-        &spec, &store, &policy, &inputs, || Ok(()), |_| {},
-        ObservationAttempt {
+    let execution = execute_with_linker(
+        &spec,
+        &store,
+        &policy,
+        &inputs,
+        None,
+        || Ok(()),
+        ExecutionObserver {
+            phase: |_| {},
             early: None,
-            approve_early: None,
-            metadata_limit: 8 << 20,
-            linker: Some(&mut LiveLinker {
-                control, metadata_limit: 4096, max_requests: 1,
-                resolve: &mut |request, execution, check| {
-                    count += 1;
-                    assert_live_link_probes(execution, check)?;
-                    assert_modified_link_probes(execution, check)?;
-                    execution.run(&CommandSpec {
+        },
+        &mut LiveLinker {
+            control,
+            metadata_limit: 4096,
+            max_requests: 1,
+            resolve: &mut |request, execution, check| {
+                count += 1;
+                assert_live_link_probes(execution, check)?;
+                assert_modified_link_probes(execution, check)?;
+                execution.run(&CommandSpec {
             address_space: crate::AddressSpaceLayout::Inherited,
             argv0: None,
                         executable: BuildPath::new(b"/bin/sh".to_vec())?,
@@ -3219,26 +3214,13 @@ fn observed_linker_probes_share_live_compiler_namespace() -> Result<()> {
                         environment: request.environment.clone(),
                         stdin: None, umask: 0o022,
                     }, check)
-                },
-            }),
-            approve: &mut |status, receipt, _| {
-                ensure!(status.success(), "observed linker fixture failed");
-                receipt.validate()?;
-                assert!(receipt.observations.iter().any(|entry| matches!(
-                    entry,
-                    crate::runtime_receipt::RuntimeObservation::Lookup { path, outcome: crate::runtime_receipt::LookupOutcome::Success { .. }, .. }
-                    if path.as_bytes() == b"/tmp/alias"
-                )));
-                approved = true;
-                Ok(true)
             },
         },
-    )?.context("observed linker attempt not approved")?;
+    )?;
     assert_eq!(count, 1);
-    assert!(approved);
     let result = execution
         .successful_result()
-        .context("missing observed linker output")?;
+        .context("missing live linker output")?;
     let mut bytes = Vec::new();
     execution
         .open_blob(result.outputs["object"].test_file_blob().id)?
@@ -3254,9 +3236,8 @@ fn observed_linker_probes_share_live_compiler_namespace() -> Result<()> {
 ))]
 #[test]
 #[ignore = "requires Linux Bubblewrap, ptrace and ldd"]
-fn observed_early_artifact_precedes_final_validation() -> Result<()> {
-    use crate::runtime_receipt::{LookupOutcome, RuntimeObservation};
-    use std::cell::{Cell, RefCell};
+fn declared_early_artifact_precedes_final_capture() -> Result<()> {
+    use std::cell::Cell;
     let dir = tempfile::tempdir()?;
     let store = NativeStore::open(&dir.path().join("store"))?;
     let root = shell_root(&store)?;
@@ -3268,7 +3249,6 @@ printf 'metadata' > /out/nested/metadata.rmeta
 printf '%s\n' '{"$message_type":"artifact","emit":"metadata","artifact":"/out/nested/metadata.rmeta"}' >&2
 printf 'object' > /out/nested/object"#,
     )?;
-    spec.runtime_dependencies = crate::wire::RuntimeDependencies::Observe { max_attempts: 2 };
     spec.outputs.insert(
         "metadata".into(),
         OutputSpec {
@@ -3279,86 +3259,39 @@ printf 'object' > /out/nested/object"#,
     );
     spec.early_outputs.insert("metadata".into());
     let inputs = acquire_execution_inputs(&spec, &store)?;
-    for approved in [false, true] {
-        let proof = RefCell::new(None);
-        let delivered = Cell::new(false);
-        let result = execute_observed(
-            &spec, &store, &policy, &inputs, || Ok(()), |_| {},
-            ObservationAttempt {
-                metadata_limit: 8 << 20,
-                linker: None,
-                early: Some(EarlyArtifactObserver {
-                    outputs: &spec.early_outputs,
-                    ready: &mut |artifact| {
-                        assert!(approved);
-                        assert!(proof.borrow().is_some());
-                        assert_eq!(artifact.name, "metadata");
-                        delivered.set(true);
-                        Ok(())
-                    },
-                }),
-                approve_early: Some(&mut |artifact, receipt, _| {
-                    receipt.validate()?;
-                    assert!(receipt.observations.iter().any(|entry| matches!(
-                        entry, RuntimeObservation::Lookup { path, outcome: LookupOutcome::Error(libc::ENOENT), .. }
-                        if path.as_bytes() == b"/src/missing"
-                    )));
+    let delivered = Cell::new(false);
+    let result = execute(
+        &spec,
+        &store,
+        &policy,
+        &inputs,
+        None,
+        || Ok(()),
+        ExecutionObserver {
+            phase: |_| {},
+            early: Some(EarlyArtifactObserver {
+                outputs: &spec.early_outputs,
+                ready: &mut |artifact| {
+                    assert_eq!(artifact.name, "metadata");
                     assert_eq!(artifact.receipt()?.blob.id, ContentId::of(b"metadata"));
-                    assert!(proof.replace(Some(receipt)).is_none());
-                    Ok(approved)
-                }),
-                approve: &mut |status, receipt, _| {
-                    ensure!(status.success(), "observed early fixture failed");
-                    assert_eq!(delivered.get(), approved);
-                    let prefix = proof.borrow();
-                    let prefix = prefix.as_ref().context("missing early proof")?;
-                    let mut observations = receipt.observations.iter();
-                    assert!(prefix.observations.iter().all(|entry| observations.any(|actual| actual == entry)));
-                    Ok(true)
+                    delivered.set(true);
+                    Ok(())
                 },
-            },
-        )?.context("missing approved execution")?;
-        let manifest = result.successful_result().context("missing result")?;
-        assert_eq!(
-            manifest.outputs["metadata"].test_file_blob().id,
-            ContentId::of(b"metadata")
-        );
-        assert_eq!(
-            manifest.outputs["object"].test_file_blob().id,
-            ContentId::of(b"object")
-        );
-    }
+            }),
+        },
+    )?;
+    assert!(delivered.get());
+    let manifest = result.successful_result().context("missing result")?;
+    assert_eq!(
+        manifest.outputs["metadata"].test_file_blob().id,
+        ContentId::of(b"metadata")
+    );
+    assert_eq!(
+        manifest.outputs["object"].test_file_blob().id,
+        ContentId::of(b"object")
+    );
+
     Ok(())
-}
-
-#[cfg(all(
-    feature = "normalized-discovery",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-struct RuntimeFixtureCaller(bool);
-
-#[cfg(all(
-    feature = "normalized-discovery",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-impl crate::runtime_receipt::validation::CallerNamespace for RuntimeFixtureCaller {
-    fn discover(
-        &mut self,
-        path: &BuildPath,
-    ) -> Result<crate::runtime_receipt::validation::CallerEntry> {
-        use crate::runtime_receipt::{overlay::PathKind, validation::CallerEntry};
-        Ok(if self.0 && path.as_bytes() == b"/src/selected" {
-            CallerEntry::Present(PathKind::File)
-        } else {
-            CallerEntry::Absent
-        })
-    }
-
-    fn children(&mut self, _: &BuildPath) -> Result<Vec<Vec<u8>>> {
-        Ok(Vec::new())
-    }
 }
 
 #[cfg(all(
@@ -3368,11 +3301,7 @@ impl crate::runtime_receipt::validation::CallerNamespace for RuntimeFixtureCalle
 ))]
 #[test]
 #[ignore = "requires Linux Bubblewrap, ptrace and ldd"]
-fn observed_retry_captures_only_the_approved_attempt() -> Result<()> {
-    use crate::runtime_receipt::{
-        namespace::ManifestNamespace,
-        validation::{Validation, reconcile},
-    };
+fn declared_missing_input_returns_original_result_without_retry() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = NativeStore::open(&dir.path().join("store"))?;
     let id = shell_root(&store)?;
@@ -3382,7 +3311,6 @@ fn observed_retry_captures_only_the_approved_attempt() -> Result<()> {
         ContentId::of(b"runtime retry"),
         br#"if test -f selected; then IFS= read -r value < selected; else value=missing; fi; printf '%s' "$value" > /out/nested/object"#,
     )?;
-    spec.runtime_dependencies = crate::wire::RuntimeDependencies::Observe { max_attempts: 2 };
     for attempt in 0..2 {
         let leases = acquire_execution_inputs(&spec, &store)?;
         let root = store.resident_recipe(
@@ -3393,40 +3321,29 @@ fn observed_retry_captures_only_the_approved_attempt() -> Result<()> {
                 .collect(),
             &mut || Ok(()),
         )?;
-        let ns = ManifestNamespace::new(root.manifest(), BTreeMap::new())?;
-        let mut caller = RuntimeFixtureCaller(attempt == 0);
-        let mut decision = None;
-        let result = execute_observed(
+        let result = execute(
             &spec,
             &store,
             &policy,
             &leases,
+            None,
             || Ok(()),
-            |_| {},
-            ObservationAttempt {
+            ExecutionObserver {
+                phase: |_| {},
                 early: None,
-                approve_early: None,
-                metadata_limit: 8 << 20,
-                linker: None,
-                approve: &mut |status, receipt, _| {
-                    ensure!(status.success(), "observed fixture failed");
-                    // Report exact observations on validation failure.
-                    let validated = reconcile(
-                        &ns,
-                        &mut caller,
-                        &receipt,
-                        &std::collections::BTreeSet::new(),
-                        &std::collections::BTreeSet::new(),
-                    )
-                    .with_context(|| format!("actual receipt: {receipt:?}"))?;
-                    decision = Some(validated);
-                    Ok(matches!(validated, Validation::Verified(_)))
-                },
             },
         )?;
+        let expected = if attempt == 0 {
+            b"missing".as_slice()
+        } else {
+            b"selected".as_slice()
+        };
+        let manifest = result.successful_result().context("missing output")?;
+        assert_eq!(
+            manifest.outputs["object"].test_file_blob().id,
+            ContentId::of(expected)
+        );
         if attempt == 0 {
-            assert_eq!(decision, Some(Validation::Retry));
-            assert!(result.is_none(), "discarded attempt exposed outputs");
             let mut manifest = root.manifest().clone();
             let blob = store.stage(&b"selected\n"[..])?;
             manifest.entries.insert(
@@ -3441,17 +3358,6 @@ fn observed_retry_captures_only_the_approved_attempt() -> Result<()> {
                 id: extended,
                 recipe: TreeRecipe::union(metadata(0o755), [extended]),
             };
-        } else {
-            assert!(matches!(decision, Some(Validation::Verified(_))));
-            let result = result.context("approved attempt lost result")?;
-            let manifest = result
-                .successful_result()
-                .context("missing approved output")?;
-            let mut bytes = Vec::new();
-            result
-                .open_blob(manifest.outputs["object"].test_file_blob().id)?
-                .read_to_end(&mut bytes)?;
-            assert_eq!(bytes, b"selected");
         }
     }
     Ok(())
@@ -3465,10 +3371,6 @@ fn observed_retry_captures_only_the_approved_attempt() -> Result<()> {
 #[test]
 #[ignore = "requires Linux Bubblewrap, ptrace and ldd"]
 fn concurrent_namespace_operations_preserve_observation_order() -> Result<()> {
-    use crate::runtime_receipt::{
-        namespace::ManifestNamespace,
-        validation::{Validation, reconcile},
-    };
     let dir = tempfile::tempdir()?;
     let store = NativeStore::open(&dir.path().join("store"))?;
     let id = shell_root_with_tools(
@@ -3480,7 +3382,7 @@ fn concurrent_namespace_operations_preserve_observation_order() -> Result<()> {
             "/usr/bin/mkfifo",
         ],
     )?;
-    let (mut spec, policy) = shell_output_fixture(
+    let (spec, policy) = shell_output_fixture(
         dir.path(),
         id,
         ContentId::of(b"concurrent runtime namespace"),
@@ -3517,44 +3419,13 @@ exec 4>&-
 wait "$consumer"
 printf 'complete' > /out/nested/object"#,
     )?;
-    spec.runtime_dependencies = crate::wire::RuntimeDependencies::Observe { max_attempts: 2 };
-    let leases = acquire_execution_inputs(&spec, &store)?;
-    let root = store.lookup_tree(id)?.context("missing initial tree")?;
-    let ns = ManifestNamespace::new(root.manifest(), BTreeMap::new())?;
-    let result = execute_observed(
-        &spec,
-        &store,
-        &policy,
-        &leases,
-        || Ok(()),
-        |_| {},
-        ObservationAttempt {
-            early: None,
-            approve_early: None,
-            metadata_limit: 64 << 20,
-            linker: None,
-            approve: &mut |status, receipt, _| {
-                ensure!(status.success(), "concurrent namespace fixture failed");
-                assert!(matches!(
-                    reconcile(
-                        &ns,
-                        &mut RuntimeFixtureCaller(false),
-                        &receipt,
-                        &BTreeSet::new(),
-                        &BTreeSet::new()
-                    )?,
-                    Validation::Verified(_)
-                ));
-                Ok(true)
-            },
-        },
-    )?;
-    assert!(
-        result
-            .context("missing result")?
-            .successful_result()
-            .is_some()
+    let result = execute_test(&spec, &store, &policy, None, || Ok(()))?;
+    let manifest = result.successful_result().context("missing result")?;
+    assert_eq!(
+        manifest.outputs["object"].test_file_blob().id,
+        ContentId::of(b"complete")
     );
+
     Ok(())
 }
 
@@ -3681,53 +3552,6 @@ fn descriptor_aliases_preserve_unnamed_and_unlinked_inodes() -> Result<()> {
     target_env = "gnu",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-fn verify_descriptor_receipt(
-    ns: &crate::runtime_receipt::namespace::ManifestNamespace<'_>,
-    receipt: &crate::runtime_receipt::RuntimeReceipt,
-) -> Result<()> {
-    use crate::runtime_receipt::validation::{CallerEntry, CallerNamespace, Validation, reconcile};
-    #[derive(Default)]
-    struct Caller {
-        used: BTreeSet<BuildPath>,
-    }
-    impl CallerNamespace for Caller {
-        fn used(&mut self, path: &BuildPath, content: bool) {
-            if content {
-                self.used.insert(path.clone());
-            }
-        }
-        fn discover(&mut self, path: &BuildPath) -> Result<CallerEntry> {
-            ensure!(
-                !path.within(b"/proc") && !path.within(b"/dev"),
-                "kernel descriptor consulted caller"
-            );
-            Ok(CallerEntry::Absent)
-        }
-        fn children(&mut self, _: &BuildPath) -> Result<Vec<Vec<u8>>> {
-            Ok(Vec::new())
-        }
-    }
-    let mut caller = Caller::default();
-    let validation = reconcile(ns, &mut caller, receipt, &BTreeSet::new(), &BTreeSet::new())?;
-    assert!(matches!(validation, Validation::Verified(_)));
-    assert!(
-        caller
-            .used
-            .contains(&BuildPath::new(b"/tmp/caller-input".to_vec())?)
-    );
-    assert!(
-        caller
-            .used
-            .contains(&BuildPath::new(b"/tmp/caller-helper".to_vec())?)
-    );
-    Ok(())
-}
-
-#[cfg(all(
-    feature = "normalized-discovery",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 fn verify_descriptor_fixture(
     dir: &Path,
     helper: &Path,
@@ -3735,7 +3559,6 @@ fn verify_descriptor_fixture(
     manifest: &TreeManifest,
     root: crate::TreeId,
 ) -> Result<Vec<u8>> {
-    use crate::runtime_receipt::namespace::ManifestNamespace;
     let (mut spec, policy) =
         shell_output_fixture(dir, root, ContentId::of(b"descriptor provenance"), b"")?;
     spec.command.executable = BuildPath::new(helper.as_os_str().as_bytes().to_vec())?;
@@ -3757,7 +3580,7 @@ fn verify_descriptor_fixture(
     };
     let mount = BuildPath::new(b"/independent".to_vec())?;
     spec.mounts
-        .insert(mount.clone(), store.publish_tree(&mounted, Vec::new())?);
+        .insert(mount, store.publish_tree(&mounted, Vec::new())?);
 
     spec.outputs.insert(
         "numeric".into(),
@@ -3767,42 +3590,8 @@ fn verify_descriptor_fixture(
             kind: crate::OutputKind::File,
         },
     );
-    let static_result = execute_test(&spec, store, &policy, None, || Ok(()))?;
-    let static_numeric = descriptor_numeric_output(&static_result)?;
-    spec.runtime_dependencies = crate::wire::RuntimeDependencies::Observe { max_attempts: 2 };
-    let leases = acquire_execution_inputs(&spec, store)?;
-    let ns = ManifestNamespace::new(manifest, BTreeMap::from([(mount, &mounted)]))?
-        .with_execution_layout(&spec)?;
-    let result = execute_observed(
-        &spec,
-        store,
-        &policy,
-        &leases,
-        || Ok(()),
-        |_| {},
-        ObservationAttempt {
-            early: None,
-            approve_early: None,
-            metadata_limit: 8 << 20,
-            linker: None,
-            approve: &mut |status, receipt, _| {
-                ensure!(
-                    status.success(),
-                    "descriptor and mount fixture failed: {status}"
-                );
-                assert!(receipt.observes_mount_crossing());
-                verify_descriptor_receipt(&ns, &receipt)?;
-                Ok(true)
-            },
-        },
-    )?
-    .context("missing approved descriptor result")?;
-    let numeric = descriptor_numeric_output(&result)?;
-    assert_eq!(
-        static_numeric, numeric,
-        "static and observed metadata differ"
-    );
-    Ok(numeric)
+    let result = execute_test(&spec, store, &policy, None, || Ok(()))?;
+    descriptor_numeric_output(&result)
 }
 
 #[cfg(all(
@@ -3834,37 +3623,7 @@ fn descriptor_numeric_output(result: &CapturedExecution) -> Result<Vec<u8>> {
 ))]
 #[test]
 #[ignore = "requires Linux Bubblewrap, ptrace and ldd"]
-#[expect(
-    clippy::too_many_lines,
-    reason = "exercise a complete observed attempt and retry with kernel aliases"
-)]
 fn process_aliases_resolve_through_caller_symlinks_without_importing_procfs() -> Result<()> {
-    use crate::runtime_receipt::{
-        RuntimeObservation,
-        namespace::ManifestNamespace,
-        overlay::PathKind,
-        validation::{CallerEntry, CallerNamespace, Validation, reconcile},
-    };
-    struct Caller {
-        missing: bool,
-    }
-    impl CallerNamespace for Caller {
-        fn discover(&mut self, path: &BuildPath) -> Result<CallerEntry> {
-            ensure!(
-                !path.within(b"/proc") && !path.within(b"/dev"),
-                "kernel name consulted caller"
-            );
-            Ok(if self.missing && path.as_bytes() == b"/src/selected" {
-                CallerEntry::Present(PathKind::File)
-            } else {
-                CallerEntry::Absent
-            })
-        }
-        fn children(&mut self, _: &BuildPath) -> Result<Vec<Vec<u8>>> {
-            Ok(Vec::new())
-        }
-    }
-
     let dir = tempfile::tempdir()?;
     let store = NativeStore::open(&dir.path().join("store"))?;
     let root = shell_root_with_tools(
@@ -3890,52 +3649,19 @@ fn process_aliases_resolve_through_caller_symlinks_without_importing_procfs() ->
         ContentId::of(b"process alias"),
         br#"printf 'anonymous-stream\n' | { /usr/bin/readlink /proc/self/fd/0 >/dev/null; IFS= read -r stream </dev/stdin; test "$stream" = anonymous-stream; } || exit 7; test "$(/usr/bin/readlink /proc/self/exe)" = /usr/bin/readlink || exit 4; IFS= read -r mapping < /proc/self/maps || exit 5; /usr/bin/ls -1 /proc/self/fd >/dev/null || exit 6; if test -f alias; then IFS= read -r value < alias; else value=missing; fi; printf '%s' "$value" > /tmp/alias-output; /usr/bin/mv /proc/self/root/tmp/alias-output /proc/self/root/out/nested/object"#,
     )?;
-    spec.runtime_dependencies = crate::wire::RuntimeDependencies::Observe { max_attempts: 2 };
     for missing in [true, false] {
-        let leases = acquire_execution_inputs(&spec, &store)?;
-        let ns = ManifestNamespace::new(&manifest, BTreeMap::new())?;
-        let mut caller = Caller { missing };
-        let result = execute_observed(
-            &spec,
-            &store,
-            &policy,
-            &leases,
-            || Ok(()),
-            |_| {},
-            ObservationAttempt {
-                early: None,
-                approve_early: None,
-                metadata_limit: 8 << 20,
-                linker: None,
-                approve: &mut |status, receipt, _| {
-                    ensure!(status.success(), "process alias fixture failed");
-                    assert!(receipt.observations.iter().any(|observation| matches!(observation,
-                        RuntimeObservation::Lookup { path, kernel_entries, .. }
-                        if path.as_bytes() == b"/src/alias" &&
-                            kernel_entries.iter().any(|(path, entry)| path.as_bytes().ends_with(b"/cwd") && matches!(entry, PathKind::MagicLink(_)))
-                    )));
-                    assert!(receipt.observations.iter().any(|observation| matches!(observation,
-                        RuntimeObservation::Directory { path, kernel_entries, .. }
-                        if path.as_bytes().starts_with(b"/proc/") && path.as_bytes().ends_with(b"/fd") && !kernel_entries.is_empty()
-                    )));
-                    assert!(receipt.observations.iter().any(|observation| matches!(observation,
-                        RuntimeObservation::Lookup { path, kernel_entries, .. }
-                        if path.as_bytes() == b"/dev/stdin" && kernel_entries.values().any(|entry| matches!(entry, PathKind::AnonymousLink(_)))
-                    )));
-                    let decision = reconcile(
-                        &ns,
-                        &mut caller,
-                        &receipt,
-                        &std::collections::BTreeSet::new(),
-                        &std::collections::BTreeSet::new(),
-                    )?;
-                    assert_eq!(decision == Validation::Retry, missing);
-                    Ok(!missing)
-                },
-            },
-        )?;
+        let result = execute_test(&spec, &store, &policy, None, || Ok(()))?;
+        let expected = if missing {
+            b"missing".as_slice()
+        } else {
+            b"alias-selected".as_slice()
+        };
+        let output = result.successful_result().context("missing output")?;
+        assert_eq!(
+            output.outputs["object"].test_file_blob().id,
+            ContentId::of(expected)
+        );
         if missing {
-            assert!(result.is_none());
             let blob = store.stage(&b"alias-selected\n"[..])?;
             manifest.entries.insert(
                 TreePath::new(b"src/selected".to_vec())?,
@@ -3949,14 +3675,6 @@ fn process_aliases_resolve_through_caller_symlinks_without_importing_procfs() ->
                 id: extended,
                 recipe: TreeRecipe::union(metadata(0o755), [extended]),
             };
-        } else {
-            let result = result.context("missing verified result")?;
-            let manifest = result.successful_result().context("unsuccessful result")?;
-            let mut bytes = Vec::new();
-            result
-                .open_blob(manifest.outputs["object"].test_file_blob().id)?
-                .read_to_end(&mut bytes)?;
-            assert_eq!(bytes, b"alias-selected");
         }
     }
     Ok(())

@@ -1024,13 +1024,9 @@ Publication creates missing parents only after all selected bytes have
 been verified, without replacing the repository or unrelated modules.
 For multiple module-enabled frontends in one driver, the module dependency
 scan selects CMI destinations without requiring a previous frontend's CMI
-to exist on the caller. The complete original driver executes remotely in
-its exact coordinates, and the ordered runtime receipt establishes actual
-AST reads, including earlier outputs created within the action. Generated
-file destinations hide stale caller outputs during mutation planning, but
-an actual observation of a not-yet-produced file exposes its prior caller
-state as a dependency. The previous bytes are supplied only for such
-observations, not for incidental unlink/rename preconditions.
+to exist on the caller. The complete original driver executes remotely once
+with the declared input and output contracts, including dependencies between
+frontends within that action.
 
 GCC driver links include the selected LTO wrapper and its deferred LTRANS
 compiler and assembler runtime when the linker can claim IR inputs, including
@@ -1649,20 +1645,9 @@ actual selected script without inventing a missing interpreter.
 
 When a normalized Rust invocation emits a declared metadata artifact, the
 worker may stage and pin its exact bytes before code generation completes.
-For an observed action, the worker submits the completed observation prefix
-and the exact artifact receipt to the origin. Approval does not modify the
-active root or authorize the full action. A missing dependency, insufficient
-prefix budget, or incomplete proof defers delivery until the final result.
-The scheduler accepts early publication only for the approved name, blob and
-mode; the dependent build retains the corresponding worker-owned content.
-The origin continues processing dependency requests while observing early
-artifact notifications.
-
-The final runtime receipt must extend the submitted observation prefixes
-and the final successful result must agree with any already delivered
-artifact. Prefix evidence has a separate bounded metadata budget and is
-not part of the persisted complete dependency receipt. Early delivery
-changes execution scheduling, not cache identity or graph publication order.
+The scheduler accepts early publication for the declared output contract;
+the final successful result must agree with the already delivered artifact.
+No runtime dependency receipt or prefix approval is involved.
 
 ### Worker-owned result leases and metadata catalog
 

@@ -3,11 +3,11 @@ use super::{
     Context, NativeSessions, Phase, Publisher, Result, ResultManifest, Ticket, bail, ensure,
 };
 use crate::{
-    ContentId, TreeId,
+    TreeId,
     wire::{
         DependencyDecision, DependencyDemand, DependencyDiscovery, DependencyInputTransition,
-        DependencyRequest, DependencyResolution, DependencySequence, DependencySupply,
-        EarlyArtifactReceipt, LinkOutputs, LinkProbe,
+        DependencyRequest, DependencyResolution, DependencySequence, DependencySupply, LinkOutputs,
+        LinkProbe,
     },
 };
 
@@ -21,35 +21,25 @@ struct AcceptedDependency {
 }
 
 pub(super) struct DependencyState {
-    attempt_root: TreeId,
     outputs: LinkOutputs,
-    attempt_outputs: LinkOutputs,
     initial_inputs: std::collections::BTreeSet<TreeId>,
     requests: Vec<(DependencyDemand, Option<AcceptedDependency>)>,
     sequence: DependencySequence,
     answered_probes: std::collections::BTreeSet<LinkProbe>,
-    early_attempt_names: std::collections::BTreeMap<String, usize>,
-    early_approvals: std::collections::BTreeMap<String, EarlyArtifactReceipt>,
     pub(super) discovery: Option<Vec<u8>>,
     request_bytes: u64,
-    early_request_bytes: u64,
 }
 
 impl DependencyState {
     pub(super) fn new(request: &crate::wire::ActionRequest) -> Self {
         Self {
-            attempt_root: request.root.id,
             outputs: LinkOutputs::new(),
-            attempt_outputs: LinkOutputs::new(),
             initial_inputs: request.input_trees.clone(),
             requests: Vec::new(),
             sequence: DependencySequence::default(),
             answered_probes: std::collections::BTreeSet::new(),
-            early_attempt_names: std::collections::BTreeMap::new(),
-            early_approvals: std::collections::BTreeMap::new(),
             discovery: None,
             request_bytes: 0,
-            early_request_bytes: 0,
         }
     }
 
@@ -81,34 +71,6 @@ impl DependencyState {
         Ok(())
     }
 
-    fn validate_early_prefixes(
-        &self,
-        receipt: &crate::runtime_receipt::RuntimeReceipt,
-    ) -> Result<()> {
-        for &index in self.early_attempt_names.values() {
-            let (demand, _) = &self.requests[index];
-            let DependencyRequest::EarlyArtifact(prefix) = &demand.request else {
-                bail!("invalid early observation index");
-            };
-            ensure!(
-                receipt.private_mounts == prefix.receipt.private_mounts,
-                "runtime receipt changed its early observation namespace"
-            );
-            let mut observed = receipt.observations.iter();
-            for entry in &prefix.receipt.observations {
-                ensure!(
-                    observed.any(|candidate| candidate == entry),
-                    "runtime receipt does not extend its early observation prefix"
-                );
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn early_approved(&self, receipt: &EarlyArtifactReceipt) -> bool {
-        self.early_approvals.get(&receipt.name) == Some(receipt)
-    }
-
     /// Advance the continuation metadata after the input/output contract is
     /// validated. Snapshot and early proof decisions cannot change either.
     fn record_resolution(
@@ -117,32 +79,15 @@ impl DependencyState {
         resolution: DependencyResolution,
         manifest_ids: BTreeSet<TreeId>,
     ) -> Result<()> {
-        let (demand, previous) = &mut self.requests[sequence];
-        match &resolution.decision {
-            DependencyDecision::LinkSnapshot(probes) => ensure!(
+        let (_, previous) = &mut self.requests[sequence];
+        if let DependencyDecision::LinkSnapshot(probes) = &resolution.decision {
+            ensure!(
                 probes.is_disjoint(&self.answered_probes),
                 "linker probe batch repeats an answered operand"
-            ),
-            DependencyDecision::EarlyArtifact { approved } => {
-                let DependencyRequest::EarlyArtifact(prefix) = &demand.request else {
-                    bail!("early approval without an early proof");
-                };
-                if *approved {
-                    self.early_approvals
-                        .insert(prefix.artifact.name.clone(), prefix.artifact.clone());
-                }
-            }
-            _ => {}
+            );
         }
         if self.outputs != resolution.outputs {
             self.outputs.clone_from(&resolution.outputs);
-        }
-        if matches!(
-            resolution.decision,
-            DependencyDecision::Preflight | DependencyDecision::Retry
-        ) {
-            self.attempt_root = resolution.root.id;
-            self.attempt_outputs.clone_from(&self.outputs);
         }
         *previous = Some(AcceptedDependency {
             resolution,
@@ -151,39 +96,11 @@ impl DependencyState {
         Ok(())
     }
 
-    pub(super) fn evidence(&self) -> Option<ContentId> {
-        self.requests.last().and_then(|(_, resolution)| {
-            match &resolution.as_ref()?.resolution.decision {
-                DependencyDecision::Verified { evidence, .. } => Some(*evidence),
-                _ => None,
-            }
-        })
-    }
-
-    fn discovery(
-        &self,
-        request: &crate::wire::ActionRequest,
-        inputs: &super::ResolvedInputs,
-    ) -> Result<DependencyDiscovery> {
-        let seed = self.requests.last().and_then(|(_, resolution)| {
-            match &resolution.as_ref()?.resolution.decision {
-                DependencyDecision::Verified { seed, .. } => Some(seed.as_ref().clone()),
-                _ => None,
-            }
-        });
+    fn discovery(&self) -> Result<DependencyDiscovery> {
         DependencyDiscovery::from_execution(
             self.requests
                 .iter()
                 .map(|(demand, _)| demand.request.clone()),
-            &request.root,
-            request.working_producer.as_ref(),
-            seed,
-            |id| {
-                Ok(inputs
-                    .get(&id)
-                    .context("missing discovery input")?
-                    .manifest())
-            },
         )
     }
 }
@@ -206,7 +123,7 @@ impl NativeSessions {
         let session = self.get(ticket)?;
         let mut state = Self::lock(&session)?;
         let action = self.pending_worker(&mut state, publisher)?;
-        let limits = action.request.dependency_limits()?;
+        let limits = action.request.dependency_limits();
         let link = action
             .dependency
             .as_mut()
@@ -220,40 +137,18 @@ impl NativeSessions {
         }
         ensure!(
             sequence == link.requests.len()
-                && link.evidence().is_none()
                 && action.inputs_staged
                 && link.pending_demand().is_none()
                 && link.discovery.is_none(),
             "invalid dependency continuation sequence"
         );
-        if let DependencyRequest::Runtime(receipt) = &demand.request {
-            link.validate_early_prefixes(receipt)?;
-        }
-        if let DependencyRequest::EarlyArtifact(prefix) = &demand.request {
-            ensure!(
-                action.request.runtime_dependencies.observes()
-                    && action.request.early_outputs.contains(&prefix.artifact.name)
-                    && prefix.artifact.blob.size <= self.limits.max_result_bytes
-                    && !link.early_attempt_names.contains_key(&prefix.artifact.name),
-                "unexpected early artifact proof"
-            );
-        }
         link.validate_link_round(&demand.request)?;
-        let next_sequence = link.sequence.advance(limits, sequence, &demand.request)?;
+        let next_sequence = link.sequence.advance(limits, &demand.request)?;
         let size = sccache_binary_codec::encoding().encoded_size(&demand.request)?;
-        let preflight = matches!(&demand.request, DependencyRequest::Preflight);
-        let early = matches!(&demand.request, DependencyRequest::EarlyArtifact(_));
-        let request_bytes = if early {
-            link.early_request_bytes
-                .checked_add(size)
-                .context("early proof metadata overflow")?
-        } else if preflight {
-            size
-        } else {
-            link.request_bytes
-                .checked_add(size)
-                .context("dependency metadata overflow")?
-        };
+        let request_bytes = link
+            .request_bytes
+            .checked_add(size)
+            .context("linker metadata overflow")?;
         let limit = u64::try_from(self.limits.max_manifest_cache_bytes)?;
         ensure!(
             request_bytes
@@ -263,26 +158,13 @@ impl NativeSessions {
         );
         match &demand.request {
             DependencyRequest::Link(_) => link.answered_probes.clear(),
-            DependencyRequest::Runtime(_) => {
-                link.answered_probes.clear();
-                link.early_attempt_names.clear();
-            }
-            DependencyRequest::EarlyArtifact(prefix) => {
-                link.early_attempt_names
-                    .insert(prefix.artifact.name.clone(), sequence);
-            }
             DependencyRequest::LinkResponse(response) => link
                 .answered_probes
                 .extend(response.snapshots.keys().cloned()),
-            _ => {}
         }
         link.sequence = next_sequence;
         link.requests.push((demand, None));
-        if early {
-            link.early_request_bytes = request_bytes;
-        } else if !preflight {
-            link.request_bytes = request_bytes;
-        }
+        link.request_bytes = request_bytes;
         state.changes.send_replace(());
         drop(state);
         Ok(None)
@@ -334,10 +216,6 @@ impl NativeSessions {
     /// Admit a verified dependency resolution from the assigned origin.
     /// # Errors
     /// Invalid origin, sequence, recipe, manifests or resource bounds.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "validate and commit one authenticated dependency transaction"
-    )]
     pub fn dependency_supply(
         &self,
         ticket: Ticket,
@@ -371,26 +249,17 @@ impl NativeSessions {
             action.inputs_staged && link.discovery.is_none(),
             "dependency inputs not ready"
         );
-        supply.resolution.validate(
-            demand,
-            &action.request.root,
-            link.attempt_root,
-            &link.outputs,
-            &link.attempt_outputs,
-            action.request.runtime_dependencies.observes(),
-        )?;
+        supply
+            .resolution
+            .validate(demand, &action.request.root, &link.outputs)?;
         let transition = supply.resolution.input_transition(
             &action.request.root,
             &link.initial_inputs,
             &action.request.input_trees,
         );
-        log::debug!(target: "native_runtime_observation", "scheduler dependency resolution {sequence}: {}", match &supply.resolution.decision {
-            DependencyDecision::Preflight => "preflight",
+        log::debug!(target: "native_link_continuation", "scheduler dependency resolution {sequence}: {}", match &supply.resolution.decision {
             DependencyDecision::Link(_) => "link",
             DependencyDecision::LinkSnapshot(_) => "link_snapshot",
-            DependencyDecision::EarlyArtifact { .. } => "early_artifact",
-            DependencyDecision::Retry => "retry",
-            DependencyDecision::Verified { .. } => "verified",
         });
         let manifest_ids = supply.manifests.keys().copied().collect();
         match transition {
@@ -410,41 +279,11 @@ impl NativeSessions {
                 request.root = supply.resolution.root.clone();
                 request.input_trees = active;
                 request.replace_link_outputs(&link.outputs, &supply.resolution.outputs)?;
-                ensure!(
-                    request.runtime_dependencies.observes()
-                        || !request
-                            .root
-                            .recipe
-                            .layers
-                            .iter()
-                            .any(|layer| layer.kind.is_runtime()),
-                    "static continuation contains runtime-discovered layers"
-                );
-                let previous_recipe = &action.request.root.recipe;
-                let validate_root = |next: &crate::TreeManifest| {
-                    let refinement = matches!(
-                        supply.resolution.decision,
-                        DependencyDecision::Preflight | DependencyDecision::Retry
-                    ) || (request.runtime_dependencies.observes()
-                        && matches!(supply.resolution.decision, DependencyDecision::Link(_)));
-                    if refinement
-                        && (!previous_recipe.hardlinks.is_empty()
-                            || !request.root.recipe.hardlinks.is_empty())
-                    {
-                        let packages = action
-                            .inputs
-                            .iter()
-                            .map(|(&id, input)| (id, input.manifest()))
-                            .collect();
-                        previous_recipe.validate_immutable_inode_refinement(&packages, next)?;
-                    }
-                    Ok(())
-                };
                 let Ok(inputs) = self.resolve_action_inputs_with(
                     &request,
                     supply.manifests,
                     Some(&action.inputs),
-                    validate_root,
+                    |_| Ok(()),
                 )?
                 else {
                     bail!("missing dependency input manifest")
@@ -506,11 +345,7 @@ impl NativeSessions {
                 )),
             "cannot publish before completing linker response snapshots"
         );
-        ensure!(
-            action.request.runtime_dependencies.observes() == link.evidence().is_some(),
-            "runtime observation has not been approved by the origin"
-        );
-        let bytes = link.discovery(&action.request, &action.inputs)?.encode()?;
+        let bytes = link.discovery()?.encode()?;
         ensure!(
             &DependencyDiscovery::manifest_bytes(&bytes)? == manifest,
             "discovery differs from observed dependency requests"
