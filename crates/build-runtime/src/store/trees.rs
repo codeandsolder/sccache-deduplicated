@@ -819,6 +819,11 @@ impl TreeLease {
     pub fn manifest(&self) -> &TreeManifest {
         &self.manifest
     }
+
+    #[cfg(all(target_os = "linux", feature = "mapping"))]
+    pub(crate) fn shared_manifest(&self) -> Arc<TreeManifest> {
+        Arc::clone(&self.manifest)
+    }
 }
 
 impl std::ops::Deref for TreeLease {

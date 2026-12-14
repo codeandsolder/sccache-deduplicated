@@ -3747,6 +3747,11 @@ impl LeasedContent {
         &self.blobs
     }
 
+    #[cfg(all(target_os = "linux", feature = "mapping"))]
+    pub(crate) fn shared_blobs(&self) -> Arc<BTreeMap<ContentId, u64>> {
+        Arc::clone(&self.blobs)
+    }
+
     /// Open a physical file whose descriptor survives eviction.
     /// # Errors
     /// Undeclared content, invalid payload or filesystem failure.

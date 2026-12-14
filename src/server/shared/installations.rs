@@ -32,9 +32,9 @@ pub(super) fn identity(file: &File) -> Result<Generation> {
     Ok((metadata.dev(), metadata.ino()))
 }
 
-// Root admission transfers only the complete first three levels (including
-// lib/rustlib's direct children), group summaries and hardlink provenance.
-// Deeper paths are looked up exactly in the same live generation.
+// The image admission index contains compiler roles and component identities.
+// Standalone installations additionally carry their shallow lookup index and
+// selectable Rust library groups.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Index {
     pub tree: TreeId,
@@ -97,12 +97,15 @@ impl Index {
             .collect::<Result<_>>()?;
         Ok(Self {
             tree: id,
-            entries: tree
-                .entries
-                .iter()
-                .filter(|(path, _)| shallow(path.as_bytes()))
-                .map(|(path, entry)| (path.clone(), entry.clone()))
-                .collect(),
+            entries: if layout.is_some() {
+                BTreeMap::new()
+            } else {
+                tree.entries
+                    .iter()
+                    .filter(|(path, _)| shallow(path.as_bytes()))
+                    .map(|(path, entry)| (path.clone(), entry.clone()))
+                    .collect()
+            },
             linked: tree
                 .entries
                 .values()
@@ -116,6 +119,10 @@ impl Index {
             libraries,
             layout,
         })
+    }
+
+    fn caches_shallow(&self, path: &[u8]) -> bool {
+        self.layout.is_none() && shallow(path)
     }
 }
 
@@ -177,7 +184,7 @@ pub(super) struct Mounted {
     index: Index,
     encoded: File,
     root: RetainedTreeMetadata,
-    root_manifest: File,
+    root_manifest: std::sync::OnceLock<File>,
     groups: Groups,
     _component_leases: Vec<Arc<crate::build_runtime::TreeLease>>,
 }
@@ -214,12 +221,20 @@ impl Mounted {
         self.source.lease().open_physical(blob.id)
     }
 
+    fn root_manifest(&self) -> Result<&File> {
+        if let Some(file) = self.root_manifest.get() {
+            return Ok(file);
+        }
+        let file = super::probe_artifact::encode(&self.root)?;
+        Ok(self.root_manifest.get_or_init(|| file))
+    }
+
     pub(super) fn library_files(&self, trees: &[TreeId]) -> Result<Vec<&File>> {
         trees
             .iter()
             .map(|id| {
                 if *id == self.index.tree {
-                    Ok(&self.root_manifest)
+                    self.root_manifest()
                 } else {
                     Ok(&self.groups.get(id)?.encoded)
                 }
@@ -359,7 +374,11 @@ impl Installations {
         image_store: Option<&crate::build_runtime::NativeStore>,
     ) -> Result<Arc<Mounted>> {
         let tree = source.lease().manifest();
-        let mut groups = Groups::new(tree)?;
+        let mut groups = if image_store.is_some() {
+            Groups::default()
+        } else {
+            Groups::new(tree)?
+        };
         let mut component_leases = Vec::new();
         let layout = image_store
             .map(|store| -> Result<_> {
@@ -378,13 +397,12 @@ impl Installations {
         )?;
         let encoded = super::probe_artifact::encode(&index)?;
         let root = RetainedTreeMetadata::from_lease(source.lease());
-        let root_manifest = super::probe_artifact::encode(&root)?;
         Ok(Arc::new(Mounted {
             source,
             index,
             encoded,
             root,
-            root_manifest,
+            root_manifest: std::sync::OnceLock::new(),
             groups,
             _component_leases: component_leases,
         }))
@@ -687,7 +705,7 @@ impl VerifiedRoot {
     }
 
     pub(crate) fn entry(&self, path: &[u8]) -> Result<Option<TreeEntry>> {
-        if shallow(path) {
+        if self.proof.index.caches_shallow(path) {
             return Ok(self.proof.index.entries.get(path).cloned());
         }
         if let Some(entry) = self.entries.borrow().get(path) {
@@ -721,7 +739,7 @@ impl VerifiedRoot {
         let paths = paths
             .filter_map(|path| path.strip_prefix(&self.root).ok())
             .map(|path| path.as_os_str().as_bytes())
-            .filter(|path| !shallow(path) && !cached.contains_key(*path))
+            .filter(|path| !self.proof.index.caches_shallow(path) && !cached.contains_key(*path))
             .map(|path| TreePath::new(path.to_vec()))
             .collect::<Result<BTreeSet<_>>>()?;
         drop(cached);
@@ -729,7 +747,7 @@ impl VerifiedRoot {
     }
 
     pub(crate) fn children(&self, path: &[u8]) -> Result<Entries> {
-        if within_levels(path, 2) {
+        if self.proof.index.layout.is_none() && within_levels(path, 2) {
             return Ok(subtree(&self.proof.index.entries, path, true));
         }
         self.fetch_subtree(path, true)
@@ -744,7 +762,7 @@ impl VerifiedRoot {
         self.entries.borrow_mut().extend(
             entries
                 .iter()
-                .filter(|(path, _)| !shallow(path.as_bytes()))
+                .filter(|(path, _)| !self.proof.index.caches_shallow(path.as_bytes()))
                 .map(|(path, entry)| (path.clone(), Some(entry.clone()))),
         );
         Ok(entries)

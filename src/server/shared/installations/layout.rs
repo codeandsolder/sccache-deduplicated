@@ -265,6 +265,50 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "dist-server")]
+    #[test]
+    fn image_admission_is_compact_and_full_generation_remains_available() -> Result<()> {
+        use super::super::{
+            InstallationSource, Installations, ManagedEnvironment, prepare_generation,
+        };
+        let (generation, blob) = sample_generation()?;
+        let temp = tempfile::tempdir()?;
+        let store = crate::build_runtime::NativeStore::open(&temp.path().join("store"))?;
+        let bytes = store.stage(&b"system"[..])?;
+        let lease = store.publish_tree_pinned(&generation, vec![bytes])?;
+        let id = lease.id();
+        let mounted = Installations::describe(
+            InstallationSource::Image {
+                _root: std::fs::File::open(temp.path())?,
+                lease,
+            },
+            BTreeSet::new(),
+            BTreeMap::from([(
+                TreePath::new(b"bin/tool".to_vec())?,
+                crate::build_runtime::CompilerDriver::Gcc {
+                    version: "16.2.0".to_owned(),
+                    cxx: false,
+                },
+            )]),
+            Some(&store),
+        )?;
+        let environment = ManagedEnvironment::select(temp.path(), |_| Ok(Some(mounted.proof())))?
+            .context("missing image environment")?;
+        assert_eq!(environment.id(), id);
+        assert_eq!(
+            environment
+                .compiler(std::path::Path::new("/bin/tool"))?
+                .context("missing compiler role")?
+                .digest,
+            blob.id
+        );
+        let full = prepare_generation(&mounted.proof())?;
+        assert_eq!(full.manifest(), &generation);
+        let full_descriptor = mounted.library_files(&[id])?;
+        assert!(mounted.encoded().metadata()?.len() < full_descriptor[0].metadata()?.len() / 4);
+        Ok(())
+    }
+
     #[test]
     fn independent_components_remain_mounts_when_another_component_has_dynamic_inputs() -> Result<()>
     {
