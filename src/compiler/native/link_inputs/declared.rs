@@ -2,9 +2,10 @@
 //! mounted. No linker invocation is intercepted or replayed.
 use super::{LinkInputs, RustLinkTarget, auxiliary::AuxiliaryOutputs, closure, driver};
 use crate::{
-    build_runtime::{ContentId, PreparedTree, TreeEntry},
+    build_runtime::{ContentId, PreparedTree, TreeEntry, TreePath},
     compiler::{native::NativePreparation, response_files::ResponseBudget},
     dist::pkg,
+    server::shared::installations::PreparedEnvironment,
 };
 use anyhow::{Result, ensure};
 use std::{
@@ -286,10 +287,62 @@ fn tool_paths(
     Ok(tools)
 }
 
+fn declared_tools(
+    native: &NativePreparation,
+    target: &RustLinkTarget,
+    tools: &BTreeSet<PathBuf>,
+    managed: Option<&crate::server::shared::installations::ManagedEnvironment>,
+    builder: &mut pkg::ToolchainPackageBuilder,
+) -> Result<BTreeSet<ContentId>> {
+    let mut sdk = BTreeSet::new();
+    if let Some(environment) = managed {
+        for tool in tools {
+            if let Some(id) = environment.compiler_identity(tool).or_else(|| {
+                tool.canonicalize()
+                    .ok()
+                    .and_then(|path| environment.compiler_identity(&path))
+            }) {
+                sdk.insert(id);
+            } else if let Some(blob) = environment.file(tool)? {
+                sdk.insert(blob.id);
+            } else {
+                // External tools are ordinary declared files. Their SDK
+                // dependencies must be supplied by explicit roots.
+                builder.add_file(tool.clone())?;
+            }
+        }
+    } else if target.native || target.flavor.ends_with("-cc") || !tools.is_empty() {
+        for path in installed_sdk_files(native, tools)?
+            .into_iter()
+            .chain(tools.iter().cloned())
+        {
+            builder.add_file(path)?;
+        }
+    }
+    Ok(sdk)
+}
+
 pub(in crate::compiler::native) struct DeclaredLink {
     pub tree: PreparedTree,
     pub identity: ContentId,
     pub outputs: AuxiliaryOutputs,
+}
+
+/// The managed namespace already contains this exact operand. Its selected
+/// content is a dependency, but other files in that directory are not.
+fn managed_operand(
+    layout: Option<&PreparedEnvironment>,
+    builder: &pkg::ToolchainPackageBuilder,
+    physical: &Path,
+) -> Result<Option<(TreePath, ContentId)>> {
+    let Some(layout) = layout else {
+        return Ok(None);
+    };
+    let destination = builder.native_path(physical)?;
+    if physical.as_os_str().as_bytes().strip_prefix(b"/") != Some(destination.as_bytes()) {
+        return Ok(None);
+    }
+    Ok(layout.file(physical)?.map(|blob| (destination, blob.id)))
 }
 
 impl LinkInputs {
@@ -298,6 +351,7 @@ impl LinkInputs {
         target: &RustLinkTarget,
         fragment: &mut Fragment,
         builder: &mut pkg::ToolchainPackageBuilder,
+        layout: Option<&PreparedEnvironment>,
     ) -> Result<()> {
         let coff = matches!(target.flavor.as_str(), "msvc" | "msvc-lld");
         let mut words = std::mem::take(&mut fragment.linker_words);
@@ -307,6 +361,12 @@ impl LinkInputs {
                 builder.add_dir(&directory)?;
             }
             for file in search_candidates(&directory)? {
+                // Already admitted SDK candidates do not need capture or
+                // identity contributions just because they are available.
+                // Explicitly selected operands are collected below.
+                if managed_operand(layout, builder, &file)?.is_some() {
+                    continue;
+                }
                 if !coff && external_container(&file)? {
                     words.push(file.clone().into_os_string());
                 }
@@ -370,6 +430,28 @@ impl LinkInputs {
         }
     }
 
+    fn capture_declared_files(
+        &self,
+        builder: &mut pkg::ToolchainPackageBuilder,
+        layout: Option<&PreparedEnvironment>,
+        inputs: BTreeSet<PathBuf>,
+        responses: BTreeMap<PathBuf, Vec<u8>>,
+    ) -> Result<BTreeMap<TreePath, ContentId>> {
+        let mut selected = BTreeMap::new();
+        for path in inputs {
+            let physical = self.physical(&path)?;
+            if let Some((path, identity)) = managed_operand(layout, builder, &physical)? {
+                selected.insert(path, identity);
+            } else if physical.is_file() {
+                builder.add_file(physical)?;
+            }
+        }
+        for (path, bytes) in responses {
+            builder.add_file_bytes(&self.physical(&path)?, bytes)?;
+        }
+        Ok(selected)
+    }
+
     pub(in crate::compiler::native) fn prepare_declared(
         &self,
         native: &NativePreparation,
@@ -382,64 +464,34 @@ impl LinkInputs {
         let tools = tool_paths(self, target, &fragment)?;
         let mut builder = self.package_builder();
         let managed = native.managed_environment()?;
-        let mut sdk = BTreeSet::new();
-        if let Some(environment) = &managed {
-            for tool in &tools {
-                if let Some(id) = environment.compiler_identity(tool).or_else(|| {
-                    tool.canonicalize()
-                        .ok()
-                        .and_then(|path| environment.compiler_identity(&path))
-                }) {
-                    sdk.insert(id);
-                } else if let Some(blob) = environment.file(tool)? {
-                    sdk.insert(blob.id);
-                } else {
-                    // External tools are ordinary declared files. Their SDK
-                    // dependencies must be supplied by explicit roots.
-                    builder.add_file(tool.clone())?;
-                }
-            }
-            if target.native {
-                sdk.insert(
-                    environment
-                        .layout()?
-                        .native_sdk_identity(target.arch.as_deref())?,
-                );
-            }
-        } else if target.native || target.flavor.ends_with("-cc") || !tools.is_empty() {
-            for path in installed_sdk_files(native, &tools)?
-                .into_iter()
-                .chain(tools.iter().cloned())
-            {
-                builder.add_file(path)?;
-            }
-        }
+        let sdk = declared_tools(native, target, &tools, managed.as_ref(), &mut builder)?;
         self.declare_environment_paths(&mut fragment);
         for root in &fragment.sdk_roots {
             capture_sdk_root(&mut builder, &self.physical(root)?)?;
         }
-        self.capture_declared_closure(target, &mut fragment, &mut builder)?;
-        for path in fragment.files {
-            let path = self.physical(&path)?;
-            if path.is_file() {
-                builder.add_file(path)?;
-            }
-        }
-        for (path, bytes) in fragment.responses {
-            builder.add_file_bytes(&self.physical(&path)?, bytes)?;
-        }
+        let layout = managed
+            .as_ref()
+            .map(|environment| environment.layout())
+            .transpose()?;
+        self.capture_declared_closure(target, &mut fragment, &mut builder, layout.as_deref())?;
+        let mut files = self.capture_declared_files(
+            &mut builder,
+            layout.as_deref(),
+            fragment.files,
+            fragment.responses,
+        )?;
         let tree = native.prepare_toolchain_mapping(builder.into_native_mapping()?)?;
         // Bind declared native input names and bytes; directory timestamps and
         // the complete image identity do not partition Rust result reuse.
-        let files = tree
-            .manifest()
-            .entries
-            .iter()
-            .filter_map(|(path, entry)| match entry {
-                TreeEntry::File { blob, .. } => Some((path, blob.id)),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
+        files.extend(
+            tree.manifest()
+                .entries
+                .iter()
+                .filter_map(|(path, entry)| match entry {
+                    TreeEntry::File { blob, .. } => Some((path.clone(), blob.id)),
+                    _ => None,
+                }),
+        );
         let environment = self
             .environment
             .iter()
@@ -453,7 +505,7 @@ impl LinkInputs {
             .map(|(name, value)| (name, value))
             .collect::<BTreeMap<_, _>>();
         let identity = ContentId(sccache_binary_codec::encoding().digest(
-            b"declared-rust-link-v1",
+            b"declared-rust-link-v2",
             &(&target.name, &target.flavor, sdk, files, environment),
         )?);
         let mut outputs = AuxiliaryOutputs::default();
@@ -468,4 +520,67 @@ impl LinkInputs {
             outputs,
         }))
     }
+}
+
+#[test]
+fn managed_search_path_only_keys_declared_library() -> Result<()> {
+    use crate::build_runtime::{MappedTree, TreeMetadata};
+
+    let dir = tempfile::tempdir()?;
+    let cwd = dir.path().canonicalize()?;
+    let selected = cwd.join("libselected.a");
+    let unrelated = cwd.join("libunrelated.a");
+    // Search candidates must exist at the caller; the managed identities
+    // are authoritative and do not require reading either file again.
+    std::fs::write(&selected, b"selected")?;
+    std::fs::write(&unrelated, b"unrelated")?;
+    let input = LinkInputs::new(
+        "/bin/false".into(),
+        cwd.clone(),
+        Vec::new(),
+        &crate::dist::PathTransformer::new(),
+    );
+    let target = RustLinkTarget {
+        name: "ld".into(),
+        flavor: "gnu".into(),
+        native: true,
+    };
+    let run = |selected_bytes: &[u8], unrelated_bytes: &[u8]| -> Result<_> {
+        let mut builder = input.package_builder();
+        let mut image = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
+        for (path, bytes) in [(&selected, selected_bytes), (&unrelated, unrelated_bytes)] {
+            image.add_bytes(
+                builder.native_path(path)?,
+                bytes.to_vec(),
+                TreeMetadata::compiler_file(0o644),
+            )?;
+        }
+        let layout = PreparedEnvironment::whole(image.prepare()?);
+        let mut fragment = Fragment {
+            files: BTreeSet::from([selected.clone()]),
+            search: BTreeSet::from([cwd.clone()]),
+            ..Fragment::default()
+        };
+        input.capture_declared_closure(&target, &mut fragment, &mut builder, Some(&layout))?;
+        let files = input.capture_declared_files(
+            &mut builder,
+            Some(&layout),
+            fragment.files,
+            fragment.responses,
+        )?;
+        let staged = builder.into_native_mapping()?.prepare()?;
+        assert!(
+            staged
+                .manifest()
+                .entries
+                .values()
+                .all(|entry| matches!(entry, TreeEntry::Directory(_)))
+        );
+        Ok(files)
+    };
+    let first = run(b"selected", b"unrelated")?;
+    assert_eq!(first, run(b"selected", b"changed unrelated")?);
+    assert_ne!(first, run(b"changed selected", b"unrelated")?);
+    assert_eq!(first.len(), 1);
+    Ok(())
 }

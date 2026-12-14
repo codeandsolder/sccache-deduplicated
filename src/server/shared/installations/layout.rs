@@ -17,8 +17,6 @@ pub(super) struct ImageLayout {
 /// Shared immutable image metadata. The residual and independent components
 /// are the namespace index as well as the actual action inputs.
 pub struct PreparedEnvironment {
-    #[cfg(feature = "dist-client")]
-    sdk_identities: std::sync::Mutex<BTreeMap<String, crate::build_runtime::ContentId>>,
     residual: PreparedTree,
     components: BTreeMap<TreePath, PreparedTree>,
 }
@@ -95,8 +93,6 @@ impl ImageLayout {
             "missing image components"
         );
         Ok(PreparedEnvironment {
-            #[cfg(feature = "dist-client")]
-            sdk_identities: std::sync::Mutex::default(),
             residual,
             components,
         })
@@ -122,8 +118,6 @@ fn sealed_directory(path: &TreePath) -> bool {
 impl PreparedEnvironment {
     pub(crate) const fn whole(tree: PreparedTree) -> Self {
         Self {
-            #[cfg(feature = "dist-client")]
-            sdk_identities: std::sync::Mutex::new(BTreeMap::new()),
             residual: tree,
             components: BTreeMap::new(),
         }
@@ -140,8 +134,6 @@ impl PreparedEnvironment {
         let layout = ImageLayout::publish(generation, &mut groups)?;
         let prepare = |id| -> Result<_> { Ok(groups.get(&id)?.manifest.prepare(&provider)) };
         Ok(Self {
-            #[cfg(feature = "dist-client")]
-            sdk_identities: std::sync::Mutex::default(),
             residual: prepare(layout.residual)?,
             components: layout
                 .components
@@ -153,86 +145,6 @@ impl PreparedEnvironment {
 
     pub const fn residual(&self) -> &PreparedTree {
         &self.residual
-    }
-
-    /// Identify the selected ABI's native library namespace once per
-    /// immutable SDK, excluding unrelated image components.
-    #[cfg(feature = "dist-client")]
-    pub(crate) fn native_sdk_identity(
-        &self,
-        arch: Option<&str>,
-    ) -> Result<crate::build_runtime::ContentId> {
-        use crate::build_runtime::ContentId;
-        let triple = match arch {
-            Some("x86_64") => "x86_64-linux-gnu",
-            Some("aarch64") => "aarch64-linux-gnu",
-            Some("x86") => "i386-linux-gnu",
-            Some(other) => other,
-            None => std::env::consts::ARCH,
-        };
-        let mut identities = self
-            .sdk_identities
-            .lock()
-            .map_err(|_| anyhow::anyhow!("native SDK identity memo poisoned"))?;
-        if let Some(identity) = identities.get(triple) {
-            return Ok(*identity);
-        }
-        let roots = [
-            format!("usr/lib/{triple}/"),
-            format!("lib/{triple}/"),
-            "usr/lib/".into(),
-            "lib/".into(),
-        ];
-        let mut libraries = BTreeMap::new();
-        let collect = |prefix: &[u8],
-                       tree: &PreparedTree,
-                       libraries: &mut BTreeMap<Vec<u8>, ContentId>|
-         -> Result<()> {
-            for (relative, entry) in &tree.manifest().entries {
-                let path = if prefix.is_empty() {
-                    relative.as_bytes().to_vec()
-                } else {
-                    [prefix, b"/", relative.as_bytes()].concat()
-                };
-                if !roots.iter().any(|root| {
-                    path.strip_prefix(root.as_bytes()).is_some_and(|name| {
-                        !name.contains(&b'/')
-                            && (name.ends_with(b".a")
-                                || name.ends_with(b".so")
-                                || name.ends_with(b".o")
-                                || name.windows(4).any(|part| part == b".so."))
-                    })
-                }) {
-                    continue;
-                }
-                let identity = match entry {
-                    TreeEntry::File { blob, .. } => blob.id,
-                    TreeEntry::Symlink { target, .. } => ContentId::of(target),
-                    TreeEntry::Hardlink(target) => {
-                        let Some(TreeEntry::File { blob, .. }) =
-                            tree.manifest().entries.get(target)
-                        else {
-                            continue;
-                        };
-                        blob.id
-                    }
-                    TreeEntry::Directory(_) => continue,
-                };
-                libraries.insert(path, identity);
-            }
-            Ok(())
-        };
-        collect(b"", &self.residual, &mut libraries)?;
-        for (prefix, tree) in &self.components {
-            collect(prefix.as_bytes(), tree, &mut libraries)?;
-        }
-        let identity = ContentId(
-            sccache_binary_codec::encoding()
-                .digest(b"managed-native-abi-sdk-v1", &(triple, libraries))?,
-        );
-        identities.insert(triple.to_owned(), identity);
-        drop(identities);
-        Ok(identity)
     }
 
     fn location<'a, 'p>(

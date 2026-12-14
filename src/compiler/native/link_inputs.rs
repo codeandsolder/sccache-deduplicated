@@ -221,7 +221,6 @@ struct RustLinkTarget {
     name: OsString,
     flavor: String,
     native: bool,
-    arch: Option<String>,
 }
 
 pub(super) struct LinkInputs {
@@ -689,7 +688,6 @@ impl LinkInputs {
             flavor: flavor.to_owned(),
             native: spec.os.as_deref() == Some("linux")
                 && spec.arch.as_deref().is_some_and(driver::native_arch),
-            arch: spec.arch.clone(),
         });
         Ok(())
     }
