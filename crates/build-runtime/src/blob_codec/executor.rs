@@ -1,8 +1,7 @@
 //! Opt-in process-shared CAS encoder. Read-ahead credits cover input,
 //! executing work and completed frames until the stream drains its window.
 use super::{
-    BlobRef, BlobWireEncoder, CHUNK, FrameSink, encode_with, write_encoded_chunk,
-    write_physical_frame,
+    BlobRef, BlobWireEncoder, CHUNK, FrameEncoder, FrameSink, encode_with, write_physical_frame,
 };
 use anyhow::{Context, Result, ensure};
 use gpu_coprocessing::dispatch::{
@@ -364,6 +363,7 @@ impl CasCodec {
             &mut SyncFrames {
                 codec: self,
                 pending: VecDeque::new(),
+                cpu: FrameEncoder::default(),
             },
         )
     }
@@ -533,6 +533,7 @@ struct PendingFrame {
 struct SyncFrames<'a> {
     codec: &'a CasCodec,
     pending: VecDeque<PendingFrame>,
+    cpu: FrameEncoder,
 }
 
 fn write_result(file: &mut impl Write, width: usize, frame: &EncodedFrame) -> Result<()> {
@@ -568,7 +569,7 @@ impl FrameSink for SyncFrames<'_> {
             self.retire(file)?;
         }
         let Some(credit) = self.acquire_credit(file)? else {
-            write_encoded_chunk(file, &bytes)?;
+            self.cpu.write(file, &bytes)?;
             self.codec.sync_cpu_fallback.fetch_add(1, Ordering::Relaxed);
             return Ok(bytes);
         };

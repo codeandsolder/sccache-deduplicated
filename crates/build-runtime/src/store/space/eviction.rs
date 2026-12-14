@@ -255,12 +255,24 @@ impl OwnerIndex {
     fn observe_blob_owners(&mut self, owners: &[usize], blob: BlobRef) -> Result<()> {
         // Derive the canonical retention identity rather than decoding
         // potentially huge manifests on every pressure pass.
-        let retention = NativeStore::blob_retention_manifest(blob)?.id()?;
+        let mut retention = None;
         for &root in owners {
             let root = &mut self.roots[root];
             root.logical = root.logical.saturating_add(blob.size);
-            if root.target == EvictionTarget::Tree(retention) && root.kind == RootKind::Ordinary {
-                root.kind = RootKind::Singleton;
+            if root.kind == RootKind::Ordinary
+                && let EvictionTarget::Tree(id) = root.target
+            {
+                let singleton = match retention {
+                    Some(id) => id,
+                    None => {
+                        let id = NativeStore::blob_retention_manifest(blob)?.id()?;
+                        retention = Some(id);
+                        id
+                    }
+                };
+                if id == singleton {
+                    root.kind = RootKind::Singleton;
+                }
             }
         }
         Ok(())

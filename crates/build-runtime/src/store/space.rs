@@ -652,10 +652,15 @@ impl NativeStore {
         let mut evicted_groups = 0;
         let mut plan_invalidated = false;
         let mut reclamation = None;
+        #[cfg(target_os = "linux")]
+        if targets.needs_reclaim(self, free, resident, charges)? {
+            timed(&mut timing.planning, || self.drop_idle_views(None))?;
+            let previous_free = free;
+            (free, resident, charges) = observe()?;
+            progress |= free > previous_free;
+        }
         if targets.needs_reclaim(self, free, resident, charges)? {
             let plan = timed(&mut timing.planning, || {
-                #[cfg(target_os = "linux")]
-                self.drop_idle_views(None)?;
                 self.plan_evictions(policy.max_evictions_per_pass)
             })?;
             reclamation = Some(plan.report);
