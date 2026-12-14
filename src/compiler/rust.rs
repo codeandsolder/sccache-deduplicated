@@ -5981,6 +5981,10 @@ impl Compilation for RustCompilation {
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "partition selected compiler, auxiliary and source inputs in one packaging transaction"
+    )]
     fn into_native_packaging(
         self: Box<Self>,
         path_transformer: dist::PathTransformer,
