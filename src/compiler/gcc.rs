@@ -396,7 +396,21 @@ pub fn assembler_information_query<'a>(mut args: impl Iterator<Item = &'a OsStr>
 pub static ARGS: &[ArgInfo<ArgData>] = &[
     flag!("-", StdinInput),
     flag!("--coverage", Coverage),
+    take_arg!("--language", OsString, CanBeSeparated(b'='), LanguageArg),
+    take_arg!("--output", PathBuf, CanBeSeparated(b'='), Output),
     take_arg!("--param", OsString, Separated, PassThrough),
+    take_arg!(
+        "--print-file-name",
+        OsString,
+        CanBeSeparated(b'='),
+        PassThrough
+    ),
+    take_arg!(
+        "--print-prog-name",
+        OsString,
+        CanBeSeparated(b'='),
+        PassThrough
+    ),
     flag!("--save-temps", TooHardFlag),
     flag!("--save-temps=cwd", TooHardFlag),
     flag!("--save-temps=obj", TooHardFlag),

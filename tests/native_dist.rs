@@ -4309,6 +4309,8 @@ fn native_driver_probe_replay() -> Result<()> {
     assert_eq!(first.stdout, second.stdout);
     assert_ne!(first.stdout, b"");
 
+    assert_terminal_driver_queries(&directory, &query)?;
+
     let compile = |cwd: &Path, output: &str| {
         query(
             cwd,
@@ -4352,8 +4354,86 @@ fn native_driver_probe_replay() -> Result<()> {
     let first = check()?;
     let second = check()?;
     assert_failed_driver_probe_replay(&first, &second)?;
+    assert_negative_compound_probe_replay(&directory, &query)?;
     service.stop()?;
     fleet.finish()?;
+    Ok(())
+}
+
+fn assert_terminal_driver_queries(
+    directory: &Path,
+    query: &impl Fn(&Path, &str, &[&str]) -> Result<std::process::Output>,
+) -> Result<()> {
+    // Meson appends an information option to an ordinary compile command.
+    // Neither spelling may read the nonexistent source or create the output.
+    let search = query(directory, "search", &["-print-search-dirs"])?;
+    assert!(search.status.success());
+    let alias = query(
+        directory,
+        "search-alias",
+        &["-c", "absent.c", "-o", "ignored.o", "--print-search-dirs"],
+    )?;
+    assert!(
+        alias.status.success(),
+        "{}",
+        String::from_utf8_lossy(&alias.stderr)
+    );
+    assert_eq!(search.stdout, alias.stdout);
+    assert!(!directory.join("ignored.o").exists());
+    let specs = query(directory, "specs", &["-dumpspecs"])?;
+    assert!(
+        specs.status.success(),
+        "{}",
+        String::from_utf8_lossy(&specs.stderr)
+    );
+    assert!(specs.stdout.starts_with(b"*"));
+
+    Ok(())
+}
+
+fn assert_negative_compound_probe_replay(
+    directory: &Path,
+    query: &impl Fn(&Path, &str, &[&str]) -> Result<std::process::Output>,
+) -> Result<()> {
+    // A failed discovery probe must not replace the real compiler exit.
+    fs::write(
+        directory.join("negative.c"),
+        b"#error deliberately unavailable\n",
+    )?;
+    let negative = || query(directory, "negative", &["negative.c", "-o", "negative"]);
+    let first = negative()?;
+    assert_eq!(
+        first.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(String::from_utf8_lossy(&first.stderr).contains("deliberately unavailable"));
+    assert!(!directory.join("negative").exists());
+    assert_failed_driver_probe_replay(&first, &negative()?)?;
+    fs::write(directory.join("main.c"), b"int main(void) { return 0; }\n")?;
+    let absent_library = || {
+        query(
+            directory,
+            "missing-library",
+            &[
+                "main.c",
+                "-lsccache_intentionally_missing",
+                "-o",
+                "missing-library",
+            ],
+        )
+    };
+    let first = absent_library()?;
+    assert_eq!(
+        first.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(String::from_utf8_lossy(&first.stderr).contains("sccache_intentionally_missing"));
+    assert!(!directory.join("missing-library").exists());
+    assert_failed_driver_probe_replay(&first, &absent_library()?)?;
     Ok(())
 }
 

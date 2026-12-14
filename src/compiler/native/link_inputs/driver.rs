@@ -1577,7 +1577,7 @@ impl DriverPlan {
         let opaque_driver = opaque_driver
             || (!flavor.ends_with("-cc")
                 && super::super::super::c_driver_environment::opaque_driver_extension(&arguments));
-        let search = linker_search(
+        let mut search = linker_search(
             input,
             capture,
             &arguments,
@@ -1586,6 +1586,11 @@ impl DriverPlan {
             (cwd, environment),
             (plugin_loader, coff, native),
         )?;
+        // A direct driver always executes with runtime dependency observation.
+        // Missing libraries are linker diagnostics, not discovery failures.
+        if matches!(mode, DriverMode::Direct { .. }) {
+            search.missing = closure::MissingInputPolicy::Observed;
+        }
         Ok(Self {
             executable,
             arguments,

@@ -32,6 +32,7 @@ pub(super) struct CompileGraph {
     pub tools: BTreeSet<PathBuf>,
     pub directories: BTreeSet<PathBuf>,
     pub source_probe: Option<SourceProbe>,
+    pub incomplete: bool,
     pub(super) pending_dependencies: Vec<Vec<OsString>>,
 }
 
@@ -645,23 +646,30 @@ impl CompileGraph {
                 result.stdout.clear();
                 return Err(crate::errors::ProcessError(result).into());
             }
-            ensure!(
-                result.status.success(),
-                "compound compiler dependency discovery failed: {}",
-                String::from_utf8_lossy(&result.stderr)
-            );
-            ensure!(
-                !result.stdout.is_empty(),
-                "compound dependency discovery produced no dependency rule"
-            );
             if let Some(modules) = modules {
+                ensure!(
+                    !result.stdout.is_empty(),
+                    "compound dependency discovery produced no dependency rule"
+                );
                 self.record_module_query(modules, &result, cwd, &opened)?;
             } else {
-                self.inputs.extend(
-                    make_dependencies(&result.stdout)?
-                        .into_iter()
-                        .map(|path| cwd.join(path)),
-                );
+                let dependencies = result
+                    .status
+                    .success()
+                    .then(|| make_dependencies(&result.stdout));
+                match dependencies {
+                    Some(Ok(dependencies)) if !result.stdout.is_empty() => {
+                        self.inputs
+                            .extend(dependencies.into_iter().map(|path| cwd.join(path)));
+                    }
+                    _ => {
+                        // The original invocation owns its diagnostic and
+                        // exit status. Observed replay completes any missing
+                        // inputs instead of treating -M as the compilation.
+                        self.incomplete = true;
+                        break;
+                    }
+                }
             }
         }
         Ok(())
@@ -671,7 +679,7 @@ impl CompileGraph {
         let null_input = self.inputs.remove(Path::new("/dev/null"));
         self.inputs.retain(|path| !self.generated.contains(path));
         ensure!(
-            !self.inputs.is_empty() || stdin || null_input,
+            self.incomplete || !self.inputs.is_empty() || stdin || null_input,
             "compound compiler has no declared source inputs"
         );
         Ok(())
@@ -697,18 +705,11 @@ impl CompileGraph {
             .take()
             .context("missing ordinary source probe")?;
         if project {
-            match probe.observe(driver, cwd, environment, &self.generated) {
-                Ok((source, observed)) => {
-                    self.add_observations(observed);
-                    self.finish_inputs(false)?;
-                    return Ok(Some(source));
-                }
-                Err(error) => {
-                    // A -M query can still describe a source action whose
-                    // -E output cannot be used for coordinate lowering.
-                    debug!("compound source projection unavailable: {error:#}");
-                }
-            }
+            let (source, observed) = probe.observe(driver, cwd, environment, &self.generated)?;
+            self.add_observations(observed);
+            self.incomplete = source.is_none();
+            self.finish_inputs(false)?;
+            return Ok(source);
         }
         let private = tempfile::Builder::new()
             .prefix("sccache-compound-dependencies-")
