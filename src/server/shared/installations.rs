@@ -650,21 +650,6 @@ impl ManagedEnvironment {
     }
 }
 
-/// Obtain a complete installation tree through its existing generation
-/// lease, without enumerating or reading installed files in the caller.
-#[cfg(all(
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-pub fn prepared_installation(
-    root: &Path,
-    admit: impl FnOnce(&File) -> Result<Option<Proof>>,
-) -> Result<crate::build_runtime::PreparedTree> {
-    let descriptor = File::open(root)?;
-    let proof = admit(&descriptor)?.context("managed installation is not mounted")?;
-    prepare_generation(&proof)
-}
-
 fn prepare_generation(proof: &Proof) -> Result<crate::build_runtime::PreparedTree> {
     let id = proof.index.tree;
     let mut manifests = (proof.libraries)(&[id])?;
