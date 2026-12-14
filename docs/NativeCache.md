@@ -59,35 +59,25 @@ objects whose physical and logical lengths coincide, so pre-existing
 cross-encoding false hits are discarded individually. Older binaries cannot
 reopen the new path layout.
 
-### Resident content verification
+### Immutable resident content
 
-A resident CAS inode must be a regular, owner-controlled, nonwritable file.
-Newly observed inode versions are verified against the logical BLAKE3 identity,
-including raw archives, uncompressed container chunks and compressed chunks.
-The opened descriptor is checked before and after verification; a mismatch is
-a normal missing-content observation that permits verified replacement. Real
-filesystem, resource and index failures remain errors.
+Verify logical BLAKE3 identity and length when content enters the CAS, then
+publish an owner-controlled read-only file and its physical encoding, length
+and mtime in the same index transaction. Resident presence uses one
+non-following metadata query; ordinary reads check the opened descriptor
+against that physical shape once. No payload rehash, clock-age test,
+inode-version attestation, verification cache or kernel read lease is needed.
+Link count and ctime changes do not invalidate immutable content. Obvious
+missing, wrong-sized, modified or nonregular files are repairable misses;
+actual I/O and index failures remain errors.
 
-Successful mature-version observations are reused by a bounded, per-store
-memo and a durable verification index. The observation identifies the exact
-inode, timestamps, size, mode, owner, link count, logical identity and physical
-encoding. Concurrent misses for one identity share a verification slot;
-unrelated identities do not wait for its digest. The index is checkpointed
-in bounded batches during maintenance, on large cold scans, and on orderly
-shutdown, not by a synchronous write on every cache hit. GC removes durable
-observations with the corresponding content. A hardlink or replacement that
-changes the inode version requires another verification.
-
-The shared three-second metadata race window also applies to resident
-objects: a fresh observation is checked for its current open only and is
-never retained as an attestation that can age into a hit. Unattested objects
-and newly changed versions incur a full logical hash; ordinary mature hits
-do not decompress or rehash payloads solely for verification. The local
-storage contract still assumes reliable inode change reporting, quiescent
-owner-controlled immutable inodes during consumption and filesystem data
-integrity (for example, ZFS block checksums). The metadata certificate is
-not protection against a privileged concurrent writer or silent changes
-that bypass filesystem integrity and metadata reporting.
+Local immutable content is trusted until removed or replaced by verified
+ingestion. Same-size modifications preserving mtime are outside this
+contract; filesystem integrity (e.g. ZFS checksums) handles storage errors.
+External sources, generated content and network transfers still require
+logical verification. Local hardlink seeding and local decoded backing reuse
+the source's admitted identity. The old encoding-only index is converted
+once using existing file metadata; obsolete attestation tables are removed.
 
 BLAKE3-256 is the existing identity format, not a configurable algorithm.
 The considered XXH3-128 and GxHash-128 alternatives hash warm memory faster,
@@ -768,10 +758,9 @@ the daemon already holds CAP_SYS_ADMIN, retaining the registered backing
 ID until the final handle is released. Other mounts serve positional
 reads from the same ordinary backing. Immutable directory entries include
 attributes when READDIRPLUS is negotiated and missing paths are cached
-for the lifetime of the metadata TTL. Indexed presence and physical
-transfer access validate the fixed header and inode attestation without
-building a frame index; logical decode or new verification loads the
-layout when needed.
+for the lifetime of the metadata TTL. Indexed presence checks physical size and mtime without opening payloads.
+Reads validate the fixed header when needed; local sequential decode does
+not construct a seek index or hash the admitted content again.
 
 The application currently bounds sessions, transfer sizes and concurrent
 uploads. Store admission uses allocatable filesystem bytes (statvfs), not

@@ -185,7 +185,10 @@ impl NativeStore {
     /// # Errors
     /// Returns an error for inconsistent indexed lengths or storage failures.
     pub fn open_available_blob(&self, blob: BlobRef) -> Result<Option<crate::BlobReader>> {
-        Ok(self.open_available_reader(blob)?.map(|(reader, _)| reader))
+        Ok(
+            Inner::decode_opened(self.open_available_inode(blob)?, blob.size)?
+                .map(|(reader, _)| reader),
+        )
     }
 
     /// Open the indexed physical representation for exact CAS transport.
@@ -196,8 +199,8 @@ impl NativeStore {
         blob: BlobRef,
     ) -> Result<Option<(File, crate::BlobEncoding)>> {
         Ok(self
-            .open_available_reader(blob)?
-            .map(|(reader, encoding)| (reader.into_file(), encoding)))
+            .open_available_inode(blob)?
+            .map(|(file, layout)| (file, layout.encoding)))
     }
 
     /// Open an authorized CAS delivery source and observe its actual
@@ -225,10 +228,7 @@ impl NativeStore {
         Ok(source)
     }
 
-    fn open_available_reader(
-        &self,
-        blob: BlobRef,
-    ) -> Result<Option<(crate::BlobReader, crate::BlobEncoding)>> {
+    fn open_available_inode(&self, blob: BlobRef) -> Result<Option<(File, super::BlobLayout)>> {
         let read = self.inner.db.begin_read()?;
         let live = read.open_table(super::BLOBS)?;
         let pending = read.open_table(super::PENDING_DELETIONS)?;

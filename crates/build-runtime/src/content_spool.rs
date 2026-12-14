@@ -362,7 +362,7 @@ impl Cache {
         if let Some(pin) = self.ready(blob)? {
             return Ok(pin);
         }
-        self.fetch_file(blob, |file| reader.copy_verified_to(blob, file))
+        self.fetch_file(blob, |file| reader.copy_trusted_to(blob, file))
     }
 
     /// Reclaim idle decoded scratch before evicting durable CAS content.
@@ -384,16 +384,16 @@ impl Cache {
         })
     }
 
-    // Only the two verified ingress paths above can publish a file.
+    // Remote input is verified; local immutable input has already been admitted.
     fn fetch_file(
         &self,
         blob: BlobRef,
-        fetch_verified: impl FnOnce(&mut File) -> Result<()>,
+        fill: impl FnOnce(&mut File) -> Result<()>,
     ) -> Result<Arc<Spool>> {
         let slot = self.reserve(blob)?;
         let result = (|| {
             let mut file = tempfile::tempfile_in(&self.scratch)?;
-            fetch_verified(&mut file)?;
+            fill(&mut file)?;
             // Keep only a read-only descriptor, including for kernel FUSE
             // passthrough. No writable handle survives publication.
             file.set_permissions(std::fs::Permissions::from_mode(0o400))?;
