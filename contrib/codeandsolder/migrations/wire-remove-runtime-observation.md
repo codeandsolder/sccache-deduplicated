@@ -16,3 +16,5 @@ provenance v6 require new journal directories. Tree recipes now contain only imm
 Schema-change: 772020efbbe77056f81cfe33cdaf2972d2e2b3835e9f390ca9f1a12fbfbe1e3e
 
 Schema-change: 7e425eb3d056bda5f8dae19fd19787662beeea1f6cdbe1190c56e46e3e4b728a
+
+Schema-change: a2bfeafd6d6b02a13fd5b8d6759a33edd17924047de68f698820f918c44d1eed
