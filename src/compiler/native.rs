@@ -1571,7 +1571,8 @@ fn opaque_compiler_extension(command: &CommandSpec, inputs: &TreeManifest) -> bo
 }
 
 struct PreparedToolchain {
-    environment: Option<crate::build_runtime::TreeId>,
+    environment: Option<PreparedTree>,
+    image_layout: Option<crate::server::shared::installations::PreparedImageLayout>,
     tree: PreparedTree,
     installed: Vec<PreparedTree>,
     runtime_bootstrap: BTreeSet<PathBuf>,
@@ -1644,7 +1645,8 @@ fn prepare_managed_toolchain(
             packager.preprocessed_c(opaque),
         );
         return Ok(Some(PreparedToolchain {
-            environment: Some(environment.id()),
+            environment: Some(tree.clone()),
+            image_layout: environment.layout()?,
             tree,
             installed: Vec::new(),
             runtime_bootstrap: BTreeSet::new(),
@@ -1705,8 +1707,12 @@ fn prepare_toolchain(
         .map(NativePreparation::managed_environment)
         .transpose()?
         .flatten();
-    if let Some(environment) = &environment {
-        installed.push(environment.tree()?);
+    let environment_tree = environment
+        .as_ref()
+        .map(|environment| environment.tree())
+        .transpose()?;
+    if let Some(tree) = &environment_tree {
+        installed.push(tree.clone());
     }
     #[cfg(all(
         target_env = "gnu",
@@ -1723,7 +1729,11 @@ fn prepare_toolchain(
         "native toolchain preparation took {:.3}s",
         start.elapsed().as_secs_f64()
     );
-    let environment_id = environment.as_ref().map(|environment| environment.id());
+    let image_layout = environment
+        .as_ref()
+        .map(|environment| environment.layout())
+        .transpose()?
+        .flatten();
     let additional_identity = if let Some(environment) = environment {
         // The fixed base includes all its compiler stages; supplemental
         // stage code remains bound by the exact prepared root.
@@ -1736,7 +1746,8 @@ fn prepare_toolchain(
         additional_stage_identity(prepared.manifest(), &additional_code)?
     };
     Ok(PreparedToolchain {
-        environment: environment_id,
+        environment: environment_tree,
+        image_layout,
         tree: prepared,
         installed,
         additional_identity,
@@ -2006,7 +2017,7 @@ struct CachedRuntimeNamespace {
 
 #[derive(Clone)]
 struct CompilerPlan {
-    environment: Option<crate::build_runtime::TreeId>,
+    environment: Option<PreparedTree>,
     runtime_namespace: Option<CachedRuntimeNamespace>,
     live_link_inputs: Option<Arc<link_inputs::LinkInputs>>,
     live_link_source: Option<link_projection::LiveSource>,
@@ -2252,19 +2263,7 @@ fn internal_rust_artifact_messages_preserve_diagnostic_format() {
 
 impl CompilerPlan {
     fn environment_tree(&self) -> Option<&PreparedTree> {
-        let id = self.environment?;
-        if self
-            .spec
-            .root
-            .recipe
-            .layers
-            .iter()
-            .any(|layer| layer.is_complete_base(id))
-        {
-            self.inputs.iter().find(|tree| tree.id() == id)
-        } else {
-            None
-        }
+        self.environment.as_ref()
     }
 
     fn current_namespace(&self) -> Option<&CachedRuntimeNamespace> {
@@ -3275,14 +3274,19 @@ impl CompilerPlan {
             normalized_environment,
             rust_argument_offset.is_some(),
         );
-        let (inputs, root, runtime_namespace) = prepare_execution_layout(
+        let PreparedExecutionLayout {
+            inputs,
+            root,
+            runtime_namespace,
+            mounts,
+        } = prepare_execution_layout(
             layout,
             &mut scratch,
             (&paths, &private_roots),
             &command,
             observes_runtime,
-            (toolchain.tree, toolchain.installed),
-            inputs,
+            (toolchain.tree, toolchain.installed, toolchain.image_layout),
+            (&source_coordinates, &toolchain.coordinates, inputs),
         )?;
         let compiler_result = prepare_compiler_identity(
             compiler_result,
@@ -3304,7 +3308,7 @@ impl CompilerPlan {
             scratch,
             platform: identity.0,
             root,
-            mounts: BTreeMap::new(),
+            mounts,
             command,
             outputs: paths,
         };
@@ -3341,19 +3345,56 @@ impl CompilerPlan {
     }
 }
 
+struct PreparedExecutionLayout {
+    inputs: Vec<PreparedTree>,
+    root: crate::build_runtime::ExecutionRoot,
+    runtime_namespace: Option<CachedRuntimeNamespace>,
+    mounts: BTreeMap<BuildPath, crate::build_runtime::TreeId>,
+}
+
+fn image_mount_exclusions(
+    scratch: &BTreeSet<BuildPath>,
+    outputs: &BTreeMap<String, OutputSpec>,
+    coordinates: [&dist::PathLayout; 2],
+) -> Result<BTreeSet<BuildPath>> {
+    let mut excluded = scratch.clone();
+    for output in outputs.values() {
+        excluded.insert(output.path.clone());
+        if !output.kind.is_tree() {
+            let bytes = output.path.as_bytes();
+            let parent = bytes
+                .iter()
+                .rposition(|byte| *byte == b'/')
+                .context("output has no parent")?;
+            excluded.insert(BuildPath::new(bytes[..parent.max(1)].to_vec())?);
+        }
+    }
+    for path in coordinates
+        .into_iter()
+        .flat_map(dist::PathLayout::runtime_relocated_destinations)
+    {
+        excluded.insert(BuildPath::new(path.as_bytes().to_vec())?);
+    }
+    Ok(excluded)
+}
+
 fn prepare_execution_layout(
     layout: pkg::CompilerInputs,
     scratch: &mut BTreeSet<BuildPath>,
     outputs: (&BTreeMap<String, OutputSpec>, &BTreeSet<BuildPath>),
     command: &crate::build_runtime::CommandSpec,
     observes_runtime: bool,
-    (toolchain, installed): (PreparedTree, Vec<PreparedTree>),
-    inputs: PreparedTree,
-) -> Result<(
-    Vec<PreparedTree>,
-    crate::build_runtime::ExecutionRoot,
-    Option<CachedRuntimeNamespace>,
-)> {
+    (toolchain, installed, image_layout): (
+        PreparedTree,
+        Vec<PreparedTree>,
+        Option<crate::server::shared::installations::PreparedImageLayout>,
+    ),
+    (source_coordinates, toolchain_coordinates, inputs): (
+        &dist::PathLayout,
+        &dist::PathLayout,
+        PreparedTree,
+    ),
+) -> Result<PreparedExecutionLayout> {
     let (paths, private_roots) = outputs;
     let mut layout = layout.into_native_mapping()?;
     if observes_runtime && runtime_dependencies::private_temp(command) {
@@ -3389,7 +3430,24 @@ fn prepare_execution_layout(
         }
         inputs.push(private.prepare()?);
     }
-    let mut recipe = TreeRecipe::union(directories, inputs.iter().map(PreparedTree::id));
+    let (mut recipe, mounts) = if let Some(image) = image_layout {
+        let excluded =
+            image_mount_exclusions(scratch, paths, [source_coordinates, toolchain_coordinates])?;
+        let (layers, mounts) = image.apply(&mut inputs, &excluded)?;
+        (
+            TreeRecipe {
+                directories,
+                layers,
+                hardlinks: BTreeSet::new(),
+            },
+            mounts,
+        )
+    } else {
+        (
+            TreeRecipe::union(directories, inputs.iter().map(PreparedTree::id)),
+            BTreeMap::new(),
+        )
+    };
     if observes_runtime {
         recipe.capture_hardlinks(&inputs)?;
     }
@@ -3403,7 +3461,12 @@ fn prepare_execution_layout(
     } else {
         None
     };
-    Ok((inputs, root, runtime_namespace))
+    Ok(PreparedExecutionLayout {
+        inputs,
+        root,
+        runtime_namespace,
+        mounts,
+    })
 }
 
 fn capture_coordinates(

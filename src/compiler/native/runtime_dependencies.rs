@@ -606,9 +606,22 @@ impl<'a> Capture<'a> {
         }
     }
 
+    fn image_mount(&self, path: &BuildPath) -> bool {
+        self.spec
+            .mounts
+            .keys()
+            .any(|mount| path.within(mount.as_bytes()))
+    }
+
     fn candidate(&self, path: &BuildPath) -> Result<Candidate> {
         if self.private(path) {
             return Ok(Candidate::Private);
+        }
+        // A selected image component is sealed; missing names cannot be
+        // supplied by the caller. Relocated and writable destinations are
+        // composed into the root instead of independently mounted.
+        if self.image_mount(path) {
+            return Ok(Candidate::Absent);
         }
         let candidates = self.coordinates.candidates(host_path(path));
         if candidates.is_empty() {
@@ -637,7 +650,7 @@ impl<'a> Capture<'a> {
         // origin-side, no-codegen query. The worker enumerates that
         // admitted projection, not unrelated crate candidates. Named
         // runtime lookups still resolve normally against the caller.
-        if self.private(path) || self.projected_dirs.contains(path) {
+        if self.private(path) || self.projected_dirs.contains(path) || self.image_mount(path) {
             return Ok(Vec::new());
         }
         let mut names = BTreeSet::new();
@@ -903,7 +916,7 @@ pub(super) fn seed_bootstrap(
 ) -> Result<()> {
     use crate::build_runtime::runtime_receipt::{
         ObservedPath,
-        namespace::{NamespaceLookup, ResolutionPolicy, resolve_path_with_parent},
+        namespace::{ManifestObject, NamespaceLookup, ResolutionPolicy, resolve_path_with_parent},
     };
     let RuntimeDependencies::Observe { max_attempts } = plan.spec.runtime_dependencies else {
         anyhow::bail!("runtime bootstrap requires observation");
@@ -913,6 +926,7 @@ pub(super) fn seed_bootstrap(
         let prepared = retry_capture(max_attempts, || {
             let namespace = plan.runtime_namespace()?;
             let base = &namespace.prepared;
+            let admitted = ManifestNamespace::new_prepared(base, manifest_mounts(plan)?, None)?;
             let mut capture = Capture::new(plan);
             let resolved = resolve_path_with_parent(
                 &operand,
@@ -925,20 +939,19 @@ pub(super) fn seed_bootstrap(
                         return Ok(Some(PathKind::Directory));
                     }
                     let relative = TreePath::new(path.as_bytes()[1..].to_vec())?;
-                    if let Some(entry) = base.entry(&relative)
-                        && !base.is_membership(&relative)
+                    if !base.is_membership(&relative)
+                        && let Some(object) = admitted.object_at(path)?
                     {
-                        let entry = if let TreeEntry::Hardlink(target) = entry {
-                            base.entry(target)
-                                .context("missing bootstrap hardlink target")?
-                        } else {
-                            entry
-                        };
-                        return Ok(Some(match entry {
-                            TreeEntry::Directory(_) => PathKind::Directory,
-                            TreeEntry::File { .. } => PathKind::File,
-                            TreeEntry::Symlink { target, .. } => PathKind::Symlink(target.clone()),
-                            TreeEntry::Hardlink(_) => anyhow::bail!("nested bootstrap hardlink"),
+                        return Ok(Some(match object {
+                            ManifestObject::Directory(_)
+                            | ManifestObject::Entry(TreeEntry::Directory(_)) => PathKind::Directory,
+                            ManifestObject::Entry(TreeEntry::File { .. }) => PathKind::File,
+                            ManifestObject::Entry(TreeEntry::Symlink { target, .. }) => {
+                                PathKind::Symlink(target.clone())
+                            }
+                            ManifestObject::Entry(TreeEntry::Hardlink(_)) => {
+                                anyhow::bail!("nested bootstrap hardlink")
+                            }
                         }));
                     }
                     Ok(match capture.discover(path)? {
