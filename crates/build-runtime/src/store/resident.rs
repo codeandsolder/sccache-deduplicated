@@ -16,6 +16,8 @@ use super::{
 };
 use crate::{ContentId, ExecutionRoot, TreeId};
 
+mod demand;
+
 impl NativeStore {
     /// Pin complete resident input trees. Missing trees acquire their own
     /// verified manifests and exact missing content through the tree flight.
@@ -43,6 +45,7 @@ impl NativeStore {
         &self,
         trees: impl IntoIterator<Item = &'a TreeLease>,
     ) -> Result<()> {
+        self.flush_input_demand()?;
         self.observe_input_closure(trees, |pins, id, observed, generation| {
             pins.touch_blob(id, super::space::DemandKind::Input, observed, generation);
         })
@@ -56,6 +59,7 @@ impl NativeStore {
         &self,
         trees: impl IntoIterator<Item = &'a TreeLease>,
     ) -> Result<()> {
+        self.flush_input_demand()?;
         let mut unseen = Vec::new();
         for tree in trees {
             ensure!(tree.belongs_to(self), "foreign input demand lease");
@@ -150,6 +154,7 @@ pub(super) struct ResidentRuntime {
     recipes: WeakMemo<ContentId, TreeLease>,
     views: WeakMemo<TreeId, ReadOnlyView>,
     retained: Mutex<ViewCache>,
+    demand: demand::DemandQueue,
 }
 
 impl ResidentRuntime {
