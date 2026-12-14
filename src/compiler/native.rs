@@ -2049,6 +2049,11 @@ struct CompilerPlan {
     seen_live_companions: crate::build_runtime::wire::LinkOutputs,
     retained_runtime: Option<Box<runtime_dependencies::RetainedRuntimeProof>>,
     runtime_bootstrap: BTreeSet<PathBuf>,
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    probe_bootstrap: Option<super::CCompilerKind>,
     runtime_private_outputs: BTreeSet<BuildPath>,
     runtime_projected_dirs: BTreeSet<BuildPath>,
     runtime_private_roots: BTreeSet<BuildPath>,
@@ -3001,6 +3006,20 @@ impl CompilerPlan {
         if !discovery.is_some_and(|verified| self.seed_cold_runtime(verified.plan))
             && !retained_cold.is_some_and(|candidate| self.seed_cold_runtime(candidate))
         {
+            #[cfg(all(
+                target_env = "gnu",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            if let Some(kind) = self.probe_bootstrap {
+                let toolchain =
+                    super::c::CToolchainPackager::probe_bootstrap(kind, &self.spec.command)?;
+                let tree = match native {
+                    Some(native) => native.prepare_toolchain_mapping(toolchain.mapping)?,
+                    None => toolchain.mapping.prepare()?,
+                };
+                self.extend_inputs_inner(vec![tree], TreeLayerKind::RuntimeContent, true)?;
+                self.runtime_bootstrap.extend(toolchain.runtime_bootstrap);
+            }
             runtime_dependencies::seed_bootstrap(self, native)?;
         }
         Ok(DependencyDecision::Preflight { reuse: false })
@@ -3346,6 +3365,11 @@ impl CompilerPlan {
             seen_live_companions: BTreeMap::new(),
             retained_runtime: None,
             runtime_bootstrap: toolchain.runtime_bootstrap,
+            #[cfg(all(
+                target_env = "gnu",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            probe_bootstrap: None,
             runtime_private_outputs: BTreeSet::new(),
             runtime_projected_dirs: compiler_projected_dirs,
             runtime_private_roots: private_roots,

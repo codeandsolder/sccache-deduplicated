@@ -4999,6 +4999,42 @@ impl CToolchainPackager {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 impl CToolchainPackager {
+    /// Discover a driver installation only after a source-query cache miss.
+    /// Its selected files are supplied as runtime inputs, not an additional
+    /// prerequisite to replaying an already retained dependency closure.
+    pub(super) fn probe_bootstrap(
+        kind: CCompilerKind,
+        command: &crate::build_runtime::CommandSpec,
+    ) -> Result<pkg::NativeToolchain> {
+        use std::os::unix::ffi::OsStringExt as _;
+        let packager = Self {
+            executable: PathBuf::from(OsString::from_vec(command.executable.as_bytes().to_vec())),
+            kind,
+            cwd: PathBuf::from(OsString::from_vec(command.cwd.as_bytes().to_vec())),
+            env_vars: command
+                .environment
+                .iter()
+                .map(|(name, value)| {
+                    (
+                        OsString::from_vec(name.clone()),
+                        OsString::from_vec(value.clone()),
+                    )
+                })
+                .collect(),
+            driver_args: command
+                .arguments
+                .iter()
+                .cloned()
+                .map(OsString::from_vec)
+                .collect(),
+            known_executables: None,
+        };
+        packager
+            .package_builder(CToolchainScope::Full, None)?
+            .0
+            .into_native_toolchain()
+    }
+
     pub(super) fn supports_stage_planning(&self) -> bool {
         matches!(self.kind, CCompilerKind::Gcc | CCompilerKind::Clang)
             && !self

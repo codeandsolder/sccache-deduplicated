@@ -443,6 +443,7 @@ pub fn driver_fact_environment(
 pub struct DriverProbe {
     client: Arc<NativeCompilerClient>,
     executable: PathBuf,
+    kind: CCompilerKind,
     cwd: PathBuf,
     args: Vec<OsString>,
     environment: Vec<(OsString, OsString)>,
@@ -498,6 +499,7 @@ impl NativeCompilerClient {
         let probe = DriverProbe {
             client: Arc::clone(self),
             executable: executable.to_owned(),
+            kind,
             cwd: cwd.to_owned(),
             args: arguments.to_vec(),
             environment: environment
@@ -628,6 +630,7 @@ impl NativeCompilerClient {
         Ok(Some(DriverProbe {
             client: Arc::clone(self),
             executable,
+            kind,
             cwd,
             args,
             environment,
@@ -833,6 +836,12 @@ impl DriverProbe {
             ),
             (&self.client.toolchain_digests, Some(&native)),
         )?;
+        // A missing retained closure is bootstrapped by the ordinary
+        // package inventory at preflight, after global lookup. A warm
+        // replay supplies only the paths it actually consumed.
+        if self.managed.is_none() {
+            plan.probe_bootstrap = Some(self.kind);
+        }
         plan.configure_delivery(stdin, false)?;
         let (result, key) = self.pool.block_on(Arc::clone(&self.client).execute(
             plan,
