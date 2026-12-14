@@ -1,7 +1,7 @@
 //! Completion acknowledgement is independent of compiler and publication slots.
 use super::{Instant, JobId, JobState, PoisonError, Shared, UpdateJobStateResult};
 use sccache::dist::ServerOutgoing;
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 use tokio::{task::JoinSet, time::Instant as AsyncInstant};
 use tokio_util::sync::CancellationToken;
 

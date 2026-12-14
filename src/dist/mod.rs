@@ -1032,7 +1032,7 @@ pub struct NativeQueueDelta {
 #[cfg(feature = "dist-server")]
 impl NativeQueueDelta {
     /// An unchanged header and no affected jobs do not need a report.
-    #[must_use]
+    #[must_use = "unchanged queue deltas can be omitted"]
     pub fn empty(&self, previous: &NativeQueueSnapshot) -> bool {
         self.changed.is_empty() && self.removed.is_empty() && &self.header == previous
     }
@@ -1057,7 +1057,7 @@ impl NativeQueueSnapshot {
     }
 
     /// Capacity fields without the complete job inventory.
-    #[must_use]
+    #[must_use = "header excludes the job inventory"]
     pub const fn header(&self) -> Self {
         Self {
             capacity: self.capacity,
