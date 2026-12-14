@@ -111,6 +111,25 @@ fn worktree_marker(root: &Path) -> Result<bool> {
         && (common.join("refs").is_dir() || common.join("reftable").is_dir()))
 }
 
+/// Return the two worktree roots needed by a runtime launch. A single
+/// repository walk serves both the command's cwd and an explicit project.
+#[cfg(feature = "dist-client")]
+pub fn write_runtime_roots(arguments: &[OsString], mut output: impl io::Write) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let [cwd, project] = arguments else {
+        anyhow::bail!("expected runtime working and project directories");
+    };
+    let mut repositories = RepositoryRoots::default();
+    for directory in [cwd, project] {
+        let directory = Path::new(directory).canonicalize()?;
+        ensure!(directory.is_dir(), "runtime root is not a directory");
+        let root = repositories.find(&directory)?.unwrap_or(directory);
+        output.write_all(root.as_os_str().as_bytes())?;
+        output.write_all(b"\0")?;
+    }
+    Ok(())
+}
+
 // Every active compilation domain must support dlopen before the lighter
 // runtime library can replace the development package.
 pub fn active_packages<K: Ord>(units: impl IntoIterator<Item = (K, bool)>) -> BTreeMap<K, bool> {
@@ -367,10 +386,27 @@ mod tests {
         )?;
         fs::create_dir_all(outer.join("other/pkg"))?;
         let mut roots = RepositoryRoots::default();
-        assert_eq!(roots.find(&outer.join("other/pkg"))?, Some(outer));
+        assert_eq!(roots.find(&outer.join("other/pkg"))?, Some(outer.clone()));
         assert_eq!(roots.find(&nested.join("pkg"))?, Some(nested));
-        assert_eq!(roots.find(&linked.join("pkg"))?, Some(linked));
+        assert_eq!(roots.find(&linked.join("pkg"))?, Some(linked.clone()));
         assert_eq!(roots.find(&root)?, None);
+        let mut output = Vec::new();
+        write_runtime_roots(
+            &[
+                outer.join("other/pkg").into_os_string(),
+                linked.join("pkg").into_os_string(),
+            ],
+            &mut output,
+        )?;
+        let expected = [
+            outer.as_os_str().as_encoded_bytes(),
+            b"\0",
+            linked.as_os_str().as_encoded_bytes(),
+            b"\0",
+        ]
+        .concat();
+        assert_eq!(output, expected);
+
         Ok(())
     }
 
