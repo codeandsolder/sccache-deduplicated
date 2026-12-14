@@ -66,6 +66,7 @@ fn start(
 ) -> f64 {
     publication_start(
         super::super::WorkerForecast {
+            observed: None,
             capacity: cpus,
             assigned,
             placement,
@@ -320,6 +321,7 @@ fn confirmed_shared_tree_is_resident_without_flattening_and_expires_with_lease()
     );
     let forecast = publication_forecast(
         super::super::WorkerForecast {
+            observed: None,
             capacity: 4.0,
             assigned: &assigned,
             placement: &placement,
@@ -524,6 +526,7 @@ fn native_pipeline_uses_each_reservations_learned_service_time() {
     placement.queue.compiler_active = 1;
     let recent = RecentResidency::default();
     let forecast = super::super::WorkerForecast {
+        observed: None,
         capacity: 1.0,
         assigned: &assigned,
         placement: &placement,
@@ -538,6 +541,7 @@ fn native_pipeline_uses_each_reservations_learned_service_time() {
     placement.queue.compiler_active = 0;
     placement.queue.publication_slots = 1;
     let forecast = super::super::WorkerForecast {
+        observed: None,
         placement: &placement,
         capacity: 4.0,
         assigned: &assigned,
@@ -577,6 +581,7 @@ fn native_pipeline_charges_warm_preparation_and_publication_without_uploads() {
     )]);
     let recent = RecentResidency::default();
     let forecast = super::super::WorkerForecast {
+        observed: None,
         capacity: 1.0,
         assigned: &assigned,
         placement: &placement,
@@ -616,6 +621,7 @@ fn direct_input_is_not_charged_to_scheduler_shared_link() {
         (cold_id, 1000),
     ]));
     let forecast = super::super::WorkerForecast {
+        observed: None,
         capacity: 4.0,
         assigned: &assigned,
         placement: &placement,
@@ -650,6 +656,7 @@ fn local_origin_staging_does_not_consume_network_capacity() {
         1000,
     )]));
     let forecast = super::super::WorkerForecast {
+        observed: None,
         capacity: 4.0,
         assigned: &assigned,
         placement: &placement,
@@ -701,6 +708,7 @@ fn queued_local_inputs_keep_local_cost_for_remote_candidates() {
         },
     )]);
     let forecast = super::super::WorkerForecast {
+        observed: None,
         capacity: 4.0,
         assigned: &assigned,
         placement: &placement,

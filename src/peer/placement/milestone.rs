@@ -48,14 +48,18 @@ impl Milestone {
         }
     }
 
-    pub(crate) fn apply(self, queue: &mut NativeQueueSnapshot, id: JobId, now: Instant) {
+    pub(crate) fn apply(self, queue: &mut NativeQueueSnapshot, id: JobId, now: Instant) -> bool {
         if let Some(progress) = queue.jobs.get_mut(&id) {
+            if progress.phase >= self.phase {
+                return false;
+            }
             if self.apply_progress(progress, now) {
                 queue.compiler_active = queue.compiler_active.saturating_sub(1);
             }
         } else {
             queue.jobs.insert(id, self.progress(now));
         }
+        true
     }
 }
 
