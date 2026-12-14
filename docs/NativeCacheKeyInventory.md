@@ -48,7 +48,12 @@ macros in native GCC/Clang source-key preprocessing. `SOURCE_DATE_EPOCH` is
 execution-only for those source-replay actions; real compilation retains the
 caller setting and a hit retains the original artifact timestamps. Ordinary single-object outputs
 use the same execution destination. Multi-artifact output relationships and
-runtime profiling destinations remain meaningful inputs. Source-replay builds
+runtime profiling destinations remain meaningful inputs. Ordinary native C/C++
+filename macros and frontend filename builtins use the stable source namespace
+where automatic file-prefix mapping is available. Explicit caller mappings and
+serialized artifact consumers retain their own coordinate contracts. Coverage
+uses debug-only automatic maps so typed delivery can restore caller-side
+coverage paths without partitioning results by checkout. Source-replay builds
 also retain the original source bytes required for macro-spelling and comment
 diagnostics. Their semantic coordinates include parent-relative source/header
 traversal, independent of the checkout's physical prefix; execution packaging
