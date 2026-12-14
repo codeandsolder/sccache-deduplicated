@@ -177,7 +177,7 @@ pub use tree::{
 };
 
 #[cfg(feature = "store")]
-pub(crate) mod blob_codec;
+mod blob_codec;
 #[cfg(feature = "archive")]
 mod physical_io;
 #[cfg(feature = "store")]

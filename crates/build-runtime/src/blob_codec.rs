@@ -484,7 +484,7 @@ pub fn encode_raw(reader: impl Read, target: &mut File, bound: Option<u64>) -> R
     Ok(digest.finish())
 }
 
-pub(crate) fn encode_as(
+pub fn encode_as(
     encoding: BlobEncoding,
     reader: impl Read,
     file: &mut File,
