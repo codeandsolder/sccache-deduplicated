@@ -18,6 +18,7 @@ pub enum AdmissionReason {
     InFlight,
     MissingInputs,
     LookupMiss,
+    Discovery,
 }
 
 impl AdmissionReason {
@@ -31,6 +32,7 @@ impl AdmissionReason {
             Self::InFlight => "in_flight",
             Self::MissingInputs => "missing_inputs",
             Self::LookupMiss => "lookup_miss",
+            Self::Discovery => "discovery",
         }
     }
 }
@@ -49,7 +51,7 @@ pub(super) struct AdmissionCounters {
 impl AdmissionCounters {
     pub(super) fn record(&self, result: std::result::Result<AdmissionReason, &anyhow::Error>) {
         let counter = match result {
-            Ok(AdmissionReason::Hit) => &self.hits,
+            Ok(AdmissionReason::Hit | AdmissionReason::Discovery) => &self.hits,
             Ok(AdmissionReason::Compile(CompileReason::Refresh)) => &self.refreshes,
             Ok(
                 AdmissionReason::Compile(

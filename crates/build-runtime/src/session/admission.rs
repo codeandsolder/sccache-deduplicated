@@ -452,13 +452,13 @@ impl NativeSessions {
             discovers || policy.rejected_discoveries.is_empty(),
             "resolved admission cannot exclude discovery receipts"
         );
-        let (admission, discovery_generation) = if policy.lookup_only {
+        let admission = if policy.lookup_only {
             ensure!(
                 !discovers && policy.mode == crate::ActionMode::Reuse && declared.is_empty(),
                 "lookup-only admission requires a resolved reuse request without input declarations"
             );
             match self.results.probe_exact(key).await? {
-                crate::owner_results::ExactProbe::Available(admission) => (admission, None),
+                crate::owner_results::ExactProbe::Available(admission) => admission,
                 crate::owner_results::ExactProbe::Missing(missing) => {
                     let owner = missing.map(|(previous, evidence)| {
                         AdmissionOwnerEvidence::Unavailable { previous, evidence }
@@ -495,11 +495,8 @@ impl NativeSessions {
                 // Owner discovery already verified the full immutable
                 // manifest and its closure. Only the request's contract and
                 // session resource limits remain to be checked here.
-                if request.discovers_dependencies() {
-                    crate::wire::DependencyDiscovery::reference(lease.manifest())?;
-                } else {
-                    request.validate_output_contract(lease.manifest())?;
-                }
+                ensure!(!discovers, "unresolved request returned exact result");
+                request.validate_output_contract(lease.manifest())?;
                 let logical_bytes = self.validate_result_limits(&lease.verified_manifest())?;
                 ensure!(lease.valid(), NativeLeaseRejected::Expired);
                 let owner = AdmissionOwnerEvidence::Hit {
@@ -518,10 +515,20 @@ impl NativeSessions {
                     NativeAdmission::Hit {
                         ticket: claim.ticket,
                         manifest,
-                        discovery_generation,
                     },
                     AdmissionReason::Hit,
                     Some(owner),
+                )
+            }
+            OwnerAdmission::Discovery { generation, bytes } => {
+                ensure!(
+                    discovers && policy.mode == crate::ActionMode::Reuse && declared.is_empty(),
+                    "unexpected discovery metadata admission"
+                );
+                (
+                    NativeAdmission::Discovery { generation, bytes },
+                    AdmissionReason::Discovery,
+                    None,
                 )
             }
             OwnerAdmission::Compile(mut permit) => {

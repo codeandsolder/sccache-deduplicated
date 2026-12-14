@@ -1199,14 +1199,20 @@ impl DependencyDiscovery {
     /// # Errors
     /// Invalid or unencodable discovery metadata.
     pub fn manifest(&self) -> Result<ResultManifest> {
-        let bytes = self.encode()?;
+        Self::manifest_bytes(&self.encode()?)
+    }
+
+    /// Identity of already encoded, validated replay metadata.
+    /// # Errors
+    /// Metadata length is not representable.
+    pub(crate) fn manifest_bytes(bytes: &[u8]) -> Result<ResultManifest> {
         Ok(ResultManifest {
             exit_code: 0,
             outputs: BTreeMap::from([(
                 DEPENDENCY_DISCOVERY_OUTPUT.into(),
                 Artifact::File {
                     blob: BlobRef {
-                        id: ContentId::of(&bytes),
+                        id: ContentId::of(bytes),
                         size: u64::try_from(bytes.len())?,
                     },
                     mode: None,
