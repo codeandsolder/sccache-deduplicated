@@ -172,7 +172,7 @@ impl<'a> DependencyExecution<'a> {
                     &mut |_| {},
                 )
                 .await?;
-            trace_tree_access(id, &lease, hit)?;
+            trace_tree_access(id, &lease, hit);
             self.leases.push(lease);
         }
         if !added.is_empty() {

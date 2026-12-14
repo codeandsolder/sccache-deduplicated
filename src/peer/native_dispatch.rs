@@ -145,6 +145,33 @@ impl RemainingInputs {
             blobs: u64::try_from(missing.len()).unwrap_or(u64::MAX),
         }
     }
+    fn acquired(
+        &mut self,
+        missing: &mut BTreeMap<ContentId, u64>,
+        acquired: &BTreeMap<ContentId, u64>,
+    ) {
+        // Usually the SDK is resident and the remainder is
+        // empty or a handful of caller blobs. Visit the smaller
+        // side of the intersection, not the entire SDK.
+        if missing.len() < acquired.len() {
+            missing.retain(|id, bytes| {
+                if acquired.contains_key(id) {
+                    self.bytes = self.bytes.saturating_sub(*bytes);
+                    self.blobs = self.blobs.saturating_sub(1);
+                    false
+                } else {
+                    true
+                }
+            });
+        } else {
+            for id in acquired.keys() {
+                if let Some(bytes) = missing.remove(id) {
+                    self.bytes = self.bytes.saturating_sub(bytes);
+                    self.blobs = self.blobs.saturating_sub(1);
+                }
+            }
+        }
+    }
 }
 
 const fn trace_phase(phase: NativeJobPhase) -> &'static str {
@@ -313,12 +340,7 @@ impl Shared {
                     missing = blobs.iter().map(|blob| (blob.id, blob.size)).collect();
                 }
                 WorkerInputProgress::Tree(tree) => {
-                    for id in tree.blobs().keys() {
-                        if let Some(bytes) = missing.remove(id) {
-                            remaining.bytes = remaining.bytes.saturating_sub(bytes);
-                            remaining.blobs = remaining.blobs.saturating_sub(1);
-                        }
-                    }
+                    remaining.acquired(&mut missing, tree.blobs());
                 }
             }
             self.remaining(job.id, remaining);

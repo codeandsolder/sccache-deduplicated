@@ -61,13 +61,28 @@ impl NativeStore {
         let mut leases = BTreeMap::new();
         for id in trees {
             if let Some(tree) = self.lookup_shared_tree(id)? {
-                for (id, &size) in tree.blobs() {
-                    if let Some(expected) = uncovered.remove(id) {
-                        ensure!(size == expected, "inconsistent admitted content length");
-                    }
-                }
                 leases.insert(id, tree);
             }
+        }
+        // Both the declaration and each verified resident closure are
+        // sorted. Remove resident extents in one merge rather than doing
+        // one BTreeMap deletion per SDK object.
+        if !leases.is_empty() && !uncovered.is_empty() {
+            let mut resident =
+                crate::merge_blob_maps(leases.values().map(|tree| tree.blobs())).peekable();
+            let mut consistent = true;
+            uncovered.retain(|id, expected| {
+                while resident.peek().is_some_and(|(key, _)| *key < id) {
+                    let _ = resident.next();
+                }
+                if let Some((_, size)) = resident.next_if(|(key, _)| *key == id) {
+                    consistent &= *size == *expected;
+                    false
+                } else {
+                    true
+                }
+            });
+            ensure!(consistent, "inconsistent admitted content length");
         }
         let blobs = self.reserve_blobs(&uncovered)?;
         let missing_objects = u64::try_from(blobs.missing().len())?;
@@ -110,7 +125,18 @@ impl NativeStore {
         &self,
         trees: impl IntoIterator<Item = &'a TreeLease>,
     ) -> Result<()> {
-        self.observe_input_closure(trees, super::Pins::touch_successful_input)
+        let mut unseen = Vec::new();
+        for tree in trees {
+            ensure!(tree.belongs_to(self), "foreign input demand lease");
+            if !tree.successful_input_observed() {
+                unseen.push(tree);
+            }
+        }
+        self.observe_input_closure(unseen.iter().copied(), super::Pins::touch_successful_input)?;
+        for tree in unseen {
+            tree.mark_successful_input();
+        }
+        Ok(())
     }
 
     fn observe_input_closure<'a>(
@@ -118,13 +144,15 @@ impl NativeStore {
         trees: impl IntoIterator<Item = &'a TreeLease>,
         observe: impl Fn(&mut super::Pins, ContentId, u64, u64),
     ) -> Result<()> {
-        let mut ids = std::collections::BTreeSet::new();
-        for tree in trees {
-            ensure!(tree.belongs_to(self), "foreign input demand lease");
-            ids.extend(tree.blobs().keys().copied());
-        }
+        let maps = trees
+            .into_iter()
+            .map(|tree| {
+                ensure!(tree.belongs_to(self), "foreign input demand lease");
+                Ok(tree.blobs())
+            })
+            .collect::<Result<Vec<_>>>()?;
         let observed = super::space::now_ms();
-        let mut ids = ids.into_iter().peekable();
+        let mut ids = crate::merge_blob_maps(maps).map(|(&id, _)| id).peekable();
         while ids.peek().is_some() {
             let mut pins = self.inner.lock_pins()?;
             for id in ids.by_ref().take(256) {
@@ -407,6 +435,50 @@ mod tests {
         assert_eq!(store.evict_tree(id)?, Eviction::Pinned);
         drop(pins);
         assert!(matches!(store.evict_tree(id)?, Eviction::Removed { .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn overlapping_resident_trees_preserve_exact_missing_inputs_and_demand() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = NativeStore::open(directory.path())?;
+        let make_tree = |name: &str, unique: &[u8]| -> Result<_> {
+            let path = tempfile::tempdir()?;
+            fs::write(path.path().join("shared"), b"common SDK input")?;
+            fs::write(path.path().join(name), unique)?;
+            store.capture_tree(path.path())
+        };
+        let a = make_tree("a", b"first")?;
+        let b = make_tree("b", b"second")?;
+        let a = store.lookup_shared_tree(a.id())?.context("resident a")?;
+        let b = store.lookup_shared_tree(b.id())?.context("resident b")?;
+        let common = ContentId::of(b"common SDK input");
+        let missing = ContentId::of(b"missing");
+        let mut requested = BTreeMap::from([(missing, 7)]);
+        requested.extend(a.blobs());
+        requested.extend(b.blobs());
+        let pins = store.reserve_resident_inputs([a.id(), b.id()], requested.clone())?;
+        assert_eq!(
+            pins.missing(),
+            &[BlobRef {
+                id: missing,
+                size: 7
+            }]
+        );
+        assert_eq!(pins.demand().requested_objects, 4);
+        requested.insert(common, 1000);
+        assert!(
+            store
+                .reserve_resident_inputs([a.id(), b.id()], requested)
+                .is_err()
+        );
+        for _ in 0..3 {
+            store.record_input_demand([a.as_ref(), b.as_ref(), a.as_ref()])?;
+            store.record_successful_input_demand([a.as_ref(), b.as_ref()])?;
+        }
+        let distribution = store.cache_distribution()?;
+        assert_eq!(distribution.input_demand.in_epoch.objects, 3);
+        assert_eq!(distribution.input_demand.in_epoch.touches, 9);
         Ok(())
     }
 

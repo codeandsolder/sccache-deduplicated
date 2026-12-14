@@ -577,7 +577,7 @@ impl NativeCacheClient {
                         &mut on_tree,
                     )
                     .await?;
-                trace_tree_access(id, &tree, hit)?;
+                trace_tree_access(id, &tree, hit);
                 on_tree(&tree);
                 inputs.push(tree);
             }
@@ -1048,19 +1048,17 @@ fn trace_input_residency(
     latency_trace::submit(vec![span]);
 }
 
-fn trace_tree_access(id: TreeId, tree: &TreeLease, hit: bool) -> Result<()> {
+fn trace_tree_access(id: TreeId, tree: &TreeLease, hit: bool) {
     if log::log_enabled!(target: "native_cas_replay", log::Level::Trace) {
         let blobs = tree
-            .manifest()
-            .blobs()?
-            .into_iter()
-            .map(|(id, size)| BlobRef { id, size })
+            .blobs()
+            .iter()
+            .map(|(&id, &size)| BlobRef { id, size })
             .collect::<Vec<_>>();
         log::trace!(target: "native_cas_replay", "{}", serde_json::json!({
             "kind": "tree_access", "tree": id, "hit": hit, "blobs": blobs,
         }));
     }
-    Ok(())
 }
 
 #[derive(Clone, Copy)]

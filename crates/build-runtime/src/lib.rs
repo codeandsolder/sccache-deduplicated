@@ -80,6 +80,9 @@ pub use descriptor_wire::MAX_DESCRIPTOR_BATCH;
 pub mod process_spawn;
 pub mod runtime_receipt;
 
+mod blob_union;
+pub use blob_union::merge_blob_maps;
+
 pub mod analytics;
 pub use analytics::{
     AdmissionStats, ManifestStatus, ResultCatalogStats, SessionStatus, TicketStatus,

@@ -1,11 +1,7 @@
 //! Scheduler-owned references to immutable verified input-tree closures.
 //! Only worker transport needs an independently materialized full union.
 
-use std::{
-    cmp::Reverse,
-    collections::{BinaryHeap, HashSet, btree_map},
-    sync::Arc,
-};
+use std::{collections::HashSet, sync::Arc};
 
 use crate::build_runtime::ContentId;
 
@@ -33,14 +29,7 @@ impl NativeInputClosure {
 
     /// Merge sorted immutable trees, visiting each digest exactly once.
     pub fn iter(&self) -> impl Iterator<Item = (&ContentId, &u64)> {
-        let mut iter = ClosureIter {
-            sources: self.trees.iter().map(|tree| tree.iter()).collect(),
-            heads: BinaryHeap::with_capacity(self.trees.len()),
-        };
-        for source in 0..iter.sources.len() {
-            iter.advance(source);
-        }
-        iter
+        crate::build_runtime::merge_blob_maps(self.trees.iter().map(AsRef::as_ref))
     }
 
     /// Traverse each shared tree map once across a set of assignments.
@@ -60,33 +49,6 @@ impl NativeInputClosure {
 impl From<NativeInputBlobs> for NativeInputClosure {
     fn from(blobs: NativeInputBlobs) -> Self {
         Self::from_trees(vec![Arc::new(blobs)])
-    }
-}
-
-struct ClosureIter<'a> {
-    sources: Vec<btree_map::Iter<'a, ContentId, u64>>,
-    heads: BinaryHeap<Reverse<(&'a ContentId, usize, &'a u64)>>,
-}
-
-impl ClosureIter<'_> {
-    fn advance(&mut self, source: usize) {
-        if let Some((id, size)) = self.sources[source].next() {
-            self.heads.push(Reverse((id, source, size)));
-        }
-    }
-}
-
-impl<'a> Iterator for ClosureIter<'a> {
-    type Item = (&'a ContentId, &'a u64);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let Reverse((id, source, size)) = self.heads.pop()?;
-        self.advance(source);
-        while self.heads.peek().is_some_and(|head| head.0.0 == id) {
-            let Reverse((_, source, _)) = self.heads.pop()?;
-            self.advance(source);
-        }
-        Some((id, size))
     }
 }
 
