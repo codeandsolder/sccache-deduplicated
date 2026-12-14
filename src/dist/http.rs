@@ -2226,15 +2226,8 @@ mod server {
             let job_watch = register_job_watch(&credentials, &handler, &job_authorizer)?;
             let worker_leases = register_worker_leases(tls.mesh(), &handler)?;
             let scheduler_id = peer.scheduler_id();
-            let registrations = Arc::new(RegistrationWaiters::default());
-            let receipt_ack =
-                register_receipt_ack(tls.mesh(), scheduler_id, Arc::clone(&registrations))?;
-            let requester = Arc::new(ServerRequester {
-                registrations,
-                routes,
-                peer: Arc::clone(&peer),
-            });
-            requester.routes.enable_roster_routes();
+            let (requester, receipt_ack) =
+                ServerRequester::register(tls.mesh(), Arc::clone(&peer), routes)?;
             let mesh_routes = Arc::clone(&requester.routes);
             let mesh_peer = Arc::clone(&peer);
             let mesh_advertised = advertised_routes.clone();
@@ -2460,6 +2453,29 @@ mod server {
         registrations: Arc<RegistrationWaiters>,
         routes: Arc<ClusterRoutes>,
         peer: Arc<PeerCredentials>,
+    }
+
+    impl ServerRequester {
+        fn register(
+            mesh: &Arc<sccache_cluster_identity::mesh::Mesh>,
+            peer: Arc<PeerCredentials>,
+            routes: Arc<ClusterRoutes>,
+        ) -> Result<(
+            Arc<Self>,
+            sccache_cluster_identity::mesh::ServiceRegistration,
+        )> {
+            let registrations = Arc::new(RegistrationWaiters::default());
+            let ack = register_receipt_ack(mesh, peer.scheduler_id(), Arc::clone(&registrations))?;
+            routes.enable_roster_routes();
+            Ok((
+                Arc::new(Self {
+                    registrations,
+                    routes,
+                    peer,
+                }),
+                ack,
+            ))
+        }
     }
 
     struct MeshReceiptSubscription {

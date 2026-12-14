@@ -263,7 +263,7 @@ impl Claims {
 async fn run<F, Fut>(
     subscription: &Subscription,
     mut updates: mpsc::Receiver<Update>,
-    mut claims: Claims,
+    claims: &mut Claims,
     observe: F,
 ) -> Result<()>
 where
@@ -284,7 +284,6 @@ where
             }
         }
     }
-    drop(claims);
     Ok(())
 }
 
@@ -345,7 +344,8 @@ pub(super) fn register(
                     ),
                 )
                 .await??;
-                run(&subscription, receiver, claims, observe).await?;
+                run(&subscription, receiver, &mut claims, observe).await?;
+                drop(claims);
                 Ok(Vec::new())
             }
         },
