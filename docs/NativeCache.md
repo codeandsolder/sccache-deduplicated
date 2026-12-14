@@ -643,10 +643,13 @@ the sampler to distinguish currently retained old bytes from newly admitted
 bytes; collected and later re-admitted IDs enter the new cohort.
 
 When trace collection is enabled, workers export:
-- `native_input_residency`: distinct requested and initially missing objects
-  and logical bytes for each assigned closure, with its action key and result
-  epoch. Missing bytes are an initial local-residency observation, not network
-  transfer totals.
+- `native_input_resolution`: distinct requested objects and logical bytes,
+  and the portion not yet covered by complete pinned resident trees when
+  staging begins, with action key and result epoch. This is an upper bound
+  on the actual missing content: partially resident cold trees are resolved
+  through their own validated manifests, without sending a redundant
+  flattened blob declaration with every assignment. Per-tree acquisition
+  still measures exact missing content before transfer.
 - `native_cas_retention`: existing periodic cache sample, including unique
   live allocation, shared allocation, effective root references, demand
   activation generation, old retained allocation, separate local-input and

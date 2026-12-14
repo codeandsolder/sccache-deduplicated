@@ -864,9 +864,13 @@ pub struct NativeAssignment {
     pub trace: Option<crate::latency_trace::TraceContext>,
     pub ticket: crate::build_runtime::wire::Ticket,
     pub spec: crate::build_runtime::ExecutionSpec,
+    /// Only distinct input totals cross the assignment transport. The
+    /// required tree IDs in the spec declare the actual input closure.
+    pub input_totals: NativeInputTotals,
+    /// Scheduler-local content map for placement.
+    #[serde(skip)]
     pub input_blobs: std::sync::Arc<NativeInputBlobs>,
-    /// Scheduler-local shared tree closures. The flattened union above is
-    /// the transport declaration; the worker does not need this ownership.
+    /// Scheduler-local shared tree closures.
     #[serde(skip)]
     pub input_closure: NativeInputClosure,
     /// Scheduler's advisory logical result-size forecast, never a hard limit.
@@ -952,6 +956,31 @@ pub struct NativeBlobSource {
 /// Scheduler-owned union of the verified input blobs in an admitted action.
 #[cfg(any(feature = "dist-server", feature = "native-store"))]
 pub type NativeInputBlobs = std::collections::BTreeMap<crate::build_runtime::ContentId, u64>;
+
+/// Distinct content totals used only for advisory staging progress.
+#[cfg(any(feature = "dist-server", feature = "native-store"))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeInputTotals {
+    pub bytes: u64,
+    pub blobs: u64,
+}
+
+#[cfg(any(feature = "dist-server", feature = "native-store"))]
+impl NativeInputTotals {
+    #[must_use = "totals describe the declared distinct input closure"]
+    pub fn from_blobs(blobs: &NativeInputBlobs) -> Self {
+        Self {
+            bytes: blobs.values().copied().fold(0, u64::saturating_add),
+            blobs: u64::try_from(blobs.len()).unwrap_or(u64::MAX),
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "native-store"))]
+    pub(crate) fn resolve(&mut self, size: u64) {
+        self.bytes = self.bytes.saturating_sub(size);
+        self.blobs = self.blobs.saturating_sub(1);
+    }
+}
 
 /// Verified progress for one worker reservation; durations are relative to
 /// the heartbeat snapshot, not synchronized wall clocks.

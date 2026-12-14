@@ -65,6 +65,7 @@ fn assignment(marker: u8) -> Result<NativeAssignment> {
         delivery_profile: None,
         recompute: None,
         ticket: Ticket([marker; 32]),
+        input_totals: RemainingInputs::default(),
         input_blobs: Arc::new(BTreeMap::new()),
         input_closure: sccache::dist::NativeInputClosure::default(),
         spec: ExecutionSpec {
@@ -105,6 +106,30 @@ fn assignment(marker: u8) -> Result<NativeAssignment> {
             outputs: BTreeMap::new(),
         },
     })
+}
+
+#[test]
+fn assignment_wire_size_is_independent_of_scheduler_blob_count() -> Result<()> {
+    let mut assignment = assignment(1)?;
+    let inputs = (0_u32..8192)
+        .map(|n| (ContentId::of(&n.to_le_bytes()), u64::from(n) + 1))
+        .collect::<BTreeMap<_, _>>();
+    assignment.input_totals = RemainingInputs::from_blobs(&inputs);
+    let codec = sccache_binary_codec::encoding();
+    let compact = codec.encode(&assignment)?;
+    assignment.input_blobs = Arc::new(inputs.clone());
+    assignment.input_closure = inputs.into();
+    let actual = codec.encode(&assignment)?;
+    assert_eq!(actual, compact);
+    let decoded: NativeAssignment = codec.decode(&actual)?;
+    assert_eq!(decoded.input_totals, assignment.input_totals);
+    assert_eq!(
+        decoded.spec.action_request()?.input_trees,
+        assignment.spec.action_request()?.input_trees
+    );
+    assert!(decoded.input_blobs.is_empty());
+    assert!(decoded.input_closure.iter().next().is_none());
+    Ok(())
 }
 
 struct RecordingRequester {

@@ -1790,7 +1790,9 @@ fn prepare_peer_input_fixture(
                 delivery,
                 WorkerPreparation {
                     cancelled: tokio_util::sync::CancellationToken::new(),
-                    input_blobs: blobs.into_iter().map(|blob| (blob.id, blob.size)).collect(),
+                    input_totals: crate::dist::NativeInputTotals::from_blobs(
+                        &blobs.into_iter().map(|blob| (blob.id, blob.size)).collect(),
+                    ),
                     on_progress: &mut |_| {},
                     on_authorized: || std::future::ready(Ok(())),
                 },
@@ -2340,10 +2342,10 @@ fn verify_local_projected_input(
         delivery,
         WorkerPreparation {
             cancelled: tokio_util::sync::CancellationToken::new(),
-            input_blobs: BTreeMap::from([
+            input_totals: crate::dist::NativeInputTotals::from_blobs(&BTreeMap::from([
                 (original.id, original.size),
                 (projected.id, projected.size),
-            ]),
+            ])),
             on_progress: &mut |_| {},
             on_authorized: || std::future::ready(Ok(())),
         },
@@ -4049,7 +4051,7 @@ fn execute_shell_fixture(
         delivery,
         crate::dist::native::WorkerPreparation {
             cancelled: tokio_util::sync::CancellationToken::new(),
-            input_blobs,
+            input_totals: crate::dist::NativeInputTotals::from_blobs(&input_blobs),
             on_progress: &mut |_| {},
             on_authorized: || std::future::ready(Ok(())),
         },

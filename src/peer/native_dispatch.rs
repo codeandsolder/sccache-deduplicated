@@ -25,10 +25,7 @@ use sccache::{
         NativeQueueSnapshot, ServerIncoming, ServerOutgoing, UpdateJobStateResult,
         WorkerCapabilities,
         execution_queue::ExecutionQueue,
-        native::{
-            CompletedWorker, PreparedWorker, WorkerExecutionEvent, WorkerInputProgress,
-            WorkerPreparation,
-        },
+        native::{CompletedWorker, PreparedWorker, WorkerExecutionEvent, WorkerPreparation},
     },
     latency_trace::{PhaseTrace, enabled},
 };
@@ -129,50 +126,7 @@ struct Reservation {
     trace: Option<PhaseTrace>,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-struct RemainingInputs {
-    bytes: u64,
-    blobs: u64,
-}
-
-impl RemainingInputs {
-    fn from_missing(missing: &[sccache::build_runtime::BlobRef]) -> Self {
-        Self {
-            bytes: missing
-                .iter()
-                .map(|blob| blob.size)
-                .fold(0, u64::saturating_add),
-            blobs: u64::try_from(missing.len()).unwrap_or(u64::MAX),
-        }
-    }
-    fn acquired(
-        &mut self,
-        missing: &mut BTreeMap<ContentId, u64>,
-        acquired: &BTreeMap<ContentId, u64>,
-    ) {
-        // Usually the SDK is resident and the remainder is
-        // empty or a handful of caller blobs. Visit the smaller
-        // side of the intersection, not the entire SDK.
-        if missing.len() < acquired.len() {
-            missing.retain(|id, bytes| {
-                if acquired.contains_key(id) {
-                    self.bytes = self.bytes.saturating_sub(*bytes);
-                    self.blobs = self.blobs.saturating_sub(1);
-                    false
-                } else {
-                    true
-                }
-            });
-        } else {
-            for id in acquired.keys() {
-                if let Some(bytes) = missing.remove(id) {
-                    self.bytes = self.bytes.saturating_sub(bytes);
-                    self.blobs = self.blobs.saturating_sub(1);
-                }
-            }
-        }
-    }
-}
+type RemainingInputs = sccache::dist::NativeInputTotals;
 
 const fn trace_phase(phase: NativeJobPhase) -> &'static str {
     match phase {
@@ -331,20 +285,7 @@ impl Shared {
 
     async fn stage(&self, staging: Staging, ready: &SyncSender<Ready>) {
         let Staging { job, assignment } = staging;
-        let mut remaining = RemainingInputs::default();
-        let mut missing = BTreeMap::new();
-        let mut on_progress = |progress: WorkerInputProgress<'_>| {
-            match progress {
-                WorkerInputProgress::Missing(blobs) => {
-                    remaining = RemainingInputs::from_missing(blobs);
-                    missing = blobs.iter().map(|blob| (blob.id, blob.size)).collect();
-                }
-                WorkerInputProgress::Tree(tree) => {
-                    remaining.acquired(&mut missing, tree.blobs());
-                }
-            }
-            self.remaining(job.id, remaining);
-        };
+        let mut on_progress = |remaining| self.remaining(job.id, remaining);
         let result = self
             .worker
             .prepare(
@@ -354,7 +295,7 @@ impl Shared {
                 &self.queue,
                 WorkerPreparation {
                     cancelled: job.cancelled.clone(),
-                    input_blobs: Arc::unwrap_or_clone(assignment.input_blobs),
+                    input_totals: assignment.input_totals,
                     on_progress: &mut on_progress,
                     on_authorized: || async {
                         match job
@@ -822,20 +763,13 @@ impl NativeDispatcher {
             self.shared.worker.platform() == Some(spec.spec.platform),
             "native worker platform unavailable"
         );
-        // Exact serialized declaration, without retaining a second copy of
-        // the potentially large input map. The authenticated job ID scopes
-        // replay; a different declaration can never replace an active job.
+        // The serialized spec binds every required tree identity. The
+        // authenticated job ID scopes replay; a different declaration
+        // cannot replace an active job.
         let declaration = ContentId(
             sccache_binary_codec::encoding().digest(b"sccache-native-assignment-v1\0", &spec)?,
         );
-        let remaining = RemainingInputs {
-            bytes: spec
-                .input_blobs
-                .values()
-                .copied()
-                .fold(0, u64::saturating_add),
-            blobs: u64::try_from(spec.input_blobs.len()).unwrap_or(u64::MAX),
-        };
+        let remaining = spec.input_totals;
         let mut reservations = self
             .shared
             .reservations

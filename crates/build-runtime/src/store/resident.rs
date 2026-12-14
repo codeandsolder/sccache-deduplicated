@@ -11,96 +11,27 @@ use std::{
 use anyhow::{Context, Result, anyhow, ensure};
 
 use super::{
-    NativeStore, UploadReservation,
+    NativeStore,
     trees::{MountedTree, ReadOnlyView, TreeLease, plan_overlays},
 };
-use crate::{BlobRef, ContentId, ExecutionRoot, TreeId};
-
-/// The resident portion of an admitted input closure.
-///
-/// Complete trees protect all their blobs; the remaining partial closure has its
-/// own reservation until the worker has acquired the missing trees.
-pub struct ResidentInputs {
-    trees: BTreeMap<TreeId, Arc<TreeLease>>,
-    blobs: UploadReservation,
-    demand: crate::analytics::InputResidency,
-}
-
-impl ResidentInputs {
-    #[must_use = "missing inputs must be acquired before execution"]
-    pub fn missing(&self) -> &[BlobRef] {
-        self.blobs.missing()
-    }
-
-    /// Exact initial distinct-content residency, before any input transfer.
-    #[must_use = "the initial observation measures distinct-content residency"]
-    pub const fn demand(&self) -> crate::analytics::InputResidency {
-        self.demand
-    }
-
-    /// Return the already pinned immutable tree without another store lookup.
-    #[must_use = "the resident lease pins verified input content"]
-    pub fn tree(&self, id: TreeId) -> Option<Arc<TreeLease>> {
-        self.trees.get(&id).cloned()
-    }
-}
+use crate::{ContentId, ExecutionRoot, TreeId};
 
 impl NativeStore {
-    /// Pin complete resident trees and reserve only the input blobs not
-    /// already covered by those leases. No redundant disk probe or
-    /// per-blob pin is needed for a verified immutable tree.
+    /// Pin complete resident input trees. Missing trees acquire their own
+    /// verified manifests and exact missing content through the tree flight.
     /// # Errors
-    /// Returns an error for inconsistent lengths or store failure.
-    pub fn reserve_resident_inputs(
+    /// Invalid resident metadata or store access failure.
+    pub fn reserve_resident_trees(
         &self,
         trees: impl IntoIterator<Item = TreeId>,
-        mut uncovered: BTreeMap<ContentId, u64>,
-    ) -> Result<ResidentInputs> {
-        let requested_objects = u64::try_from(uncovered.len())?;
-        let requested_bytes = uncovered.values().copied().map(u128::from).sum();
+    ) -> Result<BTreeMap<TreeId, Arc<TreeLease>>> {
         let mut leases = BTreeMap::new();
         for id in trees {
             if let Some(tree) = self.lookup_shared_tree(id)? {
                 leases.insert(id, tree);
             }
         }
-        // Both the declaration and each verified resident closure are
-        // sorted. Remove resident extents in one merge rather than doing
-        // one BTreeMap deletion per SDK object.
-        if !leases.is_empty() && !uncovered.is_empty() {
-            let mut resident =
-                crate::merge_blob_maps(leases.values().map(|tree| tree.blobs())).peekable();
-            let mut consistent = true;
-            uncovered.retain(|id, expected| {
-                while resident.peek().is_some_and(|(key, _)| *key < id) {
-                    let _ = resident.next();
-                }
-                if let Some((_, size)) = resident.next_if(|(key, _)| *key == id) {
-                    consistent &= *size == *expected;
-                    false
-                } else {
-                    true
-                }
-            });
-            ensure!(consistent, "inconsistent admitted content length");
-        }
-        let blobs = self.reserve_blobs(&uncovered)?;
-        let missing_objects = u64::try_from(blobs.missing().len())?;
-        let missing_bytes = blobs
-            .missing()
-            .iter()
-            .map(|blob| u128::from(blob.size))
-            .sum();
-        Ok(ResidentInputs {
-            trees: leases,
-            blobs,
-            demand: crate::analytics::InputResidency {
-                requested_objects,
-                requested_bytes,
-                missing_objects,
-                missing_bytes,
-            },
-        })
+        Ok(leases)
     }
 
     /// Observe a completed foreground staging closure, once per distinct
@@ -368,7 +299,7 @@ impl ResidentRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Eviction, TreeMetadata, TreeRecipe, TreeTimestamp};
+    use crate::{BlobRef, Eviction, TreeMetadata, TreeRecipe, TreeTimestamp};
     use std::{fs, sync::Barrier};
 
     #[test]
@@ -396,41 +327,19 @@ mod tests {
     }
 
     #[test]
-    fn assignment_reserves_only_blobs_not_covered_by_complete_trees() -> Result<()> {
+    fn assignment_pins_resident_trees_without_fetching_missing_declarations() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let source = directory.path().join("source");
         fs::create_dir(&source)?;
-        let bytes = b"resident input";
-        fs::write(source.join("input"), bytes)?;
+        fs::write(source.join("input"), b"resident input")?;
         let store = NativeStore::open(&directory.path().join("store"))?;
         let lease = store.capture_tree(&source)?;
         let id = lease.id();
-        let blob = ContentId::of(bytes);
-        let missing = ContentId::of(b"missing");
-        let length = u64::try_from(bytes.len())?;
-        let inputs = BTreeMap::from([(blob, length), (missing, 7)]);
-        let pins = store.reserve_resident_inputs([id], inputs)?;
-        assert_eq!(
-            pins.demand(),
-            crate::analytics::InputResidency {
-                requested_objects: 2,
-                requested_bytes: u128::from(length) + 7,
-                missing_objects: 1,
-                missing_bytes: 7,
-            }
-        );
-        assert_eq!(
-            pins.missing(),
-            &[BlobRef {
-                id: missing,
-                size: 7
-            }]
-        );
-        assert!(
-            store
-                .reserve_resident_inputs([id], BTreeMap::from([(blob, length + 1)]))
-                .is_err()
-        );
+        let missing = TreeId(ContentId::of(b"missing tree").0);
+        let pins = store.reserve_resident_trees([id, missing])?;
+        assert_eq!(pins.len(), 1);
+        assert!(pins.contains_key(&id));
+        assert!(!pins.contains_key(&missing));
         drop(lease);
         assert_eq!(store.evict_tree(id)?, Eviction::Pinned);
         drop(pins);
@@ -439,7 +348,7 @@ mod tests {
     }
 
     #[test]
-    fn overlapping_resident_trees_preserve_exact_missing_inputs_and_demand() -> Result<()> {
+    fn overlapping_resident_trees_preserve_exact_demand() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let store = NativeStore::open(directory.path())?;
         let make_tree = |name: &str, unique: &[u8]| -> Result<_> {
@@ -452,26 +361,8 @@ mod tests {
         let b = make_tree("b", b"second")?;
         let a = store.lookup_shared_tree(a.id())?.context("resident a")?;
         let b = store.lookup_shared_tree(b.id())?.context("resident b")?;
-        let common = ContentId::of(b"common SDK input");
-        let missing = ContentId::of(b"missing");
-        let mut requested = BTreeMap::from([(missing, 7)]);
-        requested.extend(a.blobs());
-        requested.extend(b.blobs());
-        let pins = store.reserve_resident_inputs([a.id(), b.id()], requested.clone())?;
-        assert_eq!(
-            pins.missing(),
-            &[BlobRef {
-                id: missing,
-                size: 7
-            }]
-        );
-        assert_eq!(pins.demand().requested_objects, 4);
-        requested.insert(common, 1000);
-        assert!(
-            store
-                .reserve_resident_inputs([a.id(), b.id()], requested)
-                .is_err()
-        );
+        let pins = store.reserve_resident_trees([a.id(), b.id()])?;
+        assert_eq!(pins.len(), 2);
         for _ in 0..3 {
             store.record_input_demand([a.as_ref(), b.as_ref(), a.as_ref()])?;
             store.record_successful_input_demand([a.as_ref(), b.as_ref()])?;

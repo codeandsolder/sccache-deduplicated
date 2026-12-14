@@ -1773,8 +1773,6 @@ impl Drop for Inner {
 
 #[cfg(target_os = "linux")]
 mod resident;
-#[cfg(target_os = "linux")]
-pub use resident::ResidentInputs;
 
 /// Single-owner, durable action index and content-addressed file storage.
 /// Blocking storage operations belong on an I/O executor rather than the

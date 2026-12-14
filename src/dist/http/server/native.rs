@@ -1939,6 +1939,9 @@ async fn quote_response(
                 trace: None,
                 ticket,
                 spec,
+                input_totals: crate::dist::NativeInputTotals::from_blobs(
+                    prepared.placement.blobs(),
+                ),
                 input_blobs: Arc::clone(prepared.placement.blobs()),
                 input_closure: crate::dist::NativeInputClosure::from_trees(Arc::clone(
                     prepared.placement.trees(),
@@ -2088,6 +2091,7 @@ fn prepare_schedule(
             trace,
             ticket,
             spec,
+            input_totals: crate::dist::NativeInputTotals::from_blobs(placement.blobs()),
             input_blobs: Arc::clone(placement.blobs()),
             input_closure: crate::dist::NativeInputClosure::from_trees(Arc::clone(
                 placement.trees(),

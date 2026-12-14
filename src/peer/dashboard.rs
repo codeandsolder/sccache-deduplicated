@@ -61,12 +61,8 @@ pub fn describe_native(assignment: &dist::NativeAssignment) -> JobDescription {
         subject,
         target: argument_value(&spec.command.arguments, b"--target"),
         requester: assignment.receiver.as_ref().map(|(id, _)| id.to_string()),
-        input_bytes: assignment
-            .input_blobs
-            .values()
-            .copied()
-            .fold(0, u64::saturating_add),
-        input_blobs: assignment.input_blobs.len(),
+        input_bytes: assignment.input_totals.bytes,
+        input_blobs: usize::try_from(assignment.input_totals.blobs).unwrap_or(usize::MAX),
     }
 }
 
