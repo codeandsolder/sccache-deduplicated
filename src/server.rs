@@ -566,6 +566,7 @@ pub fn prepare_managed_submission(
         config.dist.native_installation_catalogs.clone(),
         observation_store,
         &config.dist.native_installation_mounts,
+        config.dist.native_clippy_catalog.as_deref(),
     )?);
     #[cfg(all(
         target_env = "gnu",
@@ -597,7 +598,9 @@ pub fn start_server(
     report_startup_error(
         (|| {
             anyhow::ensure!(
-                config.dist.native.is_none() && config.dist.native_installation_mounts.is_empty(),
+                config.dist.native.is_none()
+                    && config.dist.native_installation_mounts.is_empty()
+                    && config.dist.native_clippy_catalog.is_none(),
                 "native submission and managed installations require a unified node (--peer node)"
             );
             info!("start_server: {addr}");

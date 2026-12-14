@@ -22,6 +22,10 @@ use serde::Deserialize;
 const MAX_METADATA_BYTES: u64 = 64 * 1024 * 1024;
 
 #[cfg(feature = "dist-client")]
+/// Logical component supplied by the administrator's qualified companion catalog.
+pub const NATIVE_CLIPPY_COMPONENT: &str = "sccache-clippy-driver";
+
+#[cfg(feature = "dist-client")]
 /// Exact requested compiler release and the components needed for a build.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, Deserialize)]
 pub struct ReleaseRequest {
@@ -96,14 +100,24 @@ impl ReleaseRequest {
         client: &NativeCacheClient,
         jobs: NonZeroUsize,
         offline: bool,
+        companions: &BTreeMap<String, PackageLocator>,
     ) -> Result<ResolvedRelease> {
         let channel: Channel = toml::from_str(std::str::from_utf8(manifest)?)?;
-        let inventory = Inventory::from_release(
+        let components = self
+            .components
+            .iter()
+            .filter(|name| name.as_str() != NATIVE_CLIPPY_COMPONENT)
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut inventory = Inventory::from_release(
             &channel,
             &self.host,
             &self.targets.iter().cloned().collect::<Vec<_>>(),
-            &self.components.iter().cloned().collect::<Vec<_>>(),
+            &components,
         )?;
+        if self.components.contains(NATIVE_CLIPPY_COMPONENT) {
+            inventory.add_native_clippy(&self.host, companions)?;
+        }
         let locators = inventory
             .selected
             .values()
@@ -456,6 +470,46 @@ impl Inventory {
         Ok(())
     }
 
+    #[cfg(all(feature = "dist-client", feature = "dist-server"))]
+    fn add_native_clippy(
+        &mut self,
+        host: &str,
+        companions: &BTreeMap<String, PackageLocator>,
+    ) -> Result<()> {
+        let compiler = self
+            .selected
+            .get(&format!("rustc-{host}"))
+            .context("Rust compiler not selected")?;
+        let checksum = compiler.locator.identity.checksum_hex();
+        let locator = companions
+            .get(&checksum)
+            .with_context(|| {
+                format!("no qualified native Clippy package for rustc archive {checksum}")
+            })?
+            .clone();
+        let Some(CompilerDriver::Rust {
+            verbose_version, ..
+        }) = self.compilers.get(b"bin/rustc".as_slice())
+        else {
+            anyhow::bail!("native Clippy requires a Rust compiler descriptor");
+        };
+        self.compilers.insert(
+            TreePath::new(b"bin/sccache-clippy-driver".to_vec())?,
+            CompilerDriver::Rust {
+                verbose_version: verbose_version.clone(),
+                clippy_metadata: Some(sccache_rust_build::CLIPPY_METADATA_CAPABILITY.into()),
+            },
+        );
+        self.selected.insert(
+            NATIVE_CLIPPY_COMPONENT.into(),
+            SelectedComponent {
+                locator,
+                names: vec![NATIVE_CLIPPY_COMPONENT.into()],
+            },
+        );
+        Ok(())
+    }
+
     fn resolve(
         &self,
         client: &NativeCacheClient,
@@ -538,6 +592,10 @@ impl Inventory {
                 .with_context(|| {
                     format!("original package does not contain installed component {name}")
                 })?;
+            #[cfg(feature = "dist-client")]
+            if name == NATIVE_CLIPPY_COMPONENT {
+                validate_native_clippy_tree(&manifest.components[component])?;
+            }
             recipe.components.insert(
                 name.clone(),
                 InstalledComponent {
@@ -548,6 +606,19 @@ impl Inventory {
         }
         Ok((recipe, report))
     }
+}
+
+#[cfg(feature = "dist-client")]
+fn validate_native_clippy_tree(tree: &crate::build_runtime::TreeManifest) -> Result<()> {
+    use crate::build_runtime::{TreeEntry, TreeMetadata};
+    ensure!(
+        tree.root == TreeMetadata::COMPILER_DIRECTORY
+            && tree.entries.len() == 2
+            && matches!(tree.entries.get(b"bin".as_slice()), Some(TreeEntry::Directory(metadata)) if *metadata == TreeMetadata::COMPILER_DIRECTORY)
+            && matches!(tree.entries.get(b"bin/sccache-clippy-driver".as_slice()), Some(TreeEntry::File { metadata, .. }) if *metadata == TreeMetadata::compiler_file(0o755)),
+        "native Clippy package must contain exactly the normalized companion executable"
+    );
+    Ok(())
 }
 
 #[derive(Default, serde::Serialize)]

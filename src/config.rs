@@ -260,6 +260,8 @@ pub struct DistConfig {
     pub native_installation_catalogs: Vec<PathBuf>,
     /// Administrator-provisioned immutable CAS installation generations.
     pub native_installation_mounts: Vec<InstallationMountConfig>,
+    /// Administrator-owned catalog binding native Clippy packages to exact rustc archives.
+    pub native_clippy_catalog: Option<PathBuf>,
     /// Explicit, caller-owned directory for one native provenance observation run.
     pub native_provenance_directory: Option<PathBuf>,
     /// Absolute path to an administrator-owned measured CAS codec profile.
@@ -2126,6 +2128,7 @@ token = "secrettoken"
                 native: None,
                 native_installation_catalogs: Vec::new(),
                 native_installation_mounts: Vec::new(),
+                native_clippy_catalog: None,
                 native_provenance_directory: None,
                 cas_codec: None,
             },

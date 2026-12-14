@@ -5,7 +5,7 @@ use super::{Generation, InstallationSource, Installations, Mounted, identity};
 use crate::{
     build_runtime::{InstallationMount, NativeStore, TreeEntry, TreeId, TreeLease},
     dist::native::{NativeCacheClient, map_bounded, result_session::NativeResultSession},
-    rust_toolchain::{ReleaseRequest, ResolvedRelease},
+    rust_toolchain::{NATIVE_CLIPPY_COMPONENT, ReleaseRequest, ResolvedRelease},
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -44,6 +44,46 @@ pub(in crate::server) struct RustInstallations {
     state: Arc<Mutex<State>>,
     // Cold acquisition is serialized separately from warm mount lookup.
     provisioning: Mutex<()>,
+    companions: BTreeMap<String, crate::dist::native::PackageLocator>,
+    companion_catalog: Option<crate::build_runtime::ContentId>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompanionPackage {
+    sha256: String,
+    compression: String,
+    upstream: String,
+    path: String,
+}
+
+fn companion_catalog(path: &Path) -> Result<BTreeMap<String, crate::dist::native::PackageLocator>> {
+    use crate::{
+        build_runtime::{PackageCompression, PackageIdentity},
+        dist::native::PackageLocator,
+    };
+    let (_, file) = super::super::digests::open_trusted_catalog(path)?;
+    let document = sccache_bounded_io::read_file(file, 1024 * 1024)?;
+    let records: BTreeMap<String, CompanionPackage> =
+        toml::from_str(std::str::from_utf8(&document)?)?;
+    records
+        .into_iter()
+        .map(|(rustc, package)| {
+            let rustc =
+                PackageIdentity::from_sha256_hex(&rustc, PackageCompression::Xz)?.checksum_hex();
+            let locator = PackageLocator {
+                identity: PackageIdentity::from_sha256_hex(
+                    &package.sha256,
+                    package.compression.parse()?,
+                )?,
+                expected_size: None,
+                upstream: package.upstream,
+                path: package.path,
+            };
+            locator.validate()?;
+            Ok((rustc, locator))
+        })
+        .collect()
 }
 
 pub(super) struct MountDirectory(PathBuf);
@@ -101,11 +141,17 @@ fn create_directory(path: &Path) -> Result<()> {
     trusted_directory(path)
 }
 
-fn selection_path(store: &NativeStore, request: &ReleaseRequest) -> Result<PathBuf> {
+fn selection_path(
+    store: &NativeStore,
+    request: &ReleaseRequest,
+    companion_catalog: Option<crate::build_runtime::ContentId>,
+) -> Result<PathBuf> {
     let directory = store.root().join("rust-installations");
     fs::create_dir_all(&directory)?;
-    let key =
-        sccache_binary_codec::encoding().digest(b"rust-installation-selection-v1", request)?;
+    let key = sccache_binary_codec::encoding().digest(
+        b"rust-installation-selection-v2",
+        &(request, companion_catalog),
+    )?;
     Ok(directory.join(crate::build_runtime::ContentId(key).to_hex()))
 }
 
@@ -140,6 +186,21 @@ fn write_selection(path: &Path, tree: TreeId) -> Result<()> {
 }
 
 impl RustInstallations {
+    pub(super) fn load(path: Option<&Path>) -> Result<Self> {
+        let Some(path) = path else {
+            return Ok(Self::default());
+        };
+        let companions = companion_catalog(path)?;
+        let companion_catalog = Some(crate::build_runtime::ContentId(
+            sccache_binary_codec::encoding().digest(b"native-clippy-catalog-v1", &companions)?,
+        ));
+        Ok(Self {
+            companions,
+            companion_catalog,
+            ..Self::default()
+        })
+    }
+
     fn state(&self) -> Result<MutexGuard<'_, State>> {
         self.state
             .lock()
@@ -232,7 +293,15 @@ impl RustInstallations {
         renewal: Duration,
     ) -> Result<RustMountLease> {
         let manifest_path = request.manifest_path()?;
-        let record = selection_path(store, request)?;
+        let companion_catalog = if request.components.contains(NATIVE_CLIPPY_COMPONENT) {
+            Some(
+                self.companion_catalog
+                    .context("native Clippy requires a configured companion catalog")?,
+            )
+        } else {
+            None
+        };
+        let record = selection_path(store, request, companion_catalog)?;
         if let Some(lease) = self.cached(store, &record, request, offline)? {
             return Ok(lease);
         }
@@ -248,7 +317,7 @@ impl RustInstallations {
         let manifest =
             release_metadata(store, client, &manifest_path, request.is_pinned(), offline)?;
         let jobs = NonZeroUsize::MIN.saturating_add(3);
-        let release = request.resolve(&manifest, client, jobs, offline)?;
+        let release = request.resolve(&manifest, client, jobs, offline, &self.companions)?;
         let lease = hydrate(store, client, &release, offline, renewal, jobs)?;
         write_selection(&record, lease.id())?;
         self.mount(lease, request)

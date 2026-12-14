@@ -169,6 +169,7 @@ impl WorkerStoragePlan {
             &worker.cluster.ca_certificate,
         ];
         protected.extend(submission.dist.native_installation_catalogs.iter());
+        protected.extend(submission.dist.native_clippy_catalog.iter());
         for mount in &submission.dist.native_installation_mounts {
             protected.extend([&mount.root, &mount.recipe]);
         }

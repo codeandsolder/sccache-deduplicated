@@ -312,6 +312,7 @@ impl Installations {
     pub(super) fn load(
         store: &crate::build_runtime::NativeStore,
         mounts: &[crate::config::InstallationMountConfig],
+        clippy_catalog: Option<&Path>,
     ) -> Result<Self> {
         use crate::build_runtime::{TreeEntry, TreeMetadata};
         let mut generations = BTreeMap::new();
@@ -357,6 +358,7 @@ impl Installations {
         }
         Ok(Self {
             fixed: generations,
+            rust: rust::RustInstallations::load(clippy_catalog)?,
             ..Self::default()
         })
     }

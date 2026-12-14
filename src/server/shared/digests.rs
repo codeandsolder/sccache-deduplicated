@@ -208,8 +208,10 @@ impl Broker {
         catalogs: Vec<PathBuf>,
         store: crate::build_runtime::NativeStore,
         mounts: &[crate::config::InstallationMountConfig],
+        clippy_catalog: Option<&Path>,
     ) -> Result<Self> {
-        let installations = super::installations::Installations::load(&store, mounts)?;
+        let installations =
+            super::installations::Installations::load(&store, mounts, clippy_catalog)?;
         Ok(Self {
             memo: DescriptorMemo::default(),
             catalogs: Catalogs::new(catalogs),

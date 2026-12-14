@@ -343,6 +343,7 @@ pub fn sccache_client_cfg() -> sccache::config::FileConfig {
             native: None,
             native_installation_catalogs: Vec::new(),
             native_installation_mounts: Vec::new(),
+            native_clippy_catalog: None,
             native_provenance_directory: None,
             cas_codec: None,
         },

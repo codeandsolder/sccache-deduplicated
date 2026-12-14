@@ -4,7 +4,7 @@ use super::{Mode, RustBuildArgs, import_root, project_directory};
 use crate::{
     client::{ServerConnection, connect_to_server},
     protocol::{TransferReply, TransferRequest},
-    rust_toolchain::ReleaseRequest,
+    rust_toolchain::{NATIVE_CLIPPY_COMPONENT, ReleaseRequest},
 };
 use anyhow::{Context, Result, ensure};
 use sccache_rust_build::Settings;
@@ -100,6 +100,13 @@ fn request(args: &RustBuildArgs, cwd: &Path, settings: &Settings) -> Result<Rele
     // The native frontend implements the workspace driver. It never needs
     // the upstream Cargo executable to be part of the selected generation.
     components.remove("cargo");
+    // Upstream Clippy does not implement the native workspace metadata contract.
+    // The qualified companion is selected only when actually requested.
+    components.remove("clippy");
+    components.remove("clippy-preview");
+    if args.mode == Mode::Clippy {
+        components.insert(NATIVE_CLIPPY_COMPONENT.into());
+    }
     if args.mode == Mode::Fmt {
         components.insert("rustfmt".into());
     }
