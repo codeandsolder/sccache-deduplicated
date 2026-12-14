@@ -1085,6 +1085,14 @@ impl Drop for UncommittedFiles {
 }
 
 impl Publication {
+    fn record_attachment(&mut self, id: ContentId, disposition: Attachment, existing_result: bool) {
+        if matches!(disposition, Attachment::Resurrect | Attachment::Insert) {
+            self.reclamation.membership(id, true);
+        } else if !existing_result || disposition != Attachment::Live {
+            self.reclamation.blob(id);
+        }
+    }
+
     fn present(
         &mut self,
         inner: &Inner,
@@ -3263,11 +3271,7 @@ impl NativeStore {
             if !existing_result {
                 blob_roots.insert(&id.0, root)?;
             }
-            if matches!(disposition, Attachment::Resurrect | Attachment::Insert) {
-                publication.reclamation.membership(id, true);
-            } else if !existing_result || disposition != Attachment::Live {
-                publication.reclamation.blob(id);
-            }
+            publication.record_attachment(id, disposition, existing_result);
         }
         regret.finish()?;
         Self::account_attachments(write, added, pending_removed)

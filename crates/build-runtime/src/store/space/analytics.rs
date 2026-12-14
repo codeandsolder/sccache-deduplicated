@@ -157,12 +157,34 @@ mod tests {
         assert_eq!(empty.total.objects, 0);
         assert_eq!(empty.input_demand.in_epoch.objects, 0);
         assert_eq!(empty.delivery_demand.in_epoch.objects, 0);
-        assert!(empty.input_demand.age_seconds.is_empty());
+        assert_eq!(
+            empty.input_demand.age_seconds,
+            [] as [crate::analytics::CacheBucket; 0]
+        );
         // Pending bytes remain physically resident until garbage collection.
         assert_eq!(empty.resident_allocated_bytes, allocated_bytes);
         store.collect_garbage(16)?;
         assert_eq!(store.cache_distribution()?.resident_allocated_bytes, 0);
         Ok(())
+    }
+
+    fn assert_size_touches(
+        size: &[crate::analytics::CacheBucket],
+        touches: u128,
+        byte_touches: u128,
+    ) {
+        assert_eq!(
+            size.iter()
+                .map(|bucket| bucket.weight.touches)
+                .sum::<u128>(),
+            touches
+        );
+        assert_eq!(
+            size.iter()
+                .map(|bucket| bucket.weight.byte_touches)
+                .sum::<u128>(),
+            byte_touches
+        );
     }
 
     #[test]
@@ -210,22 +232,7 @@ mod tests {
         assert_eq!(report.referenced_bytes, 22);
         assert_eq!(report.total.touches, 6);
         assert_eq!(report.total.byte_touches, 33);
-        assert_eq!(
-            report
-                .size
-                .iter()
-                .map(|bucket| bucket.weight.touches)
-                .sum::<u128>(),
-            6
-        );
-        assert_eq!(
-            report
-                .size
-                .iter()
-                .map(|bucket| bucket.weight.byte_touches)
-                .sum::<u128>(),
-            33
-        );
+        assert_size_touches(&report.size, 6, 33);
         assert_eq!(report.total.measured_objects, 2);
         assert_eq!(report.eviction.pinned_roots, 1);
         assert_eq!(report.eviction.zero_logical_roots, 0);
@@ -268,7 +275,7 @@ mod tests {
         ));
         let empty = store.cache_distribution()?;
         assert_eq!(empty.total.objects, 0);
-        assert!(empty.size.is_empty());
+        assert_eq!(empty.size, [] as [crate::analytics::CacheBucket; 0]);
         assert_eq!(empty.referenced_bytes, 0);
         Ok(())
     }

@@ -235,8 +235,8 @@ impl DemandTotals {
     }
 }
 
-fn demand_key(record: Option<UsageRecord>) -> Option<(u64, u64, u64)> {
-    record.map(|entry| (entry.hits, entry.last_used_ms, entry.demand_generation))
+fn demand_key(entry: UsageRecord) -> (u64, u64, u64) {
+    (entry.hits, entry.last_used_ms, entry.demand_generation)
 }
 
 #[derive(Default)]
@@ -297,7 +297,7 @@ impl Totals {
             .into_iter()
             .enumerate()
         {
-            if demand_key(old.demand[index]) != demand_key(new.demand[index]) {
+            if old.demand[index].map(demand_key) != new.demand[index].map(demand_key) {
                 population.update(
                     &weight,
                     old.demand[index],
