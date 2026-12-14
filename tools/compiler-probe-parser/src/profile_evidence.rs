@@ -328,9 +328,13 @@ pub fn produce(driver: [u8; 32], evidence: Evidence) -> Result<DriverProfile, St
         // This is a positive inventory, not a claim that other spellings
         // are unsupported. Preserve any supplied authoritative rules.
         for option in &c.options {
-            catalog.options.entry(option.clone()).or_insert_with(||OptionSpec {
-                detailed: true, ..OptionSpec::default()
-            });
+            catalog
+                .options
+                .entry(option.clone())
+                .or_insert_with(|| OptionSpec {
+                    detailed: true,
+                    ..OptionSpec::default()
+                });
         }
         contexts.push(Context {
             options: c.options,
@@ -343,9 +347,15 @@ pub fn produce(driver: [u8; 32], evidence: Evidence) -> Result<DriverProfile, St
         });
     }
     for option in ["-D", "-U"] {
-        catalog.options.entry(option.into()).or_insert_with(||OptionSpec {
-            joined:true,separate:true,detailed:true,..OptionSpec::default()
-        });
+        catalog
+            .options
+            .entry(option.into())
+            .or_insert_with(|| OptionSpec {
+                joined: true,
+                separate: true,
+                detailed: true,
+                ..OptionSpec::default()
+            });
     }
     let profile = DriverProfile {
         schema: 1,

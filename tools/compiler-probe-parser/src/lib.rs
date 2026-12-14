@@ -87,10 +87,23 @@ impl State {
                 .operators
                 .get(name)
                 .copied()
-                .or((self.missing_macros_known && !(self.strict_expansion &&
-                    (name.starts_with("__has_") || matches!(name,"__FILE__" | "__LINE__" | "__BASE_FILE__" |
-                    "__FILE_NAME__" | "__INCLUDE_LEVEL__" | "__COUNTER__" | "__DATE__" | "__TIME__" |
-                    "__TIMESTAMP__" | "_Pragma")))).then_some(false)),
+                .or((self.missing_macros_known
+                    && !(self.strict_expansion
+                        && (name.starts_with("__has_")
+                            || matches!(
+                                name,
+                                "__FILE__"
+                                    | "__LINE__"
+                                    | "__BASE_FILE__"
+                                    | "__FILE_NAME__"
+                                    | "__INCLUDE_LEVEL__"
+                                    | "__COUNTER__"
+                                    | "__DATE__"
+                                    | "__TIME__"
+                                    | "__TIMESTAMP__"
+                                    | "_Pragma"
+                            ))))
+                .then_some(false)),
         }
     }
 

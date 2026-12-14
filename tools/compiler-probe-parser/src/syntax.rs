@@ -549,10 +549,63 @@ pub(crate) fn expand_code(source: &str, state: &State) -> String {
     expand_objects(source, state, false, &mut BTreeSet::new(), 0)
 }
 
+/// C's preprocessing grammar never includes a leading +/- in a number
+/// token. Tree-sitter's C grammar sometimes folds an adjacent sign into a
+/// number, which can resolve sizeof(type)+1 as sizeof((type)+1). Insert
+/// trivia between *tokens*, preserving exponent signs and ++/-- punctuators.
+fn separate_number_signs(source: &str) -> String {
+    let list = tokens(source);
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0;
+    while i < list.len() {
+        let t = list[i];
+        // A header name is one opaque preprocessing token, including
+        // punctuation that would be separate tokens in a C expression.
+        if t.kind == Kind::Identifier
+            && matches!(
+                t.value,
+                "__has_include" | "__has_include_next" | "__has_embed"
+            )
+            && let Some(open) = significant_after(&list, i + 1)
+            && let Some((args, end)) = macro_arguments(&list, open, source)
+            && args.len() == 1
+            && args[0].trim_start().starts_with('<')
+        {
+            let last = list[end - 1];
+            out.push_str(&source[t.start..last.start + last.value.len()]);
+            i = end;
+            continue;
+        }
+        out.push_str(t.value);
+        if matches!(t.value, "+" | "-")
+            && let Some(next) = list.get(i + 1)
+            && next.start == t.start + t.value.len()
+        {
+            if next.value == t.value {
+                out.push_str(next.value);
+                i += 2;
+                continue;
+            }
+            if next.kind == Kind::Literal
+                && next
+                    .value
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_digit() || *b == b'.')
+            {
+                out.push(' ');
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
 /// Resolve object-like macro expansion and typedef-dependent scalar casts before
 /// the expression grammar decides precedence. Do not rewrite variable names.
 pub(crate) fn normalize_expression(source: &str, state: &State, pp: bool) -> String {
-    let expanded = expand_objects(source, state, pp, &mut BTreeSet::new(), 0);
+    let expanded =
+        separate_number_signs(&expand_objects(source, state, pp, &mut BTreeSet::new(), 0));
     if pp {
         return expanded;
     }
@@ -817,7 +870,7 @@ pub(crate) fn only_directives(source: &str, directives: &[Directive]) -> bool {
 }
 
 pub(crate) fn canonical_gnu_tokens(source: &str) -> String {
-    tokens(source)
+    let canonical: String = tokens(source)
         .into_iter()
         .map(|t| {
             if t.kind != Kind::Identifier {
@@ -833,7 +886,8 @@ pub(crate) fn canonical_gnu_tokens(source: &str) -> String {
                 _ => t.value,
             }
         })
-        .collect()
+        .collect();
+    separate_number_signs(&canonical)
 }
 
 pub(crate) fn expand_preprocessor(
@@ -841,7 +895,13 @@ pub(crate) fn expand_preprocessor(
     state: &State,
     profile: &crate::Profile,
 ) -> Option<String> {
-    let expanded = expand_objects(source, state, true, &mut BTreeSet::new(), 0);
+    let expanded = separate_number_signs(&expand_objects(
+        source,
+        state,
+        true,
+        &mut BTreeSet::new(),
+        0,
+    ));
     let list = tokens(&expanded);
     let mut out = String::new();
     let mut i = 0;

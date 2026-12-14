@@ -1065,7 +1065,7 @@ fn release_profile_derives_abi_search_and_effective_options_from_observations() 
             search: search.into(),
             option_state: state.into(),
             implicit_headers: vec!["stdc-predef.h".into()],
-            operators: BTreeMap::new(),
+            operators: BTreeMap::from([("__has_include".into(), true)]),
             builtins: BTreeMap::new(),
             attributes: BTreeMap::new(),
         }],
@@ -1121,6 +1121,11 @@ fn release_profile_derives_abi_search_and_effective_options_from_observations() 
                     canonical: path.into(),
                     contents: "#define RELEASE_FEATURE 9\n".into(),
                 }
+            } else if path == Path::new("/first/version-1.h") {
+                Lookup::File {
+                    canonical: path.into(),
+                    contents: "".into(),
+                }
             } else {
                 Lookup::Missing
             }
@@ -1133,12 +1138,12 @@ fn release_profile_derives_abi_search_and_effective_options_from_observations() 
         driver,
         generation: [5; 32],
         language: Language::C,
-        source: "#if RELEASE_FEATURE != 9\n#error wrong\n#endif\nint main(void){return sizeof(void*)+1;}",
+        source: "#if RELEASE_FEATURE != 9 || !__has_include(<version-1.h>)\n#error wrong\n#endif\nint main(void){return sizeof(void*)+1;}",
         source_path: Path::new("/tmp/probe.c"),
         options: &[],
     };
     let artifact = bound.admit(req.clone(), &Files).unwrap();
-    assert_eq!(artifact.receipt.inputs.lookups.len(), 2);
+    assert_eq!(artifact.receipt.inputs.lookups.len(), 3);
     assert!(
         bound
             .admit(
