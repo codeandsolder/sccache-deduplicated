@@ -157,11 +157,11 @@ jobs:
       - name: Produce and link-test the native package
         if: steps.restore.outputs.cache-hit != 'true'
         run: scripts/btls-native-package build "$RUNNER_TEMP/btls-native" x86_64-unknown-linux-gnu "${{ steps.identity.outputs.toolchain }}"
+      - name: Check package selection
+        run: scripts/btls-native-package check "$RUNNER_TEMP/btls-native" x86_64-unknown-linux-gnu
       - name: Finalize mandatory sccache
         if: always() && steps.restore.outputs.cache-hit != 'true' && steps.identity.outcome == 'success'
         uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@366daa3cd9126c4c532ad4e43ac52eb538a96b69 # ci-release
-      - name: Check package selection
-        run: scripts/btls-native-package check "$RUNNER_TEMP/btls-native" x86_64-unknown-linux-gnu
       - name: Save reusable native package
         if: steps.restore.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
