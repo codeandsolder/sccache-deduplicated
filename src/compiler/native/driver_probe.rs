@@ -48,6 +48,7 @@ struct QueryShape {
     scalar: bool,
     native_cpu: bool,
     compile: bool,
+    source_action: bool,
 }
 
 fn searches_caller(flag: &[u8]) -> bool {
@@ -77,12 +78,15 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
         scalar: false,
         native_cpu: false,
         compile: false,
+        source_action: false,
     };
     let mut preprocess = false;
     let mut scalar = false;
     let mut scalar_only = true;
     let mut dry_run = false;
     let mut null_source = false;
+    let mut syntax_only = false;
+    let mut discard_output = false;
     let mut output_count = 0;
     let mut simple = true;
     let mut global_safe = true;
@@ -99,7 +103,11 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
             shape.native_cpu = true;
         }
         match flag {
-            b"-c" | b"-S" | b"-fsyntax-only" => shape.compile = true,
+            b"-c" | b"-S" => shape.compile = true,
+            b"-fsyntax-only" => {
+                shape.compile = true;
+                syntax_only = true;
+            }
             b"-E" | b"-M" | b"-MM" => preprocess = true,
             b"-###" => {
                 dry_run = true;
@@ -129,22 +137,32 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
             || flag.starts_with(b"-mtune=");
         // Closed source actions may have ordinary language, warning, target,
         // optimization and macro options, but no external inputs or side files.
-        let simple_arg = matches!(
-            flag,
-            b"-c"
-                | b"-S"
-                | b"-fsyntax-only"
-                | b"-x"
-                | b"-o"
-                | b"-pipe"
-                | b"/dev/null"
-                | b"-"
-                | b"-pedantic"
-                | b"-pedantic-errors"
-                | b"-Q"
-        ) || [b"-W".as_slice(), b"-O", b"-m", b"-std=", b"-D", b"-U"]
-            .iter()
-            .any(|prefix| flag.starts_with(prefix))
+        let simple_arg = matches!(&arg, Argument::Raw(_))
+            || matches!(
+                arg.get_data(),
+                Some(
+                    ArgData::PreprocessorArgumentPath(_)
+                        | ArgData::PreprocessorArgumentFlag
+                        | ArgData::PreprocessorArgument(_)
+                )
+            )
+            || matches!(
+                flag,
+                b"-c"
+                    | b"-S"
+                    | b"-fsyntax-only"
+                    | b"-x"
+                    | b"-o"
+                    | b"-pipe"
+                    | b"/dev/null"
+                    | b"-"
+                    | b"-pedantic"
+                    | b"-pedantic-errors"
+                    | b"-Q"
+            )
+            || [b"-W".as_slice(), b"-O", b"-m", b"-std=", b"-D", b"-U"]
+                .iter()
+                .any(|prefix| flag.starts_with(prefix))
             || flag.starts_with(b"--help=")
             || matches!(
                 flag,
@@ -194,6 +212,7 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
             Some(ArgData::StdinInput) => shape.stdin = true,
             Some(ArgData::Output(path)) if !driver_query => {
                 output_count += 1;
+                discard_output = path == Path::new("/dev/null");
                 if path == Path::new("-")
                     || (path != Path::new("/dev/null")
                         && args.iter().any(|arg| arg == "-fsyntax-only"))
@@ -206,6 +225,9 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
             // Dry runs do not create the requested output; all other file
             // producers keep the existing artifact-aware compiler route.
             Some(ArgData::Output(_)) if args.iter().any(|arg| arg == "-###") => {}
+            Some(ArgData::TooHardFlag)
+                if matches!(flag, b"-fsyntax-only" | b"-E" | b"-M" | b"-MM") => {}
+            Some(ArgData::TooHard(_) | ArgData::TooHardFlag) => return None,
             Some(
                 ArgData::Output(_)
                 | ArgData::DepArgumentPath(_)
@@ -251,15 +273,21 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
     }
     if driver_query {
         shape.compile = false;
-    } else if !shape.compile
-        || !shape.closed
-        || !null_source
-        || shape.stdin
-        || !simple
-        || output_count > 1
-        || (output_count != 1 && !args.iter().any(|arg| arg == "-fsyntax-only"))
-    {
-        return None;
+        shape.source_action = preprocess && !dry_run;
+    } else {
+        // A syntax check, a stdin compile, or a compile that explicitly
+        // discards its output is a source query irrespective of the name,
+        // size, or content of the translation unit. Regular artifact-bearing
+        // source compiles keep the ordinary compiler pipeline.
+        shape.source_action = syntax_only || shape.stdin || discard_output;
+        if !shape.compile
+            || !simple
+            || output_count > 1
+            || (output_count != 1 && !syntax_only)
+            || !(shape.source_action || (shape.closed && null_source))
+        {
+            return None;
+        }
     }
     shape.compiler_fact &= global_safe;
     shape.scalar = scalar
@@ -391,6 +419,7 @@ pub fn driver_fact_environment(
         if let Some(shape) = kind.and_then(|kind| query_shape(kind, args))
             && shape.closed
             && !shape.compile
+            && (shape.compiler_fact || args.iter().any(|arg| arg == "-###"))
             && !args
                 .iter()
                 .any(|arg| searches_caller(arg.as_encoded_bytes()))
@@ -511,6 +540,9 @@ impl NativeCompilerClient {
                 flag,
                 b"/dev/null"
                     | b"-E"
+                    | b"-fsyntax-only"
+                    | b"-"
+                    | b"-o/dev/null"
                     | b"-M"
                     | b"-MM"
                     | b"-###"
@@ -576,9 +608,10 @@ impl NativeCompilerClient {
         if shape.compile
             && (managed.is_none()
                 || shape.native_cpu
-                || environment
-                    .iter()
-                    .any(|(name, value)| caller_override(name, value)))
+                || (!shape.source_action
+                    && environment
+                        .iter()
+                        .any(|(name, value)| caller_override(name, value))))
         {
             return Ok(None);
         }
@@ -636,6 +669,9 @@ impl DriverProbe {
         if global {
             return self.run_global(stdin, report);
         }
+        if self.shape.source_action && self.managed.is_some() && !self.shape.native_cpu {
+            return self.run_observed(stdin);
+        }
         let environment = if closed
             && self.managed.is_some()
             && self.shape.compiler_fact
@@ -668,6 +704,124 @@ impl DriverProbe {
             signal: output.status.signal(),
             stdout: output.stdout,
             stderr: output.stderr,
+            ..CompileFinished::default()
+        })
+    }
+
+    /// Source-bearing queries have real caller dependencies. Submit the
+    /// original source and use the same runtime receipt/replay machinery as
+    /// ordinary compilation, rather than running a local preprocessor before
+    /// checking the global cache. No immutable local memo claims that a
+    /// mutable header is a toolchain fact.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "source query preparation and native execution use the ordinary compiler plan in one transaction"
+    )]
+    fn run_observed(self, stdin: Option<Vec<u8>>) -> Result<CompileFinished> {
+        use anyhow::Context as _;
+        let started = Instant::now();
+        let transformer = crate::dist::PathTransformer::new();
+        let mut sources = crate::dist::pkg::CompilerInputs::new(transformer.fork_layout());
+        for arg in
+            ArgsIter::new(self.args.iter().cloned(), (gcc::ARGS, clang::ARGS)).with_double_dashes()
+        {
+            if let Argument::Raw(path) = arg?
+                && path != "-"
+                && path != "/dev/null"
+            {
+                let path = self.cwd.join(path);
+                if path.is_file() {
+                    sources.file(&path, None)?;
+                }
+            }
+        }
+        // The managed base is supplied as its existing immutable layer by
+        // prepare_toolchain. Source queries need no separate package or
+        // compiler discovery, just their explicitly supplied inputs.
+        let packaging = crate::compiler::NativePackaging::direct_driver(
+            sources.into_native_mapping()?,
+            crate::dist::pkg::NativeToolchain {
+                mapping: MappedTree::new(TreeMetadata::COMPILER_DIRECTORY),
+                search: None,
+                coordinates: crate::dist::PathLayout::default(),
+                runtime_bootstrap: BTreeSet::new(),
+            },
+            crate::compiler::packaging::DirectDriverStage::Compile,
+        );
+        let text = |value: OsString| {
+            value
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("non-UTF8 native compiler query operand"))
+        };
+        let command = crate::compiler::NativeCommand {
+            address_space: crate::build_runtime::AddressSpaceLayout::Inherited,
+            argv0: crate::compiler::invocation_argv0(self.executable.as_os_str()),
+            executable: self
+                .executable
+                .to_str()
+                .context("non-UTF8 compiler path")?
+                .to_owned(),
+            arguments: self.args.into_iter().map(text).collect::<Result<_>>()?,
+            env_vars: self
+                .environment
+                .into_iter()
+                .map(|(name, value)| Ok((text(name)?, text(value)?)))
+                .collect::<Result<_>>()?,
+            cwd: self
+                .cwd
+                .to_str()
+                .context("non-UTF8 compiler working directory")?
+                .to_owned(),
+        };
+        let outputs = self
+            .destination
+            .map(|path| -> Result<_> {
+                Ok(super::NativeOutput {
+                    name: "probe".into(),
+                    source: path.clone(),
+                    destination: path,
+                    remote: Some(BuildPath::new(b"/out/probe".to_vec())?),
+                    private_directory: Some(BuildPath::new(b"/out".to_vec())?),
+                    required: true,
+                    kind: OutputKind::File,
+                })
+            })
+            .transpose()?
+            .into_iter()
+            .collect();
+        let native = super::NativePreparation::new(Arc::clone(&self.client));
+        let mut plan = super::CompilerPlan::prepare(
+            command,
+            &self.cwd,
+            (outputs, Vec::new()),
+            transformer,
+            packaging,
+            (
+                self.client.policy.platform,
+                &ContentId::of(b"native-source-query-v1"),
+            ),
+            (&self.client.toolchain_digests, Some(&native)),
+        )?;
+        plan.configure_delivery(stdin.as_deref(), false)?;
+        let (result, key) = self.pool.block_on(Arc::clone(&self.client).execute(
+            plan,
+            self.mode,
+            BTreeSet::new(),
+            &self.pool,
+        ))?;
+        Ok(CompileFinished {
+            retcode: result.output.status.code(),
+            signal: result.output.status.signal(),
+            native: vec![activity::native_stage(NativeCompileReport {
+                key,
+                source: result.source,
+                mode: self.mode,
+                stage: NativeStage::Command,
+                successful: result.output.status.success(),
+                duration: started.elapsed(),
+            })],
+            stdout: result.output.stdout,
+            stderr: result.output.stderr,
             ..CompileFinished::default()
         })
     }
@@ -929,6 +1083,27 @@ fn driver_facts_and_caller_queries_have_distinct_scopes() {
         .compile
     );
     assert!(shape(&["-c", "real.c", "-o", "a.o"]).is_none());
+    assert!(
+        shape(&["-fsyntax-only", "-I", "headers", "feature.c"])
+            .unwrap()
+            .source_action
+    );
+    assert!(
+        shape(&["-c", "feature.c", "-o", "/dev/null"])
+            .unwrap()
+            .source_action
+    );
+    assert!(
+        shape(&["-c", "-x", "c", "-", "-o", "feature.o"])
+            .unwrap()
+            .source_action
+    );
+    assert!(
+        shape(&["-E", "-I", "headers", "feature.c"])
+            .unwrap()
+            .source_action
+    );
+
     assert!(shape(&["-c", "-x", "c", "/dev/null", "-MF", "dep", "-o", "a.o"]).is_none());
     assert!(
         shape(&["-E", "-dM", "-x", "c", "/dev/null"])
