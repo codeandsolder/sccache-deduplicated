@@ -1,0 +1,22 @@
+# CUDA Toolkit 13.5 Update 1; NVIDIA Debian 13 amd64 package archive.
+# Exact original package SHA-256 identities. Debian dependencies resolve from the base snapshot.
+cccl-13-5 sha256:af37ee67d08b0d9fdf7239aa33077b8b56875dc9fb0777e131a3a1fa326f39d9 https://developer.download.nvidia.com/compute/cuda/repos/debian13/x86_64/cccl-13-5_13.3.5.0.6-1_amd64.deb
+cuda-compiler-13-5 sha256:a5362044340e8677bdd6f8aaea3d6a47db2c931cbcf1e6b4a1219a9113528623 https://developer.download.nvidia.com/compute/cuda/repos/debian13/x86_64/cuda-compiler-13-5_13.5.1-1_amd64.deb
+cuda-crt-13-5 sha256:e460628bc2d02d4d5323e058e3f3e08df5de0efa08b64517c6e3b95a2c037979 https://developer.download.nvidia.com/compute/cuda/repos/debian13/x86_64/cuda-crt-13-5_13.5.79-1_amd64.deb
+cuda-ctadvisor-13-5 sha256:dd795d6c773861f46f51113848dd902893cc2080c4e56f0afc2e0c8772b66a3f https://developer.download.nvidia.com/compute/cuda/repos/debian13/x86_64/cuda-ctadvisor-13-5_13.5.76-1_amd64.deb
+cuda-cudart-13-5 sha256:6d1b10e81bf1ea2e01b1f78b60d57991f84fe78418df54e84d0492dc27505c06 https://developer.download.nvidia.com/compute/cuda/repos/debian13/x86_64/cuda-cudart-13-5_13.5.76-1_amd64.deb
+cuda-cudart-dev-13-5 sha256:827c05a6c868a7573373e3ac4b9fd6aab19c740bafd93d7a554ead8afb1cc63b https://developer.download.nvidia.com/compute/cuda/repos/debian13/x86_64/cuda-cudart-dev-13-5_13.5.76-1_amd64.deb
+cuda-culibos-dev-13-5 sha256:30bc3152dada71c4fff21510b04f2b6b4a608acfcd482d783d07fd00a96b2b80 https://developer.download.nvidia.com/compute/cuda/repos/debian13/x86_64/cuda-culibos-dev-13-5_13.5.76-1_amd64.deb
+cuda-cuobjdump-13-5 sha256:0a1ddb134438d554cc9a95c280637f1eefce8caa1ca5f3c8b38ea9913e6d88b2 https://developer.download.nvidia.com/compute/cuda/repos/debian13/x86_64/cuda-cuobjdump-13-5_13.5.76-1_amd64.deb
+cuda-cuxxfilt-13-5 sha256:0520d97c6f7b310d9e36fbdc47d87cb1704a2058f46f3c60690b3f641666949d https://developer.download.nvidia.com/compute/cuda/repos/debian13/x86_64/cuda-cuxxfilt-13-5_13.5.76-1_amd64.deb
+cuda-driver-dev-13-5 sha256:1cfdc5cf0b1b9f603574e3b4b0e123130998c4236bbde2e7d386a76a5c186594 https://developer.download.nvidia.com/compute/cuda/repos/debian13/x86_64/cuda-driver-dev-13-5_13.5.76-1_amd64.deb
+cuda-nvcc-13-5 sha256:219e7acc40a4020ae5b8e1510bdf94bf61334de6f783d37ab5c5999a7a1d3620 https://developer.download.nvidia.com/compute/cuda/repos/debian13/x86_64/cuda-nvcc-13-5_13.5.79-1_amd64.deb
+cuda-nvprune-13-5 sha256:f16af2c36afc97f45170f4bf791af3e65c4c205f7b65e8dddf08aafa208bc43f https://developer.download.nvidia.com/compute/cuda/repos/debian13/x86_64/cuda-nvprune-13-5_13.5.76-1_amd64.deb
+cuda-tileiras-13-5 sha256:603af10c924bc5c2e3e073a2c9a13b990ad948308a918e66401f0c747d5c6e62 https://developer.download.nvidia.com/compute/cuda/repos/debian13/x86_64/cuda-tileiras-13-5_13.5.79-1_amd64.deb
+cuda-toolkit-13-5-config-common sha256:f5704f7de89ed04c31b581d413005505239644080ba40713ca8fa2cf64bdc821 https://developer.download.nvidia.com/compute/cuda/repos/debian13/x86_64/cuda-toolkit-13-5-config-common_13.5.76-1_all.deb
+cuda-toolkit-13-config-common sha256:731fd4d8fe38ebc8e72b934261ab9558ca7bba0213d24a2d733c918da6dedd70 https://developer.download.nvidia.com/compute/cuda/repos/debian13/x86_64/cuda-toolkit-13-config-common_13.5.76-1_all.deb
+cuda-toolkit-config-common sha256:df065706deecbbef98173f56fd09cd829c9e1fa263a4fc4c66113d8216d358a0 https://developer.download.nvidia.com/compute/cuda/repos/debian13/x86_64/cuda-toolkit-config-common_13.5.76-1_all.deb
+libnvjitlink-13-5 sha256:98f24b6ce75801306ea815a135fef7aed6e219c686aea867012b9cdd52fd94c1 https://developer.download.nvidia.com/compute/cuda/repos/debian13/x86_64/libnvjitlink-13-5_13.5.79-1_amd64.deb
+libnvptxcompiler-13-5 sha256:00e4a278c73b00f38021aaec57bfff644d2fb568f5c29d0450ea65d800a6f1ce https://developer.download.nvidia.com/compute/cuda/repos/debian13/x86_64/libnvptxcompiler-13-5_13.5.79-1_amd64.deb
+libnvptxcompiler-dev-13-5 sha256:81124563f9e8659bda14453e245cb3df9e45e47964dbefd72817d56077744ea8 https://developer.download.nvidia.com/compute/cuda/repos/debian13/x86_64/libnvptxcompiler-dev-13-5_13.5.79-1_amd64.deb
+libnvvm-13-5 sha256:908895f2ca10314633a607099077e9bdc43dd50a6eff351f642b756f6f31c638 https://developer.download.nvidia.com/compute/cuda/repos/debian13/x86_64/libnvvm-13-5_13.5.79-1_amd64.deb

@@ -29,6 +29,8 @@ pub(super) enum CPackagingPolicy {
     Preprocessed,
     SourceReplay,
     ExactSourceReplay,
+    // Unpreprocessed source: the exact action must retain its source clock.
+    RawProbe,
     ProjectedSourceReplay(Box<crate::build_runtime::CommandSpec>),
     ProjectedPreprocessed(Box<crate::build_runtime::CommandSpec>),
 }
@@ -185,6 +187,7 @@ impl DeferredToolchain {
                 _,
                 CPackagingPolicy::SourceReplay
                     | CPackagingPolicy::ExactSourceReplay
+                    | CPackagingPolicy::RawProbe
                     | CPackagingPolicy::ProjectedSourceReplay(_)
             )
         ) || (!opaque
@@ -221,6 +224,7 @@ impl DeferredToolchain {
                     _,
                     CPackagingPolicy::SourceReplay
                         | CPackagingPolicy::ExactSourceReplay
+                        | CPackagingPolicy::RawProbe
                         | CPackagingPolicy::ProjectedSourceReplay(_)
                 )
         )
@@ -259,6 +263,7 @@ impl DeferredToolchain {
                     policy,
                     CPackagingPolicy::SourceReplay
                         | CPackagingPolicy::ExactSourceReplay
+                        | CPackagingPolicy::RawProbe
                         | CPackagingPolicy::ProjectedSourceReplay(_)
                 ) || (matches!(
                     policy,

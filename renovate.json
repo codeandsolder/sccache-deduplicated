@@ -30,6 +30,16 @@
       "enabled": false
     },
     {
+      "description": "The managed non-Rust runtime bootstrap is part of the deliberately resolved generation lock; update it together with the snapshot and package lock",
+      "matchManagers": [
+        "dockerfile"
+      ],
+      "matchFileNames": [
+        "contrib/codeandsolder/runtime/Dockerfile.base"
+      ],
+      "enabled": false
+    },
+    {
       "description": "Wreq, BTLS and Lurkmoar must agree on one Cargo git source identity for the native TLS provider",
       "matchManagers": [
         "cargo"

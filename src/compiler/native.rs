@@ -329,6 +329,57 @@ impl NativePreparation {
             .map(|_| ContentId(environment.id().0)))
     }
 
+    pub(super) async fn qualify_static_probe(
+        &self,
+        executable: &Path,
+        cwd: &Path,
+        args: &super::c::ParsedArguments,
+        source: &super::static_probe::Source,
+        environment: &[(std::ffi::OsString, std::ffi::OsString)],
+        pool: &tokio::runtime::Handle,
+    ) -> Result<bool> {
+        #[cfg(all(
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        {
+            let client = Arc::clone(&self.client);
+            let executable = executable.to_owned();
+            let cwd = cwd.to_owned();
+            let query = super::static_probe::macro_query(args);
+            let environment = environment.iter().cloned().collect();
+            let bytes = Arc::clone(&source.bytes);
+            return super::preparation::blocking(pool, move || {
+                let fact = match client.installed_driver_fact(
+                    &executable,
+                    &cwd,
+                    &query,
+                    &environment,
+                    None,
+                ) {
+                    Ok(Some(fact)) => fact,
+                    Ok(None) => return Ok(false),
+                    Err(error) => {
+                        debug!("static source qualification unavailable: {error:#}");
+                        return Ok(false);
+                    }
+                };
+                Ok(fact.status.success()
+                    && fact.stderr.is_empty()
+                    && super::static_probe::macros_are_closed(&bytes, &fact.stdout))
+            })
+            .await?;
+        }
+        #[cfg(not(all(
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        {
+            let _ = (executable, cwd, args, environment, pool);
+            Ok(false)
+        }
+    }
+
     pub(super) fn prepare_toolchain_mapping(
         &self,
         mut mapping: MappedTree,
@@ -4529,6 +4580,7 @@ pub(super) async fn compile(
     let scratch_directories = compilation.native_scratch_directories();
     let caller_outputs = compilation.native_caller_outputs();
     let delivery = compilation.native_delivery_messages();
+    let diagnostic_source = compilation.native_diagnostic_source();
     let (mode, &key) = identity;
     crate::server::activity::phase(crate::server::activity::Phase::PlanCompile);
     let mut transformer = dist::PathTransformer::new();
@@ -4666,7 +4718,12 @@ pub(super) async fn compile(
     if let Some(artifact) = stdout_artifact {
         artifact.deliver(&mut result.output, pool).await?;
     }
-    Ok(deliver_compiler_messages(result.output, delivery))
+    let mut output = deliver_compiler_messages(result.output, delivery);
+    if let Some((logical, original)) = diagnostic_source {
+        output.stderr =
+            super::static_probe::restore_diagnostics(output.stderr, &logical, &original);
+    }
+    Ok(output)
 }
 
 #[cfg(all(test, feature = "native-store"))]
@@ -5893,6 +5950,176 @@ mod tests {
         let fingerprint = complete.spec.action_request()?.action_fingerprint()?;
         store.publish(&fingerprint, &manifest, staged, ActionMode::Reuse)?;
         Ok((manifest, fingerprint, replay))
+    }
+
+    #[test]
+    #[ignore = "requires GCC and Linux Bubblewrap"]
+    fn native_static_probe_reuses_success_and_failure_across_directories() -> Result<()> {
+        use super::super::{
+            Language,
+            c::{CCompilerKind, ParsedArguments, static_probe_compilation},
+            gcc::Gcc,
+            static_probe,
+        };
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let first = root.join("first");
+        let second = root.join("second");
+        std::fs::create_dir_all(&first)?;
+        std::fs::create_dir_all(&second)?;
+        let compiler = which::which_in("gcc", Some("/usr/bin:/bin"), &root)?;
+        let config = config()?;
+        let digests = SourceDigestCache::default();
+        let store = NativeStore::open(&root.join("cas"))?;
+        let environment = vec![
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("LANG".into(), "C".into()),
+            ("LC_ALL".into(), "C".into()),
+        ];
+        let policy = ExecutionPolicy {
+            platform: ContentId::of(b"test"),
+            bubblewrap: "/usr/bin/bwrap".into(),
+            scratch: root,
+            timeout: Duration::from_secs(60),
+            max_result_bytes: 64 * 1024 * 1024,
+            compiler_cgroup: None,
+        };
+        // One genuinely successful object and one deterministic frontend
+        // error. The second caller must obtain the first caller's actual
+        // result, not a separately synthesized object or compiler exit code.
+        for (text, success) in [
+            ("int answer(void) { return 42; }", true),
+            ("int answer(void) { return undeclared_name; }", false),
+        ] {
+            let plan = |cwd: &Path, output: &str, flags: &[&str]| -> Result<CompilerPlan> {
+                std::fs::write(cwd.join("conftest.c"), text)?;
+                let input = cwd.join("conftest.c");
+                let mut args = ParsedArguments::test_compile(
+                    input.to_str().context("non-UTF8 fixture")?,
+                    output,
+                    Language::C,
+                );
+                args.common_args = flags.iter().copied().map(OsString::from).collect();
+                let source =
+                    static_probe::capture(CCompilerKind::Gcc, &args, cwd, None, &environment)
+                        .context("fixture should be statically closed")?;
+                assert!(source.closed);
+                let key = source.identity();
+                let compilation = static_probe_compilation(
+                    Gcc {
+                        gplusplus: false,
+                        version: None,
+                        assembler_digest: None,
+                    },
+                    compiler.clone(),
+                    args,
+                    source,
+                    cwd.to_owned(),
+                    environment.clone(),
+                );
+                let scratch = compilation.native_scratch_directories();
+                let caller_outputs = compilation.native_caller_outputs();
+                let mut transformer = dist::PathTransformer::new();
+                let mut remote = compilation.generate_native_command(&mut transformer)?;
+                let (outputs, layout, packaging) = prepare_dispatch(
+                    compilation,
+                    &mut remote,
+                    transformer,
+                    cwd,
+                    &mut None,
+                    &config.compiler_aliases,
+                )?;
+                let mut plan = CompilerPlan::prepare(
+                    remote,
+                    cwd,
+                    (outputs, scratch),
+                    layout,
+                    packaging,
+                    (policy.platform, &key),
+                    (&digests, None),
+                )?;
+                plan.declare_caller_outputs(cwd, caller_outputs)?;
+                Ok(plan)
+            };
+            assert_static_probe_replay(&first, &second, &store, &policy, success, plan)?;
+        }
+        Ok(())
+    }
+
+    fn assert_static_probe_replay(
+        first: &Path,
+        second: &Path,
+        store: &NativeStore,
+        policy: &ExecutionPolicy,
+        success: bool,
+        plan: impl Fn(&Path, &str, &[&str]) -> Result<CompilerPlan>,
+    ) -> Result<()> {
+        let a = plan(first, "first.o", &[])?;
+        let mut b = plan(second, "second.o", &[])?;
+        let initial = a.spec.action_request()?.action_fingerprint()?;
+        let other = b.spec.action_request()?.action_fingerprint()?;
+        assert_eq!(
+            initial, other,
+            "source/output directory changed the exact action"
+        );
+        let changed = plan(second, "different.o", &["-O2"])?;
+        assert_ne!(
+            initial,
+            changed.spec.action_request()?.action_fingerprint()?
+        );
+        let (result, complete, _, discovery) =
+            execute_observed_fixture_with_discovery(&a, store, policy)?;
+        assert_eq!(result.status().success(), success);
+        let manifest = result
+            .cacheable_result()
+            .context("expected cacheable compiler result")?;
+        let staged = manifest
+            .blobs()?
+            .into_iter()
+            .map(|(id, size)| {
+                store.stage_expected(
+                    crate::build_runtime::BlobRef { id, size },
+                    result.open_blob(id)?,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let fingerprint = complete.spec.action_request()?.action_fingerprint()?;
+        store.publish(&fingerprint, manifest, staged, ActionMode::Reuse)?;
+        let replay = cold_fixture_runtime_replay(discovery)?;
+        runtime_dependencies::restore_seed(&mut b, None, &replay.seed)?;
+        let decision = runtime_dependencies::resolve(&mut b, None, &replay.receipt)?;
+        let crate::build_runtime::wire::DependencyDecision::Verified { evidence, .. } = decision
+        else {
+            anyhow::bail!("same probe requires another dependency discovery");
+        };
+        b.spec.resolve_dependencies(Some(evidence))?;
+        let other = b.spec.action_request()?.action_fingerprint()?;
+        assert_eq!(fingerprint, other);
+        let hit = store
+            .lookup(other.key()?)?
+            .context("second source directory missed")?;
+        assert_eq!(hit.manifest(), manifest);
+        assert_eq!(hit.manifest().exit_code == 0, success);
+        if !success {
+            assert!(hit.manifest().outputs.is_empty());
+            let blob = hit
+                .manifest()
+                .stderr
+                .context("missing real error diagnostic")?;
+            let mut diagnostic = Vec::new();
+            hit.open_blob(blob.id)?.read_to_end(&mut diagnostic)?;
+            let logical = Path::new(super::super::static_probe::ROOT).join("conftest.c");
+            let diagnostic = super::super::static_probe::restore_diagnostics(
+                diagnostic,
+                &logical,
+                &second.join("conftest.c"),
+            );
+            assert!(memchr::memmem::find(&diagnostic, b"undeclared_name").is_some());
+            assert!(
+                memchr::memmem::find(&diagnostic, logical.as_os_str().as_encoded_bytes()).is_none()
+            );
+        }
+        Ok(())
     }
 
     #[test]

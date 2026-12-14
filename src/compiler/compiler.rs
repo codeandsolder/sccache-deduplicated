@@ -607,6 +607,13 @@ pub trait Compilation: Send {
         None
     }
 
+    /// Rebind a location-independent, compiler-produced probe diagnostic
+    /// to the current source operand. This is a delivery-only coordinate.
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn native_diagnostic_source(&self) -> Option<(PathBuf, PathBuf)> {
+        None
+    }
+
     /// Immutable stdin bytes, to be declared in an independent native input tree.
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_stdin(&self) -> Option<Arc<[u8]>> {

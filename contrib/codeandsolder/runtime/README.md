@@ -27,8 +27,13 @@ archive snapshots in `stable.sources` and `stable.preferences`.
 The base includes GCC 16.2.0, LLVM/Clang/LLD/libc++ 23.1.7, binutils 2.47,
 glibc 2.44, and the matching GCC runtime and standard library.
 The full dependency closure, including common tools, is selected from
-these fixed snapshots and stored at `/usr/share/sccache-runtime/packages.txt`.
-Change the generation files deliberately for upgrades. Derived runtime
+these fixed snapshots and checked against the committed
+`stable-packages.amd64.lock`. The image contains both the base lock and its
+complete installed package inventory. Change the bootstrap, snapshots and
+version preferences deliberately for upgrades, run `resolve-generation-lock`
+once on the provisioning host, review the complete lock diff, then build
+and distribute the exact new image. Renovate must not independently advance
+the bootstrap. Derived runtime
 profiles use those same snapshots and cannot change any installed base
 package; they can only add dependencies.
 
@@ -160,6 +165,23 @@ and the compiler execution environment are supplied by the immutable
 image. CUDA, unusual cross-compilers and arbitrary host-only toolchains
 are not silently injected; additional system packages belong in an immutable package profile, not
 in the common base or host library mounts.
+
+The checked-in `toolchains/cuda-13.5.1-compiler.packages` and
+`toolchains/cuda-13.5.1-sdk.packages` select the CUDA 13.5 Update 1 compiler
+closure or development SDK respectively, using exact NVIDIA archive SHA-256
+identities. Include the relevant manifest lines in the project's
+`.sccache-runtime-packages` (the SDK already includes the compiler closure).
+Resolve the profile on the authority, not separately on workers:
+
+```sh
+contrib/codeandsolder/runtime/sccache-runtime-profile provision \
+    sha256:BASE_IMAGE_ID /etc/sccache/runtime-profiles \
+    contrib/codeandsolder/runtime/toolchains/cuda-13.5.1-compiler.packages
+```
+
+Use the selected installation's driver, e.g.
+`/usr/local/cuda/bin/nvcc`. Toolchain identity comes from the immutable
+profile and package metadata, not a per-invocation compiler version query.
 
 ## Native worker integration tests
 
@@ -385,7 +407,7 @@ The native-primary script qualifies stable generated paths and isolated sessions
 
 ```sh
 contrib/codeandsolder/runtime/test-stable-cargo sha256:FULL_IMAGE_ID /home/jan/benchmarks/runtime-stable-cargo
-contrib/codeandsolder/runtime/test-cargo-fix sha256:FULL_IMAGE_ID /home/jan/benchmarks/runtime-cargo-fix
+contrib/codeandsolder/runtime/test-native-fix sha256:FULL_IMAGE_ID /home/jan/benchmarks/runtime-cargo-fix
 contrib/codeandsolder/runtime/test-native-primary sha256:FULL_IMAGE_ID /home/jan/benchmarks/runtime-native-primary
 ```
 

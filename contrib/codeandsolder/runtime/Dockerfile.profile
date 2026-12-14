@@ -8,7 +8,7 @@ LABEL org.codeandsolder.sccache-runtime.profile-base="${BASE_ID}"
 LABEL org.codeandsolder.sccache-runtime.profile-request="${REQUEST_DIGEST}"
 COPY request /usr/share/sccache-runtime/profile-request.txt
 RUN --mount=type=bind,source=debs,target=/tmp/runtime-debs,readonly set -eu; \
-    inventory() { dpkg-query -W -f='${db:Status-Abbrev}\t${binary:Package}=${Version}\n' | awk '$1 == "ii" {print $2}' | LC_ALL=C sort; }; \
+    inventory() { dpkg-query -W -f='${db:Status-Status}\t${binary:Package}=${Version}\n' | awk '$1 == "installed" {print $2}' | LC_ALL=C sort; }; \
     inventory > /tmp/runtime-base-packages; \
     cut -d= -f1 /tmp/runtime-base-packages | xargs apt-mark hold >/dev/null; \
     set --; \
@@ -21,10 +21,10 @@ RUN --mount=type=bind,source=debs,target=/tmp/runtime-debs,readonly set -eu; \
         else set -- "$@" "$package"; fi; \
     done < /usr/share/sccache-runtime/profile-request.txt; \
     test "$#" -gt 0; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends --no-remove -- "$@"; \
+    apt-get update -o APT::Update::Error-Mode=any; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --no-remove -- "$@"; \
     while read -r package digest url; do \
-        test "$(dpkg-query -W -f='${db:Status-Abbrev}' -- "$package")" = 'ii '; \
+        test "$(dpkg-query -W -f='${db:Status-Status}' -- "$package")" = installed; \
         if test -n "$digest"; then \
             test "$(dpkg-query -W -f='${Version}' -- "$package")" = "$(dpkg-deb -f "/tmp/runtime-debs/$package.deb" Version)"; \
         fi; \

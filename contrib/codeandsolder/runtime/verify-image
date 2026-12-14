@@ -1,19 +1,44 @@
 #!/usr/bin/env bash
-# Verify the actual resident immutable runtime, without host system mounts.
+# Qualify a resident immutable generation at provisioning/promotion, not per action.
 set -euo pipefail
 [[ $# == 1 && $1 =~ ^sha256:[0-9a-f]{64}$ ]] || {
     echo 'Usage: verify-image SHA256_IMAGE_ID' >&2
     exit 64
 }
 image=$1
-[[ $(docker image inspect --format '{{.Id}}' "$image") == "$image" ]]
-docker run --rm --pull never --network none --read-only \
+here=$(dirname -- "$(realpath -- "$0")")
+lock="$here/stable-packages.amd64.lock"
+[[ -s $lock && $(docker image inspect --format '{{.Id}}' "$image") == "$image" ]]
+docker run --rm --interactive --pull never --network none --read-only \
     --user 65534:65534 --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
     --entrypoint /bin/bash "$image" -ec '
+        # Verify the locked base, the exact installed inventory, and that
+        # derived profiles have not substituted or removed base packages.
+        set -o pipefail
+        export LC_ALL=C
+        inventory=/usr/share/sccache-runtime/packages.txt
+        base=/usr/share/sccache-runtime/base-packages.txt
+        cmp - "$base"
+        dpkg-query -W -f="\${db:Status-Status}\t\${binary:Package}=\${Version}\n" |
+            awk '\''$1 == "installed" {print $2}'\'' | sort > /tmp/packages
+        cmp "$inventory" /tmp/packages
+        comm -23 "$base" /tmp/packages > /tmp/missing
+        test ! -s /tmp/missing
+
+        # The unversioned commands actually used by projects must resolve
+        # to the release-selected package, not just coexist with it.
+        test "$(readlink -f "$(command -v cc)")" = "$(readlink -f "$(command -v gcc-16)")"
+        test "$(readlink -f "$(command -v gcc)")" = "$(readlink -f "$(command -v gcc-16)")"
+        test "$(readlink -f "$(command -v c++)")" = "$(readlink -f "$(command -v g++-16)")"
+        test "$(readlink -f "$(command -v g++)")" = "$(readlink -f "$(command -v g++-16)")"
+        test "$(readlink -f "$(command -v clang)")" = "$(readlink -f "$(command -v clang-23)")"
+        test "$(readlink -f "$(command -v clang++)")" = "$(readlink -f "$(command -v clang++-23)")"
+        test "$(readlink -f "$(command -v ld.lld)")" = "$(readlink -f "$(command -v ld.lld-23)")"
+
         /usr/bin/strace -f -qq -y -s 0 -e trace=open,openat,openat2 \
             -e status=successful -o /tmp/reads -- /bin/cat /etc/debian_version >/dev/null
-        grep -F /etc/debian_version /tmp/reads >/dev/null
-    ' || {
-    echo "Runtime $image failed the Rust dependency-discovery tracer contract" >&2
+        awk '\''/\/etc\/debian_version/ { found=1 } END { exit !found }'\'' /tmp/reads
+    ' < "$lock" || {
+    echo "Runtime $image failed the immutable generation contract" >&2
     exit 69
 }

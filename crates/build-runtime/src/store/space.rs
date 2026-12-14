@@ -311,12 +311,23 @@ pub struct SpaceStatus {
 
 impl NativeStore {
     pub(super) fn staging_limit(&self, policy: SpacePolicy) -> Result<u64> {
+        Ok(self.staging_space(policy)?.0)
+    }
+
+    fn staging_space(&self, policy: SpacePolicy) -> Result<(u64, u64)> {
         let stat = rustix::fs::statvfs(&self.inner.root)?;
         let capacity = stat
             .f_blocks
             .checked_mul(stat.f_frsize)
             .context("filesystem capacity overflow")?;
-        Ok(capacity.saturating_sub(policy.min_available_bytes))
+        let available = stat
+            .f_bavail
+            .checked_mul(stat.f_frsize)
+            .context("available filesystem size overflow")?;
+        Ok((
+            capacity.saturating_sub(policy.min_available_bytes),
+            available,
+        ))
     }
 
     /// Open a store with a managed resident budget and filesystem admission.
@@ -1062,8 +1073,16 @@ impl<R: Read> Read for ReservingReader<'_, R> {
             .checked_add(count as u64)
             .ok_or_else(|| io::Error::other("native stage size overflow"))?;
         if !self.bounded {
+            let forecast = self
+                .budget
+                .store
+                .staging_forecast(next, self.budget.store.physical_encoding())
+                .map_err(io::Error::other)?;
+            // Small streams reserve little; larger streams amortize the
+            // capacity query and global lock over progressively larger reads.
+            let slack = forecast.clamp(128 << 10, 4 << 20);
             self.budget
-                .grow_for_blob(next, self.budget.store.physical_encoding())
+                .grow_with_slack(forecast, slack)
                 .map_err(io::Error::other)?;
         }
         self.seen = next;
@@ -1281,21 +1300,17 @@ impl StageBudget {
     }
 
     pub(super) fn grow_to(&mut self, size: u64) -> Result<()> {
-        let Some(policy) = self.store.inner.space_policy else {
-            self.reserved = self.reserved.max(size);
-            return Ok(());
-        };
+        self.grow_with_slack(size, 0)
+    }
+
+    fn grow_with_slack(&mut self, size: u64, slack: u64) -> Result<()> {
         if self.reserved >= size {
             return Ok(());
         }
-        let limit = self.store.staging_limit(policy)?;
-        ensure!(
-            size <= limit,
-            StageSpaceTooLarge {
-                requested: size,
-                limit
-            }
-        );
+        let Some(policy) = self.store.inner.space_policy else {
+            self.reserved = size;
+            return Ok(());
+        };
         let extra = size - self.reserved;
         let mut state = self
             .store
@@ -1304,12 +1319,19 @@ impl StageBudget {
             .lock()
             .map_err(|_| anyhow!("native space lock poisoned"))?;
         self.store.inner.space_released.apply(&mut state.charges)?;
+        let (limit, available) = self.store.staging_space(policy)?;
+        ensure!(
+            size <= limit,
+            StageSpaceTooLarge {
+                requested: size,
+                limit
+            }
+        );
         let need = state
             .charges
             .forecast
             .checked_add(extra)
             .context("native write forecast overflow")?;
-        let available = self.store.available_bytes()?;
         if available.saturating_sub(need) < policy.min_available_bytes {
             state.waiting.forecast = state.waiting.forecast.max(extra);
             let error = StageSpaceExhausted {
@@ -1324,8 +1346,16 @@ impl StageBudget {
             self.store.inner.space_wakeup.notify_one();
             return Err(error.into());
         }
-        state.charges.forecast = need;
-        self.reserved = size;
+        // Speculative headroom must never reject a write that fits, nor
+        // cross the target watermark by itself. Reserve it only from
+        // presently unclaimed capacity and release it at sealing/drop.
+        let slack = slack.min(limit - size).min(
+            available
+                .saturating_sub(need)
+                .saturating_sub(policy.target_available_bytes),
+        );
+        state.charges.forecast = need + slack;
+        self.reserved = size + slack;
         drop(state);
         if available.saturating_sub(need) < policy.target_available_bytes {
             self.store.inner.space_wakeup.notify_one();

@@ -2,6 +2,7 @@
 //! the workspace, holds one artifact lease and submits actual rustc requests.
 //! No external Cargo process, Cargo job queue or Cargo fingerprint database.
 mod destination;
+mod fix;
 mod metadata;
 
 use crate::{build_plan, commands::CompileSession, config::Config};
@@ -25,6 +26,7 @@ use std::{
 pub enum Mode {
     Build,
     Check,
+    Fix,
     Test,
     Clippy,
     Run,
@@ -56,6 +58,9 @@ pub struct RustBuildArgs {
     manifest_path: Option<PathBuf>,
     #[arg(long)]
     no_deps: bool,
+    /// Apply complete machine-applicable Clippy suggestions.
+    #[arg(long)]
+    fix: bool,
     #[arg(long, default_value = "1")]
     format_version: u32,
     #[arg(long)]
@@ -163,7 +168,7 @@ impl RustBuildArgs {
     fn plan_options(&self) -> Result<PlanOptions> {
         let mode = match self.mode {
             Mode::Build => BuildMode::Build,
-            Mode::Check => BuildMode::Check,
+            Mode::Check | Mode::Fix => BuildMode::Check,
             Mode::Test => BuildMode::Test,
             Mode::Clippy => BuildMode::Clippy,
             Mode::Run => BuildMode::Run,
@@ -235,6 +240,21 @@ impl RustBuildArgs {
     /// invocation, not to the public compile-only target directory.
     const fn executes_programs(&self) -> bool {
         matches!(self.mode, Mode::Run) || (matches!(self.mode, Mode::Test) && !self.no_run)
+    }
+
+    const fn fixes_sources(&self) -> bool {
+        matches!(self.mode, Mode::Fix) || self.fix
+    }
+
+    fn normalize_fix(&mut self) -> Result<()> {
+        ensure!(
+            !self.fix || self.mode == Mode::Clippy,
+            "--fix is a Clippy option"
+        );
+        if self.fixes_sources() && self.plan_options()?.targets.is_empty() {
+            self.all_targets = true;
+        }
+        Ok(())
     }
 
     fn dev_dependencies(&self) -> bool {
@@ -460,6 +480,23 @@ fn project_directory(args: &RustBuildArgs, cwd: &Path) -> Result<PathBuf> {
 }
 
 fn execute(mut args: RustBuildArgs, purpose: Purpose, handoff: Option<PathBuf>) -> Result<i32> {
+    args.normalize_fix()?;
+    if args.frozen {
+        args.locked = true;
+        args.offline = true;
+    }
+    if args.fixes_sources() && purpose != Purpose::RuntimePackages {
+        return fix::run(|fixes| execute_once(&args, purpose, handoff.clone(), Some(fixes)));
+    }
+    execute_once(&args, purpose, handoff, None)
+}
+
+fn execute_once(
+    args: &RustBuildArgs,
+    purpose: Purpose,
+    handoff: Option<PathBuf>,
+    fixes: Option<&fix::Fixes>,
+) -> Result<i32> {
     let timeout_config = Config::load()?;
     crate::config::configure_timeouts(timeout_config.timeouts.as_ref())?;
     if purpose == Purpose::RuntimePackages && args.plan_options().is_err() {
@@ -467,12 +504,8 @@ fn execute(mut args: RustBuildArgs, purpose: Purpose, handoff: Option<PathBuf>) 
     }
 
     let cwd = std::env::current_dir()?;
-    if args.frozen {
-        args.locked = true;
-        args.offline = true;
-    }
     let environment: std::collections::BTreeMap<_, _> = std::env::vars_os().collect();
-    let import = import_root(&args, &cwd, &environment);
+    let import = import_root(args, &cwd, &environment);
     let WorkspaceSnapshot {
         workspace,
         settings,
@@ -527,14 +560,14 @@ fn execute(mut args: RustBuildArgs, purpose: Purpose, handoff: Option<PathBuf>) 
         return metadata::format_sources(
             &workspace,
             &selected,
-            &args,
+            args,
             installation.map(|path| cwd.join(path)).as_deref(),
         );
     }
-    let compiler = selected_compiler(&args, &cwd, installation)?;
+    let compiler = selected_compiler(args, &cwd, installation)?;
     if matches!(args.mode, Mode::GenerateLockfile | Mode::Update) {
         return generate_lockfile(
-            &args,
+            args,
             &workspace,
             inputs,
             compiler.release(),
@@ -548,7 +581,7 @@ fn execute(mut args: RustBuildArgs, purpose: Purpose, handoff: Option<PathBuf>) 
         .or_else(|| settings.target().map(OsStr::new));
     let toolchain = compiler.platforms(target, &settings)?;
     let request = BuildRequest {
-        args: &args,
+        args,
         workspace: &workspace,
         inputs,
         settings: &settings,
@@ -559,6 +592,7 @@ fn execute(mut args: RustBuildArgs, purpose: Purpose, handoff: Option<PathBuf>) 
         target_root: cwd.join(target_root),
         purpose,
         handoff,
+        fixes,
     };
     request.resolve_and_execute()
 }
@@ -664,6 +698,7 @@ struct BuildRequest<'a> {
     target_root: PathBuf,
     purpose: Purpose,
     handoff: Option<PathBuf>,
+    fixes: Option<&'a fix::Fixes>,
 }
 
 fn generate_lockfile(
@@ -764,6 +799,7 @@ impl BuildRequest<'_> {
             import,
             purpose,
             handoff,
+            fixes,
             ..
         } = self;
         let lock_path = workspace.root.join("Cargo.lock");
@@ -826,7 +862,7 @@ impl BuildRequest<'_> {
         // namespace. A planning-only request has already returned above.
         namespace.content()?;
         let (planner, readiness) = selected_plan.lower()?;
-        let status = execute_plan(&planner, readiness, &graph, args, lease)?;
+        let status = execute_plan(&planner, readiness, &graph, args, lease, fixes)?;
         if let Some(root) = &args.destination_artifacts {
             return destination::record(root, &planner, &toolchain.version);
         }
@@ -987,6 +1023,7 @@ fn execute_plan(
     graph: &Graph,
     args: &RustBuildArgs,
     lease: &crate::build_namespace::ScratchLease,
+    fixes: Option<&fix::Fixes>,
 ) -> Result<i32> {
     let config = Config::load()?;
     let session = CompileSession::new(&config, true)?.with_lease(lease);
@@ -1002,7 +1039,10 @@ fn execute_plan(
         if args.verbose > 0 {
             eprintln!("{}", node.label);
         }
-        let completion = build_plan::execute_node(&session, &node, artifact_ready)
+        let completion =
+            build_plan::execute_node(&session, &node, artifact_ready, |command, diagnostic| {
+                fixes.map_or(Ok(()), |fixes| fixes.observe(command, diagnostic))
+            })
             .with_context(|| node.label.clone())?;
         planner.complete(index, completion)
     })?;
@@ -1085,6 +1125,7 @@ pub fn run_if_requested() -> Option<Result<i32>> {
                 mode,
                 "build"
                     | "check"
+                    | "fix"
                     | "test"
                     | "clippy"
                     | "run"
