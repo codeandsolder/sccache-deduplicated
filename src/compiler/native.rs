@@ -6152,7 +6152,7 @@ void payload(void) {
         let client = test_preparation(&fixture.config)?.client;
         let resolved = Arc::new(std::sync::Mutex::new(None));
         let mut resolve = client
-            .dependency_resolver(initial, &resolved)
+            .dependency_resolver(initial, Arc::default(), &resolved)
             .context("missing runtime resolver")?;
         let (lookup, _, _) = resolve(&DependencyDemand {
             sequence: 0,
@@ -6767,7 +6767,7 @@ pub mod stable;
         let client = test_preparation(&fixture.config)?.client;
         let resolved = Arc::new(std::sync::Mutex::new(None));
         let mut resolve = client
-            .dependency_resolver(plan, &resolved)
+            .dependency_resolver(plan, Arc::default(), &resolved)
             .context("missing runtime resolver")?;
         let demand = DependencyDemand {
             sequence: 0,
