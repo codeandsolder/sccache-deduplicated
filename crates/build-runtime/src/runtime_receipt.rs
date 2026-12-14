@@ -1,8 +1,4 @@
-//! Evidence from the actual compiler namespace.
-//!
-//! An observation receipt is
-//! not a cache authorization: its consumer must resolve the observed names
-//! and outcomes against the caller's inputs, including absence and mutations.
+//! Logical filesystem events and path semantics for declared compiler execution.
 
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -10,8 +6,14 @@ use serde::{Deserialize, Serialize};
 pub(crate) mod kernel;
 pub mod namespace;
 pub mod overlay;
-#[cfg(all(target_os = "linux", feature = "mapping"))]
-pub mod validation;
+#[cfg(all(
+    target_os = "linux",
+    feature = "mapping",
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(crate) mod validation;
 
 crate::tree::validated_path!(
     /// Absolute observed Linux path in byte spelling. Unlike a tree path,
@@ -157,10 +159,17 @@ pub enum RuntimeObservation {
     },
 }
 
-/// Ordered runtime evidence. Only a completed tracer can construct this
-/// receipt on the worker; validation at the origin is a separate operation.
+/// Raw tracer observations retained only by diagnostic tests.
+#[cfg(all(
+    test,
+    target_os = "linux",
+    feature = "mapping",
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RuntimeReceipt {
+pub(crate) struct RuntimeReceipt {
     /// Initial worker-owned private views. Their topology is needed to
     /// replay actual operations, but these are not caller input candidates.
     /// The origin must authorize every mount from the execution spec.
@@ -168,20 +177,15 @@ pub struct RuntimeReceipt {
     pub observations: Vec<RuntimeObservation>,
 }
 
+#[cfg(all(
+    test,
+    target_os = "linux",
+    feature = "mapping",
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 impl RuntimeReceipt {
-    /// Whether a lookup depended on the execution's mount boundaries.
-    #[cfg(all(target_os = "linux", feature = "mapping"))]
-    #[must_use = "mount-sensitive receipts require a layout identity"]
-    pub fn observes_mount_crossing(&self) -> bool {
-        self.observations.iter().any(|observation| {
-            matches!(
-                observation,
-                RuntimeObservation::Lookup { kind: LookupKind::Open { resolve, .. }, .. }
-                    if resolve & libc::RESOLVE_NO_XDEV != 0
-            )
-        })
-    }
-
     fn validate_private_mounts(&self) -> Result<()> {
         for (path, manifest) in &self.private_mounts {
             ensure!(
@@ -287,6 +291,14 @@ impl RuntimeReceipt {
     }
 }
 
+#[cfg(all(
+    test,
+    target_os = "linux",
+    feature = "mapping",
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn validate_directory_page(
     entries: &[DirectoryEntry],
     cursor: DirectoryCursor,
@@ -310,6 +322,14 @@ fn validate_directory_page(
     Ok(())
 }
 
+#[cfg(all(
+    test,
+    target_os = "linux",
+    feature = "mapping",
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn validate_kernel_entries(
     entries: &std::collections::BTreeMap<crate::BuildPath, overlay::PathKind>,
     descriptors: &std::collections::BTreeSet<u64>,
@@ -330,6 +350,14 @@ fn validate_kernel_entries(
     Ok(())
 }
 
+#[cfg(all(
+    test,
+    target_os = "linux",
+    feature = "mapping",
+    feature = "normalized-discovery",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 impl LookupOutcome {
     fn validate_lookup(&self, kind: &LookupKind) -> Result<()> {
         self.validate()?;

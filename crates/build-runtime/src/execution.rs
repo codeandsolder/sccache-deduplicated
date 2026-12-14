@@ -1405,8 +1405,7 @@ impl LinkExecution<'_> {
                 .map(|(probe, _)| probe.path.clone())
                 .collect::<BTreeSet<_>>();
             if !missing.is_empty() {
-                let namespace = self.build.live_manifest_namespace()?;
-                let shadowed = session.shadowed_link_operands(&namespace, &missing)?;
+                let shadowed = session.shadowed_link_operands(&missing)?;
                 for (probe, outcome) in &mut snapshots {
                     if *outcome == LinkProbeOutcome::Missing && shadowed.contains(&probe.path) {
                         *outcome = LinkProbeOutcome::Shadowed;
