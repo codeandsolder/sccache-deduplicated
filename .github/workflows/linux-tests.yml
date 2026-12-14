@@ -201,7 +201,7 @@ jobs:
           # Qualify the current Clang 23 writer with the behavioral PCH test
           # rather than requiring a snapshot that the feed no longer serves.
           bash "$policy/scripts/ci-install-ubuntu-packages.sh" --llvm-fixture clang-23
-          dpkg-query -W -f='Clang qualification fixture: \${Version}\n' clang-23
+          dpkg-query -W -f='Clang qualification fixture: ${Version}\n' clang-23
           /usr/bin/clang-23 --version
 
       - name: Run selected test tier without coverage collection
