@@ -102,7 +102,7 @@ fn tokens(source: &str) -> Vec<Token<'_>> {
 /// The C grammar treats preprocessor calls as integer expressions and does not
 /// accept header-name tokens. Map those opaque operands to identifiers of the
 /// same byte width; all AST spans still refer to the unmodified source.
-pub fn parser_input(source: &str) -> Cow<'_, str> {
+pub fn parser_input(source: &str) -> Option<Cow<'_, str>> {
     let tokens = tokens(source);
     let significant: Vec<_> = tokens.iter().filter(|t| t.kind != Kind::Trivia).collect();
     let mut result: Option<Vec<u8>> = None;
@@ -157,9 +157,10 @@ pub fn parser_input(source: &str) -> Cow<'_, str> {
             }
         }
     }
-    result.map_or(Cow::Borrowed(source), |bytes| {
-        Cow::Owned(String::from_utf8(bytes).expect("ASCII substitutions"))
-    })
+    result.map_or_else(
+        || Some(Cow::Borrowed(source)),
+        |bytes| String::from_utf8(bytes).ok().map(Cow::Owned),
+    )
 }
 
 fn primitive_spelling(layout: TypeLayout, state: &State) -> Option<&'static str> {
@@ -326,7 +327,7 @@ fn substitute(
     let omitted_variadic = function.variadic && args.len() == fixed;
     let mut raw = args[..fixed]
         .iter()
-        .map(|s| s.to_string())
+        .map(ToString::to_string)
         .collect::<Vec<_>>();
     if function.variadic {
         raw.push(args[fixed..].join(","));
@@ -381,15 +382,16 @@ fn substitute(
             let next_paste = significant.get(i + 1).is_some_and(|t| t.value == "#")
                 && significant.get(i + 2).is_some_and(|t| t.value == "#");
             i += 1;
-            if let Some(p) = parameter(t.value) {
-                if paste || next_paste {
-                    raw[p].trim().to_owned()
-                } else {
-                    expanded[p].clone()
-                }
-            } else {
-                t.value.to_owned()
-            }
+            parameter(t.value).map_or_else(
+                || t.value.to_owned(),
+                |p| {
+                    if paste || next_paste {
+                        raw[p].trim().to_owned()
+                    } else {
+                        expanded[p].clone()
+                    }
+                },
+            )
         };
         if !paste && !out.is_empty() && (previous_end != t.start || t.kind != Kind::Punctuation) {
             out.push(' ');
@@ -410,13 +412,33 @@ fn spend(state: &State, amount: usize) -> bool {
     if state.expansion_failed.get() {
         return false;
     }
-    if let Some(remaining) = state.expansion_fuel.get().checked_sub(amount) {
-        state.expansion_fuel.set(remaining);
-        true
-    } else {
-        state.expansion_failed.set(true);
-        false
-    }
+    state.expansion_fuel.get().checked_sub(amount).map_or_else(
+        || {
+            state.expansion_failed.set(true);
+            false
+        },
+        |remaining| {
+            state.expansion_fuel.set(remaining);
+            true
+        },
+    )
+}
+
+fn contextual_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "__FILE__"
+            | "__LINE__"
+            | "__BASE_FILE__"
+            | "__FILE_NAME__"
+            | "__INCLUDE_LEVEL__"
+            | "__COUNTER__"
+            | "__DATE__"
+            | "__TIME__"
+            | "__TIMESTAMP__"
+            | "_Pragma"
+            | "__has_embed"
+    )
 }
 
 fn expand_objects(
@@ -446,39 +468,24 @@ fn expand_objects(
             continue;
         }
         let name = token.value;
-        if state.strict_expansion
-            && matches!(
-                name,
-                "__FILE__"
-                    | "__LINE__"
-                    | "__BASE_FILE__"
-                    | "__FILE_NAME__"
-                    | "__INCLUDE_LEVEL__"
-                    | "__COUNTER__"
-                    | "__DATE__"
-                    | "__TIME__"
-                    | "__TIMESTAMP__"
-                    | "_Pragma"
-                    | "__has_embed"
-            )
-        {
+        if state.strict_expansion && contextual_builtin(name) {
             state.expansion_failed.set(true);
             return String::new();
         }
         // Literal header names are preprocessing tokens, not arbitrary
         // identifiers to be macro-expanded within angle brackets.
-        if pp && matches!(name, "__has_include" | "__has_include_next") {
-            if let Some(open) = significant_after(&tokens, i)
-                && tokens[open].value == "("
-                && let Some((args, end)) = macro_arguments(&tokens, open, source)
-                && args.len() == 1
-                && (args[0].trim().starts_with('<') || args[0].trim().starts_with('"'))
-            {
-                let end_byte = tokens[end - 1].start + tokens[end - 1].value.len();
-                out.push_str(&source[token.start..end_byte]);
-                i = end;
-                continue;
-            }
+        if pp
+            && matches!(name, "__has_include" | "__has_include_next")
+            && let Some(open) = significant_after(&tokens, i)
+            && tokens[open].value == "("
+            && let Some((args, end)) = macro_arguments(&tokens, open, source)
+            && args.len() == 1
+            && (args[0].trim().starts_with('<') || args[0].trim().starts_with('"'))
+        {
+            let end_byte = tokens[end - 1].start + tokens[end - 1].value.len();
+            out.push_str(&source[token.start..end_byte]);
+            i = end;
+            continue;
         }
         if pp && name == "defined" {
             protect = true;
@@ -571,8 +578,8 @@ fn separate_number_signs(source: &str) -> String {
             && args.len() == 1
             && args[0].trim_start().starts_with('<')
         {
-            let last = list[end - 1];
-            out.push_str(&source[t.start..last.start + last.value.len()]);
+            let closing = list[end - 1];
+            out.push_str(&source[t.start..closing.start + closing.value.len()]);
             i = end;
             continue;
         }
@@ -738,7 +745,7 @@ fn blank(bytes: &mut [u8]) {
 
 /// Parse the preprocessor independently of C syntax. In particular, a
 /// conditional may surround half of a declaration or deliberately invalid code.
-pub fn directive_shadow(source: &str, directives: &[Directive]) -> String {
+pub fn directive_shadow(source: &str, directives: &[Directive]) -> Option<String> {
     let mut bytes = source.as_bytes().to_vec();
     let mut cursor = 0;
     for d in directives {
@@ -746,7 +753,7 @@ pub fn directive_shadow(source: &str, directives: &[Directive]) -> String {
         cursor = d.end;
     }
     blank(&mut bytes[cursor..]);
-    String::from_utf8(bytes).expect("ASCII substitutions")
+    String::from_utf8(bytes).ok()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -781,7 +788,7 @@ pub fn project_known(
     source: &str,
     directives: &[Directive],
     conditions: &std::collections::BTreeMap<usize, Option<bool>>,
-) -> Projection {
+) -> Option<Projection> {
     let lines = line_starts(source);
     let mut bytes = source.as_bytes().to_vec();
     let mut conditional_lines = BTreeSet::new();
@@ -855,11 +862,11 @@ pub fn project_known(
         &mut bytes,
         &mut conditional_lines,
     );
-    Projection {
-        source: String::from_utf8(bytes).expect("ASCII substitutions"),
+    Some(Projection {
+        source: String::from_utf8(bytes).ok()?,
         conditional_lines,
         directive_lines,
-    }
+    })
 }
 
 pub fn only_directives(source: &str, directives: &[Directive]) -> bool {

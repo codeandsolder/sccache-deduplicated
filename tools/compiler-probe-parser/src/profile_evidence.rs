@@ -278,6 +278,93 @@ fn abi(profile: &mut Profile) -> Result<Target, String> {
     Ok(target)
 }
 
+fn produce_context(c: ContextEvidence) -> Result<Context, String> {
+    let mut profile = Profile::default();
+    macros(&c.predefines, &mut profile)?;
+    let target = abi(&mut profile)?;
+    let (quote, angle) = search_paths(&c.search)?;
+    profile.quote_dirs = quote;
+    profile.include_dirs = angle;
+    let states = states(&c.option_state)?;
+    let enabled = |name: &str| {
+        states
+            .get(name)
+            .copied()
+            .ok_or_else(|| invalid(format!("missing effective option state: {name}")))
+    };
+    let common = enabled("-fcommon")?;
+    let no_plt = !enabled("-fplt")?;
+    let unwind = enabled("-funwind-tables")? | enabled("-fasynchronous-unwind-tables")?;
+    // A scalar-only frame has no source-level buffer or escaped
+    // address. The backend never materializes automatic aggregate
+    // storage; decline those functions when normal/strong protection
+    // might have required a canary. All/explicit instrumentation is
+    // distinct: all requires actual instrumentation; explicit requires
+    // a source attribute, which the supported lowerer rejects.
+    let protected = enabled("-fstack-protector")? | enabled("-fstack-protector-strong")?;
+    let protect_all = enabled("-fstack-protector-all")?;
+    let _explicit = enabled("-fstack-protector-explicit")?;
+    // Locals use at most a 1 KiB fixed frame; dynamic expression
+    // temporaries grow in individually touched 16-byte increments.
+    // No stack-clash probing is needed by these generated frames.
+    let _stack_clash = enabled("-fstack-clash-protection")?;
+    let instrumented = enabled("-finstrument-functions")?
+        || states
+            .get("-finstrument-functions-once")
+            .copied()
+            .unwrap_or(false)
+        || states.get("-fprofile").copied().unwrap_or(false);
+    let functions = if protect_all || instrumented {
+        FunctionPolicy::None
+    } else if protected {
+        FunctionPolicy::ScalarFrames
+    } else {
+        FunctionPolicy::All
+    };
+    // These modes can produce auxiliary outputs or translation-unit
+    // instrumentation, even outside a source function.
+    for name in ["-fprofile-arcs", "-ftest-coverage"] {
+        if enabled(name)? {
+            return Err(invalid(format!("unimplemented effective option: {name}")));
+        }
+    }
+    // Non-default control-flow protection can require ELF properties,
+    // not just instructions inside the functions. Reject the context.
+    if c.option_state.lines().any(|line| {
+        let line = line.trim();
+        (line.starts_with("-fcf-protection=[") || line.starts_with("-mbranch-protection="))
+            && line
+                .split_whitespace()
+                .last()
+                .is_some_and(|v| v != "none" && v != "[default]")
+    }) {
+        return Err(invalid("unimplemented control-flow protection"));
+    }
+    if c.implicit_headers
+        .iter()
+        .any(|name| name.is_empty() || name.contains(['\n', '\r', '\0', '"', '<', '>']))
+    {
+        return Err(invalid("invalid implicit include"));
+    }
+    profile.implicit_headers = c.implicit_headers;
+    profile.macros_complete = true;
+    profile.include_dirs_complete = true;
+    profile.operators = c.operators;
+    profile.builtins = c.builtins;
+    profile.attributes = c.attributes;
+    Ok(Context {
+        options: c.options,
+        profile,
+        object: ObjectConfig {
+            target,
+            common,
+            no_plt,
+            unwind,
+        },
+        functions,
+    })
+}
+
 /// Produce an installed compiler profile from captured observations.
 ///
 /// # Errors
@@ -289,83 +376,11 @@ pub fn produce(driver: [u8; 32], evidence: Evidence) -> Result<DriverProfile, St
     let mut catalog = evidence.catalog;
     let mut contexts = Vec::new();
     for c in evidence.contexts {
-        let mut profile = Profile::default();
-        macros(&c.predefines, &mut profile)?;
-        let target = abi(&mut profile)?;
-        let (quote, angle) = search_paths(&c.search)?;
-        profile.quote_dirs = quote;
-        profile.include_dirs = angle;
-        let states = states(&c.option_state)?;
-        let enabled = |name: &str| {
-            states
-                .get(name)
-                .copied()
-                .ok_or_else(|| invalid(format!("missing effective option state: {name}")))
-        };
-        let common = enabled("-fcommon")?;
-        let no_plt = !enabled("-fplt")?;
-        let unwind = enabled("-funwind-tables")? | enabled("-fasynchronous-unwind-tables")?;
-        // A scalar-only frame has no source-level buffer or escaped
-        // address. The backend never materializes automatic aggregate
-        // storage; decline those functions when normal/strong protection
-        // might have required a canary. All/explicit instrumentation is
-        // distinct: all requires actual instrumentation; explicit requires
-        // a source attribute, which the supported lowerer rejects.
-        let protected = enabled("-fstack-protector")? | enabled("-fstack-protector-strong")?;
-        let protect_all = enabled("-fstack-protector-all")?;
-        let _explicit = enabled("-fstack-protector-explicit")?;
-        // Locals use at most a 1 KiB fixed frame; dynamic expression
-        // temporaries grow in individually touched 16-byte increments.
-        // No stack-clash probing is needed by these generated frames.
-        let _stack_clash = enabled("-fstack-clash-protection")?;
-        let instrumented = enabled("-finstrument-functions")?
-            || states
-                .get("-finstrument-functions-once")
-                .copied()
-                .unwrap_or(false)
-            || states.get("-fprofile").copied().unwrap_or(false);
-        let functions = if protect_all || instrumented {
-            FunctionPolicy::None
-        } else if protected {
-            FunctionPolicy::ScalarFrames
-        } else {
-            FunctionPolicy::All
-        };
-        // These modes can produce auxiliary outputs or translation-unit
-        // instrumentation, even outside a source function.
-        for name in ["-fprofile-arcs", "-ftest-coverage"] {
-            if enabled(name)? {
-                return Err(invalid(format!("unimplemented effective option: {name}")));
-            }
-        }
-        // Non-default control-flow protection can require ELF properties,
-        // not just instructions inside the functions. Reject the context.
-        if c.option_state.lines().any(|line| {
-            let line = line.trim();
-            (line.starts_with("-fcf-protection=[") || line.starts_with("-mbranch-protection="))
-                && line
-                    .split_whitespace()
-                    .last()
-                    .is_some_and(|v| v != "none" && v != "[default]")
-        }) {
-            return Err(invalid("unimplemented control-flow protection"));
-        }
-        if c.implicit_headers
-            .iter()
-            .any(|name| name.is_empty() || name.contains(['\n', '\r', '\0', '"', '<', '>']))
-        {
-            return Err(invalid("invalid implicit include"));
-        }
-        profile.implicit_headers = c.implicit_headers;
-        profile.macros_complete = true;
-        profile.include_dirs_complete = true;
-        profile.operators = c.operators;
-        profile.builtins = c.builtins;
-        profile.attributes = c.attributes;
+        let context = produce_context(c)?;
         // Each exact option was accepted by the captured compiler context.
         // This is a positive inventory, not a claim that other spellings
         // are unsupported. Preserve any supplied authoritative rules.
-        for option in &c.options {
+        for option in &context.options {
             catalog
                 .options
                 .entry(option.clone())
@@ -374,17 +389,7 @@ pub fn produce(driver: [u8; 32], evidence: Evidence) -> Result<DriverProfile, St
                     ..OptionSpec::default()
                 });
         }
-        contexts.push(Context {
-            options: c.options,
-            profile,
-            object: ObjectConfig {
-                target,
-                common,
-                no_plt,
-                unwind,
-            },
-            functions,
-        });
+        contexts.push(context);
     }
     for option in ["-D", "-U"] {
         catalog

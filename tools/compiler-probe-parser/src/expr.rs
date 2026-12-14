@@ -59,7 +59,7 @@ impl Value {
             .then(|| Self::new(u128::from_ne_bytes(value.to_ne_bytes()), ty))
     }
 
-    fn convert(self, ty: IntType) -> Self {
+    const fn convert(self, ty: IntType) -> Self {
         Self::new(
             if self.ty.signed {
                 u128::from_ne_bytes(self.signed().to_ne_bytes())
@@ -74,7 +74,7 @@ impl Value {
         self.raw != 0
     }
 
-    pub(crate) fn negative(self) -> bool {
+    pub(crate) const fn negative(self) -> bool {
         self.ty.signed && self.signed() < 0
     }
 
@@ -274,11 +274,9 @@ impl Evaluator<'_> {
     }
 
     fn character(&self, source: &str, pp: bool) -> Option<Value> {
-        let (source, character_type) = if let Some(s) = source.strip_prefix('L') {
-            (s, "wchar_t")
-        } else {
-            (source, "char")
-        };
+        let (source, character_type) = source
+            .strip_prefix('L')
+            .map_or((source, "char"), |s| (s, "wchar_t"));
         let body = source.strip_prefix('\'')?.strip_suffix('\'')?;
         let n = if let Some(escape) = body.strip_prefix('\\') {
             match escape {
@@ -331,21 +329,27 @@ impl Evaluator<'_> {
         let split = s.trim_end_matches(['u', 'U', 'l', 'L']).len();
         let (digits, suffix) = s.split_at(split);
         let suffix = suffix.to_ascii_lowercase();
-        let (radix, digits) = if let Some(s) = digits
+        let (radix, digits) = digits
             .strip_prefix("0x")
             .or_else(|| digits.strip_prefix("0X"))
-        {
-            (16, s)
-        } else if let Some(s) = digits
-            .strip_prefix("0b")
-            .or_else(|| digits.strip_prefix("0B"))
-        {
-            (2, s)
-        } else if digits.len() > 1 && digits.starts_with('0') {
-            (8, digits)
-        } else {
-            (10, digits)
-        };
+            .map_or_else(
+                || {
+                    digits
+                        .strip_prefix("0b")
+                        .or_else(|| digits.strip_prefix("0B"))
+                        .map_or_else(
+                            || {
+                                if digits.len() > 1 && digits.starts_with('0') {
+                                    (8, digits)
+                                } else {
+                                    (10, digits)
+                                }
+                            },
+                            |s| (2, s),
+                        )
+                },
+                |s| (16, s),
+            );
         let n = u128::from_str_radix(digits, radix).ok()?;
         let candidates: &[&str] = if pp {
             if suffix.contains('u') {
@@ -560,20 +564,25 @@ impl Evaluator<'_> {
             "__has_include" | "__has_include_next" => {
                 let subject = argument.trim_matches(['"', '<', '>']).to_owned();
                 let answer = if argument.starts_with('"') || argument.starts_with('<') {
-                    if let Some(lookup) = self.header_lookup {
-                        lookup(
-                            &subject,
-                            argument.starts_with('"'),
-                            function == "__has_include_next",
-                        )
-                        .map(i64::from)
-                    } else if function == "__has_include_next" || self.state.strict_expansion {
-                        None
-                    } else {
-                        self.profile
-                            .header_available(&subject, argument.starts_with('"'))
+                    self.header_lookup.map_or_else(
+                        || {
+                            if function == "__has_include_next" || self.state.strict_expansion {
+                                None
+                            } else {
+                                self.profile
+                                    .header_available(&subject, argument.starts_with('"'))
+                                    .map(i64::from)
+                            }
+                        },
+                        |lookup| {
+                            lookup(
+                                &subject,
+                                argument.starts_with('"'),
+                                function == "__has_include_next",
+                            )
                             .map(i64::from)
-                    }
+                        },
+                    )
                 } else {
                     None
                 };
@@ -625,7 +634,7 @@ impl Evaluator<'_> {
             } else {
                 format!("int f(void) {{ return {normalized}; }}")
             };
-            let input = crate::syntax::parser_input(&wrapper);
+            let input = crate::syntax::parser_input(&wrapper)?;
             let tree = parse(self.language, input.as_ref())?;
             if tree.root_node().has_error() {
                 return None;
@@ -646,7 +655,7 @@ impl Evaluator<'_> {
     pub(crate) fn preprocessor_truth(&self, source: &str) -> Option<bool> {
         let expanded = crate::syntax::expand_preprocessor(source, self.state, self.profile)?;
         let wrapper = format!("int f(void) {{ return {expanded}; }}");
-        let input = crate::syntax::parser_input(&wrapper);
+        let input = crate::syntax::parser_input(&wrapper)?;
         let tree = parse(self.language, input.as_ref())?;
         if tree.root_node().has_error() {
             return None;

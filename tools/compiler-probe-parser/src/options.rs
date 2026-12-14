@@ -7,6 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 /// supplied separately from the corresponding target tables.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
+// These flags are independent properties of GCC's generated option
+// inventory, not mutually exclusive states.
+#[allow(clippy::struct_excessive_bools)]
 pub struct OptionSpec {
     pub joined: bool,
     pub separate: bool,

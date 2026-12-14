@@ -247,7 +247,7 @@ impl BoundProfile {
             context.object,
             context.functions,
             namespace,
-            Some(request.source_path.to_owned()),
+            Some(request.source_path),
         )
         .ok_or(Decline::Semantics)?;
         // The resolver records exact positive and negative lookups. Mutable

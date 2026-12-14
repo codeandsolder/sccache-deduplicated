@@ -81,6 +81,22 @@ struct ResolvedHeader {
     slot: SearchSlot,
 }
 
+enum HeaderResolution {
+    Found(ResolvedHeader),
+    Missing,
+    Unknown,
+}
+
+impl HeaderResolution {
+    const fn available(&self) -> Option<bool> {
+        match self {
+            Self::Found(_) => Some(true),
+            Self::Missing => Some(false),
+            Self::Unknown => None,
+        }
+    }
+}
+
 struct Scan<'a> {
     profile: &'a Profile,
     state: State,
@@ -119,10 +135,6 @@ const fn and(a: Option<bool>, b: Option<bool>) -> Option<bool> {
         _ => None,
     }
 }
-fn not(a: Option<bool>) -> Option<bool> {
-    a.map(|v| !v)
-}
-
 struct Frame {
     parent: Option<bool>,
     remaining: Option<bool>,
@@ -270,10 +282,8 @@ impl<'a> Scan<'a> {
             .last()
             .map(|h| h.spelling.as_path())
             .or(self.root_source.as_deref());
-        let lookup = |name: &str, quoted, next| {
-            self.resolve(name, quoted, next, current)
-                .map(|h| h.is_some())
-        };
+        let lookup =
+            |name: &str, quoted, next| self.resolve(name, quoted, next, current).available();
         let evaluator = Evaluator {
             profile: self.profile,
             state: &self.state,
@@ -281,7 +291,7 @@ impl<'a> Scan<'a> {
             header_lookup: Some(&lookup),
         };
         let wrapper = format!("#if {arg}\n#endif\n");
-        let input = syntax::parser_input(&wrapper);
+        let input = syntax::parser_input(&wrapper)?;
         let direct = parse(self.language, input.as_ref()).and_then(|tree| {
             let condition = tree
                 .root_node()
@@ -302,19 +312,20 @@ impl<'a> Scan<'a> {
         quoted: bool,
         next: bool,
         current: Option<&Path>,
-    ) -> Option<Option<ResolvedHeader>> {
+    ) -> HeaderResolution {
         let path = Path::new(name);
         let mut roots = Vec::new();
         if path.is_absolute() {
             if next {
-                return None;
+                return HeaderResolution::Unknown;
             }
             roots.push((SearchSlot::Absolute, path.to_owned()));
         } else {
-            if quoted && !next {
-                if let Some(dir) = current.and_then(Path::parent) {
-                    roots.push((SearchSlot::Current, dir.join(path)));
-                }
+            if quoted
+                && !next
+                && let Some(dir) = current.and_then(Path::parent)
+            {
+                roots.push((SearchSlot::Current, dir.join(path)));
             }
             // include_next continues after the exact root that supplied the
             // enclosing file, not after a heuristic prefix match.
@@ -336,32 +347,41 @@ impl<'a> Scan<'a> {
             );
         }
         let start = if next {
-            let frame = self.stack.last()?;
+            let Some(frame) = self.stack.last() else {
+                return HeaderResolution::Unknown;
+            };
             if !matches!(frame.slot, SearchSlot::Quote(_) | SearchSlot::Include(_)) {
-                return None;
+                return HeaderResolution::Unknown;
             }
-            roots.iter().position(|(slot, _)| *slot == frame.slot)? + 1
+            let Some(position) = roots.iter().position(|(slot, _)| *slot == frame.slot) else {
+                return HeaderResolution::Unknown;
+            };
+            position + 1
         } else {
             0
         };
         for (slot, spelling) in roots.into_iter().skip(start) {
             match self.namespace.lookup(&spelling) {
                 Lookup::Missing => {}
-                Lookup::Unknown => return None,
+                Lookup::Unknown => return HeaderResolution::Unknown,
                 Lookup::File {
                     canonical,
                     contents,
                 } => {
-                    return Some(Some(ResolvedHeader {
+                    return HeaderResolution::Found(ResolvedHeader {
                         spelling,
                         canonical,
                         contents,
                         slot,
-                    }));
+                    });
                 }
             }
         }
-        self.profile.include_dirs_complete.then_some(None)
+        if self.profile.include_dirs_complete {
+            HeaderResolution::Missing
+        } else {
+            HeaderResolution::Unknown
+        }
     }
 
     fn define(&mut self, arg: &str, uncertain: bool) {
@@ -412,7 +432,7 @@ impl<'a> Scan<'a> {
                 self.problem(format!("unresolved include operand: {arg}"));
                 return;
             };
-        let Some(Some(header)) = self.resolve(name, quoted, next, current) else {
+        let HeaderResolution::Found(header) = self.resolve(name, quoted, next, current) else {
             self.problem(format!("unresolved header: {name}"));
             return;
         };
@@ -443,6 +463,64 @@ impl<'a> Scan<'a> {
         let code = self.preprocess(&source, Some(&spelling));
         self.index_code(&code);
         self.stack.pop();
+    }
+
+    fn active_directive(
+        &mut self,
+        name: &str,
+        arg: String,
+        activity: Option<bool>,
+        current: Option<&Path>,
+        output: &str,
+    ) {
+        if activity == Some(false) {
+            return;
+        }
+        match name {
+            "define" => self.define(&arg, activity.is_none()),
+            "undef" => {
+                let name = identifier_prefix(&arg);
+                if self.state.strict_expansion
+                    && (name.is_empty()
+                        || !arg[name.len()..].trim().is_empty()
+                        || matches!(name, "__STDC__" | "__STDC_VERSION__" | "__STDC_HOSTED__"))
+                {
+                    self.problem(format!("unmodelled undef: {arg}"));
+                }
+                self.state.macros.insert(
+                    name.into(),
+                    if activity.is_none() {
+                        Macro::Unknown
+                    } else {
+                        Macro::Undefined
+                    },
+                );
+            }
+            "include" | "include_next" if activity == Some(true) => {
+                if self.state.strict_expansion && self.stack.is_empty() && !output.trim().is_empty()
+                {
+                    self.problem("include after active source tokens");
+                } else {
+                    self.include(&arg, name == "include_next", current);
+                }
+            }
+            "include" | "include_next" => self.problem(format!("conditional include: {arg}")),
+            "error" if activity == Some(true) => self.report.preprocessing_errors.push(arg),
+            "error" => self.problem(format!("conditional preprocessor error: {arg}")),
+            "pragma" if activity == Some(true) && arg == "once" => {
+                if let Some(header) = self.stack.last() {
+                    self.once.insert(header.canonical.clone());
+                }
+            }
+            "pragma" if arg.starts_with("pack") => {
+                self.problem(format!("packing directive: {arg}"));
+            }
+            "pragma" | "line" | "warning" if self.state.strict_expansion => {
+                self.problem(format!("unmodelled directive {name}: {arg}"));
+            }
+            "pragma" | "line" | "warning" | "" => {}
+            _ => self.problem(format!("directive {name}: {arg}")),
+        }
     }
 
     fn preprocess(&mut self, source: &str, current: Option<&Path>) -> String {
@@ -483,7 +561,7 @@ impl<'a> Scan<'a> {
                     }
                     frames.push(Frame {
                         parent: activity,
-                        remaining: and(activity, not(condition)),
+                        remaining: and(activity, condition.map(|value| !value)),
                     });
                     activity = and(activity, condition);
                 }
@@ -501,7 +579,7 @@ impl<'a> Scan<'a> {
                         self.problem(format!("condition: {arg}"));
                     }
                     activity = and(frame.remaining, condition);
-                    frame.remaining = and(frame.remaining, not(condition));
+                    frame.remaining = and(frame.remaining, condition.map(|value| !value));
                 }
                 "else" => {
                     let Some(frame) = frames.last_mut() else {
@@ -518,52 +596,7 @@ impl<'a> Scan<'a> {
                         self.problem("unmatched endif");
                     }
                 }
-                _ if activity == Some(false) => {}
-                "define" => self.define(&arg, activity.is_none()),
-                "undef" => {
-                    let name = identifier_prefix(&arg);
-                    if self.state.strict_expansion
-                        && (name.is_empty()
-                            || arg[name.len()..].trim().len() != 0
-                            || matches!(name, "__STDC__" | "__STDC_VERSION__" | "__STDC_HOSTED__"))
-                    {
-                        self.problem(format!("unmodelled undef: {arg}"));
-                    }
-                    self.state.macros.insert(
-                        name.into(),
-                        if activity.is_none() {
-                            Macro::Unknown
-                        } else {
-                            Macro::Undefined
-                        },
-                    );
-                }
-                "include" | "include_next" if activity == Some(true) => {
-                    if self.state.strict_expansion
-                        && self.stack.is_empty()
-                        && !out.trim().is_empty()
-                    {
-                        self.problem("include after active source tokens");
-                    } else {
-                        self.include(&arg, d.name == "include_next", current);
-                    }
-                }
-                "include" | "include_next" => self.problem(format!("conditional include: {arg}")),
-                "error" if activity == Some(true) => self.report.preprocessing_errors.push(arg),
-                "error" => self.problem(format!("conditional preprocessor error: {arg}")),
-                "pragma" if activity == Some(true) && arg == "once" => {
-                    if let Some(header) = self.stack.last() {
-                        self.once.insert(header.canonical.clone());
-                    }
-                }
-                "pragma" if arg.starts_with("pack") => {
-                    self.problem(format!("packing directive: {arg}"));
-                }
-                "pragma" | "line" | "warning" if self.state.strict_expansion => {
-                    self.problem(format!("unmodelled directive {}: {arg}", d.name));
-                }
-                "pragma" | "line" | "warning" | "" => {}
-                _ => self.problem(format!("directive {}: {arg}", d.name)),
+                _ => self.active_directive(&d.name, arg, activity, current, &out),
             }
         }
         if activity == Some(true) {
@@ -780,19 +813,18 @@ impl<'a> Scan<'a> {
                 self.type_name(node, source);
             }
             "declaration" | "type_definition" | "function_definition" => {
-                let Some(base) = node.child_by_field_name("type") else {
+                let Some(base_node) = node.child_by_field_name("type") else {
                     return;
                 };
-                let base = self.type_name(base, source);
+                let base = self.type_name(base_node, source);
                 let mut cursor = node.walk();
                 for decl in node.children_by_field_name("declarator", &mut cursor) {
                     let Some(name) = decl_name(decl, source) else {
                         continue;
                     };
                     let (ty, layout) = self.declarator_type(decl, &base, source);
-                    let signature =
-                        CType::from_base(node.child_by_field_name("type").unwrap(), node, source)
-                            .and_then(|ty| ty.declarator(decl, source));
+                    let signature = CType::from_base(base_node, node, source)
+                        .and_then(|ty| ty.declarator(decl, source));
                     if node.kind() == "type_definition" {
                         if let Some(signature) = signature {
                             self.index.type_aliases.insert(name.clone(), signature);
@@ -816,9 +848,9 @@ impl<'a> Scan<'a> {
                             && if node.kind() == "function_definition" {
                                 !is_static
                             } else {
-                                !is_function
-                                    && !is_extern
-                                    && !(decl.kind() == "function_declarator"
+                                !(is_function
+                                    || is_extern
+                                    || decl.kind() == "function_declarator"
                                         && decl
                                             .child_by_field_name("declarator")
                                             .is_some_and(|d| d.kind() == "identifier"))
@@ -883,16 +915,16 @@ impl<'a> Scan<'a> {
             if node.is_missing() || node.is_error() {
                 self.report.syntax_errors += 1;
                 if self.report.syntax_issues.len() < 12 {
-                    let context = node.parent().map_or(node, |p| p);
+                    let context = node.parent().unwrap_or(node);
                     let snippet = text(context, &source).chars().take(180).collect::<String>();
-                    self.report.syntax_issues.push(format!(
-                        "{}: {}: {}",
-                        self.stack
-                            .last()
-                            .map_or_else(String::new, |p| p.canonical.display().to_string()),
-                        node.kind(),
-                        snippet
-                    ));
+                    let path = self
+                        .stack
+                        .last()
+                        .map_or_else(String::new, |p| p.canonical.display().to_string());
+                    let kind = node.kind();
+                    self.report
+                        .syntax_issues
+                        .push(format!("{path}: {kind}: {snippet}"));
                 }
             }
             let mut cursor = node.walk();
@@ -967,7 +999,7 @@ struct Local {
 }
 
 impl Scan<'_> {
-    fn inventory_complete(&self) -> bool {
+    const fn inventory_complete(&self) -> bool {
         self.report.unresolved.is_empty()
             && self.report.syntax_errors == 0
             && self.namespace.complete()
@@ -1052,7 +1084,7 @@ impl Scan<'_> {
         ) {
             return Some(self.state.types.contains_key(ty));
         }
-        if !complete && ty.starts_with("struct ") || !complete && ty.starts_with("union ") {
+        if !complete && (ty.starts_with("struct ") || ty.starts_with("union ")) {
             // An incomplete tag can be introduced by a pointer declaration.
             return Some(true);
         }
@@ -1077,7 +1109,7 @@ impl Scan<'_> {
         self.unknown_or_absent()
     }
 
-    fn descriptor(&self, node: Node<'_>, source: &str) -> Option<(String, bool)> {
+    fn descriptor(node: Node<'_>, source: &str) -> Option<(String, bool)> {
         let base = node.child_by_field_name("type")?;
         let name = tag_name(base, source).unwrap_or_else(|| normalize_type(text(base, source)));
         if let Some(decl) = node.child_by_field_name("declarator") {
@@ -1128,6 +1160,67 @@ impl Scan<'_> {
         }
     }
 
+    fn check_layout_expression(
+        &self,
+        node: Node<'_>,
+        source: &str,
+        locals: &BTreeMap<String, Local>,
+    ) -> Option<bool> {
+        if let Some(ty) = node.child_by_field_name("type") {
+            let (name, pointer) = Self::descriptor(ty, source)?;
+            self.type_exists(&name, !pointer)
+        } else {
+            let mut expr = node.child_by_field_name("value")?;
+            while expr.kind() == "parenthesized_expression" {
+                expr = expr.named_child(0)?;
+            }
+            if expr.kind() == "identifier" {
+                let name = text(expr, source);
+                if self.index.typedefs.contains_key(name) {
+                    return self.type_exists(name, true);
+                }
+            }
+            if let Some(name) = self.expr_type(expr, source, locals) {
+                return self.type_exists(&name, true);
+            }
+            self.check_expr(expr, source, locals, false)
+        }
+    }
+
+    fn check_field_expression(
+        &self,
+        node: Node<'_>,
+        source: &str,
+        locals: &BTreeMap<String, Local>,
+    ) -> Option<bool> {
+        let argument = node.child_by_field_name("argument")?;
+        if self.check_expr(argument, source, locals, false) == Some(false) {
+            return Some(false);
+        }
+        let parent = self.expr_type(argument, source, locals)?;
+        let pointer = node
+            .child_by_field_name("operator")
+            .is_some_and(|op| text(op, source) == "->");
+        let parent = if pointer {
+            parent.strip_suffix(" *")?
+        } else {
+            &parent
+        };
+        let field = text(node.child_by_field_name("field")?, source);
+        if self.index.field(parent, field).is_some() {
+            Some(true)
+        } else if self
+            .index
+            .aggregates
+            .get(&self.index.canonical(parent))
+            .is_some_and(|a| a.complete && a.fields_complete)
+        {
+            self.unknown_or_absent()
+        } else {
+            None
+        }
+    }
+
     fn check_expr(
         &self,
         node: Node<'_>,
@@ -1136,34 +1229,18 @@ impl Scan<'_> {
         allow_typedef: bool,
     ) -> Option<bool> {
         match node.kind() {
-            "number_literal" | "char_literal" => Some(true),
+            "number_literal" | "char_literal" | "string_literal" | "concatenated_string" => {
+                Some(true)
+            }
             "identifier" => self.name_exists(text(node, source), locals, allow_typedef),
             "parenthesized_expression" => {
                 self.check_expr(node.named_child(0)?, source, locals, allow_typedef)
             }
             "sizeof_expression" | "alignof_expression" => {
-                if let Some(ty) = node.child_by_field_name("type") {
-                    let (name, pointer) = self.descriptor(ty, source)?;
-                    self.type_exists(&name, !pointer)
-                } else {
-                    let mut expr = node.child_by_field_name("value")?;
-                    while expr.kind() == "parenthesized_expression" {
-                        expr = expr.named_child(0)?;
-                    }
-                    if expr.kind() == "identifier" {
-                        let name = text(expr, source);
-                        if self.index.typedefs.contains_key(name) {
-                            return self.type_exists(name, true);
-                        }
-                    }
-                    if let Some(name) = self.expr_type(expr, source, locals) {
-                        return self.type_exists(&name, true);
-                    }
-                    self.check_expr(expr, source, locals, false)
-                }
+                self.check_layout_expression(node, source, locals)
             }
             "cast_expression" => {
-                let (ty, pointer) = self.descriptor(node.child_by_field_name("type")?, source)?;
+                let (ty, pointer) = Self::descriptor(node.child_by_field_name("type")?, source)?;
                 // A void cast is useful for type/member probes; other casts
                 // need conversion rules, which are handled only for integer
                 // constant expressions here.
@@ -1180,34 +1257,7 @@ impl Scan<'_> {
                     .map(|_| true)
                 }
             }
-            "field_expression" => {
-                let argument = node.child_by_field_name("argument")?;
-                if self.check_expr(argument, source, locals, false) == Some(false) {
-                    return Some(false);
-                }
-                let parent = self.expr_type(argument, source, locals)?;
-                let pointer = node
-                    .child_by_field_name("operator")
-                    .is_some_and(|op| text(op, source) == "->");
-                let parent = if pointer {
-                    parent.strip_suffix(" *")?
-                } else {
-                    &parent
-                };
-                let field = text(node.child_by_field_name("field")?, source);
-                if self.index.field(parent, field).is_some() {
-                    Some(true)
-                } else if self
-                    .index
-                    .aggregates
-                    .get(&self.index.canonical(parent))
-                    .is_some_and(|a| a.complete && a.fields_complete)
-                {
-                    self.unknown_or_absent()
-                } else {
-                    None
-                }
-            }
+            "field_expression" => self.check_field_expression(node, source, locals),
             "subscript_expression" => {
                 let base = node.child_by_field_name("argument")?;
                 if base.kind() != "identifier" {
@@ -1267,7 +1317,6 @@ impl Scan<'_> {
                     None
                 }
             }
-            "string_literal" | "concatenated_string" => Some(true),
             _ => None,
         }
     }
@@ -1367,26 +1416,19 @@ impl Scan<'_> {
         for stmt in children(body) {
             let valid = match stmt.kind() {
                 "declaration" => self.check_declaration(stmt, source, &mut locals),
-                "expression_statement" => {
-                    if let Some(expr) = stmt.named_child(0) {
-                        self.check_expr(expr, source, &locals, true)
-                    } else {
-                        Some(true)
-                    }
-                }
-                "return_statement" => {
-                    if let Some(expr) = stmt.named_child(0) {
+                "expression_statement" => stmt.named_child(0).map_or(Some(true), |expr| {
+                    self.check_expr(expr, source, &locals, true)
+                }),
+                "return_statement" => stmt.named_child(0).map_or_else(
+                    || (text(ty, source) == "void").then_some(true),
+                    |expr| {
                         if text(ty, source) == "void" {
                             None
                         } else {
                             self.check_expr(expr, source, &locals, false)
                         }
-                    } else if text(ty, source) == "void" {
-                        Some(true)
-                    } else {
-                        None
-                    }
-                }
+                    },
+                ),
                 _ => None,
             };
             result = and(result, valid);
@@ -1413,8 +1455,8 @@ impl Scan<'_> {
         let mut matched = None;
         let mut default = None;
         let mut types = Vec::new();
-        let mut associations = nodes[1..].chunks_exact(2);
-        for pair in &mut associations {
+        let (associations, remainder) = nodes[1..].as_chunks::<2>();
+        for pair in associations {
             let association = pair[0];
             let expression = pair[1];
             if text(association, source).trim() == "default" {
@@ -1433,7 +1475,7 @@ impl Scan<'_> {
             }
             types.push(candidate);
         }
-        if !associations.remainder().is_empty() {
+        if !remainder.is_empty() {
             return None;
         }
         let value = matched.or(default)?;

@@ -16,6 +16,7 @@ const ADVANCE_LOC1: u8 = 0x02;
 const ADVANCE_LOC2: u8 = 0x03;
 const ADVANCE_LOC4: u8 = 0x04;
 
+#[derive(Clone, Copy)]
 pub(super) struct Frame {
     pub saved: usize,
     pub established: usize,
@@ -52,12 +53,12 @@ impl Registers {
 }
 
 /// A CIE or FDE with a DWARF32 length field and 8-byte record alignment.
-fn record(mut bytes: Vec<u8>) -> Vec<u8> {
-    let aligned = (bytes.len() + 7) & !7;
+fn record(mut bytes: Vec<u8>) -> Option<Vec<u8>> {
+    let aligned = bytes.len().checked_add(7)? & !7;
     bytes.resize(aligned, 0); // DW_CFA_nop
-    let size = (aligned - 4) as u32;
+    let size = u32::try_from(aligned.checked_sub(4)?).ok()?;
     bytes[..4].copy_from_slice(&size.to_le_bytes());
-    bytes
+    Some(bytes)
 }
 
 /// The code alignment factor is one byte on both targets.
@@ -65,11 +66,11 @@ fn advance(bytes: &mut Vec<u8>, from: usize, to: usize) -> Option<()> {
     let delta = u32::try_from(to.checked_sub(from)?).ok()?;
     match delta {
         0 => {}
-        1..=63 => bytes.push(ADVANCE_LOC | delta as u8),
-        64..=255 => bytes.extend_from_slice(&[ADVANCE_LOC1, delta as u8]),
+        1..=63 => bytes.push(ADVANCE_LOC | u8::try_from(delta).ok()?),
+        64..=255 => bytes.extend_from_slice(&[ADVANCE_LOC1, u8::try_from(delta).ok()?]),
         256..=65535 => {
             bytes.push(ADVANCE_LOC2);
-            bytes.extend_from_slice(&(delta as u16).to_le_bytes());
+            bytes.extend_from_slice(&u16::try_from(delta).ok()?.to_le_bytes());
         }
         _ => {
             bytes.push(ADVANCE_LOC4);
@@ -86,7 +87,7 @@ pub(super) struct Table {
 }
 
 impl Table {
-    pub(super) fn new(obj: &mut Object<'_>, target: Target) -> Self {
+    pub(super) fn new(obj: &mut Object<'_>, target: Target) -> Option<Self> {
         let regs = Registers::target(target);
         let section = obj.add_section(Vec::new(), b".eh_frame".to_vec(), SectionKind::ReadOnlyData);
         let mut cie = vec![0; 8]; // length, CIE id
@@ -100,13 +101,13 @@ impl Table {
             // DW_CFA_same_value: leaf entry still has its link register.
             cie.extend_from_slice(&[0x08, regs.ra]);
         }
-        let cie = record(cie);
+        let cie = record(cie)?;
         obj.append_section_data(section, &cie, 8);
-        Self {
+        Some(Self {
             section,
             target,
             next: cie.len() as u64,
-        }
+        })
     }
 
     pub(super) fn function(
@@ -137,7 +138,7 @@ impl Table {
         if !regs.return_on_stack {
             fde.push(RESTORE | regs.ra);
         }
-        let fde = record(fde);
+        let fde = record(fde)?;
         let start = obj.append_section_data(self.section, &fde, 8);
         if start != self.next {
             return None;

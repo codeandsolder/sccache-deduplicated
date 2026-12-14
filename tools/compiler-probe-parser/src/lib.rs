@@ -96,11 +96,8 @@ impl State {
             Some(Macro::Object(_) | Macro::Function(_)) => Some(true),
             Some(Macro::Undefined) => Some(false),
             Some(Macro::Unknown) => None,
-            None => profile
-                .operators
-                .get(name)
-                .copied()
-                .or((self.missing_macros_known
+            None => profile.operators.get(name).copied().or_else(|| {
+                (self.missing_macros_known
                     && !(self.strict_expansion
                         && (name.starts_with("__has_")
                             || matches!(
@@ -116,22 +113,20 @@ impl State {
                                     | "__TIMESTAMP__"
                                     | "_Pragma"
                             ))))
-                .then_some(false)),
+                .then_some(false)
+            }),
         }
     }
 
     fn merge(mut left: Self, right: Self) -> Self {
         // Both paths remain possible; retain only facts that agree.
-        for key in left
-            .macros
-            .keys()
-            .chain(right.macros.keys())
-            .cloned()
-            .collect::<BTreeSet<_>>()
-        {
-            if left.macros.get(&key) != right.macros.get(&key) {
-                left.macros.insert(key, Macro::Unknown);
+        for (key, value) in &mut left.macros {
+            if right.macros.get(key) != Some(&*value) {
+                *value = Macro::Unknown;
             }
+        }
+        for key in right.macros.into_keys() {
+            left.macros.entry(key).or_insert(Macro::Unknown);
         }
         left.missing_macros_known &= right.missing_macros_known;
         left.expansion_failed
@@ -191,13 +186,12 @@ fn declarator_name(node: Node<'_>, source: &str) -> Option<String> {
 
 fn collect_definitions(root: Node<'_>, source: &str, state: &mut State) {
     for node in named_children(root) {
-        if node.kind() == "function_definition" {
-            if let Some(name) = node
+        if node.kind() == "function_definition"
+            && let Some(name) = node
                 .child_by_field_name("declarator")
                 .and_then(|decl| declarator_name(decl, source))
-            {
-                state.definitions.insert(name);
-            }
+        {
+            state.definitions.insert(name);
         }
     }
 }
@@ -301,16 +295,16 @@ impl<'a> Analyzer<'a> {
         node: Node<'_>,
         kind: &'static str,
         subject: impl Into<String>,
-        value: Option<Value>,
-        answer: Option<bool>,
+        result: (Option<Value>, Option<bool>),
         conditional: bool,
         required: bool,
     ) {
+        let (value, answer) = result;
         self.fact(node, kind, subject, answer, conditional, required);
-        if let Some(value) = value {
-            if let Some(fact) = self.facts.last_mut() {
-                fact.value = Some(value.decimal());
-            }
+        if let Some(value) = value
+            && let Some(fact) = self.facts.last_mut()
+        {
+            fact.value = Some(value.decimal());
         }
     }
 
@@ -325,10 +319,10 @@ impl<'a> Analyzer<'a> {
                 conditional,
                 false,
             );
-            if let Some(value) = value {
-                if let Some(fact) = self.facts.last_mut() {
-                    fact.value = Some(value.to_string());
-                }
+            if let Some(value) = value
+                && let Some(fact) = self.facts.last_mut()
+            {
+                fact.value = Some(value.to_string());
             }
             true
         } else {
@@ -521,8 +515,7 @@ impl<'a> Analyzer<'a> {
             node,
             kind,
             text(expression, self.source),
-            value,
-            answer,
+            (value, answer),
             conditional,
             true,
         );
@@ -590,19 +583,18 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    fn visit(&mut self, node: Node<'_>, state: &mut State, conditional: bool) {
-        self.sync_state(node, state);
+    fn visit_directive(&mut self, node: Node<'_>, state: &mut State, conditional: bool) -> bool {
         let kind = node.kind();
         match kind {
             "preproc_if" | "preproc_ifdef" | "preproc_elif" | "preproc_elifdef" => {
                 self.branch(node, state, conditional);
                 self.record_state(node, state, conditional);
-                return;
+                true
             }
             "preproc_include" => {
                 self.include(node, state, conditional);
                 self.record_state(node, state, conditional);
-                return;
+                true
             }
             "preproc_def" | "preproc_function_def" => {
                 if let Some(name) = node.child_by_field_name("name") {
@@ -619,7 +611,7 @@ impl<'a> Analyzer<'a> {
                     state.macros.insert(text(name, self.source).into(), value);
                 }
                 self.record_state(node, state, conditional);
-                return;
+                true
             }
             "preproc_call" => {
                 let directive = node
@@ -645,34 +637,15 @@ impl<'a> Analyzer<'a> {
                     _ => {}
                 }
                 self.record_state(node, state, conditional);
-                return;
+                true
             }
-            "compound_statement" => {
-                let vars = state.variables.clone();
-                let types = state.types.clone();
-                let declarations = state.declarations.clone();
-                for child in named_children(node) {
-                    self.visit(child, state, conditional);
-                }
-                state.variables = vars;
-                state.types = types;
-                // Header imports can occur in unusual positions, but local declarations
-                // should not leak into unrelated function bodies.
-                state.declarations = declarations;
-                return;
-            }
-            "type_definition" | "declaration" => {
-                self.declaration(node, state, kind == "type_definition");
-            }
-            "function_definition" => {
-                if let Some(name) = node
-                    .child_by_field_name("declarator")
-                    .and_then(|decl| declarator_name(decl, self.source))
-                {
-                    state.definitions.insert(name.clone());
-                    state.declarations.insert(name, true);
-                }
-            }
+            _ => false,
+        }
+    }
+
+    fn visit_fact(&mut self, node: Node<'_>, state: &State, conditional: bool) -> bool {
+        let kind = node.kind();
+        match kind {
             "sizeof_expression" | "alignof_expression" => {
                 let value = self.evaluator(state).layout_value(node, self.source);
                 let kind = if kind == "sizeof_expression" {
@@ -684,8 +657,7 @@ impl<'a> Analyzer<'a> {
                     node,
                     kind,
                     text(node, self.source),
-                    value,
-                    value.map(|_| true),
+                    (value, value.map(|_| true)),
                     conditional,
                     false,
                 );
@@ -738,7 +710,7 @@ impl<'a> Analyzer<'a> {
                     conditional,
                     true,
                 );
-                return;
+                return true;
             }
             "attribute_specifier" | "attribute_declaration" => {
                 self.fact(
@@ -750,9 +722,51 @@ impl<'a> Analyzer<'a> {
                     false,
                 );
             }
+            _ => {}
+        }
+        false
+    }
+
+    fn visit(&mut self, node: Node<'_>, state: &mut State, conditional: bool) {
+        self.sync_state(node, state);
+        let kind = node.kind();
+        if self.visit_directive(node, state, conditional) {
+            return;
+        }
+        match kind {
+            "compound_statement" => {
+                let vars = state.variables.clone();
+                let types = state.types.clone();
+                let declarations = state.declarations.clone();
+                for child in named_children(node) {
+                    self.visit(child, state, conditional);
+                }
+                state.variables = vars;
+                state.types = types;
+                // Header imports can occur in unusual positions, but local declarations
+                // should not leak into unrelated function bodies.
+                state.declarations = declarations;
+                return;
+            }
+            "type_definition" | "declaration" => {
+                self.declaration(node, state, kind == "type_definition");
+            }
+            "function_definition" => {
+                if let Some(name) = node
+                    .child_by_field_name("declarator")
+                    .and_then(|decl| declarator_name(decl, self.source))
+                {
+                    state.definitions.insert(name.clone());
+                    state.declarations.insert(name, true);
+                }
+            }
             "comment" | "string_literal" | "raw_string_literal" | "char_literal"
             | "system_lib_string" => return,
-            _ => {}
+            _ => {
+                if self.visit_fact(node, state, conditional) {
+                    return;
+                }
+            }
         }
         // Some extensions have dedicated grammar nodes, others are type tokens.
         // Extract them from tokens rather than searching comments or test names.
@@ -808,7 +822,6 @@ fn syntax_errors(root: Node<'_>) -> usize {
 /// remain explicit rather than being mistaken for negative capabilities.
 #[must_use = "the analysis records facts and unresolved semantics"]
 pub fn analyze(source: &str, language: Language, mode: Mode, profile: &Profile) -> Analysis {
-    let input = syntax::parser_input(source);
     let unavailable = || Analysis {
         syntax_errors: 1,
         raw_syntax_errors: 1,
@@ -816,6 +829,9 @@ pub fn analyze(source: &str, language: Language, mode: Mode, profile: &Profile) 
         rejected: false,
         unresolved_conditions: 1,
         mode,
+    };
+    let Some(input) = syntax::parser_input(source) else {
+        return unavailable();
     };
     let Some(tree) = parse(language, input.as_ref()) else {
         return unavailable();
@@ -832,8 +848,12 @@ pub fn analyze(source: &str, language: Language, mode: Mode, profile: &Profile) 
         // Preprocessor branches are token streams, not C declarations. Parse
         // their structure even if either branch splits a declaration or is
         // intentionally ill-formed, then parse the definitely active code.
-        let shadow = syntax::directive_shadow(source, &directives);
-        let shadow_input = syntax::parser_input(&shadow);
+        let Some(shadow) = syntax::directive_shadow(source, &directives) else {
+            return unavailable();
+        };
+        let Some(shadow_input) = syntax::parser_input(&shadow) else {
+            return unavailable();
+        };
         let Some(shadow_tree) = parse(language, shadow_input.as_ref()) else {
             return unavailable();
         };
@@ -847,8 +867,12 @@ pub fn analyze(source: &str, language: Language, mode: Mode, profile: &Profile) 
             .filter(|f| f.kind == "preprocessor_condition")
             .map(|f| (f.line, f.answer))
             .collect();
-        let projection = syntax::project_known(source, &directives, &conditions);
-        let projected_input = syntax::parser_input(&projection.source);
+        let Some(projection) = syntax::project_known(source, &directives, &conditions) else {
+            return unavailable();
+        };
+        let Some(projected_input) = syntax::parser_input(&projection.source) else {
+            return unavailable();
+        };
         let Some(projected_tree) = parse(language, projected_input.as_ref()) else {
             return unavailable();
         };

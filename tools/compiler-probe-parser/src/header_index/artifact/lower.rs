@@ -150,21 +150,24 @@ pub(super) fn observed_unit(
     profile: &Profile,
     target: Target,
     namespace: &dyn crate::namespace::Namespace,
-    source_path: Option<std::path::PathBuf>,
+    source_path: Option<&std::path::Path>,
 ) -> Option<(Unit, crate::namespace::Witness)> {
-    let config = profile.header_index.clone().unwrap_or(HeaderConfig {
-        complete_predefines: profile.macros_complete,
-        ..HeaderConfig::default()
-    });
+    let config = profile
+        .header_index
+        .clone()
+        .unwrap_or_else(|| HeaderConfig {
+            complete_predefines: profile.macros_complete,
+            ..HeaderConfig::default()
+        });
     let mut scan = Scan::with_namespace(
         profile,
         &config,
         Language::C,
         namespace,
-        source_path.clone(),
+        source_path.map(std::path::Path::to_path_buf),
     );
     scan.preinclude();
-    let active = scan.preprocess(source, source_path.as_deref());
+    let active = scan.preprocess(source, source_path);
     if !scan.inventory_complete()
         || !scan.report.preprocessing_errors.is_empty()
         || scan.index.header_emission_unknown
@@ -201,10 +204,11 @@ pub(super) fn observed_unit(
     // A reference to a static declaration without a definition cannot be
     // externalized. Resolve internal calls after processing the entire TU.
     for name in &lower.calls {
-        if let Some(decl) = lower.symbols.get(name) {
-            if decl.local && !decl.defined {
-                return None;
-            }
+        if let Some(decl) = lower.symbols.get(name)
+            && decl.local
+            && !decl.defined
+        {
+            return None;
         }
     }
     for (_, decl) in lower.symbols {
@@ -216,6 +220,19 @@ pub(super) fn observed_unit(
         return None;
     }
     Some((lower.unit, lower.scan.namespace.witness()))
+}
+
+fn single_array_declarator(mut node: Node<'_>) -> Option<Node<'_>> {
+    let mut array = None;
+    loop {
+        if node.kind() == "array_declarator" && array.replace(node).is_some() {
+            return None;
+        }
+        let Some(next) = node.child_by_field_name("declarator") else {
+            return array;
+        };
+        node = next;
+    }
 }
 
 impl Lower<'_> {
@@ -237,10 +254,10 @@ impl Lower<'_> {
                 }
                 continue;
             }
-            if matches!(n.kind(), "sizeof_expression" | "alignof_expression") {
-                if self.scan.check_expr(n, source, &BTreeMap::new(), false) != Some(true) {
-                    return None;
-                }
+            if matches!(n.kind(), "sizeof_expression" | "alignof_expression")
+                && self.scan.check_expr(n, source, &BTreeMap::new(), false) != Some(true)
+            {
+                return None;
             }
             let mut cursor = n.walk();
             pending.extend(n.named_children(&mut cursor));
@@ -297,16 +314,15 @@ impl Lower<'_> {
             } => self.known_type(result) && parameters.iter().all(|p| self.known_type(p)),
         }
     }
-    fn register(
-        &mut self,
-        name: String,
-        ty: CType,
-        local: bool,
-        is_function: bool,
-        definition: bool,
-        data: Option<Data>,
-        layout: Option<TypeLayout>,
-    ) -> Option<()> {
+    fn register(&mut self, name: String, declaration: Declaration) -> Option<()> {
+        let Declaration {
+            ty,
+            local,
+            function: is_function,
+            defined: definition,
+            data,
+            layout,
+        } = declaration;
         if let Some(old) = self.symbols.get_mut(&name) {
             if old.ty != ty
                 || old.local != local
@@ -334,10 +350,10 @@ impl Lower<'_> {
             old.defined |= definition;
         } else {
             // Redeclaring a header symbol with incompatible type is invalid.
-            if let Some(old) = self.scan.index.signatures.get(&name) {
-                if self.resolve(old.clone()).as_ref() != Some(&ty) {
-                    return None;
-                }
+            if let Some(old) = self.scan.index.signatures.get(&name)
+                && self.resolve(old.clone()).as_ref() != Some(&ty)
+            {
+                return None;
             }
             self.symbols.insert(
                 name.clone(),
@@ -415,7 +431,17 @@ impl Lower<'_> {
                 if initializer.is_some() || !ordinary_call(node, source) {
                     return None;
                 }
-                self.register(name, ty, local, true, false, None, None)?;
+                self.register(
+                    name,
+                    Declaration {
+                        ty,
+                        local,
+                        function: true,
+                        defined: false,
+                        data: None,
+                        layout: None,
+                    },
+                )?;
                 continue;
             }
             if !plain_declaration(node, external && initializer.is_none()) {
@@ -424,26 +450,22 @@ impl Lower<'_> {
             let layout = match &ty {
                 CType::Array(element) => {
                     let element = self.layout(element)?;
-                    let mut current = decl;
-                    let mut array = None;
-                    loop {
-                        if current.kind() == "array_declarator" {
-                            if array.replace(current).is_some() {
-                                return None;
-                            }
-                        }
-                        if let Some(next) = current.child_by_field_name("declarator") {
-                            current = next;
-                        } else {
-                            break;
-                        }
-                    }
-                    let dim = array?;
+                    let dim = single_array_declarator(decl)?;
                     if dim.child_by_field_name("size").is_none() {
                         if !external || initializer.is_some() {
                             return None;
                         }
-                        self.register(name, ty, local, false, false, None, None)?;
+                        self.register(
+                            name,
+                            Declaration {
+                                ty,
+                                local,
+                                function: false,
+                                defined: false,
+                                data: None,
+                                layout: None,
+                            },
+                        )?;
                         continue;
                     }
                     let n = self
@@ -487,7 +509,17 @@ impl Lower<'_> {
                 layout,
                 initializer: init,
             });
-            self.register(name, ty, local, false, definition, data, Some(layout))?;
+            self.register(
+                name,
+                Declaration {
+                    ty,
+                    local,
+                    function: false,
+                    defined: definition,
+                    data,
+                    layout: Some(layout),
+                },
+            )?;
         }
         Some(())
     }

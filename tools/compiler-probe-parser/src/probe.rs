@@ -215,7 +215,7 @@ fn external_call_query(source: &str, language: Language, analysis: &Analysis) ->
         .filter(|f| f.kind == "preprocessor_condition")
         .map(|f| (f.line, f.answer))
         .collect();
-    let projection = crate::syntax::project_known(source, &directives, &conditions);
+    let projection = crate::syntax::project_known(source, &directives, &conditions)?;
     let tree = parse(language, &projection.source)?;
     let source = &projection.source;
     if tree.root_node().has_error() {
@@ -342,17 +342,17 @@ pub fn analyze_invocation(
     } else {
         None
     };
-    if let Some(answer) = header_report.as_ref().and_then(|report| report.decision) {
-        if !matches!(mode, Mode::Link | Mode::Run) || !answer {
-            decision = Some(ProbeDecision {
-                kind: if mode == Mode::Preprocess {
-                    "preprocessor_output"
-                } else {
-                    "header_semantics"
-                },
-                answer,
-            });
-        }
+    if let Some(answer) = header_report.as_ref().and_then(|report| report.decision)
+        && (!matches!(mode, Mode::Link | Mode::Run) || !answer)
+    {
+        decision = Some(ProbeDecision {
+            kind: if mode == Mode::Preprocess {
+                "preprocessor_output"
+            } else {
+                "header_semantics"
+            },
+            answer,
+        });
     }
     InvocationAnalysis {
         analysis,

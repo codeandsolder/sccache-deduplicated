@@ -1,6 +1,10 @@
 //! Typed scalar expressions and structured control flow. Locals occupy
 //! nonescaping frame slots; their initialization is tracked across branches.
-use super::*;
+use super::{
+    Argument, BTreeMap, Binary, CType, Call, Declaration, Function, Integer, Language, Local,
+    Lower, Node, ScalarExpr, ScalarKind, Statement, TypeLayout, children, decl_name, parse, plain,
+    storage, syntax, text,
+};
 
 const MAX_LOCALS: usize = 128;
 const MAX_DEPTH: usize = 64;
@@ -46,6 +50,12 @@ struct FrameRequirements {
     /// An automatic aggregate or array whose storage was elided by the
     /// small probe backend. GCC may still instrument it in this context.
     opaque_locals: bool,
+}
+
+#[derive(Clone, Copy)]
+struct FunctionBody<'a> {
+    source: &'a str,
+    result: &'a CType,
 }
 
 fn integer_name(layout: TypeLayout) -> Option<CType> {
@@ -117,7 +127,7 @@ const fn bits_mask(size: u32) -> u64 {
     u64::MAX >> (64 - size * 8)
 }
 
-fn constant_convert(bits: u64, from: Integer, to: Integer) -> u64 {
+const fn constant_convert(bits: u64, from: Integer, to: Integer) -> u64 {
     let bits = bits & bits_mask(from.size);
     let extended = if from.signed && bits & (1u64 << (from.size * 8 - 1)) != 0 {
         bits | !bits_mask(from.size)
@@ -135,7 +145,7 @@ impl Lower<'_> {
         }
     }
 
-    fn from_constant(&self, value: crate::Value) -> Option<Typed> {
+    fn from_constant(value: crate::Value) -> Option<Typed> {
         let layout = value.layout();
         let ty = integer_name(layout)?;
         let repr = Integer::layout(layout)?;
@@ -146,7 +156,7 @@ impl Lower<'_> {
         ))
     }
 
-    fn int_constant(&self, n: u64) -> Typed {
+    fn int_constant(n: u64) -> Typed {
         Typed::new(
             CType::Named("int".into()),
             Integer {
@@ -219,15 +229,15 @@ impl Lower<'_> {
 
     fn truth(&self, value: Typed) -> Option<Typed> {
         if let ScalarKind::Constant(bits) = value.expr.kind {
-            return Some(self.int_constant(u64::from(bits != 0)));
+            return Some(Self::int_constant(u64::from(bits != 0)));
         }
         let zero = Typed::new(value.ty.clone(), value.expr.repr, ScalarKind::Constant(0));
         // Compare narrow integers after ordinary integral promotion.
         let (value, zero) = self.common(value, zero, true)?;
-        Some(self.binary_value(Binary::Ne, value, zero))
+        Some(Self::binary_value(Binary::Ne, value, zero))
     }
 
-    fn binary_value(&self, op: Binary, left: Typed, right: Typed) -> Typed {
+    fn binary_value(op: Binary, left: Typed, right: Typed) -> Typed {
         let (ty, repr) = if op.comparison() {
             (
                 CType::Named("int".into()),
@@ -250,7 +260,7 @@ impl Lower<'_> {
         )
     }
 
-    fn select_value(&self, condition: Typed, yes: Typed, no: Typed) -> Typed {
+    fn select_value(condition: Typed, yes: Typed, no: Typed) -> Typed {
         if let ScalarKind::Constant(bits) = condition.expr.kind {
             return if bits != 0 { yes } else { no };
         }
@@ -355,6 +365,47 @@ impl Lower<'_> {
         self.scalar_inner(node, source, locals, depth)
     }
 
+    fn scalar_binary(
+        &mut self,
+        node: Node<'_>,
+        source: &str,
+        locals: &Locals,
+        next: usize,
+    ) -> Option<Typed> {
+        let op = text(node.child_by_field_name("operator")?, source);
+        let a = self.scalar(node.child_by_field_name("left")?, source, locals, next)?;
+        let b = self.scalar(node.child_by_field_name("right")?, source, locals, next)?;
+        if matches!(op, "&&" | "||") {
+            let a = self.truth(a)?;
+            let b = self.truth(b)?;
+            return Some(if op == "&&" {
+                Self::select_value(a, b, Self::int_constant(0))
+            } else {
+                Self::select_value(a, Self::int_constant(1), b)
+            });
+        }
+        let op = match op {
+            "+" => Binary::Add,
+            "-" => Binary::Sub,
+            "*" => Binary::Mul,
+            "&" => Binary::And,
+            "|" => Binary::Or,
+            "^" => Binary::Xor,
+            "==" => Binary::Eq,
+            "!=" => Binary::Ne,
+            "<" => Binary::Lt,
+            "<=" => Binary::Le,
+            ">" => Binary::Gt,
+            ">=" => Binary::Ge,
+            _ => return self.fold(node, source, locals),
+        };
+        let (a, b) = self.common(a, b, matches!(op, Binary::Eq | Binary::Ne))?;
+        if let Some(value) = self.fold(node, source, locals) {
+            return Some(value);
+        }
+        Some(Self::binary_value(op, a, b))
+    }
+
     fn scalar_inner(
         &mut self,
         node: Node<'_>,
@@ -386,7 +437,7 @@ impl Lower<'_> {
                     return None;
                 }
                 if let Some(value) = self.constant(node, source) {
-                    return self.from_constant(value);
+                    return Self::from_constant(value);
                 }
                 let (ty, addr) = self.symbol_address(name)?;
                 self.read_address(ty, addr)
@@ -434,47 +485,14 @@ impl Lower<'_> {
                         self.scalar(node.child_by_field_name("argument")?, source, locals, next)?;
                     let v = self.truth(v)?;
                     if let ScalarKind::Constant(bits) = v.expr.kind {
-                        return Some(self.int_constant(u64::from(bits == 0)));
+                        return Some(Self::int_constant(u64::from(bits == 0)));
                     }
-                    return Some(self.binary_value(Binary::Eq, v, self.int_constant(0)));
+                    return Some(Self::binary_value(Binary::Eq, v, Self::int_constant(0)));
                 }
                 // Fold pure constants with the existing integer evaluator.
                 self.fold(node, source, locals)
             }
-            "binary_expression" => {
-                let op = text(node.child_by_field_name("operator")?, source);
-                let a = self.scalar(node.child_by_field_name("left")?, source, locals, next)?;
-                let b = self.scalar(node.child_by_field_name("right")?, source, locals, next)?;
-                if matches!(op, "&&" | "||") {
-                    let a = self.truth(a)?;
-                    let b = self.truth(b)?;
-                    return Some(if op == "&&" {
-                        self.select_value(a, b, self.int_constant(0))
-                    } else {
-                        self.select_value(a, self.int_constant(1), b)
-                    });
-                }
-                let op = match op {
-                    "+" => Binary::Add,
-                    "-" => Binary::Sub,
-                    "*" => Binary::Mul,
-                    "&" => Binary::And,
-                    "|" => Binary::Or,
-                    "^" => Binary::Xor,
-                    "==" => Binary::Eq,
-                    "!=" => Binary::Ne,
-                    "<" => Binary::Lt,
-                    "<=" => Binary::Le,
-                    ">" => Binary::Gt,
-                    ">=" => Binary::Ge,
-                    _ => return self.fold(node, source, locals),
-                };
-                let (a, b) = self.common(a, b, matches!(op, Binary::Eq | Binary::Ne))?;
-                if let Some(value) = self.fold(node, source, locals) {
-                    return Some(value);
-                }
-                Some(self.binary_value(op, a, b))
-            }
+            "binary_expression" => self.scalar_binary(node, source, locals, next),
             "conditional_expression" => {
                 let condition =
                     self.scalar(node.child_by_field_name("condition")?, source, locals, next)?;
@@ -494,7 +512,7 @@ impl Lower<'_> {
                 if let Some(value) = self.fold(node, source, locals) {
                     return Some(value);
                 }
-                Some(self.select_value(condition, yes, no))
+                Some(Self::select_value(condition, yes, no))
             }
             "call_expression" => {
                 let (call, ty) = self.call(node, source, locals, next)?;
@@ -517,7 +535,7 @@ impl Lower<'_> {
             }
             pending.extend(children(n));
         }
-        self.from_constant(self.constant(node, source)?)
+        Self::from_constant(self.constant(node, source)?)
     }
 
     fn call(
@@ -730,16 +748,47 @@ impl Lower<'_> {
         Some(())
     }
 
-    fn statement(
+    fn expression_statement(
         &mut self,
         node: Node<'_>,
         source: &str,
         locals: &mut Locals,
+        out: &mut Vec<Statement>,
+    ) -> Option<bool> {
+        let Some(expr) = node.named_child(0) else {
+            return Some(false);
+        };
+        if expr.kind() == "call_expression" {
+            let (call, _) = self.call(expr, source, locals, 0)?;
+            out.push(Statement::Call(call));
+        } else if expr.kind() == "assignment_expression"
+            && text(expr.child_by_field_name("operator")?, source) == "="
+            && expr.child_by_field_name("left")?.kind() == "identifier"
+        {
+            let name = text(expr.child_by_field_name("left")?, source);
+            let slot = locals.slots.get(name)?.clone();
+            let value = self.scalar(expr.child_by_field_name("right")?, source, locals, 0)?;
+            out.push(Statement::Store(
+                slot.index,
+                self.convert(value, slot.ty, false)?.expr,
+            ));
+            locals.slots.get_mut(name)?.initialized = true;
+        } else {
+            self.discard(expr, source, &locals.names)?;
+        }
+        Some(false)
+    }
+
+    fn statement(
+        &mut self,
+        node: Node<'_>,
+        context: FunctionBody<'_>,
+        locals: &mut Locals,
         frame: &mut FrameRequirements,
-        result: &CType,
         out: &mut Vec<Statement>,
         depth: usize,
     ) -> Option<bool> {
+        let FunctionBody { source, result } = context;
         if depth >= MAX_DEPTH {
             return None;
         }
@@ -752,31 +801,7 @@ impl Lower<'_> {
                 self.local_declaration(node, source, locals, frame, out)?;
                 Some(false)
             }
-            "expression_statement" => {
-                let Some(expr) = node.named_child(0) else {
-                    return Some(false);
-                };
-                if expr.kind() == "call_expression" {
-                    let (call, _) = self.call(expr, source, locals, 0)?;
-                    out.push(Statement::Call(call));
-                } else if expr.kind() == "assignment_expression"
-                    && text(expr.child_by_field_name("operator")?, source) == "="
-                    && expr.child_by_field_name("left")?.kind() == "identifier"
-                {
-                    let name = text(expr.child_by_field_name("left")?, source);
-                    let slot = locals.slots.get(name)?.clone();
-                    let value =
-                        self.scalar(expr.child_by_field_name("right")?, source, locals, 0)?;
-                    out.push(Statement::Store(
-                        slot.index,
-                        self.convert(value, slot.ty, false)?.expr,
-                    ));
-                    locals.slots.get_mut(name)?.initialized = true;
-                } else {
-                    self.discard(expr, source, &locals.names)?;
-                }
-                Some(false)
-            }
+            "expression_statement" => self.expression_statement(node, source, locals, out),
             "compound_statement" => {
                 let mut scoped = locals.clone();
                 let mut terminated = false;
@@ -785,7 +810,7 @@ impl Lower<'_> {
                         return None;
                     }
                     terminated =
-                        self.statement(child, source, &mut scoped, frame, result, out, depth + 1)?;
+                        self.statement(child, context, &mut scoped, frame, out, depth + 1)?;
                 }
                 for (name, slot) in &mut locals.slots {
                     slot.initialized = scoped.slots.get(name)?.initialized;
@@ -801,10 +826,9 @@ impl Lower<'_> {
                 let mut nscope = locals.clone();
                 let y = self.statement(
                     node.child_by_field_name("consequence")?,
-                    source,
+                    context,
                     &mut yscope,
                     frame,
-                    result,
                     &mut yes,
                     depth + 1,
                 )?;
@@ -814,7 +838,7 @@ impl Lower<'_> {
                     } else {
                         alt
                     };
-                    self.statement(alt, source, &mut nscope, frame, result, &mut no, depth + 1)?
+                    self.statement(alt, context, &mut nscope, frame, &mut no, depth + 1)?
                 } else {
                     false
                 };
@@ -895,16 +919,28 @@ impl Lower<'_> {
         if result != CType::Named("void".into()) {
             self.scalar_repr(&result)?;
         }
-        self.register(name.clone(), signature, local, true, true, None, None)?;
+        self.register(
+            name.clone(),
+            Declaration {
+                ty: signature,
+                local,
+                function: true,
+                defined: true,
+                data: None,
+                layout: None,
+            },
+        )?;
         let mut body = Vec::new();
         let mut locals = Locals::default();
         let mut frame = FrameRequirements::default();
         let terminated = self.statement(
             node.child_by_field_name("body")?,
-            source,
+            FunctionBody {
+                source,
+                result: &result,
+            },
             &mut locals,
             &mut frame,
-            &result,
             &mut body,
             0,
         )?;
@@ -912,7 +948,7 @@ impl Lower<'_> {
             if result == CType::Named("void".into()) {
                 body.push(Statement::Return(None));
             } else if name == "main" && result == CType::Named("int".into()) && self.c99_hosted {
-                body.push(Statement::Return(Some(self.int_constant(0).expr)));
+                body.push(Statement::Return(Some(Self::int_constant(0).expr)));
             } else {
                 return None;
             }

@@ -220,7 +220,7 @@ pub(crate) fn synthesize_observed(
     config: ObjectConfig,
     functions: FunctionPolicy,
     namespace: &dyn crate::namespace::Namespace,
-    source_path: Option<std::path::PathBuf>,
+    source_path: Option<&std::path::Path>,
 ) -> Option<(Artifact, crate::namespace::Witness)> {
     if !abi_supported(profile, config.target) {
         return None;
@@ -427,7 +427,11 @@ impl Backend {
         // whenever an unwind contract is present. One shared epilogue keeps
         // its frame state valid even across branches with early returns.
         let frame = self.config.unwind || f.slots != 0 || f.body.iter().any(Statement::has_call);
-        let prologue = frame.then(|| code.enter(f.slots));
+        let prologue = if frame {
+            Some(code.enter(f.slots)?)
+        } else {
+            None
+        };
         self.statements(&mut code, &f.body)?;
         for jump in std::mem::take(&mut code.returns) {
             code.patch(jump)?;
@@ -454,10 +458,12 @@ impl Backend {
                 established: prologue?[1],
                 restored,
             };
-            let table = self
-                .unwind
-                .get_or_insert_with(|| unwind::Table::new(&mut self.obj, self.config.target));
-            table.function(&mut self.obj, self.text, offset, size, frame)?;
+            if self.unwind.is_none() {
+                self.unwind = Some(unwind::Table::new(&mut self.obj, self.config.target)?);
+            }
+            self.unwind
+                .as_mut()?
+                .function(&mut self.obj, self.text, offset, size, frame)?;
         }
         Some(())
     }
@@ -468,7 +474,7 @@ impl Backend {
                 Statement::Call(call) => self.call(code, call)?,
                 Statement::Store(slot, value) => {
                     self.scalar(code, value)?;
-                    code.store_local(*slot);
+                    code.store_local(*slot)?;
                 }
                 Statement::Return(value) => {
                     if let Some(value) = value {
@@ -516,7 +522,7 @@ impl Backend {
                 self.scalar(code, address)?;
                 code.load(value.repr.size);
             }
-            ScalarKind::Local(slot) => code.load_local(*slot),
+            ScalarKind::Local(slot) => code.load_local(*slot)?,
             ScalarKind::Convert(from) => {
                 self.scalar(code, from)?;
                 code.convert_return(from.repr, value.repr);
@@ -555,7 +561,7 @@ impl Backend {
             let register = if dynamic {
                 0
             } else {
-                code.argument_register(i)
+                code.argument_register(i)?
             };
             match arg {
                 Argument::Integer(value) => code.immediate(register, *value),
@@ -571,7 +577,7 @@ impl Backend {
         }
         if dynamic {
             for i in (0..call.args.len()).rev() {
-                let reg = code.argument_register(i);
+                let reg = code.argument_register(i)?;
                 code.pop_to(reg);
             }
         }
@@ -617,10 +623,10 @@ impl Code {
             flags: RelocationFlags::Elf { r_type },
         });
     }
-    const fn argument_register(&self, n: usize) -> u8 {
+    fn argument_register(&self, n: usize) -> Option<u8> {
         match self.config.target {
-            Target::X86_64 => [7, 6, 2, 1, 8, 9][n],
-            Target::Aarch64 => n as u8,
+            Target::X86_64 => [7, 6, 2, 1, 8, 9].get(n).copied(),
+            Target::Aarch64 => [0, 1, 2, 3, 4, 5, 6, 7].get(n).copied(),
         }
     }
     fn adjust_stack(&mut self, bytes: u32, subtract: bool) {
@@ -639,7 +645,7 @@ impl Code {
             }
         }
     }
-    fn enter(&mut self, slots: usize) -> [usize; 2] {
+    fn enter(&mut self, slots: usize) -> Option<[usize; 2]> {
         match self.config.target {
             Target::X86_64 => self.bytes.push(0x55),  // push rbp
             Target::Aarch64 => self.a64(0xa9bf_7bfd), // stp x29, x30, [sp, #-16]!
@@ -650,9 +656,9 @@ impl Code {
             Target::Aarch64 => self.a64(0x9100_03fd),                            // mov x29,sp
         }
         let established = self.bytes.len();
-        self.frame_bytes = ((slots as u32 * 8) + 15) & !15;
+        self.frame_bytes = u32::try_from(slots).ok()?.checked_mul(8)?.checked_add(15)? & !15;
         self.adjust_stack(self.frame_bytes, true);
-        [saved, established]
+        Some([saved, established])
     }
     fn leave(&mut self, frame: bool) -> usize {
         self.adjust_stack(self.frame_bytes, false);
@@ -697,11 +703,19 @@ impl Code {
         self.adjust_stack(16, false);
         self.temporary_bytes -= 16;
     }
-    fn store_local(&mut self, slot: usize) {
-        self.stack_access(0, self.temporary_bytes + slot as u32 * 8, true);
+    fn store_local(&mut self, slot: usize) -> Option<()> {
+        let offset = self
+            .temporary_bytes
+            .checked_add(u32::try_from(slot).ok()?.checked_mul(8)?)?;
+        self.stack_access(0, offset, true);
+        Some(())
     }
-    fn load_local(&mut self, slot: usize) {
-        self.stack_access(0, self.temporary_bytes + slot as u32 * 8, false);
+    fn load_local(&mut self, slot: usize) -> Option<()> {
+        let offset = self
+            .temporary_bytes
+            .checked_add(u32::try_from(slot).ok()?.checked_mul(8)?)?;
+        self.stack_access(0, offset, false);
+        Some(())
     }
     fn got_address(&mut self, symbol: SymbolId) {
         match self.config.target {
@@ -858,14 +872,18 @@ impl Code {
         }
     }
     fn patch(&mut self, at: usize) -> Option<()> {
-        let delta = self.bytes.len() as i64 - at as i64;
+        let delta = i64::try_from(self.bytes.len())
+            .ok()?
+            .checked_sub(i64::try_from(at).ok()?)?;
         let value = match self.config.target {
-            Target::X86_64 => i32::try_from(delta - 4).ok()? as u32,
+            Target::X86_64 => u32::from_ne_bytes(i32::try_from(delta - 4).ok()?.to_ne_bytes()),
             Target::Aarch64 => {
                 if delta % 4 != 0 || !(-(1 << 27)..(1 << 27)).contains(&delta) {
                     return None;
                 }
-                0x1400_0000 | ((delta / 4) as u32 & 0x03ff_ffff)
+                0x1400_0000
+                    | (u32::from_ne_bytes(i32::try_from(delta / 4).ok()?.to_ne_bytes())
+                        & 0x03ff_ffff)
             }
         };
         self.bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
@@ -874,12 +892,12 @@ impl Code {
     fn immediate(&mut self, reg: u8, value: u64) {
         match self.config.target {
             Target::X86_64 => {
-                if u32::try_from(value).is_ok() {
+                if let Ok(value) = u32::try_from(value) {
                     if reg >= 8 {
                         self.bytes.push(0x41);
                     }
                     self.bytes.push(0xb8 | (reg & 7));
-                    self.bytes.extend_from_slice(&(value as u32).to_le_bytes());
+                    self.bytes.extend_from_slice(&value.to_le_bytes());
                 } else {
                     self.bytes
                         .extend_from_slice(&[0x48 | u8::from(reg >= 8), 0xb8 | (reg & 7)]);
@@ -888,11 +906,13 @@ impl Code {
             }
             Target::Aarch64 => {
                 let reg = u32::from(reg);
-                self.a64(0xd280_0000 | ((value as u32 & 0xffff) << 5) | reg);
-                for i in 1..4 {
-                    let word = ((value >> (i * 16)) & 0xffff) as u32;
-                    if word != 0 {
-                        self.a64(0xf280_0000 | ((i as u32) << 21) | (word << 5) | reg);
+                for (shift, word) in (0_u32..4).zip(value.to_le_bytes().as_chunks::<2>().0) {
+                    let word = u32::from(u16::from_le_bytes(*word));
+                    if shift == 0 {
+                        self.a64(0xd280_0000 | (word << 5) | reg);
+                    } else if word != 0 {
+                        // Four halfwords, each encoded in two bits.
+                        self.a64(0xf280_0000 | (shift << 21) | (word << 5) | reg);
                     }
                 }
             }
