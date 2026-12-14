@@ -15580,11 +15580,7 @@ fn compile_clippy_workspace_lease(
     ))
 }
 
-fn prepare_clippy_workspace(
-    fixture: &DirectCompilerFixture<'_>,
-    workspace: &Path,
-    external: &Path,
-) -> Result<()> {
+fn prepare_clippy_workspace(workspace: &Path, external: &Path) -> Result<()> {
     for directory in [workspace, external] {
         fs::create_dir_all(directory.join("src"))?;
     }
@@ -15639,7 +15635,7 @@ fn native_clippy_workspace_lease_relocation_contract(
     ] {
         fs::copy(first.join(name), second.join(name))?;
     }
-    prepare_clippy_workspace(fixture, &workspace, &external)?;
+    prepare_clippy_workspace(&workspace, &external)?;
     let ((first_key, source), metadata, diagnostic) =
         compile_clippy_workspace_lease(fixture, &workspace, &first)?;
     assert_eq!(source, "worker");
