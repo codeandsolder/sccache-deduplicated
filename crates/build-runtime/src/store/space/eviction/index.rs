@@ -1,0 +1,812 @@
+//! Derived ownership groups and ordered reclamation candidates. The durable
+//! blob/owner/allocation indexes remain authoritative. Ordinary maintenance
+//! touches only changed content, affected roots and their incident groups.
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    ops::Bound::{Excluded, Unbounded},
+    sync::Arc,
+};
+
+use anyhow::{Context, Result, ensure};
+use redb::{ReadTransaction, ReadableMultimapTable, ReadableTable};
+
+use super::{EvictionPlan, ReclamationChanges, ReclamationDemand, ReclamationPlan};
+use crate::{
+    BlobRef, ContentId, ResultId, TreeId,
+    store::{
+        BLOB_ROOTS, BLOBS, DEMAND_GENERATION_KEY, NativeStore, PACKAGES, RESULT_ACTIONS, RESULTS,
+        STORE_EPOCH, TREE_PACKAGES, TREES, encoding,
+        packages::PackageRecord,
+        space::{DemandKind, EvictionTarget, UsageRecord, UsageRoot, retention_value},
+    },
+};
+
+type GroupId = usize;
+type Owners = Arc<[EvictionTarget]>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RootKind {
+    Ordinary,
+    Advisory,
+    Singleton,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Score {
+    non_advisory: bool,
+    utility_per_byte: u128,
+    potential: Reverse<u64>,
+    last_used: u64,
+}
+
+fn score(non_advisory: bool, utility: u128, allocated: u64, last_used: u64) -> Score {
+    Score {
+        non_advisory,
+        utility_per_byte: utility.saturating_mul(1 << 20) / u128::from(allocated.max(1)),
+        potential: Reverse(allocated),
+        last_used,
+    }
+}
+
+struct RootState {
+    groups: BTreeSet<GroupId>,
+    singleton: bool,
+    kind: RootKind,
+    usage: Option<UsageRecord>,
+    pinned: bool,
+    utility: u128,
+    last_used: u64,
+    partial: Option<Score>,
+}
+
+#[derive(Clone, Copy)]
+struct BlobState {
+    group: GroupId,
+    size: u64,
+    allocated: u64,
+    demand: [Option<UsageRecord>; 2],
+    pinned: bool,
+    value: u128,
+}
+
+impl BlobState {
+    fn observation(self, generation: Option<u64>) -> ReclamationDemand {
+        let mut demand = ReclamationDemand::default();
+        demand.record(self.allocated, &self.demand, generation);
+        demand
+    }
+}
+
+#[derive(Default)]
+struct GroupStats {
+    count: usize,
+    logical: u64,
+    allocated: u64,
+    unpinned: u64,
+    demand: ReclamationDemand,
+    demand_value: u128,
+}
+
+impl GroupStats {
+    fn add(&mut self, blob: BlobState, generation: Option<u64>) {
+        self.count += 1;
+        self.logical += blob.size;
+        self.allocated += blob.allocated;
+        if !blob.pinned {
+            self.unpinned += blob.allocated;
+            self.demand.merge(blob.observation(generation));
+            self.demand_value += blob.value;
+        }
+    }
+
+    fn remove(&mut self, blob: BlobState, generation: Option<u64>) {
+        self.count -= 1;
+        self.logical -= blob.size;
+        self.allocated -= blob.allocated;
+        if !blob.pinned {
+            self.unpinned -= blob.allocated;
+            self.demand.subtract(blob.observation(generation));
+            self.demand_value -= blob.value;
+        }
+    }
+}
+
+struct Group {
+    owners: Owners,
+    stats: GroupStats,
+    blocked: bool,
+    // These are the last aggregate/rank entries installed for this group.
+    reported_pinned: u64,
+    reported_eligible: u64,
+    rank: Option<Score>,
+}
+
+impl Group {
+    fn eligible(&self) -> u64 {
+        if self.blocked { 0 } else { self.stats.unpinned }
+    }
+}
+
+pub(super) struct Graph {
+    generation: Option<u64>,
+    anchor: u64,
+    blobs: HashMap<ContentId, BlobState>,
+    roots: HashMap<EvictionTarget, RootState>,
+    groups: HashMap<GroupId, Group>,
+    owner_groups: HashMap<Owners, GroupId>,
+    next_group: GroupId,
+    dirty_groups: HashSet<GroupId>,
+    dirty_roots: HashSet<EvictionTarget>,
+    // Size buckets let a small eviction batch skip all oversized groups,
+    // even if those groups would otherwise dominate the priority queue.
+    ranked: BTreeMap<usize, BTreeSet<(Score, GroupId)>>,
+    partial: BTreeSet<(Score, EvictionTarget)>,
+    by_size: BTreeMap<usize, u64>,
+    pinned_allocated: u64,
+}
+
+fn kind(read: &ReadTransaction, root: EvictionTarget, singleton: bool) -> Result<RootKind> {
+    let EvictionTarget::Tree(id) = root else {
+        return Ok(RootKind::Ordinary);
+    };
+    #[cfg(target_os = "linux")]
+    if !read
+        .open_multimap_table(crate::store::incremental::TREE_FAMILIES)?
+        .get(&id.0)?
+        .is_empty()
+    {
+        return Ok(RootKind::Advisory);
+    }
+    if singleton
+        && read
+            .open_multimap_table(TREE_PACKAGES)?
+            .get(&id.0)?
+            .is_empty()
+    {
+        return Ok(RootKind::Singleton);
+    }
+    Ok(RootKind::Ordinary)
+}
+
+// Every physical owner resolves to one eviction root. Package originals and
+// their expanded tree must retire together. Cache this resolution only within
+// the read transaction; an index update cannot leave stale package mappings.
+struct OwnerReader {
+    results: redb::ReadOnlyTable<&'static [u8; 32], &'static [u8]>,
+    trees: redb::ReadOnlyTable<&'static [u8; 32], &'static [u8]>,
+    packages: redb::ReadOnlyTable<&'static [u8; 32], &'static [u8]>,
+    aliases: redb::ReadOnlyMultimapTable<&'static [u8; 32], &'static [u8; 32]>,
+    cache: HashMap<[u8; 32], EvictionTarget>,
+}
+
+impl OwnerReader {
+    fn new(read: &ReadTransaction) -> Result<Self> {
+        Ok(Self {
+            results: read.open_table(RESULTS)?,
+            trees: read.open_table(TREES)?,
+            packages: read.open_table(PACKAGES)?,
+            aliases: read.open_multimap_table(RESULT_ACTIONS)?,
+            cache: HashMap::new(),
+        })
+    }
+
+    fn resolve(&mut self, id: [u8; 32]) -> Result<EvictionTarget> {
+        if let Some(&root) = self.cache.get(&id) {
+            return Ok(root);
+        }
+        let root = if self.results.get(&id)?.is_some() {
+            ensure!(
+                !self.aliases.get(&id)?.is_empty(),
+                "missing native result alias"
+            );
+            EvictionTarget::Result(ResultId(id))
+        } else if self.trees.get(&id)?.is_some() {
+            EvictionTarget::Tree(TreeId(id))
+        } else {
+            let record = self
+                .packages
+                .get(&id)?
+                .context("unknown eviction blob owner")?;
+            let record: PackageRecord = encoding().decode(record.value())?;
+            EvictionTarget::Tree(record.tree)
+        };
+        self.cache.insert(id, root);
+        Ok(root)
+    }
+
+    fn owners(
+        &mut self,
+        entries: redb::MultimapValue<'_, &[u8; 32]>,
+    ) -> Result<Vec<EvictionTarget>> {
+        let mut roots = entries
+            .map(|entry| self.resolve(*entry?.value()))
+            .collect::<Result<Vec<_>>>()?;
+        roots.sort_unstable();
+        roots.dedup();
+        ensure!(
+            !roots.is_empty(),
+            "indexed eviction blob has no reverse reference"
+        );
+        Ok(roots)
+    }
+}
+
+type IndexedEntry<'a, V> = redb::Result<(redb::AccessGuard<'a, &'static [u8; 32]>, V)>;
+
+fn next_at<'a, V>(
+    entries: &mut impl Iterator<Item = IndexedEntry<'a, V>>,
+    id: &[u8; 32],
+) -> Result<V> {
+    for entry in entries {
+        let (key, value) = entry?;
+        match key.value().cmp(id) {
+            std::cmp::Ordering::Less => (),
+            std::cmp::Ordering::Equal => return Ok(value),
+            std::cmp::Ordering::Greater => break,
+        }
+    }
+    anyhow::bail!("missing live eviction index entry")
+}
+
+impl Graph {
+    fn new(read: &ReadTransaction, anchor: u64) -> Result<Self> {
+        Ok(Self {
+            generation: read
+                .open_table(STORE_EPOCH)?
+                .get(DEMAND_GENERATION_KEY)?
+                .map(|value| value.value()),
+            anchor,
+            blobs: HashMap::new(),
+            roots: HashMap::new(),
+            groups: HashMap::new(),
+            owner_groups: HashMap::new(),
+            next_group: 0,
+            dirty_groups: HashSet::new(),
+            dirty_roots: HashSet::new(),
+            ranked: BTreeMap::new(),
+            partial: BTreeSet::new(),
+            by_size: BTreeMap::new(),
+            pinned_allocated: 0,
+        })
+    }
+
+    pub(super) fn load(read: &ReadTransaction, anchor: u64) -> Result<Self> {
+        let mut graph = Self::new(read, anchor)?;
+        let blobs = read.open_table(BLOBS)?;
+        let owners = read.open_multimap_table(BLOB_ROOTS)?;
+        let allocation = crate::store::allocation::allocated(read)?;
+        let mut allocations = allocation.iter()?;
+        let mut references = owners.iter()?;
+        let mut resolver = OwnerReader::new(read)?;
+        let mut touched = ReclamationChanges::default();
+        for entry in blobs.iter()? {
+            let (id, size) = entry?;
+            let id = ContentId(*id.value());
+            let size = size.value();
+            let allocated = next_at(&mut allocations, &id.0)?.value();
+            let roots = resolver.owners(next_at(&mut references, &id.0)?)?;
+            graph.insert_blob(read, id, size, allocated, roots, &mut touched)?;
+        }
+        Ok(graph)
+    }
+
+    pub(super) fn sync(
+        &mut self,
+        read: &ReadTransaction,
+        mut changes: ReclamationChanges,
+    ) -> Result<ReclamationChanges> {
+        let blobs = read.open_table(BLOBS)?;
+        let owners = read.open_multimap_table(BLOB_ROOTS)?;
+        let allocation = crate::store::allocation::allocated(read)?;
+        let mut resolver = OwnerReader::new(read)?;
+        let mut touched = ReclamationChanges::default();
+        for id in changes.blobs.drain() {
+            if let Some(size) = blobs.get(&id.0)? {
+                let roots = resolver.owners(owners.get(&id.0)?)?;
+                let allocated = allocation
+                    .get(&id.0)?
+                    .context("missing indexed allocation")?
+                    .value();
+                self.insert_blob(read, id, size.value(), allocated, roots, &mut touched)?;
+            } else {
+                self.remove_blob(id);
+            }
+            touched.blob(id);
+        }
+        for root in changes.roots {
+            if let Some(state) = self.roots.get_mut(&root) {
+                state.kind = kind(read, root, state.singleton)?;
+                self.dirty_roots.insert(root);
+            }
+            touched.root(root);
+        }
+        Ok(touched)
+    }
+
+    fn insert_blob(
+        &mut self,
+        read: &ReadTransaction,
+        id: ContentId,
+        size: u64,
+        allocated: u64,
+        roots: Vec<EvictionTarget>,
+        touched: &mut ReclamationChanges,
+    ) -> Result<()> {
+        if let Some(old) = self.blobs.get_mut(&id)
+            && self.groups[&old.group].owners.as_ref() == roots.as_slice()
+        {
+            if old.allocated != allocated || old.size != size {
+                let group = self.groups.get_mut(&old.group).expect("known group");
+                group.stats.remove(*old, self.generation);
+                old.size = size;
+                old.allocated = allocated;
+                old.value = demand_value(old.demand, size, self.anchor);
+                group.stats.add(*old, self.generation);
+                self.dirty_groups.insert(old.group);
+            }
+            return Ok(());
+        }
+        self.remove_blob(id);
+        let group = if let Some(&group) = self.owner_groups.get(roots.as_slice()) {
+            group
+        } else {
+            let group = self.next_group;
+            self.next_group = self
+                .next_group
+                .checked_add(1)
+                .context("eviction group identity overflow")?;
+            let owners: Owners = roots.into();
+            for &root in owners.iter() {
+                if let std::collections::hash_map::Entry::Vacant(entry) = self.roots.entry(root) {
+                    // Tree identity is immutable. Derive singleton classification
+                    // once per root, not once per blob on every pressure pass.
+                    let singleton = match root {
+                        EvictionTarget::Tree(tree) => {
+                            NativeStore::blob_retention_manifest(BlobRef { id, size })?.id()?
+                                == tree
+                        }
+                        EvictionTarget::Result(_) => false,
+                    };
+                    entry.insert(RootState {
+                        groups: BTreeSet::new(),
+                        singleton,
+                        kind: kind(read, root, singleton)?,
+                        usage: None,
+                        pinned: false,
+                        utility: 0,
+                        last_used: 0,
+                        partial: None,
+                    });
+                    touched.root(root);
+                }
+                self.roots
+                    .get_mut(&root)
+                    .expect("inserted root")
+                    .groups
+                    .insert(group);
+            }
+            self.owner_groups.insert(Arc::clone(&owners), group);
+            self.groups.insert(
+                group,
+                Group {
+                    owners,
+                    stats: GroupStats::default(),
+                    blocked: false,
+                    reported_pinned: 0,
+                    reported_eligible: 0,
+                    rank: None,
+                },
+            );
+            group
+        };
+        let blob = BlobState {
+            group,
+            size,
+            allocated,
+            demand: [None; 2],
+            pinned: false,
+            value: 0,
+        };
+        self.groups
+            .get_mut(&group)
+            .expect("known group")
+            .stats
+            .add(blob, self.generation);
+        self.blobs.insert(id, blob);
+        self.dirty_groups.insert(group);
+        Ok(())
+    }
+
+    fn remove_blob(&mut self, id: ContentId) {
+        let Some(blob) = self.blobs.remove(&id) else {
+            return;
+        };
+        let group = self.groups.get_mut(&blob.group).expect("known group");
+        group.stats.remove(blob, self.generation);
+        if group.stats.count != 0 {
+            self.dirty_groups.insert(blob.group);
+            return;
+        }
+        let group = self.groups.remove(&blob.group).expect("known group");
+        self.owner_groups.remove(&group.owners);
+        self.remove_rank(blob.group, &group);
+        self.update_report(
+            group.owners.len(),
+            group.reported_pinned,
+            group.reported_eligible,
+            0,
+            0,
+        );
+        self.dirty_groups.remove(&blob.group);
+        for &root in group.owners.iter() {
+            let state = self.roots.get_mut(&root).expect("known root");
+            state.groups.remove(&blob.group);
+            if state.groups.is_empty() {
+                if let Some(rank) = state.partial {
+                    self.partial.remove(&(rank, root));
+                }
+                self.roots.remove(&root);
+                self.dirty_roots.remove(&root);
+            } else {
+                self.dirty_roots.insert(root);
+            }
+        }
+    }
+
+    fn update_report(
+        &mut self,
+        size: usize,
+        old_pinned: u64,
+        old_eligible: u64,
+        pinned: u64,
+        eligible: u64,
+    ) {
+        self.pinned_allocated = self.pinned_allocated - old_pinned + pinned;
+        let entry = self.by_size.entry(size).or_default();
+        *entry = *entry - old_eligible + eligible;
+        if *entry == 0 {
+            self.by_size.remove(&size);
+        }
+    }
+
+    fn remove_rank(&mut self, id: GroupId, group: &Group) {
+        if let Some(rank) = group.rank {
+            let size = group.owners.len();
+            if let Some(bucket) = self.ranked.get_mut(&size) {
+                bucket.remove(&(rank, id));
+                if bucket.is_empty() {
+                    self.ranked.remove(&size);
+                }
+            }
+        }
+    }
+
+    fn observe_blob(&mut self, id: ContentId, demand: [Option<UsageRecord>; 2], pinned: bool) {
+        let Some(blob) = self.blobs.get_mut(&id) else {
+            return;
+        };
+        let value = demand_value(demand, blob.size, self.anchor);
+        if blob.demand == demand && blob.pinned == pinned && blob.value == value {
+            return;
+        }
+        let group = self.groups.get_mut(&blob.group).expect("known group");
+        group.stats.remove(*blob, self.generation);
+        blob.demand = demand;
+        blob.pinned = pinned;
+        blob.value = value;
+        group.stats.add(*blob, self.generation);
+        self.dirty_groups.insert(blob.group);
+    }
+
+    fn observe_root(&mut self, root: EvictionTarget, usage: Option<UsageRecord>, pinned: bool) {
+        let Some(state) = self.roots.get_mut(&root) else {
+            return;
+        };
+        if state.pinned != pinned {
+            state.pinned = pinned;
+            self.dirty_groups.extend(state.groups.iter().copied());
+        }
+        if state.usage != usage {
+            state.usage = usage;
+            self.dirty_roots.insert(root);
+        }
+    }
+
+    pub(super) fn observe_all(
+        &mut self,
+        usage: &BTreeMap<UsageRoot, UsageRecord>,
+        pinned_blobs: &HashSet<ContentId>,
+        pinned_roots: &HashSet<EvictionTarget>,
+    ) {
+        for id in self.blobs.keys().copied().collect::<Vec<_>>() {
+            let demand = DemandKind::ALL.map(|kind| usage.get(&UsageRoot::Blob(id, kind)).copied());
+            self.observe_blob(id, demand, pinned_blobs.contains(&id));
+        }
+        for root in self.roots.keys().copied().collect::<Vec<_>>() {
+            self.observe_root(
+                root,
+                usage.get(&root.root()).copied(),
+                pinned_roots.contains(&root),
+            );
+        }
+    }
+
+    pub(super) fn observe_live(
+        &mut self,
+        store: &NativeStore,
+        mut touched: ReclamationChanges,
+        reset: bool,
+    ) -> Result<()> {
+        let mut pins = store.inner.lock_pins()?;
+        let usage_changes = pins.reclamation_usage.replace(BTreeSet::new());
+        let pin_changes = pins.reclamation_pins.replace(ReclamationChanges::default());
+        if reset || usage_changes.is_none() || pin_changes.is_none() {
+            let usage = pins.usage.clone();
+            let pinned_blobs = pins.blobs.keys().copied().collect();
+            let pinned_roots = pins
+                .trees
+                .keys()
+                .copied()
+                .map(EvictionTarget::Tree)
+                .chain(pins.results.keys().copied().map(EvictionTarget::Result))
+                .collect();
+            drop(pins);
+            self.observe_all(&usage, &pinned_blobs, &pinned_roots);
+            return Ok(());
+        }
+        touched.merge(pin_changes.expect("present pin changes"));
+        for root in usage_changes.expect("present usage changes") {
+            match root {
+                UsageRoot::Result(id) => touched.root(EvictionTarget::Result(id)),
+                UsageRoot::Tree(id) => touched.root(EvictionTarget::Tree(id)),
+                UsageRoot::Blob(id, _) => touched.blob(id),
+            }
+        }
+        // Snapshot only changed observations under the foreground pin mutex.
+        // Ranking, graph updates and database lookups happen outside it.
+        let blobs = touched
+            .blobs
+            .into_iter()
+            .filter(|id| self.blobs.contains_key(id))
+            .map(|id| {
+                (
+                    id,
+                    pins.demand_observations(id),
+                    pins.blobs.contains_key(&id),
+                )
+            })
+            .collect::<Vec<_>>();
+        let roots = touched
+            .roots
+            .into_iter()
+            .filter(|root| self.roots.contains_key(root))
+            .map(|root| {
+                let pinned = match root {
+                    EvictionTarget::Result(id) => pins.results.contains_key(&id),
+                    EvictionTarget::Tree(id) => pins.trees.contains_key(&id),
+                };
+                (root, pins.usage.get(&root.root()).copied(), pinned)
+            })
+            .collect::<Vec<_>>();
+        drop(pins);
+        for (id, demand, pinned) in blobs {
+            self.observe_blob(id, demand, pinned);
+        }
+        for (root, usage, pinned) in roots {
+            self.observe_root(root, usage, pinned);
+        }
+        Ok(())
+    }
+
+    pub(super) fn rebase(&mut self, now: u64) {
+        // All utility terms have the same exponential time factor. Relative
+        // order does not change just because time passes. Re-anchor rarely to
+        // keep the fixed-point range useful over a long daemon lifetime.
+        if self.anchor.abs_diff(now) < 7 * 24 * 60 * 60 * 1000 {
+            return;
+        }
+        self.anchor = now;
+        for id in self.blobs.keys().copied().collect::<Vec<_>>() {
+            let blob = self.blobs[&id];
+            self.observe_blob(id, blob.demand, blob.pinned);
+        }
+        self.dirty_roots.extend(self.roots.keys().copied());
+    }
+
+    pub(super) fn refresh_ranks(&mut self) {
+        // First update physical availability for changed groups. This can
+        // alter the fractional space/demand credit of every incident root.
+        let mut rank_groups = std::mem::take(&mut self.dirty_groups);
+        for &id in &rank_groups {
+            let group = self.groups.get_mut(&id).expect("dirty group exists");
+            self.dirty_roots.extend(group.owners.iter().copied());
+            group.blocked = group.owners.iter().any(|root| self.roots[root].pinned);
+            let size = group.owners.len();
+            let eligible = group.eligible();
+            let pinned = group.stats.allocated - eligible;
+            let old_pinned = std::mem::replace(&mut group.reported_pinned, pinned);
+            let old_eligible = std::mem::replace(&mut group.reported_eligible, eligible);
+            self.update_report(size, old_pinned, old_eligible, pinned, eligible);
+        }
+        // Root utility includes the loss of collateral content, apportioned
+        // across its owners so shared content is not valued repeatedly.
+        for root in self.dirty_roots.drain() {
+            let state = self.roots.get_mut(&root).expect("dirty root exists");
+            if let Some(rank) = state.partial.take() {
+                self.partial.remove(&(rank, root));
+            }
+            let mut logical = 0_u64;
+            let mut share = 0_u128;
+            let mut demand = 0_u128;
+            let mut explicitly_observed = false;
+            for &id in &state.groups {
+                let group = &self.groups[&id];
+                logical += group.stats.logical;
+                if group.eligible() != 0 {
+                    let count = group.owners.len() as u128;
+                    share += (u128::from(group.eligible()) << 32) / count;
+                    demand += group.stats.demand_value / count;
+                    explicitly_observed |= group.stats.demand.either != 0;
+                }
+            }
+            let root_value = if state.kind == RootKind::Singleton && explicitly_observed {
+                0
+            } else {
+                retention_value(state.usage, logical, self.anchor)
+            };
+            state.utility = root_value.saturating_add(demand);
+            state.last_used = state.usage.map_or(0, |usage| usage.last_used_ms);
+            if !state.pinned && share != 0 {
+                let allocated = u64::try_from(share >> 32).unwrap_or(u64::MAX).max(1);
+                let rank = score(
+                    state.kind != RootKind::Advisory,
+                    state.utility,
+                    allocated,
+                    state.last_used,
+                );
+                state.partial = Some(rank);
+                self.partial.insert((rank, root));
+            }
+            rank_groups.extend(state.groups.iter().copied());
+        }
+        for id in rank_groups {
+            let group = self.groups.get_mut(&id).expect("rank group exists");
+            let size = group.owners.len();
+            if let Some(rank) = group.rank.take() {
+                if let Some(bucket) = self.ranked.get_mut(&size) {
+                    bucket.remove(&(rank, id));
+                    if bucket.is_empty() {
+                        self.ranked.remove(&size);
+                    }
+                }
+            }
+            let eligible = group.eligible();
+            if eligible == 0 {
+                continue;
+            }
+            let rank = group_score(&self.roots, &group.owners, eligible, &HashSet::new());
+            group.rank = Some(rank);
+            self.ranked.entry(size).or_default().insert((rank, id));
+        }
+    }
+
+    pub(super) fn select(&self, limit: usize) -> EvictionPlan {
+        let mut report = ReclamationPlan {
+            demand_generation: self.generation,
+            pinned_allocated_bytes: self.pinned_allocated,
+            oversized_group_allocated_bytes: self
+                .by_size
+                .range((Excluded(limit), Unbounded))
+                .map(|(_, bytes)| *bytes)
+                .sum(),
+            ..Default::default()
+        };
+        let mut selected = HashSet::new();
+        let mut targets = Vec::new();
+        let mut batches = Vec::new();
+        // Keep the incident groups of selected roots. They are the only
+        // groups whose marginal cost/fit can change during this selection.
+        let mut incident = HashSet::new();
+        while targets.len() < limit {
+            let remaining = limit - targets.len();
+            let mut best = None::<(Score, GroupId)>;
+            // Disjoint candidates retain their indexed priority. The first
+            // untouched entry from each eligible size bucket is sufficient.
+            for (_, bucket) in self.ranked.range(..=remaining) {
+                if let Some(&candidate) = bucket.iter().find(|(_, id)| !incident.contains(id)) {
+                    best = Some(best.map_or(candidate, |old| old.min(candidate)));
+                }
+            }
+            for &id in &incident {
+                let group = &self.groups[&id];
+                if group.eligible() == 0 {
+                    continue;
+                }
+                let needed = group
+                    .owners
+                    .iter()
+                    .filter(|root| !selected.contains(*root))
+                    .count();
+                if needed == 0 || needed > remaining {
+                    continue;
+                }
+                let candidate = (
+                    group_score(&self.roots, &group.owners, group.eligible(), &selected),
+                    id,
+                );
+                best = Some(best.map_or(candidate, |old| old.min(candidate)));
+            }
+            let Some((_, id)) = best else { break };
+            for &root in self.groups[&id].owners.iter() {
+                if selected.insert(root) {
+                    targets.push(root);
+                    incident.extend(self.roots[&root].groups.iter().copied());
+                }
+            }
+            batches.push(targets.len());
+        }
+        // Oversized owner sets still need to make bounded progress. These
+        // partial candidates have positive fractional space credit only.
+        if targets.len() < limit {
+            for &(_, root) in &self.partial {
+                if selected.insert(root) {
+                    targets.push(root);
+                    incident.extend(self.roots[&root].groups.iter().copied());
+                    batches.push(targets.len());
+                    if targets.len() == limit {
+                        break;
+                    }
+                }
+            }
+        }
+        // Exact union of newly unreferenced allocations. No global scan,
+        // fractional accounting, or double-counted shared blobs.
+        for id in incident {
+            let group = &self.groups[&id];
+            let eligible = group.eligible();
+            if eligible != 0 && group.owners.iter().all(|root| selected.contains(root)) {
+                report.predicted_allocated_bytes += eligible;
+                report
+                    .predicted_demand_allocated_bytes
+                    .merge(group.stats.demand);
+                if group.owners.len() > 1 {
+                    report.predicted_shared_allocated_bytes += eligible;
+                }
+            }
+        }
+        report.selected_roots = targets.len();
+        report.selected_groups = batches.len();
+        EvictionPlan {
+            targets,
+            batch_ends: batches,
+            report,
+        }
+    }
+}
+
+fn group_score(
+    roots: &HashMap<EvictionTarget, RootState>,
+    group: &[EvictionTarget],
+    allocated: u64,
+    selected: &HashSet<EvictionTarget>,
+) -> Score {
+    let mut utility = 0_u128;
+    let mut last_used = 0;
+    let mut non_advisory = false;
+    for root in group.iter().filter(|root| !selected.contains(*root)) {
+        let state = &roots[root];
+        utility = utility.saturating_add(state.utility);
+        last_used = last_used.max(state.last_used);
+        non_advisory |= state.kind != RootKind::Advisory;
+    }
+    score(non_advisory, utility, allocated, last_used)
+}
+
+fn demand_value(demand: [Option<UsageRecord>; 2], size: u64, anchor: u64) -> u128 {
+    demand
+        .into_iter()
+        .map(|usage| retention_value(usage, size, anchor))
+        .max()
+        .unwrap_or(0)
+}

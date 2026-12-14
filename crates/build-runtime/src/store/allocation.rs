@@ -580,7 +580,11 @@ impl super::NativeStore {
                 }
             }
         }
-        write.commit()?;
+        let mut changes = super::space::ReclamationChanges::default();
+        for &id in &ready {
+            changes.blob(id);
+        }
+        self.inner.reclamation_changes.commit(write, changes)?;
         for id in ready {
             deferred.remove(id);
         }

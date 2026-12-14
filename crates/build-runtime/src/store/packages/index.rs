@@ -153,6 +153,9 @@ impl NativeStore {
             record.has_delivery(&locations),
         )?;
         packages.insert(&key.0, encoding().encode(&record)?.as_slice())?;
+        publication
+            .reclamation
+            .root(super::super::space::EvictionTarget::Tree(id));
         write
             .open_multimap_table(TREE_PACKAGES)?
             .insert(&id.0, &key.0)?;
@@ -163,6 +166,7 @@ impl NativeStore {
         write: &WriteTransaction,
         id: TreeId,
         contents: &BTreeMap<ContentId, u64>,
+        changes: &mut super::super::space::ReclamationChanges,
     ) -> Result<u64> {
         let mut packages = write.open_table(PACKAGES)?;
         let mut reverse = write.open_multimap_table(TREE_PACKAGES)?;
@@ -184,6 +188,7 @@ impl NativeStore {
                         write,
                         &key.0,
                         BTreeMap::from([(blob.id, blob.size)]),
+                        changes,
                     )?)
                     .context("archive eviction size overflow")?;
             }

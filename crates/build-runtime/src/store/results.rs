@@ -190,6 +190,7 @@ impl<'a> PreparedResult<'a> {
                     &mut result_actions,
                     self.action,
                     previous.result,
+                    &mut publication.reclamation,
                 )?;
                 publication.retired_results.extend(retired);
             }

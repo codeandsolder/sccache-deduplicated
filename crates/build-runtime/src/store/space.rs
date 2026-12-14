@@ -93,7 +93,7 @@ impl UsageRoot {
 }
 
 /// Identity of a root removed by committed space reclamation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EvictionTarget {
     Result(ResultId),
     Tree(TreeId),
@@ -108,7 +108,6 @@ pub struct EvictionObservation {
 }
 
 impl EvictionTarget {
-    #[cfg(test)]
     const fn root(self) -> UsageRoot {
         match self {
             Self::Result(id) => UsageRoot::Result(id),
@@ -143,6 +142,12 @@ pub(super) fn result_has_pinned_alias(
 pub(super) struct UsageRecord {
     hits: u64,
     pub(super) last_used_ms: u64,
+    // These observations are checkpointed in the advisory retention table,
+    // preserving the existing root/demand record encoding.
+    #[serde(skip)]
+    pub(super) recent_hits_q16: u64,
+    #[serde(skip)]
+    pub(super) regeneration_ms: u64,
     // Root counters retain their existing two-field representation. Blob
     // demand stores the activation generation explicitly in its own table.
     #[serde(skip)]
@@ -795,28 +800,84 @@ impl ReclaimTargets {
 }
 
 mod eviction;
-pub(super) use eviction::preview_reclamation;
+pub(super) use eviction::{
+    ReclamationChanges, ReclamationIndex, ReclamationJournal, preview_reclamation,
+};
 pub use eviction::{ReclamationDemand, ReclamationPlan};
 mod retention;
 pub(super) use retention::RetentionSweep;
 
-/// Higher scores mean more expected reuse benefit. Logarithmic hit and
-/// transport-size weights prevent an old, very popular artifact from becoming
-/// immortal; idle age eventually dominates. Zero-byte roots cannot release
-/// blob space and are evicted only after all useful candidates.
-fn reuse_utility(usage: Option<&UsageRecord>, bytes: u64, now: u64) -> u64 {
-    if bytes == 0 {
-        return u64::MAX;
+// A six-hour half life makes a burst of recent requests matter without
+// preserving yesterday's popularity forever. Linear interpolation between
+// powers of two bounds the approximation error to about six percent.
+const REUSE_HALF_LIFE_MS: u64 = 6 * 60 * 60 * 1000;
+const HIT_UNIT: u64 = 1 << 16;
+
+fn decay_heat(heat: u64, elapsed: u64) -> u64 {
+    let shifts = elapsed / REUSE_HALF_LIFE_MS;
+    if shifts >= 64 {
+        return 0;
     }
-    let usage = usage.copied().unwrap_or_default();
-    let frequency = u64::from(usage.hits.max(1).ilog2()) + 1;
-    let size_mib = bytes.div_ceil(1 << 20);
-    let transfer_cost = u64::from(size_mib.ilog2()) + 1;
-    let idle_hours = now.saturating_sub(usage.last_used_ms) / 3_600_000;
-    frequency
-        .saturating_mul(transfer_cost)
-        .saturating_mul(1 << 16)
-        / idle_hours.saturating_add(1)
+    let remainder = elapsed % REUSE_HALF_LIFE_MS;
+    let value = u128::from(heat >> shifts) * u128::from(2 * REUSE_HALF_LIFE_MS - remainder)
+        / u128::from(2 * REUSE_HALF_LIFE_MS);
+    u64::try_from(value).unwrap_or(u64::MAX)
+}
+
+impl UsageRecord {
+    pub(super) fn prior_heat(self) -> u64 {
+        if self.hits == 0 {
+            0
+        } else {
+            (u64::from(self.hits.ilog2()) + 1) * HIT_UNIT
+        }
+    }
+
+    fn observe(&mut self, count: u64, observed: u64) {
+        self.recent_hits_q16 = decay_heat(
+            self.recent_hits_q16,
+            observed.saturating_sub(self.last_used_ms),
+        )
+        .saturating_add(count.saturating_mul(HIT_UNIT));
+        self.hits = self.hits.saturating_add(count);
+        self.last_used_ms = observed;
+    }
+}
+
+/// Estimate saved work in fixed-point milliseconds, relative to a stable
+/// anchor. A result uses measured execution cost; a source/tree uses a
+/// transfer prior (5ms setup plus 100MiB/s). Actual allocated bytes are the
+/// denominator in the planner, independent of logical/transfer size.
+fn retention_value(usage: Option<UsageRecord>, logical: u64, anchor: u64) -> u128 {
+    let Some(usage) = usage else { return 0 };
+    let cost = if usage.regeneration_ms != 0 {
+        usage.regeneration_ms
+    } else {
+        5_u64.saturating_add(logical.div_ceil(100 * 1024))
+    };
+    let value = u128::from(usage.recent_hits_q16) * u128::from(cost);
+    let offset = i128::from(usage.last_used_ms) - i128::from(anchor);
+    let half = i128::from(REUSE_HALF_LIFE_MS);
+    let exponent = offset.div_euclid(half);
+    if exponent < -120 {
+        return 0;
+    }
+    // Reserve enough headroom to sum even very large ownership graphs.
+    let base = value.saturating_mul(1 << 16).min(1 << 90);
+    let fraction = u128::try_from(offset.rem_euclid(half)).expect("nonnegative remainder");
+    let scale = u128::from(REUSE_HALF_LIFE_MS);
+    let weighted = base * (scale + fraction) / scale;
+    if exponent >= 0 {
+        weighted
+            .saturating_mul(1_u128 << u32::try_from(exponent.min(32)).expect("bounded exponent"))
+            .min(1 << 90)
+    } else {
+        weighted >> u32::try_from(-exponent).expect("bounded exponent")
+    }
+}
+
+fn reuse_utility(usage: Option<&UsageRecord>, bytes: u64, now: u64) -> u64 {
+    u64::try_from(retention_value(usage.copied(), bytes, now) >> 16).unwrap_or(u64::MAX)
 }
 
 impl super::Pins {
@@ -847,6 +908,7 @@ impl super::Pins {
     pub(super) fn forget_usage(&mut self, root: UsageRoot) {
         self.usage.remove(&root);
         self.dirty_usage.remove(&root);
+        self.reclamation_usage_changed(root);
     }
 
     pub(super) fn touch(&mut self, root: UsageRoot) {
@@ -855,9 +917,33 @@ impl super::Pins {
 
     fn touch_at(&mut self, root: UsageRoot, observed: u64) {
         let record = self.usage.entry(root).or_default();
-        record.hits = record.hits.saturating_add(1);
-        record.last_used_ms = observed;
+        record.observe(1, observed);
         self.dirty_usage.insert(root);
+        self.reclamation_usage_changed(root);
+    }
+
+    pub(super) fn record_regeneration(&mut self, root: UsageRoot, elapsed: Duration) {
+        let sample = u64::try_from(elapsed.as_millis())
+            .unwrap_or(u64::MAX)
+            .clamp(1, 7 * 24 * 60 * 60 * 1000);
+        let record = self.usage.entry(root).or_default();
+        // EWMA avoids treating one contended build as a permanent expense.
+        record.regeneration_ms = if record.regeneration_ms == 0 {
+            sample
+        } else {
+            (3 * record.regeneration_ms + sample).div_ceil(4)
+        };
+        self.dirty_usage.insert(root);
+        self.reclamation_usage_changed(root);
+    }
+
+    fn reclamation_usage_changed(&mut self, root: UsageRoot) {
+        if let Some(changes) = &mut self.reclamation_usage {
+            changes.insert(root);
+            if changes.len() > 262_144 {
+                self.reclamation_usage = None;
+            }
+        }
     }
 
     fn touch_indexed(&mut self, root: UsageRoot, generation: u64) {
@@ -886,10 +972,7 @@ impl super::Pins {
             .usage
             .entry(UsageRoot::Blob(id, DemandKind::Input))
             .or_default();
-        record.hits = record
-            .hits
-            .saturating_add(u64::from(count.saturating_sub(1)));
-        record.last_used_ms = last;
+        record.observe(u64::from(count.saturating_sub(1)), last);
     }
 
     pub(super) fn touch_successful_input(&mut self, id: ContentId, observed: u64, generation: u64) {
