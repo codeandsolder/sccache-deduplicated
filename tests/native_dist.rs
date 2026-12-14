@@ -6939,7 +6939,7 @@ void payload(void) {
         assert_compiler_executions(
             &worker_log,
             before,
-            expected_attempts.unwrap_or(usize::from(report.1 == "worker")),
+            expected_attempts.unwrap_or_else(|| usize::from(report.1 == "worker")),
         )?;
         let bytes = fs::read(&object)?;
         assert!(bytes.windows(payload.len()).any(|part| part == payload));
