@@ -932,7 +932,7 @@ fn rust_discovery_environment<'a>(
             environment
                 .iter()
                 .filter(|(name, _)| {
-                    name.starts_with("RUSTUP_")
+                    name.as_encoded_bytes().starts_with(b"RUSTUP_")
                         || matches!(name.to_str(), Some("HOME" | "CARGO_HOME" | "USERPROFILE"))
                 })
                 .cloned(),
