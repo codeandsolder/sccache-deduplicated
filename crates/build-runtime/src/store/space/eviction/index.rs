@@ -372,7 +372,6 @@ impl Graph {
         &mut self,
         read: &ReadTransaction,
         mut changes: ReclamationChanges,
-        store: &NativeStore,
     ) -> Result<ReclamationChanges> {
         if changes.is_empty() {
             return Ok(changes);
@@ -385,7 +384,7 @@ impl Graph {
         let measurements = self
             .analytics
             .as_ref()
-            .map(|_| Measurements::new(read, store))
+            .map(|_| Measurements::new(read))
             .transpose()?;
         for (id, installed) in changes.blobs.drain() {
             if let Some(size) = blobs.get(&id.0)? {

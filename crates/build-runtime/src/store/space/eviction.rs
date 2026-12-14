@@ -289,7 +289,7 @@ impl NativeStore {
             let now = now_ms();
             let (graph, touched, reset) =
                 if let (Some(graph), Some(changes)) = (index.0.as_mut(), changes) {
-                    let touched = graph.sync(&read, changes, self)?;
+                    let touched = graph.sync(&read, changes)?;
                     (graph, touched, false)
                 } else {
                     (
@@ -300,7 +300,7 @@ impl NativeStore {
                 };
             let report = if analytics {
                 graph.observe_live(self, touched, reset)?;
-                graph.enable_analytics(&read, self)?;
+                graph.enable_analytics(&read)?;
                 let report =
                     super::analytics::start_distribution(&read, self.inner.demand_generation)?;
                 drop(read);
