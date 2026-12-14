@@ -112,6 +112,9 @@ zlib-rs-fast = { package = "zlib-rs", version = "0.6.8", optional = true, defaul
 
 socket2 = "0.6"
 
+[build-dependencies]
+sha2 = "0.11"
+
 [dev-dependencies]
 regex = "1.10.3"
 tar = { version = "0.4.40", default-features = false }
