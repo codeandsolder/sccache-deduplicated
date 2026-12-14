@@ -83,7 +83,7 @@ sccache-timing = { path = "crates/timing" }
 sccache-atomic-file = { path = "crates/atomic-file" }
 sccache-cluster-identity = { path = "crates/cluster-identity", optional = true }
 sccache-build = { path = "crates/build-runtime", default-features = false, features = ["archive"] }
-sccache-dashboard = { path = "crates/scheduler-dashboard", optional = true, features = ["ssr"] }
+sccache-dashboard = { path = "crates/scheduler-dashboard", optional = true, features = ["server"] }
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_bytes = "0.11.19"
 serde_json = "1.0.157"
@@ -252,11 +252,8 @@ tracing-attributes = { git = "https://github.com/codeandsolder/cargo-patches.git
 nix = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/fuser-nix" }
 hydration_context = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/leptos-modernization" }
 leptos = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/leptos-modernization" }
-leptos_axum = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/leptos-modernization" }
 leptos_dom = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/leptos-modernization" }
 leptos_hot_reload = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/leptos-modernization" }
-leptos_meta = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/leptos-modernization" }
-leptos_router = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/leptos-modernization" }
 leptos_server = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/leptos-modernization" }
 reactive_graph = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/leptos-modernization" }
 reactive_stores = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/leptos-modernization" }

@@ -110,7 +110,7 @@ jobs:
           command time -v -o "$RUNNER_TEMP/compile-time.txt" cargo nextest list "${cargo_flags[@]}" \
             --locked --workspace --target x86_64-unknown-linux-gnu \
             --no-default-features \
-            --features sccache/dist-tests,sccache/gpu-cas,sccache/direct-metrics,sccache/scheduler-dashboard,sccache-dashboard/ssr \
+            --features sccache/dist-tests,sccache/gpu-cas,sccache/direct-metrics,sccache/scheduler-dashboard,sccache-dashboard/server \
             --lib --bins --test native_dist --list-type binaries-only --message-format json \
             > "$RUNNER_TEMP/inventory.json"
           {

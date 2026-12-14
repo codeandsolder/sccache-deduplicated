@@ -8,18 +8,22 @@ use crate::{
     },
 };
 
-#[server(endpoint = "trace_search")]
-async fn load_trace_search(search: TraceSearch) -> Result<TraceOverview, ServerFnError> {
-    let service = use_context::<crate::server::traces::TraceService>()
-        .ok_or_else(|| ServerFnError::new("Trace service unavailable"))?;
-    service.search(search).await.map_err(ServerFnError::new)
-}
-
-#[server(endpoint = "trace_detail")]
-async fn load_trace_detail(id: String) -> Result<TraceDetail, ServerFnError> {
-    let service = use_context::<crate::server::traces::TraceService>()
-        .ok_or_else(|| ServerFnError::new("Trace service unavailable"))?;
-    service.detail(id).await.map_err(ServerFnError::new)
+async fn post_json<T: serde::de::DeserializeOwned>(
+    path: &str,
+    value: &impl serde::Serialize,
+) -> Result<T, String> {
+    let response = gloo_net::http::Request::post(path)
+        .json(value)
+        .map_err(|error| error.to_string())?
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    if !response.ok() {
+        let status = response.status();
+        let body = response.text().await.map_err(|error| error.to_string())?;
+        return Err(format!("HTTP {status}: {body}"));
+    }
+    response.json().await.map_err(|error| error.to_string())
 }
 
 fn ms(ns: u64) -> String {
@@ -368,20 +372,24 @@ pub(super) fn TracePanel(data: super::DashboardSource) -> impl IntoView {
         lookup: RwSignal::new(String::new()),
     };
     let detail_revision = RwSignal::new(0_u64);
-    let overview = Resource::new(
-        move || (applied.get(), revision.get()),
-        |(query, _)| load_trace_search(query),
-    );
-    let detail = Resource::new(
-        move || (navigation.selected.get(), detail_revision.get()),
-        |(id, _)| async move {
+    let overview = LocalResource::new(move || {
+        let query = applied.get();
+        let _ = revision.get();
+        async move { post_json::<TraceOverview>("/api/trace_search", &query).await }
+    });
+    let detail = LocalResource::new(move || {
+        let id = navigation.selected.get();
+        let _ = detail_revision.get();
+        async move {
             if id.is_empty() {
                 Ok(None)
             } else {
-                load_trace_detail(id).await.map(Some)
+                post_json::<TraceDetail>("/api/trace_detail", &id)
+                    .await
+                    .map(Some)
             }
-        },
-    );
+        }
+    });
     view! {
         <section id="traces">
             <h2>"Request traces"</h2>
