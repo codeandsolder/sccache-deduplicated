@@ -903,7 +903,7 @@ impl MemoTransport {
         &self,
         generation: super::installations::Generation,
         trees: &[crate::build_runtime::TreeId],
-    ) -> Result<Vec<crate::build_runtime::TreeManifest>> {
+    ) -> Result<Vec<crate::build_runtime::RetainedTreeMetadata>> {
         let mut manifests = Vec::with_capacity(trees.len());
         for batch in trees.chunks(MAX_DESCRIPTOR_BATCH) {
             let decoded = self
@@ -927,7 +927,7 @@ impl MemoTransport {
                         files
                             .iter()
                             .map(probe_artifact::decode_sealed)
-                            .collect::<Result<Vec<crate::build_runtime::TreeManifest>>>()
+                            .collect::<Result<Vec<crate::build_runtime::RetainedTreeMetadata>>>()
                     },
                 )?
                 .context("installation library lease connection unavailable")?;

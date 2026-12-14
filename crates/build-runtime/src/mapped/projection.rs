@@ -46,12 +46,7 @@ impl PreparedTree {
         use crate::archive::ArchiveProjection;
         use std::{io::Cursor, sync::Arc};
 
-        let Some(source) = self
-            .content
-            .0
-            .get(&original.id)
-            .and_then(|source| source.local.as_ref())
-        else {
+        let Some(source) = self.content.local_source(original.id) else {
             return Ok(None);
         };
         match source {

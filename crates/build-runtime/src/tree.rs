@@ -250,6 +250,13 @@ impl TreeManifest {
         }
     }
 
+    /// Test whether a path or anything beneath it is present without
+    /// traversing unrelated entries of the immutable namespace.
+    #[must_use = "detects overlap with an admitted input"]
+    pub fn contains_path_or_descendant(&self, path: &TreePath) -> bool {
+        self.entries.contains_key(path) || path.descendants(&self.entries).next().is_some()
+    }
+
     /// Iterate immediate children by seeking past entire descendant ranges.
     ///
     /// The empty parent denotes the root. No per-directory index is required.
@@ -415,6 +422,34 @@ mod tests {
                 nanoseconds: 0,
             },
         }
+    }
+
+    #[test]
+    fn path_overlap_does_not_match_adjacent_names() -> Result<()> {
+        let path = |bytes: &[u8]| TreePath::new(bytes.to_vec());
+        let tree = TreeManifest {
+            root: TreeMetadata::COMPILER_DIRECTORY,
+            entries: BTreeMap::from([
+                (
+                    path(b"usr")?,
+                    TreeEntry::Directory(TreeMetadata::COMPILER_DIRECTORY),
+                ),
+                (
+                    path(b"usr/lib")?,
+                    TreeEntry::Directory(TreeMetadata::COMPILER_DIRECTORY),
+                ),
+                (
+                    path(b"usr/libexec")?,
+                    TreeEntry::Directory(TreeMetadata::COMPILER_DIRECTORY),
+                ),
+            ]),
+        };
+        assert!(tree.contains_path_or_descendant(&path(b"usr")?));
+        assert!(tree.contains_path_or_descendant(&path(b"usr/lib")?));
+        assert!(!tree.contains_path_or_descendant(&path(b"us")?));
+        assert!(!tree.contains_path_or_descendant(&path(b"usr/li")?));
+        assert!(!tree.contains_path_or_descendant(&path(b"usr/lib/missing")?));
+        Ok(())
     }
 
     #[test]

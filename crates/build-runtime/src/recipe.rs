@@ -398,6 +398,22 @@ impl TreeRecipe {
         output: &mut TreeManifest,
         members: &mut BTreeSet<TreePath>,
     ) -> Result<()> {
+        // A complete first immutable layer can be cloned in linear time.
+        // Subsequent layers still use ordinary conflict handling. This is
+        // especially important for an environment containing an entire SDK.
+        if layer.kind == TreeLayerKind::Immutable
+            && layer.source.is_none()
+            && layer.destination.is_none()
+            && output.entries.is_empty()
+        {
+            output.entries.clone_from(&package.entries);
+            for entry in output.entries.values_mut() {
+                if let TreeEntry::Directory(metadata) = entry {
+                    *metadata = output.root;
+                }
+            }
+            return Ok(());
+        }
         if layer.source.is_none() && layer.destination.is_none() {
             for (path, entry) in &package.entries {
                 ensure!(
