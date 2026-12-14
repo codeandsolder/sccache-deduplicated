@@ -416,6 +416,7 @@ pub struct CacheCompileContext<'a, T: CommandCreatorSync> {
     pub arguments: Vec<OsString>,
     pub cwd: PathBuf,
     pub env_vars: Vec<(OsString, OsString)>,
+    pub planned: Option<crate::build_runtime::CompilerPlanRequest>,
     pub cache_control: CacheControl,
     pub pool: tokio::runtime::Handle,
     /// Completed stages belong to the caller request, not one namespace attempt.
@@ -492,6 +493,7 @@ where
                 arguments,
                 cwd,
                 env_vars,
+                planned,
                 cache_control,
                 pool,
                 reports,
@@ -510,7 +512,8 @@ where
                 "[{out_pretty}]: native compilation ({} arguments)",
                 arguments.len()
             );
-            let invocation = super::native::NativePreparation::new(Arc::clone(native));
+            let invocation =
+                super::native::NativePreparation::new(Arc::clone(native)).with_plan(planned);
             #[cfg(all(
                 target_env = "gnu",
                 any(target_arch = "x86_64", target_arch = "aarch64")
@@ -630,6 +633,11 @@ pub trait Compilation: Send {
             .filter(|output| output.key == "d")
             .map(|output| output.path)
             .collect()
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn native_omit_dep_info_target(&self) -> bool {
+        false
     }
 
     /// Compiler-generated deltas appended to an existing regular file.
@@ -3100,6 +3108,7 @@ LLVM version: 6.0",
                         any(target_arch = "x86_64", target_arch = "aarch64")
                     ))]
                     selected_driver: None,
+                    planned: None,
                     cache_control: CacheControl::Default,
                     pool: pool.clone(),
                     reports: &mut Vec::new(),

@@ -62,6 +62,8 @@ mod crate_types;
 mod input_evidence;
 mod input_roles;
 mod operands;
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+mod planned;
 use input_roles::{
     RustInputRoles, extern_bindings, extern_operands, hash_rust_extern_bindings,
     split_link_coordinate_identity,
@@ -248,7 +250,16 @@ struct RustDelivery {
 
 /// A struct on which to hang a `Compilation` impl.
 #[derive(Debug, Clone)]
+#[cfg_attr(
+    all(feature = "dist-client", target_os = "linux"),
+    expect(
+        clippy::struct_excessive_bools,
+        reason = "independent input, incremental, output and delivery policies"
+    )
+)]
 pub struct RustCompilation {
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    planned: bool,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     incremental: bool,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -739,6 +750,80 @@ fn dep_info_rules(dep_info: &str) -> Result<DepInfoRules<'_>> {
         targets,
         records,
     })
+}
+
+/// Deliver the dependency records emitted by the actual worker. Only
+/// filesystem coordinates change; observed environment values are data.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) fn relocate_planned_dep_info(
+    text: &str,
+    plan: &crate::build_runtime::CompilerPlanRequest,
+    transformer: &dist::PathTransformer,
+    omit_dep_target: bool,
+) -> Result<String> {
+    let rules = dep_info_rules(text)?;
+    let relocate = |spelling: &str| -> Result<String> {
+        let path = decode_make_prerequisite(spelling);
+        if Path::new(&path).is_absolute() {
+            Ok(transformer
+                .to_local(&path)?
+                .to_str()
+                .context("non-UTF8 dep-info path")?
+                .replace(' ', "\\ "))
+        } else {
+            Ok(spelling.to_owned())
+        }
+    };
+    let prerequisites = rules
+        .prerequisites
+        .iter()
+        .map(|name| relocate(name))
+        .collect::<Result<Vec<_>>>()?;
+    let joined = prerequisites.join(" ");
+    let mut result = String::new();
+    for target in plan
+        .dep_info
+        .iter()
+        .filter(|_| !omit_dep_target)
+        .chain(plan.outputs.iter())
+    {
+        result.push_str(
+            target
+                .as_path()
+                .to_str()
+                .context("non-UTF8 dep-info output")?,
+        );
+        result.push_str(": ");
+        result.push_str(&joined);
+        result.push_str("\n\n");
+    }
+    for path in prerequisites {
+        result.push_str(&path);
+        result.push_str(":\n");
+    }
+    for line in rules.records.lines() {
+        if line.starts_with("# env-dep:") {
+            result.push_str(line);
+            result.push('\n');
+        } else if let Some(record) = line.strip_prefix("# checksum:") {
+            // rustc's checksum records contain the algorithm/digest and
+            // length followed by a potentially space-containing filename.
+            let (digest, rest) = record
+                .split_once(' ')
+                .context("invalid dep-info checksum")?;
+            let (length, filename) = rest
+                .split_once(' ')
+                .context("invalid dep-info checksum length")?;
+            result.push_str("# checksum:");
+            result.push_str(digest);
+            result.push(' ');
+            result.push_str(length);
+            result.push(' ');
+            result.push_str(&relocate(filename)?);
+            result.push('\n');
+        }
+    }
+    Ok(result)
 }
 
 fn decode_make_prerequisite(spelling: &str) -> String {
@@ -3771,42 +3856,50 @@ where
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        let compiler_shlibs_digests: Cow<'_, [ContentId]> =
-            if let Some(generation) = managed_generation {
-                let environment = native
-                    .context("managed Rust environment")?
-                    .managed_environment()?
-                    .context("managed Rust environment")?;
-                let compiler = environment
-                    .compiler(&self.executable)?
-                    .context("managed Rust compiler")?;
-                Cow::Owned(vec![generation, compiler.digest])
-            } else if let Some(native) = &native {
-                let executable = self.executable.clone();
-                let sysroot = self.sysroot.clone();
-                let directory = cwd.clone();
-                let environment = compiler_execution_environment(
-                    &env_vars,
-                    &HashSet::new(),
-                    &self.parsed_args.crate_name,
-                    is_clippy_driver(&executable),
-                );
-                let files = {
-                    use crate::server::activity::{IntervalKind, TraceInterval};
-                    let _interval = TraceInterval::new(IntervalKind::RustCompilerClosure);
-                    super::preparation::blocking(pool, move || {
-                        native_rust_compiler_files(&executable, &sysroot, &directory, &environment)
-                    })
-                    .await??
-                };
-                let digests = native
-                    .hash_compiler_inputs(&files, &self.sysroot, pool)
-                    .await?;
-                crate::server::activity::compiler_libraries(&files, &digests);
-                Cow::Owned(digests)
-            } else {
-                Cow::Borrowed(self.compiler_shlibs_digests.as_slice())
+        let compiler_shlibs_digests: Cow<'_, [ContentId]> = if let Some(generation) =
+            managed_generation
+        {
+            let environment = native
+                .context("managed Rust environment")?
+                .managed_environment()?
+                .context("managed Rust environment")?;
+            let compiler = environment
+                .compiler(&self.executable)?
+                .context("managed Rust compiler")?;
+            Cow::Owned(vec![generation, compiler.digest])
+        } else if let Some(native) = &native
+            && (native.planned().is_none()
+                || self.parsed_args.crate_name.is_empty()
+                || self.parsed_args.link_mode != RustLinkMode::None
+                || compilation_target(&self.parsed_args.arguments, &self.host, &cwd)? != self.host
+                || NativeCpuField::Target.requested(&self.parsed_args.arguments)
+                || NativeCpuField::Tune.requested(&self.parsed_args.arguments))
+        {
+            let executable = self.executable.clone();
+            let sysroot = self.sysroot.clone();
+            let directory = cwd.clone();
+            let environment = compiler_execution_environment(
+                &env_vars,
+                &HashSet::new(),
+                &self.parsed_args.crate_name,
+                is_clippy_driver(&executable),
+            );
+            let files = {
+                use crate::server::activity::{IntervalKind, TraceInterval};
+                let _interval = TraceInterval::new(IntervalKind::RustCompilerClosure);
+                super::preparation::blocking(pool, move || {
+                    native_rust_compiler_files(&executable, &sysroot, &directory, &environment)
+                })
+                .await??
             };
+            let digests = native
+                .hash_compiler_inputs(&files, &self.sysroot, pool)
+                .await?;
+            crate::server::activity::compiler_libraries(&files, &digests);
+            Cow::Owned(digests)
+        } else {
+            Cow::Borrowed(self.compiler_shlibs_digests.as_slice())
+        };
         #[cfg(not(all(
             feature = "dist-client",
             target_os = "linux",
@@ -4219,6 +4312,33 @@ where
             // worker execution, not just in the result identity.
             normalize_virtual_source_locations(&mut effective_arguments, &self.version);
         }
+
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        if let Some(native) = native
+            && let Some(plan) = native.planned()
+        {
+            eligibility.require_ready()?;
+            if let Some(paths) = canonical_paths.as_mut()
+                && !paths.preserve_literal_namespaces(
+                    native.literal_paths().iter().map(PathBuf::as_path),
+                )
+            {
+                canonical_paths = None;
+            }
+            return self.lower_planned(
+                plan,
+                cwd,
+                env_vars,
+                target,
+                effective_arguments,
+                canonical_paths,
+                target_spec.cloned(),
+                dlltool_plan,
+                clippy_policy,
+                external_linkers,
+            );
+        }
+
         // Validate the original argument set during discovery before removing
         // caller-specific dependency emission and artifact notifications from
         // the actual native compiler action.
@@ -5921,6 +6041,8 @@ where
             key,
             compilation: Box::new(RustCompilation {
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                planned: false,
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 incremental: self.parsed_args.incremental == IncrementalMode::WorkerPrivate,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 standalone_source_projection,
@@ -6167,6 +6289,11 @@ impl Compilation for RustCompilation {
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn native_omit_dep_info_target(&self) -> bool {
+        omit_dep_info_target(&self.arguments)
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_delivery_messages(&self) -> (Vec<u8>, Vec<u8>) {
         (
             self.delivery.discovery.clone(),
@@ -6221,6 +6348,7 @@ impl Compilation for RustCompilation {
             executable,
             cwd,
             native_link,
+            planned,
             ..
         } = *self;
         let physical_sysroot = sysroot.canonicalize()?;
@@ -6249,7 +6377,7 @@ impl Compilation for RustCompilation {
             executable,
             cwd,
             environment: env_vars,
-            preserve_libraries: env_dep_names.contains(OsStr::new("LD_LIBRARY_PATH")),
+            preserve_libraries: planned || env_dep_names.contains(OsStr::new("LD_LIBRARY_PATH")),
         };
         let (codegen_only, link_metadata, link_archives) =
             native_link.map_or_else(Default::default, |layout| {
@@ -11140,6 +11268,8 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             assert!(!normalize_native_delivery_arguments(&mut arguments));
             let compilation = RustCompilation {
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                planned: false,
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 incremental: false,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 standalone_source_projection: false,
@@ -11482,6 +11612,8 @@ const _: () = {{
             .context("canonical Rust paths are unavailable")?;
         let compilation = RustCompilation {
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            planned: false,
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
             incremental: false,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             standalone_source_projection: false,
@@ -11777,6 +11909,8 @@ const _: () = {{
 
         let compilation = RustCompilation {
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            planned: false,
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
             incremental: false,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             standalone_source_projection: false,
@@ -11872,6 +12006,8 @@ const _: () = {{
         };
 
         let compilation = RustCompilation {
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            planned: false,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             incremental: false,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]

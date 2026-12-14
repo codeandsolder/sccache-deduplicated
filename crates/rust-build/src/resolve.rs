@@ -42,7 +42,7 @@ pub struct Unit {
 pub struct Graph {
     pub packages: Vec<Arc<Manifest>>,
     pub sources: Vec<Option<String>>,
-    pub source_roots: Vec<PathBuf>,
+    pub source_roots: Vec<sccache_build::CompilerSource>,
     pub units: Vec<Unit>,
     pub roots: Vec<usize>,
 }
@@ -649,6 +649,26 @@ impl Graph {
                 && self.packages.len() == self.source_roots.len(),
             "inconsistent resolved package inventory"
         );
+        for ((manifest, source), root) in self
+            .packages
+            .iter()
+            .zip(&self.sources)
+            .zip(&self.source_roots)
+        {
+            let is_registry = source.as_ref().is_some_and(|source| {
+                source.starts_with("registry+") || source.starts_with("sparse+")
+            });
+            ensure!(
+                is_registry == root.registry().is_some(),
+                "resolved registry source lacks its verified tree"
+            );
+            if is_registry {
+                ensure!(
+                    root.path() == manifest.root,
+                    "registry manifest differs from verified tree root"
+                );
+            }
+        }
         let mut unit_keys = BTreeSet::new();
         let roots: BTreeSet<_> = self.roots.iter().copied().collect();
         ensure!(
@@ -1096,34 +1116,35 @@ mod tests {
         let ws = Workspace::discover(&root.path().join("Cargo.toml"))?;
         let (trees, lock) = parallel_source_fixture(root.path())?;
         let signal = (Mutex::new(false), Condvar::new());
-        let project = |request: &crate::RegistryRequest| -> Result<PathBuf> {
-            let name = request
-                .archive()
-                .stem()
-                .strip_suffix("-1.0.0")
-                .context("wrong fixture archive root")?;
-            if name == "a" {
-                let (ready, _) = signal
-                    .1
-                    .wait_timeout_while(
-                        signal
-                            .0
-                            .lock()
-                            .map_err(|_| anyhow::anyhow!("test signal poisoned"))?,
-                        Duration::from_secs(5),
-                        |ready| !*ready,
-                    )
-                    .map_err(|_| anyhow::anyhow!("test signal poisoned"))?;
-                ensure!(*ready, "acquisition of c was blocked behind unrelated a");
-            } else if name == "c" {
-                *signal
-                    .0
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("test signal poisoned"))? = true;
-                signal.1.notify_all();
-            }
-            Ok(trees[name].clone())
-        };
+        let project =
+            |request: &crate::RegistryRequest| -> Result<sccache_build::RegistryProjection> {
+                let name = request
+                    .archive()
+                    .stem()
+                    .strip_suffix("-1.0.0")
+                    .context("wrong fixture archive root")?;
+                if name == "a" {
+                    let (ready, _) = signal
+                        .1
+                        .wait_timeout_while(
+                            signal
+                                .0
+                                .lock()
+                                .map_err(|_| anyhow::anyhow!("test signal poisoned"))?,
+                            Duration::from_secs(5),
+                            |ready| !*ready,
+                        )
+                        .map_err(|_| anyhow::anyhow!("test signal poisoned"))?;
+                    ensure!(*ready, "acquisition of c was blocked behind unrelated a");
+                } else if name == "c" {
+                    *signal
+                        .0
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("test signal poisoned"))? = true;
+                    signal.1.notify_all();
+                }
+                crate::test_support::registry_projection(&trees[name], request)
+            };
         let mut sources = Sources::new(&ws, lock, None, root.path().join("scratch"));
         sources.package_tree = Some(&project);
         let platform = Platform::parse("host".into(), "unix")?;

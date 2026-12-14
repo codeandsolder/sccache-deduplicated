@@ -418,8 +418,7 @@ mod tests {
         let id = generation.id()?;
         let mut groups = super::super::libraries::Groups::default();
         let layout = ImageLayout::publish(generation, &mut groups)?;
-        let prepare =
-            |id| -> Result<_> { Ok(groups.get(&id)?.manifest.clone().prepare(&provider)) };
+        let prepare = |id| -> Result<_> { Ok(groups.get(&id)?.manifest.prepare(&provider)) };
         Ok(PreparedEnvironment {
             generation: id,
             residual: prepare(layout.residual)?,
