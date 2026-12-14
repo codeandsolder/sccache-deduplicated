@@ -152,6 +152,8 @@ impl NativeStore {
     /// # Errors
     /// Returns an error on inconsistent index metadata or a database failure.
     pub fn cache_distribution(&self) -> Result<CacheDistribution> {
+        #[cfg(target_os = "linux")]
+        self.flush_input_demand()?;
         let read = self.inner.db.begin_read()?;
         let blobs = read.open_table(super::super::BLOBS)?;
         let layouts = read.open_table(super::super::BLOB_LAYOUTS)?;

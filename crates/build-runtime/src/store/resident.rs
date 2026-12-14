@@ -16,6 +16,8 @@ use super::{
 };
 use crate::{BlobRef, ContentId, ExecutionRoot, TreeId};
 
+mod demand;
+
 /// The resident portion of an admitted input closure.
 ///
 /// Complete trees protect all their blobs; the remaining partial closure has its
@@ -118,6 +120,7 @@ impl NativeStore {
         trees: impl IntoIterator<Item = &'a TreeLease>,
         observe: impl Fn(&mut super::Pins, ContentId, u64, u64),
     ) -> Result<()> {
+        self.flush_input_demand()?;
         let mut ids = std::collections::BTreeSet::new();
         for tree in trees {
             ensure!(tree.belongs_to(self), "foreign input demand lease");
@@ -191,6 +194,7 @@ pub(super) struct ResidentRuntime {
     recipes: WeakMemo<ContentId, TreeLease>,
     views: WeakMemo<TreeId, ReadOnlyView>,
     retained: Mutex<ViewCache>,
+    demand: demand::DemandQueue,
 }
 
 impl ResidentRuntime {

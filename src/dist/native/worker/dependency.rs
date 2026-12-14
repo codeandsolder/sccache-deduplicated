@@ -275,7 +275,7 @@ impl<'a> DependencyExecution<'a> {
             && let Err(error) = self
                 .context
                 .store
-                .record_successful_input_demand(self.leases.iter().map(Arc::as_ref))
+                .defer_successful_input_demand(&self.leases)
         {
             log::warn!("could not observe successful dependency execution demand: {error:#}");
         }
