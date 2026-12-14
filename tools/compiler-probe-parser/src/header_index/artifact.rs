@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 mod lower;
+mod unwind;
 pub(super) use lower::ordinary_call;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -28,6 +29,29 @@ pub struct ObjectConfig {
     pub common: bool,
     /// Use GOT-indirect external calls instead of a PLT relocation.
     pub no_plt: bool,
+    /// Emit asynchronous, instruction-accurate DWARF frame information.
+    #[serde(default)]
+    pub unwind: bool,
+}
+
+/// Effective stack/instrumentation constraints of an installed compiler
+/// context, separate from the explicit research object generator.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FunctionPolicy {
+    All,
+    ScalarFrames,
+    None,
+}
+
+impl FunctionPolicy {
+    fn permits(self, unit: &Unit) -> bool {
+        match self {
+            Self::All => true,
+            Self::ScalarFrames => unit.functions.iter().all(|f| !f.opaque_locals),
+            Self::None => unit.functions.is_empty(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -154,6 +178,7 @@ struct Function {
     name: String,
     local: bool,
     slots: usize,
+    opaque_locals: bool,
     body: Vec<Statement>,
 }
 #[derive(Clone, Debug)]
@@ -190,7 +215,7 @@ pub(crate) fn synthesize_observed(
     source: &str,
     profile: &Profile,
     config: ObjectConfig,
-    allow_functions: bool,
+    functions: FunctionPolicy,
     namespace: &dyn crate::namespace::Namespace,
     source_path: Option<std::path::PathBuf>,
 ) -> Option<(Artifact, crate::namespace::Witness)> {
@@ -199,7 +224,7 @@ pub(crate) fn synthesize_observed(
     }
     let (unit, witness) =
         lower::observed_unit(source, profile, config.target, namespace, source_path)?;
-    if !allow_functions && !unit.functions.is_empty() {
+    if !functions.permits(&unit) {
         return None;
     }
     Some((Backend::new(config).finish(unit)?, witness))
@@ -248,6 +273,7 @@ struct Backend {
     defined: Vec<String>,
     undefined: Vec<String>,
     strings: BTreeMap<Vec<u8>, SymbolId>,
+    unwind: Option<unwind::Table>,
 }
 
 fn symbol(
@@ -289,6 +315,7 @@ impl Backend {
             defined: Vec::new(),
             undefined: Vec::new(),
             strings: BTreeMap::new(),
+            unwind: None,
         }
     }
 
@@ -393,11 +420,16 @@ impl Backend {
 
     fn function(&mut self, f: &Function) -> Option<()> {
         let mut code = Code::new(self.config);
-        let frame = f.slots != 0 || f.body.iter().any(Statement::has_call);
-        if frame {
-            code.enter(f.slots);
+        // Keep the CFA stable across expression temporaries and nested calls
+        // whenever an unwind contract is present. One shared epilogue keeps
+        // its frame state valid even across branches with early returns.
+        let frame = self.config.unwind || f.slots != 0 || f.body.iter().any(Statement::has_call);
+        let prologue = frame.then(|| code.enter(f.slots));
+        self.statements(&mut code, &f.body)?;
+        for jump in std::mem::take(&mut code.returns) {
+            code.patch(jump)?;
         }
-        self.statements(&mut code, &f.body, frame)?;
+        let restored = code.leave(frame);
         let align = if self.config.target == Target::Aarch64 {
             4
         } else {
@@ -413,10 +445,21 @@ impl Backend {
             r.offset += offset;
             self.obj.add_relocation(self.text, r).ok()?;
         }
+        if self.config.unwind {
+            let frame = unwind::Frame {
+                saved: prologue?[0],
+                established: prologue?[1],
+                restored,
+            };
+            let table = self
+                .unwind
+                .get_or_insert_with(|| unwind::Table::new(&mut self.obj, self.config.target));
+            table.function(&mut self.obj, self.text, offset, size, frame)?;
+        }
         Some(())
     }
 
-    fn statements(&mut self, code: &mut Code, body: &[Statement], frame: bool) -> Option<()> {
+    fn statements(&mut self, code: &mut Code, body: &[Statement]) -> Option<()> {
         for stmt in body {
             match stmt {
                 Statement::Call(call) => self.call(code, call)?,
@@ -428,19 +471,20 @@ impl Backend {
                     if let Some(value) = value {
                         self.scalar(code, value)?;
                     }
-                    code.leave(frame);
+                    let jump = code.jump();
+                    code.returns.push(jump);
                 }
                 Statement::If { condition, yes, no } => {
                     self.scalar(code, condition)?;
                     let branch = code.jump_zero();
-                    self.statements(code, yes, frame)?;
+                    self.statements(code, yes)?;
                     let end = if no.is_empty() {
                         None
                     } else {
                         Some(code.jump())
                     };
                     code.patch(branch)?;
-                    self.statements(code, no, frame)?;
+                    self.statements(code, no)?;
                     if let Some(end) = end {
                         code.patch(end)?;
                     }
@@ -540,6 +584,7 @@ struct Code {
     relocations: Vec<Relocation>,
     frame_bytes: u32,
     temporary_bytes: u32,
+    returns: Vec<usize>,
 }
 impl Code {
     fn new(config: ObjectConfig) -> Self {
@@ -549,6 +594,7 @@ impl Code {
             relocations: Vec::new(),
             frame_bytes: 0,
             temporary_bytes: 0,
+            returns: Vec::new(),
         }
     }
     fn a64(&mut self, instruction: u32) {
@@ -590,33 +636,35 @@ impl Code {
             }
         }
     }
-    fn enter(&mut self, slots: usize) {
+    fn enter(&mut self, slots: usize) -> [usize; 2] {
         match self.config.target {
-            Target::X86_64 => self.bytes.extend_from_slice(&[0x48, 0x83, 0xec, 8]),
-            Target::Aarch64 => {
-                self.a64(0xa9bf7bfd);
-                self.a64(0x910003fd);
-            }
+            Target::X86_64 => self.bytes.push(0x55), // push rbp
+            Target::Aarch64 => self.a64(0xa9bf7bfd), // stp x29, x30, [sp, #-16]!
         }
+        let saved = self.bytes.len();
+        match self.config.target {
+            Target::X86_64 => self.bytes.extend_from_slice(&[0x48, 0x89, 0xe5]), // mov rbp,rsp
+            Target::Aarch64 => self.a64(0x910003fd),                             // mov x29,sp
+        }
+        let established = self.bytes.len();
         self.frame_bytes = ((slots as u32 * 8) + 15) & !15;
         self.adjust_stack(self.frame_bytes, true);
+        [saved, established]
     }
-    fn leave(&mut self, frame: bool) {
+    fn leave(&mut self, frame: bool) -> usize {
         self.adjust_stack(self.frame_bytes, false);
-        match self.config.target {
-            Target::X86_64 => {
-                if frame {
-                    self.bytes.extend_from_slice(&[0x48, 0x83, 0xc4, 8]);
-                }
-                self.bytes.push(0xc3);
-            }
-            Target::Aarch64 => {
-                if frame {
-                    self.a64(0xa8c17bfd);
-                }
-                self.a64(0xd65f03c0);
+        if frame {
+            match self.config.target {
+                Target::X86_64 => self.bytes.push(0x5d), // pop rbp
+                Target::Aarch64 => self.a64(0xa8c17bfd), // ldp x29,x30,[sp],#16
             }
         }
+        let restored = self.bytes.len();
+        match self.config.target {
+            Target::X86_64 => self.bytes.push(0xc3),
+            Target::Aarch64 => self.a64(0xd65f03c0),
+        }
+        restored
     }
     fn stack_access(&mut self, reg: u8, offset: u32, store: bool) {
         match self.config.target {

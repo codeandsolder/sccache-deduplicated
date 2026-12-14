@@ -3,7 +3,7 @@
 use crate::{
     Profile, TypeLayout,
     admission::{BoundProfile, Context, DriverProfile},
-    artifact::{ObjectConfig, Target},
+    artifact::{FunctionPolicy, ObjectConfig, Target},
     options::{OptionCatalog, OptionSpec},
     syntax,
 };
@@ -12,6 +12,9 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
 };
+
+/// Immutable system-program search prefix used by the managed runtime.
+pub const CAPTURE_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 /// All observations must come from the same installed compiler and option
 /// vector. Capture predefines before implicit includes; list those includes
@@ -295,22 +298,33 @@ pub fn produce(driver: [u8; 32], evidence: Evidence) -> Result<DriverProfile, St
         };
         let common = enabled("-fcommon")?;
         let no_plt = !enabled("-fplt")?;
-        // A data-only translation has no prologue, stack frame, unwind
-        // or function instrumentation contract. Keep those contexts useful
-        // without silently omitting those obligations from actual functions.
-        let mut allow_functions = true;
-        for name in [
-            "-fstack-protector",
-            "-fstack-protector-all",
-            "-fstack-protector-strong",
-            "-fstack-protector-explicit",
-            "-funwind-tables",
-            "-fasynchronous-unwind-tables",
-            "-finstrument-functions",
-            "-fstack-clash-protection",
-        ] {
-            allow_functions &= !enabled(name)?;
-        }
+        let unwind = enabled("-funwind-tables")? | enabled("-fasynchronous-unwind-tables")?;
+        // A scalar-only frame has no source-level buffer or escaped
+        // address. The backend never materializes automatic aggregate
+        // storage; decline those functions when normal/strong protection
+        // might have required a canary. All/explicit instrumentation is
+        // distinct: all requires actual instrumentation; explicit requires
+        // a source attribute, which the supported lowerer rejects.
+        let protected = enabled("-fstack-protector")? | enabled("-fstack-protector-strong")?;
+        let protect_all = enabled("-fstack-protector-all")?;
+        let _explicit = enabled("-fstack-protector-explicit")?;
+        // Locals use at most a 1 KiB fixed frame; dynamic expression
+        // temporaries grow in individually touched 16-byte increments.
+        // No stack-clash probing is needed by these generated frames.
+        let _stack_clash = enabled("-fstack-clash-protection")?;
+        let instrumented = enabled("-finstrument-functions")?
+            || states
+                .get("-finstrument-functions-once")
+                .copied()
+                .unwrap_or(false)
+            || states.get("-fprofile").copied().unwrap_or(false);
+        let functions = if protect_all || instrumented {
+            FunctionPolicy::None
+        } else if protected {
+            FunctionPolicy::ScalarFrames
+        } else {
+            FunctionPolicy::All
+        };
         // These modes can produce auxiliary outputs or translation-unit
         // instrumentation, even outside a source function.
         for name in ["-fprofile-arcs", "-ftest-coverage"] {
@@ -361,8 +375,9 @@ pub fn produce(driver: [u8; 32], evidence: Evidence) -> Result<DriverProfile, St
                 target,
                 common,
                 no_plt,
+                unwind,
             },
-            allow_functions,
+            functions,
         });
     }
     for option in ["-D", "-U"] {
@@ -377,7 +392,7 @@ pub fn produce(driver: [u8; 32], evidence: Evidence) -> Result<DriverProfile, St
             });
     }
     let profile = DriverProfile {
-        schema: 2,
+        schema: 3,
         driver,
         catalog,
         contexts,
@@ -450,7 +465,7 @@ pub fn capture(driver: &Path, contexts: Vec<Vec<String>>) -> Result<Evidence, St
             .args(options)
             .args(suffix)
             .env_clear()
-            .env("PATH", "/usr/bin:/bin")
+            .env("PATH", CAPTURE_PATH)
             .env("LC_ALL", "C")
             .env("LANG", "C")
             .env("TZ", "UTC")
@@ -479,6 +494,28 @@ pub fn capture(driver: &Path, contexts: Vec<Vec<String>>) -> Result<Evidence, St
             return Err(invalid(
                 "profile contexts must be quiet, supported scalar driver options",
             ));
+        }
+        for program in ["cc1", "as"] {
+            let argument = format!("-print-prog-name={program}");
+            let (selected, diagnostics) = query(&options, &[&argument])?;
+            let selected = Path::new(selected.trim());
+            if !diagnostics.is_empty() || selected.as_os_str().is_empty() {
+                return Err(invalid(format!("unresolved compiler program: {program}")));
+            }
+            let candidates: Vec<_> = if selected.is_absolute() {
+                vec![selected.to_owned()]
+            } else if selected.components().count() == 1 {
+                std::env::split_paths(CAPTURE_PATH)
+                    .map(|p| p.join(selected))
+                    .collect()
+            } else {
+                return Err(invalid("relative compiler program path"));
+            };
+            if !candidates.iter().any(|path| path.is_file()) {
+                return Err(invalid(format!(
+                    "compiler program absent from runtime: {program}"
+                )));
+            }
         }
         let (predefines, diagnostics) = query(
             &options,

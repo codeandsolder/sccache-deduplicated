@@ -1,4 +1,5 @@
 use crate as compiler_probe_parser;
+use crate::artifact::FunctionPolicy;
 use compiler_probe_parser::{Header, Language, Mode, Profile, TypeLayout, analyze};
 use std::collections::BTreeMap;
 
@@ -703,6 +704,7 @@ fn synthesized_elf_preserves_data_and_external_link_requirements() {
             target,
             common: false,
             no_plt: false,
+            unwind: false,
         };
         let artifact = synthesize(source, Language::C, &profile, config).unwrap();
         let file = object::File::parse(artifact.bytes.as_slice()).unwrap();
@@ -836,7 +838,7 @@ fn bound_admission_checks_driver_options_and_namespace_witness() {
         );
     }
     let release = DriverProfile {
-        schema: 2,
+        schema: 3,
         driver,
         catalog,
         contexts: vec![Context {
@@ -851,8 +853,9 @@ fn bound_admission_checks_driver_options_and_namespace_witness() {
                 target: Target::X86_64,
                 common: false,
                 no_plt: true,
+                unwind: false,
             },
-            allow_functions: true,
+            functions: FunctionPolicy::All,
         }],
     };
     let bytes = serde_json::to_vec(&release).unwrap();
@@ -991,7 +994,8 @@ fn macro_expansion_budget_prevents_exponential_work() {
             ObjectConfig {
                 target: Target::X86_64,
                 common: false,
-                no_plt: false
+                no_plt: false,
+                unwind: false,
             }
         )
         .is_none()
@@ -1102,6 +1106,20 @@ fn release_profile_derives_abi_search_and_effective_options_from_observations() 
         )
         .is_err()
     );
+    let default_unwind = produce(
+        driver,
+        evidence(
+            capture,
+            search,
+            &state.replace(
+                "-fasynchronous-unwind-tables [disabled]",
+                "-fasynchronous-unwind-tables [enabled]",
+            ),
+        ),
+    )
+    .unwrap();
+    assert_eq!(default_unwind.contexts[0].functions, FunctionPolicy::All);
+    assert!(default_unwind.contexts[0].object.unwind);
     let protected = produce(
         driver,
         evidence(
@@ -1114,7 +1132,10 @@ fn release_profile_derives_abi_search_and_effective_options_from_observations() 
         ),
     )
     .unwrap();
-    assert!(!protected.contexts[0].allow_functions);
+    assert_eq!(
+        protected.contexts[0].functions,
+        FunctionPolicy::ScalarFrames
+    );
     struct Files;
     impl Namespace for Files {
         fn lookup(&self, path: &Path) -> Lookup {
@@ -1133,6 +1154,34 @@ fn release_profile_derives_abi_search_and_effective_options_from_observations() 
             }
         }
     }
+    let unwind_bytes = serde_json::to_vec(&default_unwind).unwrap();
+    let unwind = BoundProfile::decode(
+        &unwind_bytes,
+        *blake3::hash(&unwind_bytes).as_bytes(),
+        driver,
+        [5; 32],
+    )
+    .unwrap();
+    let generated = unwind
+        .admit(
+            Request {
+                driver,
+                generation: [5; 32],
+                language: Language::C,
+                source: "int f(void) {return 1;}",
+                source_path: Path::new("/src/test.c"),
+                options: &[],
+            },
+            &Files,
+        )
+        .unwrap();
+    use object::Object as _;
+    assert!(
+        object::File::parse(generated.artifact.bytes.as_slice())
+            .unwrap()
+            .section_by_name(".eh_frame")
+            .is_some()
+    );
     let protected_bytes = serde_json::to_vec(&protected).unwrap();
     let data_only = BoundProfile::decode(
         &protected_bytes,
@@ -1153,6 +1202,14 @@ fn release_profile_derives_abi_search_and_effective_options_from_observations() 
     assert!(
         data_only
             .admit(request("int f(void) {return 1;}"), &Files)
+            .is_ok()
+    );
+    assert!(
+        data_only
+            .admit(
+                request("int f(void) {char buffer[16]; buffer[0]=1; return 0;}"),
+                &Files
+            )
             .is_err()
     );
     let bytes = serde_json::to_vec(&release).unwrap();
@@ -1206,6 +1263,7 @@ fn scalar_lowering_tracks_types_addresses_and_definite_initialization() {
             target,
             common: false,
             no_plt: false,
+            unwind: false,
         };
         let artifact = synthesize(source, Language::C, &profile, config).unwrap();
         let file = object::File::parse(artifact.bytes.as_slice()).unwrap();
@@ -1266,4 +1324,104 @@ fn implicit_header_capture_preserves_nested_search_order() {
     );
     assert!(implicit_headers("# 1 \"/usr/include/first.h\" 1\n").is_err());
     assert!(implicit_headers("int hidden;\n").is_err());
+}
+
+#[test]
+fn unwind_tables_describe_generated_frames_across_branch_returns() {
+    use compiler_probe_parser::artifact::{ObjectConfig, Target, synthesize};
+    use gimli::{
+        BaseAddresses, CfaRule, EhFrame, LittleEndian, Register, RegisterRule, UnwindContext,
+        UnwindSection,
+    };
+    use object::{Object, ObjectSection, ObjectSymbol};
+    let profile = Profile::lp64();
+    let source = "extern int choose(void); int probe(void) { int v = choose(); if (v) return v+choose(); return 2; } int leaf(void) { return 7; }";
+    for target in [Target::X86_64, Target::Aarch64] {
+        let artifact = synthesize(
+            source,
+            Language::C,
+            &profile,
+            ObjectConfig {
+                target,
+                common: false,
+                no_plt: false,
+                unwind: true,
+            },
+        )
+        .unwrap();
+        let file = object::File::parse(artifact.bytes.as_slice()).unwrap();
+        let section = file.section_by_name(".eh_frame").unwrap();
+        let mut bytes = section.data().unwrap().to_vec();
+        // Apply the linker's PC-relative .text relocations at two arbitrary,
+        // disjoint virtual addresses. CFI is evaluated at actual code PCs.
+        let eh_base = 0x10000u64;
+        let text_base = 0x20000u64;
+        let relocations = section.relocations().collect::<Vec<_>>();
+        assert_eq!(relocations.len(), 2);
+        for (offset, relocation) in relocations {
+            let at = usize::try_from(offset).unwrap();
+            let delta =
+                i32::try_from(text_base as i64 + relocation.addend() - (eh_base + offset) as i64)
+                    .unwrap();
+            bytes[at..at + 4].copy_from_slice(&delta.to_le_bytes());
+        }
+        let mut eh = EhFrame::new(&bytes, LittleEndian);
+        eh.set_address_size(8);
+        let bases = BaseAddresses::default()
+            .set_eh_frame(eh_base)
+            .set_text(text_base);
+        let (sp, fp, ra, entry, ret_size) = match target {
+            Target::X86_64 => (7, 6, 16, 8, 1),
+            Target::Aarch64 => (31, 29, 30, 0, 4),
+        };
+        for name in ["probe", "leaf"] {
+            let symbol = file
+                .symbols()
+                .find(|symbol| symbol.name().ok() == Some(name))
+                .unwrap();
+            let start = text_base + symbol.address();
+            let last = start + symbol.size() - ret_size;
+            let fde = eh
+                .fde_for_address(&bases, start, EhFrame::cie_from_offset)
+                .unwrap();
+            assert_eq!(fde.initial_address(), start);
+            assert_eq!(fde.len(), symbol.size());
+            let mut context = UnwindContext::new();
+            for pc in [start, last] {
+                let row = fde
+                    .unwind_info_for_address(&eh, &bases, &mut context, pc)
+                    .unwrap();
+                assert_eq!(
+                    row.cfa(),
+                    &CfaRule::RegisterAndOffset {
+                        register: Register(sp),
+                        offset: entry
+                    }
+                );
+                assert_eq!(
+                    row.register(Register(ra)),
+                    if target == Target::X86_64 {
+                        RegisterRule::Offset(-8)
+                    } else {
+                        RegisterRule::SameValue
+                    }
+                );
+            }
+            // The CFA is frame-pointer-relative throughout the body, even
+            // when the generated expression allocates temporary stack space.
+            let body = start + if target == Target::X86_64 { 4 } else { 8 };
+            let row = fde
+                .unwind_info_for_address(&eh, &bases, &mut context, body)
+                .unwrap();
+            assert_eq!(
+                row.cfa(),
+                &CfaRule::RegisterAndOffset {
+                    register: Register(fp),
+                    offset: 16
+                }
+            );
+            assert_eq!(row.register(Register(fp)), RegisterRule::Offset(-16));
+            assert_eq!(row.register(Register(ra)), RegisterRule::Offset(-8));
+        }
+    }
 }

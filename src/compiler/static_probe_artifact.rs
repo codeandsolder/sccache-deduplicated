@@ -104,7 +104,11 @@ impl Candidate {
 }
 
 fn ordinary_environment(env: &[(OsString, OsString)]) -> bool {
-    if !super::static_probe::ordinary_environment(env) {
+    if !env
+        .iter()
+        .any(|(name, value)| name == "PATH" && !value.is_empty())
+        || !super::static_probe::ordinary_environment(env)
+    {
         return false;
     }
     env.iter().all(|(name, value)| {
@@ -112,8 +116,12 @@ fn ordinary_environment(env: &[(OsString, OsString)]) -> bool {
             return true;
         }
         match name.to_str() {
-            Some("PATH") => std::env::split_paths(value)
-                .all(|p| p == Path::new("/usr/bin") || p == Path::new("/bin")),
+            Some("PATH") => {
+                let mut entries = std::env::split_paths(value);
+                std::env::split_paths(compiler_probe_parser::profile_evidence::CAPTURE_PATH)
+                    .all(|expected| entries.next().as_deref() == Some(expected.as_path()))
+                    && entries.all(|entry| entry.is_absolute())
+            }
             Some(
                 "CPATH" | "C_INCLUDE_PATH" | "CPLUS_INCLUDE_PATH" | "OBJC_INCLUDE_PATH"
                 | "LIBRARY_PATH" | "STAGING_DIR" | "COMPILER_RT_PATH" | "XDG_CONFIG_HOME"
@@ -370,7 +378,7 @@ mod tests {
         use compiler_probe_parser::{
             Profile,
             admission::{Context, DriverProfile},
-            artifact::{ObjectConfig, Target},
+            artifact::{FunctionPolicy, ObjectConfig, Target},
             options::{OptionCatalog, OptionSpec},
         };
         use object::{Object, ObjectSection, ObjectSymbol};
@@ -390,7 +398,7 @@ mod tests {
         profile.macros_complete = true;
         profile.include_dirs_complete = true;
         let release = DriverProfile {
-            schema: 2,
+            schema: 3,
             driver: digest.0,
             catalog: OptionCatalog {
                 options: BTreeMap::from([(
@@ -409,8 +417,9 @@ mod tests {
                     target: Target::X86_64,
                     common: false,
                     no_plt: false,
+                    unwind: false,
                 },
-                allow_functions: false,
+                functions: FunctionPolicy::None,
             }],
         };
         fs::write(
@@ -445,7 +454,10 @@ mod tests {
         let header = work.join("sizes.h");
         let args = ["-w", "-c", "test.c", "-o", "test.o"].map(OsString::from);
         let parsed = ParsedArguments::test_compile("test.c", "test.o", Language::C);
-        let environment = vec![("PATH".into(), "/usr/bin:/bin".into())];
+        let environment = vec![(
+            "PATH".into(),
+            compiler_probe_parser::profile_evidence::CAPTURE_PATH.into(),
+        )];
         let run = || {
             synthesize(
                 &managed,

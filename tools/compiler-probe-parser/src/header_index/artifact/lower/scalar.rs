@@ -40,6 +40,14 @@ struct Locals {
     slots: BTreeMap<String, Slot>,
 }
 
+#[derive(Default)]
+struct FrameRequirements {
+    slots: usize,
+    /// An automatic aggregate or array whose storage was elided by the
+    /// small probe backend. GCC may still instrument it in this context.
+    opaque_locals: bool,
+}
+
 fn integer_name(layout: TypeLayout) -> Option<CType> {
     let name = match (layout.rank, layout.signed?) {
         (1, true) => "signed char",
@@ -635,7 +643,7 @@ impl Lower<'_> {
         node: Node<'_>,
         source: &str,
         locals: &mut Locals,
-        slots: &mut usize,
+        frame: &mut FrameRequirements,
         out: &mut Vec<Statement>,
     ) -> Option<()> {
         if !plain(node)
@@ -676,18 +684,21 @@ impl Lower<'_> {
             if decls.iter().any(|n| n.kind() == "init_declarator") {
                 return None;
             }
-            return (self.scan.check_declaration(node, source, &mut locals.names) == Some(true))
-                .then_some(());
+            if self.scan.check_declaration(node, source, &mut locals.names) != Some(true) {
+                return None;
+            }
+            frame.opaque_locals |= !static_storage;
+            return Some(());
         };
         for (name, ty, init) in decls {
             if locals.names.contains_key(&name)
                 || self.scan.index.type_aliases.contains_key(&name)
-                || *slots >= MAX_LOCALS
+                || frame.slots >= MAX_LOCALS
             {
                 return None;
             }
-            let index = *slots;
-            *slots += 1;
+            let index = frame.slots;
+            frame.slots += 1;
             let name_ty = match &ty {
                 CType::Named(name) => name.clone(),
                 _ => "<scalar pointer>".into(),
@@ -724,7 +735,7 @@ impl Lower<'_> {
         node: Node<'_>,
         source: &str,
         locals: &mut Locals,
-        slots: &mut usize,
+        frame: &mut FrameRequirements,
         result: &CType,
         out: &mut Vec<Statement>,
         depth: usize,
@@ -738,7 +749,7 @@ impl Lower<'_> {
                 Some(true)
             }
             "declaration" => {
-                self.local_declaration(node, source, locals, slots, out)?;
+                self.local_declaration(node, source, locals, frame, out)?;
                 Some(false)
             }
             "expression_statement" => {
@@ -774,7 +785,7 @@ impl Lower<'_> {
                         return None;
                     }
                     terminated =
-                        self.statement(child, source, &mut scoped, slots, result, out, depth + 1)?;
+                        self.statement(child, source, &mut scoped, frame, result, out, depth + 1)?;
                 }
                 for (name, slot) in &mut locals.slots {
                     slot.initialized = scoped.slots.get(name)?.initialized;
@@ -792,7 +803,7 @@ impl Lower<'_> {
                     node.child_by_field_name("consequence")?,
                     source,
                     &mut yscope,
-                    slots,
+                    frame,
                     result,
                     &mut yes,
                     depth + 1,
@@ -803,7 +814,7 @@ impl Lower<'_> {
                     } else {
                         alt
                     };
-                    self.statement(alt, source, &mut nscope, slots, result, &mut no, depth + 1)?
+                    self.statement(alt, source, &mut nscope, frame, result, &mut no, depth + 1)?
                 } else {
                     false
                 };
@@ -887,12 +898,12 @@ impl Lower<'_> {
         self.register(name.clone(), signature, local, true, true, None, None)?;
         let mut body = Vec::new();
         let mut locals = Locals::default();
-        let mut slots = 0;
+        let mut frame = FrameRequirements::default();
         let terminated = self.statement(
             node.child_by_field_name("body")?,
             source,
             &mut locals,
-            &mut slots,
+            &mut frame,
             &result,
             &mut body,
             0,
@@ -909,7 +920,8 @@ impl Lower<'_> {
         self.unit.functions.push(Function {
             name,
             local,
-            slots,
+            slots: frame.slots,
+            opaque_locals: frame.opaque_locals,
             body,
         });
         Some(())

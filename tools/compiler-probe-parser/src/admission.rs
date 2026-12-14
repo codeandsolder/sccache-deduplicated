@@ -3,7 +3,7 @@
 //! guessed host ABI or a corpus outcome table.
 use crate::{
     Language, Profile,
-    artifact::{self, Artifact, ObjectConfig},
+    artifact::{self, Artifact, FunctionPolicy, ObjectConfig},
     namespace::{Namespace, Witness},
     options::{OptionCatalog, OptionStatus},
     syntax,
@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const SCHEMA: u32 = 2;
+const SCHEMA: u32 = 3;
 const MAX_PROFILE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SOURCE_BYTES: usize = 128 * 1024;
 
@@ -37,8 +37,8 @@ pub struct Context {
     pub options: Vec<String>,
     pub profile: Profile,
     pub object: ObjectConfig,
-    /// Whether this release context implements function-specific codegen obligations.
-    pub allow_functions: bool,
+    /// The function shapes whose effective instrumentation contract is implemented.
+    pub functions: FunctionPolicy,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -228,7 +228,7 @@ impl BoundProfile {
             request.source,
             &profile,
             context.object,
-            context.allow_functions,
+            context.functions,
             namespace,
             Some(request.source_path.to_owned()),
         )
@@ -285,6 +285,13 @@ fn supported_context_option(arg: &str) -> bool {
             | "-fno-unwind-tables"
             | "-fno-asynchronous-unwind-tables"
             | "-fno-stack-protector"
+            | "-fstack-protector"
+            | "-fstack-protector-strong"
+            | "-fstack-protector-all"
+            | "-fstack-protector-explicit"
+            | "-fstack-clash-protection"
+            | "-funwind-tables"
+            | "-fasynchronous-unwind-tables"
             | "-fno-builtin"
             | "-w"
     ) || arg.starts_with("-mcpu=") && !arg.ends_with("native")
