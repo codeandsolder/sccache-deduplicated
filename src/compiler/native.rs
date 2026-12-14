@@ -153,14 +153,11 @@ impl NativePreparation {
         &self.literal_paths
     }
 
-    /// The retry must discover and hash the newly realized action, not
-    /// retain a digest memo from an abandoned namespace.
+    /// Replan coordinates without discarding physical inode observations.
+    /// The memo validates the current descriptor version independently of
+    /// the namespace projection and never spans compiler invocations.
     pub(super) fn constrain_literal_path(&mut self, path: PathBuf) -> bool {
-        if !self.literal_paths.insert(path) {
-            return false;
-        }
-        self.observed = Arc::default();
-        true
+        self.literal_paths.insert(path)
     }
 
     /// One resolver for installed-file fingerprints and compiler dependency
@@ -1082,6 +1079,7 @@ impl NativeCompilerClient {
     fn dependency_resolver(
         self: &Arc<Self>,
         plan: &CompilerPlan,
+        observed: Arc<InvocationDigests>,
         resolved: &Arc<std::sync::Mutex<Option<CompilerPlan>>>,
     ) -> Option<crate::dist::native::OriginDependencyResolver> {
         plan.spec.discovers_dependencies().then(|| {
@@ -1096,6 +1094,7 @@ impl NativeCompilerClient {
             let mut verified_replay = None;
             let mut native = NativePreparation::new(Arc::clone(self));
             native.live_link = true;
+            native.observed = observed;
             let resolved = Arc::clone(resolved);
             Box::new(
                 move |demand: &crate::build_runtime::wire::DependencyDemand| {
@@ -1114,11 +1113,6 @@ impl NativeCompilerClient {
                         current = initial.clone();
                         attempt_root = current.spec.root.id;
                         attempt_outputs.clone_from(&current.live_companions);
-                        // The invocation memo rechecks mature inode versions. A
-                        // verified replay can reuse those digests during preflight.
-                        if seed.is_none() && verified_replay.is_none() {
-                            native.observed = Arc::default();
-                        }
                         pending_link = None;
                         *resolved
                             .lock()
@@ -1230,6 +1224,7 @@ impl NativeCompilerClient {
     async fn execute(
         self: Arc<Self>,
         plan: CompilerPlan,
+        observed: Arc<InvocationDigests>,
         mode: ActionMode,
         retained: BTreeSet<crate::build_runtime::wire::Ticket>,
         pool: &tokio::runtime::Handle,
@@ -1242,7 +1237,7 @@ impl NativeCompilerClient {
             }
         });
         let resolved = Arc::new(std::sync::Mutex::new(None));
-        let dependency_resolver = self.dependency_resolver(&plan, &resolved);
+        let dependency_resolver = self.dependency_resolver(&plan, observed, &resolved);
         let key = record_native_command(&plan)?;
         let provenance_directory = self.provenance_directory.clone();
         let provenance_limit = self.policy.max_metadata_bytes;
@@ -4010,7 +4005,13 @@ async fn execute_split_link(
     codegen.destinations.clear();
     codegen.codegen_provenance = true;
     let (mut generated, generated_key) = Arc::clone(client)
-        .execute(codegen, mode, BTreeSet::from([lease.token]), pool)
+        .execute(
+            codegen,
+            Arc::clone(&native.observed),
+            mode,
+            BTreeSet::from([lease.token]),
+            pool,
+        )
         .await?;
     reports.push(crate::server::activity::native_stage(NativeCompileReport {
         key: generated_key,
@@ -4040,7 +4041,13 @@ async fn execute_split_link(
         let stage_start = Instant::now();
         crate::server::activity::phase(crate::server::activity::Phase::RunDistributed);
         let (mut linked, key) = Arc::clone(client)
-            .execute(link_plan, mode, BTreeSet::new(), pool)
+            .execute(
+                link_plan,
+                Arc::clone(&native.observed),
+                mode,
+                BTreeSet::new(),
+                pool,
+            )
             .await?;
         reports.push(crate::server::activity::native_stage(NativeCompileReport {
             key,
@@ -4213,7 +4220,13 @@ pub(super) async fn compile(
         }
         let stage_start = Instant::now();
         let result = Arc::clone(client)
-            .execute(plan, mode, BTreeSet::new(), pool)
+            .execute(
+                plan,
+                Arc::clone(&invocation.observed),
+                mode,
+                BTreeSet::new(),
+                pool,
+            )
             .await;
         // Preserve completed stages even when their delivered result needs a
         // physical replay. The successful compiler work already happened.

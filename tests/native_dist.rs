@@ -5977,22 +5977,14 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
         .prefix("native-mixed-cargo-")
         .tempdir_in("/tmp")?;
     let root = temp.path().canonicalize()?;
-    let collector = TraceCollector::start()?;
-    let fleet = Fleet::start_isolated(
-        &root,
-        BTreeMap::new(),
-        sccache::build_runtime::PackageTransferCost::default(),
-        Some(&collector.endpoint),
-        120,
-        Some(seed::fixture_storage()?),
-    )?;
+    let fleet = Fleet::start_warm(&root, 120)?;
     let provenance = root.join("provenance");
     let mut service = cargo_fixture_service(
         &root,
         &fleet,
         Some(provenance.clone()),
         ConnectionLimits::default(),
-        Some(trace_config(&root, &collector.endpoint, "client")),
+        None,
     )?;
     let workspace = root.join("workspace");
     write_mixed_cargo_graph(&workspace)?;
@@ -6041,32 +6033,6 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
     let warm_evidence = cargo_traffic::ExecutionEvidence::read(&provenance)?;
     let executions =
         |stats: &sccache::server::ServerStats| stats.dist_compiles.values().sum::<usize>();
-    let spans = collector.collect(|spans| {
-        spans.iter().filter(|span| span.name == "native_stage"
-            && trace_attribute(span, "sccache.outcome").as_deref() == Some("worker")).count() >= executions(&warm)
-    })?;
-    let mut by_key = BTreeMap::new();
-    for span in spans.iter().filter(|span| span.name == "native_stage"
-        && trace_attribute(span, "sccache.outcome").as_deref() == Some("worker")) {
-        let key = trace_attribute(span, "sccache.action_key").context("missing stage key")?;
-        let root = spans.iter().find(|root| root.trace_id == span.trace_id && root.name == "compile" && root.parent_span_id.is_empty());
-        by_key.entry(key).or_insert_with(Vec::new).push((
-            trace_attribute(span, "sccache.stage"),
-            root.and_then(|root| trace_attribute(root, "sccache.output")),
-            span.start_time_unix_nano,
-            span.end_time_unix_nano,
-            blake3::Hash::from_bytes({
-                let mut id = [0; 32];
-                id[..span.trace_id.len()].copy_from_slice(&span.trace_id);
-                id
-            }).to_hex().to_string(),
-        ));
-    }
-    for (key, stages) in by_key {
-        if stages.len() > 1 {
-            eprintln!("Repeated worker action {key}: {stages:?}");
-        }
-    }
     warm_evidence.verify_reuse(&cold_evidence, executions(&warm) - executions(&cold))?;
     verify_expired_cargo_leases(&root)?;
     // The full-export mode uses ordinary persistent Cargo build directories
