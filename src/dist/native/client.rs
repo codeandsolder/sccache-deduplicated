@@ -949,6 +949,10 @@ impl NativeCacheClient {
         self.acquire_action_checked(spec, inputs, ActionSelection::ordinary(policy), selected)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keep the admission transaction and reservation ownership together"
+    )]
     fn acquire_action_checked(
         &self,
         spec: &ExecutionSpec,

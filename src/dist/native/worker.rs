@@ -773,10 +773,6 @@ impl NativeCacheClient {
         .await
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one worker publication transaction owns validation, leases, receipt and completion"
-    )]
     async fn publish_execution(
         &self,
         context: ExecutionContext<'_>,

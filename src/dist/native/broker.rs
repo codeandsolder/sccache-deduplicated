@@ -226,10 +226,6 @@ fn validate_offer(
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "one connection owns the result delivery protocol and its state transitions"
-)]
 fn serve_inner(
     client: &NativeCacheClient,
     policy: &NativeNamespacePolicy,
@@ -447,7 +443,7 @@ pub async fn run_action(
     let cancellation = action.cancellation().clone().drop_guard();
     let result = connection_task(connection, move |connection| {
         crate::server::activity::sync_scope(activity, || {
-            let mut inputs = LocalInputs::new(&spec, &inputs)?;
+            let inputs = LocalInputs::new(&spec, &inputs)?;
             let destinations = verify_destinations(&spec, &destinations)?;
             ensure!(
                 matches!(
@@ -461,7 +457,7 @@ pub async fn run_action(
                 &policy,
                 &spec,
                 &build_policy,
-                &mut inputs,
+                &inputs,
                 &destinations,
                 retained,
             );
@@ -515,7 +511,7 @@ fn run_inner(
     policy: &NativeNamespacePolicy,
     spec: &ExecutionSpec,
     build_policy: &NativeBuildPolicy,
-    inputs: &mut LocalInputs<'_>,
+    inputs: &LocalInputs<'_>,
     destinations: &BTreeMap<String, PathBuf>,
     retained: BTreeSet<crate::build_runtime::wire::Ticket>,
 ) -> Result<NativeBuildResult> {
@@ -724,7 +720,7 @@ struct EarlyInstall<'a> {
 
 fn receive_result_event(
     stream: &mut pipe::CallerStream<'_>,
-    inputs: &mut LocalInputs<'_>,
+    inputs: &LocalInputs<'_>,
     buffer: &mut [u8],
     limit: u64,
     event_limit: u64,

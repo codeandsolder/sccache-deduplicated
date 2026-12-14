@@ -1761,9 +1761,8 @@ impl Resolver<'_> {
                 let Operand::File(path, _) = operand else {
                     continue;
                 };
-                let path = match self.find(path, None) {
-                    Ok(Some(path)) => path,
-                    Ok(None) | Err(_) => continue,
+                let Ok(Some(path)) = self.find(path, None) else {
+                    continue;
                 };
                 if (self.file_state)(&path)? == LinkFileState::Caller
                     && let Some(identity) = Identity::read(&(self.physical)(&path)?)?

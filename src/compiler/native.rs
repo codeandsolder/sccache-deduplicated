@@ -2197,7 +2197,7 @@ impl CompilerPlan {
             } else {
                 self.spec.outputs.insert(name.clone(), declared);
             }
-            if let Some(previous) = self.destinations.insert(name.clone(), destination.clone()) {
+            if let Some(previous) = self.destinations.insert(name, destination.clone()) {
                 ensure!(
                     previous == destination,
                     "linker companion destination changed"
