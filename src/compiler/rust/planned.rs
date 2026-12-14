@@ -10,7 +10,7 @@ use super::{
 };
 use crate::build_runtime::{CompilerPlanRequest, ContentId};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
 };
@@ -78,17 +78,51 @@ impl RustHasher {
             inputs.extend(policy.files);
             policy.directories
         });
+        let (source_files, directories) = declared_source_tree(plan, &cwd, &env_vars)?;
+        let mut scan_files = source_files.clone();
         if plan.registry.is_some() {
             inputs.retain(|p| !p.starts_with(plan.source.as_path()));
         } else {
-            let (files, directories) = declared_source_tree(plan, &cwd, &env_vars)?;
-            inputs.extend(files);
+            inputs.extend(source_files);
             observed_dirs.extend(directories);
         }
+        if let Some(generated) = &plan.generated {
+            inputs.remove(generated.as_path());
+            for entry in walkdir::WalkDir::new(generated.as_path()).follow_links(true) {
+                let entry = entry?;
+                if entry.file_type().is_dir() {
+                    observed_dirs.push(entry.into_path());
+                } else if entry.file_type().is_file() {
+                    scan_files.insert(entry.path().to_owned());
+                    inputs.insert(entry.into_path());
+                }
+            }
+        }
+        let captured = super::planned_environment::capture(&scan_files, &env_vars)?;
+        inputs.extend(
+            captured
+                .references
+                .into_iter()
+                .filter(|path| plan.registry.is_none() || !path.starts_with(plan.source.as_path())),
+        );
+        let mut env_dep_names = captured.literal;
+        if let Some(manifest) = super::cargo_manifest_input(&env_vars, &cwd) {
+            let declarations = super::cargo_manifest_declared_inputs(&manifest)?;
+            env_dep_names.extend(declarations.environment);
+            inputs.extend(declarations.files);
+        }
+        let generated_files = captured
+            .bytes
+            .into_iter()
+            .filter(|(path, _)| plan.registry.is_none() || !path.starts_with(plan.source.as_path()))
+            .collect();
         if let Some(paths) = canonical_paths.as_mut() {
             paths.allow_literal_inputs();
             let mut relocated = arguments.clone();
-            if operands::prepare(&mut relocated, paths, &cwd).is_some() {
+            if paths.constrain_observed_environment(&env_vars, &env_dep_names, &cwd)
+                && paths.preserve_literal_input_paths(inputs.iter().map(PathBuf::as_path))
+                && operands::prepare(&mut relocated, paths, &cwd).is_some()
+            {
                 arguments = relocated;
             } else {
                 canonical_paths = None;
@@ -217,7 +251,7 @@ impl RustHasher {
                 sysroot: self.sysroot.clone(),
                 arguments,
                 inputs: inputs.into_iter().collect(),
-                generated_files: BTreeMap::new(),
+                generated_files,
                 delivery: RustDelivery::default(),
                 outputs,
                 crate_link_paths: self.parsed_args.crate_link_paths.clone(),
@@ -226,7 +260,7 @@ impl RustHasher {
                 crate_name: self.parsed_args.crate_name.clone(),
                 cwd,
                 env_vars,
-                env_dep_names: HashSet::new(),
+                env_dep_names,
                 eligibility: NativeEligibility::Ready,
                 dlltool_search_dirs: dlltool
                     .as_ref()

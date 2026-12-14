@@ -60,6 +60,8 @@ mod input_roles;
 mod operands;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 mod planned;
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+mod planned_environment;
 use input_roles::{RustInputRoles, extern_bindings, extern_operands, hash_rust_extern_bindings};
 #[cfg(all(
     feature = "dist-client",
