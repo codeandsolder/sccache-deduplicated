@@ -426,7 +426,7 @@ impl NativeStore {
         accept: impl FnOnce(&PackageRecord) -> Result<bool>,
         lease: impl FnOnce(
             TreeId,
-            super::trees::TreeRecord<'_>,
+            &super::trees::TreeRecord<'_>,
             MutexGuard<'_, Pins>,
         ) -> Result<Option<T>>,
     ) -> Result<Option<(PackageRecord, T)>> {
@@ -451,7 +451,7 @@ impl NativeStore {
         let singletons = read.open_table(SINGLETON_TREES)?;
         let tree = super::trees::tree_record(&trees, &singletons, id)?
             .context("indexed package tree missing")?;
-        Ok(lease(id, tree, pins)?.map(|lease| (record, lease)))
+        Ok(lease(id, &tree, pins)?.map(|lease| (record, lease)))
     }
 
     /// Resolve durable locations for a pinned, verified package.

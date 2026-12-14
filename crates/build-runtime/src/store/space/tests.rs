@@ -2466,6 +2466,68 @@ fn healthy_maintenance_prunes_only_redundant_singletons() -> Result<()> {
 }
 
 #[test]
+fn compaction_follows_new_coverage_and_released_pins_without_a_sweep_delay() -> Result<()> {
+    let temp = crate::store::immediate_allocation_tempdir()?;
+    let store = NativeStore::open(temp.path())?;
+    // Initialize the shared graph before any roots exist.
+    assert_eq!(store.compact_retention(8)?, 0);
+    let staged = store.stage(&b"new direct coverage"[..])?;
+    let singleton = NativeStore::blob_retention_manifest(staged.reference())?;
+    let synthetic = store.publish_tree(&singleton, vec![staged])?;
+    assert_eq!(store.compact_retention(8)?, 0);
+    let mut ordinary = singleton;
+    ordinary.root.mode = 0o700;
+    let durable = store.publish_tree(&ordinary, vec![])?;
+    let lease = store.lookup_tree(synthetic)?.context("missing singleton")?;
+    assert_eq!(store.compact_retention(8)?, 0);
+    drop(lease);
+    assert_eq!(store.compact_retention(8)?, 1);
+    assert!(store.lookup_tree(synthetic)?.is_none());
+    assert!(store.lookup_tree(durable)?.is_some());
+    assert_eq!(store.compact_retention(8)?, 0);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn compaction_excludes_coverage_that_becomes_incremental() -> Result<()> {
+    let temp = crate::store::immediate_allocation_tempdir()?;
+    let store = NativeStore::open(temp.path())?;
+    let staged = store.stage(&b"advisory coverage"[..])?;
+    let singleton = NativeStore::blob_retention_manifest(staged.reference())?;
+    let synthetic = store.publish_tree(&singleton, vec![staged])?;
+    let mut ordinary = singleton;
+    ordinary.root.mode = 0o700;
+    let durable = store.publish_tree(&ordinary, vec![])?;
+    let singleton_pin = store.lookup_tree(synthetic)?.context("missing singleton")?;
+    assert_eq!(store.compact_retention(8)?, 0);
+    let identity = crate::IncrementalIdentity {
+        family: ContentId::of(b"compaction family"),
+        disambiguator: ContentId::of(b"compaction crate"),
+    };
+    let tree = store
+        .lookup_tree(durable)?
+        .context("missing incremental tree")?;
+    store.remember_incremental(identity, store.begin_incremental()?, tree)?;
+    drop(singleton_pin);
+    // The same direct ownership remains, but advisory coverage is not durable.
+    assert_eq!(store.compact_retention(8)?, 0);
+    let head = store
+        .incremental_head(identity.family())?
+        .context("missing head")?;
+    let pin = store.lookup_tree(durable)?.context("missing head tree")?;
+    assert!(store.retire_incremental(identity.family(), head)?);
+    // Pending retirement must not be mistaken for durable coverage either.
+    assert_eq!(store.compact_retention(8)?, 0);
+    drop(pin);
+    store.reclaim_retired_incremental(8)?;
+    assert!(store.lookup_tree(durable)?.is_none());
+    assert!(store.lookup_tree(synthetic)?.is_some());
+    assert_eq!(store.compact_retention(8)?, 0);
+    Ok(())
+}
+
+#[test]
 fn compaction_and_group_eviction_respect_newly_acquired_leases() -> Result<()> {
     let temp = crate::store::immediate_allocation_tempdir()?;
     let store = NativeStore::open(temp.path())?;

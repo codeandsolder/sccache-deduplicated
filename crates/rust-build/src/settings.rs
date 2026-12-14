@@ -52,42 +52,6 @@ fn output(command: &mut Command) -> Result<String> {
     Ok(String::from_utf8(result.stdout)?.trim_end().to_owned())
 }
 
-/// Resolve the explicitly selected tool or the active toolchain executable.
-///
-/// # Errors
-/// Unavailable executable or failed toolchain selection.
-pub fn tool(
-    name: &str,
-    explicit: Option<&Path>,
-    toolchain: Option<&str>,
-    cwd: &Path,
-) -> Result<PathBuf> {
-    let path = std::env::var_os("PATH");
-    if let Some(executable) = explicit {
-        return Ok(which::which_in(executable, path, cwd)?);
-    }
-    // A missing rustup executable permits an ordinary system installation.
-    // A present but failing rustup must not silently change the toolchain.
-    let rustup = match which::which_in("rustup", path.clone(), cwd) {
-        Ok(rustup) => rustup,
-        Err(which::Error::CannotFindBinaryPath) if toolchain.is_none() => {
-            return Ok(which::which_in(name, path, cwd)?);
-        }
-        Err(error) => return Err(error.into()),
-    };
-    let mut command = Command::new(rustup);
-    command.current_dir(cwd).arg("which");
-    if let Some(toolchain) = toolchain {
-        command.args(["--toolchain", toolchain]);
-    }
-    let executable = PathBuf::from(output(command.arg(name))?);
-    ensure!(
-        executable.is_absolute() && executable.is_file(),
-        "rustup returned an invalid {name} executable"
-    );
-    Ok(executable)
-}
-
 /// Select a companion executable from the actual compiler installation.
 ///
 /// # Errors
@@ -192,38 +156,42 @@ pub struct CompilerIdentity {
 }
 
 impl CompilerIdentity {
-    /// Select the compiler and read its version without target probes.
+    /// Inspect an explicitly supplied executable, never an implicit Rustup selection.
     ///
     /// # Errors
-    /// Missing compiler or invalid version response.
-    pub fn discover(cwd: &Path, rustc: Option<&Path>, toolchain: Option<&str>) -> Result<Self> {
-        Self::inspect(cwd, tool("rustc", rustc, toolchain, cwd)?, None)
+    /// Missing executable or invalid version response.
+    pub fn from_executable(cwd: &Path, rustc: &Path) -> Result<Self> {
+        let rustc = cwd.join(rustc);
+        ensure!(
+            rustc.is_file(),
+            "explicit compiler is not a file: {}",
+            rustc.display()
+        );
+        Self::inspect(cwd, rustc, None)
     }
 
-    /// Select a compiler in an explicitly pinned installation.
+    #[cfg(test)]
+    pub(crate) fn test_toolchain(cwd: &Path) -> Result<Self> {
+        Self::from_executable(cwd, &crate::test_support::rustc()?)
+    }
+
+    /// Select a compiler in a declared immutable installation.
     ///
     /// # Errors
     /// Invalid installation, escaping executable or incompatible sysroot.
     pub fn from_root(cwd: &Path, root: &Path) -> Result<Self> {
         let root = cwd.join(root).canonicalize()?;
         let compiler = installation_tool(&root, "rustc")?;
-        if let Some(compilers) = installation_compilers(&root)? {
-            let key = format!("bin/rustc{}", std::env::consts::EXE_SUFFIX);
-            let Some(sccache_build::CompilerDriver::Rust {
-                verbose_version, ..
-            }) = compilers.get(key.as_bytes())
-            else {
-                bail!("rustc not declared in installation metadata");
-            };
-            return Self::from_version(cwd, compiler, Some(root), verbose_version.clone());
-        }
-        let sysroot = compiler_sysroot(&compiler, cwd)?;
-        ensure!(
-            sysroot == root,
-            "rustc reported a different sysroot: {}",
-            sysroot.display()
-        );
-        Self::inspect(cwd, compiler, Some(sysroot))
+        let compilers =
+            installation_compilers(&root)?.context("missing managed compiler descriptors")?;
+        let key = format!("bin/rustc{}", std::env::consts::EXE_SUFFIX);
+        let Some(sccache_build::CompilerDriver::Rust {
+            verbose_version, ..
+        }) = compilers.get(key.as_bytes())
+        else {
+            bail!("rustc not declared in installation metadata");
+        };
+        Self::from_version(cwd, compiler, Some(root), verbose_version.clone())
     }
 
     fn inspect(cwd: &Path, rustc: PathBuf, sysroot: Option<PathBuf>) -> Result<Self> {
@@ -1026,7 +994,7 @@ esac
         fs::set_permissions(&rustc, fs::Permissions::from_mode(0o755))?;
         let settings = Settings::default();
         let toolchain =
-            CompilerIdentity::discover(&root, Some(&rustc), None)?.platforms(None, &settings)?;
+            CompilerIdentity::from_executable(&root, &rustc)?.platforms(None, &settings)?;
         assert_eq!(fs::read_to_string(&probe_log)?, "-vV\n--print cfg\n");
         assert!(toolchain.rustdoc().is_err());
         assert_eq!(
@@ -1036,13 +1004,22 @@ esac
         fs::write(bin.join("rustdoc"), b"selected companion")?;
         assert_eq!(toolchain.rustdoc()?, bin.join("rustdoc"));
         fs::write(&probe_log, b"")?;
+        assert!(CompilerIdentity::from_root(&root, &root).is_err());
+        assert_eq!(fs::read_to_string(&probe_log)?, "");
+        sccache_build::write_compiler_descriptors(
+            fs::File::create(root.join(sccache_build::COMPILER_METADATA_PATH))?,
+            &BTreeMap::from([(
+                sccache_build::TreePath::new(b"bin/rustc".to_vec())?,
+                sccache_build::CompilerDriver::Rust {
+                    verbose_version:
+                        "rustc 1.99.0\nrelease: 1.99.0\nhost: x86_64-unknown-linux-gnu\n".into(),
+                    clippy_metadata: None,
+                },
+            )]),
+        )?;
         let pinned = CompilerIdentity::from_root(&root, &root)?.platforms(None, &settings)?;
         assert_eq!(pinned.rustdoc()?, bin.join("rustdoc"));
-        // Pinned installations verify once up front, not again at lowering.
-        assert_eq!(
-            fs::read_to_string(&probe_log)?,
-            "--print=sysroot\n-vV\n--print cfg\n"
-        );
+        assert_eq!(fs::read_to_string(&probe_log)?, "--print cfg\n");
         Ok(())
     }
 
@@ -1301,7 +1278,7 @@ rustflags = ["--cfg", "predicate"]
     #[test]
     fn compiler_cfg_reaches_fixed_point_and_rejects_cycles() -> Result<()> {
         let cwd = std::env::current_dir()?;
-        let rustc = tool("rustc", None, None, &cwd)?;
+        let rustc = crate::test_support::rustc()?;
         let settings = Settings {
             document: toml::from_str(
                 r#"

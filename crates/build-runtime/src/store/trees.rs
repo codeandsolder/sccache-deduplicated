@@ -26,7 +26,7 @@ enum TreeEviction {
 // A root pin and verified declaration, not a proof of blob availability.
 // Only full availability validation can turn this into a public content lease.
 pub(super) struct PinnedTreeRecord {
-    pub(super) pin: TreePin,
+    pub(super) _pin: TreePin,
     pub(super) manifest: TreeManifest,
     pub(super) blobs: BTreeMap<ContentId, u64>,
 }
@@ -653,7 +653,7 @@ impl NativeStore {
     fn lease_verified_tree_record(
         &self,
         tree: &VerifiedOwnerManifest<TreeManifest>,
-        record: TreeRecord<'_>,
+        record: &TreeRecord<'_>,
         pins: MutexGuard<'_, Pins>,
     ) -> Result<Option<TreeLease>> {
         let id = tree.id();
@@ -702,7 +702,7 @@ impl NativeStore {
         id: TreeId,
         read: &ReadTransaction,
         pins: MutexGuard<'_, Pins>,
-        lease: impl FnOnce(TreeRecord<'_>, MutexGuard<'_, Pins>) -> Result<Option<T>>,
+        lease: impl FnOnce(&TreeRecord<'_>, MutexGuard<'_, Pins>) -> Result<Option<T>>,
     ) -> Result<Option<T>> {
         if pins.evicting.contains(&Root::Tree(id)) {
             return Ok(None);
@@ -712,7 +712,7 @@ impl NativeStore {
         let Some(record) = tree_record(&trees, &singletons, id)? else {
             return Ok(None);
         };
-        lease(record, pins)
+        lease(&record, pins)
     }
 
     // The caller has resolved the indexed root and checked eviction under
@@ -736,12 +736,12 @@ impl NativeStore {
     pub(super) fn lease_indexed_tree_record(
         &self,
         id: TreeId,
-        record: TreeRecord<'_>,
+        record: &TreeRecord<'_>,
         pins: MutexGuard<'_, Pins>,
     ) -> Result<Option<TreeLease>> {
         let pin = self.pin_indexed_tree(id, pins)?;
         self.shared_tree_value(id, || {
-            let manifest = self.decode_tree_declaration(&record)?;
+            let manifest = self.decode_tree_declaration(record)?;
             let (actual, blobs) = manifest.identity_and_blobs()?;
             #[cfg(test)]
             self.inner
@@ -765,7 +765,7 @@ impl NativeStore {
     pub(super) fn pin_owner_tree_record(
         &self,
         id: TreeId,
-        record: TreeRecord<'_>,
+        record: &TreeRecord<'_>,
         pins: MutexGuard<'_, Pins>,
         required: &BTreeMap<ContentId, u64>,
     ) -> Result<Option<TreePin>> {
@@ -778,7 +778,7 @@ impl NativeStore {
                 "owner package closure does not match indexed tree"
             );
         } else {
-            let manifest = self.decode_tree_declaration(&record)?;
+            let manifest = self.decode_tree_declaration(record)?;
             let (actual, blobs) = manifest.identity_and_blobs()?;
             #[cfg(test)]
             self.inner
@@ -812,13 +812,13 @@ impl NativeStore {
     fn pin_tree_record(
         &self,
         id: TreeId,
-        record: TreeRecord<'_>,
+        record: &TreeRecord<'_>,
         pins: MutexGuard<'_, Pins>,
     ) -> Result<PinnedTreeRecord> {
         // Pin before validating the manifest and files, without retaining
         // the shared pin mutex during filesystem or digest work.
         let pin = self.pin_indexed_tree(id, pins)?;
-        let manifest = self.decode_tree_declaration(&record)?;
+        let manifest = self.decode_tree_declaration(record)?;
         let (actual, blobs) = manifest.identity_and_blobs()?;
         #[cfg(test)]
         self.inner
@@ -826,7 +826,7 @@ impl NativeStore {
             .tree_verification(manifest.entries.len(), blobs.len());
         ensure!(actual == id, "invalid indexed tree");
         Ok(PinnedTreeRecord {
-            pin,
+            _pin: pin,
             manifest,
             blobs,
         })
