@@ -10,4 +10,4 @@ workers together to distributed protocol 48. Rollback requires the same
 coordinated drain. Clients should be updated with the fleet bundle. No change
 to execution identity, persistent CAS layout or result keys.
 
-Schema-change: fa3ddd855fa87a8b98da17085826e842f6571f644b81cc9fff1f7b4f5a0f51ee
+Schema-change: 93c9877fc105c151e1e290f490cb4eebf8574f9f7b42a517a88319cf62dcdad1
