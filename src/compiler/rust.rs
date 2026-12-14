@@ -3772,6 +3772,8 @@ pub(super) struct NativeLinkDiscovery {
     pub linker: Option<OsString>,
     pub flavor: Option<String>,
     pub lld: Option<bool>,
+    pub pre_link_args: Vec<OsString>,
+    pub link_args: Vec<OsString>,
 }
 
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -3788,6 +3790,10 @@ pub(super) fn native_link_discovery(args: &[OsString]) -> Result<NativeLinkDisco
                 value: Some(value),
             })) => match opt.as_str() {
                 "linker" => discovery.linker = Some(value.into()),
+                "link-arg" => discovery.link_args.push(value.into()),
+                "link-args" => discovery
+                    .link_args
+                    .extend(value.split_whitespace().map(OsString::from)),
                 "linker-flavor" => discovery.flavor = Some(value.clone()),
                 "linker-features" => {
                     for feature in value.split(',') {
@@ -3798,6 +3804,16 @@ pub(super) fn native_link_discovery(args: &[OsString]) -> Result<NativeLinkDisco
                         }
                     }
                 }
+                _ => {}
+            },
+            Some(Unstable(ArgAssignment {
+                key: opt,
+                value: Some(value),
+            })) => match opt.as_str() {
+                "pre-link-arg" => discovery.pre_link_args.push(value.into()),
+                "pre-link-args" => discovery
+                    .pre_link_args
+                    .extend(value.split_whitespace().map(OsString::from)),
                 _ => {}
             },
             _ => {}

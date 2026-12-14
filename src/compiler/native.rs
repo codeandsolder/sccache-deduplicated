@@ -4463,6 +4463,10 @@ pub(super) async fn compile(
             )?;
             let direct_link =
                 packagers.is_direct_link() || matches!(split, Some(RustLinkExecution::Whole(_)));
+            let mut scratch_directories = scratch_directories;
+            if let Some(RustLinkExecution::Whole(inputs)) = &split {
+                scratch_directories.extend(inputs.explicit_output_directories(&remote.arguments)?);
+            }
             let stdout_artifact = StdoutArtifact::prepare(&mut outputs)?;
             let mut plan = CompilerPlan::prepare(
                 remote,

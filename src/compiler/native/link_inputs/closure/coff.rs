@@ -659,6 +659,21 @@ impl CoffInputs {
     }
 }
 
+// Only explicit destinations are needed for the writable-directory plan.
+// Default names are located beside the primary compiler output.
+pub(super) fn explicit_output_paths(
+    words: Vec<OsString>,
+    reproduce: Option<&Path>,
+) -> Result<BTreeSet<PathBuf>> {
+    let mut plan = CoffInputs::parse(words)?;
+    plan.select_reproduction(reproduce);
+    Ok(plan
+        .outputs
+        .into_values()
+        .chain(plan.pdb.destination)
+        .collect())
+}
+
 pub(super) fn ignores_environment(words: &[OsString]) -> Result<bool> {
     Ok(CoffInputs::parse(words.to_vec())?
         .flags
