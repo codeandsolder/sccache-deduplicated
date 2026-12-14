@@ -160,7 +160,7 @@ jobs:
       - name: Check package selection
         run: scripts/btls-native-package check "$RUNNER_TEMP/btls-native" x86_64-unknown-linux-gnu
       - name: Finalize mandatory sccache
-        if: always() && steps.restore.outputs.cache-hit != 'true' && steps.identity.outcome == 'success'
+        if: always()
         uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@366daa3cd9126c4c532ad4e43ac52eb538a96b69 # ci-release
       - name: Save reusable native package
         if: steps.restore.outputs.cache-hit != 'true'
