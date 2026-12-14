@@ -2410,13 +2410,13 @@ impl CompilerPlan {
                 toolchain.installed,
                 toolchain.environment.as_deref(),
             ),
-            (
-                &source_coordinates,
-                &toolchain.coordinates,
+            ExecutionSources {
+                source_coordinates: &source_coordinates,
+                toolchain_coordinates: &toolchain.coordinates,
                 inputs,
                 registry,
                 link_tree,
-            ),
+            },
         )?;
         let compiler_result = prepare_compiler_identity(
             compiler_result,
@@ -2495,6 +2495,14 @@ fn image_mount_exclusions(
     Ok(excluded)
 }
 
+struct ExecutionSources<'a> {
+    source_coordinates: &'a dist::PathLayout,
+    toolchain_coordinates: &'a dist::PathLayout,
+    inputs: PreparedTree,
+    registry: Option<(PreparedTree, TreeLayer)>,
+    link_tree: Option<PreparedTree>,
+}
+
 fn prepare_execution_layout(
     layout: pkg::CompilerInputs,
     scratch: &mut BTreeSet<BuildPath>,
@@ -2504,13 +2512,13 @@ fn prepare_execution_layout(
         Vec<PreparedTree>,
         Option<&crate::server::shared::installations::PreparedEnvironment>,
     ),
-    (source_coordinates, toolchain_coordinates, inputs, registry, link_tree): (
-        &dist::PathLayout,
-        &dist::PathLayout,
-        PreparedTree,
-        Option<(PreparedTree, TreeLayer)>,
-        Option<PreparedTree>,
-    ),
+    ExecutionSources {
+        source_coordinates,
+        toolchain_coordinates,
+        inputs,
+        registry,
+        link_tree,
+    }: ExecutionSources<'_>,
 ) -> Result<PreparedExecutionLayout> {
     let (paths, private_roots) = outputs;
     let layout = layout.into_native_mapping()?.prepare()?;

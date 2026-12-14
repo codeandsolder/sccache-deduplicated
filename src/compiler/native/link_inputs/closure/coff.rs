@@ -659,23 +659,12 @@ impl CoffInputs {
     }
 }
 
-// Only explicit destinations are needed for the writable-directory plan.
-// Default names are located beside the primary compiler output.
-pub(super) fn explicit_output_paths(
+pub(super) fn declared_paths(
     words: Vec<OsString>,
     reproduce: Option<&Path>,
-) -> Result<BTreeSet<PathBuf>> {
+) -> Result<super::DeclaredPaths> {
     let mut plan = CoffInputs::parse(words)?;
     plan.select_reproduction(reproduce);
-    Ok(plan
-        .outputs
-        .into_values()
-        .chain(plan.pdb.destination)
-        .collect())
-}
-
-pub(super) fn declared_paths(words: Vec<OsString>) -> Result<super::DeclaredPaths> {
-    let mut plan = CoffInputs::parse(words)?;
     let mut files: BTreeSet<_> = plan
         .files
         .into_iter()
@@ -692,6 +681,11 @@ pub(super) fn declared_paths(words: Vec<OsString>) -> Result<super::DeclaredPath
     Ok(super::DeclaredPaths {
         files,
         search: plan.search.into_iter().collect(),
+        outputs: plan
+            .outputs
+            .into_values()
+            .chain(plan.pdb.destination)
+            .collect(),
     })
 }
 

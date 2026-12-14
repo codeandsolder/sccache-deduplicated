@@ -22,6 +22,8 @@ pub(super) struct Fragment {
     responses: BTreeMap<PathBuf, Vec<u8>>,
     tools: BTreeSet<PathBuf>,
     sdk_roots: BTreeSet<PathBuf>,
+    linker_words: Vec<OsString>,
+    native_search: Vec<PathBuf>,
 }
 
 fn driver_words(words: Vec<OsString>, fragment: &mut Fragment) -> Vec<OsString> {
@@ -94,7 +96,10 @@ impl LinkInputs {
         };
         let options = crate::compiler::rust::native_link_discovery(arguments)?;
         let mut fragment = Fragment::default();
-        fragment.search.extend(options.native_search);
+        fragment.native_search = options.native_search;
+        fragment
+            .search
+            .extend(fragment.native_search.iter().cloned());
         let mut words = options.pre_link_args;
         words.extend(options.link_args);
         let coff = matches!(target.flavor.as_str(), "msvc" | "msvc-lld");
@@ -129,8 +134,9 @@ impl LinkInputs {
             .rev()
             .find(|(name, _)| name == "LLD_REPRODUCE")
             .map(|(_, value)| Path::new(value));
-        fragment.outputs = closure::explicit_output_paths(words.clone(), coff, reproduce)?;
-        let declared = closure::declared_paths(words, coff)?;
+        let declared = closure::declared_paths(words.clone(), coff, reproduce)?;
+        fragment.outputs = declared.outputs;
+        fragment.linker_words = words;
         fragment.files.extend(declared.files);
         fragment.search.extend(declared.search);
         Ok(fragment)
@@ -149,22 +155,42 @@ fn link_file(path: &Path) -> bool {
         .is_some_and(|name| name.as_bytes().windows(4).any(|part| part == b".so."))
 }
 
-/// Explicit native search directories belong to the action, not the SDK.
-/// Capture their library candidates without walking unrelated source files.
-fn capture_search(builder: &mut pkg::ToolchainPackageBuilder, directory: &Path) -> Result<()> {
+/// Native search directories contain libraries which can be selected by
+/// compiler-emitted metadata as well as by an explicit linker argument.
+fn search_candidates(directory: &Path) -> Result<BTreeSet<PathBuf>> {
+    let mut files = BTreeSet::new();
     if directory.is_dir() {
-        builder.add_dir(directory)?;
         for entry in std::fs::read_dir(directory)? {
             let path = entry?.path();
             if link_file(&path) && path.is_file() {
-                builder.add_file(path)?;
+                files.insert(path);
             }
         }
     }
-    Ok(())
+    Ok(files)
+}
+
+/// Only inspect actual containers. Ordinary ELF, COFF and regular archives
+/// already have their complete contents in the declared input file.
+fn external_container(path: &Path) -> Result<bool> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path)?;
+    let mut prefix = [0; 64];
+    let length = file.read(&mut prefix)?;
+    let prefix = &prefix[..length];
+    Ok(prefix.starts_with(b"!<thin>\n")
+        || (!prefix.is_empty()
+            && prefix
+                .iter()
+                .all(|byte| byte.is_ascii_graphic() || byte.is_ascii_whitespace())
+            && !prefix.starts_with(b"!<arch>\n")
+            && object::FileKind::parse(prefix).is_err()))
 }
 
 fn capture_sdk_root(builder: &mut pkg::ToolchainPackageBuilder, root: &Path) -> Result<()> {
+    if root == Path::new("/") {
+        return Ok(());
+    }
     for relative in ["lib", "lib64", "usr/lib", "usr/lib64", "bin", "usr/bin"] {
         let directory = root.join(relative);
         if !directory.is_dir() {
@@ -265,11 +291,64 @@ pub(in crate::compiler::native) struct DeclaredLink {
 }
 
 impl LinkInputs {
+    fn capture_declared_closure(
+        &self,
+        target: &RustLinkTarget,
+        fragment: &mut Fragment,
+        builder: &mut pkg::ToolchainPackageBuilder,
+    ) -> Result<()> {
+        let coff = matches!(target.flavor.as_str(), "msvc" | "msvc-lld");
+        let mut words = std::mem::take(&mut fragment.linker_words);
+        for path in &fragment.search {
+            let directory = self.physical(path)?;
+            if directory.is_dir() {
+                builder.add_dir(&directory)?;
+            }
+            for file in search_candidates(&directory)? {
+                if !coff && external_container(&file)? {
+                    words.push(file.clone().into_os_string());
+                }
+                fragment.files.insert(file);
+            }
+        }
+        if coff || words.is_empty() {
+            return Ok(());
+        }
+        let search = closure::LinkerSearch {
+            missing: closure::MissingInputPolicy::Observed,
+            coff,
+            default_paths: fragment.native_search.clone(),
+            coff_library_path: fragment.native_search.clone(),
+            ..closure::LinkerSearch::default()
+        };
+        let selected = closure::LinkClosure::discover_prepared(
+            words,
+            &self.cwd,
+            search,
+            BTreeSet::new(),
+            &|path| self.physical(path),
+            &|_| Ok(closure::LinkFileState::Caller),
+            &|path, budget| budget.read(&self.physical(path)?),
+        )?;
+        fragment.files.extend(selected.files);
+        fragment.responses.extend(selected.snapshots);
+        for path in selected.directories {
+            let path = self.physical(&path)?;
+            if path.is_dir() {
+                builder.add_dir(&path)?;
+            }
+        }
+        Ok(())
+    }
+
     fn declare_environment_paths(&self, fragment: &mut Fragment) {
         for (name, value) in &self.environment {
             match name.to_str() {
                 Some("LIBRARY_PATH" | "LD_LIBRARY_PATH") => {
                     fragment.search.extend(std::env::split_paths(value));
+                    if name == "LIBRARY_PATH" {
+                        fragment.native_search.extend(std::env::split_paths(value));
+                    }
                 }
                 Some("LIB") => fragment.search.extend(
                     value
@@ -337,9 +416,7 @@ impl LinkInputs {
         for root in &fragment.sdk_roots {
             capture_sdk_root(&mut builder, &self.physical(root)?)?;
         }
-        for path in &fragment.search {
-            capture_search(&mut builder, &self.physical(path)?)?;
-        }
+        self.capture_declared_closure(target, &mut fragment, &mut builder)?;
         for path in fragment.files {
             let path = self.physical(&path)?;
             if path.is_file() {
@@ -368,7 +445,7 @@ impl LinkInputs {
                 crate::compiler::c_driver_environment::link_caller_variable(name)
                     && !matches!(
                         name.to_str(),
-                        Some("PATH" | "COMPILER_PATH" | "LIBRARY_PATH" | "LD_LIBRARY_PATH")
+                        Some("PATH" | "COMPILER_PATH" | "LD_LIBRARY_PATH")
                     )
             })
             .map(|(name, value)| (name, value))
