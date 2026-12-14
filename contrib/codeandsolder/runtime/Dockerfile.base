@@ -1,6 +1,6 @@
 # Build once from a signed archive snapshot and distribute the resulting content ID.
-ARG BASE=debian@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2
-FROM ${BASE}
+ARG BASE=debian@sha256:62bd423aeee912639ca8ee681c2b762cb3e25137e0a92b20be455898a9f034ad
+FROM ${BASE} AS resolved
 
 # Use the bootstrap archive keyring and signed snapshot metadata from the
 # first package resolution; no floating package source is involved.
@@ -15,7 +15,13 @@ RUN apt-get update -o APT::Update::Error-Mode=any \
  && test "$(dpkg-query -W -f='${Version}' libc6)" = 2.44-4 \
  && test "$(dpkg-query -W -f='${Version}' binutils)" = 2.47-6 \
  && case "$(dpkg-query -W -f='${Version}' clang-23)" in 1:23.1.7-1*) true;; *) false;; esac \
- && dpkg-query -W -f='${binary:Package}=${Version}\n' | sort > /usr/share/sccache-runtime/packages.txt \
+ && dpkg-query -W -f='${db:Status-Abbrev}\t${binary:Package}=${Version}\n' | awk '$1 == "ii" {print $2}' | LC_ALL=C sort > /usr/share/sccache-runtime/packages.txt \
+ && test "$(dpkg-query -W -f='${Version}' libsystemd0)" = 262-1 \
  && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
 
 # No service or compiler cache inside the runtime.
+
+FROM resolved AS locked
+COPY stable-packages.amd64.lock /usr/share/sccache-runtime/base-packages.txt
+RUN test "$(dpkg --print-architecture)" = amd64 \
+ && cmp /usr/share/sccache-runtime/base-packages.txt /usr/share/sccache-runtime/packages.txt

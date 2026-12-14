@@ -35,7 +35,7 @@ case "${1:?expected dependencies, prepare, managed or runtime}" in
         sudo contrib/codeandsolder/fleet/test-activate-node
         sudo contrib/codeandsolder/fleet/test-node-storage-ownership
         sudo contrib/codeandsolder/fleet/test-lan6-firewall
-        shellcheck -x contrib/codeandsolder/runtime/{build-image,verify-image,run,install-profile-broker,sccache-runtime-profile,sccache-runtime-profile-service,test-run,test-runtime,test-profile,test-profile-service,test-destination,test-native-primary,test-stable-cargo}
+        shellcheck -x contrib/codeandsolder/runtime/{build-image,resolve-generation-lock,verify-image,run,install-profile-broker,sccache-runtime-profile,sccache-runtime-profile-service,test-run,test-runtime,test-profile,test-profile-service,test-destination,test-native-primary,test-stable-cargo}
         shellcheck -x scripts/ci-{prepare-linux-tests,check-native-dependencies,linux-test-suite}.sh scripts/repository-rust-toolchain scripts/test-repository-rust-toolchain scripts/test-native-dependency-identities scripts/dashboard-tool-versions scripts/test-dashboard-tool-versions scripts/install-scheduler-dashboard-tools.sh scripts/build-scheduler-dashboard.sh scripts/package-scheduler-dashboard.sh scripts/test-ci-linux-test-suite.sh
         shellcheck -x scripts/ci-native-performance.sh scripts/test-native-performance.sh
         scripts/test-native-performance.sh
@@ -47,6 +47,18 @@ case "${1:?expected dependencies, prepare, managed or runtime}" in
         runtime=contrib/codeandsolder/runtime
         docker build --pull=false --provenance=false --sbom=false -t local/sccache-runtime-ci -f "$runtime/Dockerfile.base" "$runtime"
         "$runtime/verify-image" "$(docker image inspect --format '{{.Id}}' local/sccache-runtime-ci)"
+        # A profile can request a package already installed in the base.
+        # Holding base packages must not remove them from the inventory.
+        scratch=$(mktemp -d)
+        trap 'rm -rf -- "$scratch"; docker image rm local/sccache-runtime-profile-ci >/dev/null 2>&1 || :' EXIT
+        mkdir "$scratch/debs"
+        printf '%s\n' make tree > "$scratch/request"
+        docker build --pull=false --provenance=false --sbom=false \
+            -t local/sccache-runtime-profile-ci -f "$runtime/Dockerfile.profile" \
+            --build-arg BASE=local/sccache-runtime-ci "$scratch"
+        "$runtime/verify-image" "$(docker image inspect --format '{{.Id}}' local/sccache-runtime-profile-ci)"
+        docker run --rm --pull never --network none --read-only local/sccache-runtime-profile-ci \
+            test -x /usr/bin/tree
         ;;
     *) printf 'Unknown host validation mode: %s\n' "$1" >&2; exit 2 ;;
 esac

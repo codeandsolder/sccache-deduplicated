@@ -16,6 +16,14 @@ Package: src:llvm-toolchain-23:any
 Pin: version 1:23.1.7-1*
 Pin-Priority: 1001
 
+Package: src:systemd:any
+Pin: version 262-1
+Pin-Priority: 1001
+
+Package: src:gcc-16-cross:any
+Pin: version 16.2.0-8cross1
+Pin-Priority: 1001
+
 Package: *
 Pin: release a=experimental
 Pin-Priority: 1
