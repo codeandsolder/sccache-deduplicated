@@ -27,41 +27,63 @@ pub(in crate::store) struct RetentionSweep {
     completed: Option<Instant>,
 }
 
-fn redundant(read: &ReadTransaction, blob: BlobRef, singleton: TreeId) -> Result<bool> {
-    let trees = read.open_table(TREES)?;
-    let packages = read.open_multimap_table(TREE_PACKAGES)?;
-    if trees.get(&singleton.0)?.is_none() || !packages.get(&singleton.0)?.is_empty() {
-        return Ok(false);
-    }
+struct RetentionIndex {
+    trees: redb::ReadOnlyTable<&'static [u8; 32], &'static [u8]>,
+    packages: redb::ReadOnlyMultimapTable<&'static [u8; 32], &'static [u8; 32]>,
+    owners: redb::ReadOnlyMultimapTable<&'static [u8; 32], &'static [u8; 32]>,
     #[cfg(target_os = "linux")]
-    let families = read.open_multimap_table(crate::store::incremental::TREE_FAMILIES)?;
+    families: redb::ReadOnlyMultimapTable<&'static [u8; 32], &'static [u8; 32]>,
     #[cfg(target_os = "linux")]
-    let retired = read.open_table(crate::store::incremental::RETIRED)?;
-    #[cfg(target_os = "linux")]
-    let is_incremental = |tree: &[u8; 32]| -> Result<bool> {
-        Ok(!families.get(tree)?.is_empty() || retired.get(tree)?.is_some())
-    };
-    #[cfg(not(target_os = "linux"))]
-    let is_incremental = |_tree: &[u8; 32]| -> Result<bool> { Ok(false) };
+    retired: redb::ReadOnlyTable<&'static [u8; 32], ()>,
+}
 
-    if is_incremental(&singleton.0)? {
-        return Ok(false);
+impl RetentionIndex {
+    fn new(read: &ReadTransaction) -> Result<Self> {
+        Ok(Self {
+            trees: read.open_table(TREES)?,
+            packages: read.open_multimap_table(TREE_PACKAGES)?,
+            owners: read.open_multimap_table(BLOB_ROOTS)?,
+            #[cfg(target_os = "linux")]
+            families: read.open_multimap_table(crate::store::incremental::TREE_FAMILIES)?,
+            #[cfg(target_os = "linux")]
+            retired: read.open_table(crate::store::incremental::RETIRED)?,
+        })
     }
-    let owners = read.open_multimap_table(BLOB_ROOTS)?;
-    let mut has_singleton = false;
-    let mut has_durable = false;
-    for owner in owners.get(&blob.id.0)? {
-        let owner = owner?;
-        if owner.value() == &singleton.0 {
-            has_singleton = true;
-        } else if trees.get(owner.value())?.is_some() && !is_incremental(owner.value())? {
-            has_durable = true;
-        }
-        if has_singleton && has_durable {
-            return Ok(true);
-        }
+
+    #[cfg(target_os = "linux")]
+    fn is_incremental(&self, tree: &[u8; 32]) -> Result<bool> {
+        Ok(!self.families.get(tree)?.is_empty() || self.retired.get(tree)?.is_some())
     }
-    Ok(false)
+
+    #[cfg(not(target_os = "linux"))]
+    const fn is_incremental(&self, _tree: &[u8; 32]) -> Result<bool> {
+        Ok(false)
+    }
+
+    fn redundant(&self, blob: BlobRef, singleton: TreeId) -> Result<bool> {
+        if self.trees.get(&singleton.0)?.is_none()
+            || !self.packages.get(&singleton.0)?.is_empty()
+            || self.is_incremental(&singleton.0)?
+        {
+            return Ok(false);
+        }
+        let mut has_singleton = false;
+        let mut has_durable = false;
+        for owner in self.owners.get(&blob.id.0)? {
+            let owner = owner?;
+            if owner.value() == &singleton.0 {
+                has_singleton = true;
+            } else if self.trees.get(owner.value())?.is_some()
+                && !self.is_incremental(owner.value())?
+            {
+                has_durable = true;
+            }
+            if has_singleton && has_durable {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 impl NativeStore {
@@ -83,6 +105,7 @@ impl NativeStore {
         }
         let scan_limit = limit.saturating_mul(8);
         let read = self.inner.db.begin_read()?;
+        let index = RetentionIndex::new(&read)?;
         let blobs = read.open_table(BLOBS)?;
         let lower = sweep
             .cursor
@@ -104,7 +127,7 @@ impl NativeStore {
             };
             next = Some(blob.id);
             let singleton = Self::blob_retention_manifest(blob)?.id()?;
-            if redundant(&read, blob, singleton)? {
+            if index.redundant(blob, singleton)? {
                 candidates.push((blob, singleton));
                 if candidates.len() == limit {
                     break;
@@ -113,6 +136,7 @@ impl NativeStore {
         }
         drop(entries);
         drop(blobs);
+        drop(index);
         drop(read);
         let mut removed = 0;
         if !candidates.is_empty() {
@@ -126,12 +150,14 @@ impl NativeStore {
             // While the mutation lock is held, no owner can be removed or
             // change into an incremental head between proof and commit.
             let read = self.inner.db.begin_read()?;
+            let index = RetentionIndex::new(&read)?;
             let mut valid = Vec::new();
             for (blob, singleton) in candidates {
-                if redundant(&read, blob, singleton)? {
+                if index.redundant(blob, singleton)? {
                     valid.push(singleton);
                 }
             }
+            drop(index);
             drop(read);
             if let Some(claim) = self
                 .inner

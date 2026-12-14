@@ -353,11 +353,7 @@ impl Cache {
 
     /// Synchronous local retrieval on a filesystem request thread. The same
     /// flight/reservation/cache machinery handles remote asynchronous reads.
-    pub fn open_blocking(
-        &self,
-        blob: BlobRef,
-        fetch: impl FnOnce(&mut dyn Write) -> Result<()>,
-    ) -> Result<Arc<Spool>> {
+    pub fn open_blocking(&self, blob: BlobRef, reader: &crate::BlobReader) -> Result<Arc<Spool>> {
         if let Some(pin) = self.ready(blob)? {
             return Ok(pin);
         }
@@ -366,7 +362,7 @@ impl Cache {
         if let Some(pin) = self.ready(blob)? {
             return Ok(pin);
         }
-        self.fetch(blob, fetch)
+        self.fetch_file(blob, |file| reader.copy_verified_to(blob, file))
     }
 
     /// Reclaim idle decoded scratch before evicting durable CAS content.
@@ -381,12 +377,23 @@ impl Cache {
         blob: BlobRef,
         fetch: impl FnOnce(&mut dyn Write) -> Result<()>,
     ) -> Result<Arc<Spool>> {
+        self.fetch_file(blob, |file| {
+            let mut verifier = crate::blob_digest::DigestWriter::new(file, blob.size);
+            fetch(&mut verifier)?;
+            blob.verify(verifier.finish()?)
+        })
+    }
+
+    // Only the two verified ingress paths above can publish a file.
+    fn fetch_file(
+        &self,
+        blob: BlobRef,
+        fetch_verified: impl FnOnce(&mut File) -> Result<()>,
+    ) -> Result<Arc<Spool>> {
         let slot = self.reserve(blob)?;
         let result = (|| {
             let mut file = tempfile::tempfile_in(&self.scratch)?;
-            let mut verifier = crate::blob_digest::DigestWriter::new(&mut file, blob.size);
-            fetch(&mut verifier)?;
-            blob.verify(verifier.finish()?)?;
+            fetch_verified(&mut file)?;
             // Keep only a read-only descriptor, including for kernel FUSE
             // passthrough. No writable handle survives publication.
             file.set_permissions(std::fs::Permissions::from_mode(0o400))?;
