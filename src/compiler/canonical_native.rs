@@ -1599,14 +1599,14 @@ auto raw = R"(
 char ch = 'a';
 # 8 "/physical/next.h" 1
 "#;
-        let expected = br#"# 1 "main.cc"
+        let expected = br#"# 1 "source"
 auto fraction = .5e-1'0;
 auto hex = 0x1.fp+1'0;
 auto raw = R"(
 # 9 "/physical/not-a-marker"
 )";
 char ch = 'a';
-# 8 "next.h" 1
+# 8 "source" 1
 "#;
         assert_eq!(
             NativeSourcePaths::native_line_marker_identity(input).as_ref(),

@@ -2603,7 +2603,7 @@ LLVM version: 6.0",
     }
 
     #[test]
-    fn test_compiler_version_affects_hash() -> Result<()> {
+    fn compiler_content_not_reported_version_identifies_result() -> Result<()> {
         let f = TestFixture::new();
         let clang = f.mk_bin("clang")?;
         let creator = new_creator();
@@ -2614,45 +2614,51 @@ LLVM version: 6.0",
         // Write a dummy input file so the preprocessor cache mode can work
         std::fs::write(f.tempdir.path().join("foo.c"), "whatever")?;
 
-        let results = [11, 12]
-            .iter()
-            .map(|version| -> Result<_> {
-                let output = format!("compiler_id=clang\ncompiler_version=\"{version}.0.0\"");
-                next_command(&creator, Ok(MockChild::new(exit_status(0), output, "")));
-                next_assembler(&creator, "GNU assembler (GNU Binutils) 2.42", "");
-                let c = detect_compiler(
-                    creator.clone(),
-                    &clang,
-                    f.tempdir.path(),
-                    &[],
-                    &[],
+        let results = [
+            (11, "implementation-a"),
+            (12, "implementation-a"),
+            (12, "implementation-b"),
+        ]
+        .iter()
+        .map(|(version, implementation)| -> Result<_> {
+            std::fs::write(&clang, implementation)?;
+            let output = format!("compiler_id=clang\ncompiler_version=\"{version}.0.0\"");
+            next_command(&creator, Ok(MockChild::new(exit_status(0), output, "")));
+            next_assembler(&creator, "GNU assembler (GNU Binutils) 2.42", "");
+            let c = detect_compiler(
+                creator.clone(),
+                &clang,
+                f.tempdir.path(),
+                &[],
+                &[],
+                pool,
+                CompilerDiscovery::default(),
+            )
+            .wait()?
+            .0;
+            next_command(
+                &creator,
+                Ok(MockChild::new(exit_status(0), "preprocessor output", "")),
+            );
+            let mut hasher = match c.parse_arguments(&arguments, ".".as_ref(), &[]) {
+                CompilerArguments::Ok(h) => h,
+                o => bail!("Bad result from parse_arguments: {o:?}"),
+            };
+            hasher
+                .generate_hash_key(GenerateHashKeyContext {
+                    intent: DiscoveryIntent::KeyOnly,
+                    creator: &creator,
+                    cwd: cwd.to_path_buf(),
+                    env_vars: vec![],
                     pool,
-                    CompilerDiscovery::default(),
-                )
-                .wait()?
-                .0;
-                next_command(
-                    &creator,
-                    Ok(MockChild::new(exit_status(0), "preprocessor output", "")),
-                );
-                let mut hasher = match c.parse_arguments(&arguments, ".".as_ref(), &[]) {
-                    CompilerArguments::Ok(h) => h,
-                    o => bail!("Bad result from parse_arguments: {o:?}"),
-                };
-                hasher
-                    .generate_hash_key(GenerateHashKeyContext {
-                        intent: DiscoveryIntent::KeyOnly,
-                        creator: &creator,
-                        cwd: cwd.to_path_buf(),
-                        env_vars: vec![],
-                        pool,
-                        session: CompilationSession::for_test(),
-                    })
-                    .wait()
-            })
-            .collect::<Result<Vec<_>>>()?;
-        assert_eq!(results.len(), 2);
-        assert_ne!(results[0].key, results[1].key);
+                    session: CompilationSession::for_test(),
+                })
+                .wait()
+        })
+        .collect::<Result<Vec<_>>>()?;
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0].key, results[1].key);
+        assert_ne!(results[1].key, results[2].key);
         Ok(())
     }
 

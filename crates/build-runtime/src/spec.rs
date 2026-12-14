@@ -538,12 +538,6 @@ impl ExecutionSpec {
                 "scratch directory conflicts with reserved or mounted path"
             );
         }
-        ensure!(
-            self.scratch.is_empty()
-                || self.compiler_result.is_none()
-                || self.runtime_dependencies != crate::wire::RuntimeDependencies::Static,
-            "private scratch requires exact or runtime-verified action identity"
-        );
         Ok(())
     }
 
