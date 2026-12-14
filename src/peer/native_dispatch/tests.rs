@@ -134,12 +134,30 @@ struct RecordingRequester {
     releases: tokio::sync::watch::Receiver<HashSet<JobId>>,
 }
 
+struct RecordingSubscription {
+    claims: Mutex<HashSet<ReceiptClaim>>,
+    releases: tokio::sync::watch::Receiver<HashSet<JobId>>,
+}
+
 #[async_trait::async_trait]
-impl ServerOutgoing for RecordingRequester {
-    async fn watch_receipt_release(&self, claims: Vec<ReceiptClaim>) -> Result<Vec<ReceiptClaim>> {
+impl sccache::dist::ReceiptSubscription for RecordingSubscription {
+    async fn update(&self, delta: sccache::build_runtime::wire::ReceiptWatchDelta) -> Result<()> {
+        let mut claims = self.claims.lock().unwrap();
+        for claim in delta.removed {
+            claims.remove(&claim);
+        }
+        claims.extend(delta.added);
+        drop(claims);
+        Ok(())
+    }
+
+    async fn released(&self) -> Result<Vec<ReceiptClaim>> {
         let mut changes = self.releases.clone();
         loop {
-            let released: Vec<_> = claims
+            let released: Vec<_> = self
+                .claims
+                .lock()
+                .unwrap()
                 .iter()
                 .copied()
                 .filter(|claim| changes.borrow().contains(&JobId(claim.job)))
@@ -149,6 +167,19 @@ impl ServerOutgoing for RecordingRequester {
             }
             changes.changed().await?;
         }
+    }
+}
+
+#[async_trait::async_trait]
+impl ServerOutgoing for RecordingRequester {
+    async fn open_receipt_subscription(
+        &self,
+        claims: Vec<ReceiptClaim>,
+    ) -> Result<Box<dyn sccache::dist::ReceiptSubscription>> {
+        Ok(Box::new(RecordingSubscription {
+            claims: Mutex::new(claims.into_iter().collect()),
+            releases: self.releases.clone(),
+        }))
     }
 
     async fn do_update_job_state(
