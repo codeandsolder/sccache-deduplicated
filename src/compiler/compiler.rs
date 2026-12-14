@@ -2957,6 +2957,7 @@ LLVM version: 6.0",
                 .digest,
             ContentId::of(b"gcc")
         );
+        drop(metadata_only);
         let alias = environment
             .compiler(Path::new("/bin/g++"))?
             .context("missing C++ role")?;
