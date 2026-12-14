@@ -15,10 +15,10 @@ use compiler_probe_parser::{
 };
 use std::{
     ffi::{OsStr, OsString},
-    fs::{self, OpenOptions},
+    fs,
     io::{ErrorKind, Write},
     os::unix::{
-        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+        fs::{MetadataExt, PermissionsExt},
         process::ExitStatusExt,
     },
     path::{Path, PathBuf},
@@ -127,28 +127,11 @@ struct Snapshot {
 fn same_inode(a: &fs::Metadata, b: &fs::Metadata) -> bool {
     a.dev() == b.dev() && a.ino() == b.ino()
 }
-fn same_version(a: &fs::Metadata, b: &fs::Metadata) -> bool {
-    same_inode(a, b)
-        && a.len() == b.len()
-        && a.mtime() == b.mtime()
-        && a.mtime_nsec() == b.mtime_nsec()
-        && a.ctime() == b.ctime()
-        && a.ctime_nsec() == b.ctime_nsec()
-}
 fn read_regular(path: &Path, limit: u64) -> Option<Snapshot> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)
-        .ok()?;
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.len() > limit {
-        return None;
-    }
-    let bytes = sccache_bounded_io::read(&file, limit).ok()?;
+    use super::static_probe::{read_regular_bytes, same_version};
+    let (bytes, metadata) = read_regular_bytes(path, limit)?;
     let canonical = path.canonicalize().ok()?;
-    if !same_version(&metadata, &file.metadata().ok()?)
-        || !same_version(&metadata, &fs::metadata(&canonical).ok()?)
+    if !same_version(&metadata, &fs::metadata(&canonical).ok()?)
         || !same_version(&metadata, &fs::metadata(path).ok()?)
     {
         return None;

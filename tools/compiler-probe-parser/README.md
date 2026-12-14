@@ -27,6 +27,8 @@ cargo test --locked --manifest-path tools/compiler-probe-parser/Cargo.toml
 
 ## Toolchain metadata and capability decisions
 
+The offline research helpers are preserved on the [`research/static-probe-parser-20261214` branch](https://github.com/codeandsolder/sccache-deduplicated/tree/research/static-probe-parser-20261214/tools/compiler-probe-parser); they are not required to build or provision the production evaluator.
+
 `build-gcc-catalog.py` extracts the installed GCC option inventory from the generated plugin `options.h`, enriches spellings from the corresponding GCC `.opt` sources and target CPU tables, and extracts builtin/attribute registration candidates. Invoke it with `uv run --no-project build-gcc-catalog.py --help`. The catalog records input SHA-256s. The installed inventory is authoritative for spellings; upstream source rules for a neighboring patch release remain versioned approximations.
 
 `index-link-symbols.py` reads ELF dynamic symbols, relocatable/archive symbols and simple GNU ld INPUT/GROUP scripts using readelf. It selects libraries from caller-supplied search paths and default inputs derived from the driver's specs; unresolved inputs and unsupported link modifiers mark discovery incomplete. It is not a full linker.

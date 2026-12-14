@@ -49,26 +49,28 @@ impl Source {
     }
 }
 
-fn read_source(path: &Path) -> Option<(Vec<u8>, fs::Metadata)> {
+pub(super) fn same_version(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    a.dev() == b.dev()
+        && a.ino() == b.ino()
+        && a.len() == b.len()
+        && a.mtime() == b.mtime()
+        && a.mtime_nsec() == b.mtime_nsec()
+        && a.ctime() == b.ctime()
+        && a.ctime_nsec() == b.ctime_nsec()
+}
+
+pub(super) fn read_regular_bytes(path: &Path, limit: u64) -> Option<(Vec<u8>, fs::Metadata)> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(path)
         .ok()?;
     let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_SOURCE {
+    if !metadata.is_file() || metadata.len() > limit {
         return None;
     }
-    let bytes = sccache_bounded_io::read(&file, MAX_SOURCE).ok()?;
-    let after = file.metadata().ok()?;
-    if metadata.dev() != after.dev()
-        || metadata.ino() != after.ino()
-        || metadata.len() != after.len()
-        || metadata.mtime() != after.mtime()
-        || metadata.mtime_nsec() != after.mtime_nsec()
-        || metadata.ctime() != after.ctime()
-        || metadata.ctime_nsec() != after.ctime_nsec()
-    {
+    let bytes = sccache_bounded_io::read(&file, limit).ok()?;
+    if !same_version(&metadata, &file.metadata().ok()?) {
         return None;
     }
     Some((bytes, metadata))
@@ -124,7 +126,7 @@ pub(super) fn capture(
             return None;
         }
         let path = cwd.join(&args.input);
-        let (bytes, meta) = read_source(&path)?;
+        let (bytes, meta) = read_regular_bytes(&path, MAX_SOURCE)?;
         if path == output
             || fs::metadata(&output).is_ok_and(|o| meta.dev() == o.dev() && meta.ino() == o.ino())
         {
