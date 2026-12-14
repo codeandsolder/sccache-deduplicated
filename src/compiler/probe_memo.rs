@@ -737,6 +737,28 @@ impl ProbeMemo {
             .map(|(value, _)| value)
     }
 
+    /// Reuse a bounded index of content-addressed facts in one broker
+    /// transaction. The index's name is just a locality hint: consumers
+    /// always look up facts by their actual content identity.
+    pub(super) fn memo_content_index<T: Default + Serialize + serde::de::DeserializeOwned, R>(
+        &self,
+        key: [u8; 32],
+        work: impl FnOnce(&mut T) -> Result<R>,
+    ) -> Result<R> {
+        self.transact(ProbeKey(key), |previous| {
+            let mut index = previous
+                .and_then(|bytes| crate::ipc::decode::<T>(bytes).ok())
+                .unwrap_or_default();
+            let result = work(&mut index)?;
+            let update = match crate::ipc::encode_bounded(&index, MAX_ENTRY_BYTES) {
+                Ok(bytes) if previous == Some(bytes.as_slice()) => Update::Keep,
+                Ok(bytes) => Update::PublishImmutable(bytes),
+                Err(_) => Update::Discard,
+            };
+            Ok((result, update))
+        })
+    }
+
     /// Read through the client-local memo to an immutable fact producer.
     /// A returned boolean distinguishes a local hit from the producer's result.
     /// A refresh replaces the retained answer; interrupted executions are not

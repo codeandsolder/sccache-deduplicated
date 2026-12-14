@@ -105,6 +105,7 @@ pub(super) struct NativePreparation {
     ))]
     selected_driver: Option<Arc<super::wrapper::SelectedDriver>>,
     planned: Option<Arc<crate::build_runtime::CompilerPlanRequest>>,
+    registry_tree: Arc<std::sync::OnceLock<PreparedTree>>,
 }
 
 impl NativePreparation {
@@ -114,6 +115,7 @@ impl NativePreparation {
             observed: Arc::default(),
             live_link: false,
             planned: None,
+            registry_tree: Arc::default(),
             #[cfg(all(
                 target_env = "gnu",
                 any(target_arch = "x86_64", target_arch = "aarch64")
@@ -194,6 +196,7 @@ impl NativePreparation {
         planned: Option<crate::build_runtime::CompilerPlanRequest>,
     ) -> Self {
         self.planned = planned.map(Arc::new);
+        self.registry_tree = Arc::default();
         self
     }
 
@@ -201,10 +204,10 @@ impl NativePreparation {
         self.planned.as_deref()
     }
 
-    fn registry_layer(
-        &self,
-        transformer: &dist::PathTransformer,
-    ) -> Result<Option<(PreparedTree, TreeLayer)>> {
+    pub(super) fn retained_registry_tree(&self) -> Result<Option<PreparedTree>> {
+        if let Some(tree) = self.registry_tree.get() {
+            return Ok(Some(tree.clone()));
+        }
         let Some(plan) = self.planned() else {
             return Ok(None);
         };
@@ -238,6 +241,25 @@ impl NativePreparation {
                 )?
             }
         };
+        let _ = self.registry_tree.set(tree.clone());
+        Ok(Some(tree))
+    }
+
+    fn registry_layer(
+        &self,
+        transformer: &dist::PathTransformer,
+    ) -> Result<Option<(PreparedTree, TreeLayer)>> {
+        let Some(tree) = self.retained_registry_tree()? else {
+            return Ok(None);
+        };
+        let source = self
+            .planned()
+            .context("missing registry plan")?
+            .source
+            .as_path();
+        let stem = source
+            .file_name()
+            .context("registry source has no package stem")?;
         let logical = transformer
             .logical_absolute_path(source)
             .context("registry source has no logical placement")?;
@@ -250,7 +272,7 @@ impl NativePreparation {
         )?;
         let layer = TreeLayer {
             tree: tree.id(),
-            source: Some(TreePath::new(stem.as_bytes().to_vec())?),
+            source: Some(TreePath::new(stem.as_encoded_bytes().to_vec())?),
             destination: Some(destination),
         };
         Ok(Some((tree, layer)))
@@ -2546,7 +2568,7 @@ impl CompilerPlan {
         } = prepare_output_layout(outputs, &scratch_directories, &mut layout, cwd)?;
         let (inputs, toolchain) = packagers.discover_inputs()?;
         let gnu_driver_arguments = toolchain.gnu_driver_arguments();
-        let compiler_result = toolchain.compiler_result(identity.1);
+        let mut compiler_result = toolchain.compiler_result(identity.1);
         let unkeyed_environment = toolchain
             .source_clock_is_unkeyed()
             .then(|| b"SOURCE_DATE_EPOCH".to_vec())
@@ -2561,11 +2583,26 @@ impl CompilerPlan {
             link_metadata,
             link_archives: _,
             source_prefix_maps,
+            source_environment,
         } = inputs;
         let inputs = match native {
             Some(native) => native.prepare_mapping(mapped)?,
             None => mapped.prepare()?,
         };
+        if rust_argument_offset.is_some()
+            && let Some(native) = native
+            && let Some(plan) = native.planned()
+        {
+            let semantic = super::rust::planned_semantic_key(
+                plan,
+                &command,
+                &source_coordinates,
+                &inputs,
+                registry.as_ref(),
+                &source_environment.context("missing planned source environment")?,
+            )?;
+            compiler_result = Some(CompilerResultIdentity { semantic });
+        }
         let toolchain = prepare_toolchain(
             toolchain,
             toolchain_digests,
@@ -2573,6 +2610,13 @@ impl CompilerPlan {
             &mut command,
             inputs.manifest(),
         )?;
+        let additional_identity = if rust_argument_offset.is_some()
+            && native.is_some_and(|native| native.planned().is_some())
+        {
+            Some(toolchain.incremental_identity)
+        } else {
+            toolchain.additional_identity
+        };
         let incremental_auxiliary = if command.arguments.first().is_some_and(|argument| {
             argument == crate::build_runtime::RUST_INCREMENTAL_ARGUMENT.as_bytes()
         }) {
@@ -2612,17 +2656,12 @@ impl CompilerPlan {
             ),
         )?;
         let compiler_result = prepare_compiler_identity(
-            if scratch.is_empty() {
-                compiler_result
-            } else {
-                None
-            },
+            compiler_result,
             source_prefix_maps,
             identity.1,
             inputs[1].manifest(),
-            toolchain.additional_identity,
-        )?
-        .filter(|_| scratch.is_empty());
+            additional_identity,
+        )?;
         let spec = ExecutionSpec {
             unkeyed_environment,
             late_link: None,

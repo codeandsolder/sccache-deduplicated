@@ -38,7 +38,7 @@ impl InputRole {
 
 struct InputFile {
     source: InputSource,
-    generated: Option<Vec<u8>>,
+    generated: Option<crate::build_runtime::CapturedBytes>,
     role: InputRole,
 }
 
@@ -69,6 +69,9 @@ impl CompilerInputs {
     }
 
     pub fn file(&mut self, path: &Path, generated: Option<Vec<u8>>) -> Result<()> {
+        let generated = generated
+            .map(crate::build_runtime::CapturedBytes::new)
+            .transpose()?;
         self.file_with_role(path, |_| generated, InputRole::Shared)
     }
 
@@ -82,7 +85,7 @@ impl CompilerInputs {
     pub(crate) fn file_with_role(
         &mut self,
         path: &Path,
-        generated: impl FnOnce(&Path) -> Option<Vec<u8>>,
+        generated: impl FnOnce(&Path) -> Option<crate::build_runtime::CapturedBytes>,
         role: InputRole,
     ) -> Result<()> {
         self.record_file(path, generated, role).map(|_| ())
@@ -111,7 +114,7 @@ impl CompilerInputs {
     pub(crate) fn record_file(
         &mut self,
         path: &Path,
-        generated: impl FnOnce(&Path) -> Option<Vec<u8>>,
+        generated: impl FnOnce(&Path) -> Option<crate::build_runtime::CapturedBytes>,
         role: InputRole,
     ) -> Result<String> {
         let (source, destination) = self.paths.file(path)?;
@@ -193,7 +196,11 @@ impl CompilerInputs {
             let source = input.source.resolve()?;
             if let Some(bytes) = input.generated {
                 let metadata = fs::metadata(&source)?;
-                mapping.add_bytes(path, bytes, TreeMetadata::compiler_file(metadata.mode()))?;
+                mapping.add_captured_bytes(
+                    path,
+                    bytes,
+                    TreeMetadata::compiler_file(metadata.mode()),
+                )?;
             } else {
                 mapping.add_file(
                     path,
@@ -214,6 +221,7 @@ impl CompilerInputs {
             link_metadata,
             link_archives,
             source_prefix_maps: None,
+            source_environment: None,
             incremental_auxiliary_inputs: self.incremental_auxiliary_inputs,
         })
     }
@@ -461,11 +469,12 @@ mod tests {
         let mut transformer = PathTransformer::new();
         transformer.add_root_mapping(root.clone(), "/build");
         let mut inputs = CompilerInputs::new(transformer);
+        let generated = crate::build_runtime::CapturedBytes::new(b"normalized".to_vec())?;
         inputs.file_with_role(
             &root.join("alias"),
             |resolved| {
                 assert_eq!(resolved, source);
-                Some(b"normalized".to_vec())
+                Some(generated)
             },
             InputRole::Shared,
         )?;

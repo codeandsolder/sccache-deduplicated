@@ -327,7 +327,7 @@ impl MappedTree {
                 }
                 Source::Bytes { data, metadata } => {
                     let mut file = File::options().create_new(true).write(true).open(&local)?;
-                    file.write_all(data)?;
+                    file.write_all(data.bytes())?;
                     crate::tree_fs::apply_metadata(&local, *metadata)?;
                 }
                 Source::Reference { .. } => {

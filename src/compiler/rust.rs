@@ -60,7 +60,13 @@ mod input_roles;
 mod operands;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 mod planned;
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+mod planned_identity;
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+mod planned_source;
 use input_roles::{RustInputRoles, extern_bindings, extern_operands, hash_rust_extern_bindings};
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) use planned_identity::key as planned_semantic_key;
 #[cfg(all(
     feature = "dist-client",
     target_os = "linux",
@@ -239,6 +245,8 @@ pub struct RustCompilation {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     planned: bool,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    planned_environment_paths: BTreeSet<Vec<u8>>,
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
     managed_implementation: Option<ContentId>,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     incremental: bool,
@@ -268,7 +276,7 @@ pub struct RustCompilation {
     /// The compiler inputs.
     inputs: Vec<PathBuf>,
     #[cfg(feature = "dist-client")]
-    generated_files: BTreeMap<PathBuf, Vec<u8>>,
+    generated_files: BTreeMap<PathBuf, crate::build_runtime::CapturedBytes>,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     delivery: RustDelivery,
     /// The compiler outputs.
@@ -4210,11 +4218,16 @@ where
         let clippy_policy = (is_clippy_driver(&self.executable) && clippy_enabled)
             .then(|| super::clippy_policy::ClippyPolicy::discover(&env_vars, &cwd))
             .flatten();
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let graph_declared = native.is_some_and(|native| native.planned().is_some());
+        #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+        let graph_declared = false;
         let mut canonical_paths = canonical_output_dir
             .as_ref()
             .filter(|_| {
                 (!explicit_alias || native_discovery)
-                    && (!self.parsed_args.exact_outputs
+                    && (graph_declared
+                        || !self.parsed_args.exact_outputs
                         || native_discovery
                             && !self.parsed_args.emit.contains("dep-info")
                             && self.parsed_args.link_mode == RustLinkMode::None)
@@ -4277,7 +4290,7 @@ where
         {
             eligibility.require_ready()?;
             return self.lower_planned(
-                plan,
+                (plan, native),
                 cwd,
                 env_vars,
                 target,
@@ -4853,19 +4866,21 @@ where
             .iter()
             .zip(&mut staticlib_hashes)
             .filter_map(|(path, archive)| {
-                archive
-                    .generated
-                    .take()
-                    .map(|bytes| path.canonicalize().map(|path| (path, bytes)))
+                archive.generated.take().map(|bytes| {
+                    Ok((
+                        path.canonicalize()?,
+                        crate::build_runtime::CapturedBytes::new(bytes)?,
+                    ))
+                })
             })
-            .collect::<std::io::Result<BTreeMap<_, _>>>()?;
+            .collect::<Result<BTreeMap<_, _>>>()?;
         #[cfg(feature = "dist-client")]
         if !generated_files.is_empty() {
             for (path, archive) in abs_staticlibs.iter().zip(&mut staticlib_hashes) {
                 if !archive.external_members.is_empty()
                     && generated_files
                         .get(&path.canonicalize()?)
-                        .is_some_and(|bytes| bytes.starts_with(&object::archive::MAGIC))
+                        .is_some_and(|bytes| bytes.bytes().starts_with(&object::archive::MAGIC))
                 {
                     archive.external_members.clear();
                 }
@@ -5727,6 +5742,8 @@ where
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 planned: false,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                planned_environment_paths: BTreeSet::new(),
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 managed_implementation: self
                     .managed_identity
                     .as_ref()
@@ -6048,6 +6065,7 @@ impl Compilation for RustCompilation {
             native_link,
             planned,
             managed_implementation,
+            planned_environment_paths,
             ..
         } = *self;
         let physical_sysroot = sysroot.canonicalize()?;
@@ -6095,6 +6113,16 @@ impl Compilation for RustCompilation {
                 )
             });
         let inputs_packager = RustInputsPackager {
+            source_environment: planned.then(|| crate::dist::pkg::RustSourceEnvironment {
+                literal: env_dep_names
+                    .into_iter()
+                    .map(|name| {
+                        use std::os::unix::ffi::OsStringExt as _;
+                        name.into_vec()
+                    })
+                    .collect(),
+                coordinates: planned_environment_paths,
+            }),
             incremental_auxiliary_inputs: incremental_auxiliary_inputs
                 .into_iter()
                 .filter(|path| !path.starts_with(&sysroot) && !path.starts_with(&physical_sysroot))
@@ -6242,6 +6270,7 @@ fn rust_input_directories(
 
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 pub(super) struct RustInputsPackager {
+    source_environment: Option<crate::dist::pkg::RustSourceEnvironment>,
     incremental_auxiliary_inputs: BTreeSet<PathBuf>,
     input_dirs: Vec<PathBuf>,
     projected_dependency_dirs: BTreeSet<PathBuf>,
@@ -6250,7 +6279,7 @@ pub(super) struct RustInputsPackager {
     codegen_only: std::collections::BTreeSet<PathBuf>,
     link_metadata: std::collections::BTreeSet<PathBuf>,
     link_archives: std::collections::BTreeSet<PathBuf>,
-    generated_files: BTreeMap<PathBuf, Vec<u8>>,
+    generated_files: BTreeMap<PathBuf, crate::build_runtime::CapturedBytes>,
     path_transformer: dist::PathTransformer,
 }
 
@@ -6295,6 +6324,7 @@ inputs = ["wayland.xml"]
     assert!(inputs.contains(&protocol));
 
     let packager = RustInputsPackager {
+        source_environment: None,
         incremental_auxiliary_inputs: BTreeSet::new(),
         projected_dependency_dirs: BTreeSet::new(),
         codegen_only: std::collections::BTreeSet::new(),
@@ -6349,6 +6379,7 @@ fn test_native_tree_includes_clippy_config_files_and_empty_directory() -> Result
         let mut transformer = dist::PathTransformer::new();
         transformer.add_root_mapping(policy.clone(), "/clippy-config");
         let packager = RustInputsPackager {
+            source_environment: None,
             incremental_auxiliary_inputs: BTreeSet::new(),
             projected_dependency_dirs: BTreeSet::new(),
             codegen_only: std::collections::BTreeSet::new(),
@@ -6596,6 +6627,7 @@ fn native_rust_inputs_retain_complete_dependency_artifacts() -> Result<()> {
     let mut transformer = dist::PathTransformer::new();
     transformer.add_root_mapping(source, "/work");
     let packager = RustInputsPackager {
+        source_environment: None,
         incremental_auxiliary_inputs: BTreeSet::new(),
         projected_dependency_dirs: BTreeSet::new(),
         codegen_only: std::collections::BTreeSet::new(),
@@ -6665,6 +6697,7 @@ fn canonical_native_generated_inputs_have_stable_metadata_across_leases() -> Res
         transformer.add_root_mapping(source.clone(), "/build");
         transformer.add_root_mapping(generated, "/intermediate");
         let packager = RustInputsPackager {
+            source_environment: None,
             incremental_auxiliary_inputs: BTreeSet::new(),
             projected_dependency_dirs: BTreeSet::new(),
             codegen_only: std::collections::BTreeSet::new(),
@@ -6742,6 +6775,7 @@ fn physical_native_generated_inputs_have_stable_delivery_metadata() -> Result<()
     let capture = || -> Result<_> {
         let transformer = dist::PathTransformer::new();
         let packager = RustInputsPackager {
+            source_environment: None,
             incremental_auxiliary_inputs: BTreeSet::new(),
             projected_dependency_dirs: BTreeSet::new(),
             codegen_only: std::collections::BTreeSet::new(),
@@ -6789,6 +6823,7 @@ fn selected_rust_dependency_aliases_have_stable_delivery_metadata() -> Result<()
     let inputs = vec![source.clone(), alias, transitive.clone()];
     let capture = || -> Result<_> {
         let packager = RustInputsPackager {
+            source_environment: None,
             incremental_auxiliary_inputs: BTreeSet::new(),
             projected_dependency_dirs: BTreeSet::new(),
             codegen_only: std::collections::BTreeSet::new(),
@@ -6819,10 +6854,12 @@ impl RustInputsPackager {
     // The native store shares complete dependency artifacts across actions,
     // including metadata and linkable code. Do not introduce a second
     // representation of rlibs merely to reduce a per-job archive.
-    pub(super) fn native_mapping(self) -> Result<pkg::NativeInputPlan> {
-        // A compiler snapshot is content and executable class. Caller mtimes
-        // and discretionary permission bits are not reproducible build inputs.
-        self.discover()?.into_native_input_plan()
+    pub(super) fn native_mapping(mut self) -> Result<pkg::NativeInputPlan> {
+        // Source facts come from the same captured bytes as the input mapping.
+        let source_environment = self.source_environment.take();
+        let mut plan = self.discover()?.into_native_input_plan()?;
+        plan.source_environment = source_environment;
+        Ok(plan)
     }
 
     fn discover(self) -> Result<pkg::CompilerInputs> {
@@ -11019,6 +11056,8 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 planned: false,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                planned_environment_paths: BTreeSet::new(),
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 managed_implementation: None,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 incremental: false,
@@ -11194,10 +11233,16 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
 
     #[test]
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    fn planned_rust_preserves_caller_runtime_paths_in_command_identity() -> Result<()> {
+    fn planned_rust_preserves_observed_runtime_paths_in_command_identity() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let (mut compilation, _) = cached_clippy_fixture(temp.path())?;
         compilation.planned = true;
+        // The test executable actually consumes these caller-side paths.
+        // Unobserved publication coordinates are not compiler inputs.
+        compilation.env_dep_names.extend([
+            OsString::from("CARGO_BIN_EXE_fixture"),
+            OsString::from("CARGO_TARGET_TMPDIR"),
+        ]);
         let intermediate = compilation.cwd.join("target");
         compilation
             .env_vars
@@ -11419,6 +11464,8 @@ const _: () = {{
         let compilation = RustCompilation {
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             planned: false,
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            planned_environment_paths: BTreeSet::new(),
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             managed_implementation: None,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]

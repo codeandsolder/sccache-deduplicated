@@ -74,16 +74,10 @@ fn run_variant(root: &Path, workspace: &Path, pipelined: bool) -> Result<()> {
     let mut service = cargo_fixture_service(root, &fleet, None, ConnectionLimits::default(), None)?;
     fs::write(root.join("direct.toml"), "client_side_mode = false\n")?;
     let target = root.join("target");
-    let mut command = native_fixture_command(&service, workspace, root)?;
+    let mut command =
+        native_fixture_command(&service, workspace, root, super::FixtureFrontend::Build)?;
     command
-        .args([
-            "--native-rust",
-            "--",
-            "build",
-            "--offline",
-            "--locked",
-            "--target-dir",
-        ])
+        .args(["build", "--offline", "--locked", "--target-dir"])
         .arg(&target);
     if !pipelined {
         command.arg("--no-metadata-pipelining");
