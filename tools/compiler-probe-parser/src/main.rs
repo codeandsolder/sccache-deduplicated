@@ -94,9 +94,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }).map(|artifact| {
             use std::fmt::Write as _;
             let mut hex = String::with_capacity(artifact.bytes.len()*2);
-            for b in artifact.bytes { write!(&mut hex, "{b:02x}").expect("writing to String"); }
-            serde_json::json!({"elf_hex":hex,"defined":artifact.defined,"undefined":artifact.undefined})
-        });
+            for b in artifact.bytes { write!(&mut hex, "{b:02x}")?; }
+            Ok::<_, std::fmt::Error>(serde_json::json!({"elf_hex":hex,"defined":artifact.defined,"undefined":artifact.undefined}))
+        }).transpose()?;
         serde_json::to_writer(
             &mut out,
             &serde_json::json!({
