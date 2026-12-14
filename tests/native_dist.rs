@@ -6077,6 +6077,35 @@ rustc-cfg = ['custom="value"']
     Ok(())
 }
 
+fn verify_native_source_fix(service: &LocalService, root: &Path) -> Result<()> {
+    let workspace = root.join("source-fix");
+    fs::create_dir_all(workspace.join("src"))?;
+    fs::create_dir_all(workspace.join("dep/src"))?;
+    fs::write(
+        workspace.join("Cargo.toml"),
+        "[package]\nname='native-fix'\nversion='0.1.0'\nedition='2024'\n[dependencies]\nfix-dep={path='dep'}\n",
+    )?;
+    fs::write(
+        workspace.join("dep/Cargo.toml"),
+        "[package]\nname='fix-dep'\nversion='0.1.0'\nedition='2024'\n",
+    )?;
+    let dependency = workspace.join("dep/src/lib.rs");
+    let source = workspace.join("src/lib.rs");
+    let dependency_source = "pub fn answer() -> u32 { let mut value = 42; value }";
+    fs::write(&dependency, dependency_source)?;
+    fs::write(
+        &source,
+        "pub fn answer() -> u32 { let mut value = fix_dep::answer(); value }",
+    )?;
+    run_native_plan_fixture(service, &workspace, root, &["fix", "--offline", "--lib"])?;
+    assert_eq!(fs::read_to_string(&dependency)?, dependency_source);
+    assert_eq!(
+        fs::read_to_string(&source)?,
+        "pub fn answer() -> u32 { let value = fix_dep::answer(); value }"
+    );
+    Ok(())
+}
+
 fn run_native_plan_executable_tests(
     run: impl Fn(&[&str]) -> Result<std::process::Output>,
     workspace: &Path,
@@ -6143,6 +6172,7 @@ fn native_frontend_build_scripts_proc_macros_and_content_invalidation() -> Resul
     assert!(workspace.join("Cargo.lock").is_file());
     verify(b"native-plan-OK\n")?;
     verify_native_links_override(&service, &root)?;
+    verify_native_source_fix(&service, &root)?;
     assert_eq!(service.stats()?.dist_errors, 0);
     service.stop()?;
     fleet.finish()?;

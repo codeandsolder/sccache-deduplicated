@@ -407,7 +407,7 @@ The native-primary script qualifies stable generated paths and isolated sessions
 
 ```sh
 contrib/codeandsolder/runtime/test-stable-cargo sha256:FULL_IMAGE_ID /home/jan/benchmarks/runtime-stable-cargo
-contrib/codeandsolder/runtime/test-cargo-fix sha256:FULL_IMAGE_ID /home/jan/benchmarks/runtime-cargo-fix
+contrib/codeandsolder/runtime/test-native-fix sha256:FULL_IMAGE_ID /home/jan/benchmarks/runtime-cargo-fix
 contrib/codeandsolder/runtime/test-native-primary sha256:FULL_IMAGE_ID /home/jan/benchmarks/runtime-native-primary
 ```
 
