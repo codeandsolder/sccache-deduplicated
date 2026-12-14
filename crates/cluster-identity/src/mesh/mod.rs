@@ -117,6 +117,7 @@ struct LinkTable {
 pub struct Mesh {
     local: PeerId,
     role: Role,
+    incarnation: [u8; 16],
     pub(crate) policy: Policy,
     links: Mutex<LinkTable>,
     handlers: Mutex<HashMap<u16, Service>>,
@@ -141,16 +142,22 @@ impl Mesh {
         if let Some(mesh) = meshes.get(&key).and_then(Weak::upgrade) {
             return Ok(mesh);
         }
-        let mesh = Arc::new(Self::new(key.0, key.1, Policy::default()));
+        let mesh = Arc::new(Self::new(
+            key.0,
+            key.1,
+            Policy::default(),
+            reliable::nonce()?,
+        ));
         meshes.insert(key, Arc::downgrade(&mesh));
         drop(meshes);
         Ok(mesh)
     }
 
-    fn new(local: PeerId, role: Role, policy: Policy) -> Self {
+    fn new(local: PeerId, role: Role, policy: Policy, incarnation: [u8; 16]) -> Self {
         Self {
             local,
             role,
+            incarnation,
             policy,
             links: Mutex::default(),
             handlers: Mutex::default(),
@@ -456,6 +463,29 @@ impl Mesh {
                 "mesh handshake completed on a changed or removed local interface binding",
             )
         );
+        // A newly authenticated process incarnation replaces the prior
+        // incarnation's paths. Interface failover within a process retains
+        // its session and normal deterministic path arbitration.
+        let start = LinkKey {
+            peer: candidate.remote.id,
+            local: std::net::Ipv4Addr::UNSPECIFIED.into(),
+            remote: std::net::Ipv4Addr::UNSPECIFIED.into(),
+        };
+        let obsolete = links
+            .paths
+            .range(start..)
+            .take_while(|(path, _)| path.peer == candidate.remote.id)
+            .filter(|(_, current)| {
+                current.remote.role == candidate.remote.role
+                    && current.incarnation != candidate.incarnation
+            })
+            .map(|(path, _)| *path)
+            .collect::<Vec<_>>();
+        for path in obsolete {
+            if let Some(current) = links.paths.remove(&path) {
+                current.close();
+            }
+        }
         if let Some(current) = links.paths.get(&key) {
             if !current.closed() && current.rank <= candidate.rank {
                 return Ok(Arc::clone(current));

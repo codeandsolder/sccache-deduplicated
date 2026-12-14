@@ -2030,7 +2030,10 @@ fn normalize_native_delivery_arguments(arguments: &mut Vec<Argument<ArgData>>) -
 
 /// Lower the same independent fields used for semantic identity into the
 /// actual worker invocation. Preserve typed operands outside those fields.
-fn normalize_native_execution_arguments(arguments: &mut Vec<Argument<ArgData>>) -> Result<()> {
+fn normalize_native_execution_arguments(
+    arguments: &mut Vec<Argument<ArgData>>,
+    exact_outputs: bool,
+) -> Result<()> {
     if arguments.iter().any(|arg| arg.flag_or_raw() == "--") {
         return Ok(());
     }
@@ -2044,7 +2047,12 @@ fn normalize_native_execution_arguments(arguments: &mut Vec<Argument<ArgData>>) 
             Argument::WithValue(_, value, _) => Some(value.clone().into_arg_os_string()),
             _ => None,
         };
-        if super::rust_key_arguments::execution_field(flag, value.as_deref()) {
+        // Exact output naming may carry explicit destinations and repeated
+        // emission requests. Preserve their original spelling and order;
+        // it does not prevent canonicalizing independent codegen and cfg fields.
+        if !(exact_outputs && flag == "--emit")
+            && super::rust_key_arguments::execution_field(flag, value.as_deref())
+        {
             fields.push((flag.to_owned(), value));
             false
         } else {
@@ -5291,15 +5299,17 @@ where
         let normalize_execution = native_discovery
             && !opaque
             && !is_clippy_driver(&self.executable)
-            && !self.parsed_args.exact_outputs
             && super::rust_key_arguments::parallel_frontend_qualified(&self.version);
         if normalize_execution {
             // Scheduling controls for ordinary non-linking rustc invocations
             // are worker policy. Keep them for native linker invocations.
-            if self.parsed_args.link_mode == RustLinkMode::None {
+            if self.parsed_args.link_mode == RustLinkMode::None && !self.parsed_args.exact_outputs {
                 effective_arguments.retain(|argument| !execution_parallelism_argument(argument));
             }
-            normalize_native_execution_arguments(&mut effective_arguments)?;
+            normalize_native_execution_arguments(
+                &mut effective_arguments,
+                self.parsed_args.exact_outputs,
+            )?;
         }
         let hash_os_string_arguments = effective_arguments
             .iter()
@@ -7762,6 +7772,43 @@ mod test {
     use std::io::{self, Write};
     use std::sync::{Arc, Mutex};
     use test_case::test_case;
+
+    #[test]
+    fn exact_rust_outputs_preserve_emit_destinations_and_normalize_independent_options()
+    -> Result<()> {
+        let lower = |flags: &[&str]| -> Result<Vec<Argument<ArgData>>> {
+            let mut args = ArgsIter::new(flags.iter().map(OsString::from), ARGS)
+                .map(|arg| arg.map(|arg| arg.normalize(NormalizedDisposition::Separated)))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            normalize_native_execution_arguments(&mut args, true)?;
+            Ok(args)
+        };
+        let first = lower(&[
+            "--emit=link=first",
+            "--emit=link=second",
+            "-Copt-level=2",
+            "--cfg=a",
+            "--cfg=b",
+        ])?;
+        let second = lower(&[
+            "--cfg=b",
+            "-Copt-level=1",
+            "--emit=link=first",
+            "--cfg=a",
+            "--emit=link=second",
+            "-Copt-level=2",
+        ])?;
+        assert_eq!(first, second);
+        let changed = lower(&[
+            "--emit=link=second",
+            "--emit=link=first",
+            "-Copt-level=2",
+            "--cfg=a",
+            "--cfg=b",
+        ])?;
+        assert_ne!(first, changed);
+        Ok(())
+    }
 
     #[test]
     fn crate_types_have_one_canonical_argument_for_hashing_and_execution() -> Result<()> {

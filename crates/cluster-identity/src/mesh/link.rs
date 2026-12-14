@@ -34,6 +34,7 @@ type Rank = (bool, [u8; 16]);
 /// order. Dropping a call cancels its remote waiter rather than leaving a poll.
 pub struct Link {
     pub(super) remote: RemotePeer,
+    pub(super) incarnation: [u8; 16],
     pub(super) rank: Rank,
     initiated_by: PeerId,
     pub(super) stop: CancellationToken,
@@ -59,6 +60,7 @@ impl Link {
         remote: RemotePeer,
         initiated_by: PeerId,
         nonce: [u8; 16],
+        incarnation: [u8; 16],
     ) -> (Arc<Self>, Queues) {
         let (out, data) = FrameQueue::new(QUEUE_DEPTH);
         let (control, priority) = mpsc::channel(QUEUE_DEPTH);
@@ -67,6 +69,7 @@ impl Link {
         (
             Arc::new(Self {
                 remote,
+                incarnation,
                 rank,
                 initiated_by,
                 stop: CancellationToken::new(),
