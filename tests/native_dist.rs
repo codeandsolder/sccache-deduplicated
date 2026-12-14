@@ -4309,6 +4309,30 @@ fn native_driver_probe_replay() -> Result<()> {
     assert_eq!(first.stdout, second.stdout);
     assert_ne!(first.stdout, b"");
 
+    // Meson appends an information option to an ordinary compile command.
+    // Neither spelling may read the nonexistent source or create the output.
+    let search = query(&directory, "search", &["-print-search-dirs"])?;
+    assert!(search.status.success());
+    let alias = query(
+        &directory,
+        "search-alias",
+        &["-c", "absent.c", "-o", "ignored.o", "--print-search-dirs"],
+    )?;
+    assert!(
+        alias.status.success(),
+        "{}",
+        String::from_utf8_lossy(&alias.stderr)
+    );
+    assert_eq!(search.stdout, alias.stdout);
+    assert!(!directory.join("ignored.o").exists());
+    let specs = query(&directory, "specs", &["-dumpspecs"])?;
+    assert!(
+        specs.status.success(),
+        "{}",
+        String::from_utf8_lossy(&specs.stderr)
+    );
+    assert!(specs.stdout.starts_with(b"*"));
+
     let compile = |cwd: &Path, output: &str| {
         query(
             cwd,
