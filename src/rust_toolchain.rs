@@ -19,6 +19,9 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
+#[cfg(all(feature = "dist-client", feature = "dist-server"))]
+pub mod companion;
+
 const MAX_METADATA_BYTES: u64 = 64 * 1024 * 1024;
 
 #[cfg(feature = "dist-client")]

@@ -108,6 +108,14 @@ pub enum Command {
         specification: std::path::PathBuf,
         output: std::path::PathBuf,
     },
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    NativePackageClippy {
+        bundle: std::path::PathBuf,
+        manifest: std::path::PathBuf,
+        archive: std::path::PathBuf,
+        upstream: String,
+        path: String,
+    },
     #[cfg(target_os = "linux")]
     NativeResolveRust {
         manifest: std::path::PathBuf,

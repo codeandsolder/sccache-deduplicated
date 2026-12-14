@@ -110,6 +110,13 @@ fn get_clap_command() -> ClapCommand {
 }
 
 fn installation_commands(command: ClapCommand) -> ClapCommand {
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    let command = command.subcommand(
+        ClapCommand::new("native-package-clippy")
+            .about("Package a qualified native Clippy companion and print its compiler-archive catalog entry")
+            .args(["bundle", "manifest", "archive"].map(|name| flag_infer_long(name).value_parser(clap::value_parser!(PathBuf)).required(true)))
+            .args(["upstream", "path"].map(|name| flag_infer_long(name).required(true))),
+    );
     #[cfg(target_os = "linux")]
     let command = command.subcommand(
         ClapCommand::new("native-sync-system")
@@ -442,6 +449,8 @@ pub fn parse_command(matches: &clap::ArgMatches) -> anyhow::Result<Command> {
             | "native-compose-installation"),
             matches,
         )) => parse_installation(name, matches)?,
+        #[cfg(all(target_os = "linux", feature = "dist-client"))]
+        Some(("native-package-clippy", matches)) => parse_clippy_package(matches)?,
         Some(("native-audit", matches)) => parse_installation("native-audit", matches)?,
         Some(("scheduler", matches)) => Command::Scheduler(
             Box::new(load_service_config(matches, config::scheduler::from_path)?),
@@ -809,6 +818,29 @@ fn parse_package(name: &str, matches: &clap::ArgMatches) -> anyhow::Result<Comma
             }
         }
         _ => bail!("Unknown package command {name}"),
+    })
+}
+
+#[cfg(all(target_os = "linux", feature = "dist-client"))]
+fn parse_clippy_package(matches: &clap::ArgMatches) -> anyhow::Result<Command> {
+    let path = |name| {
+        matches
+            .get_one::<PathBuf>(name)
+            .cloned()
+            .with_context(|| format!("missing {name}"))
+    };
+    let text = |name| {
+        matches
+            .get_one::<String>(name)
+            .cloned()
+            .with_context(|| format!("missing {name}"))
+    };
+    Ok(Command::NativePackageClippy {
+        bundle: path("bundle")?,
+        manifest: path("manifest")?,
+        archive: path("archive")?,
+        upstream: text("upstream")?,
+        path: text("path")?,
     })
 }
 

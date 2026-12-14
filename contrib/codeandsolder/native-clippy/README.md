@@ -31,3 +31,24 @@ contrib/codeandsolder/native-clippy/install /path/to/qualified/bundle "$(dirname
 The native frontend selects the companion from the exact selected compiler's sysroot and requires its ABI and full verbose compiler version to match. It always supplies native metadata; a missing or incompatible companion is an error, not permission to invoke Cargo. Stock `cargo clippy` remains independent and uses the original stock Clippy. When the pinned Rust revision changes, rebuild and qualify the matching companion before native Clippy use.
 
 `qualify SCCACHE_BINARY RUSTUP_TOOLCHAIN EVIDENCE_DIRECTORY` exercises normal managed `native-rust` toolchain selection in an isolated two-member workspace: lint from an unselected sibling, cache replay, deny behavior, and sibling-only metadata invalidation. It requires the matching installed release on the shared daemon and workers. It never uses a local compiler fallback or a separate daemon.
+
+### CAS-managed installations
+
+Package an already qualified bundle against the official channel manifest for its exact compiler:
+
+```sh
+sccache --peer native-package-clippy \
+  --bundle /path/to/qualified/bundle \
+  --manifest /path/to/channel-rust.toml \
+  --archive /path/to/native-clippy.tar.zst \
+  --upstream toolchains --path native-clippy.tar.zst
+```
+
+Publish the archive at the configured upstream and install the command's TOML output into a root-owned companion catalog on the build daemon. Combine records for different compiler archives in the same catalog.
+
+```toml
+[dist]
+native_clippy_catalog = "/etc/sccache/native-clippy.toml"
+```
+
+The catalog binds the exact rustc archive checksum to the companion archive checksum, compression and origin. The daemon imports the component through its existing CAS acquisition path only when Clippy is requested. Ordinary Rust compilation does not need the companion or stock Clippy. Packaging validates the bundle checksums and compiler receipt without executing either compiler. Qualification remains a separate required release step.

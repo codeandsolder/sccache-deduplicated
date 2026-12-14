@@ -271,6 +271,14 @@ unsafe fn run(command: Command) -> Result<i32> {
             source,
             manifest,
         } => verify_dashboard(assets.as_deref(), source.as_deref(), manifest),
+        #[cfg(all(target_os = "linux", feature = "dist-client"))]
+        Command::NativePackageClippy {
+            bundle,
+            manifest,
+            archive,
+            upstream,
+            path,
+        } => rustup::companion::package(&bundle, &manifest, &archive, &upstream, &path).map(|()| 0),
         #[cfg(target_os = "linux")]
         provisioning @ (Command::NativeSyncSystem { .. }
         | Command::NativeComposeInstallation { .. }

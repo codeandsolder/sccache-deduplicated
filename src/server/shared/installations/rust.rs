@@ -69,8 +69,12 @@ fn companion_catalog(path: &Path) -> Result<BTreeMap<String, crate::dist::native
     records
         .into_iter()
         .map(|(rustc, package)| {
-            let rustc =
-                PackageIdentity::from_sha256_hex(&rustc, PackageCompression::Xz)?.checksum_hex();
+            ensure!(
+                rustc
+                    == PackageIdentity::from_sha256_hex(&rustc, PackageCompression::Xz)?
+                        .checksum_hex(),
+                "compiler checksum must use canonical lowercase hexadecimal"
+            );
             let locator = PackageLocator {
                 identity: PackageIdentity::from_sha256_hex(
                     &package.sha256,
