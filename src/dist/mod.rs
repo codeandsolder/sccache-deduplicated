@@ -867,9 +867,6 @@ pub struct NativeAssignment {
     /// Only distinct input totals cross the assignment transport. The
     /// required tree IDs in the spec declare the actual input closure.
     pub input_totals: NativeInputTotals,
-    /// Scheduler-local content map for placement.
-    #[serde(skip)]
-    pub input_blobs: std::sync::Arc<NativeInputBlobs>,
     /// Scheduler-local shared tree closures.
     #[serde(skip)]
     pub input_closure: NativeInputClosure,

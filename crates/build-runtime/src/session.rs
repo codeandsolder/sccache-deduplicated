@@ -189,15 +189,17 @@ struct InputPreparationCounts {
 /// A scheduling attempt borrows this preparation; worker availability,
 /// package coverage and forecasts are deliberately not part of it.
 pub struct PlacementInputs {
-    blobs: Arc<BTreeMap<ContentId, u64>>,
+    bytes: u64,
+    count: u64,
     trees: Arc<[TreeBlobClosure]>,
     query: OnceLock<Arc<PackageCatalogQuery>>,
 }
 
 impl PlacementInputs {
-    #[must_use = "the verified union is shared by placement attempts"]
-    pub const fn blobs(&self) -> &Arc<BTreeMap<ContentId, u64>> {
-        &self.blobs
+    /// Exact distinct logical bytes and object count, without a flattened map.
+    #[must_use = "the verified totals are shared by placement attempts"]
+    pub const fn totals(&self) -> (u64, u64) {
+        (self.bytes, self.count)
     }
 
     #[must_use = "the verified tree closures are shared by placement attempts"]
@@ -213,26 +215,45 @@ impl PlacementInputs {
         counts
             .placement_closures
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut blobs = BTreeMap::new();
-        let mut trees = Vec::with_capacity(inputs.len());
-        for tree in inputs.values() {
-            for (&id, &size) in tree.blobs() {
-                #[cfg(test)]
-                counts
-                    .placement_entries
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                ensure!(
-                    blobs
-                        .insert(id, size)
-                        .is_none_or(|previous| previous == size),
-                    "inconsistent input blob length"
-                );
+        // The largest immutable tree already has exact verified accounting.
+        // Count only additions from smaller trees, checking overlap lengths
+        // against the existing maps. No full SDK walk or union allocation.
+        let mut ordered = inputs.values().collect::<Vec<_>>();
+        ordered.sort_unstable_by_key(|tree| std::cmp::Reverse(tree.blobs().len()));
+        let mut bytes = 0_u64;
+        let mut count = 0_u64;
+        if let Some((largest, remaining)) = ordered.split_first() {
+            bytes = largest.distinct_bytes();
+            count = u64::try_from(largest.blobs().len())?;
+            for (index, tree) in remaining.iter().enumerate() {
+                for (&id, &size) in tree.blobs() {
+                    #[cfg(test)]
+                    counts
+                        .placement_entries
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if let Some(&previous) = ordered[..=index]
+                        .iter()
+                        .find_map(|prior| prior.blobs().get(&id))
+                    {
+                        ensure!(previous == size, "inconsistent input blob length");
+                    } else {
+                        bytes = bytes
+                            .checked_add(size)
+                            .context("native input size overflow")?;
+                        count = count
+                            .checked_add(1)
+                            .context("native input count overflow")?;
+                    }
+                }
             }
-            trees.push(tree.shared_blobs());
         }
         Ok(Self {
-            blobs: Arc::new(blobs),
-            trees: trees.into(),
+            bytes,
+            count,
+            trees: ordered
+                .into_iter()
+                .map(|tree| tree.shared_blobs())
+                .collect(),
             query: OnceLock::new(),
         })
     }
@@ -246,7 +267,7 @@ impl PlacementInputs {
                     .collect(),
             ))
         };
-        if Arc::ptr_eq(missing, &self.blobs) {
+        if u64::try_from(missing.len()).ok() == Some(self.count) {
             Arc::clone(self.query.get_or_init(prepare))
         } else {
             prepare()

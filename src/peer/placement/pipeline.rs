@@ -124,15 +124,27 @@ impl<'a> WorkerResidency<'a> {
         self.confirmed.contains_tree(tree) || self.recent.contains_tree(tree, self.now)
     }
 
-    fn missing(&self, requested: &NativeInputBlobs) -> NativeInputBlobs {
-        if self.contains_tree(requested) {
-            return NativeInputBlobs::new();
+    pub(super) fn extend_missing<'tree>(
+        &self,
+        trees: impl Iterator<Item = &'tree NativeInputBlobs>,
+        missing: &mut NativeInputBlobs,
+    ) {
+        let mut seen = HashSet::new();
+        for tree in trees {
+            if self.contains_tree(tree) || !seen.insert(std::ptr::from_ref(tree)) {
+                continue;
+            }
+            missing.extend(
+                tree.iter()
+                    .filter_map(|(&id, &size)| (!self.contains(id, size)).then_some((id, size))),
+            );
         }
-        requested
-            .iter()
-            .filter(|(id, size)| !self.contains(**id, **size))
-            .map(|(&id, &size)| (id, size))
-            .collect()
+    }
+
+    fn missing(&self, requested: &sccache::dist::NativeInputClosure) -> NativeInputBlobs {
+        let mut missing = NativeInputBlobs::new();
+        self.extend_missing(requested.trees().iter().map(AsRef::as_ref), &mut missing);
+        missing
     }
 }
 
@@ -142,21 +154,12 @@ pub(super) fn missing_input_bytes(
     assigned: &Assignments,
     placement: &NativePlacement,
     recent: &RecentResidency,
-    requested: &NativeInputBlobs,
+    requested: &sccache::dist::NativeInputClosure,
 ) -> u128 {
     let residency = WorkerResidency::new(assigned, placement, recent);
     let mut missing = residency.missing(requested);
     if !missing.is_empty() {
-        for tree in queued_input_trees(assigned, placement) {
-            if residency.contains_tree(tree) {
-                continue;
-            }
-            for (&id, &size) in tree {
-                if !residency.contains(id, size) {
-                    missing.entry(id).or_insert(size);
-                }
-            }
-        }
+        residency.extend_missing(queued_input_trees(assigned, placement), &mut missing);
     }
     missing.values().map(|&size| u128::from(size)).sum()
 }
@@ -167,7 +170,7 @@ pub(super) fn additional_inputs(
     assigned: &Assignments,
     placement: &NativePlacement,
     recent: &RecentResidency,
-    requested: &NativeInputBlobs,
+    requested: &sccache::dist::NativeInputClosure,
 ) -> NativeInputBlobs {
     let residency = WorkerResidency::new(assigned, placement, recent);
     let mut missing = residency.missing(requested);
@@ -583,7 +586,7 @@ fn pending_jobs<'a>(assigned: &'a Assignments, placement: &'a NativePlacement) -
 
 pub(super) fn publication_forecast(
     forecast: super::WorkerForecast<'_>,
-    requested: &NativeInputBlobs,
+    requested: &sccache::dist::NativeInputClosure,
     catalog: Option<&PackageCatalog>,
     rates: DeliveryRates,
     direct: Option<&DirectInputs>,
@@ -661,7 +664,9 @@ pub(super) fn publication_forecast(
         ));
     }
     let ready = timeline.stage(
-        Some(std::iter::once(requested)),
+        Some(sccache::dist::NativeInputClosure::distinct_trees([
+            requested,
+        ])),
         None,
         catalog,
         cost.phase.staging(),

@@ -5,7 +5,7 @@ use super::NativeTransferPlan;
 use crate::peer::ServerDetails;
 use sccache::{
     build_runtime::{Direction, DirectionSnapshot, Peer},
-    dist::{NativeInputBlobs, ServerId},
+    dist::{NativeInputBlobs, NativeInputClosure, ServerId},
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -111,7 +111,7 @@ impl Opportunity {
     fn new(
         server: ServerId,
         details: &ServerDetails,
-        requested: &NativeInputBlobs,
+        requested: &NativeInputClosure,
         prediction: Option<&super::PlacementEstimate>,
         plan: &NativeTransferPlan<'_>,
     ) -> Self {
@@ -170,7 +170,7 @@ impl Opportunity {
 pub fn choose_worker(
     candidates: &[(ServerId, f64)],
     servers: &HashMap<ServerId, ServerDetails>,
-    requested: &NativeInputBlobs,
+    requested: &NativeInputClosure,
     predictions: &BTreeMap<ServerId, super::PlacementEstimate>,
     plan: &NativeTransferPlan<'_>,
     history: &mut Exploration,

@@ -1669,7 +1669,7 @@ fn collect_candidates(
         };
         let estimate = native_estimate(
             forecast,
-            &native.input_blobs,
+            &native.input_closure,
             Peer::Node(server_id),
             transfer_plan,
         );
@@ -1760,7 +1760,7 @@ impl Scheduler {
     }
 
     fn select_candidate(
-        native_inputs: &dist::NativeInputBlobs,
+        native_inputs: &dist::NativeInputClosure,
         transfer_plan: &NativeTransferPlan<'_>,
         servers: &HashMap<ServerId, ServerDetails>,
         candidates: &CandidateSet,
@@ -1790,7 +1790,7 @@ impl Scheduler {
         assigned_at: Instant,
     ) -> Result<std::result::Result<PreparedPlacement, NoCapacity>> {
         let platform = assignment.spec.platform;
-        let inputs = &assignment.input_blobs;
+        let inputs = &assignment.input_closure;
         let class = placement::ActionClass::from_spec(&assignment.spec)?;
         let snapshot = {
             let servers = self
@@ -2460,7 +2460,8 @@ impl SchedulerIncoming for Scheduler {
         };
         Ok(placement::package_placement_inputs(
             eligible.iter(),
-            &assignment.input_blobs,
+            &assignment.input_closure,
+            assignment.input_totals.blobs,
         ))
     }
 
@@ -2526,7 +2527,7 @@ impl SchedulerIncoming for Scheduler {
             network,
             &snapshot,
             Some(packages),
-            Some(&assignment.input_blobs),
+            Some(&assignment.input_closure),
             assignment.receiver.as_ref(),
         )
         .with_remote_fraction(remote_fraction);
@@ -3592,7 +3593,7 @@ mod scheduler_tests {
                     recent: &placement::RecentResidency::default(),
                     cost: placement::ActionCost::baseline(placement),
                 },
-                &inputs,
+                &inputs.clone().into(),
                 peer,
                 &plan,
             )
@@ -3928,8 +3929,7 @@ mod scheduler_tests {
             trace: None,
             ticket: Ticket([42; 32]),
             input_totals: dist::NativeInputTotals::from_blobs(&input_blobs),
-            input_closure: input_blobs.clone().into(),
-            input_blobs: Arc::new(input_blobs),
+            input_closure: input_blobs.into(),
             estimated_result_bytes: None,
             receiver: None,
             delivery_profile: None,
@@ -4023,10 +4023,10 @@ mod scheduler_tests {
         let mut missing = test_capabilities();
         missing.native_placement.package_limits = Some(limits);
         register(4, ServerNonce::new(), missing)?;
-        assert!(Arc::ptr_eq(
-            &scheduler.placement_package_inputs(&assignment)?,
-            &assignment.input_blobs
-        ));
+        assert_eq!(
+            scheduler.placement_package_inputs(&assignment)?.as_ref(),
+            &BTreeMap::from([(hot, 100), (cold, 1)])
+        );
         Ok(())
     }
 

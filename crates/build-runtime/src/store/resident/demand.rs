@@ -66,6 +66,7 @@ impl DemandQueue {
                 }
             })?;
         *worker = Some((sender.clone(), thread));
+        drop(worker);
         Ok(sender)
     }
 
@@ -192,7 +193,10 @@ impl<'a> BlobMasks<'a> {
                 if event.successful && tree.successful_input_observed() {
                     continue;
                 }
-                trees.entry(tree.id()).or_insert((tree.as_ref(), 0)).1 |= 1_u64 << index;
+                trees
+                    .entry(tree.id())
+                    .or_insert_with(|| (tree.as_ref(), 0))
+                    .1 |= 1_u64 << index;
             }
         }
         let sources = trees
@@ -248,7 +252,7 @@ impl<'a> Batch<'a> {
         Self { events, foreground }
     }
 
-    fn first(&self, mask: u64) -> u64 {
+    const fn first(&self, mask: u64) -> u64 {
         self.events[mask.trailing_zeros() as usize].observed
     }
 

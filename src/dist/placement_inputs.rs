@@ -1,5 +1,5 @@
 //! Scheduler-owned references to immutable verified input-tree closures.
-//! Only worker transport needs an independently materialized full union.
+//! Placement consumes these layers directly and materializes only misses.
 
 use std::{collections::HashSet, sync::Arc};
 
@@ -15,7 +15,9 @@ pub struct NativeInputClosure {
 }
 
 impl NativeInputClosure {
-    pub(super) fn from_trees(trees: impl Into<Arc<[Arc<NativeInputBlobs>]>>) -> Self {
+    /// Retain the verified immutable tree maps, without materializing a union.
+    #[must_use = "the closure shares the supplied immutable tree maps"]
+    pub fn from_trees(trees: impl Into<Arc<[Arc<NativeInputBlobs>]>>) -> Self {
         Self {
             trees: trees.into(),
         }
@@ -24,6 +26,12 @@ impl NativeInputClosure {
     /// Borrow the immutable tree maps retained by this action.
     #[must_use = "tree maps are shared across scheduler snapshots"]
     pub fn trees(&self) -> &[Arc<NativeInputBlobs>] {
+        &self.trees
+    }
+
+    /// Share the tree reference array with the admitted placement.
+    #[must_use = "the shared array retains all immutable input maps"]
+    pub fn shared_trees(&self) -> &Arc<[Arc<NativeInputBlobs>]> {
         &self.trees
     }
 

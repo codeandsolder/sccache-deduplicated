@@ -82,7 +82,8 @@ fn limits() -> SessionLimits {
     }
 }
 
-type ObservedPlacementInputs = Arc<Mutex<Vec<std::sync::Weak<crate::dist::NativeInputBlobs>>>>;
+type ObservedPlacementInputs =
+    Arc<Mutex<Vec<std::sync::Weak<[Arc<crate::dist::NativeInputBlobs>]>>>>;
 
 #[derive(Default, Clone, Copy)]
 enum TreeOfferFault {
@@ -924,14 +925,22 @@ fn fixture_native_router(
                     inputs
                         .lock()
                         .unwrap()
-                        .push(Arc::downgrade(&assignment.input_blobs));
+                        .push(Arc::downgrade(assignment.input_closure.shared_trees()));
                     let pause = Arc::clone(&pause);
                     async move {
                         pause.wait().await?;
                         Ok(fixture_allocation(worker, reject))
                     }
                 }),
-                Arc::new(|assignment| Ok(Arc::clone(&assignment.input_blobs))),
+                Arc::new(|assignment| {
+                    Ok(Arc::new(
+                        assignment
+                            .input_closure
+                            .iter()
+                            .map(|(&id, &size)| (id, size))
+                            .collect(),
+                    ))
+                }),
                 1024 * 1024,
                 allocation_timeout,
             )
@@ -949,7 +958,15 @@ fn fixture_native_router(
                         cost: Duration::from_secs(2),
                     }))
                 }),
-                Arc::new(|assignment| Ok(Arc::clone(&assignment.input_blobs))),
+                Arc::new(|assignment| {
+                    Ok(Arc::new(
+                        assignment
+                            .input_closure
+                            .iter()
+                            .map(|(&id, &size)| (id, size))
+                            .collect(),
+                    ))
+                }),
                 1024 * 1024,
             )
         },
@@ -2533,7 +2550,7 @@ fn expired_allocation_releases_dispatch_for_retry() -> Result<()> {
             .store(false, Ordering::Release);
         assert!(client.schedule(ticket, spec.clone()).is_ok());
         // The real HTTP allocation timeout cancels the first dispatch.
-        // Weak references distinguish identity without retaining the blob union.
+        // Weak references distinguish identity without retaining the shared tree reference array.
         {
             let observed = endpoint.allocation_inputs.lock().unwrap();
             assert!(observed.len() >= 2);

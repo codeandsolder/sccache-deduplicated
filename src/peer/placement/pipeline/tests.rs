@@ -18,7 +18,7 @@ fn publication_start(
 ) -> f64 {
     publication_forecast(
         forecast,
-        inputs,
+        &inputs.clone().into(),
         None,
         DeliveryRates {
             raw,
@@ -143,13 +143,18 @@ fn transfer_demand_excludes_terminal_and_confirmed_closures_but_counts_unobserve
     );
     placement.queue.jobs.remove(&JobId(4));
     let recent = RecentResidency::default();
-    let warm = NativeInputBlobs::from([(resident, 10)]);
+    let warm = sccache::dist::NativeInputClosure::from(NativeInputBlobs::from([(resident, 10)]));
     assert_eq!(
         missing_input_bytes(&assigned, &placement, &recent, &warm),
         0
     );
     assert!(additional_inputs(&assigned, &placement, &recent, &warm).is_empty());
-    let cold = NativeInputBlobs::from([(resident, 10), (staged, 20), (terminal, 40), (new, 60)]);
+    let cold = sccache::dist::NativeInputClosure::from(NativeInputBlobs::from([
+        (resident, 10),
+        (staged, 20),
+        (terminal, 40),
+        (new, 60),
+    ]));
     // Existing transfer demand is charged once, the terminal reservation
     // is not a source of residency, and unseen live reservations count.
     assert_eq!(
@@ -161,7 +166,7 @@ fn transfer_demand_excludes_terminal_and_confirmed_closures_but_counts_unobserve
         NativeInputBlobs::from([(terminal, 40), (new, 60)])
     );
     let unseen = NativeInputBlobs::from([(unobserved, 50)]);
-    assert!(additional_inputs(&assigned, &placement, &recent, &unseen).is_empty());
+    assert!(additional_inputs(&assigned, &placement, &recent, &unseen.into()).is_empty());
     let confirmed = confirmed_inputs(&assigned, &placement);
     assert!(confirmed.contains(resident, 10));
     for (id, size) in [
@@ -295,7 +300,44 @@ fn confirmed_shared_tree_is_resident_without_flattening_and_expires_with_lease()
     assert!(confirmed.contains_tree(tree));
     assert!(confirmed.contains(sdk_id, 43));
     assert!(!confirmed.contains(sdk_id, 44));
-    assert!(confirmed.missing(tree).is_empty());
+    assert!(confirmed.missing(&shared).is_empty());
+    let source = ContentId::of(b"new source");
+    let requested = sccache::dist::NativeInputClosure::from_trees(vec![
+        std::sync::Arc::clone(&shared.trees()[0]),
+        std::sync::Arc::new(NativeInputBlobs::from([(source, 123), (sdk_id, 43)])),
+    ]);
+    assert_eq!(
+        confirmed.missing(&requested),
+        NativeInputBlobs::from([(source, 123)])
+    );
+    assert_eq!(
+        missing_input_bytes(&assigned, &placement, &recent, &requested),
+        123
+    );
+    assert_eq!(
+        additional_inputs(&assigned, &placement, &recent, &requested),
+        NativeInputBlobs::from([(source, 123)])
+    );
+    let forecast = publication_forecast(
+        super::super::WorkerForecast {
+            capacity: 4.0,
+            assigned: &assigned,
+            placement: &placement,
+            recent: &recent,
+            cost: ActionCost::baseline(&placement),
+        },
+        &requested,
+        None,
+        DeliveryRates {
+            raw: 1000,
+            archive: 1000,
+            wire_per_mille: 1000,
+            contention: 1.0,
+            local: None,
+        },
+        None,
+    );
+    assert_eq!(forecast.traffic.wire_bytes, 123);
     assert_eq!(confirmed.confirmed.large.len(), 1);
     assert!(confirmed.confirmed.small.is_empty());
     placement.queue.jobs.insert(
@@ -308,7 +350,7 @@ fn confirmed_shared_tree_is_resident_without_flattening_and_expires_with_lease()
     recent.record_inputs(&shared, Instant::now());
     let recent = WorkerResidency::new(&assigned, &placement, &recent);
     assert!(recent.contains_tree(tree));
-    assert!(recent.missing(tree).is_empty());
+    assert!(recent.missing(&shared).is_empty());
 }
 
 #[test]
@@ -543,7 +585,7 @@ fn native_pipeline_charges_warm_preparation_and_publication_without_uploads() {
     };
     let pipeline = publication_forecast(
         forecast,
-        &inputs,
+        &inputs.into(),
         None,
         DeliveryRates {
             raw: 100,
@@ -569,7 +611,10 @@ fn direct_input_is_not_charged_to_scheduler_shared_link() {
     let recent = RecentResidency::default();
     let direct_id = ContentId::of(b"resident on peer");
     let cold_id = ContentId::of(b"only scheduler");
-    let requested = NativeInputBlobs::from([(direct_id, 1000), (cold_id, 1000)]);
+    let requested = sccache::dist::NativeInputClosure::from(NativeInputBlobs::from([
+        (direct_id, 1000),
+        (cold_id, 1000),
+    ]));
     let forecast = super::super::WorkerForecast {
         capacity: 4.0,
         assigned: &assigned,
@@ -600,7 +645,10 @@ fn local_origin_staging_does_not_consume_network_capacity() {
     let placement = placement();
     let assigned = Assignments::default();
     let recent = RecentResidency::default();
-    let requested = NativeInputBlobs::from([(ContentId::of(b"cold input"), 1000)]);
+    let requested = sccache::dist::NativeInputClosure::from(NativeInputBlobs::from([(
+        ContentId::of(b"cold input"),
+        1000,
+    )]));
     let forecast = super::super::WorkerForecast {
         capacity: 4.0,
         assigned: &assigned,
@@ -666,7 +714,7 @@ fn queued_local_inputs_keep_local_cost_for_remote_candidates() {
         contention: 1.0,
         local: None,
     };
-    let result = publication_forecast(forecast, &remote_inputs, None, rates, None);
+    let result = publication_forecast(forecast, &remote_inputs.into(), None, rates, None);
     assert_eq!(result.traffic.local_bytes, 1000);
     assert_eq!(result.traffic.local_time, Duration::from_secs(1));
     assert_eq!(result.traffic.wire_bytes, 500);
