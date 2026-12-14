@@ -433,7 +433,7 @@ struct QueueArrival {
 }
 
 impl QueueArrival {
-    fn observed(job: Pending<'_>) -> Self {
+    const fn observed(job: Pending<'_>) -> Self {
         Self {
             ready_at: Duration::ZERO,
             candidate: false,

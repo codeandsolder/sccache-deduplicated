@@ -32,7 +32,7 @@ struct Capacity {
 }
 
 impl Capacity {
-    fn compatible(&self, key: Key) -> bool {
+    const fn compatible(&self, key: Key) -> bool {
         if key.fixed {
             self.fixed_registered
         } else {
@@ -66,15 +66,15 @@ impl Queue {
         }
     }
 
-    fn register(&mut self, key: Key) -> (u64, oneshot::Receiver<Outcome>) {
+    fn register(&mut self, key: Key) -> anyhow::Result<(u64, oneshot::Receiver<Outcome>)> {
         let id = self.next;
         self.next = self
             .next
             .checked_add(1)
-            .expect("admission ticket exhausted");
+            .ok_or_else(|| anyhow::anyhow!("admission ticket exhausted"))?;
         let (sender, receiver) = oneshot::channel();
         self.waiting.entry(key).or_default().insert(id, sender);
-        (id, receiver)
+        Ok((id, receiver))
     }
 
     fn release(&mut self, id: u64, key: Key) {
@@ -184,7 +184,7 @@ impl Queue {
         }
     }
 
-    pub(super) fn waiting(&self) -> bool {
+    pub(super) const fn waiting(&self) -> bool {
         !self.waiting.is_empty()
     }
 }
@@ -204,6 +204,7 @@ impl Drop for Grant {
             .unwrap_or_else(PoisonError::into_inner);
         admission.release(self.id, self.key);
         self.scheduler.pump_admission(&mut admission);
+        drop(admission);
     }
 }
 
@@ -234,8 +235,9 @@ impl Scheduler {
                 .admission
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let request = admission.register(key);
+            let request = admission.register(key)?;
             self.pump_admission(&mut admission);
+            drop(admission);
             request
         };
         let grant = Grant {

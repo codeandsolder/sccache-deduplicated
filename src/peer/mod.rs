@@ -2299,11 +2299,12 @@ impl Scheduler {
                         peer: server_id,
                         platform,
                     };
-                    let book = Arc::make_mut(&mut book);
-                    book.observe(scope, class, observed, result_bytes, now);
+                    let costs = Arc::make_mut(&mut book);
+                    costs.observe(scope, class, observed, result_bytes, now);
                     if let Some(negotiated) = detail.publication_began_at {
-                        book.observe_commit(scope, now.saturating_duration_since(negotiated), now);
+                        costs.observe_commit(scope, now.saturating_duration_since(negotiated), now);
                     }
+                    drop(book);
                 }
                 trace!(target: "native_placement_replay", "{}", serde_json::json!({
                     "kind": "completed", "job": job.0, "worker": server_id,
