@@ -346,6 +346,38 @@ fn closed_environment(environment: &[(OsString, OsString)]) -> Vec<(OsString, Os
     env.into_iter().collect()
 }
 
+/// The native target expansion is consumed as target flags, not as the
+/// driver transcript's host-specific paths. Its complete immutable toolchain
+/// and normalized invocation are sufficient within the originating host.
+pub(in crate::compiler) fn native_target_environment(
+    memo: &crate::compiler::probe_memo::ProbeMemo,
+    executable: &Path,
+    args: &[OsString],
+    environment: Vec<(OsString, OsString)>,
+) -> Result<(Option<ContentId>, Vec<(OsString, OsString)>)> {
+    let environment = c_driver_environment::link_environment(args, environment, false);
+    if let Some(managed) = memo.managed_environment()? {
+        let kind = match managed.driver(executable) {
+            Some(crate::build_runtime::CompilerDriver::Gcc { .. }) => Some(CCompilerKind::Gcc),
+            Some(crate::build_runtime::CompilerDriver::Clang { .. }) => Some(CCompilerKind::Clang),
+            _ => None,
+        };
+        if let Some(shape) = kind.and_then(|kind| query_shape(kind, args))
+            && shape.closed
+            && shape.native_cpu
+            && !environment
+                .iter()
+                .any(|(name, value)| caller_override(name, value))
+        {
+            return Ok((
+                Some(ContentId(managed.id().0)),
+                closed_environment(&environment),
+            ));
+        }
+    }
+    Ok((None, environment))
+}
+
 pub(crate) struct DriverProbe {
     client: Arc<NativeCompilerClient>,
     executable: PathBuf,
@@ -471,13 +503,14 @@ impl DriverProbe {
 
     fn run_sync(self, stdin: Option<Vec<u8>>) -> Result<CompileFinished> {
         let started = Instant::now();
-        let overrides = self
-            .environment
-            .iter()
-            .any(|(name, value)| caller_override(name, value));
+        let overrides = self.environment.iter().any(|(name, value)| {
+            caller_override(name, value) && !(self.shape.scalar && name == "STAGING_DIR")
+        });
         let closed = self.shape.closed && stdin.as_ref().is_none_or(Vec::is_empty) && !overrides;
-        let global =
-            closed && self.shape.compiler_fact && !self.shape.native_cpu && self.managed.is_some();
+        let global = closed
+            && self.shape.compiler_fact
+            && !self.shape.native_cpu
+            && (self.managed.is_some() || self.shape.scalar);
         let memo = self.client.compiler_probes();
         if global {
             let env = closed_environment(&self.environment);

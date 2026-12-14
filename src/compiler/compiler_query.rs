@@ -17,6 +17,8 @@ use crate::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Reuse {
     Verified,
+    /// Target features are observed on the originating client, never a worker.
+    NativeTarget,
     /// A synthetic query of an already identified compiler on this host.
     Immutable(crate::build_runtime::ContentId),
     /// A synthetic information query of an installed immutable tool.
@@ -130,11 +132,23 @@ pub(super) fn run_sync(
     ))]
     {
         if let Some(memo) = super::preparation::probe_memo() {
-            let mut environment = environment.into_iter().collect();
-            let reuse = if reuse == Reuse::InstalledInformation {
-                installed_information_reuse(&memo, executable, &mut environment)?
-            } else {
-                reuse
+            let mut environment: std::collections::BTreeMap<OsString, OsString> =
+                environment.into_iter().collect();
+            let reuse = match reuse {
+                Reuse::InstalledInformation => {
+                    installed_information_reuse(&memo, executable, &mut environment)?
+                }
+                Reuse::NativeTarget => {
+                    let (identity, effective) = super::native::native_target_environment(
+                        &memo,
+                        executable,
+                        &arguments,
+                        environment.into_iter().collect(),
+                    )?;
+                    environment = effective.into_iter().collect();
+                    identity.map_or(Reuse::Verified, Reuse::Immutable)
+                }
+                _ => reuse,
             };
             let invocation = super::probe_memo::Invocation::from_environment(
                 executable,

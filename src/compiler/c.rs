@@ -1129,7 +1129,7 @@ where
         creator,
         arguments,
         Some(Vec::new()),
-        super::compiler_query::Reuse::Verified,
+        super::compiler_query::Reuse::NativeTarget,
     )
     .await?;
     let mut driver_line = None;

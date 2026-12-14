@@ -52,6 +52,11 @@ mod driver_probe;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub(crate) use driver_probe::DriverProbe;
+#[cfg(all(
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(super) use driver_probe::native_target_environment;
 mod provenance_capture;
 pub(super) mod runtime_dependencies;
 
