@@ -36,6 +36,14 @@ impl CompilerSource {
     }
 }
 
+/// Files and directories needed by stock Cargo metadata during Clippy.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CargoMetadataInputs {
+    pub cargo_home: BuildPath,
+    pub files: BTreeSet<BuildPath>,
+    pub directories: BTreeSet<BuildPath>,
+}
+
 /// Source and prerequisite artifacts selected by a native compiler frontend.
 ///
 /// The artifact inventory is a candidate closure, not a claim that rustc
@@ -44,6 +52,7 @@ impl CompilerSource {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompilerInputs {
     pub source: CompilerSource,
+    pub cargo_metadata: Option<CargoMetadataInputs>,
     /// Rust library outputs reachable through this action's crate graph.
     /// Metadata-only consumers may receive early metadata instead of an
     /// unfinished library. Paths describe outputs, not content identities.
@@ -68,6 +77,7 @@ pub struct RegistrySourceRef {
 pub struct CompilerPlanRequest {
     pub source: BuildPath,
     pub registry: Option<RegistrySourceRef>,
+    pub cargo_metadata: Option<CargoMetadataInputs>,
     pub artifacts: BTreeSet<BuildPath>,
     /// Graph-owned Rust search directories, including empty ones.
     pub artifact_directories: BTreeSet<BuildPath>,
@@ -114,6 +124,18 @@ impl CompilerPlanRequest {
                     !directory.within(self.source.as_bytes())
                         && !self.source.within(directory.as_bytes()),
                     "graph-owned search directory overlaps registry source"
+                );
+            }
+        }
+        if let Some(metadata) = &self.cargo_metadata {
+            metadata.cargo_home.validate()?;
+            ensure!(metadata.cargo_home.as_bytes() != b"/", "invalid Cargo home");
+            for path in metadata.files.iter().chain(&metadata.directories) {
+                path.validate()?;
+                ensure!(path.as_bytes() != b"/", "invalid metadata input root");
+                ensure!(
+                    !self.outputs.contains(path) && self.dep_info.as_ref() != Some(path),
+                    "metadata input overlaps compiler output"
                 );
             }
         }
@@ -172,6 +194,7 @@ impl CompilerInputs {
                 session: projection.session(),
                 receipt: projection.receipt(),
             }),
+            cargo_metadata: self.cargo_metadata.clone(),
             artifacts: self.artifacts.clone(),
             artifact_directories: self.artifact_directories.clone(),
             generated: self.generated.clone(),
@@ -683,6 +706,7 @@ mod tests {
             required_outputs: vec![path(b"/output")?],
             action: PlanAction::Compile {
                 inputs: CompilerInputs {
+                    cargo_metadata: None,
                     source: CompilerSource::Filesystem(PathBuf::from("/source")),
                     artifacts: BTreeSet::new(),
                     artifact_directories: BTreeSet::new(),

@@ -1,5 +1,6 @@
 //! Automatically acquire the immutable filesystem of an admitted runtime image.
 use super::{Generation, InstallationSource, Installations, Mounted, identity};
+mod compiler_identity;
 use crate::build_runtime::{
     CompilerDescriptors, CompilerDriver, NativeStore, TreeEntry, TreeId, TreeLease, TreePath,
 };
@@ -53,6 +54,7 @@ impl Images {
             return Ok(Some(mounted));
         }
         let (lease, compilers) = acquire(store, &directory, &image)?;
+        let compiler_identities = compiler_identity::capture(&image, lease.manifest(), &compilers)?;
         let mounted = Installations::describe(
             InstallationSource::Image {
                 _root: root.try_clone()?,
@@ -61,6 +63,7 @@ impl Images {
             BTreeSet::new(),
             compilers,
             Some(store),
+            &compiler_identities,
         )?;
         self.generations
             .lock()
@@ -296,13 +299,10 @@ for compiler in /opt/sccache-rustup/toolchains/*/bin/rustc; do
     release=${version%% *}
     verbose=$(printf 'rustc %s\nbinary: rustc\nhost: %s\nrelease: %s\n' "$version" "$host" "$release")
     printf '%s\0%s\0%s\0' rust "$compiler" "$verbose"
-    for name in clippy-driver sccache-clippy-driver; do
-        path=${compiler%/*}/$name
-        [ -x "$path" ] || continue
-        role=rust
-        [ "$name" != sccache-clippy-driver ] || role=clippy
-        printf '%s\0%s\0%s\0' "$role" "$path" "$verbose"
-    done
+    path=${compiler%/*}/clippy-driver
+    if [ -x "$path" ]; then
+        printf '%s\0%s\0%s\0' rust "$path" "$verbose"
+    fi
 done
 "#;
 
@@ -360,10 +360,8 @@ fn parse_compilers(bytes: &[u8]) -> Result<CompilerDescriptors> {
             "cudafe" => CompilerDriver::CudaFrontend { version },
             "cicc" => CompilerDriver::CudaOptimizer { version },
             "ptxas" => CompilerDriver::CudaAssembler { version },
-            "rust" | "clippy" => CompilerDriver::Rust {
+            "rust" => CompilerDriver::Rust {
                 verbose_version: version,
-                clippy_metadata: (role == "clippy")
-                    .then(|| sccache_rust_build::CLIPPY_METADATA_CAPABILITY.to_owned()),
             },
             _ => anyhow::bail!("unknown runtime compiler role"),
         };

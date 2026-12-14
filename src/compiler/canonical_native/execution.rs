@@ -217,7 +217,7 @@ impl ExecutionProjection {
 
     pub(in crate::compiler) fn configure(&self, transformer: &mut PathTransformer) {
         for map in &self.maps {
-            transformer.add_replannable_root_mapping(PathBuf::from(&map.physical), &map.canonical);
+            transformer.add_root_mapping(PathBuf::from(&map.physical), &map.canonical);
         }
     }
 
@@ -816,7 +816,7 @@ mod tests {
         std::fs::write(root.join("src/probe.c"), b"int probe;")?;
         let inputs = || {
             let mut transformer = PathTransformer::new();
-            transformer.add_replannable_root_mapping(root.clone(), "/project");
+            transformer.add_root_mapping(root.clone(), "/project");
             CompilerInputs::new(transformer)
         };
         let direct = root.join("src/probe.c");

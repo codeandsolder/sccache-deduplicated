@@ -15,7 +15,7 @@ mod elf;
 pub(super) mod relocation;
 
 use crate::{
-    build_runtime::{MappedTree, PreparedTree, SourceDigestCache, TreePath},
+    build_runtime::{MappedTree, PreparedTree, SourceDigestCache},
     compiler::rust_target::LinkTargetSpec,
     dist::{PathTransformer, pkg},
 };
@@ -833,6 +833,68 @@ impl LinkInputs {
             String::from_utf8_lossy(&output.stderr)
         );
         Ok(serde_json::from_slice(&output.stdout)?)
+    }
+
+    /// Admit writable parents of explicit linker outputs before dispatch,
+    /// without running the compiler or linker to discover them.
+    pub(super) fn explicit_output_directories(&self, arguments: &[String]) -> Result<Vec<PathBuf>> {
+        use crate::compiler::response_files::ResponseBudget;
+        use std::os::unix::ffi::OsStrExt;
+        let Some(target) = &self.rust_target else {
+            return Ok(Vec::new());
+        };
+        let arguments = arguments.iter().map(OsString::from).collect::<Vec<_>>();
+        let options = super::super::rust::native_link_discovery(&arguments)?;
+        let mut words = options.pre_link_args;
+        words.extend(options.link_args);
+        let coff = matches!(target.flavor.as_str(), "msvc" | "msvc-lld");
+        if target.flavor.ends_with("-cc") {
+            // The driver receives its own options, not raw ld arguments.
+            // Decode only the forwarding operands defined by the driver.
+            let mut forwarded = Vec::new();
+            let mut remaining = words.into_iter();
+            while let Some(word) = remaining.next() {
+                if word == "-Xlinker" {
+                    forwarded.extend(remaining.next());
+                } else if let Some(value) = word.as_bytes().strip_prefix(b"-Wl,") {
+                    forwarded.extend(
+                        value
+                            .split(|byte| *byte == b',')
+                            .map(OsStr::from_bytes)
+                            .map(OsStr::to_owned),
+                    );
+                }
+            }
+            words = forwarded;
+        }
+        let reproduce = self
+            .environment
+            .iter()
+            .rev()
+            .find(|(name, _)| name == "LLD_REPRODUCE")
+            .map(|(_, value)| Path::new(value));
+        let syntax = closure::ResponseSyntax::for_linker(coff, &words)?;
+        let mut budget = ResponseBudget::default();
+        let (words, _) =
+            closure::expand_response(&words, &self.cwd, syntax, &mut budget, |path| {
+                Ok(closure::ResponseSource::File(self.physical(path)?))
+            })?;
+        let mut directories = BTreeSet::new();
+        for path in closure::explicit_output_paths(words, coff, reproduce)? {
+            if path.as_os_str().is_empty() || path == Path::new("-") || path.starts_with("/dev") {
+                continue;
+            }
+            let Some(parent) = path.parent() else {
+                continue;
+            };
+            let physical = self.physical(parent)?;
+            // Optional or inactive outputs must not manufacture directories
+            // that the caller did not create.
+            if physical.is_dir() {
+                directories.insert(physical);
+            }
+        }
+        Ok(directories.into_iter().collect())
     }
 
     pub(super) fn prepare_rust_target(

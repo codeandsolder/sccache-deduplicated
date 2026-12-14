@@ -80,9 +80,9 @@ semver = "1.0"
 sccache-peer-identity = { path = "crates/peer-identity" }
 sccache-timing = { path = "crates/timing" }
 sccache-atomic-file = { path = "crates/atomic-file" }
-sccache-cluster-identity = { path = "crates/cluster-identity", optional = true }
+sccache-cluster-identity = { path = "crates/cluster-identity", default-features = false, optional = true }
 sccache-build = { path = "crates/build-runtime", default-features = false, features = ["archive"] }
-sccache-dashboard = { path = "crates/scheduler-dashboard", optional = true, features = ["server"] }
+sccache-dashboard = { path = "crates/scheduler-dashboard", default-features = false, optional = true, features = ["server"] }
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_bytes = "0.11.19"
 serde_json = "1.0.157"
@@ -171,7 +171,15 @@ features = [
 version = "0.101"
 
 [features]
-default = ["dist-client", "trace-export"]
+default = ["dist-client", "trace-export", "btls-source-build"]
+# Release graphs instead consume the native package built for their target.
+btls-source-build = [
+  "wreq?/btls-source-build",
+  "lurkmoar?/btls-source-build",
+  "jsonwebtoken-btls?/source-build",
+  "sccache-cluster-identity?/btls-source-build",
+  "sccache-dashboard?/btls-source-build",
+]
 direct-metrics = ["dep:hostname", "dep:lurkmoar"]
 native-store = ["sccache-build/async-io", "dep:rayon-core", "tokio-util/io-util"]
 # Explicitly configured native CAS encode acceleration; no GPU SDK at build time.
@@ -230,10 +238,10 @@ repository = "https://github.com/codeandsolder/sccache-deduplicated"
 publish = false
 
 [workspace.dependencies]
-lurkmoar = { git = "https://github.com/codeandsolder/lurkmoar-rs", rev = "91c445b3ae731631e944b3159c4275e22497798c" }
-jsonwebtoken-btls = { git = "https://github.com/codeandsolder/btls-fast.git", branch = "main" }
-btls = { git = "https://github.com/codeandsolder/btls-fast.git", branch = "main" }
-tokio-btls = { git = "https://github.com/codeandsolder/btls-fast.git", branch = "main" }
+lurkmoar = { git = "https://github.com/codeandsolder/lurkmoar-rs", rev = "fbca25439bcb48a5f38f5d859eab69b178b9ce53", default-features = false }
+jsonwebtoken-btls = { git = "https://github.com/codeandsolder/btls-fast.git", branch = "main", default-features = false }
+btls = { git = "https://github.com/codeandsolder/btls-fast.git", branch = "main", default-features = false }
+tokio-btls = { git = "https://github.com/codeandsolder/btls-fast.git", branch = "main", default-features = false }
 wreq = { git = "https://github.com/codeandsolder/wreq-exp.git", branch = "main", default-features = false, features = ["tokio-rt", "native-roots", "webpki-roots", "stream", "json", "system-proxy", "http2"] }
 
 

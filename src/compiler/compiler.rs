@@ -1840,12 +1840,16 @@ compiler_version=__VERSION__
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 fn compiler_from_installation<T: CommandCreatorSync>(
-    executable: PathBuf,
-    root: PathBuf,
-    driver: crate::build_runtime::CompilerDriver,
-    digest: ContentId,
+    managed: crate::server::shared::installations::ManagedCompiler,
 ) -> Result<Box<dyn Compiler<T>>> {
     use crate::build_runtime::{CompilerDriver as D, CudaHost};
+    let crate::server::shared::installations::ManagedCompiler {
+        executable,
+        root,
+        driver,
+        digest,
+        rust,
+    } = managed;
     // All driver roles share the same manifest-backed construction, with no
     // subprocess, wrapper qualification or executable digest read.
     macro_rules! c {
@@ -1854,19 +1858,12 @@ fn compiler_from_installation<T: CommandCreatorSync>(
         };
     }
     let compiler: Box<dyn Compiler<T>> = match driver {
-        D::Rust {
+        D::Rust { verbose_version } => Box::new(Rust::from_installation(
+            executable,
+            root,
             verbose_version,
-            clippy_metadata,
-        } => {
-            if crate::build_runtime::rust_response::is_native_clippy_driver(&executable) {
-                anyhow::ensure!(
-                    clippy_metadata.as_deref()
-                        == Some(sccache_rust_build::CLIPPY_METADATA_CAPABILITY),
-                    "native Clippy has no matching declared metadata ABI"
-                );
-            }
-            Box::new(Rust::from_installation(executable, root, verbose_version)?)
-        }
+            rust.context("missing managed Rust implementation")?,
+        )?),
         D::Gcc { version, cxx } => c!(Gcc {
             gplusplus: cxx,
             version: Some(version),
@@ -1971,15 +1968,7 @@ where
         })
         .await??;
         if let Some(managed) = managed {
-            return Ok((
-                compiler_from_installation(
-                    managed.executable,
-                    managed.root,
-                    managed.driver,
-                    managed.digest,
-                )?,
-                None,
-            ));
+            return Ok((compiler_from_installation(managed)?, None));
         }
     }
     let pool = pool.clone();
@@ -2427,8 +2416,7 @@ mod test {
         assert!(is_rustc_like("/path/to/clippy-driver.exe"));
         assert!(is_rustc_like("/PATH/TO/CLIPPY-DRIVER.EXE"));
         assert!(is_rustc_like("/Path/To/Clippy-Driver.Exe"));
-        assert!(is_rustc_like("/path/to/sccache-clippy-driver"));
-        assert!(is_rustc_like("/PATH/TO/SCCACHE-CLIPPY-DRIVER.EXE"));
+        assert!(!is_rustc_like("/PATH/TO/SCCACHE-CLIPPY-DRIVER.EXE"));
         assert!(!is_rustc_like("rust"));
         assert!(!is_rustc_like("RUST"));
     }
@@ -2584,7 +2572,7 @@ LLVM version: 6.0",
     }
 
     #[test]
-    fn test_compiler_version_affects_hash() -> Result<()> {
+    fn compiler_content_not_reported_version_identifies_result() -> Result<()> {
         let f = TestFixture::new();
         let clang = f.mk_bin("clang")?;
         let creator = new_creator();
@@ -2595,45 +2583,51 @@ LLVM version: 6.0",
         // Write a dummy input file so the preprocessor cache mode can work
         std::fs::write(f.tempdir.path().join("foo.c"), "whatever")?;
 
-        let results = [11, 12]
-            .iter()
-            .map(|version| -> Result<_> {
-                let output = format!("compiler_id=clang\ncompiler_version=\"{version}.0.0\"");
-                next_command(&creator, Ok(MockChild::new(exit_status(0), output, "")));
-                next_assembler(&creator, "GNU assembler (GNU Binutils) 2.42", "");
-                let c = detect_compiler(
-                    creator.clone(),
-                    &clang,
-                    f.tempdir.path(),
-                    &[],
-                    &[],
+        let results = [
+            (11, "implementation-a"),
+            (12, "implementation-a"),
+            (12, "implementation-b"),
+        ]
+        .iter()
+        .map(|(version, implementation)| -> Result<_> {
+            std::fs::write(&clang, implementation)?;
+            let output = format!("compiler_id=clang\ncompiler_version=\"{version}.0.0\"");
+            next_command(&creator, Ok(MockChild::new(exit_status(0), output, "")));
+            next_assembler(&creator, "GNU assembler (GNU Binutils) 2.42", "");
+            let c = detect_compiler(
+                creator.clone(),
+                &clang,
+                f.tempdir.path(),
+                &[],
+                &[],
+                pool,
+                CompilerDiscovery::default(),
+            )
+            .wait()?
+            .0;
+            next_command(
+                &creator,
+                Ok(MockChild::new(exit_status(0), "preprocessor output", "")),
+            );
+            let mut hasher = match c.parse_arguments(&arguments, ".".as_ref(), &[]) {
+                CompilerArguments::Ok(h) => h,
+                o => bail!("Bad result from parse_arguments: {o:?}"),
+            };
+            hasher
+                .generate_hash_key(GenerateHashKeyContext {
+                    intent: DiscoveryIntent::KeyOnly,
+                    creator: &creator,
+                    cwd: cwd.to_path_buf(),
+                    env_vars: vec![],
                     pool,
-                    CompilerDiscovery::default(),
-                )
-                .wait()?
-                .0;
-                next_command(
-                    &creator,
-                    Ok(MockChild::new(exit_status(0), "preprocessor output", "")),
-                );
-                let mut hasher = match c.parse_arguments(&arguments, ".".as_ref(), &[]) {
-                    CompilerArguments::Ok(h) => h,
-                    o => bail!("Bad result from parse_arguments: {o:?}"),
-                };
-                hasher
-                    .generate_hash_key(GenerateHashKeyContext {
-                        intent: DiscoveryIntent::KeyOnly,
-                        creator: &creator,
-                        cwd: cwd.to_path_buf(),
-                        env_vars: vec![],
-                        pool,
-                        session: CompilationSession::for_test(),
-                    })
-                    .wait()
-            })
-            .collect::<Result<Vec<_>>>()?;
-        assert_eq!(results.len(), 2);
-        assert_ne!(results[0].key, results[1].key);
+                    session: CompilationSession::for_test(),
+                })
+                .wait()
+        })
+        .collect::<Result<Vec<_>>>()?;
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0].key, results[1].key);
+        assert_ne!(results[1].key, results[2].key);
         Ok(())
     }
 
@@ -2944,7 +2938,6 @@ LLVM version: 6.0",
                 "rustc",
                 D::Rust {
                     verbose_version: rust_version.into(),
-                    clippy_metadata: None,
                 },
                 CompilerKind::Rust,
             ),

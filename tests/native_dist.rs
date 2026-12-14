@@ -3374,6 +3374,11 @@ fn verify_rust_single_execution_traces(collector: &TraceCollector) -> Result<()>
                 .len()
         };
         assert_eq!(count("rust_discovery_compiler"), 1, "{outcome}: discovery");
+        assert_eq!(
+            count("rust_output_discovery"),
+            0,
+            "{outcome}: redundant output query"
+        );
         assert_eq!(count("native_stage"), 1, "{outcome}: compiler stage");
     }
     Ok(())
@@ -15422,8 +15427,7 @@ fn native_clippy_policy_discovery_contract(fixture: &DirectCompilerFixture<'_>) 
 }
 
 /// Direct stock Clippy remains useful for compiler-policy tests; workspace
-/// metadata lint semantics are qualified through the native frontend and
-/// its ABI-matched companion (contrib/codeandsolder/native-clippy/qualify).
+/// metadata lints are exercised by the stock Clippy native frontend workload.
 fn compile_clippy_workspace_lease(
     fixture: &DirectCompilerFixture<'_>,
     workspace: &Path,
@@ -16320,6 +16324,7 @@ fn assembler_fixture_spec(
         late_link: None,
         runtime_dependencies: sccache::build_runtime::wire::RuntimeDependencies::Static,
         rust_argument_offset: None,
+        incremental_toolchain: None,
         early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
         working_inputs: std::collections::BTreeSet::default(),

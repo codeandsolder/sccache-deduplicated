@@ -2,7 +2,7 @@
 //! index. The same alias observation controls both selected extern bindings
 //! and exclusion from the generic source fingerprint.
 
-use super::{ArgAssignment, ArgData, Argument, CanonicalRustPaths};
+use super::{ArgAssignment, ArgData, Argument};
 use crate::build_runtime::ContentId;
 use crate::util::CompilerKeyHasher;
 use anyhow::{Context, Result, ensure};
@@ -101,83 +101,6 @@ pub(super) fn extern_bindings(operands: &[ExternOperand<'_>]) -> Vec<(String, Ex
     bindings.sort_unstable();
     bindings.dedup();
     bindings
-}
-
-/// Bind the path-bearing compiler result to its execution coordinates.
-///
-/// A serialized .rlink carries resolved dependency coordinates, not only
-/// their contents. Preserve the explicit name-to-coordinate association as
-/// well as compiler-reported paths (including transitive crates and visualizers).
-pub(super) fn split_link_coordinate_identity(
-    sources: (&[PathBuf], &[ContentId]),
-    externs: &[ExternOperand<'_>],
-    arguments: &[Argument<ArgData>],
-    cwd: &Path,
-    canonical: Option<&CanonicalRustPaths>,
-) -> Result<ContentId> {
-    ensure!(
-        sources.0.len() == sources.1.len(),
-        "missing split-link source digest"
-    );
-    let coordinate = |path: &Path| {
-        // The physical layout retains symlink traversal; never fold `..`
-        // across a symlink. Canonical roots map the verified lexical operand.
-        let physical = super::super::canonical_paths::physical_operand(cwd, path)
-            .unwrap_or_else(|| cwd.join(path));
-        if let Some(paths) = canonical {
-            paths.to_canonical(&physical)
-        } else {
-            physical
-        }
-    };
-    let mut digest = CompilerKeyHasher::new();
-    digest.delimiter(b"rust-split-link-coordinates-v3");
-    // Serialized codegen-unit and output paths can be relative to the
-    // execution cwd. The generated tree's absolute destination alone does
-    // not identify their spelling or the base used to resolve them.
-    let execution_cwd = canonical.map_or_else(|| cwd.to_owned(), |paths| paths.canonical_cwd(cwd));
-    super::super::c::hash_length_prefixed(
-        &mut digest,
-        execution_cwd.as_os_str().as_encoded_bytes(),
-    );
-    let out_dir = arguments.iter().rev().find_map(|arg| match arg.get_data() {
-        Some(ArgData::OutDir(path)) => Some(path.as_os_str()),
-        _ => None,
-    });
-    if let Some(path) = out_dir {
-        digest.update(&[1]);
-        let operand =
-            canonical.map_or_else(|| path.to_owned(), |paths| paths.os_to_canonical(path));
-        super::super::c::hash_length_prefixed(&mut digest, operand.as_encoded_bytes());
-    } else {
-        digest.update(&[0]);
-    }
-    let observed = sources
-        .0
-        .iter()
-        .zip(sources.1)
-        .map(|(path, hash)| (coordinate(path), hash))
-        .collect::<BTreeSet<_>>();
-    digest.update(&(observed.len() as u128).to_le_bytes());
-    for (path, hash) in observed {
-        super::super::c::hash_length_prefixed(&mut digest, path.as_os_str().as_encoded_bytes());
-        super::super::c::hash_length_prefixed(&mut digest, hash.as_bytes());
-    }
-    let bindings = externs
-        .iter()
-        .filter_map(|op| {
-            op.path
-                .zip(op.digest)
-                .map(|(path, digest)| (op.name, coordinate(path), digest))
-        })
-        .collect::<BTreeSet<_>>();
-    digest.update(&(bindings.len() as u128).to_le_bytes());
-    for (name, path, hash) in bindings {
-        super::super::c::hash_length_prefixed(&mut digest, name.as_bytes());
-        super::super::c::hash_length_prefixed(&mut digest, path.as_os_str().as_encoded_bytes());
-        super::super::c::hash_length_prefixed(&mut digest, hash.as_bytes());
-    }
-    Ok(digest.finish())
 }
 
 pub(super) fn hash_rust_extern_bindings(

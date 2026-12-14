@@ -97,9 +97,12 @@ fn request(args: &RustBuildArgs, cwd: &Path, settings: &Settings) -> Result<Rele
         );
     }
     targets.remove(&host);
-    // The native frontend implements the workspace driver. It never needs
-    // the upstream Cargo executable to be part of the selected generation.
-    components.remove("cargo");
+    // Stock Clippy uses Cargo for the workspace metadata lints. Resolve
+    // both official components from this exact release; ordinary builds
+    // have no implicit Cargo requirement.
+    if args.mode == Mode::Clippy {
+        components.extend(["clippy".into(), "cargo".into()]);
+    }
     if args.mode == Mode::Fmt {
         components.insert("rustfmt".into());
     }
@@ -283,7 +286,7 @@ mod tests {
             r#"
 [toolchain]
 channel = "nightly-2026-12-10"
-components = ["rustfmt", "cargo"]
+components = ["rustfmt"]
 targets = ["wasm32-unknown-unknown"]
 "#,
         )?;
@@ -305,6 +308,15 @@ targets = ["wasm32-unknown-unknown"]
             assert!(selected.targets.contains("aarch64-unknown-linux-gnu"));
         }
         assert_eq!(selected.components, BTreeSet::from(["rustfmt".into()]));
+        let lint = RustBuildArgs::try_parse_from([
+            "sccache",
+            "clippy",
+            "--manifest-path",
+            "nested/Cargo.toml",
+        ])?;
+        let lint = request(&lint, root, &Settings::default())?;
+        assert!(lint.components.contains("clippy"));
+        assert!(lint.components.contains("cargo"));
         let args = RustBuildArgs::try_parse_from([
             "sccache",
             "build",

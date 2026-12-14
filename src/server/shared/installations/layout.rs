@@ -164,23 +164,6 @@ impl PreparedEnvironment {
         tree.entries.get(relative)
     }
 
-    /// Compare a root-relative composed entry with its original image
-    /// identity, including hardlink targets relative to a component root.
-    pub fn matches_entry(&self, path: &TreePath, entry: &TreeEntry) -> bool {
-        let (tree, relative, prefix) = self.location(path.as_bytes());
-        match (entry, tree.entries.get(relative), prefix) {
-            (TreeEntry::Directory(_), Some(TreeEntry::Directory(_)), _) => true,
-            (TreeEntry::Hardlink(target), Some(TreeEntry::Hardlink(original)), Some(prefix)) => {
-                target
-                    .as_bytes()
-                    .strip_prefix(prefix)
-                    .and_then(|tail| tail.strip_prefix(b"/"))
-                    == Some(original.as_bytes())
-            }
-            (entry, original, _) => original == Some(entry),
-        }
-    }
-
     /// Resolve literal symlinks across the complete image without assembling
     /// or validating another manifest. Hardlinks remain component-local.
     pub fn file(&self, path: &std::path::Path) -> Result<Option<crate::build_runtime::BlobRef>> {
@@ -393,6 +376,7 @@ mod tests {
                 },
             )]),
             Some(&store),
+            &BTreeMap::new(),
         )?;
         let environment = ManagedEnvironment::select(temp.path(), |_| Ok(Some(mounted.proof())))?
             .context("missing image environment")?;
@@ -439,20 +423,6 @@ mod tests {
             assert_eq!(layout.file(std::path::Path::new(path))?, Some(blob));
         }
         assert_eq!(layout.file(std::path::Path::new("/usr/lib/missing"))?, None);
-        let alias = TreePath::new(b"usr/lib/tool-alias".to_vec())?;
-        assert!(
-            layout.matches_entry(
-                &alias,
-                generation
-                    .entries
-                    .get(&alias)
-                    .context("missing fixture alias")?
-            )
-        );
-        assert!(!layout.matches_entry(
-            &alias,
-            &TreeEntry::Hardlink(TreePath::new(b"usr/lib/file-1".to_vec())?)
-        ));
         Ok(())
     }
 

@@ -110,9 +110,7 @@ pub(super) fn map_paths(
         }
         Argument::WithValue(
             _,
-            ArgData::Sysroot(path)
-            | ArgData::Target(ArgTarget::Path(path))
-            | ArgData::ClippyMetadata(path),
+            ArgData::Sysroot(path) | ArgData::Target(ArgTarget::Path(path)),
             _,
         ) => {
             *path = map(Role::File, path)?;

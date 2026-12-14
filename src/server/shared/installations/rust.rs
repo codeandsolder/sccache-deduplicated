@@ -105,7 +105,7 @@ fn selection_path(store: &NativeStore, request: &ReleaseRequest) -> Result<PathB
     let directory = store.root().join("rust-installations");
     fs::create_dir_all(&directory)?;
     let key =
-        sccache_binary_codec::encoding().digest(b"rust-installation-selection-v1", request)?;
+        sccache_binary_codec::encoding().digest(b"rust-installation-selection-v2", request)?;
     Ok(directory.join(crate::build_runtime::ContentId(key).to_hex()))
 }
 
@@ -195,6 +195,7 @@ impl RustInstallations {
             targets,
             compilers,
             None,
+            &std::collections::BTreeMap::new(),
         )?;
         state
             .mounts
