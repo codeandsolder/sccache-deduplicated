@@ -528,7 +528,7 @@ fn execute_once(
     let import = import_root(args, &cwd, &environment);
     let WorkspaceSnapshot {
         workspace,
-        settings,
+        mut settings,
         inputs,
     } = WorkspaceSnapshot::discover(
         args.manifest_path.as_deref(),
@@ -548,7 +548,8 @@ fn execute_once(
         .target_dir
         .as_deref()
         .or_else(|| settings.target_dir())
-        .unwrap_or(&default_target);
+        .unwrap_or(&default_target)
+        .to_owned();
     if args.mode == Mode::Metadata {
         ensure!(
             args.format_version == 1,
@@ -557,14 +558,14 @@ fn execute_once(
         if args.no_deps {
             return metadata::write(&sccache_rust_build::workspace_metadata(
                 &workspace,
-                &cwd.join(target_root),
+                &cwd.join(&target_root),
                 &registries,
                 None,
             )?);
         }
     }
     if args.mode == Mode::Clean {
-        if let Some(output) = OutputDirectory::open(&cwd.join(target_root), &workspace, false)? {
+        if let Some(output) = OutputDirectory::open(&cwd.join(&target_root), &workspace, false)? {
             output.clean()?;
         }
         return Ok(0);
@@ -590,6 +591,9 @@ fn execute_once(
             import,
         );
     }
+    if let Some(root) = installation {
+        managed_toolchain::configure_queries(&mut settings, root)?;
+    }
     let target = args
         .target
         .as_deref()
@@ -604,7 +608,7 @@ fn execute_once(
         registries,
         selected,
         import,
-        target_root: cwd.join(target_root),
+        target_root: cwd.join(&target_root),
         purpose,
         handoff,
         fixes,

@@ -1986,18 +1986,23 @@ where
     if let Some(memo) = &discovery.native_probes {
         let executable = cwd.join(executable);
         let memo = Arc::clone(memo);
-        if let Some(managed) = super::preparation::blocking(pool, move || {
-            if let Some(environment) = memo.managed_environment()?
+        let managed = super::preparation::blocking(pool, move || {
+            let environment = memo.managed_environment()?;
+            if let Some(environment) = &environment
                 && let Some(compiler) = environment.compiler(&executable)?
             {
                 return Ok(Some(compiler));
             }
-            crate::server::shared::installations::compiler_descriptor(&executable, |root| {
+            let compiler = crate::server::shared::installations::compiler_descriptor(&executable, |root| {
                 memo.installation(root)
-            })
+            })?;
+            anyhow::ensure!(compiler.is_some() || environment.is_none(),
+                "compiler {} is not part of the selected managed environment or an admitted installation",
+                executable.display());
+            Ok(compiler)
         })
-        .await??
-        {
+        .await??;
+        if let Some(managed) = managed {
             return Ok((
                 compiler_from_installation(
                     managed.executable,

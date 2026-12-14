@@ -3119,6 +3119,168 @@ impl NativeLinkPolicy<'_> {
     }
 }
 
+/// Recognize source-free planner queries whose operands cannot load
+/// caller files or execute caller extensions. All other queries keep
+/// their original environment and use the ordinary filesystem witness.
+#[cfg(all(
+    feature = "dist-client",
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(super) fn closed_planner_query(arguments: &[OsString], targets: &BTreeSet<String>) -> bool {
+    let mut print = None;
+    for argument in ArgsIter::new(arguments.iter().cloned(), ARGS).with_double_dashes() {
+        let Ok(argument) = argument else {
+            return false;
+        };
+        let flag = argument.flag_str();
+        match argument.get_data() {
+            Some(NotCompilation(value)) if flag == Some("--print") => {
+                if print.replace(value.clone()).is_some()
+                    || !matches!(value.to_str(), Some("cfg" | "file-names"))
+                {
+                    return false;
+                }
+            }
+            Some(Target(ArgTarget::Name(target))) if targets.contains(target) => {}
+            Some(Stdin | CrateName(_) | CrateType(_)) => {}
+            Some(PassThrough(_))
+                if matches!(
+                    flag,
+                    Some(
+                        "--cfg"
+                            | "--check-cfg"
+                            | "--edition"
+                            | "--allow"
+                            | "--warn"
+                            | "--deny"
+                            | "--forbid"
+                            | "--force-warn"
+                            | "--cap-lints"
+                            | "-A"
+                            | "-W"
+                            | "-D"
+                            | "-F"
+                    )
+                ) => {}
+            Some(CodeGen(ArgAssignment { key, .. })) if closed_codegen_option(key) => {}
+            Some(Unstable(ArgAssignment { key, .. }))
+                if matches!(
+                    key.replace('_', "-").as_str(),
+                    "unstable-options"
+                        | "sanitizer"
+                        | "panic-abort-tests"
+                        | "threads"
+                        | "share-generics"
+                        | "macro-backtrace"
+                ) => {}
+            None if matches!(
+                argument.flag_or_raw().to_str(),
+                Some("--test" | "-O" | "-g")
+            ) => {}
+            _ => return false,
+        }
+    }
+    print.is_some()
+}
+
+#[cfg(all(
+    feature = "dist-client",
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn closed_codegen_option(key: &str) -> bool {
+    matches!(
+        key.replace('_', "-").as_str(),
+        "code-model"
+            | "codegen-units"
+            | "debug-assertions"
+            | "debuginfo"
+            | "default-linker-libraries"
+            | "dwarf-version"
+            | "embed-bitcode"
+            | "embed-metadata"
+            | "extra-filename"
+            | "force-frame-pointers"
+            | "force-unwind-tables"
+            | "instrument-coverage"
+            | "jump-tables"
+            | "link-dead-code"
+            | "linker-flavor"
+            | "linker-features"
+            | "lto"
+            | "no-prepopulate-passes"
+            | "no-redzone"
+            | "no-vectorize-loops"
+            | "no-vectorize-slp"
+            | "opt-level"
+            | "overflow-checks"
+            | "panic"
+            | "prefer-dynamic"
+            | "relocation-model"
+            | "relro-level"
+            | "rpath"
+            | "split-debuginfo"
+            | "strip"
+            | "symbol-mangling-version"
+            | "target-cpu"
+            | "target-feature"
+            | "unsafe-allow-abi-mismatch"
+    )
+}
+
+#[cfg(all(
+    test,
+    feature = "dist-client",
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn planner_metadata_queries_distinguish_immutable_and_caller_inputs() {
+    let targets = BTreeSet::from(["aarch64-unknown-linux-gnu".to_owned()]);
+    let closed = |args: &[&str]| {
+        closed_planner_query(
+            &args.iter().copied().map(OsString::from).collect::<Vec<_>>(),
+            &targets,
+        )
+    };
+    assert!(closed(&["--print", "cfg"]));
+    assert!(closed(&[
+        "--cfg",
+        "seed",
+        "-Ctarget-cpu=native",
+        "--print=cfg"
+    ]));
+    assert!(closed(&[
+        "-C",
+        "opt-level=3",
+        "--print=file-names",
+        "--crate-name",
+        "probe",
+        "--crate-type",
+        "rlib",
+        "-Cextra-filename=-tag",
+        "--target",
+        "aarch64-unknown-linux-gnu",
+        "-"
+    ]));
+    for args in [
+        &["--print=cfg", "--target", "custom.json"][..],
+        &["--print=cfg", "--target", "unqualified-target"][..],
+        &["--print=cfg", "-Zcodegen-backend=./backend.so"][..],
+        &["--print=cfg", "-Cprofile-use=./profile"][..],
+        &["--print=cfg", "--sysroot", "/other"][..],
+        &["--print=cfg", "caller.rs"][..],
+        &["--print=file-names", "@args"][..],
+        &["--print=cfg", "--print=target-libdir"][..],
+    ] {
+        assert!(!closed(args), "{args:?}");
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "single-pass argument parser keeps interdependent flag state and ordering visible; splitting would require a state bag threaded through helpers"
