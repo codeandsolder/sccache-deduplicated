@@ -888,7 +888,7 @@ impl DriverProbe {
             &self.cwd,
             (Vec::new(), Vec::new()),
             transformer,
-            packaging,
+            (packaging, None),
             (
                 self.client.policy.platform,
                 &ContentId::of(b"native-source-query-v1"),

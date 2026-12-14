@@ -36,7 +36,6 @@ pub(super) struct LiveLinkSnapshots {
     responses: BTreeMap<PathBuf, Option<Vec<u8>>>,
     probed: BTreeSet<PathBuf>,
     shadowed: BTreeSet<PathBuf>,
-    modified_inputs: BTreeSet<PathBuf>,
     pub(super) generated: BTreeSet<PathBuf>,
     scope: Option<Arc<LinkProbeScope>>,
 }
@@ -181,9 +180,6 @@ impl CapturedInvocation {
             let path = PathBuf::from(OsStr::from_bytes(probe.path.as_bytes()));
             if let LinkProbeOutcome::Present(snapshot) = snapshot {
                 let target = PathBuf::from(OsStr::from_bytes(snapshot.resolved.as_bytes()));
-                if snapshot.modified_input {
-                    live.modified_inputs.insert(target.clone());
-                }
                 if let Some(previous) = existing_paths.insert(path.clone(), target.clone()) {
                     ensure!(
                         previous == target,
@@ -225,13 +221,6 @@ impl CapturedInvocation {
             existing_paths,
             cwd,
         })
-    }
-
-    #[cfg(test)]
-    pub(super) fn modified_input(&self, path: &Path) -> bool {
-        self.live
-            .as_ref()
-            .is_some_and(|live| live.modified_inputs.contains(path))
     }
 
     #[cfg(test)]

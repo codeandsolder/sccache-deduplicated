@@ -110,6 +110,13 @@ impl LinkInputs {
             fragment.responses.extend(responses);
             words = driver_words(expanded, &mut fragment);
         }
+        if coff {
+            words = driver::coff_environment_arguments(
+                words,
+                &self.environment.iter().cloned().collect(),
+                &mut budget,
+            )?;
+        }
         let syntax = closure::ResponseSyntax::for_linker(coff, &words)?;
         let (words, responses) =
             closure::expand_response(&words, &self.cwd, syntax, &mut budget, |path| {
@@ -131,20 +138,15 @@ impl LinkInputs {
 }
 
 fn link_file(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(OsStr::to_str) else {
-        return false;
-    };
-    name.ends_with(".a")
-        || name.ends_with(".so")
-        || name.contains(".so.")
-        || name.ends_with(".lib")
-        || name.ends_with(".dll")
-        || name.ends_with(".dylib")
-        || name.ends_with(".o")
-        || name.ends_with(".obj")
-        || name.ends_with(".ld")
-        || name.ends_with(".lds")
-        || name.ends_with(".tbd")
+    path.extension().is_some_and(|ext| {
+        [
+            "a", "so", "lib", "dll", "dylib", "o", "obj", "ld", "lds", "tbd",
+        ]
+        .iter()
+        .any(|name| ext.eq_ignore_ascii_case(name))
+    }) || path
+        .file_name()
+        .is_some_and(|name| name.as_bytes().windows(4).any(|part| part == b".so."))
 }
 
 /// Explicit native search directories belong to the action, not the SDK.
@@ -253,15 +255,6 @@ fn tool_paths(
             input,
         )?);
     }
-    if target.flavor.ends_with("-cc") {
-        // Standard driver-owned tools. Rust's bundled lld is already
-        // admitted through the Rust toolchain.
-        for name in ["gcc", "ld", "as"] {
-            if let Ok(path) = driver::locate(OsStr::new(name), &input.cwd, &environment, input) {
-                tools.insert(path);
-            }
-        }
-    }
     Ok(tools)
 }
 
@@ -272,6 +265,30 @@ pub(in crate::compiler::native) struct DeclaredLink {
 }
 
 impl LinkInputs {
+    fn declare_environment_paths(&self, fragment: &mut Fragment) {
+        for (name, value) in &self.environment {
+            match name.to_str() {
+                Some("LIBRARY_PATH" | "LD_LIBRARY_PATH") => {
+                    fragment.search.extend(std::env::split_paths(value));
+                }
+                Some("LIB") => fragment.search.extend(
+                    value
+                        .as_bytes()
+                        .split(|byte| *byte == b';')
+                        .map(OsStr::from_bytes)
+                        .map(PathBuf::from),
+                ),
+                Some("STAGING_DIR" | "SDKROOT" | "GCC_EXEC_PREFIX" | "COMPILER_RT_PATH")
+                    if !value.is_empty() =>
+                {
+                    fragment.sdk_roots.insert(PathBuf::from(value));
+                }
+                Some("COMPILER_PATH") => fragment.sdk_roots.extend(std::env::split_paths(value)),
+                _ => {}
+            }
+        }
+    }
+
     pub(in crate::compiler::native) fn prepare_declared(
         &self,
         native: &NativePreparation,
@@ -287,7 +304,11 @@ impl LinkInputs {
         let mut sdk = BTreeSet::new();
         if let Some(environment) = &managed {
             for tool in &tools {
-                if let Some(id) = environment.compiler_identity(tool) {
+                if let Some(id) = environment.compiler_identity(tool).or_else(|| {
+                    tool.canonicalize()
+                        .ok()
+                        .and_then(|path| environment.compiler_identity(&path))
+                }) {
                     sdk.insert(id);
                 } else if let Some(blob) = environment.file(tool)? {
                     sdk.insert(blob.id);
@@ -312,27 +333,7 @@ impl LinkInputs {
                 builder.add_file(path)?;
             }
         }
-        for (name, value) in &self.environment {
-            match name.to_str() {
-                Some("LIBRARY_PATH" | "LD_LIBRARY_PATH") => {
-                    fragment.search.extend(std::env::split_paths(value))
-                }
-                Some("LIB") => fragment.search.extend(
-                    value
-                        .as_bytes()
-                        .split(|byte| *byte == b';')
-                        .map(OsStr::from_bytes)
-                        .map(PathBuf::from),
-                ),
-                Some("STAGING_DIR" | "SDKROOT" | "GCC_EXEC_PREFIX" | "COMPILER_RT_PATH")
-                    if !value.is_empty() =>
-                {
-                    fragment.sdk_roots.insert(PathBuf::from(value));
-                }
-                Some("COMPILER_PATH") => fragment.sdk_roots.extend(std::env::split_paths(value)),
-                _ => {}
-            }
-        }
+        self.declare_environment_paths(&mut fragment);
         for root in &fragment.sdk_roots {
             capture_sdk_root(&mut builder, &self.physical(root)?)?;
         }

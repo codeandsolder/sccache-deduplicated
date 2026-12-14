@@ -1806,14 +1806,15 @@ fn additional_driver_code_binds_exact_prepared_bytes() -> Result<()> {
     Ok(())
 }
 
-/// Select only new files for a live linker. Existing inputs remain immutable.
-fn select_additional_inputs(
-    root: &PreparedComposition,
+/// Select supplemental native files without recapturing an already
+/// declared file or composing the complete SDK again.
+fn select_additional_inputs<'a>(
+    mut existing_entry: impl FnMut(&TreePath) -> Option<&'a TreeEntry>,
     prepared: &PreparedTree,
 ) -> Result<Vec<TreePath>> {
     let mut selected = Vec::new();
     for (path, entry) in &prepared.manifest().entries {
-        let Some(existing) = root.entry(path) else {
+        let Some(existing) = existing_entry(path) else {
             selected.push(path.clone());
             continue;
         };
@@ -2265,7 +2266,7 @@ impl CompilerPlan {
         let mut root = PreparedComposition::new(self.spec.root.recipe.clone(), &self.inputs)?;
         let mut added = Vec::new();
         for tree in additional {
-            let selected = select_additional_inputs(&root, &tree)?;
+            let selected = select_additional_inputs(|path| root.entry(path), &tree)?;
             if selected.is_empty() {
                 continue;
             }
@@ -2297,7 +2298,10 @@ impl CompilerPlan {
         cwd: &Path,
         (outputs, scratch_directories): (Vec<NativeOutput>, Vec<PathBuf>),
         transformer: dist::PathTransformer,
-        packagers: NativePackaging,
+        (packagers, link): (
+            NativePackaging,
+            Option<(&link_inputs::LinkInputs, link_inputs::DeclaredLink)>,
+        ),
         identity: (ContentId, &ContentId),
         (toolchain_digests, native): (&SourceDigestCache, Option<&NativePreparation>),
     ) -> Result<Self> {
@@ -2362,6 +2366,12 @@ impl CompilerPlan {
             &mut command,
             inputs.manifest(),
         )?;
+        let (link_tree, link_identity) = if let Some((linker, link)) = link {
+            linker.configure_link_search(&mut command)?;
+            (Some(link.tree), Some(link.identity))
+        } else {
+            (None, None)
+        };
         let additional_identity = if rust_argument_offset.is_some()
             && native.is_some_and(|native| native.planned().is_some())
         {
@@ -2405,6 +2415,7 @@ impl CompilerPlan {
                 &toolchain.coordinates,
                 inputs,
                 registry,
+                link_tree,
             ),
         )?;
         let compiler_result = prepare_compiler_identity(
@@ -2413,7 +2424,8 @@ impl CompilerPlan {
             identity.1,
             inputs[1].manifest(),
             additional_identity,
-        )?;
+        )?
+        .map(|identity| extend_compiler_identity(identity, link_identity));
         let spec = ExecutionSpec {
             unkeyed_environment,
             late_link: None,
@@ -2492,11 +2504,12 @@ fn prepare_execution_layout(
         Vec<PreparedTree>,
         Option<&crate::server::shared::installations::PreparedEnvironment>,
     ),
-    (source_coordinates, toolchain_coordinates, inputs, registry): (
+    (source_coordinates, toolchain_coordinates, inputs, registry, link_tree): (
         &dist::PathLayout,
         &dist::PathLayout,
         PreparedTree,
         Option<(PreparedTree, TreeLayer)>,
+        Option<PreparedTree>,
     ),
 ) -> Result<PreparedExecutionLayout> {
     let (paths, private_roots) = outputs;
@@ -2506,6 +2519,19 @@ fn prepare_execution_layout(
     // Index 1 remains the source tree used by the link projection.
     let mut inputs = vec![toolchain, inputs, layout];
     inputs.extend(installed);
+    if let Some(link) = link_tree {
+        let paths = select_additional_inputs(
+            |path| {
+                inputs
+                    .iter()
+                    .find_map(|tree| tree.manifest().entries.get(path))
+            },
+            &link,
+        )?;
+        if !paths.is_empty() {
+            inputs.push(link.select_paths(paths)?);
+        }
+    }
     if !private_roots.is_empty() {
         let mut private = MappedTree::new(directories);
         for root in private_roots {
@@ -2589,12 +2615,23 @@ fn prepare_output_layout(
         .iter()
         .map(|path| BuildPath::new(layout.directory(path)?.into_bytes()))
         .collect::<Result<BTreeSet<_>>>()?;
-    let mut paths = BTreeMap::new();
+    let mut paths: BTreeMap<String, OutputSpec> = BTreeMap::new();
     let mut destinations = BTreeMap::new();
     let mut private_roots = BTreeSet::new();
-    for output in outputs {
+    for mut output in outputs {
         private_roots.extend(output.private_directory.iter().cloned());
         let path = output.remote_path(layout, cwd)?;
+        if output.name == "link-companion" {
+            if let Some(existing) = paths.values_mut().find(|existing| existing.path == path) {
+                ensure!(
+                    existing.kind == OutputKind::File,
+                    "link companion overlaps non-file output"
+                );
+                existing.required |= output.required;
+                continue;
+            }
+            output.name = crate::build_runtime::wire::link_output_name(&path);
+        }
         ensure!(
             paths
                 .insert(
@@ -3216,24 +3253,6 @@ async fn execute_split_link(
     }
 }
 
-async fn prepare_whole_link(
-    invocation: &NativePreparation,
-    mut plan: CompilerPlan,
-    inputs: Arc<link_inputs::LinkInputs>,
-    pool: &tokio::runtime::Handle,
-) -> Result<CompilerPlan> {
-    let native = invocation.clone();
-    let admission = invocation.client.acquire_preparation().await?;
-    plan = admission
-        .scope(super::preparation::blocking(pool, move || {
-            prepare_declared_link(&native, &mut plan, &inputs)?;
-            Ok::<_, anyhow::Error>(plan)
-        }))
-        .await??;
-    drop(admission);
-    Ok(plan)
-}
-
 fn report_source_reuse(invocation: &NativePreparation) {
     let (files, bytes) = invocation.observed.catalog_reuse();
     debug!("native invocation verified installation memo: {files} files, {bytes} bytes");
@@ -3302,7 +3321,7 @@ pub(super) async fn compile(
         || invocation
             .planned()
             .is_some_and(|plan| !plan.early_outputs.is_empty());
-    let (mut plan, split, stdout_artifact, direct_link) = preparation
+    let (plan, split, stdout_artifact, direct_link) = preparation
         .scope(super::preparation::blocking(pool, move || {
             let mut split = None;
             let (mut outputs, layout, packagers) = prepare_dispatch(
@@ -3315,17 +3334,38 @@ pub(super) async fn compile(
             )?;
             let direct_link =
                 packagers.is_direct_link() || matches!(split, Some(RustLinkExecution::Whole(_)));
-            let mut scratch_directories = scratch_directories;
-            if let Some(RustLinkExecution::Whole(inputs)) = &split {
-                scratch_directories.extend(inputs.explicit_output_directories(&remote.arguments)?);
-            }
+            let declared = if let Some(RustLinkExecution::Whole(inputs)) = &split {
+                let arguments = remote
+                    .arguments
+                    .iter()
+                    .map(std::ffi::OsString::from)
+                    .collect::<Vec<_>>();
+                let declared = inputs.prepare_declared(&native, &arguments)?;
+                if let Some(link) = &declared {
+                    for (path, file) in &link.outputs.files {
+                        let physical = inputs.physical(path)?;
+                        outputs.push(NativeOutput {
+                            name: "link-companion".into(),
+                            source: physical.clone(),
+                            destination: physical,
+                            remote: None,
+                            private_directory: None,
+                            required: file.required,
+                            kind: OutputKind::File,
+                        });
+                    }
+                }
+                declared.map(|link| (inputs.as_ref(), link))
+            } else {
+                None
+            };
             let stdout_artifact = StdoutArtifact::prepare(&mut outputs)?;
             let mut plan = CompilerPlan::prepare(
                 remote,
                 &directory,
                 (outputs, scratch_directories),
                 layout,
-                packagers,
+                (packagers, declared),
                 (native.client.policy.platform, &key),
                 (&native.client.toolchain_digests, Some(&native)),
             )?;
@@ -3350,9 +3390,6 @@ pub(super) async fn compile(
         ))
         .await?
     } else {
-        if let Some(RustLinkExecution::Whole(inputs)) = split {
-            plan = prepare_whole_link(&invocation, plan, inputs, pool).await?;
-        }
         let stage_start = Instant::now();
         let result = Arc::clone(client)
             .execute(plan, mode, BTreeSet::new(), pool)
@@ -3736,7 +3773,7 @@ mod tests {
             cwd,
             (outputs, compilation.native_scratch_directories()),
             layout,
-            compilation.into_native_packaging(transformer)?,
+            (compilation.into_native_packaging(transformer)?, None),
             (platform, &hashed.key),
             (digests, None),
         )?;
@@ -4130,7 +4167,7 @@ mod tests {
             &cwd,
             (outputs, Vec::new()),
             layout,
-            packagers,
+            (packagers, None),
             (ContentId::of(b"test"), &hash.key),
             (digests, None),
         )
@@ -4246,7 +4283,7 @@ mod tests {
                     cwd,
                     (outputs, scratch),
                     layout,
-                    packaging,
+                    (packaging, None),
                     (policy.platform, &key),
                     (&digests, None),
                 )?;
@@ -4371,7 +4408,7 @@ mod tests {
                 &cwd,
                 (outputs, scratch),
                 layout,
-                packagers,
+                (packagers, None),
                 (ContentId::of(b"test"), &frontend),
                 (&digests, None),
             )?;
@@ -4561,7 +4598,7 @@ mod tests {
                 &cwd,
                 (outputs, Vec::new()),
                 layout,
-                packagers,
+                (packagers, None),
                 (ContentId::of(b"test"), &hash.key),
                 (&digests, None),
             )

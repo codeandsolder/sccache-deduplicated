@@ -96,7 +96,7 @@ impl ImageLayout {
         );
         Ok(PreparedEnvironment {
             #[cfg(feature = "dist-client")]
-            sdk_identities: Default::default(),
+            sdk_identities: std::sync::Mutex::default(),
             residual,
             components,
         })
@@ -141,7 +141,7 @@ impl PreparedEnvironment {
         let prepare = |id| -> Result<_> { Ok(groups.get(&id)?.manifest.prepare(&provider)) };
         Ok(Self {
             #[cfg(feature = "dist-client")]
-            sdk_identities: Default::default(),
+            sdk_identities: std::sync::Mutex::default(),
             residual: prepare(layout.residual)?,
             components: layout
                 .components
@@ -231,6 +231,7 @@ impl PreparedEnvironment {
                 .digest(b"managed-native-abi-sdk-v1", &(triple, libraries))?,
         );
         identities.insert(triple.to_owned(), identity);
+        drop(identities);
         Ok(identity)
     }
 
