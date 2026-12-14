@@ -177,12 +177,56 @@ struct StagingTimeline<'a> {
     traffic: InputTraffic,
     residency: WorkerResidency<'a>,
     future: HashMap<ContentId, Duration>,
+    // A tree's entire missing-content set has a stable availability time
+    // within this forecast. Later consumers need only that time, not another
+    // walk of the (usually shared SDK) blob map.
+    ready_trees: HashMap<*const NativeInputBlobs, Duration>,
 }
 
-impl StagingTimeline<'_> {
-    fn stage<'a>(
+struct StageDemand {
+    dependency: Duration,
+    new: NativeInputBlobs,
+    trees: Vec<(*const NativeInputBlobs, Option<Duration>)>,
+}
+
+impl<'a> StagingTimeline<'a> {
+    fn demand(&self, inputs: impl Iterator<Item = &'a NativeInputBlobs>) -> StageDemand {
+        let mut demand = StageDemand {
+            dependency: self.slots.available(),
+            new: NativeInputBlobs::new(),
+            trees: Vec::new(),
+        };
+        for tree in inputs {
+            // The maps live for the complete forecast, and are immutable.
+            let key = std::ptr::from_ref(tree);
+            if let Some(&ready) = self.ready_trees.get(&key) {
+                demand.dependency = demand.dependency.max(ready);
+                continue;
+            }
+            let mut dependency = Duration::ZERO;
+            let mut needs_transfer = false;
+            for (&id, &size) in tree {
+                if self.residency.contains(id, size) {
+                    continue;
+                }
+                if let Some(&ready) = self.future.get(&id) {
+                    dependency = dependency.max(ready);
+                } else {
+                    demand.new.entry(id).or_insert(size);
+                    needs_transfer = true;
+                }
+            }
+            demand.dependency = demand.dependency.max(dependency);
+            demand
+                .trees
+                .push((key, (!needs_transfer).then_some(dependency)));
+        }
+        demand
+    }
+
+    fn stage(
         &mut self,
-        inputs: Option<impl Iterator<Item = (&'a ContentId, &'a u64)>>,
+        inputs: Option<impl Iterator<Item = &'a NativeInputBlobs>>,
         progress: Option<&NativeJobProgress>,
         catalog: Option<&PackageCatalog>,
         overhead: Duration,
@@ -194,25 +238,16 @@ impl StagingTimeline<'_> {
             rates.raw = rate;
         }
         let start = self.slots.available();
-        let mut dependency = start;
-        let mut bytes = 0_u128;
-        let mut requests = 0_u64;
-        let mut new = NativeInputBlobs::new();
         let declared = inputs.is_some();
-        for (&id, &size) in inputs.into_iter().flatten() {
-            if self.residency.contains(id, size) {
-                continue;
-            }
-            if let Some(&ready) = self.future.get(&id) {
-                dependency = dependency.max(ready);
-            } else {
-                new.insert(id, size);
-                bytes += u128::from(size);
-                requests = requests.saturating_add(1);
-            }
-        }
-        let exact_bytes = bytes;
-        let exact_requests = requests;
+        let StageDemand {
+            dependency,
+            new,
+            trees,
+        } = self.demand(inputs.into_iter().flatten());
+        let exact_bytes = new.values().map(|&size| u128::from(size)).sum::<u128>();
+        let exact_requests = u64::try_from(new.len()).unwrap_or(u64::MAX);
+        let mut bytes = exact_bytes;
+        let mut requests = exact_requests;
         if let Some(progress) = progress {
             // The last verified remainder can still include blobs supplied by
             // another reservation since it was measured. Never add a second
@@ -281,6 +316,9 @@ impl StagingTimeline<'_> {
             .saturating_add(setup);
         for id in new.into_keys() {
             self.future.insert(id, ready);
+        }
+        for (tree, previous) in trees {
+            self.ready_trees.insert(tree, previous.unwrap_or(ready));
         }
         self.slots.reserve(ready, Duration::ZERO)
     }
@@ -549,10 +587,12 @@ pub(super) fn publication_forecast(
         traffic: InputTraffic::default(),
         residency: WorkerResidency::new(assigned, placement, recent),
         future: HashMap::new(),
+        ready_trees: HashMap::new(),
     };
     for job in staging {
         let ready = timeline.stage(
-            job.inputs.map(|job| job.inputs.iter()),
+            job.inputs
+                .map(|job| sccache::dist::NativeInputClosure::distinct_trees([&job.inputs])),
             job.progress,
             job.inputs.and_then(|job| job.packages.as_deref()),
             job.inputs
@@ -570,7 +610,7 @@ pub(super) fn publication_forecast(
         ));
     }
     let ready = timeline.stage(
-        Some(requested.iter()),
+        Some(std::iter::once(requested)),
         None,
         catalog,
         cost.phase.staging(),

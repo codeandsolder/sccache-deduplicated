@@ -344,15 +344,22 @@ fn direct_input_forecasts(
         {
             continue;
         }
-        let mut inputs = dist::NativeInputBlobs::new();
-        inputs.extend(
-            requested
-                .into_iter()
-                .flat_map(|inputs| inputs.iter())
-                .map(|(&id, &size)| (id, size)),
+        let receiver_residency = pipeline::WorkerResidency::new(
+            &details.jobs_assigned,
+            placement,
+            &details.recent_residency,
         );
-        for tree in pipeline::queued_input_trees(&details.jobs_assigned, placement) {
-            inputs.extend(tree.iter().map(|(&id, &size)| (id, size)));
+        let mut inputs = dist::NativeInputBlobs::new();
+        for tree in requested.into_iter().chain(pipeline::queued_input_trees(
+            &details.jobs_assigned,
+            placement,
+        )) {
+            inputs.extend(tree.iter().filter_map(|(&id, &size)| {
+                (!receiver_residency.contains(id, size)).then_some((id, size))
+            }));
+        }
+        if inputs.is_empty() {
+            continue;
         }
         let mut direct = DirectInputs::new();
         for rate in &placement.peer_download_rates {

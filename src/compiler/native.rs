@@ -272,7 +272,8 @@ impl NativePreparation {
 
     fn omit_environment(&self, mapping: &mut MappedTree) -> Result<()> {
         if let Some(environment) = self.managed_environment()? {
-            mapping.omit_environment(environment.tree()?.manifest());
+            let layout = environment.layout()?;
+            mapping.omit_environment(|path| layout.entry(path));
         }
         Ok(())
     }
@@ -1571,8 +1572,7 @@ fn opaque_compiler_extension(command: &CommandSpec, inputs: &TreeManifest) -> bo
 }
 
 struct PreparedToolchain {
-    environment: Option<PreparedTree>,
-    image_layout: Option<crate::server::shared::installations::PreparedImageLayout>,
+    environment: Option<Arc<crate::server::shared::installations::PreparedEnvironment>>,
     tree: PreparedTree,
     installed: Vec<PreparedTree>,
     runtime_bootstrap: BTreeSet<PathBuf>,
@@ -1633,7 +1633,7 @@ fn prepare_managed_toolchain(
         && environment.compiler(executable)?.is_some()
         && packager.managed_covers_inputs(&environment)?
     {
-        let tree = environment.tree()?;
+        let layout = environment.layout()?;
         let path = Path::new(std::ffi::OsStr::from_bytes(command.executable.as_bytes()));
         ensure!(
             environment.file(path)?.is_some(),
@@ -1645,9 +1645,8 @@ fn prepare_managed_toolchain(
             packager.preprocessed_c(opaque),
         );
         return Ok(Some(PreparedToolchain {
-            environment: Some(tree.clone()),
-            image_layout: environment.layout()?,
-            tree,
+            tree: layout.residual().clone(),
+            environment: Some(layout),
             installed: Vec::new(),
             runtime_bootstrap: BTreeSet::new(),
             additional_identity: Some(ContentId(environment.id().0)),
@@ -1678,7 +1677,7 @@ fn prepare_toolchain(
         package,
         preprocessed_c,
         additional_code,
-        mut installed,
+        installed,
     } = packager.discover(opaque, command, native)?;
     if let Some(search) = package.search {
         if let Some(path) = search.path {
@@ -1709,11 +1708,8 @@ fn prepare_toolchain(
         .flatten();
     let environment_tree = environment
         .as_ref()
-        .map(|environment| environment.tree())
+        .map(|environment| environment.layout())
         .transpose()?;
-    if let Some(tree) = &environment_tree {
-        installed.push(tree.clone());
-    }
     #[cfg(all(
         target_env = "gnu",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -1723,17 +1719,16 @@ fn prepare_toolchain(
             .chain(&installed)
             .map(PreparedTree::manifest)
             .collect::<Vec<_>>();
-        driver.verify_toolchain(&manifests, command.executable.as_bytes())?;
+        driver.verify_toolchain(
+            &manifests,
+            environment_tree.as_deref(),
+            command.executable.as_bytes(),
+        )?;
     }
     debug!(
         "native toolchain preparation took {:.3}s",
         start.elapsed().as_secs_f64()
     );
-    let image_layout = environment
-        .as_ref()
-        .map(|environment| environment.layout())
-        .transpose()?
-        .flatten();
     let additional_identity = if let Some(environment) = environment {
         // The fixed base includes all its compiler stages; supplemental
         // stage code remains bound by the exact prepared root.
@@ -1747,7 +1742,6 @@ fn prepare_toolchain(
     };
     Ok(PreparedToolchain {
         environment: environment_tree,
-        image_layout,
         tree: prepared,
         installed,
         additional_identity,
@@ -2011,7 +2005,7 @@ struct CachedRuntimeNamespace {
 
 #[derive(Clone)]
 struct CompilerPlan {
-    environment: Option<PreparedTree>,
+    environment: Option<Arc<crate::server::shared::installations::PreparedEnvironment>>,
     runtime_namespace: Option<CachedRuntimeNamespace>,
     live_link_inputs: Option<Arc<link_inputs::LinkInputs>>,
     live_link_source: Option<link_projection::LiveSource>,
@@ -2256,10 +2250,6 @@ fn internal_rust_artifact_messages_preserve_diagnostic_format() {
 }
 
 impl CompilerPlan {
-    const fn environment_tree(&self) -> Option<&PreparedTree> {
-        self.environment.as_ref()
-    }
-
     fn current_namespace(&self) -> Option<&CachedRuntimeNamespace> {
         self.runtime_namespace
             .as_ref()
@@ -3279,7 +3269,11 @@ impl CompilerPlan {
             (&paths, &private_roots),
             &command,
             observes_runtime,
-            (toolchain.tree, toolchain.installed, toolchain.image_layout),
+            (
+                toolchain.tree,
+                toolchain.installed,
+                toolchain.environment.as_deref(),
+            ),
             (&source_coordinates, &toolchain.coordinates, inputs),
         )?;
         let compiler_result = prepare_compiler_identity(
@@ -3378,10 +3372,10 @@ fn prepare_execution_layout(
     outputs: (&BTreeMap<String, OutputSpec>, &BTreeSet<BuildPath>),
     command: &crate::build_runtime::CommandSpec,
     observes_runtime: bool,
-    (toolchain, installed, image_layout): (
+    (toolchain, installed, environment): (
         PreparedTree,
         Vec<PreparedTree>,
-        Option<crate::server::shared::installations::PreparedImageLayout>,
+        Option<&crate::server::shared::installations::PreparedEnvironment>,
     ),
     (source_coordinates, toolchain_coordinates, inputs): (
         &dist::PathLayout,
@@ -3400,6 +3394,7 @@ fn prepare_execution_layout(
                 .chain(std::iter::once(&inputs))
                 .map(PreparedTree::manifest)
                 .collect::<Vec<_>>(),
+            environment,
             paths,
         )?;
     }
@@ -3416,7 +3411,8 @@ fn prepare_execution_layout(
             ensure!(
                 inputs
                     .iter()
-                    .all(|tree| !tree.manifest().contains_path_or_descendant(&relative)),
+                    .all(|tree| !tree.manifest().contains_path_or_descendant(&relative))
+                    && environment.is_none_or(|image| image.entry(relative.as_bytes()).is_none()),
                 "private compiler output directory overlaps an admitted input"
             );
             private.add_directory(relative)?;
@@ -3424,7 +3420,7 @@ fn prepare_execution_layout(
         }
         inputs.push(private.prepare()?);
     }
-    let (mut recipe, mounts) = if let Some(image) = image_layout {
+    let (mut recipe, mounts) = if let Some(image) = environment {
         let excluded =
             image_mount_exclusions(scratch, paths, [source_coordinates, toolchain_coordinates])?;
         let (layers, mounts) = image.apply(&mut inputs, &excluded)?;
