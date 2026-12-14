@@ -305,7 +305,7 @@ impl IntermediateContent for Content {
 struct RetainedReader {
     connection: ServerConnection,
     remaining: u64,
-    chunk: Cursor<Vec<u8>>,
+    chunk: Cursor<bytes::Bytes>,
 }
 
 impl RetainedReader {
@@ -313,7 +313,7 @@ impl RetainedReader {
         Self {
             connection,
             remaining,
-            chunk: Cursor::new(Vec::new()),
+            chunk: Cursor::new(bytes::Bytes::new()),
         }
     }
 
@@ -708,7 +708,9 @@ mod tests {
                     ));
                     crate::util::write_length_prefixed_metadata(
                         &mut server,
-                        Response::Transfer(Ok(TransferReply::Chunk(chunk.to_vec()))),
+                        Response::Transfer(Ok(TransferReply::Chunk(
+                            bytes::Bytes::copy_from_slice(chunk),
+                        ))),
                     )?;
                 }
                 Ok(())

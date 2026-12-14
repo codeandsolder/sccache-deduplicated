@@ -84,12 +84,12 @@ enum ResultRequest {
     Finish,
 }
 
-fn send<T: Serialize>(stream: &mut impl Write, value: &T, limit: u64) -> Result<()> {
+fn send<T: Serialize>(stream: &mut impl pipe::OwnedSink, value: &T, limit: u64) -> Result<()> {
     let mut bytes = vec![0; 8];
     codec().with_limit(limit).encode_append(&mut bytes, value)?;
     let length = u64::try_from(bytes.len() - 8)?;
     bytes[..8].copy_from_slice(&length.to_le_bytes());
-    stream.write_all(&bytes)?;
+    stream.send_owned(bytes.into())?;
     stream.flush()?;
     Ok(())
 }
@@ -839,7 +839,7 @@ mod tests {
         let mut encoded = Vec::new();
         send(&mut encoded, value, limit)?;
         for chunk in encoded.chunks(64) {
-            exchange.write(chunk.to_vec()).await?;
+            exchange.write(bytes::Bytes::copy_from_slice(chunk)).await?;
         }
         Ok(())
     }
@@ -879,13 +879,13 @@ mod tests {
         )?;
         let message = exchange.read().await?;
         assert!(
-            matches!(receive(&mut message.as_slice(), limit)?, Event::NeedBlob { tree: actual, blob: requested } if actual == tree && requested == blob)
+            matches!(receive(&mut message.as_ref(), limit)?, Event::NeedBlob { tree: actual, blob: requested } if actual == tree && requested == blob)
         );
         let token = caller.send_input(&file)?;
         request(&mut exchange, &InputSource::Descriptor(token), limit).await?;
         let message = exchange.read().await?;
         assert!(matches!(
-            receive(&mut message.as_slice(), limit)?,
+            receive(&mut message.as_ref(), limit)?,
             Event::Done
         ));
         exchange.finish().await?;
@@ -941,10 +941,10 @@ mod tests {
         )?;
         let message = exchange.read().await?;
         assert!(
-            matches!(receive(&mut message.as_slice(), limit)?, Event::NeedBlob { tree: actual, blob: requested } if actual == tree && requested == source)
+            matches!(receive(&mut message.as_ref(), limit)?, Event::NeedBlob { tree: actual, blob: requested } if actual == tree && requested == source)
         );
         request(&mut exchange, &InputSource::Stream, limit).await?;
-        exchange.write(input.to_vec()).await?;
+        exchange.write(bytes::Bytes::copy_from_slice(input)).await?;
         let mut direct_file = ProtectedFile::open(tempfile::tempfile)?;
         let token = caller.send(&[(direct, ResultTarget::from_file(direct_file.try_clone()?))])?;
         request(
@@ -958,7 +958,7 @@ mod tests {
         .await?;
         let response = exchange.read().await?;
         assert!(
-            matches!(receive(&mut response.as_slice(), limit)?, Event::DescriptorsReady(actual) if actual == token)
+            matches!(receive(&mut response.as_ref(), limit)?, Event::DescriptorsReady(actual) if actual == token)
         );
         request(
             &mut exchange,
@@ -1018,7 +1018,7 @@ mod tests {
         .await?;
         let reply = exchange.read().await?;
         assert!(
-            matches!(receive(&mut reply.as_slice(), limit)?, Event::DescriptorsReady(actual) if actual == token)
+            matches!(receive(&mut reply.as_ref(), limit)?, Event::DescriptorsReady(actual) if actual == token)
         );
         request(&mut exchange, &ResultRequest::Finish, limit).await?;
         exchange.finish().await?;

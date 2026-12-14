@@ -117,13 +117,30 @@ impl std::fmt::Debug for CompileStdinChunk {
     }
 }
 
+mod owned_bytes {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        bytes: &bytes::Bytes,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(bytes)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<bytes::Bytes, D::Error> {
+        serde_bytes::ByteBuf::deserialize(deserializer).map(|bytes| bytes.into_vec().into())
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub enum TransferRequest {
     // Native action stream: only a connection that completed the native
     // handshake can start one. No scheduler tickets or credentials cross IPC.
     NativeStart,
     NativeRead,
-    NativeWrite(#[serde(with = "serde_bytes")] Vec<u8>),
+    NativeWrite(#[serde(with = "owned_bytes")] bytes::Bytes),
     NativeEnd,
     IntermediateOpen,
     IntermediateAuthorize {
@@ -156,7 +173,7 @@ pub enum TransferRequest {
 #[derive(Serialize, Deserialize)]
 pub enum TransferReply {
     ReadStarted(Option<u64>),
-    Chunk(#[serde(with = "serde_bytes")] Vec<u8>),
+    Chunk(#[serde(with = "owned_bytes")] bytes::Bytes),
     Ack,
     IntermediateOpened(crate::build_runtime::wire::Ticket),
     IntermediateProjected(Vec<crate::build_runtime::OwnerProjection>),
@@ -575,7 +592,7 @@ mod tests {
             .map(|index| index.to_le_bytes()[0])
             .collect::<Vec<_>>();
         {
-            let request = TransferRequest::NativeWrite(payload.clone());
+            let request = TransferRequest::NativeWrite(payload.clone().into());
             let bytes = crate::ipc::encode(&Request::Transfer(request))?;
             assert!(bytes.len() <= payload.len() + 32);
             match crate::ipc::decode(&bytes)? {
@@ -586,7 +603,7 @@ mod tests {
             }
         }
         let bytes = crate::ipc::encode(&Response::Transfer(Ok(TransferReply::Chunk(
-            payload.clone(),
+            payload.clone().into(),
         ))))?;
         assert!(bytes.len() <= payload.len() + 32);
         let Response::Transfer(Ok(TransferReply::Chunk(decoded))) = crate::ipc::decode(&bytes)?

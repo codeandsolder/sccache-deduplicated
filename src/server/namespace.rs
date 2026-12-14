@@ -270,7 +270,7 @@ impl NativeTransfer {
                 if reader.remaining == 0 {
                     self.intermediate_read = None;
                 }
-                Ok(TransferReply::Chunk(bytes))
+                Ok(TransferReply::Chunk(bytes.into()))
             }
             _ => bail!("invalid intermediate request"),
         }
