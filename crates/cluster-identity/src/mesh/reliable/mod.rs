@@ -226,7 +226,7 @@ pub(super) const fn reserved(method: u16) -> bool {
 pub(super) fn service(mesh: &Arc<Mesh>, method: u16) -> Service {
     let owner = Arc::downgrade(mesh);
     Service {
-        handler: Arc::new(move |peer: RemotePeer, body| {
+        handler: Arc::new(move |peer: RemotePeer, _, body| {
             let owner = owner.clone();
             Box::pin(async move {
                 let mesh = owner.upgrade().ok_or(ReliableSessionLost)?;

@@ -324,22 +324,26 @@ impl Incoming {
             let operation = async {
                 let Body { bytes, budget } = body;
                 let reply = match handler {
-                    Some(service) => match (service.handler)(link.remote, bytes).await {
-                        Ok(reply) if reply.body.len() <= MAX_MESSAGE => Ok(reply.accept()),
-                        Ok(_) => Err(Fault::Rejected("mesh RPC reply exceeds limit".to_owned())),
-                        Err(error)
-                            if error.downcast_ref::<std::io::Error>().is_some_and(|error| {
-                                error.kind() == std::io::ErrorKind::WouldBlock
-                            }) =>
-                        {
-                            Err(Fault::Busy)
+                    Some(service) => {
+                        match (service.handler)(link.remote, Some(Arc::clone(&link)), bytes).await {
+                            Ok(reply) if reply.body.len() <= MAX_MESSAGE => Ok(reply.accept()),
+                            Ok(_) => {
+                                Err(Fault::Rejected("mesh RPC reply exceeds limit".to_owned()))
+                            }
+                            Err(error)
+                                if error.downcast_ref::<std::io::Error>().is_some_and(
+                                    |error| error.kind() == std::io::ErrorKind::WouldBlock,
+                                ) =>
+                            {
+                                Err(Fault::Busy)
+                            }
+                            Err(error) => {
+                                let mut message = format!("{error:#}");
+                                message.truncate(message.floor_char_boundary(2048));
+                                Err(Fault::Rejected(message))
+                            }
                         }
-                        Err(error) => {
-                            let mut message = format!("{error:#}");
-                            message.truncate(message.floor_char_boundary(2048));
-                            Err(Fault::Rejected(message))
-                        }
-                    },
+                    }
                     None => Err(Fault::Rejected("unknown mesh RPC method".to_owned())),
                 };
                 drop(budget);
