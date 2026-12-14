@@ -41,7 +41,6 @@ fi
 [[ $image =~ ^sha256:[0-9a-f]{64}$ ]] || usage
 (($#)) || usage
 cwd=$(pwd -P)
-workspace=$(git rev-parse --show-toplevel 2>/dev/null || printf '%s\n' "$cwd")
 home=$(realpath -e -- "$HOME")
 cargo_home=$(realpath -e -- "${CARGO_HOME:-$home/.cargo}")
 mounts=()
@@ -79,7 +78,6 @@ bind_dir "$home"
 if [[ -d /srv/ci && -x /srv/ci ]]; then
     bind_dir /srv/ci
 fi
-bind_dir "$workspace"
 bind_dir "$cargo_home"
 network=()
 leased=()
@@ -280,8 +278,14 @@ engine_probe_pid=$!
 # Worktrees and subdirectories of one repository share the same package
 # declaration. A missing immutable profile is resolved by the fleet broker
 # before execution; the running container never modifies its packages.
-manifest=$("$profile_tool" manifest "$project_dir")
-bind_dir "$(dirname -- "$manifest")"
+# The helper execs the native root resolver; neither the supervisor
+# nor the resumed lease handoff needs to discover Git repositories.
+"$profile_tool" roots /usr/local/bin/sccache "$cwd" "$project_dir" > "$session/project-roots"
+mapfile -d '' -t project_roots < "$session/project-roots"
+[[ ${#project_roots[@]} == 2 ]] || { echo 'Invalid runtime repository roots' >&2; exit 65; }
+bind_dir "${project_roots[0]}"
+bind_dir "${project_roots[1]}"
+manifest="${project_roots[1]}/.sccache-runtime-packages"
 managed_rust=false
 request=
 if [[ $host_toolchain == true && ( $1 == cargo || $1 == native-rust ) ]]; then

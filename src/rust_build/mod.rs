@@ -1162,6 +1162,12 @@ pub fn run_if_requested() -> Option<Result<i32>> {
     }
     let purpose = match first {
         "--native-toolchain-run" => return Some(managed_toolchain::run_runtime(&args[2..])),
+        "--native-repository-roots" => {
+            return Some(
+                crate::runtime_requirements::write_runtime_roots(&args[2..], io::stdout().lock())
+                    .map(|()| 0),
+            );
+        }
         "--native-project-directory" => Purpose::ProjectDirectory,
         "--native-runtime-packages" => Purpose::RuntimePackages,
         "--native-rust" => Purpose::Execute,
