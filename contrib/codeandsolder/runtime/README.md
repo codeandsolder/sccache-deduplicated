@@ -174,7 +174,7 @@ The leased-intermediate runtime supports nested worker namespaces. Run the
 actual integration test normally through the managed Rust frontend:
 
 ```sh
-cargo test --locked -p sccache --no-default-features --features dist-tests \
+cargo test --locked -p sccache --no-default-features --features dist-tests,btls-source-build \
     --test native_dist -- native_action_result_contracts --ignored --exact
 ```
 

@@ -747,7 +747,7 @@ revision and join them after both builds complete:
 rustup target add wasm32-unknown-unknown
 scripts/install-scheduler-dashboard-tools.sh target/dashboard-tools
 scripts/build-scheduler-dashboard.sh release target/dashboard-tools/wasm-bindgen target/dashboard-tools/stylance
-cargo build --locked --release --no-default-features --features dist-client,dist-server,direct-metrics,scheduler-dashboard --bin sccache
+cargo build --locked --release --no-default-features --features dist-client,dist-server,direct-metrics,scheduler-dashboard,btls-source-build --bin sccache
 scripts/package-scheduler-dashboard.sh target/release/sccache target/scheduler-dashboard/pkg target/sccache
 ```
 
