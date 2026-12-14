@@ -144,7 +144,6 @@ fn remap_coordinate(value: &[u8], root: Option<&VersionedSource<'_>>) -> Vec<u8>
 struct StableArguments {
     arguments: Vec<Vec<u8>>,
     metadata: Vec<Vec<u8>>,
-    clippy_input: Option<Vec<u8>>,
 }
 
 fn stable_arguments(
@@ -154,22 +153,11 @@ fn stable_arguments(
     let mut args = arguments.iter().skip(1).map(Vec::as_slice);
     let mut stable = Vec::new();
     let mut metadata = Vec::new();
-    let mut clippy_input = None;
     while let Some(argument) = args.next() {
         ensure!(
             argument != RUST_INCREMENTAL_ARGUMENT.as_bytes(),
             "duplicate native incremental session"
         );
-        if let Some(path) = option_value(argument, b"--sccache-clippy-metadata", &mut args)? {
-            // The native planner names its lint projection by content digest.
-            // A changed projection is a successor, not a second retained family.
-            ensure!(
-                clippy_input.replace(path.to_vec()).is_none(),
-                "duplicate native Clippy input"
-            );
-            stable.push(b"--sccache-clippy-metadata".to_vec());
-            continue;
-        }
         let external = option_value(argument, b"--extern", &mut args)?;
         if let Some(external) = external {
             stable.push(b"--extern".to_vec());
@@ -253,7 +241,6 @@ fn stable_arguments(
     Ok(StableArguments {
         arguments: stable,
         metadata,
-        clippy_input,
     })
 }
 
@@ -357,10 +344,7 @@ impl ExecutionSpec {
             .next()
             .unwrap_or(executable);
         ensure!(
-            matches!(
-                driver,
-                b"rustc" | b"clippy-driver" | b"sccache-clippy-driver"
-            ),
+            matches!(driver, b"rustc" | b"clippy-driver"),
             "private incremental session requires a Rust compiler"
         );
         let directory = RUST_INCREMENTAL_DIRECTORY.as_bytes();
@@ -411,7 +395,8 @@ impl ExecutionSpec {
             &(
                 toolchain.tree,
                 stable.metadata,
-                stable.clippy_input,
+                // Preserve existing stock Rust/Clippy incremental identities.
+                Option::<Vec<u8>>::None,
                 self.runtime_dependencies != crate::wire::RuntimeDependencies::Static,
             ),
         )?);

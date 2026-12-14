@@ -331,7 +331,7 @@ derives two advisory identities:
   revisions and rustc metadata disambiguators do not themselves create
   additional retained families.
 - The compatibility identity includes the toolchain tree, rustc metadata
-  disambiguators and the native Clippy metadata operand. A changed
+  disambiguators. A changed
   content-addressed lint projection replaces the old retention family head
   without restoring its incompatible seed. An incompatible predecessor is
   retired when a successful successor is published.
@@ -381,7 +381,7 @@ runtime receipt is revalidated against current external dependencies using
 that witness. An exact-result miss executes the current unmodified generated
 tree. No private serialization, filename or compiler revision qualification
 is involved. Byte-level intermediate reproducibility is not a cache contract.
-Patched native Clippy integration, dependency-change workloads and workload
+Stock Clippy integration, dependency-change workloads and workload
 speedup require further qualification.
 On a local compatible-head miss, the assigned worker can request a remote
 seed. The scheduler probes live workers for the compatible identity and

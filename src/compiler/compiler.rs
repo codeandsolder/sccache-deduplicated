@@ -1874,18 +1874,8 @@ fn compiler_from_installation<T: CommandCreatorSync>(
     }
     let compiler: Box<dyn Compiler<T>> = match driver {
         D::Rust {
-            verbose_version,
-            clippy_metadata,
-        } => {
-            if crate::build_runtime::rust_response::is_native_clippy_driver(&executable) {
-                anyhow::ensure!(
-                    clippy_metadata.as_deref()
-                        == Some(sccache_rust_build::CLIPPY_METADATA_CAPABILITY),
-                    "native Clippy has no matching declared metadata ABI"
-                );
-            }
-            Box::new(Rust::from_installation(executable, root, verbose_version)?)
-        }
+            verbose_version, ..
+        } => Box::new(Rust::from_installation(executable, root, verbose_version)?),
         D::Gcc { version, cxx } => c!(Gcc {
             gplusplus: cxx,
             version: Some(version),
@@ -2446,7 +2436,6 @@ mod test {
         assert!(is_rustc_like("/path/to/clippy-driver.exe"));
         assert!(is_rustc_like("/PATH/TO/CLIPPY-DRIVER.EXE"));
         assert!(is_rustc_like("/Path/To/Clippy-Driver.Exe"));
-        assert!(is_rustc_like("/path/to/sccache-clippy-driver"));
         assert!(is_rustc_like("/PATH/TO/SCCACHE-CLIPPY-DRIVER.EXE"));
         assert!(!is_rustc_like("rust"));
         assert!(!is_rustc_like("RUST"));

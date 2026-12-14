@@ -149,6 +149,7 @@ pub struct InstalledComponent {
 pub enum CompilerDriver {
     Rust {
         verbose_version: String,
+        // Retain the encoded None slot to preserve existing installation tree identities.
         clippy_metadata: Option<String>,
     },
     Gcc {

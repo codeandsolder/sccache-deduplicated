@@ -25,27 +25,16 @@ pub fn needs_response_file<'a>(arguments: impl ExactSizeIterator<Item = &'a [u8]
     false
 }
 
-/// Recognize the managed Clippy driver by its executable name.
-#[must_use = "the managed driver has a distinct metadata contract"]
-pub fn is_native_clippy_driver(executable: &Path) -> bool {
+/// Recognize the upstream Clippy driver name.
+#[must_use = "Clippy needs its raw driver controls"]
+pub fn is_clippy_driver(executable: &Path) -> bool {
     executable
         .file_stem()
         .and_then(OsStr::to_str)
-        .is_some_and(|name| name.eq_ignore_ascii_case("sccache-clippy-driver"))
+        .is_some_and(|name| name.eq_ignore_ascii_case("clippy-driver"))
 }
 
-/// Recognize both stock and managed Clippy driver names.
-#[must_use = "Clippy needs its raw driver controls"]
-pub fn is_clippy_driver(executable: &Path) -> bool {
-    is_native_clippy_driver(executable)
-        || executable
-            .file_stem()
-            .and_then(OsStr::to_str)
-            .is_some_and(|name| name.eq_ignore_ascii_case("clippy-driver"))
-}
-
-/// Clippy reads these controls before rustc expands response files. The
-/// managed Clippy driver additionally removes its metadata operand at that point.
+/// Clippy reads these controls before rustc expands response files.
 /// Keep the original raw option and separated value together, including
 /// occurrences after other options (the driver scans the raw argv).
 fn driver_visible(executable: &Path, arguments: &[OsString]) -> Vec<bool> {
@@ -63,7 +52,7 @@ fn driver_visible(executable: &Path, arguments: &[OsString]) -> Vec<bool> {
             .map_or((arg, None), |(key, value)| (key, Some(value)));
         if matches!(
             key,
-            "--cap-lints" | "--force-warn" | "--print" | "--sysroot" | "--sccache-clippy-metadata"
+            "--cap-lints" | "--force-warn" | "--print" | "--sysroot"
         ) {
             visible[index] = true;
             if value.is_none() && index + 1 < visible.len() {
@@ -71,13 +60,7 @@ fn driver_visible(executable: &Path, arguments: &[OsString]) -> Vec<bool> {
             }
         } else if matches!(
             arg,
-            "--rustc"
-                | "--version"
-                | "-V"
-                | "-vV"
-                | "--help"
-                | "-h"
-                | "--sccache-clippy-metadata-version"
+            "--rustc" | "--version" | "-V" | "-vV" | "--help" | "-h"
         ) {
             visible[index] = true;
         }

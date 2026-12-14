@@ -216,8 +216,7 @@ pub struct Planner<'a> {
     binaries: Vec<BTreeMap<String, usize>>,
     binary_publications: Vec<Vec<usize>>,
     file_names: BTreeMap<FilenameSignature, Vec<FilenamePattern>>,
-    clippy_inputs: BTreeMap<usize, PathBuf>,
-    clippy: Option<PathBuf>,
+    clippy: Option<(PathBuf, PathBuf)>,
     rustdoc: Option<PathBuf>,
 }
 
@@ -352,7 +351,6 @@ impl<'a> Planner<'a> {
             binaries: vec![BTreeMap::new(); graph.units.len()],
             binary_publications: vec![Vec::new(); graph.units.len()],
             file_names: BTreeMap::new(),
-            clippy_inputs: BTreeMap::new(),
             clippy: None,
             rustdoc: None,
         };
@@ -370,12 +368,12 @@ impl<'a> Planner<'a> {
     // Select companions only after the actual reachable action closure is known.
     // Provisioning and logical selection never need to execute Clippy or rustdoc.
     fn resolve_companions(&mut self, readiness: &BuildGraph) -> Result<()> {
-        let mut clippy_units = BTreeSet::new();
+        let mut clippy = false;
         let mut docs = false;
         for index in readiness.reverse_topological() {
             match self.nodes[index].action {
                 Action::Compile { unit, script, .. } if self.uses_clippy(unit, script) => {
-                    clippy_units.insert(unit);
+                    clippy = true;
                 }
                 Action::Rustdoc { .. } => docs = true,
                 _ => {}
@@ -384,34 +382,8 @@ impl<'a> Planner<'a> {
         if docs {
             self.rustdoc = Some(self.toolchain.rustdoc()?);
         }
-        if !clippy_units.is_empty() {
+        if clippy {
             self.clippy = Some(self.toolchain.clippy()?);
-            self.install_clippy_inputs(clippy_units)?;
-        }
-        Ok(())
-    }
-
-    /// Freeze one content-addressed lint input per active Clippy unit before
-    /// dispatch. Multiple targets of that unit share the same immutable bytes.
-    /// A native driver is never asked to resolve the workspace again.
-    ///
-    /// # Errors
-    /// Missing graph metadata or inability to write the leased input.
-    fn install_clippy_inputs(&mut self, units: BTreeSet<usize>) -> Result<()> {
-        let directory = self.intermediate.join("clippy-inputs");
-        std::fs::create_dir_all(&directory)?;
-        let mut projection = crate::metadata::ClippyProjection::new(self.workspace, self.graph)?;
-        let mut installed = BTreeSet::new();
-        for unit in units {
-            let input = serde_json::to_vec(projection.input(unit)?)?;
-            let digest = blake3::hash(&input);
-            let path = directory.join(format!("{digest}.json"));
-            // Every file is installed before any compiler request can read it.
-            // Identical views within the session share a single leased file.
-            if installed.insert(path.clone()) {
-                std::fs::write(&path, input)?;
-            }
-            self.clippy_inputs.insert(unit, path);
         }
         Ok(())
     }
@@ -1758,20 +1730,10 @@ impl<'a> Planner<'a> {
             args.extend(["--cap-lints".into(), "allow".into()]);
         }
         let exe = if self.uses_clippy(unit, script) {
-            let input = self
-                .clippy_inputs
-                .get(&unit)
-                .context("native Clippy input was not installed")?;
-            args.splice(
-                0..0,
-                [
-                    crate::CLIPPY_METADATA_ARGUMENT.into(),
-                    input.as_os_str().to_owned(),
-                ],
-            );
-            self.clippy
-                .as_deref()
-                .context("clippy driver unavailable")?
+            let (driver, cargo) = self.clippy.as_ref().context("Clippy tools unavailable")?;
+            // Stock Clippy owns the metadata query and lint semantics.
+            env.insert("CARGO".into(), cargo.as_os_str().to_owned());
+            driver
         } else {
             &self.toolchain.rustc
         };
@@ -2533,14 +2495,13 @@ mod tests {
                     let expected = if mode == Mode::Doc {
                         "rustdoc"
                     } else {
-                        "native Clippy"
+                        "clippy-driver"
                     };
                     assert!(format!("{error:#}").contains(expected));
                 }
                 _ => bail!("unexpected fixture mode"),
             }
         }
-        assert!(!root.join("intermediate/clippy-inputs").exists());
         Ok(())
     }
 
