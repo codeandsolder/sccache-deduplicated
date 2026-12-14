@@ -10,7 +10,7 @@ use super::{
 };
 use crate::build_runtime::{CompilerPlanRequest, ContentId};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
 };
@@ -97,8 +97,16 @@ impl RustHasher {
                 }
             }
         }
-        let generated_files =
-            super::planned_source::capture_shared_sources(&mut inputs, &env_vars)?;
+        let capture = super::planned_source::capture_shared_sources(&mut inputs, &env_vars)?;
+        let generated_files = capture.bytes;
+        let env_dep_names = capture
+            .environment
+            .into_iter()
+            .map(|name| {
+                use std::os::unix::ffi::OsStringExt as _;
+                OsString::from_vec(name)
+            })
+            .collect();
         if let Some(paths) = canonical_paths.as_mut() {
             paths.allow_literal_inputs();
             let mut relocated = arguments.clone();
@@ -239,7 +247,7 @@ impl RustHasher {
                 crate_name: self.parsed_args.crate_name.clone(),
                 cwd,
                 env_vars,
-                env_dep_names: HashSet::new(),
+                env_dep_names,
                 eligibility: NativeEligibility::Ready,
                 dlltool_search_dirs: dlltool
                     .as_ref()

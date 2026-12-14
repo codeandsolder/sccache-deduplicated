@@ -90,6 +90,8 @@ pub struct NativeInputPlan {
     pub link_metadata: std::collections::BTreeSet<crate::build_runtime::TreePath>,
     pub link_archives: std::collections::BTreeSet<crate::build_runtime::TreePath>,
     pub source_prefix_maps: Option<SourcePrefixMaps>,
+    /// Literal program environment inputs from captured mutable Rust sources.
+    pub source_environment: Option<std::collections::BTreeSet<Vec<u8>>>,
 }
 
 #[cfg(all(

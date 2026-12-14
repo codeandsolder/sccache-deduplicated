@@ -197,6 +197,7 @@ impl CompilerInputs {
             link_metadata,
             link_archives,
             source_prefix_maps: None,
+            source_environment: None,
         })
     }
 }

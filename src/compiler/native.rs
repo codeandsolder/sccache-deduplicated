@@ -2562,6 +2562,7 @@ impl CompilerPlan {
             link_metadata,
             link_archives: _,
             source_prefix_maps,
+            source_environment,
         } = inputs;
         let inputs = match native {
             Some(native) => native.prepare_mapping(mapped)?,
@@ -2577,7 +2578,7 @@ impl CompilerPlan {
                 &source_coordinates,
                 &inputs,
                 registry.as_ref(),
-                native,
+                (native, source_environment),
             )?;
             compiler_result = Some(CompilerResultIdentity { semantic });
         }

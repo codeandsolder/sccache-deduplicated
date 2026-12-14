@@ -6041,6 +6041,15 @@ impl Compilation for RustCompilation {
                 )
             });
         let inputs_packager = RustInputsPackager {
+            source_environment: planned.then(|| {
+                env_dep_names
+                    .into_iter()
+                    .map(|name| {
+                        use std::os::unix::ffi::OsStringExt as _;
+                        name.into_vec()
+                    })
+                    .collect()
+            }),
             input_dirs,
             projected_dependency_dirs,
 
@@ -6184,6 +6193,7 @@ fn rust_input_directories(
 
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 pub(super) struct RustInputsPackager {
+    source_environment: Option<BTreeSet<Vec<u8>>>,
     input_dirs: Vec<PathBuf>,
     projected_dependency_dirs: BTreeSet<PathBuf>,
 
@@ -6236,6 +6246,7 @@ inputs = ["wayland.xml"]
     assert!(inputs.contains(&protocol));
 
     let packager = RustInputsPackager {
+        source_environment: None,
         projected_dependency_dirs: BTreeSet::new(),
         codegen_only: std::collections::BTreeSet::new(),
         link_metadata: std::collections::BTreeSet::new(),
@@ -6289,6 +6300,7 @@ fn test_native_tree_includes_clippy_config_files_and_empty_directory() -> Result
         let mut transformer = dist::PathTransformer::new();
         transformer.add_root_mapping(policy.clone(), "/clippy-config");
         let packager = RustInputsPackager {
+            source_environment: None,
             projected_dependency_dirs: BTreeSet::new(),
             codegen_only: std::collections::BTreeSet::new(),
             link_metadata: std::collections::BTreeSet::new(),
@@ -6535,6 +6547,7 @@ fn native_rust_inputs_retain_complete_dependency_artifacts() -> Result<()> {
     let mut transformer = dist::PathTransformer::new();
     transformer.add_root_mapping(source, "/work");
     let packager = RustInputsPackager {
+        source_environment: None,
         projected_dependency_dirs: BTreeSet::new(),
         codegen_only: std::collections::BTreeSet::new(),
         link_metadata: std::collections::BTreeSet::new(),
@@ -6603,6 +6616,7 @@ fn canonical_native_generated_inputs_have_stable_metadata_across_leases() -> Res
         transformer.add_root_mapping(source.clone(), "/build");
         transformer.add_root_mapping(generated, "/intermediate");
         let packager = RustInputsPackager {
+            source_environment: None,
             projected_dependency_dirs: BTreeSet::new(),
             codegen_only: std::collections::BTreeSet::new(),
             link_metadata: std::collections::BTreeSet::new(),
@@ -6679,6 +6693,7 @@ fn physical_native_generated_inputs_have_stable_delivery_metadata() -> Result<()
     let capture = || -> Result<_> {
         let transformer = dist::PathTransformer::new();
         let packager = RustInputsPackager {
+            source_environment: None,
             projected_dependency_dirs: BTreeSet::new(),
             codegen_only: std::collections::BTreeSet::new(),
             link_metadata: std::collections::BTreeSet::new(),
@@ -6725,6 +6740,7 @@ fn selected_rust_dependency_aliases_have_stable_delivery_metadata() -> Result<()
     let inputs = vec![source.clone(), alias, transitive.clone()];
     let capture = || -> Result<_> {
         let packager = RustInputsPackager {
+            source_environment: None,
             projected_dependency_dirs: BTreeSet::new(),
             codegen_only: std::collections::BTreeSet::new(),
             link_metadata: std::collections::BTreeSet::new(),
@@ -6754,10 +6770,12 @@ impl RustInputsPackager {
     // The native store shares complete dependency artifacts across actions,
     // including metadata and linkable code. Do not introduce a second
     // representation of rlibs merely to reduce a per-job archive.
-    pub(super) fn native_mapping(self) -> Result<pkg::NativeInputPlan> {
-        // A compiler snapshot is content and executable class. Caller mtimes
-        // and discretionary permission bits are not reproducible build inputs.
-        self.discover()?.into_native_input_plan()
+    pub(super) fn native_mapping(mut self) -> Result<pkg::NativeInputPlan> {
+        // Source facts come from the same captured bytes as the input mapping.
+        let source_environment = self.source_environment.take();
+        let mut plan = self.discover()?.into_native_input_plan()?;
+        plan.source_environment = source_environment;
+        Ok(plan)
     }
 
     fn discover(self) -> Result<pkg::CompilerInputs> {

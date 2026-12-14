@@ -187,7 +187,7 @@ fn records<'a>(
     Ok(())
 }
 
-fn literal_environment_names(tokens: TokenStream, names: &mut BTreeSet<Vec<u8>>) {
+pub(super) fn literal_environment_names(tokens: TokenStream, names: &mut BTreeSet<Vec<u8>>) {
     let mut previous = None;
     for token in tokens {
         if let TokenTree::Group(group) = &token {
@@ -410,11 +410,17 @@ pub(in crate::compiler) fn key(
     layout: &PathLayout,
     tree: &PreparedTree,
     registry: Option<&(PreparedTree, TreeLayer)>,
-    native: &NativePreparation,
+    (native, local_names): (&NativePreparation, Option<BTreeSet<Vec<u8>>>),
 ) -> Result<ContentId> {
-    input_identity(plan, command, layout, tree, registry, |sources| {
-        environment_names(sources, native)
-    })
+    input_identity(
+        plan,
+        command,
+        layout,
+        tree,
+        registry,
+        local_names,
+        |sources| environment_names(sources, native),
+    )
 }
 
 fn input_identity(
@@ -423,6 +429,7 @@ fn input_identity(
     layout: &PathLayout,
     tree: &PreparedTree,
     registry: Option<&(PreparedTree, TreeLayer)>,
+    local_names: Option<BTreeSet<Vec<u8>>>,
     names: impl FnOnce(&Sources<'_>) -> Result<BTreeSet<Vec<u8>>>,
 ) -> Result<ContentId> {
     let parsed = ArgsIter::new(
@@ -446,6 +453,9 @@ fn input_identity(
         &mut sources,
         &arguments.extern_files,
     )?;
+    if local_names.is_some() {
+        sources.clear();
+    }
     if let Some((tree, layer)) = registry {
         records(
             tree,
@@ -456,7 +466,9 @@ fn input_identity(
             &arguments.extern_files,
         )?;
     }
-    let environment = environment(plan, command, &coordinates, &names(&sources)?);
+    let mut observed = local_names.unwrap_or_default();
+    observed.extend(names(&sources)?);
+    let environment = environment(plan, command, &coordinates, &observed);
     let pairs = arguments
         .pairs
         .into_iter()
@@ -547,6 +559,7 @@ mod tests {
             &command,
             &PathLayout::default(),
             &tree,
+            None,
             None,
             scan_environment_names,
         )

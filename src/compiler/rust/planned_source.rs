@@ -11,6 +11,14 @@ use std::{
 use syn::LitStr;
 
 type Environment<'a> = BTreeMap<&'a OsStr, &'a OsStr>;
+type References = BTreeMap<PathBuf, bool>;
+
+fn insert_reference(paths: &mut References, path: PathBuf, source: bool) {
+    paths
+        .entry(path)
+        .and_modify(|previous| *previous |= source)
+        .or_insert(source);
+}
 
 fn literal(token: &TokenTree) -> Option<String> {
     let TokenTree::Literal(literal) = token else {
@@ -69,7 +77,7 @@ fn first_argument(tokens: &[TokenTree]) -> &[TokenTree] {
         .unwrap_or_default()
 }
 
-fn path_attributes(tokens: TokenStream, bases: &[PathBuf], paths: &mut BTreeSet<PathBuf>) {
+fn path_attributes(tokens: TokenStream, bases: &[PathBuf], paths: &mut References) {
     let tokens = tokens.into_iter().collect::<Vec<_>>();
     for window in tokens.windows(3) {
         if let [TokenTree::Ident(name), TokenTree::Punct(eq), value] = window
@@ -77,7 +85,9 @@ fn path_attributes(tokens: TokenStream, bases: &[PathBuf], paths: &mut BTreeSet<
             && eq.as_char() == '='
             && let Some(value) = literal(value)
         {
-            paths.extend(bases.iter().map(|base| base.join(&value)));
+            for base in bases {
+                insert_reference(paths, base.join(&value), true);
+            }
         }
     }
     // cfg_attr may contain a conditional path attribute.
@@ -93,7 +103,7 @@ fn references(
     file: &Path,
     module_bases: &[PathBuf],
     environment: &Environment<'_>,
-    paths: &mut BTreeSet<PathBuf>,
+    paths: &mut References,
 ) {
     let tokens = tokens.into_iter().collect::<Vec<_>>();
     let parent = file.parent().unwrap_or(Path::new("/"));
@@ -122,7 +132,7 @@ fn references(
             {
                 let arguments = arguments.stream().into_iter().collect::<Vec<_>>();
                 if let Some(path) = string_expression(first_argument(&arguments), environment) {
-                    paths.insert(parent.join(path));
+                    insert_reference(paths, parent.join(path), name == "include");
                 }
                 index += 3;
             }
@@ -135,8 +145,8 @@ fn references(
                 let name = name.to_string();
                 let name = name.strip_prefix("r#").unwrap_or(&name);
                 for base in module_bases {
-                    paths.insert(base.join(format!("{name}.rs")));
-                    paths.insert(base.join(name).join("mod.rs"));
+                    insert_reference(paths, base.join(format!("{name}.rs")), true);
+                    insert_reference(paths, base.join(name).join("mod.rs"), true);
                 }
                 index += 3;
             }
@@ -168,10 +178,14 @@ fn source_references(
     path: &Path,
     bytes: &[u8],
     environment: &Environment<'_>,
-) -> BTreeSet<PathBuf> {
-    let mut paths = BTreeSet::new();
+    names: &mut BTreeSet<Vec<u8>>,
+) -> References {
+    let mut paths = BTreeMap::new();
     if let Ok(source) = std::str::from_utf8(bytes)
-        && (source.contains("include") || source.contains("path") || source.contains("mod"))
+        && (source.contains("include")
+            || source.contains("path")
+            || source.contains("mod")
+            || source.contains("env"))
         && let Ok(tokens) = source.parse::<TokenStream>()
         && let Some(parent) = path.parent()
     {
@@ -181,6 +195,7 @@ fn source_references(
         {
             bases.push(parent.join(stem));
         }
+        super::planned_identity::literal_environment_names(tokens.clone(), names);
         references(tokens, path, &bases, environment, &mut paths);
     }
     paths
@@ -189,10 +204,15 @@ fn source_references(
 /// Snapshot Rust files that participate in the static package inventory,
 /// and close explicit source references to files outside it. The same bytes
 /// become ordinary compiler input blobs, avoiding a second source read.
+pub(super) struct SourceCapture {
+    pub(super) bytes: BTreeMap<PathBuf, Vec<u8>>,
+    pub(super) environment: BTreeSet<Vec<u8>>,
+}
+
 pub(super) fn capture_shared_sources(
     inputs: &mut BTreeSet<PathBuf>,
     environment: &[(OsString, OsString)],
-) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
+) -> Result<SourceCapture> {
     let environment = environment
         .iter()
         .map(|(name, value)| (name.as_os_str(), value.as_os_str()))
@@ -204,6 +224,7 @@ pub(super) fn capture_shared_sources(
         .collect::<Vec<_>>();
     let mut captured = BTreeMap::new();
     let mut scanned = BTreeSet::new();
+    let mut names = BTreeSet::new();
     while let Some(path) = pending.pop() {
         let physical = path.canonicalize()?;
         if !scanned.insert(path.clone()) {
@@ -217,20 +238,22 @@ pub(super) fn capture_shared_sources(
                 entry.insert(bytes)
             }
         };
-        for reference in source_references(&path, bytes, &environment) {
+        for (reference, source) in source_references(&path, bytes, &environment, &mut names) {
             if reference.is_file() {
                 let reference =
                     super::super::canonical_paths::physical_operand(Path::new("/"), &reference)
                         .map_or_else(|| reference.canonicalize(), Ok)?;
-                if inputs.insert(reference.clone())
-                    && reference.extension() == Some(OsStr::new("rs"))
-                {
+                inputs.insert(reference.clone());
+                if source && !scanned.contains(&reference) {
                     pending.push(reference);
                 }
             }
         }
     }
-    Ok(captured)
+    Ok(SourceCapture {
+        bytes: captured,
+        environment: names,
+    })
 }
 
 #[cfg(test)]
@@ -271,7 +294,12 @@ mod tests {
                 root.join("shared/data"),
             ])
         );
-        assert_eq!(captured.len(), 3);
+        assert_eq!(captured.bytes.len(), 3);
+        assert!(
+            captured
+                .environment
+                .contains(b"CARGO_MANIFEST_DIR".as_slice())
+        );
         Ok(())
     }
 }
