@@ -4,16 +4,15 @@
 use super::super::compiler_query::{CompilerQuery, QueryArguments, Reuse};
 use super::{
     ArgData, ArgDisposition, Argument, BTreeSet, CommandCreatorSync, Context, Emit, OsString,
-    OutDir, OutputFile, ParsedArguments, Path, PathBuf, Result, WalkDir, decode_make_prerequisite,
-    fs,
+    OutDir, OutputFile, ParsedArguments, Path, PathBuf, Result, WalkDir, fs,
 };
 use anyhow::ensure;
 use std::{collections::BTreeMap, sync::Arc};
 
-struct Probe {
-    scratch: Arc<tempfile::TempDir>,
+pub(super) struct Probe {
+    pub(super) scratch: Arc<tempfile::TempDir>,
     roots: BTreeMap<PathBuf, PathBuf>,
-    arguments: Vec<Argument<ArgData>>,
+    pub(super) arguments: Vec<Argument<ArgData>>,
     artificial: Option<PathBuf>,
     dep_stdout: bool,
     explicit_link: Option<PathBuf>,
@@ -21,6 +20,26 @@ struct Probe {
 
 impl Probe {
     fn new(parsed: &ParsedArguments, cwd: &Path) -> Result<Self> {
+        Self::prepare(parsed, &parsed.arguments, cwd, false)
+    }
+
+    /// The dependency query uses exactly the same private output layout as
+    /// output discovery. Keep the requested link kind so rustc selects the
+    /// actual linkable dependencies instead of metadata-only dependencies.
+    pub(super) fn combined(
+        parsed: &ParsedArguments,
+        arguments: &[Argument<ArgData>],
+        cwd: &Path,
+    ) -> Result<Self> {
+        Self::prepare(parsed, arguments, cwd, true)
+    }
+
+    fn prepare(
+        parsed: &ParsedArguments,
+        arguments: &[Argument<ArgData>],
+        cwd: &Path,
+        combined: bool,
+    ) -> Result<Self> {
         let scratch = Arc::new(
             tempfile::Builder::new()
                 .prefix("sccache-rust-outputs-")
@@ -42,71 +61,66 @@ impl Probe {
             roots.insert(private.clone(), physical);
             Ok(private)
         };
-        let explicit_link = explicit_link_destination(&parsed.arguments);
+        let explicit_link = explicit_link_destination(arguments);
         let explicit_link_file = explicit_link
             .as_deref()
             .filter(|path| *path != Path::new("-"))
             .map(|path| relocate_file(path, &mut relocate_directory))
             .transpose()?;
-        let mut args = Vec::with_capacity(parsed.arguments.len());
-        let mut has_out_dir = false;
-        let mut has_emit = false;
-        let mut dep_stdout = false;
-        for mut arg in parsed.arguments.clone() {
-            match &mut arg {
-                Argument::WithValue(_, OutDir(path), _) => {
-                    has_out_dir = true;
-                    *path = relocate_directory(path)?;
-                }
-                Argument::WithValue(_, OutputFile(path), _) if *path != Path::new("-") => {
-                    *path = relocate_file(path, &mut relocate_directory)?;
-                }
-                Argument::WithValue(_, OutputFile(path), _) if *path == Path::new("-") => {
-                    dep_stdout = parsed.emit.len() == 1 && parsed.emit.contains("dep-info");
-                }
-                Argument::WithValue(_, Emit(value), _) => {
-                    has_emit = true;
-                    let rewritten = rewrite_emit(
-                        value,
-                        explicit_link.is_some(),
-                        &mut relocate_directory,
-                        &mut dep_stdout,
-                    )?;
-                    if rewritten.is_empty() {
-                        continue;
-                    }
-                    *value = rewritten;
-                }
-                _ => {}
-            }
-            args.push(arg);
-        }
+        // rustc's dep-info writer uses default crate-type names for named
+        // link emits. Put those synthetic rules in an unmapped directory,
+        // and give all other emit kinds their real destinations explicitly.
+        // Thus link-aware discovery does not invent an output or depend on
+        // rustc's internal ordering of output kinds.
+        let hidden_link = if combined && explicit_link.is_some() {
+            let directory = scratch.path().join("link");
+            fs::create_dir(&directory)?;
+            Some(directory)
+        } else {
+            None
+        };
+        let OutputArguments {
+            mut args,
+            emits,
+            mut dep_stdout,
+        } = relocate_arguments(
+            parsed,
+            arguments,
+            hidden_link.as_deref(),
+            &mut relocate_directory,
+        )?;
+        let mut rewritten = rewrite_emits(
+            parsed,
+            arguments,
+            &emits,
+            explicit_link.as_deref(),
+            hidden_link.as_deref(),
+            &mut relocate_directory,
+            &mut dep_stdout,
+        )?;
         let mut extra = Vec::new();
-        if !has_out_dir {
-            extra.push(Argument::WithValue(
-                "--out-dir",
-                OutDir(relocate_directory(Path::new("."))?),
-                ArgDisposition::Separated,
-            ));
+        if combined && dep_stdout {
+            // Reserve stdout for expanded Rust when native-library discovery
+            // also uses it. Dep-info redirected from stdout is not an output.
+            rewritten.retain(|entry| entry != "dep-info=-");
         }
-        if !has_emit {
-            extra.push(Argument::WithValue(
-                "--emit",
-                Emit("link".into()),
-                ArgDisposition::Separated,
-            ));
-        }
-        let artificial =
-            (!parsed.emit.contains("dep-info")).then(|| scratch.path().join("probe.d"));
+        let artificial = (!parsed.emit.contains("dep-info") || combined && dep_stdout)
+            .then(|| scratch.path().join("probe.d"));
         if let Some(path) = &artificial {
+            rewritten.push(format!("dep-info={}", path.display()));
+        }
+        if !rewritten.is_empty() {
             extra.push(Argument::WithValue(
                 "--emit",
-                Emit(format!("dep-info={}", path.display())),
+                Emit(rewritten.join(",")),
                 ArgDisposition::Separated,
             ));
         }
         extra
             .extend(["-Zno-analysis", "-Zno-codegen"].map(|arg| Argument::UnknownFlag(arg.into())));
+        if combined {
+            extra.push(Argument::UnknownFlag("-Zbinary-dep-depinfo".into()));
+        }
         // A trailing option separator must not turn discovery flags into inputs.
         let position = args
             .iter()
@@ -118,7 +132,7 @@ impl Probe {
             roots,
             arguments: args,
             artificial,
-            dep_stdout,
+            dep_stdout: dep_stdout && !combined,
             explicit_link: explicit_link_file,
         })
     }
@@ -132,38 +146,45 @@ impl Probe {
     }
 
     fn finish(&self, stdout: &[u8]) -> Result<Vec<String>> {
+        self.read(stdout).map(|(outputs, _)| outputs)
+    }
+
+    /// The no-codegen invocation writes only dep-info. Read it once and
+    /// return both its output rules and the dependency records.
+    pub(super) fn read(&self, stdout: &[u8]) -> Result<(Vec<String>, String)> {
         if let Some(path) = &self.artificial {
             ensure!(
                 path.is_file(),
                 "rustc did not write the private output discovery file"
             );
         }
-        self.collect(stdout)
-    }
-
-    fn collect(&self, stdout: &[u8]) -> Result<Vec<String>> {
-        let mut files = Vec::new();
+        let mut outputs = BTreeSet::new();
+        let mut dependency = None;
         for entry in WalkDir::new(self.scratch.path()).min_depth(1) {
             let entry = entry?;
-            if entry.file_type().is_file() {
-                files.push(entry.into_path());
+            if !entry.file_type().is_file() {
+                continue;
             }
-        }
-        let mut outputs = BTreeSet::new();
-        for file in &files {
-            if let Some(destination) = self.destination(file) {
+            if let Some(destination) = self.destination(entry.path()) {
                 outputs.insert(destination);
             }
-            let text = fs::read_to_string(file)?;
-            self.targets(&text, &mut outputs);
+            let text = fs::read_to_string(entry.path())?;
+            self.targets(&text, &mut outputs)?;
+            ensure!(
+                dependency.replace(text).is_none(),
+                "multiple Rust dependency files"
+            );
         }
         if self.dep_stdout {
-            self.targets(std::str::from_utf8(stdout)?, &mut outputs);
+            let text = std::str::from_utf8(stdout)?;
+            self.targets(text, &mut outputs)?;
+            ensure!(
+                dependency.replace(text.to_owned()).is_none(),
+                "multiple Rust dependency files"
+            );
         }
-        ensure!(
-            !files.is_empty() || self.dep_stdout,
-            "rustc output discovery produced no dependency information"
-        );
+        let dependency =
+            dependency.context("rustc output discovery produced no dependency information")?;
         if let Some(path) = &self.explicit_link {
             outputs.insert(
                 self.destination(path)
@@ -171,38 +192,162 @@ impl Probe {
             );
         }
         outputs.remove(Path::new("/dev/null"));
-        outputs
+        let outputs = outputs
             .into_iter()
             .map(|path| {
                 path.into_os_string()
                     .into_string()
                     .map_err(|_| anyhow::anyhow!("non-UTF8 Rust output path"))
             })
-            .collect()
+            .collect::<Result<_>>()?;
+        Ok((outputs, dependency))
     }
 
-    fn targets(&self, text: &str, outputs: &mut BTreeSet<PathBuf>) {
-        // Every real output name in this discovery invocation is under one
-        // of the private mapped roots. Prerequisites never are. Rustc writes
-        // one target per rule; the suffix may be empty for stdin-only source.
-        let prefix = self.scratch.path().to_string_lossy();
-        for line in text
-            .lines()
-            .filter(|line| line.starts_with(prefix.as_ref()))
-        {
-            // Path components can contain colons, so prefer the exact
-            // prerequisite suffix, falling back only to a terminal colon.
-            let name = line
-                .rsplit_once(": ")
-                .map(|(name, _)| name)
-                .or_else(|| line.strip_suffix(':'));
-            if let Some(name) = name
-                && let Some(path) = self.destination(Path::new(&decode_make_prerequisite(name)))
-            {
+    fn targets(&self, text: &str, outputs: &mut BTreeSet<PathBuf>) -> Result<()> {
+        // rustc writes target names literally, unlike escaped prerequisites.
+        // Reuse the dependency parser, including empty rules and arbitrary
+        // colons, spaces and backslashes in filenames.
+        for target in super::dep_info_rules(text)?.targets {
+            if let Some(path) = self.destination(Path::new(target)) {
                 outputs.insert(path);
             }
         }
+        Ok(())
     }
+}
+
+struct OutputArguments {
+    args: Vec<Argument<ArgData>>,
+    emits: BTreeMap<String, Option<String>>,
+    dep_stdout: bool,
+}
+
+fn relocate_arguments(
+    parsed: &ParsedArguments,
+    arguments: &[Argument<ArgData>],
+    hidden_link: Option<&Path>,
+    relocate_directory: &mut impl FnMut(&Path) -> Result<PathBuf>,
+) -> Result<OutputArguments> {
+    let mut args = Vec::with_capacity(arguments.len());
+    let mut has_out_dir = false;
+    let mut dep_stdout = false;
+    let mut emits = BTreeMap::new();
+    for mut arg in arguments.iter().cloned() {
+        match &mut arg {
+            Argument::WithValue(_, OutDir(path), _) => {
+                has_out_dir = true;
+                *path = if let Some(hidden) = hidden_link {
+                    hidden.to_owned()
+                } else {
+                    relocate_directory(path)?
+                };
+            }
+            Argument::WithValue(_, OutputFile(path), _) if *path != Path::new("-") => {
+                *path = relocate_file(path, relocate_directory)?;
+            }
+            Argument::WithValue(_, OutputFile(path), _) if *path == Path::new("-") => {
+                dep_stdout = parsed.emit.len() == 1 && parsed.emit.contains("dep-info");
+            }
+            Argument::WithValue(_, Emit(value), _) => {
+                // Rustc merges repeated --emit occurrences by kind.
+                // Do not touch superseded destinations.
+                for entry in value.split(',') {
+                    let (kind, path) = entry
+                        .split_once('=')
+                        .map_or((entry, None), |(kind, path)| (kind, Some(path)));
+                    emits.insert(kind.to_owned(), path.map(str::to_owned));
+                }
+                continue;
+            }
+            _ => {}
+        }
+        args.push(arg);
+    }
+    if !has_out_dir {
+        let position = args
+            .iter()
+            .position(|arg| arg.flag_or_raw() == "--")
+            .unwrap_or(args.len());
+        args.insert(
+            position,
+            Argument::WithValue(
+                "--out-dir",
+                OutDir(if let Some(hidden) = hidden_link {
+                    hidden.to_owned()
+                } else {
+                    relocate_directory(Path::new("."))?
+                }),
+                ArgDisposition::Separated,
+            ),
+        );
+    }
+    if emits.is_empty() {
+        emits.insert("link".to_owned(), None);
+    }
+    Ok(OutputArguments {
+        args,
+        emits,
+        dep_stdout,
+    })
+}
+
+fn rewrite_emits(
+    parsed: &ParsedArguments,
+    arguments: &[Argument<ArgData>],
+    emits: &BTreeMap<String, Option<String>>,
+    explicit_link: Option<&Path>,
+    hidden_link: Option<&Path>,
+    relocate_directory: &mut impl FnMut(&Path) -> Result<PathBuf>,
+    dep_stdout: &mut bool,
+) -> Result<Vec<String>> {
+    let extra_filename = arguments
+        .iter()
+        .rev()
+        .find_map(|arg| match arg.get_data() {
+            Some(ArgData::CodeGen(option)) if super::option_is(&option.key, "extra-filename") => {
+                option.value.as_deref()
+            }
+            _ => None,
+        })
+        .unwrap_or_default();
+    let mut rewritten = Vec::new();
+    for (kind, path) in emits {
+        let path = path.as_deref();
+        if kind == "link" && explicit_link.is_some() {
+            if let Some(hidden) = hidden_link {
+                let destination = explicit_link.context("missing named link output")?;
+                if destination == Path::new("-") {
+                    rewritten.push("link=-".to_owned());
+                } else {
+                    let file = destination
+                        .file_name()
+                        .context("missing link output filename")?;
+                    rewritten.push(format!("link={}", hidden.join(file).display()));
+                }
+            }
+            continue;
+        }
+        let destination =
+            match path {
+                Some("-") => {
+                    *dep_stdout |= kind == "dep-info";
+                    rewritten.push(format!("{kind}=-"));
+                    continue;
+                }
+                Some(path) => Some(PathBuf::from(path)),
+                None if hidden_link.is_some() => Some(parsed.output_dir.join(
+                    default_nonlink_name(kind, &parsed.crate_name, extra_filename)?,
+                )),
+                None => None,
+            };
+        if let Some(path) = destination {
+            let private = relocate_file(&path, relocate_directory)?;
+            rewritten.push(format!("{kind}={}", private.display()));
+        } else {
+            rewritten.push(kind.clone());
+        }
+    }
+    Ok(rewritten)
 }
 
 /// rustc's dependency writer reports default crate-type names for linking
@@ -225,34 +370,22 @@ fn explicit_link_destination(args: &[Argument<ArgData>]) -> Option<PathBuf> {
         .and_then(|item| item.strip_prefix("link=").map(PathBuf::from))
 }
 
-fn rewrite_emit(
-    value: &str,
-    omit_link: bool,
-    relocate_directory: &mut impl FnMut(&Path) -> Result<PathBuf>,
-    dep_stdout: &mut bool,
-) -> Result<String> {
-    let mut rewritten = Vec::new();
-    for entry in value.split(',') {
-        let kind = entry.split_once('=').map_or(entry, |(kind, _)| kind);
-        if omit_link && kind == "link" {
-            continue;
-        }
-        if let Some((kind, path)) = entry.split_once('=') {
-            if path == "-" {
-                *dep_stdout |= kind == "dep-info";
-                rewritten.push(entry.to_owned());
-            } else {
-                let path = relocate_file(Path::new(path), relocate_directory)?;
-                rewritten.push(format!(
-                    "{kind}={}",
-                    path.to_str().context("non-UTF8 output path")?
-                ));
-            }
-        } else {
-            rewritten.push(entry.to_owned());
-        }
-    }
-    Ok(rewritten.join(","))
+/// Non-link default filenames are target-independent (rustc's
+/// `OutputFilenames::output_path`). Only a named link without `-o` uses this:
+/// its default link rules must be isolated from the other requested emits.
+fn default_nonlink_name(kind: &str, name: &str, extra: &str) -> Result<String> {
+    let (prefix, extension) = match kind {
+        "asm" => ("", "s"),
+        "llvm-bc" => ("", "bc"),
+        "llvm-ir" => ("", "ll"),
+        "dep-info" => ("", "d"),
+        "metadata" => ("lib", "rmeta"),
+        "mir" => ("", "mir"),
+        "obj" => ("", "o"),
+        "thin-link-bitcode" => ("", "indexing.o"),
+        _ => anyhow::bail!("unknown Rust output kind {kind}"),
+    };
+    Ok(format!("{prefix}{name}{extra}.{extension}"))
 }
 
 fn relocate_file(
@@ -318,6 +451,10 @@ pub(super) async fn discover<T: CommandCreatorSync>(
     env: &[(OsString, OsString)],
     identity: Option<[u8; 32]>,
 ) -> Result<Vec<String>> {
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    let _interval = crate::server::activity::TraceInterval::new(
+        crate::server::activity::IntervalKind::RustOutputDiscovery,
+    );
     #[cfg(all(
         feature = "dist-client",
         target_os = "linux",
@@ -455,6 +592,13 @@ mod tests {
             ),
             (&["--emit=link=-"][..], vec![]),
             (
+                &[
+                    "--emit=link=explicit/library.so,metadata",
+                    "-Cextra-filename=-tag",
+                ][..],
+                vec!["explicit/library.so", "default/libsample-tag.rmeta"],
+            ),
+            (
                 &["--emit=link=explicit/library.so", "-o", "default/other.so"][..],
                 vec!["explicit/library.so"],
             ),
@@ -476,28 +620,42 @@ mod tests {
             else {
                 anyhow::bail!("exact output invocation rejected: {extra:?}");
             };
-            let probe = Probe::new(&parsed, &cwd)?;
-            let output = std::process::Command::new("rustc")
-                .env("RUSTC_BOOTSTRAP", "1")
-                .current_dir(&cwd)
-                .args(probe.arguments.iter().flat_map(Argument::iter_os_strings))
-                .output()?;
-            ensure!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let actual = probe
-                .collect(&output.stdout)?
-                .into_iter()
-                .map(PathBuf::from)
-                .collect::<BTreeSet<_>>();
             let expected = expected
                 .into_iter()
                 .chain(["explicit/probe.d"])
                 .map(|path| cwd.join(path))
                 .collect::<BTreeSet<_>>();
-            assert_eq!(actual, expected, "{extra:?}");
+            for combined in [false, true] {
+                let probe = if combined {
+                    Probe::combined(&parsed, &parsed.arguments, &cwd)?
+                } else {
+                    Probe::new(&parsed, &cwd)?
+                };
+                let output = std::process::Command::new("rustc")
+                    .env("RUSTC_BOOTSTRAP", "1")
+                    .current_dir(&cwd)
+                    .args(probe.arguments.iter().flat_map(Argument::iter_os_strings))
+                    .output()?;
+                ensure!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let (actual, dependency) = probe.read(&output.stdout)?;
+                assert_eq!(
+                    actual
+                        .into_iter()
+                        .map(PathBuf::from)
+                        .collect::<BTreeSet<_>>(),
+                    expected,
+                    "{extra:?}, combined={combined}"
+                );
+                assert!(
+                    super::super::dep_info_rules(&dependency)?
+                        .source_paths(&cwd)
+                        .contains(&cwd.join("sample.rs"))
+                );
+            }
         }
         Ok(())
     }

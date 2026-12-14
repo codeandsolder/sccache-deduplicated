@@ -19,9 +19,8 @@ Admitted tree ownership is established by the fixed sandbox UID/GID; modes, link
 Stock rustc owns incremental dependency invalidation. An exact result is
 keyed by current compilation inputs, independently of the retained native
 incremental session. Compatible sessions survive ordinary source and extern
-revision changes. Runtime-discovered inputs outside the compiler declaration
-remain a separate invalidation boundary, and historical runtime observations
-are used only to account for inputs omitted from a warm execution.
+revision changes. The declared input tree and selected toolchain determine action identity before
+execution. A warm incremental session is not an alternate source of dependencies.
 
 ## Content identity and lookup contract
 

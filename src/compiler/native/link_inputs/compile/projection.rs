@@ -229,6 +229,7 @@ impl SourceProbe {
         cwd: &Path,
         environment: &BTreeMap<OsString, OsString>,
         generated: &BTreeSet<PathBuf>,
+        assembler_dirs: &[PathBuf],
     ) -> Result<(Option<SourceObservation>, DiscoveryPaths)> {
         let private = tempfile::Builder::new()
             .prefix("sccache-compound-source-")
@@ -257,8 +258,20 @@ impl SourceProbe {
             paths.interpreter_files.extend(observed.interpreter_files);
             // A synthetic preprocessing failure or an unprojectable stream
             // is not the result of the original driver command. Preserve
-            // its actual input observations and let runtime discovery finish
-            // the closure, without running a second synthetic command.
+            // its actual input observations without a second synthetic command.
+            if output.status.success()
+                && crate::compiler::c::contains_inline_assembler_file_directive(&output.stdout)
+            {
+                paths
+                    .files
+                    .extend(crate::compiler::c::declared_assembler_inputs(
+                        &output.stdout,
+                        false,
+                        cwd,
+                        assembler_dirs,
+                        generated,
+                    )?);
+            }
             let markers = ExecutionProjection::source_names(&output.stdout);
             if !output.status.success()
                 || memchr::memmem::find(&output.stdout, b"#pragma GCC pch_preprocess").is_some()

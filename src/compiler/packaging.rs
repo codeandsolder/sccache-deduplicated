@@ -39,25 +39,6 @@ pub(super) enum CPackagingPolicy {
 pub(super) enum RustResultPolicy {
     Semantic,
     Exact,
-    Observed { semantic: bool },
-}
-
-impl RustResultPolicy {
-    pub(super) const fn new(observe: bool, semantic: bool, observed_semantic: bool) -> Self {
-        if observe {
-            Self::Observed {
-                semantic: semantic && observed_semantic,
-            }
-        } else if semantic {
-            Self::Semantic
-        } else {
-            Self::Exact
-        }
-    }
-
-    pub(super) const fn observes_runtime(self) -> bool {
-        matches!(self, Self::Observed { .. })
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -78,7 +59,7 @@ pub(super) struct SelectedToolchain {
 pub struct NativePackaging(CompilerInventory);
 
 enum CompilerInventory {
-    C(CInputsPackager, CToolchainPackager, CPackagingPolicy, bool),
+    C(CInputsPackager, CToolchainPackager, CPackagingPolicy),
     Rust(RustInputsPackager, RustToolchainPackager, RustResultPolicy),
     DirectDriver(MappedTree, NativeToolchain, DirectDriverStage),
 }
@@ -94,9 +75,8 @@ impl NativePackaging {
         inputs: CInputsPackager,
         toolchain: CToolchainPackager,
         policy: CPackagingPolicy,
-        observe: bool,
     ) -> Self {
-        Self(CompilerInventory::C(inputs, toolchain, policy, observe))
+        Self(CompilerInventory::C(inputs, toolchain, policy))
     }
 
     pub(super) const fn rust(
@@ -122,18 +102,9 @@ impl NativePackaging {
         )
     }
 
-    pub(super) const fn observes_runtime(&self) -> bool {
-        matches!(
-            self.0,
-            CompilerInventory::DirectDriver(..)
-                | CompilerInventory::C(_, _, _, true)
-                | CompilerInventory::Rust(_, _, RustResultPolicy::Observed { .. })
-        )
-    }
-
     pub(super) fn discover_inputs(self) -> Result<(NativeInputPlan, DeferredToolchain)> {
         Ok(match self.0 {
-            CompilerInventory::C(inputs, toolchain, policy, _) => (
+            CompilerInventory::C(inputs, toolchain, policy) => (
                 inputs.native_mapping()?,
                 DeferredToolchain::C(toolchain, policy),
             ),
@@ -148,7 +119,6 @@ impl NativePackaging {
                     link_metadata: std::collections::BTreeSet::new(),
                     link_archives: std::collections::BTreeSet::new(),
                     source_prefix_maps: None,
-                    compiler_projected_dirs: std::collections::BTreeSet::new(),
                 },
                 DeferredToolchain::DirectDriver(toolchain),
             ),
@@ -252,10 +222,7 @@ impl DeferredToolchain {
                     | CPackagingPolicy::SourceReplay
                     | CPackagingPolicy::RawProbe
                     | CPackagingPolicy::ProjectedSourceReplay(_)
-            ) | Self::Rust(
-                _,
-                RustResultPolicy::Semantic | RustResultPolicy::Observed { semantic: true }
-            )
+            ) | Self::Rust(_, RustResultPolicy::Semantic)
         )
         .then(|| CompilerResultIdentity { semantic: *key })
     }
@@ -342,7 +309,6 @@ mod tests {
                     mapping: MappedTree::new(metadata),
                     search: None,
                     coordinates: crate::dist::PathLayout::default(),
-                    runtime_bootstrap: std::collections::BTreeSet::new(),
                 },
                 stage,
             );
@@ -377,7 +343,6 @@ mod tests {
             NativeToolchain {
                 mapping: tools,
                 coordinates: crate::dist::PathLayout::default(),
-                runtime_bootstrap: std::collections::BTreeSet::new(),
                 search: Some(NativeSearchEnvironment {
                     path: Some(b"/tools".to_vec()),
                     libraries: Some(b"/lib".to_vec()),

@@ -754,6 +754,15 @@ impl VerifiedRoot {
         Ok(result)
     }
 
+    /// Reuse the already admitted immutable installation for a declared query.
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn prepare_tree(&self) -> Result<crate::build_runtime::PreparedTree> {
+        prepare_generation(&self.proof)
+    }
+
     pub(crate) fn path(&self) -> &Path {
         &self.root
     }

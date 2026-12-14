@@ -1639,11 +1639,7 @@ fn linker_search(
         ))
     });
     Ok(closure::LinkerSearch {
-        missing: if capture.observes_runtime() {
-            closure::MissingInputPolicy::Observed
-        } else {
-            closure::MissingInputPolicy::Strict
-        },
+        missing: closure::MissingInputPolicy::Strict,
         default_paths: defaults.paths,
         default_sysroot: defaults.sysroot,
         output_format: defaults.format,

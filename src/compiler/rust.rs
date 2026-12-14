@@ -222,7 +222,6 @@ pub struct ParsedArguments {
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 #[derive(Debug, Clone, Default)]
 struct RustDelivery {
-    dep_info: Option<PathBuf>,
     discovery: Vec<u8>,
     success: Vec<u8>,
 }
@@ -379,6 +378,7 @@ struct RustDepInfoRequest<'a, T> {
     pool: &'a tokio::runtime::Handle,
     probe: DependencyProbe,
     link_names: Option<LinkOutputNames>,
+    exact_probe: Option<outputs::Probe>,
     trace_reads: bool,
     normalize_metadata: bool,
 }
@@ -422,11 +422,11 @@ fn dependency_probe_arguments(
 async fn normalized_dependency_query<T: CommandCreatorSync>(
     request: &RustDepInfoRequest<'_, T>,
     prepared: super::rust_response::PreparedArguments<'_>,
-    private: tempfile::TempDir,
+    private: Arc<tempfile::TempDir>,
 ) -> Result<(
     process::Output,
     super::discovery::DiscoveryPaths,
-    tempfile::TempDir,
+    Arc<tempfile::TempDir>,
 )> {
     // The native prepass observes the actual environment and successful
     // metadata probes. Keep all scratch paths alive for the blocking query.
@@ -461,6 +461,36 @@ async fn normalized_dependency_query<T: CommandCreatorSync>(
     .await?
 }
 
+fn prepare_dependency_probe<T>(
+    request: &RustDepInfoRequest<'_, T>,
+) -> Result<(Arc<tempfile::TempDir>, PathBuf, Vec<OsString>)> {
+    let temp_dir = if let Some(exact) = &request.exact_probe {
+        Arc::clone(&exact.scratch)
+    } else {
+        Arc::new(
+            tempfile::Builder::new()
+                .prefix("sccache")
+                .tempdir()
+                .context("Failed to create temp dir")?,
+        )
+    };
+    let dep_file = temp_dir.path().join("deps.d");
+    let spawn_arguments = if request.exact_probe.is_some() {
+        let mut arguments = request.arguments.to_vec();
+        if request.probe.expands_libraries() {
+            let position = arguments
+                .iter()
+                .position(|arg| arg == "--")
+                .unwrap_or(arguments.len());
+            arguments.insert(position, "-Zunpretty=expanded".into());
+        }
+        arguments
+    } else {
+        dependency_probe_arguments(request.arguments, temp_dir.path(), &dep_file, request.probe)
+    };
+    Ok((temp_dir, dep_file, spawn_arguments))
+}
+
 /// Run `rustc --emit=dep-info` to discover source files and env-deps.
 ///
 /// The raw dep-info is retained so the caller can derive the real compilation's
@@ -476,22 +506,18 @@ where
         creator,
         crate_name,
         executable,
-        arguments,
+        arguments: _,
         cwd,
         env_vars,
         pool,
         probe,
         link_names,
+        exact_probe: _,
         trace_reads,
         normalize_metadata,
     } = request;
     let start = time::Instant::now();
-    let temp_dir = tempfile::Builder::new()
-        .prefix("sccache")
-        .tempdir()
-        .context("Failed to create temp dir")?;
-    let dep_file = temp_dir.path().join("deps.d");
-    let spawn_arguments = dependency_probe_arguments(arguments, temp_dir.path(), &dep_file, probe);
+    let (temp_dir, dep_file, spawn_arguments) = prepare_dependency_probe(&request)?;
     let prepared = super::rust_response::prepare(executable, &spawn_arguments)?;
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     let compiler_interval = crate::server::activity::TraceInterval::new(
@@ -535,9 +561,17 @@ where
     );
     let cwd = cwd.to_owned();
     let name = crate_name.to_owned();
+    let exact_probe = request.exact_probe;
     let parsed = crate::util::blocking_input_work(pool, move || {
-        let mut parsed = parse_dep_file(&dep_file, &cwd, link_names)
-            .with_context(|| format!("Failed to parse dep info for {name}"))?;
+        let parsed = if let Some(exact) = exact_probe {
+            let (outputs, text) = exact.read(&discovery.stdout)?;
+            let mut parsed = parse_dep_text(text, &dep_file, &cwd, None)?;
+            parsed.linked_outputs = Some(outputs);
+            Ok(parsed)
+        } else {
+            parse_dep_file(&dep_file, &cwd, link_names)
+        };
+        let mut parsed = parsed.with_context(|| format!("Failed to parse dep info for {name}"))?;
         // Keep observations separate until the dependency roles are known.
         parsed.observed_files = observed_files;
         let libraries = if probe.expands_libraries() {
@@ -580,7 +614,15 @@ fn parse_dep_file(
     cwd: &Path,
     link_names: Option<LinkOutputNames>,
 ) -> Result<ParsedDepFile> {
-    let text = fs::read_to_string(file)?;
+    parse_dep_text(fs::read_to_string(file)?, file, cwd, link_names)
+}
+
+fn parse_dep_text(
+    text: String,
+    file: &Path,
+    cwd: &Path,
+    link_names: Option<LinkOutputNames>,
+) -> Result<ParsedDepFile> {
     let rules = dep_info_rules(&text)?;
     let files = rules.source_paths(cwd);
     let absolute_prerequisites = rules
@@ -2068,13 +2110,7 @@ fn omit_dep_info_target(arguments: &[Argument<ArgData>]) -> bool {
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 impl RustDelivery {
     fn new(parsed: &ParsedArguments, outputs: &[String], artifacts: bool) -> Result<Self> {
-        let mut delivery = Self {
-            dep_info: parsed
-                .dep_info
-                .as_ref()
-                .map(|name| parsed.output_dir.join(name)),
-            ..Self::default()
-        };
+        let mut delivery = Self::default();
         if !artifacts {
             return Ok(delivery);
         }
@@ -2565,15 +2601,15 @@ where
     /// * We only support `link` and `dep-info` in --emit (and don't support *just* 'dep-info')
     /// * We require `--out-dir`.
     ///
-    /// Native invocations use compiler-derived output discovery. Unstable permission selects only the split-link execution strategy.
+    /// Native invocations use a single compiler execution, including linking.
     fn parse_arguments(
         &self,
         arguments: &[OsString],
         cwd: &Path,
-        env_vars: &[(OsString, OsString)],
+        _env_vars: &[(OsString, OsString)],
     ) -> CompilerArguments<Box<dyn CompilerHasher<T> + 'static>> {
         let native_link_policy = if cfg!(all(target_os = "linux", feature = "dist-client")) {
-            native_unstable_permission(&self.version, env_vars)
+            NativeLinkPolicy::Whole
         } else {
             NativeLinkPolicy::Unsupported
         };
@@ -3478,6 +3514,8 @@ pub(super) struct NativeLinkDiscovery {
     pub linker: Option<OsString>,
     pub flavor: Option<String>,
     pub lld: Option<bool>,
+    pub pre_link_args: Vec<OsString>,
+    pub link_args: Vec<OsString>,
 }
 
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -3494,6 +3532,10 @@ pub(super) fn native_link_discovery(args: &[OsString]) -> Result<NativeLinkDisco
                 value: Some(value),
             })) => match opt.as_str() {
                 "linker" => discovery.linker = Some(value.into()),
+                "link-arg" => discovery.link_args.push(value.into()),
+                "link-args" => discovery
+                    .link_args
+                    .extend(value.split_whitespace().map(OsString::from)),
                 "linker-flavor" => discovery.flavor = Some(value.clone()),
                 "linker-features" => {
                     for feature in value.split(',') {
@@ -3504,6 +3546,16 @@ pub(super) fn native_link_discovery(args: &[OsString]) -> Result<NativeLinkDisco
                         }
                     }
                 }
+                _ => {}
+            },
+            Some(Unstable(ArgAssignment {
+                key: opt,
+                value: Some(value),
+            })) => match opt.as_str() {
+                "pre-link-arg" => discovery.pre_link_args.push(value.into()),
+                "pre-link-args" => discovery
+                    .pre_link_args
+                    .extend(value.split_whitespace().map(OsString::from)),
                 _ => {}
             },
             _ => {}
@@ -4340,7 +4392,19 @@ where
                 || !self.parsed_args.crate_link_paths.is_empty();
             let trace_reads =
                 native_discovery && (known_opaque || !binary_dependencies || may_load_externs);
-            let mut probe_arguments = filtered_arguments.clone();
+            let exact_probe = (binary_dependencies && self.parsed_args.exact_outputs)
+                .then(|| outputs::Probe::combined(&self.parsed_args, &effective_arguments, &cwd))
+                .transpose()?;
+            let mut probe_arguments = exact_probe.as_ref().map_or_else(
+                || filtered_arguments.clone(),
+                |probe| {
+                    probe
+                        .arguments
+                        .iter()
+                        .flat_map(Argument::iter_os_strings)
+                        .collect()
+                },
+            );
             let source_clippy = clippy_invocation.as_ref().filter(|_| !known_opaque);
             if let Some(invocation) = source_clippy {
                 invocation.source_probe(&mut probe_arguments, &clippy_response_arguments);
@@ -4376,6 +4440,7 @@ where
                         discover_native_libraries,
                     ),
                     link_names,
+                    exact_probe,
                     trace_reads,
                     normalize_metadata: native_discovery,
                 })
@@ -5435,9 +5500,17 @@ where
             ));
         }
 
+        // Keep the original extern operands for rustc's diagnostics and resolution,
+        // but only stage their contents when the dependency inventory selected them.
+        // Opaque compiler extensions and incomplete inventories retain all externs.
         let inputs = source_files
             .iter()
-            .chain(abs_externs.iter())
+            .chain(
+                abs_externs
+                    .iter()
+                    .zip(&extern_hashes)
+                    .filter_map(|(path, digest)| digest.is_some().then_some(path)),
+            )
             .chain(abs_staticlibs.iter())
             .chain(archive_lookup_paths.iter())
             .chain(archive_members.iter())
@@ -5619,25 +5692,17 @@ where
                 private_output_directory: relocate_output_directory
                     .then_some(NATIVE_OUTPUT_DIRECTORY),
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
-                result_policy: super::packaging::RustResultPolicy::new(
-                    // Relocated inputs must also be qualified for metadata-only
-                    // actions: an absolute include can retain a caller spelling
-                    // even when the dependency query succeeded physically.
-                    self.parsed_args
-                        .emit
-                        .iter()
-                        .any(|kind| !matches!(kind.as_str(), "metadata" | "dep-info"))
-                        || opaque
-                        || custom_backend
-                        || canonical_paths
-                            .as_ref()
-                            .is_some_and(CanonicalRustPaths::relocates_inputs),
-                    !self.parsed_args.exact_outputs,
-                    !needs_native_libraries
-                        && archive_requests.is_empty()
-                        && !custom_backend
-                        && self.parsed_args.link_mode != RustLinkMode::Whole,
-                ),
+                result_policy: if !self.parsed_args.exact_outputs
+                    && !opaque
+                    && !custom_backend
+                    && !needs_native_libraries
+                    && archive_requests.is_empty()
+                    && self.parsed_args.link_mode == RustLinkMode::None
+                {
+                    super::packaging::RustResultPolicy::Semantic
+                } else {
+                    super::packaging::RustResultPolicy::Exact
+                },
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 projected_dependency_dirs: if binary_dependencies
                     && !opaque
@@ -5834,10 +5899,10 @@ impl Compilation for RustCompilation {
         }
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         if self.standalone_source_projection {
-            path_transformer.add_replannable_root_mapping(self.cwd.clone(), STANDALONE_SOURCE_ROOT);
+            path_transformer.add_root_mapping(self.cwd.clone(), STANDALONE_SOURCE_ROOT);
             let resolved = self.cwd.canonicalize()?;
             if resolved != self.cwd {
-                path_transformer.add_replannable_root_mapping(resolved, STANDALONE_SOURCE_ROOT);
+                path_transformer.add_root_mapping(resolved, STANDALONE_SOURCE_ROOT);
             }
         }
         let mut arguments = self.native_arguments(path_transformer)?;
@@ -5860,11 +5925,6 @@ impl Compilation for RustCompilation {
                 .as_dist_abs(&self.cwd)
                 .context("Rust compiler cwd has no worker mapping")?,
         })
-    }
-
-    #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    fn native_caller_outputs(&self) -> Vec<PathBuf> {
-        self.delivery.dep_info.iter().cloned().collect()
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -6750,7 +6810,7 @@ impl RustInputsPackager {
             plan.directory(&directory)?;
         }
         for directory in projected_dependency_dirs {
-            plan.compiler_projected_directory(&directory)?;
+            plan.directory(&directory)?;
         }
         Ok(plan)
     }
@@ -9825,6 +9885,7 @@ c:/foo/bar.rs:
                 link_names: link.then_some(LinkOutputNames {
                     omit_dep_info_target: false,
                 }),
+                exact_probe: None,
                 trace_reads: false,
                 normalize_metadata: false,
                 cwd: root,
@@ -9915,6 +9976,7 @@ c:/foo/bar.rs:
                 link_names: Some(LinkOutputNames {
                     omit_dep_info_target: false,
                 }),
+                exact_probe: None,
                 trace_reads: true,
                 normalize_metadata: true,
                 cwd: root,

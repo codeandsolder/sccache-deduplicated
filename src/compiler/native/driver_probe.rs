@@ -433,8 +433,7 @@ pub fn driver_fact_environment(
 }
 
 struct RustPlannerRelease {
-    root: PathBuf,
-    tree: crate::build_runtime::TreeId,
+    installation: crate::server::shared::installations::VerifiedRoot,
     compiler: ContentId,
 }
 
@@ -565,8 +564,7 @@ impl NativeCompilerClient {
             executable,
             kind: None,
             rust_release: Some(RustPlannerRelease {
-                root: compiler.root,
-                tree: root.proof.index.tree,
+                installation: root,
                 compiler: implementation,
             }),
             cwd,
@@ -763,7 +761,7 @@ impl DriverProbe {
         }
         if !self.shape.caller_query && !self.shape.native_cpu {
             let closed = closed && self.shape.compiler_fact;
-            return self.run_observed(stdin.as_deref(), closed);
+            return self.run_declared(stdin.as_deref(), closed);
         }
         let environment = if closed
             && self.managed.is_some()
@@ -805,15 +803,13 @@ impl DriverProbe {
     }
 
     /// Source-bearing queries have real caller dependencies. Submit the
-    /// original source and use the same runtime receipt/replay machinery as
-    /// ordinary compilation, rather than running a local preprocessor before
-    /// checking the global cache. No immutable local memo claims that a
-    /// mutable header is a toolchain fact.
+    /// original source and declared inputs using the ordinary native compiler
+    /// plan. Mutable headers are not immutable toolchain facts.
     #[expect(
         clippy::too_many_lines,
         reason = "source query preparation and native execution use the ordinary compiler plan in one transaction"
     )]
-    fn run_observed(mut self, stdin: Option<&[u8]>, closed: bool) -> Result<CompileFinished> {
+    fn run_declared(mut self, stdin: Option<&[u8]>, closed: bool) -> Result<CompileFinished> {
         use anyhow::Context as _;
         let started = Instant::now();
         // Closed source actions cannot read a relative operand. Preserve
@@ -843,33 +839,6 @@ impl DriverProbe {
                 }
             }
         }
-        // A provisioned base already supplies its compiler. For an unmanaged
-        // installation bootstrap only the actual driver and its startup ELF
-        // dependencies. Existing runtime dependency replay owns all frontend,
-        // assembler, header and additional library selections. There is no
-        // reason to query every possible GCC helper before looking up a probe.
-        let toolchain = if self.managed.is_some() {
-            crate::dist::pkg::NativeToolchain {
-                mapping: MappedTree::new(TreeMetadata::COMPILER_DIRECTORY),
-                search: None,
-                coordinates: crate::dist::PathLayout::default(),
-                runtime_bootstrap: BTreeSet::new(),
-            }
-        } else {
-            let mut builder = crate::dist::pkg::ToolchainPackageBuilder::new();
-            builder.add_common()?;
-            builder.add_executable_and_deps(
-                self.executable.clone(),
-                &self.environment,
-                &self.cwd,
-            )?;
-            builder.into_native_toolchain()?
-        };
-        let packaging = crate::compiler::NativePackaging::direct_driver(
-            sources.into_native_mapping()?,
-            toolchain,
-            crate::compiler::packaging::DirectDriverStage::Compile,
-        );
         let text = |value: OsString| {
             value
                 .into_string()
@@ -895,6 +864,24 @@ impl DriverProbe {
                 .context("non-UTF8 compiler working directory")?
                 .to_owned(),
         };
+        let toolchain = if self.managed.is_some() {
+            crate::dist::pkg::NativeToolchain {
+                mapping: MappedTree::new(TreeMetadata::COMPILER_DIRECTORY),
+                search: None,
+                coordinates: crate::dist::PathLayout::default(),
+            }
+        } else {
+            crate::compiler::c::CToolchainPackager::probe_toolchain(
+                self.kind
+                    .context("missing C compiler family for source query")?,
+                &command.clone().into_spec()?,
+            )?
+        };
+        let packaging = crate::compiler::NativePackaging::direct_driver(
+            sources.into_native_mapping()?,
+            toolchain,
+            crate::compiler::packaging::DirectDriverStage::Compile,
+        );
         let native = super::NativePreparation::new(Arc::clone(&self.client));
         let mut plan = super::CompilerPlan::prepare(
             command,
@@ -908,12 +895,6 @@ impl DriverProbe {
             ),
             (&self.client.toolchain_digests, Some(&native)),
         )?;
-        // A missing retained closure is bootstrapped by the ordinary
-        // package inventory at preflight, after global lookup. A warm
-        // replay supplies only the paths it actually consumed.
-        if self.managed.is_none() {
-            plan.probe_bootstrap = self.kind;
-        }
         plan.spec
             .unkeyed_environment
             .insert(b"SOURCE_DATE_EPOCH".to_vec());
@@ -1059,12 +1040,7 @@ impl DriverProbe {
             .rust_release
             .as_ref()
             .map(|release| {
-                let memo = self.client.compiler_probes();
-                let tree = crate::server::shared::installations::prepared_installation(
-                    &release.root,
-                    |descriptor| memo.installation(descriptor),
-                )?;
-                ensure!(tree.id() == release.tree, "selected Rust release changed");
+                let tree = release.installation.prepare_tree()?;
                 let mut skeleton = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
                 skeleton.add_directory(TreePath::new(b"rust".to_vec())?)?;
                 inputs.push(skeleton.prepare()?);

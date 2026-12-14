@@ -96,7 +96,7 @@ impl Process {
         let mut filter = if role == "node" {
             "info,sccache::server=debug,sccache::compiler=debug,sccache_build::discovery=debug,native_command_arguments=trace,native_placement_replay=trace,native_body_transfer=trace".to_owned()
         } else {
-            "info,native_placement_replay=trace,native_body_transfer=trace,native_runtime_observation=debug".to_owned()
+            "info,native_placement_replay=trace,native_body_transfer=trace,native_runtime_observation=debug,sccache_build::execution=debug".to_owned()
         };
         if profile {
             filter.push_str(",native_digest_read=trace,sccache::compiler::probe_memo=trace");
@@ -2662,7 +2662,7 @@ fn request_traces_follow_real_worker_and_cache_hit() -> Result<()> {
         };
         collector.collect(|spans| spans.iter().any(matches_failure))?;
     }
-    trace_rust_closure_pair(root, &service, &collector)?;
+    trace_rust_single_execution_pair(root, &service, &collector)?;
     service.stop()?;
     fleet.finish()?;
     Ok(())
@@ -3244,109 +3244,144 @@ fn assert_c_source_proof_hits(previous: &[(String, String)], replay: &[(String, 
     }
 }
 
-fn trace_rust_closure_pair(
+// A linked crate with an opaque proc macro and literal path used to enter
+// both the discovery-environment loop and the whole-action replan loop.
+// Count actual scheduler allocations as well as client trace intervals.
+fn trace_rust_single_execution_pair(
     root: &Path,
     service: &LocalService,
     collector: &TraceCollector,
 ) -> Result<()> {
     let rustc = compiler()?;
+    let source = root.join("trace-rust-source");
+    let cargo_home = root.join("trace-cargo-home");
+    let target = root.join("trace-rust-target");
+    for directory in [&source, &cargo_home, &target] {
+        fs::create_dir_all(directory)?;
+    }
+    fs::write(target.join("CACHEDIR.TAG"), b"")?;
+    fs::write(source.join("Cargo.toml"), "[workspace]")?;
+    let data = cargo_home.join("literal.txt");
+    fs::write(&data, b"single execution")?;
     fs::write(
-        root.join("closure_probe.rs"),
-        "pub fn closure_probe() -> u32 { 42 }",
+        source.join("identity.rs"),
+        "extern crate proc_macro; #[proc_macro] pub fn identity(x: proc_macro::TokenStream) -> proc_macro::TokenStream { x }",
     )?;
-    // Metadata-only compilation can use a static dependency plan. Exercise an
-    // observed native action so both execution and replay have runtime receipts.
-    let artifact = root.join("closure_probe.o");
-    let mut produced = None;
-    for _ in 0..2 {
-        let output = service
-            .command(executable::sccache())
+    let command = |arguments: &[&str]| {
+        let mut command = service.command(executable::sccache());
+        command
             .arg(&rustc)
-            .args([
-                "--crate-name",
-                "closure_probe",
-                "--crate-type=rlib",
-                "--emit=obj",
-                "closure_probe.rs",
-            ])
-            .current_dir(root)
-            .output()?;
+            .args(arguments)
+            .current_dir(&source)
+            .env("SCCACHE_LOG", "sccache::native_action=info")
+            .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
+            .env("SCCACHE_CANONICAL_BUILD_ROOT", &source)
+            .env("CARGO_HOME", &cargo_home)
+            .env("CARGO_TARGET_DIR", &target);
+        command
+    };
+    let out_dir = target.to_str().context("output directory")?;
+    let mac = command(&[
+        "--edition=2024",
+        "--crate-name=trace_identity",
+        "--crate-type=proc-macro",
+        "--emit=link",
+        "--out-dir",
+        out_dir,
+        "identity.rs",
+    ])
+    .output()?;
+    ensure!(
+        mac.status.success(),
+        "trace proc macro compilation failed: {}",
+        String::from_utf8_lossy(&mac.stderr)
+    );
+    fs::write(
+        source.join("main.rs"),
+        format!(
+            "fn main() {{ println!(\"{{}}\", trace_identity::identity!(include_str!({:?}))); }}",
+            data.to_str().context("literal source path")?
+        ),
+    )?;
+    let extern_arg = format!("trace_identity={}/libtrace_identity.so", target.display());
+    let artifact = target.join("trace_linked");
+    let mut previous = None;
+    for outcome in ["worker", "hit"] {
+        let before = native_worker_assignments(root)?;
+        let result = command(&[
+            "--edition=2024",
+            "--crate-name=trace_linked",
+            "--crate-type=bin",
+            "--emit=link,dep-info",
+            "--out-dir",
+            out_dir,
+            "--extern",
+            &extern_arg,
+            "main.rs",
+        ])
+        .output()?;
         ensure!(
-            output.status.success(),
-            "Rust closure probe failed: {}",
-            String::from_utf8_lossy(&output.stderr)
+            result.status.success(),
+            "linked Rust request failed: {}",
+            String::from_utf8_lossy(&result.stderr)
         );
+        let reports = action_reports(&result)?;
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert_eq!(reports[0].1, outcome);
+        let after = native_worker_assignments(root)?;
+        assert_eq!(
+            after.difference(&before).count(),
+            usize::from(outcome == "worker"),
+            "{outcome}: redundant worker allocation"
+        );
+        let binary = Command::new(&artifact).output()?;
+        assert!(binary.status.success());
+        assert_eq!(binary.stdout, b"single execution\n");
         let bytes = fs::read(&artifact)?;
-        if let Some(previous) = &produced {
-            assert_eq!(previous, &bytes);
+        if let Some((key, prior)) = &previous {
+            assert_eq!(key, &reports[0].0);
+            assert_eq!(prior, &bytes);
         }
-        produced = Some(bytes);
+        previous = Some((reports[0].0.clone(), bytes));
         fs::remove_file(&artifact)?;
     }
-    let spans = collector.collect(|spans| {
-        ["worker", "hit"].into_iter().all(|outcome| {
-            spans.iter().any(|stage| {
-                stage.name == "native_stage"
-                    && trace_attribute(stage, "sccache.compiler").as_deref() == Some("rustc")
-                    && trace_attribute(stage, "sccache.outcome").as_deref() == Some(outcome)
-                    && verified_closure_span(spans, stage).is_some()
-            })
-        })
-    })?;
-    let mut pair = Vec::new();
-    for outcome in ["worker", "hit"] {
-        let stage = spans
-            .iter()
-            .find(|stage| {
-                stage.name == "native_stage"
-                    && trace_attribute(stage, "sccache.compiler").as_deref() == Some("rustc")
-                    && trace_attribute(stage, "sccache.outcome").as_deref() == Some(outcome)
-            })
-            .context("missing completed Rust stage")?;
-        let discoveries = spans
-            .iter()
-            .filter(|span| {
-                span.trace_id == stage.trace_id && span.name == "rust_discovery_compiler"
-            })
-            .map(|span| &span.span_id)
-            .collect::<BTreeSet<_>>();
-        assert_eq!(
-            discoveries.len(),
-            1,
-            "direct Rust request must prepare only once"
-        );
-        let closure =
-            verified_closure_span(&spans, stage).context("missing verified closure audit")?;
-        let fields = serde_json::from_str::<Vec<(String, String)>>(
-            &trace_attribute(closure, "sccache.key.components")
-                .context("missing closure fields")?,
-        )?
-        .into_iter()
-        .collect::<BTreeMap<_, _>>();
-        assert!(fields.contains_key("closure/digest"));
-        assert!(fields.contains_key("closure/role/content"));
-        assert!(fields.contains_key("closure/absence"));
-        assert!(fields.contains_key("context/command/arguments"));
-        pair.push((trace_attribute(stage, "sccache.action_key"), fields));
-    }
-    assert_eq!(
-        pair[0], pair[1],
-        "execution and verified cache hit must explain the same closure"
-    );
-    Ok(())
+    verify_rust_single_execution_traces(collector)
 }
 
-fn verified_closure_span<'a>(
-    spans: &'a [opentelemetry_proto::tonic::trace::v1::Span],
-    stage: &opentelemetry_proto::tonic::trace::v1::Span,
-) -> Option<&'a opentelemetry_proto::tonic::trace::v1::Span> {
-    let key = trace_attribute(stage, "sccache.action_key")?;
-    spans.iter().find(|span| {
-        span.trace_id == stage.trace_id
-            && trace_attribute(span, "sccache.key.kind").as_deref()
-                == Some("native-runtime-closure-v1")
-            && trace_attribute(span, "sccache.key.digest").as_deref() == Some(key.as_str())
-    })
+fn verify_rust_single_execution_traces(collector: &TraceCollector) -> Result<()> {
+    let linked = |span: &opentelemetry_proto::tonic::trace::v1::Span, outcome: &str| {
+        span.name == "compile"
+            && span.parent_span_id.is_empty()
+            && trace_attribute(span, "sccache.output").as_deref() == Some("trace_linked")
+            && trace_attribute(span, "sccache.outcome").as_deref() == Some(outcome)
+    };
+    let spans = collector.collect(|spans| {
+        ["worker", "hit"]
+            .into_iter()
+            .all(|outcome| spans.iter().any(|span| linked(span, outcome)))
+    })?;
+    for outcome in ["worker", "hit"] {
+        let root = spans
+            .iter()
+            .find(|span| linked(span, outcome))
+            .context("missing linked Rust trace")?;
+        let count = |name| {
+            spans
+                .iter()
+                .filter(|span| span.trace_id == root.trace_id && span.name == name)
+                .map(|span| &span.span_id)
+                .collect::<BTreeSet<_>>()
+                .len()
+        };
+        assert_eq!(count("rust_discovery_compiler"), 1, "{outcome}: discovery");
+        assert_eq!(
+            count("rust_output_discovery"),
+            0,
+            "{outcome}: redundant output query"
+        );
+        assert_eq!(count("native_stage"), 1, "{outcome}: compiler stage");
+    }
+    Ok(())
 }
 
 fn complete_trace_pair(spans: &[opentelemetry_proto::tonic::trace::v1::Span]) -> bool {
@@ -3977,7 +4012,7 @@ fn run_rust_link_argument_audit(
             "-Copt-level=2",
         ])?,
     );
-    assert_eq!(first.len(), 2, "expected split codegen and link: {first:?}");
+    assert_eq!(first.len(), 1, "expected one compiler action: {first:?}");
     assert!(first.iter().all(|(_, source)| source == "worker"));
     assert_eq!(
         second,
@@ -3985,7 +4020,7 @@ fn run_rust_link_argument_audit(
             .into_iter()
             .map(|(key, _)| (key, "hit".into()))
             .collect::<Vec<_>>(),
-        "both stages must reuse the canonical result"
+        "the linked result must reuse the canonical key"
     );
     assert_eq!(bytes, reused);
     let (changed, changed_bytes) = compile(&[
@@ -6779,7 +6814,6 @@ pub fn value() -> u32 { 42 }
             "probe.rs",
         ];
         let compile = |expected: &[u8], refresh: bool| -> Result<(String, String)> {
-            let scheduler_offset = fs::metadata(fixture.root.join("scheduler.log"))?.len();
             let worker_offset = fs::metadata(fixture.root.join("server.log"))?.len();
             let output = fixture.run_configured(&fixture.rustc, &args, None, |command| {
                 if refresh {
@@ -6794,9 +6828,11 @@ pub fn value() -> u32 { 42 }
             );
             fs::remove_file(artifact)?;
             let report = action_report(&output)?;
-            if report.1 == "worker" {
-                assert_verified_continuation_work(fixture.root, scheduler_offset, worker_offset)?;
-            }
+            assert_compiler_executions(
+                &fixture.root.join("server.log"),
+                worker_offset,
+                usize::from(report.1 == "worker"),
+            )?;
             Ok(report)
         };
         let (key, origin) = compile(b"rust-global-asm-original", false)?;
@@ -6895,83 +6931,21 @@ fn log_since(path: &Path, offset: u64) -> Result<String> {
     Ok(text)
 }
 
-// These are real operation traces, not a reconstruction from decision types.
-fn assert_verified_continuation_work(
-    root: &Path,
-    scheduler_offset: u64,
-    worker_offset: u64,
-) -> Result<()> {
-    let scheduler = log_since(&root.join("scheduler.log"), scheduler_offset)?;
-    let worker = log_since(&root.join("server.log"), worker_offset)?;
-    let mut verified = 0;
-    for segment in scheduler.split("scheduler dependency resolution ").skip(1) {
-        if segment
-            .lines()
-            .next()
-            .is_some_and(|line| line.ends_with(": verified"))
-        {
-            verified += 1;
-            assert_eq!(
-                segment
-                    .matches("scheduler continuation root composition")
-                    .count(),
-                0,
-                "{segment}"
-            );
-            assert_eq!(
-                segment
-                    .matches("scheduler continuation root identity and blob closure")
-                    .count(),
-                0,
-                "{segment}"
-            );
-        }
-    }
-    assert!(
-        verified > 0,
-        "missing verified scheduler decision: {scheduler}"
-    );
-    let mut worker_verified = 0;
-    for segment in worker.split("worker verified continuation begin").skip(1) {
-        let (operations, _) = segment
-            .split_once("worker verified continuation end")
-            .context("worker verified continuation did not finish")?;
-        assert_eq!(
-            operations.matches("worker inputs staged RPC").count(),
-            0,
-            "{operations}"
-        );
-        worker_verified += 1;
-    }
-    assert_eq!(worker_verified, verified, "{worker}");
-    Ok(())
-}
-
-fn assert_runtime_attempts(path: &Path, offset: u64, attempts: usize) -> Result<()> {
+// Each completed execution reports its actual process timing. A result
+// cache hit must not launch a compiler; a changed declaration launches one.
+fn assert_compiler_executions(path: &Path, offset: u64, expected: usize) -> Result<()> {
     let text = log_since(path, offset)?;
     assert_eq!(
-        text.matches("observed compiler process completed").count(),
-        attempts,
+        text.matches("native execution phases:").count(),
+        expected,
         "{text}"
     );
-    assert_eq!(
-        text.lines()
-            .filter(|line| line.contains("dependency request ") && line.ends_with(": runtime"))
-            .count(),
-        attempts,
-        "{text}"
-    );
-    assert_eq!(
-        text.lines()
-            .filter(|line| line.contains("dependency request ") && line.ends_with(": preflight"))
-            .count(),
-        usize::from(attempts != 0),
-        "{text}"
-    );
+    assert!(!text.contains("dependency request 0: preflight"), "{text}");
+    assert!(!text.contains(": runtime\n"), "{text}");
     Ok(())
 }
 
-fn runtime_dependency_replay_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+fn declared_assembler_input_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
     let cwd = fixture.cwd;
     let compiler = Path::new("/usr/bin/gcc");
     fs::create_dir(cwd.join("first"))?;
@@ -6987,29 +6961,21 @@ void payload(void) {
     let later = cwd.join("second/blob7.bin");
     let earlier = cwd.join("first/blob7.bin");
     let worker_log = fixture.root.join("server.log");
-    let origin_log = &fixture
-        .service
-        .process
-        .as_ref()
-        .context("missing origin process")?
-        .log;
     let run = |payload: &[u8],
                refresh: bool,
                expected_attempts: Option<usize>|
      -> Result<(String, String)> {
         let before = fs::metadata(&worker_log)?.len();
-        let scheduler_offset = fs::metadata(fixture.root.join("scheduler.log"))?.len();
         let report = action_report(&fixture.run_configured(compiler, &args, None, |command| {
             if refresh {
                 command.env("SCCACHE_RECACHE", "1");
             }
         })?)?;
-        if report.1 == "worker" {
-            assert_verified_continuation_work(fixture.root, scheduler_offset, before)?;
-        }
-        if let Some(expected) = expected_attempts {
-            assert_runtime_attempts(&worker_log, before, expected)?;
-        }
+        assert_compiler_executions(
+            &worker_log,
+            before,
+            expected_attempts.unwrap_or_else(|| usize::from(report.1 == "worker")),
+        )?;
         let bytes = fs::read(&object)?;
         assert!(bytes.windows(payload.len()).any(|part| part == payload));
         fs::remove_file(&object)?;
@@ -7023,13 +6989,7 @@ void payload(void) {
         (initial.clone(), "hit".into())
     );
     fs::write(&later, b"later-changed-payload")?;
-    let origin_before = fs::metadata(origin_log)?.len();
     let (modified, origin) = run(b"later-changed-payload", false, Some(1))?;
-    let text = log_since(origin_log, origin_before)?;
-    assert!(
-        text.contains("verified runtime replay seeded cold execution"),
-        "{text}"
-    );
     assert_ne!(initial, modified);
     assert_eq!(origin, "worker");
     assert_eq!(
@@ -7037,18 +6997,13 @@ void payload(void) {
         (modified.clone(), "hit".into())
     );
 
-    // Refresh remains an observed cold execution rather than a lookup hit.
-    let origin_before = fs::metadata(origin_log)?.len();
+    // Refresh executes the declared action once.
     assert_eq!(
         run(b"later-changed-payload", true, None)?,
         (modified.clone(), "worker".into())
     );
-    assert!(
-        !log_since(origin_log, origin_before)?
-            .contains("verified runtime replay seeded cold execution")
-    );
 
-    verify_concurrent_runtime_replay(fixture, &args, &later, &modified)?;
+    verify_concurrent_declared_compile(fixture, &args, &later, &modified)?;
 
     // Introducing an earlier search candidate must invalidate the receipt
     // even though the previously selected file's contents have not changed.
@@ -7074,7 +7029,7 @@ void payload(void) {
     Ok(())
 }
 
-fn verify_concurrent_runtime_replay(
+fn verify_concurrent_declared_compile(
     fixture: &DirectCompilerFixture<'_>,
     args: &[&str],
     later: &Path,
@@ -7119,7 +7074,7 @@ fn verify_concurrent_runtime_replay(
             .any(|part| part == b"later-concurrent-payload")
     );
     fs::remove_file(&object)?;
-    assert_runtime_attempts(&worker_log, before, 1)?;
+    assert_compiler_executions(&worker_log, before, 1)?;
 
     Ok(())
 }
@@ -7425,8 +7380,8 @@ fn native_driver_wrapper_contracts() -> Result<()> {
                 native_nonterminal_script_driver,
             ),
             (
-                "verified runtime closure exact misses",
-                runtime_dependency_replay_contract,
+                "declared assembler inputs and cache invalidation",
+                declared_assembler_input_contract,
             ),
         ],
     )
@@ -8742,7 +8697,7 @@ fn build_extern_fixture(fixture: &DirectCompilerFixture<'_>, name: &str, value: 
     Ok(())
 }
 
-/// A changed unused explicit dependency must not invalidate Rust codegen.
+/// A changed unused explicit dependency must not invalidate the linked Rust result.
 /// The final link consumes the exact selected archive, even after relocation.
 fn native_rust_unused_extern_replay(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
     let cwd = fixture.cwd;
@@ -8785,15 +8740,13 @@ fn native_rust_unused_extern_replay(fixture: &DirectCompilerFixture<'_>) -> Resu
     let second = compile()?;
     let a = action_reports(&first)?;
     let b = action_reports(&second)?;
-    assert_eq!(a.len(), 2, "cold split link: {a:?}");
-    assert_eq!(b.len(), 2, "warm split link: {b:?}");
-    assert_eq!(a[0].0, b[0].0, "unused extern invalidated codegen");
-    assert_eq!(b[0].1, "hit");
+    assert_eq!(a.len(), 1, "cold linked action: {a:?}");
+    assert_eq!(b.len(), 1, "warm linked action: {b:?}");
     assert_eq!(
-        a.last().context("link action")?.0,
-        b.last().context("link action")?.0
+        a[0].0, b[0].0,
+        "unused extern invalidated the linked result"
     );
-    assert_eq!(b.last().context("link action")?.1, "hit");
+    assert_eq!(b[0].1, "hit");
     assert_eq!(initial, fs::read(&binary)?);
     assert!(String::from_utf8_lossy(&second.stderr).contains("extern crate `unused` is unused"));
     build_extern_fixture(fixture, "used", 43)?;
@@ -8829,7 +8782,7 @@ fn verify_extern_relocation(
         })
         .collect::<Vec<_>>();
     let compile = || fixture.run(&fixture.rustc, &relocated, None);
-    // The old .rlink cannot be replayed: it names a path which no longer exists.
+    // The relocated binding must select the same archive, not its former path.
     let moved = action_reports(&compile()?)?;
     assert_ne!(previous_key, moved[0].0);
     let binary = cwd.join("out/consumer");
@@ -10585,14 +10538,10 @@ fn native_rust_kbuild_host_link_contract() -> Result<()> {
                 let cold = fixture.service.stats()?;
                 let compiled = cold.dist_compiles.values().sum::<usize>()
                     - before.dist_compiles.values().sum::<usize>();
-                if bootstrap.is_none() {
-                    assert_eq!(
-                        compiled, 1,
-                        "stable host link must codegen and link in one distributed action"
-                    );
-                } else {
-                    assert!(compiled > 0);
-                }
+                assert_eq!(
+                    compiled, 1,
+                    "host link must codegen and link in one distributed action"
+                );
                 let first = fs::read(&binary)?;
                 let first_dep = fs::read(&dep)?;
                 assert!(
@@ -10925,8 +10874,8 @@ fn verify_kbuild_sibling_link_roots(fixture: &DirectCompilerFixture<'_>) -> Resu
 }
 
 /// The actual linker selects these outputs, not rustc's file-names query.
-/// Exercise both the staged and live linker, and restore every file from
-/// the same verified action after deletion.
+/// Restore every linker companion from a single cached action after deletion,
+/// regardless of the compiler bootstrap permission.
 fn native_rust_linker_companion_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
     fs::write(
         fixture.cwd.join("aux.c"),
@@ -10947,7 +10896,7 @@ fn native_rust_linker_companion_contract(fixture: &DirectCompilerFixture<'_>) ->
     );
     let archive_bytes =
         fs::read(fixture.cwd.join("libaux_fixture.a")).context("read fixture archive")?;
-    for (mode, bootstrap) in [("split", "1"), ("whole", "-1")] {
+    for (mode, bootstrap) in [("bootstrap-enabled", "1"), ("bootstrap-disabled", "-1")] {
         verify_elf_companion_mode(fixture, &archive_bytes, mode, bootstrap)?;
     }
     Ok(())
@@ -11010,7 +10959,7 @@ fn verify_elf_companion_mode(
         .sum::<usize>();
     let result = run().with_context(|| format!("{mode}: compile/link"))?;
     let reports = action_reports(&result)?;
-    let expected = if mode == "split" { 2 } else { 1 };
+    let expected = 1;
     assert_eq!(reports.len(), expected, "{mode}: {reports:?}");
     let after = fixture
         .service
@@ -11163,7 +11112,7 @@ fn native_rust_linker_companions() -> Result<()> {
 /// partial executable or turn a retry into a distinct planning job.
 fn native_rust_live_link_failure(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
     fs::write(fixture.cwd.join("failure.rs"), b"unsafe extern \"C\" { fn missing_live_link_symbol(); } fn main() { unsafe { missing_live_link_symbol() } }")?;
-    for (mode, bootstrap, jobs) in [("split", "1", 2), ("whole", "-1", 1)] {
+    for (mode, bootstrap) in [("bootstrap-enabled", "1"), ("bootstrap-disabled", "-1")] {
         let output = fixture.cwd.join(mode);
         fs::create_dir(&output)?;
         let binary = output.join("program");
@@ -11205,7 +11154,7 @@ fn native_rust_live_link_failure(fixture: &DirectCompilerFixture<'_>) -> Result<
         let after = native_worker_assignments(fixture.root)?;
         assert_eq!(
             after.difference(&before).count(),
-            jobs,
+            1,
             "{mode}: failed link scheduler jobs"
         );
         let failed = run()?;
@@ -13901,7 +13850,7 @@ fn preprocessing_query_contract(fixture: &DirectCompilerFixture<'_>) -> Result<(
 
 /// GCC's SDK specs select libraries through the caller environment, not
 /// through explicit Rust -L arguments. The selected archive must remain a
-/// link input in both modes, while split codegen remains reusable.
+/// link input regardless of bootstrap permission.
 fn native_rust_sdk_driver_search_environment(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
     let cwd = fixture.cwd;
     let gcc = Path::new("/usr/bin/gcc");
@@ -14805,9 +14754,9 @@ pub fn marker(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
         command.env("LLVM_PROFILE_FILE", &first);
     })?;
     assert!(!String::from_utf8_lossy(&result.stderr).contains("LLVM Profile Error"));
-    // A linked result may report codegen/link stages; compare the complete
-    // cache-key sequence, not a guessed single output action.
+    // Coverage instrumentation does not require separate codegen and link actions.
     let first_reports = action_reports(&result)?;
+    assert_eq!(first_reports.len(), 1);
     fs::remove_file(cwd.join("profile_consumer"))?;
     let result = fixture.run_configured(compiler, &args, None, |command| {
         command.env("LLVM_PROFILE_FILE", &second);
