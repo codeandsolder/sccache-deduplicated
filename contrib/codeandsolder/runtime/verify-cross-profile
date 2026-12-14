@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Qualify the actual selected cross sysroot without building target programs.
+set -euo pipefail
+[[ $# == 2 ]] || { echo 'Usage: verify-cross-profile IMAGE_ID TARGET_TRIPLET' >&2; exit 64; }
+image=$1
+triplet=$2
+case "$triplet" in
+    aarch64-linux-gnu) architecture=arm64; machine=AArch64; loader=ld-linux-aarch64.so.1; abi='' ;;
+    arm-linux-gnueabihf) architecture=armhf; machine=ARM; loader=ld-linux-armhf.so.3; abi='hard-float ABI' ;;
+    riscv64-linux-gnu) architecture=riscv64; machine=RISC-V; loader=ld-linux-riscv64-lp64d.so.1; abi='double-float ABI' ;;
+    *) echo "Unsupported cross qualification target: $triplet" >&2; exit 64 ;;
+esac
+here=$(dirname -- "$(realpath -- "$0")")
+"$here/verify-image" "$image"
+docker run --rm --pull never --network none --read-only --entrypoint /bin/bash "$image" -ec '
+    set -o pipefail
+    triplet=$1; arch=$2; machine=$3; loader=$4; abi=$5
+    sysroot=/usr/$triplet
+    package_version() { dpkg-query -W -f="\${Version}" -- "$1"; }
+    test -z "$(dpkg --print-foreign-architectures)"
+    test ! -x /usr/bin/dpkg-cross
+    test "$("$triplet-gcc" -dumpmachine)" = "$triplet"
+    test "$("$triplet-g++" -dumpmachine)" = "$triplet"
+    version=$(gcc -dumpfullversion)
+    test "$("$triplet-gcc" -dumpfullversion)" = "$version"
+    test "$("$triplet-g++" -dumpfullversion)" = "$version"
+    glibc=$(package_version libc6)
+    target_glibc=$(package_version "libc6-$arch-cross")
+    test "${glibc%-*}" = "${target_glibc%-*}"
+    test "$target_glibc" = "$(package_version "libc6-dev-$arch-cross")"
+    test "$(package_version linux-libc-dev)" = "$(package_version "linux-libc-dev-$arch-cross")"
+    test "$(package_version binutils)" = "$(package_version "binutils-$triplet")"
+    test -f "$sysroot/include/features.h"
+    test -f "$sysroot/include/linux/version.h"
+    test -f "$sysroot/include/asm/unistd.h"
+    for file in libc.so.6 libstdc++.so.6 libgcc_s.so.1 crt1.o "$loader"; do
+        readelf -h "$sysroot/lib/$file" | awk -v machine="$machine" -F": *" '"'"'/Machine:/ {found=($2==machine)} END {exit !found}'"'"'
+    done
+    if test -n "$abi"; then
+        readelf -h "$sysroot/lib/libc.so.6" | awk -v abi="$abi" '"'"'/Flags:/ && index($0, abi) {found=1} END {exit !found}'"'"'
+    fi
+    for compiler in "$triplet-gcc" "$triplet-g++" "clang" "clang++"; do
+        set -- "$compiler"
+        case "$compiler" in clang*) set -- "$@" "--target=$triplet";; esac
+        for file in libc.so libstdc++.so crt1.o; do
+            path=$(readlink -f "$("$@" "-print-file-name=$file")")
+            test -f "$path"
+            case "$path" in "$sysroot/"*|"/usr/lib/gcc-cross/$triplet/"*) ;; *) exit 1 ;; esac
+        done
+    done
+    printf "%s: GCC/G++ %s, glibc %s, target ELF and sysroot selection qualified\n" "$triplet" "$version" "$target_glibc"
+' -- "$triplet" "$architecture" "$machine" "$loader" "$abi"
