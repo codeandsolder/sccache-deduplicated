@@ -273,10 +273,6 @@ impl OwnerResults {
 
     /// The discovery group and its exact final results share ordinary
     /// ownership checks and the provisional action's single flight.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "admission owns one exact or provisional selection and compiler reservation"
-    )]
     pub(crate) async fn admit_selected(
         &self,
         trace: Option<TraceContext>,
