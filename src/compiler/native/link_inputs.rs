@@ -493,28 +493,148 @@ fn information_exit_keeps_possible_side_outputs_and_required_compile_outputs() {
     assert!(result.files.values().all(|file| file.required));
 }
 
-/// The same normalized assignments drive relocation and actual execution.
+/// The managed generation already supplies the selected compiler stages,
+/// linker, and their installed libraries. Source and generated files belong
+/// to the action's input mapping, not to the toolchain.
 fn managed_driver_environment(
+    input: &LinkInputs,
     driver: &driver::DriverPlan,
-    native: Option<&super::NativePreparation>,
+    closure: &closure::LinkClosure,
+    capture: &super::link_capture::CapturedInvocation,
+    environment: Option<&crate::server::shared::installations::ManagedEnvironment>,
+    preserve_search: bool,
 ) -> Result<bool> {
-    let environment = native
-        .map(super::NativePreparation::managed_environment)
-        .transpose()?
-        .flatten();
-    Ok(if let Some(environment) = &environment {
-        // Compound source projection still needs its discovery sandbox.
-        let mut covered = driver.compilation.tools.is_empty()
-            && driver.compilation.generated.is_empty()
-            && driver.compilation.inputs.is_empty()
-            && environment.file(&driver.executable)?.is_some();
-        for tool in &driver.tools {
-            covered &= environment.file(tool)?.is_some();
+    let Some(environment) = environment else {
+        return Ok(false);
+    };
+    if preserve_search
+        || driver.opaque_driver
+        || !LinkInputs::relocatable_plugin_selection(driver, closure)
+        || capture.environment.iter().any(|(name, value)| {
+            !value.is_empty()
+                && matches!(
+                    name.to_str(),
+                    Some("LD_LIBRARY_PATH" | "LD_PRELOAD" | "LD_AUDIT")
+                )
+        })
+    {
+        return Ok(false);
+    }
+    for tool in std::iter::once(&driver.executable).chain(&driver.tools) {
+        if environment.file(tool)?.is_none() {
+            return Ok(false);
         }
-        covered
-    } else {
-        false
-    })
+    }
+    if driver.plugin_loader != driver::PluginLoader::Ignored {
+        for plugin in &closure.plugins {
+            if environment
+                .file(&input.physical(Path::new(plugin))?)?
+                .is_none()
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(all(
+    test,
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn managed_compound_driver_uses_installed_tools_and_captures_external_ones() -> Result<()> {
+    use crate::build_runtime::{InstallationMount, NativeStore};
+    use crate::server::shared::{
+        digests::test_transport,
+        installations::{Installations, ManagedEnvironment},
+        probe_store::ProbeStore,
+    };
+    use std::{fs, sync::Arc};
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let source = root.join("source");
+    fs::create_dir_all(source.join("bin"))?;
+    // The generation contains the stages, not the action's source or objects.
+    // These are not executable compilers: there must be no discovery process.
+    for name in ["clang", "cc1", "as", "ld"] {
+        fs::write(source.join("bin").join(name), name)?;
+    }
+    let store = NativeStore::open(&root.join("store"))?;
+    let mounted = root.join("mounted");
+    fs::create_dir(&mounted)?;
+    let mount = InstallationMount::new(store.capture_tree(&source)?, &mounted, false)?;
+    let probes = Arc::new(
+        ProbeStore::with_store(Some(store))
+            .with_installations(Installations::fixture(mount, BTreeSet::new())?),
+    );
+    let (transport, broker) = test_transport(
+        crate::build_runtime::ContentId::of(b"compound-driver"),
+        probes,
+    )?;
+    let managed =
+        ManagedEnvironment::select(&mounted, |descriptor| transport.installation(descriptor))?
+            .context("missing managed environment")?;
+    let input = LinkInputs::new(
+        "/bin/clang".into(),
+        root.to_owned(),
+        Vec::new(),
+        &PathTransformer::new(),
+    );
+    let mut capture = super::link_capture::CapturedInvocation {
+        arguments: vec!["main.c".into(), "-o".into(), "program".into()],
+        cwd: root.to_owned(),
+        environment: BTreeMap::new(),
+        responses: BTreeMap::new(),
+        live: None,
+        existing_paths: BTreeMap::new(),
+    };
+    let mut driver = driver::DriverPlan {
+        executable: "/bin/clang".into(),
+        arguments: Vec::new(),
+        links: true,
+        linker: Some("/bin/ld".into()),
+        plugin_loader: driver::PluginLoader::Ignored,
+        native_elf_linker: true,
+        opaque_driver: false,
+        tools: ["/bin/clang", "/bin/cc1", "/bin/as", "/bin/ld"]
+            .map(PathBuf::from)
+            .into_iter()
+            .collect(),
+        gcc_lto: None,
+        search: Default::default(),
+        response_files: Default::default(),
+        compilation: compile::CompileGraph {
+            inputs: BTreeSet::from([root.join("main.c")]),
+            generated: BTreeSet::from([root.join("main.o")]),
+            tools: ["/bin/cc1", "/bin/as"]
+                .map(PathBuf::from)
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        },
+        discovery: Default::default(),
+    };
+    let closure = closure::LinkClosure::default();
+    let covered = |driver: &driver::DriverPlan,
+                   capture: &super::link_capture::CapturedInvocation| {
+        managed_driver_environment(&input, driver, &closure, capture, Some(&managed), false)
+    };
+    assert!(covered(&driver, &capture)?);
+    let custom = root.join("custom-assembler");
+    driver.tools.insert(custom.clone());
+    assert!(!covered(&driver, &capture)?);
+    driver.tools.remove(&custom);
+    capture
+        .environment
+        .insert("LD_LIBRARY_PATH".into(), root.as_os_str().to_owned());
+    assert!(!covered(&driver, &capture)?);
+    drop(managed);
+    drop(transport);
+    broker.join().expect("installation broker panicked")?;
+    Ok(())
 }
 
 fn execution_environment(
@@ -1564,7 +1684,6 @@ impl LinkInputs {
         (native, relocate): (Option<&super::NativePreparation>, bool),
         projection: ProjectionRequest,
     ) -> Result<DirectDriverPlan> {
-        let managed = managed_driver_environment(&driver, native)?;
         let relocate_relative = native.filter(|_| relocate);
         // Captured generated paths are created by rustc itself in the final
         // action. All other paths have to be resolved in the caller's view.
@@ -1573,11 +1692,32 @@ impl LinkInputs {
         };
         let mut closure =
             self.discover_link_closure(&driver, capture, driver.search.clone(), &generated)?;
+        let environment = native
+            .map(super::NativePreparation::managed_environment)
+            .transpose()?
+            .flatten();
+        let mut managed = managed_driver_environment(
+            self,
+            &driver,
+            &closure,
+            capture,
+            environment.as_deref(),
+            preserve_search,
+        )?;
+        let needs_lto_discovery = if managed
+            && let Some(environment) = &environment
+            && let Some(lto) = &driver.gcc_lto
+            && driver.plugin_loader != driver::PluginLoader::Ignored
+        {
+            !lto.managed_tools(self, capture, environment)?
+        } else {
+            false
+        };
         // Share the section-header proof with link relocation; a large
         // archive need not be inspected twice just to classify the inputs.
         let ordinary = std::cell::OnceCell::new();
         let ordinary_inputs = || *ordinary.get_or_init(|| self.ordinary_link_inputs(&closure));
-        if !managed {
+        if !managed || needs_lto_discovery {
             self.extend_deferred_lto(
                 &mut driver,
                 &closure,
@@ -1585,6 +1725,16 @@ impl LinkInputs {
                 !generated_paths.is_empty(),
                 &ordinary_inputs,
             )?;
+            if managed {
+                managed = managed_driver_environment(
+                    self,
+                    &driver,
+                    &closure,
+                    capture,
+                    environment.as_deref(),
+                    preserve_search,
+                )?;
+            }
         }
         let generated = |path: &Path| {
             generated_paths.contains(path) || driver.compilation.generated.contains(path)
@@ -1603,7 +1753,8 @@ impl LinkInputs {
         // Decide relocation using exactly the worker's effective environment.
         // The verified loader closure replaces the caller's search path, and
         // ordinary driver execution does not retain orchestration variables.
-        let mut environment = execution_environment(capture, &tools, preserve_search || managed);
+        let mut environment =
+            execution_environment(capture, &tools, preserve_search || driver.opaque_driver);
         let (mut relative_root, compound) = relocate_relative.map_or((None, None), |_| {
             self.select_driver_coordinates(
                 &mut driver,
