@@ -124,7 +124,7 @@ impl PackageUpstreams {
         let url = super::resolve_upstream_path(upstream, path, &repository.base)?;
         let response = repository
             .client
-            .get(url)
+            .get(url.as_str())
             .send()
             .await?
             .error_for_status()?;

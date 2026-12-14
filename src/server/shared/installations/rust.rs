@@ -106,7 +106,7 @@ fn selection_path(store: &NativeStore, request: &ReleaseRequest) -> Result<PathB
     fs::create_dir_all(&directory)?;
     let key =
         sccache_binary_codec::encoding().digest(b"rust-installation-selection-v1", request)?;
-    Ok(directory.join(hex::encode(key)))
+    Ok(directory.join(crate::build_runtime::ContentId(key).to_hex()))
 }
 
 fn read_selection(
@@ -158,7 +158,7 @@ impl RustInstallations {
     fn mount(&self, lease: TreeLease, request: &ReleaseRequest) -> Result<RustMountLease> {
         let mut state = self.state()?;
         let tree = lease.id();
-        let root = Path::new(MOUNT_ROOT).join(hex::encode(tree.0));
+        let root = Path::new(MOUNT_ROOT).join(crate::build_runtime::ContentId(tree.0).to_hex());
         if let Some((_, mounted)) = state.mounts.get(&tree) {
             return Ok(RustMountLease {
                 root,
@@ -264,7 +264,7 @@ fn release_metadata(
     use crate::build_runtime::{ContentId, TreeManifest, TreeMetadata, TreePath};
     let directory = store.root().join("rust-installations").join("manifests");
     fs::create_dir_all(&directory)?;
-    let record = directory.join(hex::encode(ContentId::of(path.as_bytes()).as_bytes()));
+    let record = directory.join(ContentId::of(path.as_bytes()).to_hex());
     let old = match fs::read(&record) {
         Ok(bytes) => Some(sccache_binary_codec::decode::<Selection>(&bytes, 4096)?),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
