@@ -1236,6 +1236,52 @@ impl StageBudget {
         size: u64,
         reader: impl std::io::Read,
     ) -> Result<Option<super::CapturedStage>> {
+        let limit = size.checked_add(1).context("blob length overflow")?;
+        self.try_stage_capture_with(size, |budget| {
+            budget.encode_content(reader.take(limit), Some(size))
+        })
+    }
+
+    /// Retain the private raw output as an independent snapshot where the
+    /// filesystem supports cloning. Hash the destination, not the source.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn try_stage_capture_file(
+        &mut self,
+        size: u64,
+        source: &mut std::fs::File,
+        check: &mut crate::Checkpoint<'_>,
+    ) -> Result<Option<super::CapturedStage>> {
+        ensure!(
+            self.store.physical_encoding() == crate::BlobEncoding::Raw,
+            "raw capture requires raw storage"
+        );
+        self.try_stage_capture_with(size, |budget| {
+            let mut file = tempfile::NamedTempFile::new_in(budget.store.root().join("staging"))?;
+            let reference = if crate::try_reflink(source, file.as_file())? {
+                crate::source::hash_file(
+                    file.as_file(),
+                    &rustix::fs::fstat(file.as_file())?,
+                    check,
+                )?
+            } else {
+                file.as_file().set_len(0)?;
+                crate::blob_codec::encode_raw(
+                    crate::checkpoint::CheckedReader::new(source, check)
+                        .take(size.checked_add(1).context("blob length overflow")?),
+                    file.as_file_mut(),
+                    Some(size),
+                )?
+            };
+            Ok((file, reference))
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn try_stage_capture_with(
+        &mut self,
+        size: u64,
+        fill: impl FnOnce(&mut Self) -> Result<(tempfile::NamedTempFile, BlobRef)>,
+    ) -> Result<Option<super::CapturedStage>> {
         use std::os::unix::fs::PermissionsExt as _;
         let forecast = self
             .store
@@ -1248,9 +1294,8 @@ impl StageBudget {
             Err(error) => return Err(error),
         }
         let mut budget = self.split(forecast)?;
-        let limit = size.checked_add(1).context("blob length overflow")?;
         let encoding = self.store.physical_encoding();
-        let (file, reference) = budget.encode_content(reader.take(limit), Some(size))?;
+        let (file, reference) = fill(&mut budget)?;
         ensure!(
             reference.size == size,
             crate::BlobIntegrityError::Length {

@@ -251,7 +251,9 @@ impl NativePreparation {
                     .get(rustix::process::geteuid().as_raw(), reference.session)?;
                 let package = group.retained_package(reference.receipt)?;
                 let provider = ReferenceBlobProvider::retained(reference.session, move |blob| {
-                    Ok(Box::new(group.read(blob)?))
+                    Ok(crate::build_runtime::OpenedBlob::File(
+                        group.read(blob)?.into_parts().0,
+                    ))
                 });
                 package.index.prepare(reference, stem, &provider)?
             }
@@ -852,7 +854,9 @@ impl NativeCompilerClient {
                             blob == reference.blob,
                             "different requested retained content"
                         );
-                        Ok(Box::new(group.read(blob)?))
+                        Ok(crate::build_runtime::OpenedBlob::File(
+                            group.read(blob)?.into_parts().0,
+                        ))
                     },
                 ))
             }
@@ -1180,7 +1184,9 @@ impl NativeCompilerClient {
                     // SAFETY: geteuid only queries process credentials.
                     let (token, group) = client.open_intermediate(unsafe { libc::geteuid() })?;
                     let provider = ReferenceBlobProvider::retained(token, move |blob| {
-                        Ok(Box::new(group.read(blob)?))
+                        Ok(crate::build_runtime::OpenedBlob::File(
+                            group.read(blob)?.into_parts().0,
+                        ))
                     });
                     Ok(StageLease { token, provider })
                 }
@@ -5515,9 +5521,13 @@ mod tests {
             use std::os::fd::AsRawFd;
             let pinned = readers.get(&blob.id).context("missing captured blob")?;
             let file = std::fs::File::open(format!("/proc/self/fd/{}", pinned.as_raw_fd()))?;
-            Ok(Box::new(crate::build_runtime::BlobReader::open(
-                file, encoding,
-            )?))
+            Ok(if encoding == crate::build_runtime::BlobEncoding::Raw {
+                crate::build_runtime::OpenedBlob::File(file)
+            } else {
+                crate::build_runtime::OpenedBlob::Reader(Box::new(
+                    crate::build_runtime::BlobReader::open(file, encoding)?,
+                ))
+            })
         });
         let (mut link_plan, artifact) = link.plan(plan, manifest, producer, &provider)?;
         verify_metadata_retention(&link_plan)?;

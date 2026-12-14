@@ -240,7 +240,7 @@ impl Cache {
             .filter(|slot| slot.file.get().is_some()))
     }
 
-    fn reserve(&self, blob: BlobRef) -> Result<Arc<Spool>> {
+    fn reserve(&self, blob: BlobRef, external: bool) -> Result<Arc<Spool>> {
         let key = (blob.id, blob.size);
         let mut state = lock(&self.state)?;
         if let Some(slot) = state.touch(key)? {
@@ -251,26 +251,30 @@ impl Cache {
             return Err(rustix::io::Errno::NOSPC.into());
         }
         loop {
-            let stat = rfs::statvfs(&self.scratch)?;
-            let available = stat
-                .f_bavail
-                .checked_mul(stat.f_frsize)
-                .context("scratch size overflow")?;
-            let bytes = charge
-                .saturating_sub(self.limits.max_bytes.saturating_sub(state.bytes))
-                .max(
+            let mut bytes =
+                charge.saturating_sub(self.limits.max_bytes.saturating_sub(state.bytes));
+            let descriptors =
+                (state.entries.len() as u64 + 1).saturating_sub(self.limits.max_files as u64);
+            let inodes = if external {
+                0
+            } else {
+                let stat = rfs::statvfs(&self.scratch)?;
+                let available = stat
+                    .f_bavail
+                    .checked_mul(stat.f_frsize)
+                    .context("scratch size overflow")?;
+                bytes = bytes.max(
                     charge.saturating_sub(
                         available
                             .saturating_sub(self.limits.min_available)
                             .saturating_sub(state.pending_bytes),
                     ),
                 );
-            let descriptors =
-                (state.entries.len() as u64 + 1).saturating_sub(self.limits.max_files as u64);
-            let inodes = if stat.f_files == 0 {
-                0
-            } else {
-                (state.pending_files as u64 + 1).saturating_sub(stat.f_favail)
+                if stat.f_files == 0 {
+                    0
+                } else {
+                    (state.pending_files as u64 + 1).saturating_sub(stat.f_favail)
+                }
             };
             let files = descriptors.max(inodes);
             if bytes == 0 && files == 0 {
@@ -357,9 +361,19 @@ impl Cache {
     /// Wait for the same content outside the blocking pool. Only the flight
     /// owner reserves storage and occupies a worker; unrelated blobs can
     /// make progress even with arbitrarily many aliases of a cold blob.
+    #[cfg(test)]
     pub async fn open(
         self: &Arc<Self>,
         blob: BlobRef,
+        fetch: impl FnOnce(&mut dyn Write) -> Result<()> + Send + 'static,
+    ) -> Result<Arc<Spool>> {
+        self.open_with(blob, || Ok(None), fetch).await
+    }
+
+    pub async fn open_with(
+        self: &Arc<Self>,
+        blob: BlobRef,
+        direct: impl FnOnce() -> Result<Option<File>> + Send + 'static,
         fetch: impl FnOnce(&mut dyn Write) -> Result<()> + Send + 'static,
     ) -> Result<Arc<Spool>> {
         if let Some(pin) = self.ready(blob)? {
@@ -369,12 +383,20 @@ impl Cache {
         if let Some(pin) = self.ready(blob)? {
             return Ok(pin);
         }
+        ensure!(
+            self.charge(blob.size)? <= self.limits.max_bytes,
+            rustix::io::Errno::NOSPC
+        );
         let cache = Arc::clone(self);
         self.lane
             .run(move || {
                 // Cancellation of the async waiter cannot release the flight
                 // while its blocking retrieval is still writing or verifying.
-                let result = cache.fetch(blob, fetch);
+                let result = match direct() {
+                    Ok(Some(file)) => cache.adopt(blob, file),
+                    Ok(None) => cache.fetch(blob, fetch),
+                    Err(error) => Err(error),
+                };
                 drop(flight);
                 result
             })
@@ -401,6 +423,25 @@ impl Cache {
         Ok(())
     }
 
+    fn adopt(&self, blob: BlobRef, file: File) -> Result<Arc<Spool>> {
+        use rustix::fs::{OFlags, fcntl_getfl};
+        let metadata = file.metadata()?;
+        let flags = fcntl_getfl(&file)?;
+        ensure!(
+            metadata.is_file()
+                && metadata.len() == blob.size
+                && flags & OFlags::ACCMODE == OFlags::RDONLY
+                && !flags.contains(OFlags::PATH),
+            "invalid verified spool descriptor"
+        );
+        let slot = self.reserve(blob, true)?;
+        if let Err(error) = self.complete(&slot, file) {
+            lock(&self.state)?.remove((blob.id, blob.size));
+            return Err(error);
+        }
+        Ok(slot)
+    }
+
     fn fetch(
         &self,
         blob: BlobRef,
@@ -419,7 +460,7 @@ impl Cache {
         blob: BlobRef,
         fetch_verified: impl FnOnce(&mut File) -> Result<()>,
     ) -> Result<Arc<Spool>> {
-        let slot = self.reserve(blob)?;
+        let slot = self.reserve(blob, false)?;
         let result = (|| {
             let mut file = tempfile::tempfile_in(&self.scratch)?;
             fetch_verified(&mut file)?;
@@ -457,6 +498,43 @@ mod tests {
         cache
             .open(identity, move |writer| Ok(writer.write_all(&bytes)?))
             .await
+    }
+
+    #[tokio::test]
+    async fn verified_descriptor_is_the_backing_inode_and_outlives_sender() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let cache = Arc::new(Cache::new(
+            scratch.path(),
+            Limits::testing(1 << 24, 2),
+            ContentLane::new(1),
+        )?);
+        let source = tempfile::NamedTempFile::new()?;
+        std::fs::write(source.path(), b"immutable")?;
+        let file = File::open(source.path())?;
+        let original = file.metadata()?;
+        let slot = cache
+            .open_with(
+                blob(b"immutable"),
+                move || Ok(Some(file)),
+                |_| anyhow::bail!("unexpected duplicate copy"),
+            )
+            .await?;
+        drop(source);
+        let adopted = slot.reader()?.metadata()?;
+        assert_eq!(
+            (adopted.dev(), adopted.ino()),
+            (original.dev(), original.ino())
+        );
+        let mut bytes = [0; 9];
+        slot.reader()?.read_exact_at(&mut bytes, 0)?;
+        assert_eq!(&bytes, b"immutable");
+        assert!(
+            cache
+                .open_with(blob(b"bad"), || Ok(Some(tempfile::tempfile()?)), |_| Ok(()))
+                .await
+                .is_err()
+        );
+        Ok(())
     }
 
     #[tokio::test]

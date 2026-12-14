@@ -45,7 +45,7 @@ pub use descriptors::NativeDescriptors;
 pub use pipe::{DaemonStream, NativeExchange};
 
 #[derive(Serialize, Deserialize)]
-enum Event {
+enum Event<'a> {
     DependencyDemand(Box<crate::build_runtime::wire::DependencyDemand>),
     Progress(NativeProgress),
     EarlyArtifact(EarlyArtifactReceipt),
@@ -56,7 +56,7 @@ enum Event {
     },
     Ready {
         source: NativeBuildSource,
-        manifest: ResultManifest,
+        manifest: std::borrow::Cow<'a, ResultManifest>,
     },
     Failed {
         source: NativeBuildSource,
@@ -102,14 +102,7 @@ fn receive<T: DeserializeOwned>(stream: &mut impl Read, limit: u64) -> Result<T>
         length <= limit,
         "native namespace message exceeds configured limit"
     );
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(usize::try_from(length)?)?;
-    stream.take(length).read_to_end(&mut bytes)?;
-    ensure!(
-        u64::try_from(bytes.len())? == length,
-        "truncated native namespace message"
-    );
-    Ok(sccache_binary_codec::decode(&bytes, limit)?)
+    Ok(codec().with_limit(limit).decode_from(stream, length)?)
 }
 
 impl NativeNamespacePolicy {
@@ -318,7 +311,7 @@ fn serve_inner(
                     inputs.stream,
                     &Event::Ready {
                         source,
-                        manifest: manifest.clone(),
+                        manifest: std::borrow::Cow::Borrowed(&manifest),
                     },
                     policy.max_metadata_bytes,
                 )?;
@@ -648,7 +641,7 @@ fn run_inner(
                 return Ok(NativeBuildResult {
                     source,
                     output,
-                    manifest: manifest.success().then_some(manifest),
+                    manifest: manifest.success().then(|| manifest.into_owned()),
                 });
             }
             Event::Failed { source, failure } => {
@@ -781,7 +774,7 @@ fn receive_result_event(
     limit: u64,
     event_limit: u64,
     early: &EarlyInstall<'_>,
-) -> Result<Event> {
+) -> Result<Event<'static>> {
     loop {
         match receive(stream, event_limit)? {
             Event::Progress(progress) => progress.apply(),

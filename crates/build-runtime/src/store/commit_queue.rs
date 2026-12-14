@@ -226,7 +226,7 @@ impl Prepared {
     ) -> Option<Validated> {
         match self {
             Self::Tree(work) => work
-                .advance(|tree| {
+                .advance(|mut tree| {
                     if tree.preflight(store, read, publication)? {
                         Ok(PublicationProgress::Complete(tree.lease(store)?))
                     } else {

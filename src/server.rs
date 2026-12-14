@@ -799,15 +799,16 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
                     let unix = A::unix_stream(&socket)
                         .context("shared compiler service requires a Unix socket")?;
                     let peer = shared::Peer::capture(unix, &executor.policy.allowed_uids)?;
+                    let role = ConnectionRole::SharedPublic {
+                        executor,
+                        peer: Arc::new(peer),
+                    };
+                    #[cfg(feature = "dist-client")]
                     return service
-                        .bind_with_role(
-                            socket,
-                            ConnectionRole::SharedPublic {
-                                executor,
-                                peer: Arc::new(peer),
-                            },
-                        )
+                        .bind_first_unix(socket, role, None, A::unix_stream)
                         .await;
+                    #[cfg(not(feature = "dist-client"))]
+                    return service.bind_with_role(socket, role).await;
                 }
                 service.bind_accepted::<A>(socket).await
             }
@@ -1218,7 +1219,7 @@ where
                     result.map_err(|error| format!("{error:#}")),
                 )))
             }
-            Request::CompilerMemo { .. } => {
+            Request::CompilerMemo { .. } | Request::RetainedDescriptor(_) => {
                 bail!("compiler memo requires a dedicated authenticated Unix connection")
             }
             Request::ObserveCompile(_)
@@ -1296,21 +1297,21 @@ where
         A::Socket: 'static,
     {
         #[cfg(all(target_os = "linux", feature = "dist-client"))]
-        if let Some(broker) = self.native_client.memo_broker.clone()
-            && A::unix_stream(&socket).is_some()
-        {
+        if A::unix_stream(&socket).is_some() {
+            let broker = self.native_client.memo_broker.clone();
             return self
-                .bind_ordinary_unix(socket, broker, A::unix_stream)
+                .bind_first_unix(socket, ConnectionRole::Ordinary, broker, A::unix_stream)
                 .await;
         }
         self.bind(socket).await
     }
 
     #[cfg(all(target_os = "linux", feature = "dist-client"))]
-    async fn bind_ordinary_unix<T>(
+    async fn bind_first_unix<T>(
         self,
         mut socket: T,
-        broker: Arc<shared::digests::Broker>,
+        role: ConnectionRole,
+        broker: Option<Arc<shared::digests::Broker>>,
         unix: fn(&T) -> Option<&tokio::net::UnixStream>,
     ) -> Result<()>
     where
@@ -1330,12 +1331,26 @@ where
                 crate::ipc::read_async::<Request>(&mut socket),
             ) => request.context("idle request framing deadline exceeded")??,
         };
-        let Request::CompilerMemo { namespace_protocol } = first else {
-            return self
-                .bind_with_initial(socket, ConnectionRole::Ordinary, Some(first))
-                .await;
+        let namespace_protocol = match first {
+            Request::RetainedDescriptor(request) => {
+                return self
+                    .serve_retained_descriptor(socket, &role, request, unix)
+                    .await;
+            }
+            Request::CompilerMemo { namespace_protocol }
+                if matches!(role, ConnectionRole::Ordinary) =>
+            {
+                namespace_protocol
+            }
+            first => return self.bind_with_initial(socket, role, Some(first)).await,
         };
         let _active = self.request_activity.begin();
+        let Some(broker) = broker else {
+            socket
+                .write_all(&crate::ipc::frame(&Response::CompilerMemoUnavailable)?)
+                .await?;
+            return Ok(());
+        };
         let scope = if namespace_protocol == crate::protocol::NAMESPACE_PROTOCOL_VERSION {
             shared::digests::Scope::ordinary(unix(&socket).context("missing Unix peer")?)
         } else {
@@ -1364,6 +1379,79 @@ where
         drop(socket);
         stream.set_nonblocking(false)?;
         self.serve_ordinary_memo(broker, stream, scope).await
+    }
+
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    async fn serve_retained_descriptor<T>(
+        &self,
+        mut socket: T,
+        role: &ConnectionRole,
+        request: crate::protocol::TransferRequest,
+        unix: fn(&T) -> Option<&tokio::net::UnixStream>,
+    ) -> Result<()>
+    where
+        T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        use crate::build_runtime::descriptor_wire::{self, Mode};
+        use crate::protocol::TransferReply;
+        use tokio::io::AsyncWriteExt as _;
+        let _active = self.request_activity.begin();
+        let mut transfers = TransferSession::new(
+            crate::protocol::TRANSFER_CHUNK_BYTES,
+            &self.native_client,
+            role,
+        );
+        let budget = self.compile_limits.budget(Phase::IdentifyToolchain);
+        let work = async { time::timeout(budget, transfers.retained_descriptor(request)).await? };
+        tokio::pin!(work);
+        let interval = sccache_timing::timeouts().ipc_heartbeat();
+        let mut ticker = time::interval_at(time::Instant::now() + interval, interval);
+        let result = loop {
+            tokio::select! {
+                biased;
+                () = self.connection_shutdown.cancelled() => return Ok(()),
+                result = &mut work => break result,
+                _ = ticker.tick() => {
+                    time::timeout(sccache_timing::timeouts().ipc_inactivity(), socket.write_all(&crate::ipc::frame(&Response::Heartbeat)?)).await??;
+                }
+            }
+        };
+        let (reply, file) = match result {
+            Ok(Some(file)) => (
+                Ok(TransferReply::ReadStarted(Some(file.metadata()?.len()))),
+                Some(file),
+            ),
+            Ok(None) => (Ok(TransferReply::ReadStarted(None)), None),
+            Err(error) => (Err(format!("{error:#}")), None),
+        };
+        time::timeout(
+            sccache_timing::timeouts().ipc_inactivity(),
+            socket.write_all(&crate::ipc::frame(&Response::Transfer(reply))?),
+        )
+        .await??;
+        if let Some(file) = file {
+            let stream = unix(&socket).context("missing Unix descriptor transport")?;
+            time::timeout(sccache_timing::timeouts().ipc_inactivity(), async {
+                loop {
+                    stream.writable().await?;
+                    match stream.try_io(tokio::io::Interest::WRITABLE, || {
+                        descriptor_wire::send(stream, &[1], &[&file], Mode::Nonblocking).map_err(
+                            |error| {
+                                error.downcast_ref::<rustix::io::Errno>().map_or_else(
+                                    || std::io::Error::other(error.to_string()),
+                                    |errno| std::io::Error::from_raw_os_error(errno.raw_os_error()),
+                                )
+                            },
+                        )
+                    }) {
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                        result => return result,
+                    }
+                }
+            })
+            .await??;
+        }
+        Ok(())
     }
 
     #[cfg(all(target_os = "linux", feature = "dist-client"))]

@@ -281,16 +281,15 @@ impl TreeIngress {
         #[cfg(test)]
         self.store.observe_tree_charge();
         let id = tree.id();
-        let charge =
-            usize::try_from(sccache_binary_codec::encoding().encoded_size(tree.manifest())?)?
-                .checked_add(
-                    tree.blobs()
-                        .len()
-                        .checked_mul(128)
-                        .context("tree ingress metadata overflow")?,
-                )
-                .and_then(|bytes| bytes.checked_add(256))
-                .context("tree ingress metadata overflow")?;
+        let charge = usize::try_from(tree.encoded_size())?
+            .checked_add(
+                tree.blobs()
+                    .len()
+                    .checked_mul(128)
+                    .context("tree ingress metadata overflow")?,
+            )
+            .and_then(|bytes| bytes.checked_add(256))
+            .context("tree ingress metadata overflow")?;
         let session = {
             let mut registry = self.registry()?;
             if let Some(entry) = registry.entries.get(&ticket) {
@@ -630,7 +629,7 @@ impl TreeIngress {
                         let manifest = service
                             .store
                             .incremental_seed(identity)?
-                            .map(|lease| Arc::new(lease.manifest().clone()));
+                            .map(|lease| lease.shared_manifest());
                         #[cfg(not(target_os = "linux"))]
                         let manifest = {
                             let _ = identity;

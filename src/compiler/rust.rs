@@ -6956,7 +6956,9 @@ fn canonical_native_generated_inputs_have_stable_metadata_across_leases() -> Res
                         (
                             blob,
                             ReferenceBlobProvider::new(move |_| {
-                                Ok(Box::new(std::io::Cursor::new(content)))
+                                Ok(crate::build_runtime::OpenedBlob::Reader(Box::new(
+                                    std::io::Cursor::new(content),
+                                )))
                             }),
                         )
                     }))

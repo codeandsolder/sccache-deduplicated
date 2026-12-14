@@ -61,6 +61,7 @@ pub(super) struct PreparedTree<'a> {
     manifest: PublicationManifest<'a>,
     blobs: Arc<BTreeMap<ContentId, u64>>,
     staged: BTreeMap<ContentId, StagedBlob>,
+    existing: bool,
 }
 
 impl<'a> PreparedTree<'a> {
@@ -81,6 +82,7 @@ impl<'a> PreparedTree<'a> {
             manifest: PublicationManifest::Borrowed(manifest),
             blobs: Arc::new(blobs),
             staged,
+            existing: false,
         })
     }
 
@@ -95,6 +97,7 @@ impl<'a> PreparedTree<'a> {
             manifest: PublicationManifest::Shared(tree.shared_manifest()),
             blobs: tree.shared_blobs(),
             staged,
+            existing: false,
         })
     }
 
@@ -102,13 +105,14 @@ impl<'a> PreparedTree<'a> {
     // transaction. A valid request must independently supply missing bytes;
     // another queued request is not its implicit source of content.
     pub(super) fn preflight(
-        &self,
+        &mut self,
         store: &NativeStore,
         read: &ReadTransaction,
         publication: &mut Publication,
     ) -> Result<bool> {
         let trees = read.open_table(TREES)?;
         let exists = tree_exists(store, &trees, self.id, self.manifest.as_ref())?;
+        self.existing = exists;
         let complete =
             store.preflight_blobs(read, &self.blobs, &self.staged, exists, publication)?;
         Ok(exists && complete)
@@ -126,6 +130,7 @@ impl<'a> PreparedTree<'a> {
             self.manifest.as_ref(),
             &self.blobs,
             std::mem::take(&mut self.staged),
+            self.existing,
             publication,
         )
     }
@@ -391,10 +396,16 @@ impl NativeStore {
         manifest: &TreeManifest,
         blobs: &BTreeMap<ContentId, u64>,
         staged: BTreeMap<ContentId, StagedBlob>,
+        verified_existing: bool,
         publication: &mut Publication,
     ) -> Result<()> {
         let mut trees = write.open_table(TREES)?;
-        let exists = tree_exists(self, &trees, id, manifest)?;
+        let exists = if verified_existing {
+            ensure!(trees.get(&id.0)?.is_some(), "preflight tree disappeared");
+            true
+        } else {
+            tree_exists(self, &trees, id, manifest)?
+        };
         self.attach_blobs(write, &id.0, blobs, staged, exists, publication)?;
         if !exists {
             trees.insert(&id.0, encoding().encode(manifest)?.as_slice())?;

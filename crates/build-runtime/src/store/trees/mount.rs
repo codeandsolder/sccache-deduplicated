@@ -107,7 +107,7 @@ fn read_file_range(reader: &mut BlobReader, offset: u64, size: u32) -> io::Resul
 enum FileBacking {
     Raw(File),
     Decoded(Arc<crate::content_spool::Spool>),
-    // Only needed when active decoded scratch exhausts its resource budget.
+    // Demand-decoded large or resource-constrained content.
     Framed(Mutex<BlobReader>),
 }
 
@@ -122,6 +122,12 @@ impl FileBacking {
         let reader = lease.open_decoded(blob.id)?;
         if !reader.is_encoded() {
             return Ok(Self::Raw(reader.into_file()));
+        }
+        // Large archives/debug objects are often opened to read only an
+        // index or header. Avoid decoding the entire file just to open it.
+        const EAGER_DECODE_LIMIT: u64 = 64 * 1024 * 1024;
+        if blob.size > EAGER_DECODE_LIMIT {
+            return Ok(Self::Framed(Mutex::new(reader)));
         }
         match cache.open_blocking(blob, &reader) {
             Ok(spool) => Ok(Self::Decoded(spool)),
@@ -1696,6 +1702,24 @@ mod tests {
             .metadata()?
             .ino();
         assert_eq!(first_inode, second_inode);
+        Ok(())
+    }
+
+    #[test]
+    fn large_encoded_sparse_reads_do_not_materialize_full_file() -> Result<()> {
+        let temp = crate::store::immediate_allocation_tempdir()?;
+        let store = NativeStore::open(&temp.path().join("store"))?;
+        if store.physical_encoding() != crate::BlobEncoding::ZstdChunks {
+            return Ok(());
+        }
+        let size = 64 * 1024 * 1024 + 1;
+        let staged = store.stage(std::io::repeat(0x5a).take(size))?;
+        let blob = staged.reference();
+        let lease = store
+            .publish_tree_pinned(&NativeStore::blob_retention_manifest(blob)?, vec![staged])?;
+        let backing = FileBacking::open(&lease, blob)?;
+        assert_eq!(backing.read(size, size - 3, 32)?, vec![0x5a; 3]);
+        assert!(store.inner.decoded_spools.ready(blob)?.is_none());
         Ok(())
     }
 

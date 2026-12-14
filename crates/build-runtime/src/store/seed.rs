@@ -127,6 +127,7 @@ impl NativeStore {
             &record.manifest,
             blobs,
             staged,
+            false,
             &mut publication,
         )?;
         publication.commit(&self.inner, write)?;

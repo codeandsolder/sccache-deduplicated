@@ -255,17 +255,17 @@ impl OwnerObject {
         use crate::OwnerManifest as _;
         match self {
             Self::Result { id, manifest } => {
-                let (actual, blobs) = manifest.verified_identity()?;
+                let (actual, blobs, _) = manifest.verified_identity()?;
                 ensure!(actual == *id, "owner lease result identity mismatch");
                 Ok((OwnerObjectId::Result(actual), blobs))
             }
             Self::Tree { id, manifest } => {
-                let (actual, blobs) = manifest.verified_identity()?;
+                let (actual, blobs, _) = manifest.verified_identity()?;
                 ensure!(actual == *id, "owner lease tree identity mismatch");
                 Ok((OwnerObjectId::Tree(actual), blobs))
             }
             Self::Package(package) => {
-                let (identity, blobs) = package.verified_identity()?;
+                let (identity, blobs, _) = package.verified_identity()?;
                 Ok((OwnerObjectId::Package(identity), blobs))
             }
         }

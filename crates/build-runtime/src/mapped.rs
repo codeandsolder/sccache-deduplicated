@@ -74,15 +74,13 @@ enum Source {
 /// retains that lease. A consumer always verifies supplied bytes.
 #[derive(Clone)]
 pub struct ReferenceBlobProvider {
-    reader: Arc<dyn Fn(BlobRef) -> Result<Box<dyn Read + Send>> + Send + Sync>,
+    reader: Arc<dyn Fn(BlobRef) -> Result<OpenedBlob> + Send + Sync>,
     session: Option<crate::wire::Ticket>,
 }
 
 impl ReferenceBlobProvider {
     #[must_use = "the provider owns the content lease"]
-    pub fn new(
-        provider: impl Fn(BlobRef) -> Result<Box<dyn Read + Send>> + Send + Sync + 'static,
-    ) -> Self {
+    pub fn new(provider: impl Fn(BlobRef) -> Result<OpenedBlob> + Send + Sync + 'static) -> Self {
         Self {
             reader: Arc::new(provider),
             session: None,
@@ -95,7 +93,7 @@ impl ReferenceBlobProvider {
     #[must_use = "the provider identifies the retained source session"]
     pub fn retained(
         session: crate::wire::Ticket,
-        provider: impl Fn(BlobRef) -> Result<Box<dyn Read + Send>> + Send + Sync + 'static,
+        provider: impl Fn(BlobRef) -> Result<OpenedBlob> + Send + Sync + 'static,
     ) -> Self {
         Self {
             reader: Arc::new(provider),
@@ -106,7 +104,7 @@ impl ReferenceBlobProvider {
     /// Open immutable content. The receiver must verify the digest and length.
     /// # Errors
     /// Returns an error if the content lease or source is unavailable.
-    pub fn open(&self, blob: BlobRef) -> Result<Box<dyn Read + Send>> {
+    pub fn open(&self, blob: BlobRef) -> Result<OpenedBlob> {
         (self.reader)(blob)
     }
 }
@@ -866,6 +864,15 @@ pub enum OpenedBlob {
     Reader(Box<dyn Read + Send>),
 }
 
+impl Read for OpenedBlob {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::File(file) => file.read(bytes),
+            Self::Reader(reader) => reader.read(bytes),
+        }
+    }
+}
+
 impl OpenedBlob {
     #[must_use = "the returned reader owns the opened source"]
     pub fn into_reader(self) -> Box<dyn Read + Send> {
@@ -1579,7 +1586,7 @@ impl PreparedContent {
             let mut last = None;
             for provider in self.references(id) {
                 match provider.open(BlobRef { id, size }) {
-                    Ok(reader) => return Ok(Some(OpenedBlob::Reader(reader))),
+                    Ok(source) => return Ok(Some(source)),
                     Err(error) => last = Some(error),
                 }
             }
@@ -1809,7 +1816,7 @@ mod tests {
             size: 4,
         };
         let provider = ReferenceBlobProvider::retained(crate::wire::Ticket([3; 32]), |_| {
-            Ok(Box::new(Cursor::new(b"data")))
+            Ok(OpenedBlob::Reader(Box::new(Cursor::new(b"data"))))
         });
         let prepared = PreparedTree::capture_directory(&pinned, &mut || Ok(()), |input, path| {
             assert_eq!(path.as_bytes(), b"retained");
@@ -2111,7 +2118,7 @@ mod tests {
         let decoded: RetainedTreeMetadata = sccache_binary_codec::encoding().decode(&bytes)?;
         let provider = ReferenceBlobProvider::new(move |blob| {
             ensure!(blob == first, "unexpected blob request");
-            Ok(Box::new(Cursor::new(b"first")))
+            Ok(OpenedBlob::Reader(Box::new(Cursor::new(b"first"))))
         });
         let tree = decoded.prepare(&provider);
         assert_eq!(tree.id(), indexed.id());
@@ -2461,7 +2468,7 @@ fn mixed_reference_tree_preserves_identity_and_reads_only_missing_content() -> R
     let provider = ReferenceBlobProvider::new(move |blob| {
         ensure!(blob == known, "undeclared test blob");
         count.fetch_add(1, Ordering::Relaxed);
-        Ok(Box::new(Cursor::new(b"retained")))
+        Ok(OpenedBlob::Reader(Box::new(Cursor::new(b"retained"))))
     });
     let mut referenced = MappedTree::new(metadata);
     referenced.add_file(

@@ -18,7 +18,8 @@ use anyhow::{Context, Result, ensure};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{self, Cursor, Read, Write},
+    fs::File,
+    io::{self, Cursor, Read, Seek, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -26,6 +27,109 @@ use std::{
 fn connection() -> Result<ServerConnection> {
     connect_to_server(&crate::commands::get_addr())
         .context("connect to managed intermediate daemon")
+}
+
+/// A dedicated unbuffered socket is necessary: an ordinary buffered reader
+/// could consume the ancillary marker before recvmsg sees its descriptor.
+fn descriptor_exchange(
+    mut socket: std::os::unix::net::UnixStream,
+    request: TransferRequest,
+) -> Result<Option<(File, u64)>> {
+    use crate::{
+        build_runtime::descriptor_wire::{self, Mode},
+        protocol::{Request, Response},
+    };
+    use rustix::fs::{OFlags, fcntl_getfl};
+    let timeout = sccache_timing::timeouts().ipc_inactivity();
+    socket.set_read_timeout(Some(timeout))?;
+    socket.set_write_timeout(Some(timeout))?;
+    socket.write_all(&crate::ipc::frame(&Request::RetainedDescriptor(request))?)?;
+    let length = loop {
+        match crate::ipc::read_sync::<Response>(&mut socket)? {
+            Response::Heartbeat => {}
+            Response::Transfer(Ok(TransferReply::ReadStarted(length))) => break length,
+            Response::Transfer(Err(error)) => anyhow::bail!("{error}"),
+            other => anyhow::bail!("unexpected retained descriptor response: {other:?}"),
+        }
+    };
+    let Some(length) = length else {
+        return Ok(None);
+    };
+    let mut marker = [0];
+    let (n, mut files) = descriptor_wire::receive(&socket, &mut marker, Mode::Blocking)?;
+    ensure!(
+        n == 1 && marker == [1] && files.len() == 1,
+        "invalid retained descriptor message"
+    );
+    let mut file = files.pop().context("missing retained descriptor")?;
+    let metadata = file.metadata()?;
+    let flags = fcntl_getfl(&file)?;
+    ensure!(
+        metadata.is_file()
+            && metadata.len() == length
+            && flags & OFlags::ACCMODE == OFlags::RDONLY
+            && !flags.contains(OFlags::PATH)
+            && file.stream_position()? == 0,
+        "invalid retained content descriptor"
+    );
+    Ok(Some((file, length)))
+}
+
+fn open_retained(request: TransferRequest) -> Result<Option<RetainedSource>> {
+    let addr = crate::commands::get_addr();
+    let timeout = sccache_timing::timeouts().ipc_inactivity();
+    if let Some(socket) = crate::net::connect_local_unix(&addr, timeout)? {
+        return Ok(descriptor_exchange(socket, request)?
+            .map(|(file, length)| RetainedSource::File { file, length }));
+    }
+    let mut connection = connection()?;
+    let TransferReply::ReadStarted(length) = connection.transfer(request)? else {
+        anyhow::bail!("unexpected retained content reply");
+    };
+    Ok(length.map(|length| RetainedSource::Stream(RetainedReader::started(connection, length))))
+}
+
+enum RetainedSource {
+    File { file: File, length: u64 },
+    Stream(RetainedReader),
+}
+
+impl RetainedSource {
+    fn len(&self) -> u64 {
+        match self {
+            Self::File { length, .. } => *length,
+            Self::Stream(reader) => reader.unread(),
+        }
+    }
+
+    fn into_source(self) -> crate::build_runtime::OpenedBlob {
+        match self {
+            Self::File { file, .. } => crate::build_runtime::OpenedBlob::File(file),
+            Self::Stream(reader) => crate::build_runtime::OpenedBlob::Reader(Box::new(reader)),
+        }
+    }
+
+    fn blob(reference: IntermediateReference) -> Result<Self> {
+        let source = open_retained(TransferRequest::IntermediateRead {
+            session: reference.session,
+            blob: reference.blob,
+        })?
+        .context("missing retained content")?;
+        ensure!(
+            source.len() == reference.blob.size,
+            "retained content length mismatch"
+        );
+        Ok(source)
+    }
+}
+
+impl Read for RetainedSource {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::File { file, .. } => file.read(bytes),
+            Self::Stream(reader) => reader.read(bytes),
+        }
+    }
 }
 
 /// Authorize late retained inputs without locking an active action exchange.
@@ -92,25 +196,19 @@ impl Content {
         registry: &RegistryPublisher,
     ) -> Result<Option<RegistryProjection>> {
         locator.validate()?;
-        let mut connection = connection()?;
-        let TransferReply::ReadStarted(length) =
-            connection.transfer(TransferRequest::IntermediatePackage {
-                session: self.session,
-                identity: locator.identity,
-                upstream: locator.upstream.clone(),
-                path: locator.path.clone(),
-                offline,
-            })?
+        let Some(mut reader) = open_retained(TransferRequest::IntermediatePackage {
+            session: self.session,
+            identity: locator.identity,
+            upstream: locator.upstream.clone(),
+            path: locator.path.clone(),
+            offline,
+        })?
         else {
-            anyhow::bail!("unexpected package tree reply");
-        };
-        let Some(length) = length else {
             return Ok(None);
         };
-        let mut reader = RetainedReader::started(connection, length);
+        let length = reader.len();
         let package: IndexedRegistryPackage =
             sccache_binary_codec::encoding().decode_from(&mut reader, length)?;
-        ensure!(reader.unread() == 0, "trailing package tree metadata");
         ensure!(
             locator
                 .expected_size
@@ -169,6 +267,32 @@ impl IntermediateContent for Content {
         Ok(())
     }
 
+    fn open_verified(&self, reference: IntermediateReference) -> Result<Option<File>> {
+        ensure!(
+            reference.session == self.session,
+            "foreign intermediate session"
+        );
+        let addr = crate::commands::get_addr();
+        let Some(socket) =
+            crate::net::connect_local_unix(&addr, sccache_timing::timeouts().ipc_inactivity())?
+        else {
+            return Ok(None);
+        };
+        let (file, length) = descriptor_exchange(
+            socket,
+            TransferRequest::IntermediateRead {
+                session: reference.session,
+                blob: reference.blob,
+            },
+        )?
+        .context("missing retained content")?;
+        ensure!(
+            length == reference.blob.size,
+            "retained content length mismatch"
+        );
+        Ok(Some(file))
+    }
+
     fn fetch(&self, reference: IntermediateReference, destination: &mut dyn Write) -> Result<()> {
         ensure!(
             reference.session == self.session,
@@ -195,23 +319,6 @@ impl RetainedReader {
 
     const fn unread(&self) -> u64 {
         self.remaining + (self.chunk.get_ref().len() as u64 - self.chunk.position())
-    }
-
-    fn open(reference: IntermediateReference) -> Result<Self> {
-        let mut connection = connection()?;
-        let TransferReply::ReadStarted(Some(remaining)) =
-            connection.transfer(TransferRequest::IntermediateRead {
-                session: reference.session,
-                blob: reference.blob,
-            })?
-        else {
-            anyhow::bail!("unexpected retained content response");
-        };
-        ensure!(
-            remaining == reference.blob.size,
-            "retained content length mismatch"
-        );
-        Ok(Self::started(connection, remaining))
     }
 }
 
@@ -245,7 +352,7 @@ impl Read for RetainedReader {
 }
 
 fn fetch_retained(reference: IntermediateReference, destination: &mut dyn Write) -> Result<()> {
-    io::copy(&mut RetainedReader::open(reference)?, destination)?;
+    io::copy(&mut RetainedSource::blob(reference)?, destination)?;
     Ok(())
 }
 
@@ -268,20 +375,16 @@ pub fn open() -> Result<(Ticket, ServerConnection)> {
 pub(crate) fn retained_package(
     reference: &crate::build_runtime::RegistrySourceRef,
 ) -> Result<IndexedRegistryPackage> {
-    let mut conn = connection()?;
-    let TransferReply::ReadStarted(Some(length)) =
-        conn.transfer(TransferRequest::IntermediatePackageReceipt {
-            session: reference.session,
-            receipt: reference.receipt,
-        })?
-    else {
-        anyhow::bail!("unexpected retained package receipt reply");
-    };
-    let mut reader = RetainedReader::started(conn, length);
+    let mut reader = open_retained(TransferRequest::IntermediatePackageReceipt {
+        session: reference.session,
+        receipt: reference.receipt,
+    })?
+    .context("missing retained package receipt")?;
+    let length = reader.len();
     let package: IndexedRegistryPackage =
         sccache_binary_codec::encoding().decode_from(&mut reader, length)?;
     ensure!(
-        reader.unread() == 0 && package.receipt() == reference.receipt,
+        package.receipt() == reference.receipt,
         "retained package receipt mismatch"
     );
     Ok(package)
@@ -291,10 +394,7 @@ pub(crate) fn retained_package(
 /// by the daemon against the session, not a caller-supplied filename.
 pub(crate) fn session_source(session: Ticket) -> ReferenceBlobProvider {
     ReferenceBlobProvider::retained(session, move |blob| {
-        Ok(Box::new(RetainedReader::open(IntermediateReference {
-            session,
-            blob,
-        })?))
+        Ok(RetainedSource::blob(IntermediateReference { session, blob })?.into_source())
     })
 }
 
@@ -306,7 +406,7 @@ pub(crate) fn source(reference: IntermediateReference) -> ReferenceBlobProvider 
         );
         // The input consumer verifies the exact digest while reading. Keep a
         // bounded chunk reader instead of writing another private spool.
-        Ok(Box::new(RetainedReader::open(reference)?))
+        Ok(RetainedSource::blob(reference)?.into_source())
     })
 }
 
@@ -547,6 +647,51 @@ mod tests {
         os::unix::fs::PermissionsExt,
         sync::atomic::{AtomicUsize, Ordering},
     };
+
+    #[test]
+    fn retained_descriptor_survives_sender_close_without_payload_ipc() -> Result<()> {
+        use crate::build_runtime::descriptor_wire::{self, Mode};
+        use crate::protocol::{Request, Response};
+        use std::os::unix::net::UnixStream;
+        let (client, mut server) = UnixStream::pair()?;
+        let source = tempfile::NamedTempFile::new()?;
+        std::fs::write(source.path(), b"immutable result")?;
+        let file = File::open(source.path())?;
+        let reference = BlobRef {
+            id: ContentId::of(b"immutable result"),
+            size: 16,
+        };
+        let session = Ticket([7; 32]);
+        let worker = std::thread::spawn(move || -> Result<()> {
+            assert!(matches!(crate::ipc::read_sync::<Request>(&mut server)?,
+                Request::RetainedDescriptor(TransferRequest::IntermediateRead { session: actual, blob })
+                if actual == session && blob == reference));
+            server.write_all(&crate::ipc::frame(&Response::Heartbeat)?)?;
+            server.write_all(&crate::ipc::frame(&Response::Transfer(Ok(
+                TransferReply::ReadStarted(Some(reference.size)),
+            )))?)?;
+            descriptor_wire::send(&server, &[1], &[file], Mode::Blocking)?;
+            Ok(())
+        });
+        let (mut file, length) = descriptor_exchange(
+            client,
+            TransferRequest::IntermediateRead {
+                session,
+                blob: reference,
+            },
+        )?
+        .context("missing descriptor")?;
+        worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("descriptor fixture panicked"))??;
+        drop(source);
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        assert_eq!(length, 16);
+        assert_eq!(bytes, b"immutable result");
+        assert!(file.write_all(b"mutation").is_err());
+        Ok(())
+    }
 
     #[test]
     fn retained_reader_streams_only_requested_chunks() -> Result<()> {
