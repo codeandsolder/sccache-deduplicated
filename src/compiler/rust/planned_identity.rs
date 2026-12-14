@@ -335,7 +335,7 @@ pub(in crate::compiler) fn key(
     layout: &PathLayout,
     tree: &PreparedTree,
     registry: Option<&(PreparedTree, TreeLayer)>,
-    observed: crate::dist::pkg::RustSourceEnvironment,
+    observed: &crate::dist::pkg::RustSourceEnvironment,
 ) -> Result<ContentId> {
     let parsed = ArgsIter::new(
         command
@@ -365,7 +365,7 @@ pub(in crate::compiler) fn key(
             &arguments.extern_files,
         )?;
     }
-    let environment = environment(plan, command, &coordinates, &observed);
+    let environment = environment(plan, command, &coordinates, observed);
     let pairs = arguments
         .pairs
         .into_iter()
@@ -403,7 +403,7 @@ mod tests {
             registry: None,
             cargo_metadata: None,
             environment_inputs: BTreeSet::from([b"BUILD_SETTING".to_vec()]),
-            source_exclusions: BTreeSet::new(),
+
             artifacts: BTreeSet::from([BuildPath::new(artifact.as_bytes().to_vec())?]),
             artifact_directories: BTreeSet::from([path("target")?]),
             generated: None,
@@ -457,7 +457,7 @@ mod tests {
             &PathLayout::default(),
             &tree,
             None,
-            crate::dist::pkg::RustSourceEnvironment {
+            &crate::dist::pkg::RustSourceEnvironment {
                 literal: super::super::planned_source::source_facts(source).environment,
                 ..Default::default()
             },
@@ -557,7 +557,7 @@ mod tests {
     }
 
     #[test]
-    fn literal_environment_names_follow_rust_tokens() -> Result<()> {
+    fn literal_environment_names_follow_rust_tokens() {
         let source = r##"
             // env!("COMMENT")
             const A: &str = "env!(\"STRING\")";
@@ -569,6 +569,5 @@ mod tests {
             names,
             BTreeSet::from([b"ACTUAL".to_vec(), b"ESCAPED_NAME".to_vec()])
         );
-        Ok(())
     }
 }

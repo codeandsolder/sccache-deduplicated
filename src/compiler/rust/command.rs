@@ -30,7 +30,11 @@ impl RustCompilation {
     ) -> Result<Vec<String>> {
         // Prepend the stable cwd mapping before user mappings, which retain
         // their original precedence. Borrow the existing parsed arguments.
-        let remap = (!self.exact_outputs
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let graph_declared = self.planned;
+        #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+        let graph_declared = false;
+        let remap = ((graph_declared || !self.exact_outputs)
             && native_normalizes_cwd(&self.arguments)
             && !native_coverage_enabled(&self.arguments))
         .then(|| {
@@ -106,8 +110,12 @@ impl RustCompilation {
                 .env_vars
                 .iter()
                 .filter(|(name, _)| {
-                    name != "SCCACHE_EXPERIMENTAL_CANONICAL_RUST"
-                        && !name.as_encoded_bytes().starts_with(b"SCCACHE_CANONICAL_")
+                    self.env_dep_names.contains(name)
+                        || super::planned_source::owned_path(name)
+                        || super::rust_execution_variable(name, is_clippy_driver(&self.executable))
+                        || name == "RUSTC_BOOTSTRAP"
+                        || (self.native_link.is_some()
+                            && super::super::c_driver_environment::link_caller_variable(name))
                 })
                 .map(|(name, value)| {
                     // Only unobserved compiler-side coordinates follow the

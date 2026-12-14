@@ -4218,11 +4218,16 @@ where
         let clippy_policy = (is_clippy_driver(&self.executable) && clippy_enabled)
             .then(|| super::clippy_policy::ClippyPolicy::discover(&env_vars, &cwd))
             .flatten();
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let graph_declared = native.is_some_and(|native| native.planned().is_some());
+        #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+        let graph_declared = false;
         let mut canonical_paths = canonical_output_dir
             .as_ref()
             .filter(|_| {
                 (!explicit_alias || native_discovery)
-                    && (!self.parsed_args.exact_outputs
+                    && (graph_declared
+                        || !self.parsed_args.exact_outputs
                         || native_discovery
                             && !self.parsed_args.emit.contains("dep-info")
                             && self.parsed_args.link_mode == RustLinkMode::None)

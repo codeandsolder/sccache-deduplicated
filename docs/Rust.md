@@ -274,10 +274,15 @@ and response-file quoting, not GNU ld path heuristics. Explicit search paths,
 input files, and output operands are classified separately; original linker
 arguments are retained.
 
-Planned mutable packages declare their source namespace and graph-owned
-artifacts before execution. Immutable registry packages retain their selected
-source tree. Native link candidates and the selected toolchain are inputs to
-the action; generated build output directories are separate graph edges.
+Planned mutable packages select the crate source operand and its module/include
+closure before execution. Other targets in the same package do not implicitly
+participate. The package manifest, explicitly declared auxiliary inputs and
+graph-owned prerequisite artifacts are separate inputs; generated build output
+directories are separate graph edges. Macro-generated paths that cannot be
+resolved from ordinary Rust module and include expressions must be declared in
+package metadata. Immutable registry packages retain their selected source
+tree, and their reachable Rust sources select the program environment inputs.
+Native link candidates and the selected toolchain are inputs to the action.
 
 A live continuation publishes its approved linker invocation snapshots for
 cache lookup. The final result is keyed by the resolved link inputs. A warm

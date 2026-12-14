@@ -1587,33 +1587,6 @@ impl<'a> Planner<'a> {
         }
     }
 
-    fn compiler_source_inventory(
-        &self,
-        unit: usize,
-    ) -> Result<(sccache_build::CompilerSource, BTreeSet<BuildPath>)> {
-        let package = self.graph.units[unit].package;
-        let root = &self.graph.packages[package].root;
-        if let sccache_build::CompilerSource::Registry(projection) =
-            &self.graph.source_roots[package]
-        {
-            return Ok((
-                sccache_build::CompilerSource::Registry(Arc::clone(projection)),
-                BTreeSet::new(),
-            ));
-        }
-        let source = sccache_build::CompilerSource::Filesystem(root.clone());
-        let exclusions = self
-            .graph
-            .packages
-            .iter()
-            .map(|manifest| &manifest.root)
-            .chain(&self.workspace.members)
-            .filter(|member| *member != root && member.starts_with(root))
-            .map(|member| path(member))
-            .collect::<Result<_>>()?;
-        Ok((source, exclusions))
-    }
-
     fn compiler_environment_inputs(&self, unit: usize, script: bool) -> Result<BTreeSet<Vec<u8>>> {
         let mut environment_inputs = self
             .settings
@@ -1705,9 +1678,8 @@ impl<'a> Planner<'a> {
             artifact_directories.insert(path(&self.output_dir(true))?);
         }
         let environment_inputs = self.compiler_environment_inputs(unit, script)?;
-        let (source, source_exclusions) = self.compiler_source_inventory(unit)?;
+        let source = self.graph.source_roots[self.graph.units[unit].package].clone();
         Ok(CompilerInputs {
-            source_exclusions,
             environment_inputs,
             cargo_metadata: if self.uses_clippy(unit, script) {
                 self.cargo_metadata.clone()

@@ -60,6 +60,7 @@ impl RustHasher {
             observed_dirs.push(metadata.cargo_home.as_path().to_owned());
         }
 
+        let mut source_roots = BTreeSet::new();
         for argument in &arguments {
             if matches!(
                 argument.get_data(),
@@ -69,7 +70,10 @@ impl RustHasher {
             }
             let mut operand = argument.clone();
             operands::map_paths(&mut operand, |role, path| {
-                if role != operands::Role::Prefix {
+                if role == operands::Role::Source {
+                    source_roots.insert(cwd.join(path));
+                }
+                if !matches!(role, operands::Role::Prefix | operands::Role::Output) {
                     inputs.insert(cwd.join(path));
                 }
                 Some(path.to_owned())
@@ -81,23 +85,24 @@ impl RustHasher {
             policy.directories
         });
         let mut incremental_auxiliary_inputs = BTreeSet::new();
-        let declarations = super::cargo_manifest_input(&env_vars, &cwd)
+        let manifest = super::cargo_manifest_input(&env_vars, &cwd);
+        let declarations = manifest
             .as_deref()
             .map(super::cargo_manifest_declared_inputs)
             .transpose()?
             .unwrap_or_default();
+        inputs.extend(manifest);
         for path in declarations.files {
             if plan.registry.is_none() || !path.starts_with(plan.source.as_path()) {
+                if path.extension() == Some(OsStr::new("rs")) {
+                    source_roots.insert(path.clone());
+                }
                 incremental_auxiliary_inputs.insert(path.clone());
                 inputs.insert(path);
             }
         }
         if plan.registry.is_some() {
             inputs.retain(|p| !p.starts_with(plan.source.as_path()));
-        } else {
-            let (source_files, directories) = declared_source_tree(plan, &cwd, &env_vars)?;
-            inputs.extend(source_files);
-            observed_dirs.extend(directories);
         }
         if let Some(generated) = &plan.generated {
             inputs.remove(generated.as_path());
@@ -112,6 +117,7 @@ impl RustHasher {
         }
         let capture = super::planned_source::capture_shared_sources(
             &mut inputs,
+            source_roots,
             &env_vars,
             native,
             &self.parsed_args.crate_name,
@@ -128,10 +134,17 @@ impl RustHasher {
             })
             .collect::<std::collections::HashSet<_>>();
         env_dep_names.extend(declarations.environment);
+        env_dep_names.extend(
+            super::declared_rust_environment(&env_vars)
+                .into_iter()
+                .map(|(name, _)| name),
+        );
         if let Some(paths) = canonical_paths.as_mut() {
             paths.allow_literal_inputs();
             let mut relocated = arguments.clone();
             if paths.constrain_observed_environment(&env_vars, &env_dep_names, &cwd)
+                && paths
+                    .preserve_literal_namespaces(capture.literal_paths.iter().map(PathBuf::as_path))
                 && paths.preserve_literal_input_paths(inputs.iter().map(PathBuf::as_path))
                 && operands::prepare(&mut relocated, paths, &cwd).is_some()
             {
@@ -287,64 +300,6 @@ impl RustHasher {
     }
 }
 
-/// Capture the graph-owned source namespace, including files referenced by
-/// `include!`, `include_bytes!`, proc macros and relative paths. Build outputs
-/// are independent graph edges, never an ambient recursive source input.
-fn declared_source_tree(
-    plan: &CompilerPlanRequest,
-    cwd: &Path,
-    environment: &[(OsString, OsString)],
-) -> Result<(BTreeSet<PathBuf>, Vec<PathBuf>)> {
-    let source = plan.source.as_path();
-    let mut excluded = plan
-        .source_exclusions
-        .iter()
-        .map(|path| path.as_path().to_owned())
-        .collect::<BTreeSet<_>>();
-    for (name, value) in environment {
-        if matches!(
-            name.to_str(),
-            Some("CARGO_TARGET_DIR" | "CARGO_BUILD_BUILD_DIR" | "SCCACHE_CANONICAL_TARGET_ROOT")
-        ) {
-            let directory = cwd.join(value);
-            if directory != source && directory.starts_with(source) {
-                excluded.insert(directory);
-            }
-        }
-    }
-    for directory in &plan.artifact_directories {
-        let directory = directory.as_path();
-        if directory != source && directory.starts_with(source) {
-            excluded.insert(directory.to_owned());
-        }
-    }
-    let mut files = BTreeSet::new();
-    let mut directories = Vec::new();
-    for entry in walkdir::WalkDir::new(source)
-        .follow_links(true)
-        .into_iter()
-        .filter_entry(|entry| {
-            !excluded.contains(entry.path()) && (entry.depth() == 0 || entry.file_name() != ".git")
-        })
-    {
-        let entry =
-            entry.with_context(|| format!("capture declared Rust source {}", source.display()))?;
-        let path = entry.into_path();
-        if path.is_dir() {
-            directories.push(path);
-        } else if path.is_file()
-            && !plan
-                .outputs
-                .iter()
-                .chain(plan.dep_info.iter())
-                .any(|output| output.as_path() == path)
-        {
-            files.insert(path);
-        }
-    }
-    Ok((files, directories))
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::{
@@ -368,6 +323,7 @@ mod tests {
         let source = root.join("source");
         let target = root.join("target");
         std::fs::create_dir_all(&source)?;
+        std::fs::write(source.join("lib.rs"), b"pub fn value() -> u32 { 42 }")?;
         std::fs::create_dir_all(&target)?;
         let path = |p: &Path| BuildPath::new(p.as_os_str().as_encoded_bytes().to_vec());
         let artifact = target.join("libdependency.rlib");
@@ -404,8 +360,7 @@ mod tests {
             source: path(&source)?,
             registry: None,
             cargo_metadata: None,
-            environment_inputs: BTreeSet::new(),
-            source_exclusions: BTreeSet::new(),
+            environment_inputs: BTreeSet::from([b"USER_VALUE".to_vec()]),
             artifacts: BTreeSet::from([path(&artifact)?]),
             artifact_directories: BTreeSet::from([path(&target)?]),
             generated: None,
@@ -443,7 +398,10 @@ mod tests {
             intent: DiscoveryIntent::Native(preparation),
             creator: &creator,
             cwd: source,
-            env_vars: vec![("USER_VALUE".into(), "literal".into())],
+            env_vars: vec![
+                ("USER_VALUE".into(), "literal".into()),
+                ("UNRELATED_ORCHESTRATION".into(), "ignored".into()),
+            ],
             pool: runtime.handle(),
             session: CompilationSession::for_test(),
         }))?;
@@ -458,51 +416,16 @@ mod tests {
             .generate_native_command(&mut dist::PathTransformer::new())?;
         assert!(command.arguments.iter().any(|arg| arg.contains("dep-info")));
         assert!(
+            !command
+                .env_vars
+                .iter()
+                .any(|(name, _)| name == "UNRELATED_ORCHESTRATION")
+        );
+        assert!(
             command
                 .env_vars
                 .contains(&("USER_VALUE".into(), "literal".into()))
         );
-        Ok(())
-    }
-
-    #[test]
-    fn declared_source_tree_contains_auxiliary_inputs_not_build_outputs() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let source = temp.path().canonicalize()?;
-        let target = source.join("target");
-        std::fs::create_dir_all(&target)?;
-        std::fs::create_dir_all(source.join("assets/empty"))?;
-        let sibling = source.join("nested-package");
-        std::fs::create_dir_all(&sibling)?;
-        std::fs::write(sibling.join("lib.rs"), b"unrelated package")?;
-        std::fs::write(
-            source.join("lib.rs"),
-            b"const DATA: &[u8] = include_bytes!(\"assets/data\");",
-        )?;
-        std::fs::write(source.join("assets/data"), b"payload")?;
-        std::fs::write(target.join("old.rlib"), b"old output")?;
-        let path = |p: &Path| BuildPath::new(p.as_os_str().as_encoded_bytes().to_vec());
-        let declaration = CompilerPlanRequest {
-            source: path(&source)?,
-            registry: None,
-            cargo_metadata: None,
-            environment_inputs: BTreeSet::new(),
-            source_exclusions: BTreeSet::from([path(&sibling)?]),
-            artifacts: BTreeSet::new(),
-            artifact_directories: BTreeSet::from([path(&target)?]),
-            generated: None,
-            dep_info: None,
-            outputs: BTreeSet::from([path(&target.join("lib.rlib"))?]),
-            early_outputs: BTreeSet::new(),
-        };
-        let (files, directories) = declared_source_tree(&declaration, &source, &[])?;
-        assert_eq!(
-            files,
-            BTreeSet::from([source.join("lib.rs"), source.join("assets/data")])
-        );
-        assert!(directories.contains(&source.join("assets/empty")));
-        assert!(!directories.contains(&target));
-        assert!(!directories.contains(&sibling));
         Ok(())
     }
 
@@ -514,7 +437,7 @@ mod tests {
             registry: None,
             cargo_metadata: None,
             environment_inputs: BTreeSet::new(),
-            source_exclusions: BTreeSet::new(),
+
             artifacts: BTreeSet::new(),
             artifact_directories: BTreeSet::new(),
             generated: None,

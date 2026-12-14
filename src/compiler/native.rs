@@ -2599,7 +2599,7 @@ impl CompilerPlan {
                 &source_coordinates,
                 &inputs,
                 registry.as_ref(),
-                source_environment.context("missing planned source environment")?,
+                &source_environment.context("missing planned source environment")?,
             )?;
             compiler_result = Some(CompilerResultIdentity { semantic });
         }

@@ -14,13 +14,12 @@ use std::io::Read;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
-    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
 use syn::LitStr;
 
 type Environment<'a> = BTreeMap<&'a OsStr, &'a OsStr>;
-type References = BTreeMap<PathBuf, bool>;
+type References = BTreeMap<PathBuf, (bool, bool)>;
 type FactsIndex = BTreeMap<crate::build_runtime::ContentId, SourceFacts>;
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -88,23 +87,34 @@ impl SourceFacts {
             let Some(path) = reference.path(environment) else {
                 continue;
             };
+            let literal = path.is_absolute()
+                && !matches!(reference.expression.first(), Some(Segment::Environment(name))
+                    if owned_path(OsStr::new(name)) && !names.literal.contains(name.as_bytes()));
             if let Some(module) = &reference.module {
                 for base in &bases {
-                    insert_reference(&mut paths, base.join(module).join(&path), reference.source);
+                    insert_reference(
+                        &mut paths,
+                        base.join(module).join(&path),
+                        reference.source,
+                        literal,
+                    );
                 }
             } else {
-                insert_reference(&mut paths, parent.join(path), reference.source);
+                insert_reference(&mut paths, parent.join(path), reference.source, literal);
             }
         }
         paths
     }
 }
 
-fn insert_reference(paths: &mut References, path: PathBuf, source: bool) {
+fn insert_reference(paths: &mut References, path: PathBuf, source: bool, literal: bool) {
     paths
         .entry(path)
-        .and_modify(|previous| *previous |= source)
-        .or_insert(source);
+        .and_modify(|previous| {
+            previous.0 |= source;
+            previous.1 |= literal;
+        })
+        .or_insert((source, literal));
 }
 
 fn literal(token: &TokenTree) -> Option<String> {
@@ -327,6 +337,7 @@ pub(super) fn source_facts(bytes: &[u8]) -> SourceFacts {
 pub(super) struct SourceCapture {
     pub(super) bytes: BTreeMap<PathBuf, crate::build_runtime::CapturedBytes>,
     pub(super) environment: crate::dist::pkg::RustSourceEnvironment,
+    pub(super) literal_paths: BTreeSet<PathBuf>,
 }
 
 struct RegistrySource<'a> {
@@ -365,21 +376,6 @@ impl<'a> RegistrySource<'a> {
         })
     }
 
-    fn rust_files(&self) -> impl Iterator<Item = PathBuf> + '_ {
-        self.tree
-            .manifest()
-            .entries
-            .iter()
-            .filter_map(|(path, entry)| {
-                if matches!(entry, TreeEntry::Directory(_)) {
-                    return None;
-                }
-                let path = Path::new("/").join(OsStr::from_bytes(path.as_bytes()));
-                let relative = path.strip_prefix(&self.stem).ok()?;
-                (relative.extension() == Some(OsStr::new("rs"))).then(|| self.root.join(relative))
-            })
-    }
-
     fn facts<'b>(&self, id: ContentId, index: &'b mut FactsIndex) -> Result<&'b SourceFacts> {
         use std::collections::btree_map::Entry;
         Ok(match index.entry(id) {
@@ -395,6 +391,7 @@ impl<'a> RegistrySource<'a> {
 
 pub(super) fn capture_shared_sources(
     inputs: &mut BTreeSet<PathBuf>,
+    roots: BTreeSet<PathBuf>,
     environment: &[(OsString, OsString)],
     native: &super::super::native::NativePreparation,
     crate_name: &str,
@@ -422,7 +419,7 @@ pub(super) fn capture_shared_sources(
             .installed_tree_memo()
             .host_facts()
             .memo_content_index(key, |index: &mut FactsIndex| {
-                capture(inputs, environment, index, registry.as_ref())
+                capture(inputs, roots, environment, index, registry.as_ref())
             })
     }
     #[cfg(not(all(
@@ -433,6 +430,7 @@ pub(super) fn capture_shared_sources(
         let _ = (native, crate_name);
         capture(
             inputs,
+            roots,
             environment,
             &mut FactsIndex::new(),
             registry.as_ref(),
@@ -442,6 +440,7 @@ pub(super) fn capture_shared_sources(
 
 fn capture(
     inputs: &mut BTreeSet<PathBuf>,
+    roots: BTreeSet<PathBuf>,
     environment: &[(OsString, OsString)],
     index: &mut FactsIndex,
     registry: Option<&RegistrySource<'_>>,
@@ -450,17 +449,11 @@ fn capture(
         .iter()
         .map(|(name, value)| (name.as_os_str(), value.as_os_str()))
         .collect();
-    let mut pending = inputs
-        .iter()
-        .filter(|path| path.extension() == Some(OsStr::new("rs")) && path.is_file())
-        .cloned()
-        .collect::<Vec<_>>();
-    if let Some(registry) = registry {
-        pending.extend(registry.rust_files());
-    }
+    let mut pending = roots.into_iter().collect::<Vec<_>>();
     let mut captured = BTreeMap::new();
     let mut scanned = BTreeSet::new();
     let mut names = crate::dist::pkg::RustSourceEnvironment::default();
+    let mut literal_paths = BTreeSet::new();
     let mut used = BTreeSet::new();
     while let Some(path) = pending.pop() {
         if !scanned.insert(path.clone()) {
@@ -473,6 +466,10 @@ fn capture(
             used.insert(id);
             registry.facts(id, index)?
         } else {
+            if !path.is_file() {
+                continue;
+            }
+            inputs.insert(path.clone());
             let physical = path.canonicalize()?;
             let bytes = match captured.entry(physical) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -488,7 +485,10 @@ fn capture(
                 .entry(id)
                 .or_insert_with(|| source_facts(bytes.bytes()))
         };
-        for (reference, source) in facts.resolve(&path, &environment, &mut names) {
+        for (reference, (source, literal)) in facts.resolve(&path, &environment, &mut names) {
+            if literal {
+                literal_paths.insert(reference.clone());
+            }
             let logical = lexical_path(&reference);
             if let Some(registry) = registry.filter(|r| logical.starts_with(r.root)) {
                 if source && registry.file_id(&logical)?.is_some() && !scanned.contains(&logical) {
@@ -511,6 +511,7 @@ fn capture(
     Ok(SourceCapture {
         bytes: captured,
         environment: names,
+        literal_paths,
     })
 }
 
@@ -535,9 +536,15 @@ mod tests {
         std::fs::write(root.join("shared/nested/child.rs"), b"pub fn child() {}")?;
         std::fs::write(root.join("shared/data"), b"payload")?;
         std::fs::write(root.join("shared/unrelated.rs"), b"not an input")?;
+        std::fs::create_dir_all(root.join("crate/tests"))?;
+        std::fs::write(
+            root.join("crate/tests/unrelated.rs"),
+            br#"const S: &str = env!("OTHER_TARGET");"#,
+        )?;
         let mut files = BTreeSet::from([root.join("crate/src/lib.rs")]);
         let captured = capture(
             &mut files,
+            BTreeSet::from([root.join("crate/src/lib.rs")]),
             &[(
                 "CARGO_MANIFEST_DIR".into(),
                 root.join("crate").into_os_string(),
@@ -576,6 +583,7 @@ mod tests {
             let mut files = BTreeSet::from([source.clone()]);
             capture(
                 &mut files,
+                BTreeSet::from([source.clone()]),
                 &[("INPUT".into(), path.as_os_str().to_owned())],
                 &mut index,
                 None,
@@ -588,6 +596,7 @@ mod tests {
         let mut files = BTreeSet::from([source.clone()]);
         let result = capture(
             &mut files,
+            BTreeSet::from([source.clone()]),
             &[("INPUT".into(), b.into_os_string())],
             &mut index,
             None,
@@ -623,7 +632,8 @@ mod tests {
             ),
         ];
         let result = capture(
-            &mut BTreeSet::from([source]),
+            &mut BTreeSet::new(),
+            BTreeSet::from([source]),
             &env,
             &mut FactsIndex::new(),
             None,
@@ -662,6 +672,7 @@ mod tests {
         let mut inputs = BTreeSet::new();
         let capture = capture(
             &mut inputs,
+            BTreeSet::from([root.join("lib.rs")]),
             &[("CARGO_MANIFEST_DIR".into(), root.clone().into_os_string())],
             &mut FactsIndex::new(),
             Some(&registry),
