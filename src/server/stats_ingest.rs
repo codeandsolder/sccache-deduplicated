@@ -174,8 +174,6 @@ pub(super) fn reason(value: &str) -> &str {
         | "missing crate_name"
         | "missing emit"
         | "unsupported --emit"
-        | "invalid native Clippy metadata input"
-        | "native Clippy driver and metadata operand must be selected together"
         | "unexpected Rust argument variant"
         | "unexpected GCC argument variant"
         | "unexpected MSVC argument variant"

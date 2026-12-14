@@ -85,14 +85,6 @@ impl Invocation {
         self
     }
 
-    pub(super) const fn interval(
-        mut self,
-        interval: Option<crate::server::activity::IntervalKind>,
-    ) -> Self {
-        self.interval = interval;
-        self
-    }
-
     fn key(&self) -> ProbeKey {
         self.scoped_key(true)
     }
@@ -306,7 +298,7 @@ pub struct PlannerQueries {
     memo: ProbeMemo,
     executable: PathBuf,
     targets: BTreeSet<String>,
-    identity: Option<ContentId>,
+    release: crate::build_runtime::TreeId,
 }
 
 impl std::fmt::Debug for PlannerQueries {
@@ -330,22 +322,11 @@ impl PlannerQueries {
         let verified = VerifiedRoot::new(root, file, proof)?;
         let root_id = verified.proof.index.tree;
         let targets = verified.proof.index.targets;
-        // The execution base identifies the loader and immutable system
-        // libraries as well as the selected Rust release. Preflight
-        // outside that base uses the verified query path instead.
-        let identity = memo
-            .managed_environment()?
-            .map(|base| {
-                sccache_binary_codec::encoding()
-                    .digest(b"native-rust-planner-query-v1", &(root_id, base.id()))
-                    .map(ContentId)
-            })
-            .transpose()?;
         Ok(Self {
             memo,
             executable,
             targets,
-            identity,
+            release: root_id,
         })
     }
 }
@@ -385,6 +366,33 @@ impl sccache_rust_build::settings::CompilerQueries for PlannerQueries {
             // affect the accepted language/compiler options.
             environment.retain(|name, _| name == "RUSTC_BOOTSTRAP");
         }
+        if closed && !super::rust::planner_query_uses_native_cpu(&arguments) {
+            // Read-through uses the existing global compiler result cache;
+            // the host memo avoids IPC on subsequent planner invocations.
+            let key = sccache_binary_codec::encoding().digest(
+                b"rust-planner-global-read-through-v1",
+                &(self.release, &arguments, &environment),
+            )?;
+            let (output, _) = self.memo.host_facts().memo_immutable_value(
+                key,
+                false,
+                || {
+                    crate::commands::capture_planner_query(
+                        executable,
+                        cwd,
+                        &arguments,
+                        environment.into_iter().collect(),
+                    )
+                    .map(|output| CapturedOutput::new(&output))
+                },
+                |output| {
+                    std::process::ExitStatus::from_raw(output.status)
+                        .code()
+                        .is_some()
+                },
+            )?;
+            return Ok(output.output());
+        }
         let invocation = Invocation::from_environment(
             executable,
             cwd,
@@ -392,8 +400,10 @@ impl sccache_rust_build::settings::CompilerQueries for PlannerQueries {
             arguments,
             Some(ProbeInput::Stdin(Vec::new())),
         );
-        if closed && let Some(identity) = self.identity {
-            self.memo.run_immutable(&invocation, identity)
+        if closed {
+            self.memo
+                .host_facts()
+                .run_immutable(&invocation, ContentId(self.release.0))
         } else {
             self.memo.run_sync(&invocation)
         }
@@ -450,6 +460,69 @@ impl ProbeMemo {
         *selected = Some(environment.clone());
         drop(selected);
         Ok(environment)
+    }
+
+    /// Reuse the same bounded memo across executors belonging to this host
+    /// account. Use only for closed queries of admitted immutable tools.
+    pub(super) fn host_facts(&self) -> Self {
+        let backend = match &self.backend {
+            Backend::Local(store) => Backend::Local(Arc::clone(store)),
+            Backend::Shared(transport) => Backend::Shared(transport.host_facts()),
+        };
+        Self {
+            backend,
+            environment: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            hits: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// The immutable base and the compiler's installed generation identify
+    /// the loader and release, without walking or hashing runtime libraries.
+    pub(super) fn managed_fact_identity(&self, executable: &Path) -> Result<Option<ContentId>> {
+        use crate::build_runtime::TreeEntry;
+        use crate::server::shared::installations::VerifiedRoot;
+        let Some(base) = self.managed_environment()? else {
+            return Ok(None);
+        };
+        if let Some(compiler) = base.compiler(executable)? {
+            return Ok(Some(ContentId(sccache_binary_codec::encoding().digest(
+                b"managed-compiler-fact-v1",
+                &(base.id(), compiler.digest),
+            )?)));
+        }
+        let Some(parent) = executable.parent() else {
+            return Ok(None);
+        };
+        if rustix::fs::statfs(parent)?.f_type != libc::FUSE_SUPER_MAGIC {
+            return Ok(None);
+        }
+        let physical = executable.canonicalize()?;
+        let parent = parent.canonicalize()?;
+        for root in parent.ancestors() {
+            let file = std::fs::File::open(root)?;
+            if rustix::fs::fstatfs(&file)?.f_type != libc::FUSE_SUPER_MAGIC {
+                break;
+            }
+            let Some(release) = self.installation(&file)? else {
+                continue;
+            };
+            let verified = VerifiedRoot::new(root.to_owned(), file, release)?;
+            let relative = physical.strip_prefix(root)?;
+            let entry = verified.entry(relative.as_os_str().as_encoded_bytes())?;
+            let entry = match entry {
+                Some(TreeEntry::Hardlink(target)) => verified.entry(target.as_bytes())?,
+                entry => entry,
+            };
+            let Some(TreeEntry::File { blob, .. }) = entry else {
+                return Ok(None);
+            };
+            return Ok(Some(ContentId(sccache_binary_codec::encoding().digest(
+                b"managed-compiler-fact-v1",
+                &(base.id(), verified.proof.index.tree, blob.id),
+            )?)));
+        }
+        Ok(None)
     }
 
     pub(super) fn artifact<T>(

@@ -7,20 +7,13 @@ for each compiler invocation. The host's existing shared daemon joins the
 authenticated caller's mount and PID namespaces. Its native CAS, compiler
 identity, worker scheduling and result delivery are unchanged.
 
-Use one image per architecture, compiler/runtime version and selected
-toolchain inventory. Build it on one trusted host and distribute the exact
-image ID; independently building a floating distro tag or changing installed
-Rustup components is not equivalent. The compiler key still binds the
-actual runtime libraries, toolchain closure and input bytes, not a claimed
-image label.
+Use one system image per architecture and stable non-Rust toolchain
+generation. Rust releases and components are acquired separately through
+the shared CAS, with a lease covering native planning and execution. There is
+no embedded Rustup installation or per-Rust-release OCI image.
 
 ## Build and distribute
 
-The builder acquires the exact selected Rustup toolchain and required
-Clippy/rustfmt components when absent, preserving the existing selected
-targets and installed components. It does not interrogate rustc to select
-its sysroot. The checked-in bootstrap digest is the tested amd64 image;
-a different host architecture needs its own pinned bootstrap generation.
 The base starts with a pinned Debian 13 bootstrap, then installs the
 selected stable upstream toolchains using the signed December 2026
 archive snapshots in `stable.sources` and `stable.preferences`.
@@ -38,11 +31,7 @@ profiles use those same snapshots and cannot change any installed base
 package; they can only add dependencies.
 
 ```sh
-channel=$(scripts/repository-rust-toolchain)
-contrib/codeandsolder/runtime/build-image \
-    local/sccache-runtime-base:20261127 \
-    "$channel-x86_64-unknown-linux-gnu" \
-    "local/sccache-runtime:$channel"
+contrib/codeandsolder/runtime/build-image local/sccache-runtime:stable
 ```
 
 To provision explicitly qualified compiler-free C probe contexts, build the
@@ -66,15 +55,13 @@ the existing native compiler cache.
 Copy the exact image to other hosts using an authenticated registry or
 `docker image save --platform linux/amd64` and `docker image load`.
 Compare the resulting full platform image ID before using it. Do not use
-floating tags to launch builds. The base layers are shared by future
-toolchain-specific images in the existing image store.
+floating tags to launch builds. Every project uses the same system image.
 
 On each host (administrator):
 
 ```sh
 install -m 0755 contrib/codeandsolder/runtime/run /usr/local/bin/sccache-runtime
-channel=$(scripts/repository-rust-toolchain)
-docker image inspect --format '{{.Id}}' "local/sccache-runtime:$channel" \
+docker image inspect --format '{{.Id}}' local/sccache-runtime:stable \
     > /etc/sccache/runtime-image
 chmod 0644 /etc/sccache/runtime-image
 ```
@@ -192,7 +179,7 @@ The leased-intermediate runtime supports nested worker namespaces. Run the
 actual integration test normally through the managed Rust frontend:
 
 ```sh
-cargo test --locked -p sccache --no-default-features --features dist-tests \
+cargo test --locked -p sccache --no-default-features --features dist-tests,btls-source-build \
     --test native_dist -- native_action_result_contracts --ignored --exact
 ```
 

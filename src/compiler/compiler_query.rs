@@ -24,21 +24,7 @@ pub(super) enum Reuse {
     /// A synthetic information query of an installed immutable tool.
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     InstalledInformation,
-    #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    VerifiedTokenlessSyntax,
     CaptureOnly,
-}
-
-#[cfg(all(feature = "dist-client", target_os = "linux"))]
-impl Reuse {
-    const fn interval(self) -> Option<crate::server::activity::IntervalKind> {
-        match self {
-            Self::VerifiedTokenlessSyntax => {
-                Some(crate::server::activity::IntervalKind::CTokenlessPreprocessor)
-            }
-            _ => None,
-        }
-    }
 }
 
 // The argument owner travels with the actual invocation, not the async
@@ -160,6 +146,10 @@ pub(super) fn run_sync(
                 }
                 _ => reuse,
             };
+            let closed_loader = !environment.iter().any(|(name, value)| {
+                !value.is_empty()
+                    && (name.as_encoded_bytes().starts_with(b"LD_") || name == "GLIBC_TUNABLES")
+            });
             let invocation = super::probe_memo::Invocation::from_environment(
                 executable,
                 cwd,
@@ -167,10 +157,24 @@ pub(super) fn run_sync(
                 arguments,
                 stdin.map(super::probe_memo::ProbeInput::Stdin),
             )
-            .capture_only(reuse == Reuse::CaptureOnly)
-            .interval(reuse.interval());
+            .capture_only(reuse == Reuse::CaptureOnly);
             return match reuse {
-                Reuse::Immutable(identity) => memo.run_immutable(&invocation, identity),
+                Reuse::Immutable(identity) => {
+                    // A legacy or loader-overridden query keeps the original
+                    // filesystem scope. Admitted release/base pairs share
+                    // their synthetic facts across build containers.
+                    if closed_loader
+                        && let Some(managed) = memo.managed_fact_identity(executable)?
+                    {
+                        let key = crate::build_runtime::ContentId(
+                            sccache_binary_codec::encoding()
+                                .digest(b"managed-synthetic-query-v1", &(identity, managed))?,
+                        );
+                        memo.host_facts().run_immutable(&invocation, key)
+                    } else {
+                        memo.run_immutable(&invocation, identity)
+                    }
+                }
                 _ => memo.run_sync(&invocation),
             };
         }
@@ -181,9 +185,6 @@ pub(super) fn run_sync(
         .env_clear()
         .envs(environment)
         .args(arguments);
-    let _interval = reuse
-        .interval()
-        .map(crate::server::activity::TraceInterval::new);
     capture_bounded(command, cwd, stdin.as_deref())
 }
 

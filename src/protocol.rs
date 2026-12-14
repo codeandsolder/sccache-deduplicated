@@ -100,7 +100,7 @@ pub enum Response {
 /// Maximum application payload in a transfer frame. The framing envelope
 /// stays well below the default 8 MiB IPC frame limit.
 pub const TRANSFER_CHUNK_BYTES: usize = 1024 * 1024;
-pub const NAMESPACE_PROTOCOL_VERSION: u32 = 50;
+pub const NAMESPACE_PROTOCOL_VERSION: u32 = 52;
 /// Bound authorization work and metadata per local IPC frame.
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 pub const MAX_INTERMEDIATE_AUTHORIZATION_BLOBS: usize = 256;
@@ -571,12 +571,17 @@ mod tests {
 
     #[test]
     fn planned_compiler_request_survives_ipc_without_a_manifest() -> anyhow::Result<()> {
-        use crate::build_runtime::{BuildPath, CompilerPlanRequest};
+        use crate::build_runtime::{BuildPath, CargoMetadataInputs, CompilerPlanRequest};
         use std::collections::BTreeSet;
         let path = |bytes: &[u8]| BuildPath::new(bytes.to_vec());
         let plan = CompilerPlanRequest {
             source: path(b"/source")?,
             registry: None,
+            cargo_metadata: Some(CargoMetadataInputs {
+                cargo_home: path(b"/cargo")?,
+                files: BTreeSet::from([path(b"/source/Cargo.toml")?]),
+                directories: BTreeSet::from([path(b"/cargo/registry")?]),
+            }),
             artifacts: BTreeSet::from([path(b"/target/dependency.rmeta")?]),
             artifact_directories: BTreeSet::from([path(b"/target")?]),
             generated: Some(path(b"/generated")?),

@@ -345,7 +345,8 @@ impl RustEnvironmentPath {
             Some("RUSTC") => Self::Rustc,
             Some("RUSTDOC") => Self::Rustdoc,
             Some(
-                "CARGO_HOME"
+                "CARGO"
+                | "CARGO_HOME"
                 | "CARGO_INSTALL_ROOT"
                 | "CARGO_MANIFEST_DIR"
                 | "CARGO_MANIFEST_PATH"
@@ -730,15 +731,6 @@ impl CanonicalRustPaths {
                 self.roots.preserve_literal(coordinate);
             }
         }
-    }
-
-    #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    pub(super) fn relocates_inputs(&self) -> bool {
-        self.roots.iter().any(|root| {
-            root.aliases
-                .iter()
-                .any(|alias| self.to_canonical(alias) != *alias)
-        })
     }
 
     /// Keep exact topology without discarding unrelated relocation roots.
@@ -1223,8 +1215,7 @@ impl CanonicalRustPaths {
         for root in self.roots.iter() {
             for alias in &root.aliases {
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
-                transformer
-                    .add_replannable_root_mapping(alias.clone(), &root.canonical.to_string_lossy());
+                transformer.add_root_mapping(alias.clone(), &root.canonical.to_string_lossy());
                 #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
                 transformer.add_root_mapping(alias.clone(), &root.canonical.to_string_lossy());
             }
@@ -1281,7 +1272,7 @@ mod tests {
             ("TEMPDIR", Kind::Temporary),
             ("HOME", Kind::Home),
             ("CLIPPY_CONF_DIR", Kind::ClippyConfig),
-            ("CARGO", Kind::Other),
+            ("CARGO", Kind::Ordinary),
             ("CARGO_BUILD_BUILD_DIR", Kind::CargoBuildDir),
             ("RUSTC", Kind::Rustc),
             ("RUSTDOC", Kind::Rustdoc),

@@ -23,6 +23,33 @@ pub(super) fn coff_ignores_environment(words: &[OsString]) -> Result<bool> {
     coff::ignores_environment(words)
 }
 
+/// Enumerate explicitly selected output paths before a compiler can invoke
+/// the linker. The live linker still decides which files are actually emitted.
+pub(super) fn explicit_output_paths(
+    words: Vec<OsString>,
+    coff: bool,
+    reproduce: Option<&Path>,
+) -> Result<BTreeSet<PathBuf>> {
+    if coff {
+        return coff::explicit_output_paths(words, reproduce);
+    }
+    // This is a fragment of the eventual linker argv. The driver's own
+    // arguments may supply additional state changes and the primary output.
+    let (plan, _) = CommandInputs::parse_words(
+        words,
+        InformationOptions::Unknown,
+        None,
+        ArgumentPhase::RawResponse,
+    )?;
+    Ok(plan
+        .side_outputs
+        .into_iter()
+        .chain(plan.report_outputs)
+        .chain(plan.primary_output)
+        .chain(plan.reproduce.or_else(|| reproduce.map(Path::to_owned)))
+        .collect())
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 enum LibraryMode {
     #[default]

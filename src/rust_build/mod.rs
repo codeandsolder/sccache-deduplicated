@@ -1,6 +1,7 @@
 //! The native Rust build frontend is linked into sccache itself. It resolves
 //! the workspace, holds one artifact lease and submits actual rustc requests.
 //! No external Cargo process, Cargo job queue or Cargo fingerprint database.
+mod clippy_metadata;
 mod destination;
 mod fix;
 mod managed_toolchain;
@@ -873,7 +874,7 @@ impl BuildRequest<'_> {
         }
         args.validate_targets(&graph)?;
         let plan_options = args.plan_options()?;
-        let selected_plan = Planner::select(
+        let mut selected_plan = Planner::select(
             &graph,
             workspace,
             settings,
@@ -885,6 +886,14 @@ impl BuildRequest<'_> {
         if runtime_request(purpose, &graph, &selected_plan, settings, &workspace.root)? {
             handoff.publish(&graph, &sources, &options, &toolchain.version, inputs)?;
             return Ok(0);
+        }
+        if args.mode == Mode::Clippy {
+            selected_plan.set_cargo_metadata(clippy_metadata::prepare(
+                workspace,
+                settings,
+                toolchain,
+                args.offline,
+            )?);
         }
         // Lowering writes compiler inputs and outputs into the retained
         // namespace. A planning-only request has already returned above.
@@ -1142,8 +1151,23 @@ pub fn run_if_requested() -> Option<Result<i32>> {
     }
     let mut args: Vec<_> = std::env::args_os().collect();
     let first = args.get(1)?.to_str()?;
+    let channel = first.strip_prefix('+');
+    let index = if channel.is_some() { 2 } else { 1 };
+    if let Some(tool @ ("rustc" | "clippy-driver")) = args.get(index).and_then(|arg| arg.to_str()) {
+        return Some(managed_toolchain::run_tool(
+            channel,
+            tool,
+            &args[index + 1..],
+        ));
+    }
     let purpose = match first {
         "--native-toolchain-run" => return Some(managed_toolchain::run_runtime(&args[2..])),
+        "--native-repository-roots" => {
+            return Some(
+                crate::runtime_requirements::write_runtime_roots(&args[2..], io::stdout().lock())
+                    .map(|()| 0),
+            );
+        }
         "--native-project-directory" => Purpose::ProjectDirectory,
         "--native-runtime-packages" => Purpose::RuntimePackages,
         "--native-rust" => Purpose::Execute,

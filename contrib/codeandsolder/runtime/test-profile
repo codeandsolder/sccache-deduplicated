@@ -30,10 +30,10 @@ case "$4" in
     '{{.Id}}') printf '%s\n' "$5" ;;
     *'json .Id'*'profile-request'*)
         if [[ -f $TEST_ROOT/inspect-override ]]; then cat "$TEST_ROOT/inspect-override"; exit; fi
-        printf '"%s"\n"1"\n"%s"\n"%s"\n' "$5" "$TEST_KEY" "$TEST_BASE" ;;
+        printf '"%s"\n"2"\n"%s"\n"%s"\n' "$5" "$TEST_KEY" "$TEST_BASE" ;;
     *'profile-request'*) printf '%s\n' "$TEST_KEY" ;;
     *'profile-base'*) printf '%s\n' "$TEST_BASE" ;;
-    *'version'*) printf '1\n' ;;
+    *'version'*) printf '2\n' ;;
     *'RootFS.Layers'*)
         if [[ $5 == "$TEST_WRONG" ]]; then printf 'wrong\nextra\n'; exit; fi
         printf 'base-layer\n'
@@ -49,21 +49,31 @@ reject() {
     "$@" > "$root/rejection" 2>&1 || status=$?
     [[ $status == "$expected" ]] || { cat "$root/rejection" >&2; printf 'Expected %s, got %s\n' "$expected" "$status" >&2; exit 1; }
 }
+# Dispatch both roots with exact argument boundaries in the existing helper.
+cat > "$root/bin/native-root-resolver" <<'MOCK'
+#!/usr/bin/env bash
+[[ $1 == --native-repository-roots && $# == 3 ]] || exit 99
+printf '%s\0' "$2" "$3"
+MOCK
+chmod +x "$root/bin/native-root-resolver"
+"$profile" roots "$root/bin/native-root-resolver" "$root/working dir" "$root/project dir" > "$root/roots"
+mapfile -d '' -t roots < "$root/roots"
+[[ ${#roots[@]} == 2 && ${roots[0]} == "$root/working dir" && ${roots[1]} == "$root/project dir" ]]
 # A single inspection binds all fields to the selected immutable image.
 : > "$root/inspect-calls"
 [[ $("$profile" verify "$image" "$root/empty") == "$image|$key" ]]
 [[ $(wc -l < "$root/inspect-calls") == 1 ]]
-printf '"%s"\n"1"\nnull\nnull\n' "$base" > "$root/inspect-override"
+printf '"%s"\n"2"\nnull\nnull\n' "$base" > "$root/inspect-override"
 [[ $("$profile" verify "$base" "$root/empty") == "$base|" ]]
 reject_metadata() {
     printf '%s\n' "$@" > "$root/inspect-override"
     reject 65 "$profile" verify "$image" "$root/empty"
 }
-reject_metadata "\"$other\"" '"1"' null null
-reject_metadata "\"$image\"" '"2"' null null
-reject_metadata "\"$image\"" '"1"' '"bad\nlabel"' null
-reject_metadata "\"$image\"" '"1"' null '"bad"'
-reject_metadata "\"$image\"" '"1"' null null extra
+reject_metadata "\"$other\"" '"2"' null null
+reject_metadata "\"$image\"" '"1"' null null
+reject_metadata "\"$image\"" '"2"' '"bad\nlabel"' null
+reject_metadata "\"$image\"" '"2"' null '"bad"'
+reject_metadata "\"$image\"" '"2"' null null extra
 rm "$root/inspect-override"
 [[ $("$profile" select "$base" "$root/absent" "$catalog") == "$base" ]]
 [[ $("$profile" select "$base" "$root/empty" "$catalog") == "$base" ]]

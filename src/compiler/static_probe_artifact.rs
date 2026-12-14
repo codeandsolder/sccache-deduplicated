@@ -174,14 +174,14 @@ impl Namespace for InvocationNamespace<'_> {
         if !missing(Path::new(&pch)) {
             return Lookup::Unknown;
         }
-        let Ok(expected) = self.0.layout().and_then(|l| l.resolved_file(path)) else {
+        let Ok(expected) = self.0.layout().and_then(|l| l.file_location(path)) else {
             return Lookup::Unknown;
         };
         match (expected, read_regular(path, HEADER_LIMIT)) {
             (None, None) if missing(path) => Lookup::Missing,
             (expected, Some(snapshot)) => {
                 if let Some((canonical, blob)) = expected
-                    && (canonical != snapshot.canonical
+                    && (canonical.as_path() != snapshot.canonical
                         || blob.size != snapshot.text.len() as u64
                         || blob.id != ContentId::of(snapshot.text.as_bytes()))
                 {

@@ -291,6 +291,7 @@ pub struct CompilerResultIdentity {
 /// #         late_link: None,
 /// #         runtime_dependencies: sccache_build::wire::RuntimeDependencies::Static,
 /// #         rust_argument_offset: None,
+/// #         incremental_toolchain: None,
 /// #         early_outputs: std::collections::BTreeSet::new(),
 /// #         compiler_result: None,
 /// #         working_inputs: BTreeSet::new(), working_producer: None, scratch: BTreeSet::new(),
@@ -333,6 +334,8 @@ pub struct ExecutionSpec {
     pub runtime_dependencies: crate::wire::RuntimeDependencies,
     /// Offset of the logical Rust argv in the command (including wrapped compilers).
     pub rust_argument_offset: Option<usize>,
+    /// Selected compiler implementation for compatible incremental state.
+    pub incremental_toolchain: Option<ContentId>,
     /// Required immutable file outputs eligible for verified early delivery.
     pub early_outputs: BTreeSet<String>,
     pub compiler_result: Option<CompilerResultIdentity>,
@@ -364,7 +367,6 @@ impl ExecutionSpec {
         crate::wire::DependencyLimits::new(
             self.late_link.as_ref(),
             self.runtime_dependencies,
-            self.rust_incremental_enabled(),
             self.early_outputs.len(),
         )
     }
@@ -535,12 +537,6 @@ impl ExecutionSpec {
                 "scratch directory conflicts with reserved or mounted path"
             );
         }
-        ensure!(
-            self.scratch.is_empty()
-                || self.compiler_result.is_none()
-                || self.runtime_dependencies != crate::wire::RuntimeDependencies::Static,
-            "private scratch requires exact or runtime-verified action identity"
-        );
         Ok(())
     }
 
@@ -622,9 +618,8 @@ impl ExecutionSpec {
     pub fn with_link_outputs(&self, outputs: &crate::wire::LinkOutputs) -> Result<Self> {
         crate::wire::validate_link_outputs(outputs)?;
         ensure!(
-            outputs.is_empty()
-                || (self.late_link.is_some() && self.runtime_dependencies.observes()),
-            "dynamic linker outputs require observed execution"
+            outputs.is_empty() || self.late_link.is_some(),
+            "dynamic linker outputs require a linker continuation"
         );
         let mut spec = self.clone();
         for (name, output) in outputs {
@@ -708,43 +703,14 @@ impl ExecutionSpec {
     fn result_fingerprint(
         &self,
         components: &BTreeMap<String, ContentId>,
-        incremental_mode: Option<ContentId>,
         output_identity: BTreeMap<String, ContentId>,
     ) -> Option<ActionFingerprint> {
         self.compiler_result.map(|identity| {
             let mut result_components =
                 BTreeMap::from([("compiler/semantic".into(), identity.semantic)]);
-            if let Some(mode) = incremental_mode {
-                result_components.insert("compiler/incremental-mode".into(), mode);
-            }
-            result_components.insert(
-                "execution/logical-filesystem".into(),
-                components["execution/logical-filesystem"],
-            );
-            if self.runtime_dependencies != crate::wire::RuntimeDependencies::Static {
-                // Runtime observations are scoped to this execution platform
-                // and all independently mounted immutable namespaces.
-                result_components.insert("platform".into(), self.platform);
-                result_components.insert(
-                    "execution/runtime-receipt".into(),
-                    components["execution/runtime-receipt"],
-                );
-            }
-            result_components.extend(
-                components
-                    .iter()
-                    .filter(|(name, _)| name.starts_with("mount/"))
-                    .map(|(name, digest)| (name.clone(), *digest)),
-            );
-            if let Some(layout) = components.get("command/address-space") {
-                result_components.insert("command/address-space".into(), *layout);
-            }
-            if let Some(argv0) = components.get("command/argv0") {
-                result_components.insert("command/argv0".into(), *argv0);
-            }
-            if let Some(scratch) = components.get("output/private-scratch") {
-                result_components.insert("output/private-scratch".into(), *scratch);
-            }
+            // Stdin and the explicitly unkeyed clock policy remain part of
+            // the action's public contract. Actual delivery and placement
+            // coordinates are not another set of compiler inputs.
             if let Some(stdin) = components.get("command/stdin") {
                 result_components.insert("command/stdin".into(), *stdin);
             }
@@ -755,16 +721,6 @@ impl ExecutionSpec {
                     .map(|(name, digest)| (name.clone(), *digest)),
             );
             result_components.extend(output_identity);
-            // A generated tree is not an independent relocatable file:
-            // rustc's rlink contains logical paths to its generated objects.
-            for (name, output) in &self.outputs {
-                if output.kind == OutputKind::GeneratedTree {
-                    result_components.insert(
-                        format!("output/path/{name}"),
-                        ContentId::of(output.path.as_bytes()),
-                    );
-                }
-            }
             ActionFingerprint {
                 schema: crate::result_identity::COMPILER_SCHEMA.into(),
                 components: result_components,
@@ -831,8 +787,7 @@ impl ExecutionSpec {
         }
         let output_identity = self.generated_output_identity();
         components.extend(output_identity.iter().map(|(name, id)| (name.clone(), *id)));
-        let result_fingerprint =
-            self.result_fingerprint(&components, incremental_mode, output_identity);
+        let result_fingerprint = self.result_fingerprint(&components, output_identity);
         Ok(ActionRequest {
             late_link: self.late_link.clone(),
             runtime_dependencies: self.runtime_dependencies,
@@ -869,6 +824,7 @@ mod tests {
             late_link: None,
             runtime_dependencies: crate::wire::RuntimeDependencies::Static,
             rust_argument_offset: None,
+            incremental_toolchain: Some(ContentId::of(b"test-toolchain")),
             early_outputs: std::collections::BTreeSet::new(),
             compiler_result: None,
             working_inputs: std::collections::BTreeSet::new(),
@@ -1024,8 +980,6 @@ mod tests {
             relay_arguments: vec![b"relay".to_vec()],
             max_requests: 4,
         });
-        initial.runtime_dependencies =
-            crate::wire::RuntimeDependencies::Observe { max_attempts: 4 };
         let path = BuildPath::new(b"/reports/program.map".to_vec())?;
         let name = crate::wire::link_output_name(&path);
         let mut companions = BTreeMap::from([(
@@ -1174,7 +1128,7 @@ mod tests {
             .rust_incremental_family()?
             .context("missing family")?;
         let first = action.action_request()?.action_fingerprint()?;
-        assert_ne!(cold, first);
+        assert_eq!(cold, first);
         action.command.arguments[2] = b"dependency=/deps/b.rlib".to_vec();
         action.root.id = TreeId([9; 32]);
         action.compiler_result = Some(CompilerResultIdentity {
@@ -1188,71 +1142,40 @@ mod tests {
         let before_toolchain_update = action.rust_incremental_identity()?;
         action.root.recipe.layers[0].tree = TreeId([8; 32]);
         assert_eq!(action.rust_incremental_family()?, Some(family));
+        assert_eq!(action.rust_incremental_identity()?, before_toolchain_update);
+        action.incremental_toolchain = Some(ContentId::of(b"new compiler"));
         assert_ne!(action.rust_incremental_identity()?, before_toolchain_update);
         Ok(())
     }
 
     #[test]
-    fn incremental_sessions_require_the_same_dependency_contract() -> Result<()> {
-        use crate::wire::RuntimeDependencies;
+    fn incremental_sessions_require_declared_inputs() -> Result<()> {
         let mut action = spec()?;
         action.command.executable = BuildPath::new(b"/bin/rustc".to_vec())?;
         action
             .command
             .arguments
             .insert(0, crate::RUST_INCREMENTAL_ARGUMENT.as_bytes().to_vec());
-        let ordinary = action
-            .rust_incremental_identity()?
-            .context("static session")?;
-        action.runtime_dependencies = RuntimeDependencies::Observe { max_attempts: 2 };
-        let observed = action
-            .rust_incremental_identity()?
-            .context("observed session")?;
-        assert_eq!(ordinary.family(), observed.family());
-        assert_ne!(ordinary, observed);
-        action.resolve_dependencies(Some(ContentId::of(b"verified closure")))?;
-        assert_eq!(action.rust_incremental_identity()?, Some(observed));
+        assert!(action.rust_incremental_identity()?.is_some());
+        action.runtime_dependencies = crate::wire::RuntimeDependencies::Observe { max_attempts: 2 };
+        assert!(action.rust_incremental_identity().is_err());
         Ok(())
     }
 
     #[test]
-    fn incremental_family_accepts_native_clippy_driver() -> Result<()> {
+    fn stock_clippy_has_a_separate_incremental_family_from_rustc() -> Result<()> {
         let mut action = spec()?;
+        action.command.executable = BuildPath::new(b"/rust/bin/rustc".to_vec())?;
         action
             .command
             .arguments
             .insert(0, crate::RUST_INCREMENTAL_ARGUMENT.as_bytes().to_vec());
+        let rustc = action.rust_incremental_identity()?.context("Rust family")?;
         action.command.executable = BuildPath::new(b"/rust/bin/clippy-driver".to_vec())?;
-        let stock = action
+        let clippy = action
             .rust_incremental_identity()?
-            .context("stock Clippy family")?;
-        action.command.executable = BuildPath::new(b"/rust/bin/sccache-clippy-driver".to_vec())?;
-        let native = action
-            .rust_incremental_identity()?
-            .context("native Clippy family")?;
-        assert_ne!(stock.family, native.family);
-        action.command.arguments.extend([
-            b"--sccache-clippy-metadata".to_vec(),
-            b"/build/clippy-inputs/first.json".to_vec(),
-        ]);
-        let previous = action
-            .rust_incremental_identity()?
-            .context("native Clippy input")?;
-        let previous_action = action.action_request()?.action_fingerprint()?;
-        *action
-            .command
-            .arguments
-            .last_mut()
-            .context("missing Clippy input")? = b"/build/clippy-inputs/second.json".to_vec();
-        let successor = action
-            .rust_incremental_identity()?
-            .context("updated Clippy input")?;
-        assert_eq!(previous.family, successor.family);
-        assert_ne!(previous.disambiguator, successor.disambiguator);
-        assert_ne!(
-            previous_action,
-            action.action_request()?.action_fingerprint()?
-        );
+            .context("Clippy family")?;
+        assert_ne!(rustc.family, clippy.family);
         Ok(())
     }
 
@@ -1325,8 +1248,11 @@ mod tests {
                 b.action_request()?.action_fingerprint()?
             );
         }
-        let other = version("1.0.0", "/build/sibling", "stable")?;
-        assert_ne!(
+        let mut other = version("1.0.0", "/build/sibling", "stable")?;
+        other.platform = ContentId::of(b"other worker");
+        other.command.umask = 0o077;
+        other.command.executable = BuildPath::new(b"/another/rustc".to_vec())?;
+        assert_eq!(
             local.rust_incremental_family()?,
             other.rust_incremental_family()?
         );
@@ -1640,7 +1566,7 @@ mod tests {
     }
 
     #[test]
-    fn address_space_policy_separates_exact_and_compiler_result_keys() -> Result<()> {
+    fn address_space_policy_is_an_execution_coordinate() -> Result<()> {
         for semantic in [
             None,
             Some(CompilerResultIdentity {
@@ -1652,7 +1578,11 @@ mod tests {
             let mut fixed = inherited.clone();
             fixed.command.address_space = AddressSpaceLayout::NonRandomized;
             let request = |spec: &ExecutionSpec| spec.action_request()?.action_fingerprint()?.key();
-            assert_ne!(request(&inherited)?, request(&fixed)?);
+            if semantic.is_some() {
+                assert_eq!(request(&inherited)?, request(&fixed)?);
+            } else {
+                assert_ne!(request(&inherited)?, request(&fixed)?);
+            }
             assert_ne!(
                 inherited.command.input_components()?,
                 fixed.command.input_components()?
@@ -1840,6 +1770,14 @@ mod tests {
             .get_mut("object")
             .context("test output")?
             .path = BuildPath::new(b"/different/output".to_vec())?;
+        changed.mounts.insert(
+            BuildPath::new(b"/unrelated-sdk".to_vec())?,
+            TreeId([17; 32]),
+        );
+        changed
+            .scratch
+            .insert(BuildPath::new(b"/private/scratch".to_vec())?);
+        changed.command.argv0 = Some(b"alternate delivery alias".to_vec());
         let changed_request = changed.action_request()?;
         assert_ne!(request, changed_request);
         assert_eq!(key, changed_request.action_fingerprint()?.key()?);
@@ -1850,13 +1788,10 @@ mod tests {
                 .keys()
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
-            vec![
-                "compiler/semantic",
-                "execution/logical-filesystem",
-                "native/output-contract"
-            ]
+            vec!["compiler/semantic", "native/output-contract"]
         );
-        // A generated tree may embed its logical output directory.
+        // A semantic producer uses canonical generated artifact coordinates;
+        // the caller's delivery directory is independent.
         let mut generated = original.clone();
         generated
             .outputs
@@ -1869,7 +1804,7 @@ mod tests {
             .get_mut("object")
             .context("test output")?
             .path = BuildPath::new(b"/different/generated".to_vec())?;
-        assert_ne!(
+        assert_eq!(
             generated_key,
             generated.action_request()?.action_fingerprint()?.key()?
         );

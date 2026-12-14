@@ -33,9 +33,8 @@ pub use manifest::{
     Workspace,
 };
 pub use metadata::{
-    CLIPPY_METADATA_ARGUMENT, CLIPPY_METADATA_CAPABILITY, CLIPPY_METADATA_VERSION, ClippyPackage,
-    DependencyMetadata, EdgeMetadata, NativeClippyInput, PackageMetadata, ResolvedMetadata,
-    TargetMetadata, UnitMetadata, WorkspaceMetadata, workspace_metadata,
+    DependencyMetadata, EdgeMetadata, PackageMetadata, ResolvedMetadata, TargetMetadata,
+    UnitMetadata, WorkspaceMetadata, workspace_metadata,
 };
 pub use platform::{Platform, TargetSelector};
 pub use resolve::{BuildDomain, Edge, Graph, ResolveOptions, Unit};

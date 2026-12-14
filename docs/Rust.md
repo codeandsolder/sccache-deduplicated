@@ -5,9 +5,9 @@ and C++. There is no local compiler-result or link fallback. The client
 performs compiler queries and dependency-information discovery; the actual
 artifact-producing compiler invocation runs on a worker.
 
-The native path supports Rust library and metadata outputs and, with unstable compiler
-options enabled (nightly or caller-authorized bootstrap), split linking for executables, tests, procedural macros,
-static libraries and dynamic libraries. The native worker supports an advisory
+The native path supports Rust library and metadata outputs, executables, tests,
+procedural macros, static libraries and dynamic libraries. Production compilation
+and linking use one rustc invocation on both stable and nightly toolchains. The native worker supports an advisory
 rustc incremental session, independent of exact output caching. The native
 planner enables it for mutable development/test/check/Clippy packages and
 honors profile/configuration overrides; immutable package sources and
@@ -40,7 +40,7 @@ distinguish different compiler implementations and dependencies.
 For qualified modern rustc library/metadata invocations without opaque compiler
 code or native linking, caller job limits are validated during dependency
 discovery but worker execution uses its own default scheduling. Both the
-semantic key and runtime receipt therefore describe the same invocation.
+semantic key and declared execution therefore describe the same invocation.
 Codegen partitioning and opaque or linker scheduling options remain inputs.
 
 Ordinary Rust library codegen uses a private, fixed worker output directory.
@@ -56,15 +56,19 @@ and path-sensitive coverage retain their execution layout.
 - Additional files consumed by a build can be declared in
   `[package.metadata.sccache]` using `inputs = ["path/to/file"]` (relative to
   the package manifest). Undeclared ambient filesystem contents are not
-  supplied to the compiler.
+  supplied to the compiler. Untracked environment inputs of direct compiler
+  extensions can likewise be declared with `environment = ["VARIABLE"]` in
+  that metadata. Ordinary `env!` and `option_env!` observations need no
+  declaration. Ambient orchestration variables are not implicit macro inputs.
 - Environment observations reported by rustc distinguish absent, empty and
   populated values. The managed canonical layout intentionally realizes
   Cargo build paths in the worker's stable filesystem namespace; the key
   describes those realized values, including the managed Clippy policy
   directory. The pinned Clippy driver tracks its configuration for Cargo's
   rebuild decisions independently of explicit source environment observations.
-  A frontend-only probe separates these roles for non-opaque compilations:
-  Cargo receives the original dep-info, while result identity uses effective
+  One frontend-only dependency probe separates these roles for non-opaque
+  compilations; driver bookkeeping is reconstructed for Cargo while result
+  identity uses effective
   lint arguments, driver mode and selected policy files. Disabled lint passes
   do not consume policy or workspace metadata. Explicit `clippy-driver --rustc`
   passthrough does not consume driver-only arguments or synthetic environment
@@ -100,17 +104,13 @@ and path-sensitive coverage retain their execution layout.
   observes dynamic loader inputs; their contents and paths remain inputs
   without forcing an unrelated Cargo intermediate lease into the result
   identity. Unmapped Unix inputs retain their symlink topology.
-- Managed Clippy consumes the native planner's explicit, location-independent
-  lint facts. Workspace publication metadata, feature names, wildcard
-  dependencies and duplicate versions are projected from the selected graph;
-  the worker does not need workspace source trees for metadata linting.
-  The native companion consumes the input directly. Raw stock Clippy remains
-  an independent compiler for non-workspace linting; it cannot resolve Cargo
-  metadata in the managed compiler namespace. Use the native Rust frontend
-  for workspace lints. Compiler packaging does not include Cargo, even for
-  opaque procedural-macro actions. Explicit Rust source observations of
-  `CARGO` remain literal environment data, not a request to ship or execute
-  a build orchestrator.
+- Managed Clippy uses the stock driver and Cargo from the selected Rust
+  distribution. The frontend prepares the workspace-level Cargo metadata
+  inputs before dispatching lint actions. Only these actions receive Cargo,
+  the necessary workspace/cache inputs, and a private writable Cargo home.
+  Cargo resolves metadata offline on the worker; the native planner still
+  schedules compiler actions. Ordinary Rust compilation does not depend on
+  Cargo, including opaque procedural-macro actions.
 - Dep-info and artifact notifications are delivery metadata constructed at
   the caller for normalized Cargo invocations. A link-aware dependency query
   also supplies the compiler-selected linked output basenames, avoiding a
@@ -252,16 +252,12 @@ When no crate type is passed, rustc's root parser supplies the effective
 crate attributes (including injected attributes), and its target query
 filters unsupported crate types. The linker invocation count is carried
 with the compilation plan rather than reconstructed from argv.
-With caller-authorized unstable options, rustc codegen produces a leased
-and independently reusable generated tree. Its final `-Zlink-only` action
-uses the same live linker continuation as a complete source action on stable
-rustc: the compiler waits at a relay while the origin resolves the actual
-native dependency closure. No separate linker planning action is admitted.
-When an observed continuation changes the immutable root or output contract,
-the worker restarts that action against the newly verified namespace before
-approving its receipt. A split-link restart retains the generated codegen
-lease; it does not rerun code generation. Whole-source execution needs no
-unstable flags or bootstrap override.
+The complete source action uses a live linker continuation when the target
+requires an external linker. The compiler waits at the relay while the origin
+resolves native linker operands; the worker invokes the linker in the same
+execution and captures its named sidecars. It does not restart the compiler to
+qualify the linker closure. Whole-source execution needs no unstable flags or
+bootstrap override.
 
 Internal compiler introspection may use unstable print-only options to
 discover crate types, target properties and output names. Source dependency
@@ -278,24 +274,16 @@ and response-file quoting, not GNU ld path heuristics. Explicit search paths,
 input files, and output operands are classified separately; original linker
 arguments are retained.
 
-Compiler-qualified split-link metadata and archive candidates need not be
-admitted provisionally. Actual linker selection and runtime observations
-establish required caller inputs. Rust archives may use a qualified
-native-link representation only when their current compiler and linker roles
-permit it; opaque and independently used inputs retain exact bytes. The
-receipt records final caller input ownership and archive representation, and
-replay requalifies them against current caller inputs. Both split and whole
-linking deliver the actual verified output contract, including linker
-companions.
+Planned mutable packages declare their source namespace and graph-owned
+artifacts before execution. Immutable registry packages retain their selected
+source tree. Native link candidates and the selected toolchain are inputs to
+the action; generated build output directories are separate graph edges.
 
-A live continuation publishes its approved linker invocation snapshots,
-runtime observations and final admitted input seed as a discovery receipt.
-The final result is keyed by the fully resolved evidence. A warm discovery
-is revalidated against the current origin before the result is reused. An
-ordinary cold split compile has two independently reported actions (codegen
-and link); whole-source linking has one. Completed action reports survive
-namespace replanning, physical replay and later failures. Statistics count
-completed actions, not just compiler invocations.
+A live continuation publishes its approved linker invocation snapshots for
+cache lookup. The final result is keyed by the resolved link inputs. A warm
+link receipt is revalidated against current origin inputs. One cold
+whole-source compilation has one compiler execution, regardless of the
+number of linker operands. Statistics count completed actions.
 
 See [native compilation architecture](Architecture.md) and
 [native cache](NativeCache.md).
@@ -327,7 +315,7 @@ derives two advisory identities:
   revisions and rustc metadata disambiguators do not themselves create
   additional retained families.
 - The compatibility identity includes the toolchain tree, rustc metadata
-  disambiguators and the native Clippy metadata operand. A changed
+  disambiguators. A changed
   content-addressed lint projection replaces the old retention family head
   without restoring its incompatible seed. An incompatible predecessor is
   retired when a successful successor is published.
@@ -377,7 +365,7 @@ runtime receipt is revalidated against current external dependencies using
 that witness. An exact-result miss executes the current unmodified generated
 tree. No private serialization, filename or compiler revision qualification
 is involved. Byte-level intermediate reproducibility is not a cache contract.
-Patched native Clippy integration, dependency-change workloads and workload
+Stock Clippy integration, dependency-change workloads and workload
 speedup require further qualification.
 On a local compatible-head miss, the assigned worker can request a remote
 seed. The scheduler probes live workers for the compatible identity and

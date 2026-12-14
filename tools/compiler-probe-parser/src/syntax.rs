@@ -157,10 +157,9 @@ pub fn parser_input(source: &str) -> Option<Cow<'_, str>> {
             }
         }
     }
-    result.map_or_else(
-        || Some(Cow::Borrowed(source)),
-        |bytes| String::from_utf8(bytes).ok().map(Cow::Owned),
-    )
+    result.map_or(Some(Cow::Borrowed(source)), |bytes| {
+        String::from_utf8(bytes).ok().map(Cow::Owned)
+    })
 }
 
 fn primitive_spelling(layout: TypeLayout, state: &State) -> Option<&'static str> {

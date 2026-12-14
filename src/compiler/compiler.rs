@@ -30,7 +30,7 @@ use crate::compiler::nvcc::Nvcc;
 use crate::compiler::nvcc::NvccHostCompiler;
 use crate::compiler::nvhpc::Nvhpc;
 use crate::compiler::ptxas::Ptxas;
-use crate::compiler::rust::{Rust, RustupProxy, is_clippy_driver};
+use crate::compiler::rust::{Rust, is_clippy_driver};
 use crate::dist;
 #[cfg(test)]
 use crate::mock_command::exit_status;
@@ -611,15 +611,6 @@ pub trait Compilation: Send {
         path_transformer: &mut dist::PathTransformer,
     ) -> Result<crate::compiler::NativeCommand>;
 
-    /// Recover from an actual artifact or execution-coordinate relocation
-    /// failure. A speculative argument substitution supplies the original key
-    /// and may also retry on compiler failure. Diagnostic streams never
-    /// require replay.
-    #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    fn native_exact_replay(&self) -> Option<(Box<dyn Compilation>, Option<ContentId>)> {
-        None
-    }
-
     /// Rebind a location-independent, compiler-produced probe diagnostic
     /// to the current source operand. This is a delivery-only coordinate.
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -643,16 +634,6 @@ pub trait Compilation: Send {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_scratch_directories(&self) -> Vec<PathBuf> {
         Vec::new()
-    }
-
-    /// Artifacts delivered by the origin before worker execution, not
-    /// part of the worker input namespace or output collection.
-    #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    fn native_caller_outputs(&self) -> Vec<PathBuf> {
-        self.outputs()
-            .filter(|output| output.key == "d")
-            .map(|output| output.path)
-            .collect()
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -1268,27 +1249,31 @@ where
     }
 }
 
-/// A compiler whose invoked file is the actual compiler member of its
-/// reported installation is already resolved. Rustup's proxy lives outside
-/// the selected sysroot. Compare filesystem resolution, not path spelling:
-/// toolchain aliases and symlinked installations are common.
-fn direct_rust_toolchain_member(executable: &Path, sysroot: &Path) -> bool {
-    if !executable.is_absolute() || !sysroot.is_absolute() || !is_rustc_like(executable) {
-        return false;
-    }
-    let Some(name) = executable.file_name() else {
+/// Rustup proxies are links to its multi-call executable. Never execute
+/// that executable to discover a compiler; bare names select managed releases.
+fn is_rustup_proxy(executable: &Path) -> bool {
+    let Some(parent) = executable.parent() else {
         return false;
     };
-    sysroot.canonicalize().is_ok_and(|root| {
-        executable.canonicalize().is_ok_and(|actual| {
-            actual.starts_with(&root)
-                && root
-                    .join("bin")
-                    .join(name)
-                    .canonicalize()
-                    .is_ok_and(|installed| installed == actual)
-        })
-    })
+    let proxy = parent.join(format!("rustup{}", std::env::consts::EXE_SUFFIX));
+    if executable
+        .canonicalize()
+        .ok()
+        .zip(proxy.canonicalize().ok())
+        .is_some_and(|(a, b)| a == b)
+    {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        fs::metadata(executable)
+            .ok()
+            .zip(fs::metadata(proxy).ok())
+            .is_some_and(|(a, b)| a.dev() == b.dev() && a.ino() == b.ino())
+    }
+    #[cfg(not(unix))]
+    false
 }
 
 /// Tries to verify that provided executable is really rust compiler
@@ -1305,6 +1290,10 @@ async fn resolve_rust_compiler<T>(
 where
     T: CommandCreatorSync,
 {
+    anyhow::ensure!(
+        !is_rustup_proxy(&rustc_executable),
+        "Rustup proxies are not compiler installations; select a managed Rust release"
+    );
     // A wrapper operand belongs to the actual query; other compilation
     // arguments do not participate in compiler version discovery.
     let mut probe_arguments = Vec::new();
@@ -1343,72 +1332,21 @@ where
     // rustc -vV verification status
     match rustc_vv {
         Ok(rustc_verbose_version) => {
-            // The sysroot is required for compiler construction anyway.
-            // A direct installed member needs no behavioral +stable probe
-            // (which a real compiler interprets as a source filename).
-            let reported = discovery
-                .probe_sysroot(creator.clone(), &rustc_executable, &cwd, env, &pool)
-                .await;
-            let direct = reported
-                .as_ref()
-                .is_ok_and(|root| direct_rust_toolchain_member(&rustc_executable, root));
-            let (proxy, resolved_rustc) = if direct {
-                (None, rustc_executable.clone())
-            } else {
-                resolve_rustup_proxy(creator.clone(), &rustc_executable, &cwd, env).await
-            };
-            let sysroot = if resolved_rustc == rustc_executable {
-                reported?
-            } else {
-                discovery
-                    .probe_sysroot(creator, &resolved_rustc, &cwd, env, &pool)
-                    .await?
-            };
-            debug!(
-                "Using rustc at path: {}",
-                crate::util::debug_display(&resolved_rustc)
-            );
+            let sysroot = discovery
+                .probe_sysroot(creator, &rustc_executable, &cwd, env, &pool)
+                .await?;
             let compiler = Rust::new(
-                resolved_rustc,
+                rustc_executable,
                 sysroot,
                 &rustc_verbose_version,
                 discovery,
                 pool,
             )
             .await?;
-            Ok((Box::new(compiler), proxy))
+            Ok((Box::new(compiler), None))
         }
         Err(e) => Err(e).context("Failed to launch subprocess for compiler determination"),
     }
-}
-
-async fn resolve_rustup_proxy<T: CommandCreatorSync>(
-    creator: T,
-    executable: &Path,
-    cwd: &Path,
-    env: &[(OsString, OsString)],
-) -> (Option<Box<dyn CompilerProxy<T>>>, PathBuf) {
-    match RustupProxy::find_proxy_executable(executable, "rustup", creator.clone(), cwd, env).await
-    {
-        Ok(Ok(Some(proxy))) => match proxy
-            .resolve_proxied_executable(creator, cwd.to_owned(), env)
-            .await
-        {
-            Ok((resolved, _)) => {
-                trace!(
-                    "Resolved path with rustup proxy {}",
-                    crate::util::debug_display(&resolved)
-                );
-                return (Some(Box::new(proxy)), resolved);
-            }
-            Err(error) => trace!("Could not resolve compiler with rustup proxy: {error}"),
-        },
-        Ok(Ok(None)) => trace!("Did not find rustup"),
-        Ok(Err(error)) | Err(error) => {
-            trace!("Did not find rustup due to {error}, compiling without proxy");
-        }
-    }
-    (None, executable.to_owned())
 }
 
 ArgData! {
@@ -1885,12 +1823,16 @@ compiler_version=__VERSION__
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 fn compiler_from_installation<T: CommandCreatorSync>(
-    executable: PathBuf,
-    root: PathBuf,
-    driver: crate::build_runtime::CompilerDriver,
-    digest: ContentId,
+    managed: crate::server::shared::installations::ManagedCompiler,
 ) -> Result<Box<dyn Compiler<T>>> {
     use crate::build_runtime::{CompilerDriver as D, CudaHost};
+    let crate::server::shared::installations::ManagedCompiler {
+        executable,
+        root,
+        driver,
+        digest,
+        rust,
+    } = managed;
     // All driver roles share the same manifest-backed construction, with no
     // subprocess, wrapper qualification or executable digest read.
     macro_rules! c {
@@ -1899,19 +1841,12 @@ fn compiler_from_installation<T: CommandCreatorSync>(
         };
     }
     let compiler: Box<dyn Compiler<T>> = match driver {
-        D::Rust {
+        D::Rust { verbose_version } => Box::new(Rust::from_installation(
+            executable,
+            root,
             verbose_version,
-            clippy_metadata,
-        } => {
-            if crate::build_runtime::rust_response::is_native_clippy_driver(&executable) {
-                anyhow::ensure!(
-                    clippy_metadata.as_deref()
-                        == Some(sccache_rust_build::CLIPPY_METADATA_CAPABILITY),
-                    "native Clippy has no matching declared metadata ABI"
-                );
-            }
-            Box::new(Rust::from_installation(executable, root, verbose_version)?)
-        }
+            rust.context("missing managed Rust implementation")?,
+        )?),
         D::Gcc { version, cxx } => c!(Gcc {
             gplusplus: cxx,
             version: Some(version),
@@ -2016,15 +1951,7 @@ where
         })
         .await??;
         if let Some(managed) = managed {
-            return Ok((
-                compiler_from_installation(
-                    managed.executable,
-                    managed.root,
-                    managed.driver,
-                    managed.digest,
-                )?,
-                None,
-            ));
+            return Ok((compiler_from_installation(managed)?, None));
         }
     }
     let pool = pool.clone();
@@ -2412,51 +2339,22 @@ mod test {
     }
 
     #[test]
-    fn external_rustup_proxy_still_resolves_the_selected_compiler() -> Result<()> {
+    fn rustup_proxy_is_rejected_without_executing_it() -> Result<()> {
         let f = TestFixture::new();
-        let sysroot = f.tempdir.path().join("toolchain");
-        fs::create_dir_all(sysroot.join("bin"))?;
-        fs::create_dir_all(sysroot.join("lib"))?;
-        let rustc = f.mk_bin("toolchain/bin/rustc.exe")?;
-        let proxy = f.mk_bin("rustc.exe")?;
-        f.mk_bin("rustup")?;
-        let creator = new_creator();
-        let root = sysroot
-            .to_str()
-            .context("sysroot path is not UTF-8")?
-            .to_owned();
-        let resolved = rustc
-            .to_str()
-            .context("compiler path is not UTF-8")?
-            .to_owned();
-        for (args, stdout) in [
-            (
-                vec!["-vV"],
-                "rustc 1.99.0\nhost: x86_64-unknown-linux-gnu\n".to_owned(),
-            ),
-            (vec!["--print=sysroot"], root.clone()),
-            (vec!["+stable"], String::new()),
-            (vec!["--version"], "rustup 1.99.0".to_owned()),
-            (vec!["which", "rustc"], resolved),
-            (vec!["--print=sysroot"], root),
-        ] {
-            next_command_calls(&creator, move |actual| {
-                assert_eq!(actual, args);
-                Ok(MockChild::new(exit_status(0), &stdout, ""))
-            });
-        }
+        let proxy = f.mk_bin(&format!("rustup{}", std::env::consts::EXE_SUFFIX))?;
+        let rustc = f.tempdir.path().join("rustc.exe");
+        fs::hard_link(proxy, &rustc)?;
         let runtime = single_threaded_runtime();
-        let (compiler, proxy) = runtime.block_on(detect_compiler(
-            creator,
-            &proxy,
+        let result = runtime.block_on(detect_compiler(
+            new_creator(),
+            &rustc,
             f.tempdir.path(),
             &[],
             &[],
             runtime.handle(),
             CompilerDiscovery::default(),
-        ))?;
-        assert_eq!(compiler.kind(), CompilerKind::Rust);
-        assert!(proxy.is_some());
+        ));
+        assert!(result.is_err());
         Ok(())
     }
 
@@ -2472,8 +2370,7 @@ mod test {
         assert!(is_rustc_like("/path/to/clippy-driver.exe"));
         assert!(is_rustc_like("/PATH/TO/CLIPPY-DRIVER.EXE"));
         assert!(is_rustc_like("/Path/To/Clippy-Driver.Exe"));
-        assert!(is_rustc_like("/path/to/sccache-clippy-driver"));
-        assert!(is_rustc_like("/PATH/TO/SCCACHE-CLIPPY-DRIVER.EXE"));
+        assert!(!is_rustc_like("/PATH/TO/SCCACHE-CLIPPY-DRIVER.EXE"));
         assert!(!is_rustc_like("rust"));
         assert!(!is_rustc_like("RUST"));
     }
@@ -2508,10 +2405,6 @@ LLVM version: 6.0",
         next_command_calls(creator, move |args| {
             assert_eq!(args, ["--print=sysroot"]);
             Ok(MockChild::new(exit_status(0), &sysroot, ""))
-        });
-        next_command_calls(creator, |args| {
-            assert_eq!(args, ["+stable"]);
-            Ok(MockChild::new(exit_status(1), "", "not a proxy"))
         });
         Ok(())
     }
@@ -2629,7 +2522,7 @@ LLVM version: 6.0",
     }
 
     #[test]
-    fn test_compiler_version_affects_hash() -> Result<()> {
+    fn compiler_content_not_reported_version_identifies_result() -> Result<()> {
         let f = TestFixture::new();
         let clang = f.mk_bin("clang")?;
         let creator = new_creator();
@@ -2640,45 +2533,51 @@ LLVM version: 6.0",
         // Write a dummy input file so the preprocessor cache mode can work
         std::fs::write(f.tempdir.path().join("foo.c"), "whatever")?;
 
-        let results = [11, 12]
-            .iter()
-            .map(|version| -> Result<_> {
-                let output = format!("compiler_id=clang\ncompiler_version=\"{version}.0.0\"");
-                next_command(&creator, Ok(MockChild::new(exit_status(0), output, "")));
-                next_assembler(&creator, "GNU assembler (GNU Binutils) 2.42", "");
-                let c = detect_compiler(
-                    creator.clone(),
-                    &clang,
-                    f.tempdir.path(),
-                    &[],
-                    &[],
+        let results = [
+            (11, "implementation-a"),
+            (12, "implementation-a"),
+            (12, "implementation-b"),
+        ]
+        .iter()
+        .map(|(version, implementation)| -> Result<_> {
+            std::fs::write(&clang, implementation)?;
+            let output = format!("compiler_id=clang\ncompiler_version=\"{version}.0.0\"");
+            next_command(&creator, Ok(MockChild::new(exit_status(0), output, "")));
+            next_assembler(&creator, "GNU assembler (GNU Binutils) 2.42", "");
+            let c = detect_compiler(
+                creator.clone(),
+                &clang,
+                f.tempdir.path(),
+                &[],
+                &[],
+                pool,
+                CompilerDiscovery::default(),
+            )
+            .wait()?
+            .0;
+            next_command(
+                &creator,
+                Ok(MockChild::new(exit_status(0), "preprocessor output", "")),
+            );
+            let mut hasher = match c.parse_arguments(&arguments, ".".as_ref(), &[]) {
+                CompilerArguments::Ok(h) => h,
+                o => bail!("Bad result from parse_arguments: {o:?}"),
+            };
+            hasher
+                .generate_hash_key(GenerateHashKeyContext {
+                    intent: DiscoveryIntent::KeyOnly,
+                    creator: &creator,
+                    cwd: cwd.to_path_buf(),
+                    env_vars: vec![],
                     pool,
-                    CompilerDiscovery::default(),
-                )
-                .wait()?
-                .0;
-                next_command(
-                    &creator,
-                    Ok(MockChild::new(exit_status(0), "preprocessor output", "")),
-                );
-                let mut hasher = match c.parse_arguments(&arguments, ".".as_ref(), &[]) {
-                    CompilerArguments::Ok(h) => h,
-                    o => bail!("Bad result from parse_arguments: {o:?}"),
-                };
-                hasher
-                    .generate_hash_key(GenerateHashKeyContext {
-                        intent: DiscoveryIntent::KeyOnly,
-                        creator: &creator,
-                        cwd: cwd.to_path_buf(),
-                        env_vars: vec![],
-                        pool,
-                        session: CompilationSession::for_test(),
-                    })
-                    .wait()
-            })
-            .collect::<Result<Vec<_>>>()?;
-        assert_eq!(results.len(), 2);
-        assert_ne!(results[0].key, results[1].key);
+                    session: CompilationSession::for_test(),
+                })
+                .wait()
+        })
+        .collect::<Result<Vec<_>>>()?;
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0].key, results[1].key);
+        assert_ne!(results[1].key, results[2].key);
         Ok(())
     }
 
@@ -2989,7 +2888,6 @@ LLVM version: 6.0",
                 "rustc",
                 D::Rust {
                     verbose_version: rust_version.into(),
-                    clippy_metadata: None,
                 },
                 CompilerKind::Rust,
             ),
@@ -3044,24 +2942,20 @@ LLVM version: 6.0",
             Installations::fixture_with_compilers(mount, BTreeSet::new(), descriptors)?,
         ));
         let (transport, broker) = test_transport(ContentId::of(b"compiler-role-table"), probes)?;
-        let environment =
-            crate::server::shared::installations::prepared_installation(&mounted, |descriptor| {
-                transport.installation(descriptor)
-            })?;
-        let tool = TreePath::new(b"bin/gcc".to_vec())?;
-        let crate::build_runtime::TreeEntry::File { blob, .. } =
-            environment.manifest().entries[&tool]
-        else {
-            anyhow::bail!("managed environment lacks compiler");
-        };
-        assert_eq!(blob.id, ContentId::of(b"gcc"));
-        assert!(environment.open_blob(blob.id).is_ok());
-        drop(environment);
         let environment = crate::server::shared::installations::ManagedEnvironment::select(
             &mounted,
             |descriptor| transport.installation(descriptor),
         )?
         .context("missing environment")?;
+        let layout = environment.layout()?;
+        let tool = TreePath::new(b"bin/gcc".to_vec())?;
+        let crate::build_runtime::TreeEntry::File { blob, .. } =
+            layout.residual().manifest().entries[&tool]
+        else {
+            anyhow::bail!("managed environment lacks compiler");
+        };
+        assert_eq!(blob.id, ContentId::of(b"gcc"));
+        assert!(layout.residual().open_blob(blob.id).is_ok());
         let metadata_only = crate::server::shared::installations::ManagedEnvironment::select(
             &mounted,
             |descriptor| {
@@ -3089,6 +2983,7 @@ LLVM version: 6.0",
         assert!(matches!(alias.driver, D::Gcc { cxx: true, .. }));
         assert_eq!(alias.digest, ContentId::of(b"gcc"));
         assert!(environment.file(Path::new("/bin/missing"))?.is_none());
+        drop(layout);
         drop(environment);
         let discovery = CompilerDiscovery {
             native_digests: Some(Arc::default()),

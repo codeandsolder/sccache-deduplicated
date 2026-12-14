@@ -117,7 +117,9 @@ impl RustCompilation {
                     let owned = matches!(
                         name.to_str(),
                         Some(
-                            "CARGO_BUILD_BUILD_DIR"
+                            "CARGO"
+                                | "CARGO_HOME"
+                                | "CARGO_BUILD_BUILD_DIR"
                                 | "CARGO_MANIFEST_DIR"
                                 | "CARGO_MANIFEST_PATH"
                                 | "CARGO_TARGET_DIR"
@@ -147,10 +149,7 @@ impl RustCompilation {
             // The frontend selects a worker-owned temporary namespace. It
             // must not write into a caller source or lease directory.
             environment.retain(|(name, _)| name != "TMPDIR");
-            environment.push((
-                "TMPDIR".into(),
-                crate::compiler::native::runtime_dependencies::TEMP_DIRECTORY.into(),
-            ));
+            environment.push(("TMPDIR".into(), "/tmp".into()));
             return Ok(environment);
         }
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -190,16 +189,6 @@ impl RustCompilation {
         }
         if !whole_link && !self.env_dep_names.contains(OsStr::new("PATH")) {
             self.select_worker_search_path(transformer, &mut environment)?;
-        }
-        #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        if self.result_policy.observes_runtime()
-            && !self.env_dep_names.contains(OsStr::new("TMPDIR"))
-        {
-            for (name, value) in &mut environment {
-                if name == "TMPDIR" && value == "/tmp" {
-                    crate::compiler::native::runtime_dependencies::TEMP_DIRECTORY.clone_into(value);
-                }
-            }
         }
         Ok(environment)
     }

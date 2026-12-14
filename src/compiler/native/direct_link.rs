@@ -4,7 +4,7 @@
 pub(in crate::compiler) use super::link_inputs::auxiliary::requires_driver as requires_auxiliary_driver;
 use super::{
     link_capture::CapturedInvocation,
-    link_inputs::{DirectDriverPlan, DirectDriverReplay, LinkInputs},
+    link_inputs::{DirectDriverPlan, LinkInputs},
 };
 use crate::{
     build_runtime::MappedTree,
@@ -85,7 +85,6 @@ struct LinkCompilation {
     links: bool,
     relative_root: Option<PathBuf>,
     independent_output: bool,
-    coordinate_replay: Option<DirectDriverReplay>,
     stdin: Option<Arc<[u8]>>,
 }
 
@@ -167,7 +166,6 @@ impl LinkCompilation {
                 links,
                 relative_root,
                 independent_output_arguments,
-                coordinate_replay,
                 environment,
                 ..
             },
@@ -200,7 +198,6 @@ impl LinkCompilation {
             links,
             relative_root,
             independent_output,
-            coordinate_replay,
             stdin,
         })
     }
@@ -274,27 +271,6 @@ impl<T: CommandCreatorSync> CompilerHasher<T> for LinkHasher {
 }
 
 impl Compilation for LinkCompilation {
-    fn native_exact_replay(
-        &self,
-    ) -> Option<(
-        Box<dyn Compilation>,
-        Option<crate::build_runtime::ContentId>,
-    )> {
-        let original = self.coordinate_replay.as_ref()?;
-        let mut replay = self.clone();
-        replay.inputs = original.inputs.clone();
-        replay.arguments.clone_from(&original.arguments);
-        replay.environment = original
-            .environment
-            .iter()
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
-        replay.relative_root = None;
-        replay.independent_output = false;
-        replay.coordinate_replay = None;
-        Some((Box::new(replay), None))
-    }
-
     fn native_relocatable_output(&self) -> bool {
         self.independent_output
     }
@@ -320,14 +296,7 @@ impl Compilation for LinkCompilation {
         paths: &mut dist::PathTransformer,
     ) -> Result<crate::compiler::NativeCommand> {
         if let Some(root) = &self.relative_root {
-            if self.coordinate_replay.is_some() {
-                paths.add_replannable_root_mapping(
-                    root.clone(),
-                    super::link_inputs::relocation::LOGICAL_ROOT,
-                );
-            } else {
-                paths.add_root_mapping(root.clone(), super::link_inputs::relocation::LOGICAL_ROOT);
-            }
+            paths.add_root_mapping(root.clone(), super::link_inputs::relocation::LOGICAL_ROOT);
         }
         Ok(crate::compiler::NativeCommand {
             address_space: crate::build_runtime::AddressSpaceLayout::Inherited,
@@ -360,7 +329,7 @@ impl Compilation for LinkCompilation {
                         .into_string()
                         .map_err(|_| anyhow::anyhow!("non-UTF8 environment value"))?;
                     let value = if key == "TMPDIR" && value == "/tmp" {
-                        super::runtime_dependencies::TEMP_DIRECTORY.to_owned()
+                        "/tmp".to_owned()
                     } else {
                         value
                     };

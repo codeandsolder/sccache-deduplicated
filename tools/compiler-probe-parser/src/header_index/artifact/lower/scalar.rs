@@ -406,6 +406,10 @@ impl Lower<'_> {
         Some(Self::binary_value(op, a, b))
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dispatch covers the scalar expression grammar and type checking"
+    )]
     fn scalar_inner(
         &mut self,
         node: Node<'_>,

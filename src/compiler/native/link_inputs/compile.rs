@@ -31,6 +31,7 @@ pub(super) struct CompileGraph {
     pub inputs: BTreeSet<PathBuf>,
     pub tools: BTreeSet<PathBuf>,
     pub directories: BTreeSet<PathBuf>,
+    pub(super) assembler_dirs: Vec<PathBuf>,
     pub source_probe: Option<SourceProbe>,
     pub incomplete: bool,
     pub(super) pending_dependencies: Vec<Vec<OsString>>,
@@ -55,9 +56,27 @@ fn assembler_information_stage(program: &Path, args: &[OsString]) -> bool {
         && gcc::assembler_information_query(args.iter().map(OsString::as_os_str))
 }
 
-// The driver selects the assembler and its source operand. Everything
-// read by the assembler itself, including conditional/macro-generated
-// includes, is discovered from its actual execution receipt.
+// The driver selects the assembler, source and its ordered search paths.
+// Admit all assembler file operands before the real compilation.
+fn stage_assembler_dirs(args: &[OsString], cwd: &Path) -> Vec<PathBuf> {
+    let mut directories = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "-I" {
+            if let Some(path) = args.next() {
+                directories.push(cwd.join(path));
+            }
+        } else if let Some(path) = arg
+            .as_encoded_bytes()
+            .strip_prefix(b"-I")
+            .filter(|p| !p.is_empty())
+        {
+            directories.push(cwd.join(OsStr::from_bytes(path)));
+        }
+    }
+    directories
+}
+
 fn add_assembler_sources(
     cwd: &Path,
     stages: &[(PathBuf, Vec<OsString>)],
@@ -75,12 +94,31 @@ fn add_assembler_sources(
             continue;
         };
         let source = cwd.join(source);
-        if graph.generated.contains(&source) || (source == cwd.join("-") && stdin.is_some()) {
+        let directories = stage_assembler_dirs(args, cwd);
+        graph.assembler_dirs.extend(directories.iter().cloned());
+        if graph.generated.contains(&source) {
             continue;
         }
-        if crate::compiler::discovery::sandbox_null_input(&source)? || source.is_file() {
-            graph.inputs.insert(source);
-        }
+        let bytes = if source == cwd.join("-") {
+            let Some(stdin) = stdin else {
+                continue;
+            };
+            stdin.to_vec()
+        } else if source.is_file() {
+            graph.inputs.insert(source.clone());
+            std::fs::read(&source)?
+        } else {
+            continue;
+        };
+        graph
+            .inputs
+            .extend(crate::compiler::c::declared_assembler_inputs(
+                &bytes,
+                true,
+                cwd,
+                &directories,
+                &graph.generated,
+            )?);
     }
     Ok(())
 }
@@ -704,25 +742,19 @@ impl CompileGraph {
             .source_probe
             .take()
             .context("missing ordinary source probe")?;
-        if project {
-            let (source, observed) = probe.observe(driver, cwd, environment, &self.generated)?;
+        {
+            let (source, observed) = probe.observe(
+                driver,
+                cwd,
+                environment,
+                &self.generated,
+                &self.assembler_dirs,
+            )?;
             self.add_observations(observed);
             self.incomplete = source.is_none();
             self.finish_inputs(false)?;
-            return Ok(source);
+            Ok(if project { source } else { None })
         }
-        let private = tempfile::Builder::new()
-            .prefix("sccache-compound-dependencies-")
-            .tempdir()?;
-        self.scan_dependencies(
-            (driver, cwd, private.path()),
-            environment,
-            queries,
-            None,
-            None,
-        )?;
-        self.finish_inputs(false)?;
-        Ok(None)
     }
 
     pub(super) fn discover(
@@ -1331,7 +1363,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_assembler_planning_leaves_nested_dependencies_to_execution() -> Result<()> {
+    fn direct_assembler_planning_declares_nested_dependencies() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let cwd = dir.path();
         for name in ["first", "second"] {
@@ -1352,7 +1384,14 @@ mod tests {
             let stages = [(PathBuf::from(program), args)];
             let mut graph = CompileGraph::default();
             add_assembler_sources(cwd, &stages, &mut graph, None)?;
-            assert_eq!(graph.inputs, BTreeSet::from([cwd.join("source.s")]));
+            assert_eq!(
+                graph.inputs,
+                BTreeSet::from([
+                    cwd.join("source.s"),
+                    cwd.join("second/nested.s"),
+                    cwd.join("second/payload.bin")
+                ])
+            );
         }
         Ok(())
     }

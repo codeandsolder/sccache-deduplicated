@@ -20,6 +20,8 @@ use std::{
 mod images;
 mod layout;
 mod libraries;
+mod rust_identity;
+pub use rust_identity::RustIdentity;
 #[cfg(feature = "dist-server")]
 pub(in crate::server) mod rust;
 pub use layout::PreparedEnvironment;
@@ -52,6 +54,8 @@ pub struct Index {
 struct IndexedCompiler {
     driver: crate::build_runtime::CompilerDriver,
     executable: BlobRef,
+    semantic: crate::build_runtime::ContentId,
+    rust: Option<RustIdentity>,
 }
 
 fn regular_file(tree: &TreeManifest, path: &[u8]) -> Result<Option<BlobRef>> {
@@ -88,13 +92,38 @@ impl Index {
         compilers: BTreeMap<TreePath, crate::build_runtime::CompilerDriver>,
         libraries: BTreeMap<TreePath, LibraryGroup>,
         layout: Option<layout::ImageLayout>,
+        compiler_identities: &BTreeMap<TreePath, crate::build_runtime::ContentId>,
     ) -> Result<Self> {
         let compilers = compilers
             .into_iter()
             .map(|(path, driver)| {
                 let executable = regular_file(tree, &[b"/", path.as_bytes()].concat())?
                     .context("declared compiler missing from installation")?;
-                Ok((path, IndexedCompiler { driver, executable }))
+                let rust = if let crate::build_runtime::CompilerDriver::Rust { verbose_version } =
+                    &driver
+                {
+                    let host = verbose_version
+                        .lines()
+                        .find_map(|line| line.strip_prefix("host: "))
+                        .context("Rust descriptor missing host triple")?;
+                    Some(rust_identity::rust_identity(tree, &path, host, &targets)?)
+                } else {
+                    None
+                };
+                let semantic = rust
+                    .as_ref()
+                    .map(|rust| rust.compiler)
+                    .or_else(|| compiler_identities.get(&path).copied())
+                    .unwrap_or(crate::build_runtime::ContentId(id.0));
+                Ok((
+                    path,
+                    IndexedCompiler {
+                        driver,
+                        executable,
+                        semantic,
+                        rust,
+                    },
+                ))
             })
             .collect::<Result<_>>()?;
         Ok(Self {
@@ -373,7 +402,13 @@ impl Installations {
         compilers: BTreeMap<TreePath, crate::build_runtime::CompilerDriver>,
     ) -> Result<()> {
         let generation = identity(mount.root())?;
-        let mounted = Self::describe(InstallationSource::Mount(mount), targets, compilers, None)?;
+        let mounted = Self::describe(
+            InstallationSource::Mount(mount),
+            targets,
+            compilers,
+            None,
+            &BTreeMap::new(),
+        )?;
         ensure!(
             generations.insert(generation, mounted).is_none(),
             "duplicate installation generation"
@@ -387,6 +422,7 @@ impl Installations {
         targets: BTreeSet<String>,
         compilers: crate::build_runtime::CompilerDescriptors,
         image_store: Option<&crate::build_runtime::NativeStore>,
+        compiler_identities: &BTreeMap<TreePath, crate::build_runtime::ContentId>,
     ) -> Result<Arc<Mounted>> {
         let tree = source.lease().manifest();
         let mut groups = if image_store.is_some() {
@@ -409,6 +445,7 @@ impl Installations {
             compilers,
             std::mem::take(&mut groups.selections),
             layout,
+            compiler_identities,
         )?;
         let encoded = super::probe_artifact::encode(&index)?;
         let root = RetainedTreeMetadata::from_lease(source.lease());
@@ -509,6 +546,7 @@ pub struct ManagedCompiler {
     pub root: std::path::PathBuf,
     pub driver: crate::build_runtime::CompilerDriver,
     pub digest: crate::build_runtime::ContentId,
+    pub(crate) rust: Option<RustIdentity>,
 }
 
 /// Select the descriptor by the actual immutable mount and invoked path.
@@ -541,14 +579,12 @@ pub fn compiler_descriptor(
         let verified = VerifiedRoot::new(root.to_owned(), file, proof)?;
         let relative = invoked.strip_prefix(root)?;
         let key = TreePath::new(relative.as_os_str().as_bytes().to_vec())?;
-        let driver = verified
+        let compiler = verified
             .proof
             .index
             .compilers
             .get(&key)
-            .context("compiler is not declared by its managed installation")?
-            .driver
-            .clone();
+            .context("compiler is not declared by its managed installation")?;
         let physical = physical
             .strip_prefix(root)
             .context("compiler escapes managed installation")?;
@@ -571,8 +607,9 @@ pub fn compiler_descriptor(
         return Ok(Some(ManagedCompiler {
             executable: invoked,
             root: root.to_owned(),
-            driver,
+            driver: compiler.driver.clone(),
             digest: blob.id,
+            rust: compiler.rust.clone(),
         }));
     }
     Ok(None)
@@ -701,6 +738,20 @@ impl ManagedEnvironment {
             .map(|compiler| &compiler.driver)
     }
 
+    /// Content identity of the provisioned implementation selected by this
+    /// driver role. Unlike the execution image, it excludes other packages.
+    pub(crate) fn compiler_identity(
+        &self,
+        executable: &Path,
+    ) -> Option<crate::build_runtime::ContentId> {
+        let relative = executable.strip_prefix("/").ok()?;
+        self.proof
+            .index
+            .compilers
+            .get(relative.as_os_str().as_encoded_bytes())
+            .map(|compiler| compiler.semantic)
+    }
+
     /// The invocation name, not the symlink's target basename, selects
     /// compiler grammar (gcc/g++, clang/clang++, etc.).
     pub fn compiler(&self, executable: &Path) -> Result<Option<ManagedCompiler>> {
@@ -722,6 +773,7 @@ impl ManagedEnvironment {
             root,
             driver: compiler.driver.clone(),
             digest: compiler.executable.id,
+            rust: compiler.rust.clone(),
         }))
     }
 
@@ -733,21 +785,6 @@ impl ManagedEnvironment {
         }
         self.layout()?.file(path)
     }
-}
-
-/// Obtain a complete installation tree through its existing generation
-/// lease, without enumerating or reading installed files in the caller.
-#[cfg(all(
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-pub fn prepared_installation(
-    root: &Path,
-    admit: impl FnOnce(&File) -> Result<Option<Proof>>,
-) -> Result<crate::build_runtime::PreparedTree> {
-    let descriptor = File::open(root)?;
-    let proof = admit(&descriptor)?.context("managed installation is not mounted")?;
-    prepare_generation(&proof)
 }
 
 fn prepare_generation(proof: &Proof) -> Result<crate::build_runtime::PreparedTree> {
@@ -780,6 +817,15 @@ impl VerifiedRoot {
         };
         result.validate()?;
         Ok(result)
+    }
+
+    /// Reuse the already admitted immutable installation for a declared query.
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn prepare_tree(&self) -> Result<crate::build_runtime::PreparedTree> {
+        prepare_generation(&self.proof)
     }
 
     pub(crate) fn path(&self) -> &Path {

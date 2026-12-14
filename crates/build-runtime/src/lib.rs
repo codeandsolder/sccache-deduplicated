@@ -93,8 +93,9 @@ mod graph;
 pub use graph::{BuildDependency, BuildGraph};
 mod plan;
 pub use plan::{
-    ArtifactPublication, CompilerInputs, CompilerPlanRequest, CompilerSource, JOBSERVER_ENV,
-    PlanAction, PlanCompletion, PlanNode, RegistrySourceRef, ScriptCompletion, ScriptOutputs,
+    ArtifactPublication, CargoMetadataInputs, CompilerInputs, CompilerPlanRequest, CompilerSource,
+    JOBSERVER_ENV, PlanAction, PlanCompletion, PlanNode, RegistrySourceRef, ScriptCompletion,
+    ScriptOutputs,
 };
 mod blob_digest;
 mod identity;
@@ -284,8 +285,8 @@ pub use execution::{ObservationAttempt, execute_observed};
 pub use execution::{
     CapturedExecution, CompilerCgroup, EarlyArtifact, EarlyArtifactObserver, ExecutionObserver,
     ExecutionPhase, ExecutionPolicy, ExecutionTimings, LinkExecution, LinkExit, LinkReply,
-    LinkRequest, LiveLinker, ObservedIncrementalSeed, acquire_execution_inputs, execute,
-    execute_with_linker, runtime_response_tree,
+    LinkRequest, LiveLinker, acquire_execution_inputs, execute, execute_with_linker,
+    runtime_response_tree,
 };
 
 #[cfg(all(target_os = "linux", feature = "store"))]

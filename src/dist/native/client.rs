@@ -1078,31 +1078,12 @@ impl NativeCacheClient {
             spec.late_link.is_some(),
         )?;
         match discovery {
-            discovery @ (DependencyDiscovery::Runtime(_)
-            | DependencyDiscovery::WorkingRuntime(_)) => {
-                let request = match discovery {
-                    DependencyDiscovery::Runtime(replay) => {
-                        crate::build_runtime::wire::DependencyRequest::Replay(replay)
-                    }
-                    DependencyDiscovery::WorkingRuntime(replay) => {
-                        crate::build_runtime::wire::DependencyRequest::ReplayWorking(replay)
-                    }
-                    DependencyDiscovery::Link(_) => unreachable!(),
-                };
-                let demand = DependencyDemand {
-                    sequence: 0,
-                    request,
-                };
-                let resolution = inputs.resolve_dependency(&demand)?;
-                let DependencyDecision::Verified { evidence, .. } = resolution.decision else {
-                    return Ok(false);
-                };
-                *spec = spec.with_link_outputs(&resolution.outputs)?;
-                spec.root = resolution.root;
-                spec.resolve_dependencies(Some(evidence))?;
+            DependencyDiscovery::Runtime(_) | DependencyDiscovery::WorkingRuntime(_) => {
+                return Ok(false);
             }
             DependencyDiscovery::Link(links) => {
                 let attempt_root = spec.root.id;
+                let mut outputs = BTreeMap::new();
                 for (sequence, request) in links.into_iter().enumerate() {
                     let demand = DependencyDemand {
                         sequence: u32::try_from(sequence)?,
@@ -1124,15 +1105,17 @@ impl NativeCacheClient {
                         &demand,
                         &spec.root,
                         attempt_root,
-                        &BTreeMap::new(),
+                        &outputs,
                         &BTreeMap::new(),
                         false,
                     ) {
                         debug!("dependency receipt cannot be replayed: {error:#}");
                         return Ok(false);
                     }
+                    outputs = resolution.outputs;
                     spec.root = resolution.root;
                 }
+                *spec = spec.with_link_outputs(&outputs)?;
                 spec.resolve_dependencies(None)?;
             }
         }
@@ -1154,7 +1137,6 @@ impl NativeCacheClient {
         validate_policy(policy)?;
         let mut mode = policy.mode;
         let mut rejected_discoveries = BTreeSet::new();
-        let mut replay_started = None;
         spec.validate()?;
         let initial = spec;
         let mut spec = initial.clone();
@@ -1202,7 +1184,6 @@ impl NativeCacheClient {
             reusable = false;
             accepted_inputs.extend(declared.keys().copied());
             declared.clear();
-            let exact_miss = replaying && matches!(admission, NativeAdmission::LookupMiss);
             let resumed = !matches!(admission, NativeAdmission::InFlight { .. })
                 && std::mem::replace(&mut waiting, ProducerWait::Idle) != ProducerWait::Idle;
             match admission {
@@ -1215,12 +1196,7 @@ impl NativeCacheClient {
                         rejected_discoveries.insert(generation),
                         "scheduler repeated an excluded discovery generation"
                     );
-                    let replay_start = trace
-                        .filter(|_| initial.runtime_dependencies.observes())
-                        .map(|_| (crate::latency_trace::unix_nanos(), Instant::now()));
-                    if self.replay_dependency_discovery(&mut spec, &bytes, inputs)? {
-                        replay_started = replay_start;
-                    } else {
+                    if !self.replay_dependency_discovery(&mut spec, &bytes, inputs)? {
                         spec = initial.clone();
                     }
                 }
@@ -1321,20 +1297,6 @@ impl NativeCacheClient {
                         };
                         return self.run_admitted(pin, &spec, inputs, &effective, start);
                     }
-                }
-            }
-            if exact_miss && initial.runtime_dependencies.observes() {
-                // Count exact misses independently from provisional discovery misses,
-                // and measure replay plus exact admission (including producer waits).
-                debug!("verified runtime replay missed exact result");
-                if let (Some(parent), Some((start, clock))) = (trace, replay_started.take()) {
-                    crate::latency_trace::submit(vec![crate::latency_trace::LatencySpan::child(
-                        parent,
-                        "sccache-client",
-                        "verified_runtime_replay_exact_miss",
-                        start,
-                        start.saturating_add(crate::latency_trace::nanos(clock.elapsed())),
-                    )]);
                 }
             }
             // Discovery and lookup-only misses leave the original inert
@@ -2273,6 +2235,7 @@ mod result_tests {
             late_link: None,
             runtime_dependencies: crate::build_runtime::wire::RuntimeDependencies::Static,
             rust_argument_offset: None,
+            incremental_toolchain: None,
             early_outputs: std::collections::BTreeSet::new(),
             compiler_result: None,
             working_inputs: std::collections::BTreeSet::new(),

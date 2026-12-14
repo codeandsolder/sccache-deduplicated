@@ -33,7 +33,6 @@ struct Declaration {
     reproducible: bool,
     #[serde(default)]
     address_space: crate::build_runtime::AddressSpaceLayout,
-    platform_contract: String,
     executable: String,
     argv0: Option<String>,
     arguments: Vec<String>,
@@ -235,33 +234,77 @@ fn prepare_layout(
     Ok((skeleton, scratch))
 }
 
+fn prepare_environment_root(
+    skeleton: PreparedTree,
+    environment: Option<&crate::server::shared::installations::PreparedEnvironment>,
+    scratch: &BTreeSet<BuildPath>,
+    outputs: &BTreeMap<String, OutputSpec>,
+    mounts: &mut BTreeMap<BuildPath, crate::build_runtime::TreeId>,
+    inputs: &mut Vec<PreparedTree>,
+) -> Result<TreeRecipe> {
+    let mut base_inputs = environment
+        .map(|environment| environment.residual().clone())
+        .into_iter()
+        .chain(std::iter::once(skeleton))
+        .collect::<Vec<_>>();
+    let directories = TreeMetadata::COMPILER_DIRECTORY;
+    let recipe = if let Some(environment) = environment {
+        // Declared mounts and writable paths must not be hidden beneath an
+        // independent base component mount. Compose intersecting components
+        // into the root and retain every other component as a CAS mount.
+        let excluded = scratch
+            .iter()
+            .chain(mounts.keys())
+            .chain(outputs.values().map(|output| &output.path))
+            .cloned()
+            .collect();
+        let (layers, base_mounts) = environment.apply(&mut base_inputs, &excluded)?;
+        for (path, tree) in base_mounts {
+            ensure!(
+                mounts.insert(path, tree).is_none(),
+                "conflicting managed environment mount"
+            );
+        }
+        TreeRecipe {
+            directories,
+            layers,
+            hardlinks: BTreeSet::new(),
+        }
+    } else {
+        TreeRecipe::union(directories, base_inputs.iter().map(PreparedTree::id))
+    };
+    inputs.extend(base_inputs);
+    Ok(recipe)
+}
+
 fn prepare(
     declaration: Declaration,
     base: &Path,
-    environment: Option<PreparedTree>,
+    environment: Option<&crate::server::shared::installations::PreparedEnvironment>,
+    platform: ContentId,
     check: &mut crate::build_runtime::Checkpoint<'_>,
 ) -> Result<(ActionSubmission, Option<PathBuf>)> {
     check()?;
     ensure!(
-        declaration.reproducible && !declaration.platform_contract.is_empty(),
-        "native action requires an explicit reproducibility and platform declaration"
+        declaration.reproducible,
+        "native action requires an explicit reproducibility declaration"
     );
     let (mut skeleton, scratch) = prepare_layout(declaration.directories, declaration.scratch)?;
     let mut inputs = Vec::new();
     let mut physical_inputs = Vec::new();
-    let mut base_layers = Vec::new();
     if let Some(root) = declaration.environment_root {
-        let environment = environment.context("managed action requires an admitted environment")?;
+        ensure!(
+            environment.is_some(),
+            "managed action requires an admitted environment"
+        );
         physical_inputs.push(base.join(root).canonicalize()?);
-        base_layers.push(environment.id());
-        inputs.push(environment);
     } else {
         ensure!(
             environment.is_none(),
             "unexpected managed action environment"
         );
     }
-    let mounts = prepare_mounts(
+    let mut mounts = prepare_mounts(
         base,
         declaration.mounts,
         &mut skeleton,
@@ -277,21 +320,26 @@ fn prepare(
         &mut physical_inputs,
         check,
     )?;
-    let root = skeleton.prepare_checked(check)?;
-    base_layers.push(root.id());
-    let recipe = TreeRecipe::union(TreeMetadata::COMPILER_DIRECTORY, base_layers);
-    inputs.push(root);
+    let recipe = prepare_environment_root(
+        skeleton.prepare_checked(check)?,
+        environment,
+        &scratch,
+        &outputs,
+        &mut mounts,
+        &mut inputs,
+    )?;
     let spec = ExecutionSpec {
         unkeyed_environment: std::collections::BTreeSet::new(),
         late_link: None,
         runtime_dependencies: crate::build_runtime::wire::RuntimeDependencies::Static,
         rust_argument_offset: None,
+        incremental_toolchain: None,
         early_outputs: BTreeSet::new(),
         compiler_result: None,
         working_inputs: BTreeSet::new(),
         working_producer: None,
         scratch,
-        platform: ContentId::of(declaration.platform_contract.as_bytes()),
+        platform,
         root: ExecutionRoot::resolve_prepared(recipe, &inputs)?,
         mounts,
         command: CommandSpec {
@@ -332,6 +380,41 @@ fn prepare(
     ))
 }
 
+fn admitted_environment(
+    base: &Path,
+    root: Option<&Path>,
+    memos: Option<&crate::server::shared::digests::MemoTransport>,
+) -> Result<Option<std::sync::Arc<crate::server::shared::installations::PreparedEnvironment>>> {
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    let environment = root
+        .map(|root| {
+            let root = base.join(root).canonicalize()?;
+            let memos = memos.context("managed environment requires the installation broker")?;
+            crate::server::shared::installations::ManagedEnvironment::select(&root, |descriptor| {
+                memos.installation(descriptor)
+            })?
+            .context("managed environment is not admitted")?
+            .layout()
+        })
+        .transpose()?;
+    #[cfg(not(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    let environment = {
+        let _ = memos;
+        ensure!(
+            root.is_none(),
+            "managed environment requires a supported GNU Linux architecture"
+        );
+        None::<std::sync::Arc<crate::server::shared::installations::PreparedEnvironment>>
+    };
+    Ok(environment)
+}
+
 /// Prepare and deliver a command in the caller's filesystem, using only the
 /// authenticated private broker on shared deployments.
 pub async fn execute(
@@ -350,45 +433,23 @@ pub async fn execute(
         None
     };
     activity::phase(Phase::HashInputs);
+    let platform = session.native_policy()?.platform;
     let (mut submission, receipt) = crate::compiler::preparation::blocking(runtime, move || {
         let _permit = permit;
         let _capture = TraceInterval::new(IntervalKind::MappedInputCapture);
         let path = path.canonicalize()?;
         let declaration: Declaration = serde_json::from_reader(File::open(&path)?)?;
         let base = path.parent().context("missing manifest parent")?;
-        #[cfg(all(
-            target_env = "gnu",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
-        let environment = declaration
-            .environment_root
-            .as_ref()
-            .map(|root| {
-                let root = base.join(root).canonicalize()?;
-                let memos = memos
-                    .as_ref()
-                    .context("managed environment requires the installation broker")?;
-                crate::server::shared::installations::prepared_installation(&root, |descriptor| {
-                    memos.installation(descriptor)
-                })
-            })
-            .transpose()?;
-        #[cfg(not(all(
-            target_env = "gnu",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        )))]
-        let environment = {
-            let _ = memos;
-            ensure!(
-                declaration.environment_root.is_none(),
-                "managed environment requires a supported GNU Linux architecture"
-            );
-            None
-        };
+        let environment = admitted_environment(
+            base,
+            declaration.environment_root.as_deref(),
+            memos.as_ref(),
+        )?;
         prepare(
             declaration,
             base,
-            environment,
+            environment.as_deref(),
+            platform,
             &mut crate::compiler::preparation::checkpoint,
         )
     })
@@ -503,7 +564,6 @@ mod tests {
     fn declaration(input: &str, destination: &str) -> Result<Declaration> {
         Ok(serde_json::from_value(serde_json::json!({
             "reproducible": true,
-            "platform_contract": "test-platform",
             "executable": "/src/tool",
             "arguments": ["/src/input"],
             "cwd": "/src",
@@ -519,12 +579,18 @@ mod tests {
     }
 
     fn key(declaration: Declaration, base: &Path) -> Result<crate::build_runtime::ActionKey> {
-        prepare(declaration, base, None, &mut || Ok(()))?
-            .0
-            .spec
-            .action_request()?
-            .action_fingerprint()?
-            .key()
+        prepare(
+            declaration,
+            base,
+            None,
+            ContentId::of(b"test-platform"),
+            &mut || Ok(()),
+        )?
+        .0
+        .spec
+        .action_request()?
+        .action_fingerprint()?
+        .key()
     }
 
     #[test]
@@ -550,7 +616,15 @@ mod tests {
             )?;
             let root = root.prepare()?;
             let id = root.id();
-            let (submission, _) = prepare(action, base, Some(root), &mut || Ok(()))?;
+            let environment =
+                crate::server::shared::installations::PreparedEnvironment::whole(root);
+            let (submission, _) = prepare(
+                action,
+                base,
+                Some(&environment),
+                ContentId::of(b"test-platform"),
+                &mut || Ok(()),
+            )?;
             assert!(
                 submission
                     .spec
@@ -580,7 +654,79 @@ mod tests {
         assert_ne!(first, prepare_with(b"compiler v2")?);
         let mut action = declaration("source", "result")?;
         action.environment_root = Some("environment".into());
-        assert!(prepare(action, base, None, &mut || Ok(())).is_err());
+        assert!(
+            prepare(
+                action,
+                base,
+                None,
+                ContentId::of(b"test-platform"),
+                &mut || Ok(())
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn declared_action_mounts_unmodified_environment_components() -> Result<()> {
+        use crate::server::shared::installations::PreparedEnvironment;
+        let temp = tempfile::tempdir()?;
+        let base = temp.path();
+        fs::create_dir(base.join("source"))?;
+        fs::create_dir(base.join("environment"))?;
+        fs::write(base.join("source/input"), b"one")?;
+        fs::write(base.join("stdin"), b"stdin")?;
+        let platform = ContentId::of(b"authenticated session platform");
+        let prepare_with = |contents: &[u8]| -> Result<_> {
+            let mut action = declaration("source", "result")?;
+            action.environment_root = Some("environment".into());
+            action.executable = "/usr/lib/tool-0".into();
+            let source = action.mounts.remove("/src").context("source mount")?;
+            action.cwd = "/usr/include/project".into();
+            action.mounts.insert(action.cwd.clone(), source);
+            let mut tree = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
+            for directory in ["usr/lib", "usr/include"] {
+                for index in 0..128 {
+                    tree.add_bytes(
+                        TreePath::new(format!("{directory}/tool-{index}").into_bytes())?,
+                        if index == 0 { contents } else { b"base" }.to_vec(),
+                        TreeMetadata::compiler_file(0o755),
+                    )?;
+                }
+            }
+            let tree = tree.prepare()?;
+            let layout = PreparedEnvironment::partition_fixture(tree.manifest())?;
+            let (submission, _) = prepare(action, base, Some(&layout), platform, &mut || Ok(()))?;
+            let spec = &submission.spec;
+            assert_eq!(spec.platform, platform);
+            let mounted = spec
+                .mounts
+                .keys()
+                .map(BuildPath::as_bytes)
+                .collect::<Vec<_>>();
+            assert_eq!(mounted, [b"/usr/include/project".as_slice(), b"/usr/lib"]);
+            let composed = spec.root.recipe.compose_prepared(&submission.inputs)?;
+            assert!(!composed.entries.contains_key(b"usr/lib/tool-0".as_slice()));
+            assert!(
+                composed
+                    .entries
+                    .contains_key(b"usr/include/tool-0".as_slice())
+            );
+            let mount_id = spec.mounts[&BuildPath::new(b"/usr/lib".to_vec())?];
+            let component = submission
+                .inputs
+                .iter()
+                .find(|tree| tree.id() == mount_id)
+                .context("missing mounted environment component")?;
+            assert!(matches!(
+                component.manifest().entries.get(b"tool-0".as_slice()),
+                Some(TreeEntry::File { blob, .. }) if blob.id == ContentId::of(contents)
+            ));
+            spec.action_request()?.action_fingerprint()?.key()
+        };
+        let first = prepare_with(b"compiler v1")?;
+        assert_eq!(first, prepare_with(b"compiler v1")?);
+        assert_ne!(first, prepare_with(b"compiler v2")?);
         Ok(())
     }
 
@@ -633,12 +779,22 @@ mod tests {
         assert_ne!(baseline()?, negative);
         let mut changed = declaration("relocated", "different-output")?;
         changed.reproducible = false;
-        assert!(prepare(changed, base, None, &mut || Ok(())).is_err());
+        assert!(
+            prepare(
+                changed,
+                base,
+                None,
+                ContentId::of(b"test-platform"),
+                &mut || Ok(())
+            )
+            .is_err()
+        );
         assert!(
             prepare(
                 declaration("relocated", "relocated/input")?,
                 base,
                 None,
+                ContentId::of(b"test-platform"),
                 &mut || Ok(())
             )
             .is_err()

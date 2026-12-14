@@ -131,7 +131,7 @@ impl Value {
         layout.int_type() == Some(self.ty)
     }
 
-    fn promote(self, int: IntType) -> Self {
+    const fn promote(self, int: IntType) -> Self {
         if self.ty.rank >= int.rank {
             self
         } else {

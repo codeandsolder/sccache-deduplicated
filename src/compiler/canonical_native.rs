@@ -63,29 +63,6 @@ fn prefix_map_operands(kind: CCompilerKind, value: &[u8]) -> Option<(&[u8], &[u8
     PrefixMapDialect::compiler(kind)?.operands(value)
 }
 
-pub(super) fn debug_prefix_map_operands<'a>(
-    kind: CCompilerKind,
-    version: Option<&str>,
-    language: Language,
-    value: &'a [u8],
-) -> Option<(&'a [u8], &'a [u8])> {
-    let dialect = PrefixMapDialect::debug(kind, language)?;
-    if dialect == PrefixMapDialect::LastEquals {
-        // GCC's unified file-prefix-map implementation was introduced in
-        // GCC 8. Older debug-only maps used the first delimiter. If the
-        // frontend version is unknown, do not interpret an ambiguous map.
-        match compiler_major(version) {
-            Some(0..=7) => return PrefixMapDialect::FirstEquals.operands(value),
-            Some(_) => {}
-            None => {
-                let (from, to) = PrefixMapDialect::FirstEquals.operands(value)?;
-                return (!to.contains(&b'=')).then_some((from, to));
-            }
-        }
-    }
-    dialect.operands(value)
-}
-
 fn prefix_map_text(kind: CCompilerKind, value: &str) -> Option<(&str, &str)> {
     let (from, _) = prefix_map_operands(kind, value.as_bytes())?;
     // The separator is ASCII, so both resulting ranges retain UTF-8 boundaries.
@@ -302,7 +279,7 @@ impl NativeSourcePaths {
             kind,
             language: args.language,
             maps: Vec::new(),
-            debug_only: true,
+            debug_only: gcc_pch,
             explicit_prefix_maps: false,
             ast_base: gcc_pch.then_some(AstCoordinateBase::GccRelativeSource),
         };
@@ -330,6 +307,8 @@ impl NativeSourcePaths {
                 None
             };
             if let Some(mapping) = mapping {
+                // A caller-supplied macro map retains its own execution policy.
+                paths.debug_only = true;
                 let (from, _) = prefix_map_text(kind, mapping)?;
                 let root = Path::new(from);
                 if !project_coordinate(root) || !root.is_dir() {
@@ -594,85 +573,6 @@ impl NativeSourcePaths {
             })
     }
 
-    /// Filename builtins are evaluated by the front end, after ordinary
-    /// preprocessing. Unlike an expanded `__FILE__`, their runtime value is
-    /// not present in the preprocessed text. Preserve every possible
-    /// caller-mapped filename spelling when debug-only maps are active.
-    ///
-    /// GCC and Clang resolve overlapping macro maps differently. Recording
-    /// the ordered matching replacements is sufficient for either rule,
-    /// without assuming that a debug map also changes a macro.
-    pub(super) fn builtin_file_identity(
-        &self,
-        bytes: &[u8],
-        args: &ParsedArguments,
-        cwd: &Path,
-        kind: CCompilerKind,
-    ) -> Option<ContentId> {
-        if !self.debug_only
-            || ![b"__builtin_FILE".as_slice(), b"__builtin_source_location"]
-                .iter()
-                .any(|token| memchr::memmem::find(bytes, token).is_some())
-        {
-            return None;
-        }
-        let mappings = args
-            .preprocessor_args
-            .iter()
-            .chain(&args.common_args)
-            .chain(&args.arch_args)
-            .filter_map(|arg| {
-                let bytes = arg.as_encoded_bytes();
-                let mapping = bytes
-                    .strip_prefix(b"-fmacro-prefix-map=")
-                    .or_else(|| bytes.strip_prefix(b"-ffile-prefix-map="))?;
-                prefix_map_operands(kind, mapping)
-            })
-            .collect::<Vec<_>>();
-        let mut digest = CompilerKeyHasher::audited("c-builtin-file-coordinates");
-        digest.delimiter(b"native-c-frontend-file-coordinates-v1");
-        // GCC's optional second preamble marker records the working
-        // directory for preprocessed debug info, not a source location.
-        // Its remapped value is already accounted for by the debug key.
-        // A later #line directive with the same spelling is a filename.
-        let working_directory_marker = (kind == CCompilerKind::Gcc)
-            .then(|| gcc_working_directory_marker(bytes, cwd))
-            .flatten();
-        // This is a read-only visit of genuine line markers. Never interpret
-        // a source literal or a line inside a raw string as a filename.
-        rewrite_linemarkers(bytes, |encoded| {
-            if working_directory_marker.is_some_and(|marker| std::ptr::eq(marker, encoded)) {
-                return None;
-            }
-            let Some(marker) = MarkerName::parse(encoded) else {
-                // Unknown filename encodings must not be discarded from
-                // frontend builtin evidence.
-                digest.delimiter(b"opaque-marker");
-                super::c::hash_length_prefixed(&mut digest, encoded);
-                return None;
-            };
-            let name = marker.decoded.as_ref();
-            if matches!(self.map_bytes(name), Cow::Owned(_)) {
-                let mut matched = false;
-                for (from, to) in &mappings {
-                    if let Some(suffix) = name.strip_prefix(*from) {
-                        digest.delimiter(b"macro-map");
-                        super::c::hash_length_prefixed(&mut digest, to);
-                        super::c::hash_length_prefixed(&mut digest, suffix);
-                        matched = true;
-                    }
-                }
-                if !matched {
-                    digest.delimiter(b"physical-name");
-                    super::c::hash_length_prefixed(&mut digest, name);
-                }
-                digest.delimiter(b"end-name");
-            }
-            None
-        });
-        Some(digest.finish())
-    }
-
     /// Map any compiler-observed path, including its DWARF compilation dir,
     /// through the exact same prefix maps as its emitted code and line markers.
     pub(super) fn map_bytes<'a>(&self, path: &'a [u8]) -> Cow<'a, [u8]> {
@@ -703,13 +603,15 @@ impl NativeSourcePaths {
         })
     }
 
-    /// Compiler line-marker directory spelling is diagnostic/debug metadata;
-    /// actual string literals (including expanded __FILE__) are untouched.
+    /// Line-marker filenames are delivery metadata. Do not remove arbitrary
+    /// string literals; actual project macro paths are normalized at preprocessing.
     pub(super) fn native_line_marker_identity(bytes: &[u8]) -> Cow<'_, [u8]> {
         rewrite_linemarkers(bytes, |name| {
             let marker = MarkerName::parse(name)?;
-            memchr::memrchr(b'/', &marker.decoded)
-                .map(|slash| Cow::Borrowed(marker.encoded_suffix(slash + 1)))
+            if marker.decoded.starts_with(b"<") && marker.decoded.ends_with(b">") {
+                return None;
+            }
+            Some(Cow::Borrowed(b"source".as_slice()))
         })
     }
 
@@ -1149,28 +1051,6 @@ fn supports_file_prefix_map(kind: CCompilerKind, version: Option<&str>) -> bool 
 // A genuine GNU linemarker is a directive, not a textual occurrence of
 // a filename. In particular a C++ raw string may contain a complete line
 // which looks exactly like one.
-/// A preprocessed source containing only genuine line markers and whitespace
-/// has no declaration, expression, pragma or assembly for the frontend to
-/// lower. In particular, do not treat arbitrary preprocessor directives as
-/// empty input.
-#[cfg(all(feature = "dist-client", target_os = "linux"))]
-pub(super) fn tokenless_translation_unit(bytes: &[u8]) -> bool {
-    bytes.split(|byte| *byte == b'\n').all(|line| {
-        if line.iter().all(u8::is_ascii_whitespace) {
-            return true;
-        }
-        linemarker_filename(line).is_some_and(|(_, end)| {
-            let suffix = &line[end + 1..];
-            suffix.is_empty()
-                || (suffix.first().is_some_and(u8::is_ascii_whitespace)
-                    && suffix
-                        .split(u8::is_ascii_whitespace)
-                        .filter(|flag| !flag.is_empty())
-                        .all(|flag| matches!(flag, b"1" | b"2" | b"3" | b"4")))
-        })
-    })
-}
-
 /// Remove source locations only when the complete assembler input consists of
 /// line markers and non-emitting section switches. Retain the section
 /// declarations themselves: an empty section still changes the ELF object.
@@ -1674,14 +1554,14 @@ auto raw = R"(
 char ch = 'a';
 # 8 "/physical/next.h" 1
 "#;
-        let expected = br#"# 1 "main.cc"
+        let expected = br#"# 1 "source"
 auto fraction = .5e-1'0;
 auto hex = 0x1.fp+1'0;
 auto raw = R"(
 # 9 "/physical/not-a-marker"
 )";
 char ch = 'a';
-# 8 "next.h" 1
+# 8 "source" 1
 "#;
         assert_eq!(
             NativeSourcePaths::native_line_marker_identity(input).as_ref(),
@@ -1875,9 +1755,9 @@ const char *raw = u8R"raw(
     }
 
     #[test]
-    fn native_line_marker_identity_ignores_only_directory_spelling() {
+    fn native_line_marker_identity_ignores_source_filename_spelling() {
         let first = b"# 1 \"/first/tree/src.c\"\nconst char *name = \"/actual/program/data\";\n";
-        let second = b"# 1 \"/other/tree/src.c\"\nconst char *name = \"/actual/program/data\";\n";
+        let second = b"# 1 \"/other/tree/other.c\"\nconst char *name = \"/actual/program/data\";\n";
         let changed = b"# 1 \"/other/tree/src.c\"\nconst char *name = \"/changed/program/data\";\n";
         assert_eq!(
             NativeSourcePaths::native_line_marker_identity(first),

@@ -399,6 +399,10 @@ impl Lower<'_> {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one C declaration lowers its declarators and initializer semantics together"
+    )]
     fn declaration(&mut self, node: Node<'_>, source: &str) -> Option<()> {
         let (local, external) = storage(node, source)?;
         // Source declarations with attributes may change linkage/ABI/layout.

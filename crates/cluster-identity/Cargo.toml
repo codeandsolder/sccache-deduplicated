@@ -8,6 +8,10 @@ description = "Persistent machine identities and cluster certificate issuance fo
 publish.workspace = true
 repository.workspace = true
 
+[features]
+default = ["btls-source-build"]
+btls-source-build = ["btls/source-build"]
+
 [dependencies]
 sccache-binary-codec = { path = "../binary-codec" }
 sccache-bounded-io = { path = "../bounded-io", features = ["async"] }
