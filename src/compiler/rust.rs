@@ -2963,7 +2963,7 @@ pub(super) fn closed_planner_query(arguments: &[OsString], targets: &BTreeSet<St
 pub(super) fn planner_query_uses_native_cpu(arguments: &[OsString]) -> bool {
     let arguments = ArgsIter::new(arguments.iter().cloned(), ARGS)
         .with_double_dashes()
-        .collect::<Result<Vec<_>, _>>();
+        .collect::<std::result::Result<Vec<_>, _>>();
     arguments.map_or(true, |args| {
         NativeCpuField::Target.requested(&args) || NativeCpuField::Tune.requested(&args)
     })
