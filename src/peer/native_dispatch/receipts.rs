@@ -8,7 +8,7 @@ use sccache::{
     dist::{NativeQueueSnapshot, ServerOutgoing},
 };
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     sync::Arc,
     time::Duration,
 };
@@ -37,6 +37,7 @@ pub(super) struct Reservations {
     pub active: HashMap<JobId, Reservation>,
     pub receipts: HashMap<JobId, Receipt>,
     pending: HashSet<JobId>,
+    dirty: Option<HashSet<JobId>>,
     due: BTreeSet<(Instant, JobId)>,
     incarnations: HashMap<u64, HashSet<JobId>>,
     bytes: u64,
@@ -58,6 +59,7 @@ impl Reservations {
             active: HashMap::new(),
             receipts: HashMap::new(),
             pending: HashSet::new(),
+            dirty: Some(HashSet::new()),
             due: BTreeSet::new(),
             incarnations: HashMap::new(),
             bytes: 0,
@@ -68,6 +70,50 @@ impl Reservations {
             max_charge,
             receipt_changes,
         }
+    }
+
+    pub fn mark_changed(&mut self, id: JobId) {
+        if let Some(dirty) = &mut self.dirty {
+            dirty.insert(id);
+            if dirty.len() > MAX_ENTRIES {
+                // A disconnected publisher can fall arbitrarily far behind.
+                // Recover with a new full baseline rather than grow a journal.
+                self.dirty = None;
+            }
+        }
+    }
+
+    pub fn reset_report(&mut self) {
+        self.dirty = Some(HashSet::new());
+    }
+
+    pub fn take_delta(
+        &mut self,
+        now: Instant,
+        header: NativeQueueSnapshot,
+    ) -> Option<sccache::dist::NativeQueueDelta> {
+        let dirty = self.dirty.as_mut()?;
+        let ids = std::mem::take(dirty);
+        let mut changed = BTreeMap::new();
+        let mut removed = BTreeSet::new();
+        for id in ids {
+            if let Some(entry) = self.active.get(&id) {
+                changed.insert(id, entry.progress(now));
+            } else if let Some(entry) = self
+                .receipts
+                .get(&id)
+                .filter(|entry| entry.reporter.is_some())
+            {
+                changed.insert(id, terminal_progress(entry, now));
+            } else {
+                removed.insert(id);
+            }
+        }
+        Some(sccache::dist::NativeQueueDelta {
+            header,
+            changed,
+            removed,
+        })
     }
 
     fn remove_reconciled(&mut self, id: JobId) {
@@ -153,9 +199,12 @@ impl Reservations {
     pub fn reconcile_reporter(&mut self, id: JobId) {
         if let Some(entry) = self.receipts.get_mut(&id) {
             entry.reporter = None;
-            self.pending.remove(&id);
+            let changed = self.pending.remove(&id);
             if let Some(at) = entry.next_report.take() {
                 self.due.remove(&(at, id));
+            }
+            if changed {
+                self.mark_changed(id);
             }
         }
         self.remove_reconciled(id);
@@ -187,6 +236,9 @@ impl Reservations {
                 }
                 self.bytes = self.bytes.saturating_sub(entry.charge);
                 self.unindex(id, &entry);
+                if entry.reporter.is_some() {
+                    self.mark_changed(id);
+                }
             }
         }
         retired.len()
@@ -233,6 +285,7 @@ impl Reservations {
         reporter: Arc<dyn ServerOutgoing>,
     ) -> Option<Reservation> {
         let entry = self.active.remove(&id)?;
+        self.mark_changed(id);
         if entry.orphaned {
             return Some(entry);
         }
@@ -293,20 +346,19 @@ impl Reservations {
                 self.pending
                     .iter()
                     .filter_map(|id| self.receipts.get(id).map(|entry| (id, entry)))
-                    .map(move |(&id, entry)| {
-                        (
-                            id,
-                            NativeJobProgress {
-                                phase: NativeJobPhase::Terminal,
-                                phase_nanoseconds: u64::try_from(
-                                    now.saturating_duration_since(entry.completed_at).as_nanos(),
-                                )
-                                .unwrap_or(u64::MAX),
-                                remaining_input_bytes: 0,
-                                remaining_input_blobs: 0,
-                            },
-                        )
-                    }),
+                    .map(move |(&id, entry)| (id, terminal_progress(entry, now))),
             )
+    }
+}
+
+fn terminal_progress(entry: &Receipt, now: Instant) -> NativeJobProgress {
+    NativeJobProgress {
+        phase: NativeJobPhase::Terminal,
+        phase_nanoseconds: u64::try_from(
+            now.saturating_duration_since(entry.completed_at).as_nanos(),
+        )
+        .unwrap_or(u64::MAX),
+        remaining_input_bytes: 0,
+        remaining_input_blobs: 0,
     }
 }

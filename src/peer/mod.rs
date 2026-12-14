@@ -24,6 +24,7 @@ mod cmdline;
 #[cfg(feature = "scheduler-dashboard")]
 mod dashboard;
 mod placement;
+mod queue_observation;
 use placement::{Exploration, NativeTransferPlan, choose_worker, native_estimate};
 #[cfg(target_os = "linux")]
 mod native;
@@ -1296,6 +1297,7 @@ struct ServerDetails {
     // have their own origin; advancing one job never rewrites another job.
     queue_clock: Instant,
     phase_origins: HashMap<JobId, Instant>,
+    queue_observation: queue_observation::Observation,
     visibility: Option<(ServerId, Arc<sccache_cluster_identity::mesh::Mesh>)>,
     last_error: Option<Instant>,
     cpu_capacity: f64,
@@ -1323,8 +1325,29 @@ struct BlobSourceSnapshot {
 
 impl ServerDetails {
     fn reserve(&mut self, job_id: JobId, assigned: placement::AssignedNative) {
+        self.queue_observation.reserve(
+            self.capabilities
+                .native_placement
+                .queue
+                .jobs
+                .contains_key(&job_id),
+        );
         assert!(self.jobs_assigned.insert(job_id, assigned).is_none());
         assert!(self.jobs_assigning.insert(job_id, Instant::now()).is_none());
+    }
+
+    fn remove_assignment(&mut self, id: JobId) -> Option<placement::AssignedNative> {
+        let removed = self.jobs_assigned.remove(&id);
+        if removed.is_some() {
+            self.queue_observation.remove_assignment(
+                self.capabilities
+                    .native_placement
+                    .queue
+                    .jobs
+                    .contains_key(&id),
+            );
+        }
+        removed
     }
 
     fn phase_age(&self, id: JobId, progress: &dist::NativeJobProgress, now: Instant) -> u64 {
@@ -1360,10 +1383,17 @@ impl ServerDetails {
         if let Some(assigned) = self.jobs_assigned.get_mut(&id) {
             placement::Milestone::advance(&mut assigned.milestone, phase, now);
             assigned.release_staging_catalog(phase);
+            let queue = &mut self.capabilities.native_placement.queue;
+            let previous = queue.jobs.get(&id).map(|progress| progress.phase);
             if let Some(milestone) = assigned.milestone
-                && milestone.apply(&mut self.capabilities.native_placement.queue, id, now)
+                && milestone.apply(queue, id, now)
             {
                 self.phase_origins.insert(id, now);
+                let effective = queue.jobs.get(&id).map(|progress| progress.phase);
+                let raw = self.queue_observation.raw_phase(id);
+                self.queue_observation
+                    .replace(id, previous, effective, raw, true);
+                self.queue_observation.refresh_compiler_active(queue);
             }
         }
     }
@@ -1415,10 +1445,8 @@ impl ServerDetails {
             return 0;
         }
         let available = self
-            .capabilities
-            .native_placement
-            .queue
-            .available_reservations(self.jobs_assigned.keys().copied());
+            .queue_observation
+            .headroom(&self.capabilities.native_placement.queue);
         if self.last_error.is_some() {
             available.min(1)
         } else {
@@ -1494,6 +1522,10 @@ impl Scheduler {
                 &mut details.capabilities.native_placement.queue,
                 now,
             );
+        details.queue_observation.recount(
+            &mut details.capabilities.native_placement.queue,
+            details.jobs_assigned.keys().copied(),
+        );
         details.recent_residency.reap(now);
         reconcile_stale_assignments(details, jobs, server, active, now);
         let mut assigned_job_ids: Vec<_> = details.jobs_assigned.keys().copied().collect();
@@ -1579,7 +1611,7 @@ impl Scheduler {
             for job_id in lost {
                 log_lost_job(job_id, server_id, "heartbeat_timeout", jobs.get(&job_id));
                 jobs.remove(&job_id);
-                details.jobs_assigned.remove(&job_id);
+                details.remove_assignment(job_id);
                 details.jobs_assigning.remove(&job_id);
             }
             if details.jobs_assigned.is_empty() {
@@ -1625,7 +1657,7 @@ impl Drop for AssignmentGuard {
             && let Some(entry) = servers.get_mut(&self.server_id)
             && entry.jobs_assigning.remove(&self.job_id).is_some()
         {
-            entry.jobs_assigned.remove(&self.job_id);
+            entry.remove_assignment(self.job_id);
             entry.last_error = Some(Instant::now());
         }
         self.scheduler.capacity_changed();
@@ -2334,6 +2366,50 @@ impl Scheduler {
     }
 }
 
+fn stale_assignment(
+    details: &ServerDetails,
+    jobs: &mut BTreeMap<JobId, JobDetail>,
+    server_id: ServerId,
+    id: JobId,
+    active: bool,
+    now: Instant,
+) -> bool {
+    match jobs.get_mut(&id) {
+        Some(detail) if detail.server_id == server_id => {
+            if active {
+                if detail.state != JobState::Started {
+                    detail.state_since = now;
+                }
+                detail.observe_activity(now);
+                false
+            } else if detail.state == JobState::Started {
+                let since = detail.missing_since.get_or_insert(now);
+                now.duration_since(*since) >= sccache_timing::timeouts().cluster_peer_expiry()
+            } else {
+                detail.is_stale_unclaimed(now)
+            }
+        }
+        Some(_) => false,
+        None => details.jobs_assigning.get(&id).is_some_and(|&since| {
+            now.duration_since(since) > sccache_timing::timeouts().scheduler_unclaimed_pending()
+        }),
+    }
+}
+
+fn discard_stale_assignment(
+    details: &mut ServerDetails,
+    jobs: &mut BTreeMap<JobId, JobDetail>,
+    server_id: ServerId,
+    id: JobId,
+) {
+    log_lost_job(id, server_id, "stale_assignment", jobs.get(&id));
+    if details.remove_assignment(id).is_none() {
+        warn!("Stale job for server {server_id} not assigned: {id}");
+    }
+    details.jobs_assigning.remove(&id);
+    jobs.remove(&id);
+}
+
 fn reconcile_stale_assignments(
     details: &mut ServerDetails,
     jobs: &mut BTreeMap<JobId, JobDetail>,
@@ -2341,52 +2417,17 @@ fn reconcile_stale_assignments(
     active_job_ids: &[JobId],
     now: Instant,
 ) {
-    // Executing jobs and transfers with recent byte progress have
-    // live request owners. A Started job missing from one heartbeat
-    // can be an in-flight snapshot; require a full timeout of absence.
+    // The full periodic reconciliation catches jobs that never appeared in a
+    // mutation report, including lost assignment requests.
     let active: HashSet<JobId> = active_job_ids.iter().copied().collect();
     let stale_jobs: Vec<_> = details
         .jobs_assigned
         .keys()
         .copied()
-        .filter(|job_id| match jobs.get_mut(job_id) {
-            Some(detail) if detail.server_id == server_id => {
-                if detail.state == JobState::Started {
-                    if active.contains(job_id) {
-                        detail.observe_activity(now);
-                        false
-                    } else {
-                        let since = detail.missing_since.get_or_insert(now);
-                        now.duration_since(*since)
-                            >= sccache_timing::timeouts().cluster_peer_expiry()
-                    }
-                } else if active.contains(job_id) {
-                    // Renew the inactivity lease, not the maximum
-                    // duration of a progressing toolchain transfer.
-                    detail.state_since = now;
-                    detail.observe_activity(now);
-                    false
-                } else {
-                    detail.is_stale_unclaimed(now)
-                }
-            }
-            Some(_) => false,
-            None => details.jobs_assigning.get(job_id).is_some_and(|&since| {
-                now.duration_since(since) > sccache_timing::timeouts().scheduler_unclaimed_pending()
-            }),
-        })
+        .filter(|&id| stale_assignment(details, jobs, server_id, id, active.contains(&id), now))
         .collect();
-
-    if !stale_jobs.is_empty() {
-        warn!("The following stale jobs will be de-allocated: {stale_jobs:?}");
-        for job_id in stale_jobs {
-            log_lost_job(job_id, server_id, "stale_assignment", jobs.get(&job_id));
-            if details.jobs_assigned.remove(&job_id).is_none() {
-                warn!("Stale job for server {server_id} not assigned: {job_id}");
-            }
-            details.jobs_assigning.remove(&job_id);
-            jobs.remove(&job_id);
-        }
+    for id in stale_jobs {
+        discard_stale_assignment(details, jobs, server_id, id);
     }
 }
 
@@ -2937,6 +2978,9 @@ impl SchedulerIncoming for Scheduler {
                         .timing
                         .adopt(details.capabilities.native_placement.timing);
                 }
+                details.queue_observation = queue_observation::Observation::from_report(
+                    &capabilities.native_placement.queue,
+                );
                 details.capabilities = capabilities;
                 let result = self.reconcile_worker_report(
                     details,
@@ -2971,6 +3015,9 @@ impl SchedulerIncoming for Scheduler {
                 last_seen: now,
                 queue_clock: now,
                 phase_origins: HashMap::new(),
+                queue_observation: queue_observation::Observation::from_report(
+                    &capabilities.native_placement.queue,
+                ),
                 visibility: self
                     .worker_mesh
                     .get()
@@ -2996,20 +3043,14 @@ impl SchedulerIncoming for Scheduler {
         })
     }
 
-    fn handle_worker_queue(
+    fn handle_worker_queue_delta(
         &self,
         server_id: ServerId,
         nonce: &ServerNonce,
-        queue: dist::NativeQueueSnapshot,
-    ) -> Result<Option<HeartbeatServerResult>> {
+        delta: dist::NativeQueueDelta,
+    ) -> Result<Option<Vec<JobId>>> {
         #[cfg(feature = "scheduler-dashboard")]
         let _dashboard_change = DashboardChange(self);
-        anyhow::ensure!(queue.valid(), "invalid worker queue observation");
-        let active = queue
-            .jobs
-            .iter()
-            .filter_map(|(&id, progress)| progress.phase.active().then_some(id))
-            .collect::<Vec<_>>();
         let mut jobs = self
             .jobs
             .lock()
@@ -3025,18 +3066,92 @@ impl SchedulerIncoming for Scheduler {
             return Ok(None);
         };
         anyhow::ensure!(
-            details.capabilities.native_platform.is_some() == (queue.capacity != 0),
-            "worker queue platform mismatch"
+            details.capabilities.native_platform.is_some() == (delta.header.capacity != 0)
+                && details.queue_observation.valid_delta(&delta),
+            "invalid worker queue delta"
         );
-        details.capabilities.native_placement.queue = queue;
         let now = Instant::now();
         details.last_seen = now;
-        details.queue_clock = now;
-        let result = self.reconcile_worker_report(details, &mut jobs, server_id, &active, now)?;
+        let mut acks = self
+            .completed_acks
+            .lock()
+            .map_err(|_| anyhow::anyhow!("completion acknowledgment mutex poisoned"))?;
+        acks.prune(now);
+        let mut forgotten = Vec::new();
+        details.queue_observation.replace_header(&delta.header);
+        for (id, progress) in delta
+            .changed
+            .into_iter()
+            .map(|(id, progress)| (id, Some(progress)))
+            .chain(delta.removed.into_iter().map(|id| (id, None)))
+        {
+            let raw = progress.map(|progress| progress.phase);
+            {
+                let queue = &mut details.capabilities.native_placement.queue;
+                let previous = queue.jobs.get(&id).map(|progress| progress.phase);
+                if let Some(progress) = progress {
+                    queue.jobs.insert(id, progress);
+                    details.phase_origins.insert(id, now);
+                } else {
+                    queue.jobs.remove(&id);
+                    details.phase_origins.remove(&id);
+                }
+                let assigned = details.jobs_assigned.get_mut(&id);
+                let owned = assigned.is_some();
+                if let Some(assigned) = assigned {
+                    if let Some(milestone) = assigned.milestone
+                        && milestone.apply(queue, id, now)
+                    {
+                        details.phase_origins.insert(id, now);
+                    }
+                    if let Some(progress) = queue.jobs.get(&id) {
+                        assigned.release_staging_catalog(progress.phase);
+                    }
+                }
+                if raw.is_some()
+                    && let Some(&(owner, completed)) = acks.recent.get(&id)
+                    && owner == server_id
+                    && placement::Milestone::reached(
+                        sccache::build_runtime::wire::NativeJobPhase::Terminal,
+                        completed,
+                    )
+                    .apply(queue, id, now)
+                {
+                    details.phase_origins.insert(id, now);
+                }
+                let effective = queue.jobs.get(&id).map(|progress| progress.phase);
+                details
+                    .queue_observation
+                    .replace(id, previous, effective, raw, owned);
+            }
+            if details.jobs_assigned.contains_key(&id)
+                && stale_assignment(
+                    details,
+                    &mut jobs,
+                    server_id,
+                    id,
+                    raw.is_some_and(|phase| phase.active()),
+                    now,
+                )
+            {
+                discard_stale_assignment(details, &mut jobs, server_id, id);
+            }
+            if !details.jobs_assigned.contains_key(&id) && raw.is_some() {
+                forgotten.push(id);
+            }
+        }
+        drop(acks);
+        let queue = &mut details.capabilities.native_placement.queue;
+        let mut header = delta.header;
+        header.jobs = std::mem::take(&mut queue.jobs);
+        details
+            .queue_observation
+            .refresh_compiler_active(&mut header);
+        *queue = header;
         drop(servers);
         drop(jobs);
         self.capacity_changed();
-        Ok(Some(result))
+        Ok(Some(forgotten))
     }
 
     fn install_worker_visibility(
@@ -3173,7 +3288,7 @@ impl SchedulerIncoming for Scheduler {
                         sccache::build_runtime::wire::NativeJobPhase::Terminal,
                         now,
                     );
-                    details.jobs_assigned.remove(&job_id);
+                    details.remove_assignment(job_id);
                     entry.remove_entry();
                     acks.record(job_id, server_id, now);
                 }
@@ -4589,18 +4704,145 @@ mod scheduler_tests {
                 remaining_input_blobs: 0,
             },
         );
+        let delta = dist::NativeQueueDelta {
+            header: queue.header(),
+            changed: queue.jobs,
+            removed: Default::default(),
+        };
         assert!(
             scheduler
-                .handle_worker_queue(a, &ServerNonce::new(), queue.clone())?
+                .handle_worker_queue_delta(a, &ServerNonce::new(), delta.clone())?
                 .is_none()
         );
-        assert!(scheduler.handle_worker_queue(a, &nonce_a, queue)?.is_some());
+        assert!(
+            scheduler
+                .handle_worker_queue_delta(a, &nonce_a, delta)?
+                .is_some()
+        );
         let AllocJobResult::Success { job_alloc, .. } =
             tokio::time::timeout(Duration::from_secs(5), waiting).await??
         else {
             bail!("queued work did not become available after completion");
         };
         assert_eq!(job_alloc.server_id, a);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sparse_queue_reports_preserve_untouched_ages_and_completion_capacity() -> Result<()> {
+        use sccache::build_runtime::wire::NativeJobPhase as Phase;
+        let scheduler = Arc::new(Scheduler::new());
+        let peer = ServerId::from_digest([3; 32]);
+        let nonce = ServerNonce::new();
+        let caps = test_capabilities();
+        scheduler.handle_heartbeat_server(
+            peer,
+            nonce.clone(),
+            4.0,
+            &[],
+            Box::new(TestJobAuthorizer),
+            caps.clone(),
+        )?;
+        let assignment = native_test_assignment(test_platform(), BTreeMap::new())?;
+        let first = fixture_allocate_native(&scheduler, assignment.clone())
+            .await?
+            .job_id;
+        let second = fixture_allocate_native(&scheduler, assignment)
+            .await?
+            .job_id;
+        let mut header = caps.native_placement.queue.header();
+        header.compiler_active = 2;
+        let executing = dist::NativeJobProgress {
+            phase: Phase::Executing,
+            phase_nanoseconds: 2_000_000_000,
+            remaining_input_bytes: 0,
+            remaining_input_blobs: 0,
+        };
+        let report = |changed, removed, header| dist::NativeQueueDelta {
+            changed,
+            removed,
+            header,
+        };
+        let accepted = scheduler
+            .handle_worker_queue_delta(
+                peer,
+                &nonce,
+                report(
+                    BTreeMap::from([(first, executing), (second, executing)]),
+                    Default::default(),
+                    header.clone(),
+                ),
+            )?
+            .context("missing delta acknowledgment")?;
+        assert!(accepted.is_empty());
+        let before = {
+            let servers = scheduler.servers.lock().unwrap();
+            let worker = &servers[&peer];
+            assert_eq!(worker.native_headroom(), 14);
+            let observed = &worker.capabilities.native_placement.queue.jobs[&second];
+            worker.phase_age(second, observed, Instant::now())
+        };
+        scheduler.handle_update_job_state(first, peer, JobState::Complete)?;
+        let invalid = report(
+            BTreeMap::from([(
+                second,
+                dist::NativeJobProgress {
+                    remaining_input_bytes: 1,
+                    ..executing
+                },
+            )]),
+            Default::default(),
+            header.clone(),
+        );
+        assert!(
+            scheduler
+                .handle_worker_queue_delta(peer, &nonce, invalid)
+                .is_err()
+        );
+        let forgotten = scheduler
+            .handle_worker_queue_delta(
+                peer,
+                &nonce,
+                report(
+                    BTreeMap::from([(first, executing)]),
+                    Default::default(),
+                    header.clone(),
+                ),
+            )?
+            .context("missing delta acknowledgment")?;
+        assert_eq!(forgotten, vec![first]);
+        {
+            let servers = scheduler.servers.lock().unwrap();
+            let worker = &servers[&peer];
+            let queue = &worker.capabilities.native_placement.queue;
+            assert_eq!(queue.jobs[&first].phase, Phase::Terminal);
+            assert_eq!(queue.compiler_active, 1);
+            assert_eq!(worker.native_headroom(), 15);
+            assert!(worker.phase_age(second, &queue.jobs[&second], Instant::now()) >= before);
+            assert_eq!(queue.jobs[&second].phase, Phase::Executing);
+        }
+        header.compiler_active = 1;
+        scheduler.handle_worker_queue_delta(
+            peer,
+            &nonce,
+            report(
+                BTreeMap::new(),
+                std::collections::BTreeSet::from([first]),
+                header,
+            ),
+        )?;
+        let servers = scheduler.servers.lock().unwrap();
+        let worker = &servers[&peer];
+        assert!(
+            !worker
+                .capabilities
+                .native_placement
+                .queue
+                .jobs
+                .contains_key(&first)
+        );
+        assert_eq!(worker.native_headroom(), 15);
+        drop(servers);
         Ok(())
     }
 

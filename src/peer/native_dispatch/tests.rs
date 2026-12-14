@@ -900,13 +900,14 @@ fn compound_execution_age_includes_preflight_and_all_sandbox_attempts() {
 #[test]
 fn completion_reports_are_deadline_ordered_and_reconciliation_preserves_results() -> Result<()> {
     let (events, _event_receiver) = tokio::sync::mpsc::unbounded_channel();
-    let mut reservations = Reservations::new(1, 16 * 1024, events);
+    let mut reservations = Reservations::new(1024, 16 * 1024, events);
     let (states, _state_receiver) = mpsc::channel();
     let (_release, releases) = tokio::sync::watch::channel(HashSet::new());
     let owner: Arc<dyn ServerOutgoing> = Arc::new(RecordingRequester { states, releases });
     let started = Instant::now();
     for number in 0..1024_u64 {
         let id = JobId(number);
+        assert!(reservations.can_admit(1024));
         reservations.active.insert(
             id,
             Reservation {
@@ -928,6 +929,7 @@ fn completion_reports_are_deadline_ordered_and_reconciliation_preserves_results(
             reservations.reconcile_reporter(id);
         }
     }
+    reservations.reset_report();
     let now = Instant::now();
     let (ready, _) = reservations.due_reports(now, 1);
     let (first, generation, _) = ready.into_iter().next().context("missing oldest report")?;
@@ -941,6 +943,15 @@ fn completion_reports_are_deadline_ordered_and_reconciliation_preserves_results(
     let retry = next.context("missing retry deadline")?;
     assert!(retry > now);
     reservations.reconcile_reporter(JobId(1023));
+    let delta = reservations
+        .take_delta(now, NativeQueueSnapshot::storage_only())
+        .context("missing mutation report")?;
+    assert!(delta.changed.is_empty());
+    assert_eq!(
+        delta.removed,
+        std::collections::BTreeSet::from([JobId(1023)])
+    );
+
     let (ready, _) = reservations.due_reports(retry, 1);
     assert_eq!(ready.first().context("missing retried report")?.0, first);
     reservations.reconcile_reporter(first);

@@ -512,7 +512,12 @@ timestamps when read. Transfer and pipeline forecasts run concurrently,
 without holding the live worker registry or cost history locks. Pending
 allocations queue by compatible platform and address-space requirements;
 only available capacity grants bounded forecast work. A separate bounded lane
-handles optional recomputation quotes. Before
+handles optional recomputation quotes. Workers journal changed reservation IDs
+and send sparse progress/credit updates; the scheduler maintains raw phase
+and effective occupancy counters, preserving unrelated phase origins. Queue
+replies reconcile only explicitly unowned changed jobs. Full heartbeat samples
+repair registration and ownership state after reconnect or revision gaps,
+and periodically reconcile all assignments. Before
 reserving a job, the scheduler rechecks the selected worker's incarnation,
 health, platform and current headroom, as well as maintenance and any
 recomputation deadline. Source and replica ranking likewise use advisory
