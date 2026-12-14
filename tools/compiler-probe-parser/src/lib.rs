@@ -1,4 +1,5 @@
 mod expr;
+pub mod header_index;
 mod model;
 pub mod options;
 mod probe;
@@ -28,7 +29,7 @@ pub(crate) fn text<'s>(node: Node<'_>, source: &'s str) -> &'s str {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Macro {
     Object(String),
-    Function,
+    Function(Option<syntax::FunctionMacro>),
     Undefined,
     Unknown,
 }
@@ -64,7 +65,7 @@ impl State {
 
     pub(crate) fn defined(&self, name: &str, profile: &Profile) -> Option<bool> {
         match self.macros.get(name) {
-            Some(Macro::Object(_) | Macro::Function) => Some(true),
+            Some(Macro::Object(_) | Macro::Function(_)) => Some(true),
             Some(Macro::Undefined) => Some(false),
             Some(Macro::Unknown) => None,
             None => profile
@@ -553,7 +554,8 @@ impl<'a> Analyzer<'a> {
             "preproc_def" | "preproc_function_def" => {
                 if let Some(name) = node.child_by_field_name("name") {
                     let value = if kind == "preproc_function_def" {
-                        Macro::Function
+                        let rest = &self.source[name.end_byte()..node.end_byte()];
+                        Macro::Function(syntax::function_macro(rest))
                     } else {
                         Macro::Object(
                             node.child_by_field_name("value")

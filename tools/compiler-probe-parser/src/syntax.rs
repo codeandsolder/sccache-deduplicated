@@ -185,6 +185,194 @@ fn primitive_spelling(layout: TypeLayout, state: &State) -> Option<&'static str>
     .find(|name| state.types.get(*name).copied() == Some(layout))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FunctionMacro {
+    params: Vec<String>,
+    variadic: bool,
+    body: String,
+}
+
+pub(crate) fn function_macro(rest: &str) -> Option<FunctionMacro> {
+    let (params, body) = rest.strip_prefix('(')?.split_once(')')?;
+    let mut params: Vec<_> = params
+        .split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let variadic = params
+        .last()
+        .is_some_and(|p| p == "..." || p.ends_with("..."));
+    if variadic {
+        let last = params.last_mut()?;
+        *last = if last == "..." {
+            "__VA_ARGS__".into()
+        } else {
+            last.trim_end_matches("...").trim().into()
+        };
+    }
+    if params
+        .iter()
+        .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    {
+        return None;
+    }
+    Some(FunctionMacro {
+        params,
+        variadic,
+        body: body.trim().into(),
+    })
+}
+
+pub(crate) fn strip_comments(source: &str) -> String {
+    tokens(source)
+        .into_iter()
+        .map(|t| {
+            if t.kind == Kind::Trivia && (t.value.starts_with("/*") || t.value.starts_with("//")) {
+                " "
+            } else {
+                t.value
+            }
+        })
+        .collect()
+}
+
+fn significant_after(tokens: &[Token<'_>], i: usize) -> Option<usize> {
+    (i..tokens.len()).find(|&j| tokens[j].kind != Kind::Trivia)
+}
+
+fn macro_arguments<'a>(
+    tokens: &[Token<'a>],
+    start: usize,
+    source: &'a str,
+) -> Option<(Vec<&'a str>, usize)> {
+    if tokens.get(start)?.value != "(" {
+        return None;
+    }
+    let mut args = Vec::new();
+    let mut level = 1u32;
+    let mut from = tokens[start].start + 1;
+    for (i, t) in tokens.iter().enumerate().skip(start + 1) {
+        if t.kind != Kind::Punctuation {
+            continue;
+        }
+        match t.value {
+            "(" => level += 1,
+            ")" => {
+                level -= 1;
+                if level == 0 {
+                    args.push(&source[from..t.start]);
+                    return Some((args, i + 1));
+                }
+            }
+            "," if level == 1 => {
+                args.push(&source[from..t.start]);
+                from = t.start + 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn stringify_argument(arg: &str) -> String {
+    let mut value = String::new();
+    let mut space = false;
+    for t in tokens(arg) {
+        if t.kind == Kind::Trivia {
+            space = !value.is_empty();
+            continue;
+        }
+        if space {
+            value.push(' ');
+            space = false;
+        }
+        for ch in t.value.chars() {
+            if matches!(ch, '\\' | '"') {
+                value.push('\\');
+            }
+            value.push(ch);
+        }
+    }
+    format!("\"{value}\"")
+}
+
+fn substitute(
+    function: &FunctionMacro,
+    args: Vec<&str>,
+    state: &State,
+    pp: bool,
+    stack: &mut BTreeSet<String>,
+    depth: u8,
+) -> Option<String> {
+    // __VA_OPT__ and GNU comma deletion require a separate variadic rule.
+    if function.body.contains("__VA_OPT__") || function.body.contains(", ##") {
+        return None;
+    }
+    let mut args = args;
+    if function.params.is_empty() && args.len() == 1 && args[0].trim().is_empty() {
+        args.clear();
+    }
+    let fixed = function.params.len() - usize::from(function.variadic);
+    if args.len() < fixed || (!function.variadic && args.len() != fixed) {
+        return None;
+    }
+    let mut raw = args[..fixed]
+        .iter()
+        .map(|s| s.to_string())
+        .collect::<Vec<_>>();
+    if function.variadic {
+        raw.push(args[fixed..].join(","));
+    }
+    let expanded = raw
+        .iter()
+        .map(|a| expand_objects(a, state, pp, stack, depth + 1))
+        .collect::<Vec<_>>();
+    let body = tokens(&function.body);
+    let significant: Vec<_> = body.iter().filter(|t| t.kind != Kind::Trivia).collect();
+    let parameter = |s: &str| function.params.iter().position(|p| p == s);
+    let mut out = String::new();
+    let mut i = 0;
+    let mut paste = false;
+    let mut previous_end = 0;
+    while i < significant.len() {
+        let t = significant[i];
+        if t.value == "#" && significant.get(i + 1).is_some_and(|t| t.value == "#") {
+            paste = true;
+            i += 2;
+            continue;
+        }
+        let piece = if t.value == "#" {
+            let p = parameter(significant.get(i + 1)?.value)?;
+            i += 2;
+            stringify_argument(&raw[p])
+        } else {
+            let next_paste = significant.get(i + 1).is_some_and(|t| t.value == "#")
+                && significant.get(i + 2).is_some_and(|t| t.value == "#");
+            i += 1;
+            if let Some(p) = parameter(t.value) {
+                if paste || next_paste {
+                    raw[p].trim().to_owned()
+                } else {
+                    expanded[p].clone()
+                }
+            } else {
+                t.value.to_owned()
+            }
+        };
+        if !paste && !out.is_empty() && (previous_end != t.start || t.kind != Kind::Punctuation) {
+            out.push(' ');
+        }
+        out.push_str(&piece);
+        previous_end = significant[i - 1].start + significant[i - 1].value.len();
+        paste = false;
+    }
+    if paste {
+        return None;
+    }
+    Some(out)
+}
+
 fn expand_objects(
     source: &str,
     state: &State,
@@ -198,7 +386,10 @@ fn expand_objects(
     let tokens = tokens(source);
     let mut out = String::new();
     let mut protect = false;
-    for token in tokens {
+    let mut i = 0;
+    while i < tokens.len() {
+        let token = tokens[i];
+        i += 1;
         if token.kind != Kind::Identifier {
             out.push_str(token.value);
             continue;
@@ -214,21 +405,41 @@ fn expand_objects(
             out.push_str(name);
             continue;
         }
-        if let Some(Macro::Object(body)) = state.macros.get(name)
-            && !body.contains("##")
-            && stack.insert(name.into())
-        {
-            // Separate replacement tokens from their neighbors; expansion
-            // changes precedence, so the complete expression is reparsed.
-            out.push(' ');
-            out.push_str(&expand_objects(body, state, pp, stack, depth + 1));
-            out.push(' ');
-            stack.remove(name);
-        } else {
+        if stack.contains(name) {
             out.push_str(name);
+            continue;
+        }
+        match state.macros.get(name) {
+            Some(Macro::Object(body)) if !body.contains("##") => {
+                stack.insert(name.into());
+                out.push(' ');
+                out.push_str(&expand_objects(body, state, pp, stack, depth + 1));
+                out.push(' ');
+                stack.remove(name);
+            }
+            Some(Macro::Function(Some(function))) => {
+                if let Some(open) = significant_after(&tokens, i)
+                    && let Some((args, end)) = macro_arguments(&tokens, open, source)
+                    && let Some(replacement) = substitute(function, args, state, pp, stack, depth)
+                {
+                    stack.insert(name.into());
+                    out.push(' ');
+                    out.push_str(&expand_objects(&replacement, state, pp, stack, depth + 1));
+                    out.push(' ');
+                    stack.remove(name);
+                    i = end;
+                } else {
+                    out.push_str(name);
+                }
+            }
+            _ => out.push_str(name),
         }
     }
     out
+}
+
+pub(crate) fn expand_code(source: &str, state: &State) -> String {
+    expand_objects(source, state, false, &mut BTreeSet::new(), 0)
 }
 
 /// Resolve object-like macro expansion and typedef-dependent scalar casts before
@@ -496,4 +707,63 @@ pub(crate) fn only_directives(source: &str, directives: &[Directive]) -> bool {
     tokens(&source[cursor..])
         .iter()
         .all(|t| t.kind == Kind::Trivia)
+}
+
+pub(crate) fn canonical_gnu_tokens(source: &str) -> String {
+    tokens(source)
+        .into_iter()
+        .map(|t| {
+            if t.kind != Kind::Identifier {
+                return t.value;
+            }
+            match t.value {
+                "__signed__" | "__signed" => "signed",
+                "__const__" | "__const" => "const",
+                "__volatile__" | "__volatile" => "volatile",
+                "__restrict__" | "__restrict" => "restrict",
+                "__inline__" | "__inline" => "inline",
+                _ => t.value,
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn expand_preprocessor(
+    source: &str,
+    state: &State,
+    profile: &crate::Profile,
+) -> Option<String> {
+    let expanded = expand_objects(source, state, true, &mut BTreeSet::new(), 0);
+    let list = tokens(&expanded);
+    let mut out = String::new();
+    let mut i = 0;
+    while i < list.len() {
+        let t = list[i];
+        if t.kind != Kind::Identifier || t.value != "defined" {
+            out.push_str(t.value);
+            i += 1;
+            continue;
+        }
+        let next = significant_after(&list, i + 1)?;
+        let parens = list[next].value == "(";
+        let operand = if parens {
+            significant_after(&list, next + 1)?
+        } else {
+            next
+        };
+        if list[operand].kind != Kind::Identifier {
+            return None;
+        }
+        let value = state.defined(list[operand].value, profile)?;
+        i = operand + 1;
+        if parens {
+            let close = significant_after(&list, i)?;
+            if list[close].value != ")" {
+                return None;
+            }
+            i = close + 1;
+        }
+        out.push_str(if value { " 1 " } else { " 0 " });
+    }
+    Some(out)
 }

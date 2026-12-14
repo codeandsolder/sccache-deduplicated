@@ -16,6 +16,8 @@ pub struct InvocationAnalysis {
     pub analysis: Analysis,
     pub options: Vec<OptionObservation>,
     pub decision: Option<ProbeDecision>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub header_report: Option<crate::header_index::HeaderReport>,
 }
 
 fn children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
@@ -296,7 +298,7 @@ pub fn analyze_invocation(
                 OptionStatus::Accepted | OptionStatus::OtherLanguage
             )
         });
-    let decision = if invalid_option {
+    let mut decision = if invalid_option {
         Some(ProbeDecision {
             kind: "driver_option",
             answer: false,
@@ -327,9 +329,24 @@ pub fn analyze_invocation(
     } else {
         None
     };
+    let header_report = if decision.is_none() && known_options && mode == Mode::Compile {
+        profile
+            .header_index
+            .as_ref()
+            .map(|config| crate::header_index::scan_headers(source, language, profile, config))
+    } else {
+        None
+    };
+    if let Some(answer) = header_report.as_ref().and_then(|report| report.decision) {
+        decision = Some(ProbeDecision {
+            kind: "header_semantics",
+            answer,
+        });
+    }
     InvocationAnalysis {
         analysis,
         options,
         decision,
+        header_report,
     }
 }

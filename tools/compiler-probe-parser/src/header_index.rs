@@ -1,0 +1,1186 @@
+//! Header-aware C capability analysis. The preprocessing environment is
+//! explicitly supplied by the caller; an unresolved directive never certifies
+//! a complete header inventory.
+use crate::{
+    Language, Macro, Profile, State, TypeLayout,
+    expr::{Evaluator, Value},
+    named_children, parser, syntax, text,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use tree_sitter::Node;
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct HeaderConfig {
+    /// Names proven absent at the start of this preprocessing session.
+    pub initially_undefined: BTreeSet<String>,
+    /// Complete initial macro environment, not merely a list of common macros.
+    pub complete_predefines: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct HeaderReport {
+    pub files: Vec<PathBuf>,
+    pub unresolved: Vec<String>,
+    pub syntax_errors: usize,
+    pub syntax_issues: Vec<String>,
+    pub declarations: usize,
+    pub types: usize,
+    pub aggregates: usize,
+    pub decision: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Aggregate {
+    fields: BTreeMap<String, String>,
+    layout: Option<TypeLayout>,
+    complete: bool,
+    fields_complete: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Index {
+    names: BTreeSet<String>,
+    typedefs: BTreeMap<String, String>,
+    aggregates: BTreeMap<String, Aggregate>,
+    variables: BTreeMap<String, String>,
+}
+
+struct Scan<'a> {
+    profile: &'a Profile,
+    state: State,
+    language: Language,
+    report: HeaderReport,
+    stack: Vec<PathBuf>,
+    once: BTreeSet<PathBuf>,
+    index: Index,
+}
+
+fn identifier_prefix(s: &str) -> &str {
+    let n = s
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        .count();
+    &s[..n]
+}
+
+fn directive_arg(source: &str, d: &syntax::Directive) -> String {
+    let raw = source[d.start..d.end]
+        .replace("\\\r\n", "")
+        .replace("\\\n", "");
+    let after_hash = raw.trim_start_matches('#').trim_start();
+    let argument = after_hash.strip_prefix(&d.name).unwrap_or("");
+    syntax::strip_comments(argument).trim().to_owned()
+}
+
+fn and(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    match (a, b) {
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (Some(true), Some(true)) => Some(true),
+        _ => None,
+    }
+}
+fn not(a: Option<bool>) -> Option<bool> {
+    a.map(|v| !v)
+}
+
+struct Frame {
+    parent: Option<bool>,
+    remaining: Option<bool>,
+}
+
+fn decl_name(node: Node<'_>, source: &str) -> Option<String> {
+    if node.is_missing() {
+        return None;
+    }
+    if matches!(
+        node.kind(),
+        "identifier" | "field_identifier" | "type_identifier" | "primitive_type"
+    ) {
+        return Some(text(node, source).into());
+    }
+    if let Some(inner) = node.child_by_field_name("declarator") {
+        return decl_name(inner, source);
+    }
+    if matches!(
+        node.kind(),
+        "parenthesized_declarator" | "parenthesized_expression"
+    ) {
+        return decl_name(node.named_child(0)?, source);
+    }
+    None
+}
+
+fn children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
+    named_children(node)
+        .into_iter()
+        .filter(|n| n.kind() != "comment")
+}
+
+fn tag_name(node: Node<'_>, source: &str) -> Option<String> {
+    let kind = match node.kind() {
+        "struct_specifier" => "struct",
+        "union_specifier" => "union",
+        "enum_specifier" => "enum",
+        _ => return None,
+    };
+    let name = text(node.child_by_field_name("name")?, source);
+    Some(format!("{kind} {name}"))
+}
+
+fn normalize_type(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+impl Index {
+    fn canonical(&self, name: &str) -> String {
+        let mut current = name;
+        let mut seen = BTreeSet::new();
+        while let Some(next) = self.typedefs.get(current) {
+            if !seen.insert(current) {
+                break;
+            }
+            current = next;
+        }
+        current.into()
+    }
+
+    fn complete_type(&self, name: &str, state: &State) -> Option<bool> {
+        let name = self.canonical(name);
+        if state.types.contains_key(&name) || self.aggregates.get(&name).is_some_and(|a| a.complete)
+        {
+            Some(true)
+        } else if self.aggregates.contains_key(&name) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    fn field(&self, ty: &str, name: &str) -> Option<String> {
+        self.aggregates
+            .get(&self.canonical(ty))?
+            .fields
+            .get(name)
+            .cloned()
+    }
+}
+
+impl<'a> Scan<'a> {
+    fn new(profile: &'a Profile, config: &HeaderConfig, language: Language) -> Self {
+        let mut state = State::new(profile);
+        for name in &config.initially_undefined {
+            state.macros.entry(name.clone()).or_insert(Macro::Undefined);
+        }
+        state.missing_macros_known = config.complete_predefines;
+        Self {
+            profile,
+            state,
+            language,
+            report: HeaderReport::default(),
+            stack: Vec::new(),
+            once: BTreeSet::new(),
+            index: Index::default(),
+        }
+    }
+
+    fn problem(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        if self.report.unresolved.len() < 64 && !self.report.unresolved.contains(&message) {
+            self.report.unresolved.push(message);
+        }
+    }
+
+    fn condition(&self, kind: &str, arg: &str) -> Option<bool> {
+        if matches!(kind, "ifdef" | "ifndef" | "elifdef" | "elifndef") {
+            let name = identifier_prefix(arg);
+            if name.is_empty() {
+                return None;
+            }
+            return self.state.defined(name, self.profile).map(|v| {
+                if matches!(kind, "ifndef" | "elifndef") {
+                    !v
+                } else {
+                    v
+                }
+            });
+        }
+        let evaluator = Evaluator {
+            profile: self.profile,
+            state: &self.state,
+            language: self.language,
+        };
+        let wrapper = format!("#if {arg}\n#endif\n");
+        let input = syntax::parser_input(&wrapper);
+        let direct = parser(self.language)
+            .parse(input.as_ref(), None)
+            .and_then(|tree| {
+                let condition = tree
+                    .root_node()
+                    .named_child(0)?
+                    .child_by_field_name("condition")?;
+                if condition.has_error() {
+                    None
+                } else {
+                    evaluator.eval(condition, &wrapper, true).map(Value::truth)
+                }
+            });
+        direct.or_else(|| evaluator.preprocessor_truth(arg))
+    }
+
+    fn resolve(
+        &self,
+        name: &str,
+        quoted: bool,
+        next: bool,
+        current: Option<&Path>,
+    ) -> Option<PathBuf> {
+        let path = Path::new(name);
+        if path.is_absolute() {
+            return path.is_file().then(|| path.to_owned());
+        }
+        let mut roots = Vec::new();
+        if quoted && !next {
+            if let Some(dir) = current.and_then(Path::parent) {
+                roots.push(dir.to_owned());
+            }
+            roots.extend(self.profile.quote_dirs.iter().cloned());
+        }
+        roots.extend(self.profile.include_dirs.iter().cloned());
+        let mut passed = !next;
+        let canonical_current = current.and_then(|p| p.canonicalize().ok());
+        let current_root = current
+            .and_then(|current| roots.iter().position(|root| current.starts_with(root)))
+            .or_else(|| {
+                canonical_current.as_ref().and_then(|current| {
+                    roots.iter().position(|root| {
+                        root.canonicalize()
+                            .ok()
+                            .is_some_and(|root| current.starts_with(root))
+                    })
+                })
+            });
+        for (i, root) in roots.into_iter().enumerate() {
+            if !passed {
+                if Some(i) == current_root {
+                    passed = true;
+                }
+                continue;
+            }
+            let path = root.join(name);
+            if path.is_file() {
+                if next
+                    && path
+                        .canonicalize()
+                        .ok()
+                        .is_some_and(|p| Some(p) == canonical_current)
+                {
+                    continue;
+                }
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    fn define(&mut self, arg: &str, uncertain: bool) {
+        let name = identifier_prefix(arg);
+        if name.is_empty() {
+            self.problem("invalid macro definition");
+            return;
+        }
+        let rest = &arg[name.len()..];
+        let value = if uncertain {
+            Macro::Unknown
+        } else if rest.starts_with('(') {
+            Macro::Function(syntax::function_macro(rest))
+        } else {
+            Macro::Object(rest.trim().into())
+        };
+        self.state.macros.insert(name.into(), value);
+    }
+
+    fn include(&mut self, arg: &str, next: bool, current: Option<&Path>) {
+        let expanded = if arg.starts_with('<') || arg.starts_with('"') {
+            arg.to_owned()
+        } else {
+            syntax::expand_code(arg, &self.state)
+        };
+        let arg = expanded.trim();
+        let (name, quoted) =
+            if let Some(s) = arg.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                (s, true)
+            } else if let Some(s) = arg.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
+                (s, false)
+            } else {
+                self.problem(format!("unresolved include operand: {arg}"));
+                return;
+            };
+        let Some(path) = self.resolve(name, quoted, next, current) else {
+            self.problem(format!("unresolved header: {name}"));
+            return;
+        };
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+        if self.once.contains(&canonical) {
+            return;
+        }
+        if self.stack.len() >= 64 {
+            self.problem(format!("include depth: {name}"));
+            return;
+        }
+        // A guarded recursive inclusion is legal; let its guard suppress it.
+        if self.stack.iter().filter(|p| **p == canonical).count() >= 2 {
+            self.problem(format!("include cycle: {name}"));
+            return;
+        }
+        let Ok(source) = std::fs::read_to_string(&path) else {
+            self.problem(format!("unreadable header: {name}"));
+            return;
+        };
+        self.stack.push(canonical.clone());
+        if !self.report.files.contains(&canonical) {
+            self.report.files.push(canonical);
+        }
+        let code = self.preprocess(&source, Some(&path));
+        self.index_code(&code);
+        self.stack.pop();
+    }
+
+    fn preprocess(&mut self, source: &str, current: Option<&Path>) -> String {
+        let mut out = String::new();
+        let mut activity = Some(true);
+        let mut frames = Vec::new();
+        let mut cursor = 0;
+        for d in syntax::directives(source) {
+            if activity == Some(true) {
+                out.push_str(&syntax::expand_code(&source[cursor..d.start], &self.state));
+            }
+            out.push('\n');
+            cursor = d.end;
+            let arg = directive_arg(source, &d);
+            match d.name.as_str() {
+                "if" | "ifdef" | "ifndef" => {
+                    let condition = if activity == Some(false) {
+                        Some(false)
+                    } else {
+                        self.condition(&d.name, &arg)
+                    };
+                    if condition.is_none() && activity != Some(false) {
+                        self.problem(format!("condition: {arg}"));
+                    }
+                    frames.push(Frame {
+                        parent: activity,
+                        remaining: and(activity, not(condition)),
+                    });
+                    activity = and(activity, condition);
+                }
+                "elif" | "elifdef" | "elifndef" => {
+                    let Some(frame) = frames.last_mut() else {
+                        self.problem("unmatched elif");
+                        continue;
+                    };
+                    let condition = if frame.remaining == Some(false) {
+                        Some(false)
+                    } else {
+                        self.condition(&d.name, &arg)
+                    };
+                    if condition.is_none() && frame.remaining != Some(false) {
+                        self.problem(format!("condition: {arg}"));
+                    }
+                    activity = and(frame.remaining, condition);
+                    frame.remaining = and(frame.remaining, not(condition));
+                }
+                "else" => {
+                    let Some(frame) = frames.last_mut() else {
+                        self.problem("unmatched else");
+                        continue;
+                    };
+                    activity = frame.remaining;
+                    frame.remaining = Some(false);
+                }
+                "endif" => {
+                    if let Some(frame) = frames.pop() {
+                        activity = frame.parent;
+                    } else {
+                        self.problem("unmatched endif");
+                    }
+                }
+                _ if activity == Some(false) => {}
+                "define" => self.define(&arg, activity.is_none()),
+                "undef" => {
+                    let name = identifier_prefix(&arg);
+                    self.state.macros.insert(
+                        name.into(),
+                        if activity.is_none() {
+                            Macro::Unknown
+                        } else {
+                            Macro::Undefined
+                        },
+                    );
+                }
+                "include" | "include_next" if activity == Some(true) => {
+                    self.include(&arg, d.name == "include_next", current)
+                }
+                "include" | "include_next" => self.problem(format!("conditional include: {arg}")),
+                "error" => self.problem(format!("preprocessor error: {arg}")),
+                "pragma" if activity == Some(true) && arg == "once" => {
+                    if let Some(path) = current.and_then(|p| p.canonicalize().ok()) {
+                        self.once.insert(path);
+                    }
+                }
+                "pragma" if arg.starts_with("pack") => {
+                    self.problem(format!("packing directive: {arg}"))
+                }
+                "pragma" | "line" | "warning" | "" => {}
+                _ => self.problem(format!("directive {}: {arg}", d.name)),
+            }
+        }
+        if activity == Some(true) {
+            out.push_str(&syntax::expand_code(&source[cursor..], &self.state));
+        }
+        if !frames.is_empty() {
+            self.problem("unterminated conditional");
+        }
+        out
+    }
+
+    fn layout(&self, ty: &str) -> Option<TypeLayout> {
+        let canonical = self.index.canonical(ty);
+        self.state
+            .types
+            .get(&canonical)
+            .copied()
+            .or_else(|| self.index.aggregates.get(&canonical)?.layout)
+    }
+
+    fn type_name(&mut self, node: Node<'_>, source: &str) -> String {
+        if matches!(
+            node.kind(),
+            "struct_specifier" | "union_specifier" | "enum_specifier"
+        ) {
+            let name = tag_name(node, source).unwrap_or_else(|| {
+                format!(
+                    "<anonymous:{}:{}>",
+                    self.report.files.len(),
+                    node.start_byte()
+                )
+            });
+            if let Some(body) = node.child_by_field_name("body") {
+                if node.kind() == "enum_specifier" {
+                    for enumerator in children(body) {
+                        if let Some(name) = enumerator.child_by_field_name("name") {
+                            self.index.names.insert(text(name, source).into());
+                        }
+                    }
+                    // Ordinary C enums use int-sized representation unless
+                    // enumerators or compiler flags require a different type.
+                    let layout = self.state.types.get("int").copied();
+                    self.index.aggregates.insert(
+                        name.clone(),
+                        Aggregate {
+                            complete: true,
+                            fields: BTreeMap::new(),
+                            layout,
+                            fields_complete: true,
+                        },
+                    );
+                } else {
+                    self.aggregate(&name, node, body, source);
+                }
+            } else {
+                self.index.aggregates.entry(name.clone()).or_default();
+            }
+            name
+        } else {
+            normalize_type(text(node, source))
+        }
+    }
+
+    fn declarator_type(
+        &self,
+        decl: Node<'_>,
+        base: &str,
+        source: &str,
+    ) -> (String, Option<TypeLayout>) {
+        let mut current = decl;
+        let mut ty = base.to_owned();
+        let mut layout = self.layout(base);
+        loop {
+            match current.kind() {
+                "pointer_declarator" | "abstract_pointer_declarator" => {
+                    ty.push_str(" *");
+                    layout = self.profile.pointer;
+                }
+                "array_declarator" | "abstract_array_declarator" => {
+                    let n = current
+                        .child_by_field_name("size")
+                        .and_then(|n| {
+                            Evaluator {
+                                profile: self.profile,
+                                state: &self.state,
+                                language: self.language,
+                            }
+                            .eval(n, source, false)
+                        })
+                        .and_then(Value::nonnegative)
+                        .and_then(|n| u32::try_from(n).ok());
+                    ty.push_str("[]");
+                    layout = layout.and_then(|l| {
+                        Some(TypeLayout {
+                            size: l.size.checked_mul(n?)?,
+                            align: l.align,
+                            signed: None,
+                            rank: 0,
+                        })
+                    });
+                }
+                "function_declarator" | "abstract_function_declarator" => {
+                    ty.push_str("()");
+                    layout = None;
+                }
+                _ => {}
+            }
+            if let Some(inner) = current.child_by_field_name("declarator") {
+                current = inner;
+            } else if current.kind() == "parenthesized_declarator" {
+                if let Some(inner) = current.named_child(0) {
+                    current = inner;
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        (ty, layout)
+    }
+
+    fn aggregate(&mut self, name: &str, node: Node<'_>, body: Node<'_>, source: &str) {
+        let mut fields = BTreeMap::new();
+        let mut fields_complete = true;
+        let mut size = Some(0u32);
+        let mut align = 1u32;
+        let union = node.kind() == "union_specifier";
+        let annotated = children(node).any(|n| n.kind().contains("attribute"));
+        for field in children(body) {
+            if field.kind() != "field_declaration" {
+                size = None;
+                fields_complete = false;
+                continue;
+            }
+            let Some(base) = field.child_by_field_name("type") else {
+                size = None;
+                continue;
+            };
+            let base = self.type_name(base, source);
+            let mut cursor = field.walk();
+            let decls: Vec<_> = field
+                .children_by_field_name("declarator", &mut cursor)
+                .collect();
+            if decls.is_empty() {
+                fields_complete = false;
+            }
+            if decls.is_empty()
+                || children(field)
+                    .any(|n| n.kind().contains("attribute") || n.kind().contains("bitfield"))
+            {
+                size = None;
+            }
+            for decl in decls {
+                let (ty, layout) = self.declarator_type(decl, &base, source);
+                if let Some(field_name) = decl_name(decl, source) {
+                    fields.insert(field_name, ty);
+                }
+                if let Some(l) = layout {
+                    if l.align == 0 {
+                        size = None;
+                        continue;
+                    }
+                    align = align.max(l.align);
+                    size = size.and_then(|s| {
+                        if union {
+                            Some(s.max(l.size))
+                        } else {
+                            round_up(s, l.align)?.checked_add(l.size)
+                        }
+                    });
+                } else {
+                    size = None;
+                }
+            }
+        }
+        let layout = if annotated {
+            None
+        } else {
+            size.and_then(|s| {
+                Some(TypeLayout {
+                    size: round_up(s, align)?,
+                    align,
+                    signed: None,
+                    rank: 0,
+                })
+            })
+        };
+        if let Some(layout) = layout {
+            self.state.types.insert(name.into(), layout);
+        }
+        self.index.aggregates.insert(
+            name.into(),
+            Aggregate {
+                fields,
+                layout,
+                complete: true,
+                fields_complete,
+            },
+        );
+    }
+
+    fn index_node(&mut self, node: Node<'_>, source: &str) {
+        match node.kind() {
+            "translation_unit" | "linkage_specification" | "declaration_list" => {
+                for child in children(node) {
+                    self.index_node(child, source);
+                }
+            }
+            "struct_specifier" | "union_specifier" | "enum_specifier" => {
+                self.type_name(node, source);
+            }
+            "declaration" | "type_definition" | "function_definition" => {
+                let Some(base) = node.child_by_field_name("type") else {
+                    return;
+                };
+                let base = self.type_name(base, source);
+                let mut cursor = node.walk();
+                for decl in node.children_by_field_name("declarator", &mut cursor) {
+                    let Some(name) = decl_name(decl, source) else {
+                        continue;
+                    };
+                    let (ty, layout) = self.declarator_type(decl, &base, source);
+                    if node.kind() == "type_definition" {
+                        self.index.typedefs.insert(name.clone(), ty);
+                        if let Some(layout) = layout {
+                            self.state.types.insert(name, layout);
+                        }
+                    } else {
+                        self.index.names.insert(name.clone());
+                        self.index.variables.insert(name, ty);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn index_code(&mut self, source: &str) {
+        if source.trim().is_empty() {
+            return;
+        }
+        let source = syntax::canonical_gnu_tokens(source);
+        let Some(tree) = parser(self.language).parse(&source, None) else {
+            self.problem("header parse cancelled");
+            return;
+        };
+        let mut pending = vec![tree.root_node()];
+        while let Some(node) = pending.pop() {
+            if node.is_missing()
+                && node.kind() == "field_identifier"
+                && node.parent().is_some_and(|p| {
+                    p.kind() == "field_declaration"
+                        && children(p).any(|n| n.kind() == "bitfield_clause")
+                })
+            {
+                // Tree-sitter's C grammar inserts a missing field name for a
+                // valid unnamed bit-field. This is not a compiler error.
+                continue;
+            }
+            if node.is_missing() || node.is_error() {
+                self.report.syntax_errors += 1;
+                if self.report.syntax_issues.len() < 12 {
+                    let context = node.parent().map_or(node, |p| p);
+                    let snippet = text(context, &source).chars().take(180).collect::<String>();
+                    self.report.syntax_issues.push(format!(
+                        "{}: {}: {}",
+                        self.stack
+                            .last()
+                            .map_or_else(String::new, |p| p.display().to_string()),
+                        node.kind(),
+                        snippet
+                    ));
+                }
+            }
+            let mut cursor = node.walk();
+            pending.extend(node.children(&mut cursor));
+        }
+        self.index_node(tree.root_node(), &source);
+    }
+}
+
+fn round_up(n: u32, alignment: u32) -> Option<u32> {
+    if alignment == 0 {
+        return None;
+    }
+    n.checked_add(alignment - 1)
+        .map(|n| n / alignment * alignment)
+}
+
+pub(crate) fn scan_headers(
+    source: &str,
+    language: Language,
+    profile: &Profile,
+    config: &HeaderConfig,
+) -> HeaderReport {
+    let mut scan = Scan::new(profile, config, language);
+    let active = scan.preprocess(source, None);
+    scan.report.declarations = scan.index.names.len();
+    scan.report.types = scan.index.typedefs.len();
+    scan.report.aggregates = scan.index.aggregates.len();
+    scan.report.decision = scan.query(&active);
+    scan.report
+}
+#[derive(Clone, Debug)]
+struct Local {
+    ty: String,
+    array_len: Option<u128>,
+}
+
+impl Scan<'_> {
+    fn inventory_complete(&self) -> bool {
+        self.report.unresolved.is_empty() && self.report.syntax_errors == 0
+    }
+
+    fn unknown_or_absent(&self) -> Option<bool> {
+        self.inventory_complete().then_some(false)
+    }
+
+    fn type_exists(&self, ty: &str, complete: bool) -> Option<bool> {
+        if ty == "void" {
+            return Some(!complete);
+        }
+        if ty.ends_with(" *") {
+            return Some(true);
+        }
+        if self.index.typedefs.contains_key(ty) {
+            let canonical = self.index.canonical(ty);
+            if canonical.ends_with(" *")
+                || canonical.ends_with(" *()")
+                || canonical.ends_with("() *")
+            {
+                return Some(true);
+            }
+            if canonical == ty {
+                return None;
+            }
+            return self
+                .index
+                .complete_type(ty, &self.state)
+                .or_else(|| self.state.types.contains_key(ty).then_some(true))
+                .or_else(|| {
+                    if complete {
+                        self.unknown_or_absent()
+                    } else {
+                        Some(true)
+                    }
+                });
+        }
+        if let Some(aggregate) = self.index.aggregates.get(ty) {
+            return if !complete || aggregate.complete {
+                Some(true)
+            } else {
+                self.unknown_or_absent()
+            };
+        }
+        if matches!(
+            ty,
+            "char"
+                | "signed char"
+                | "unsigned char"
+                | "short"
+                | "short int"
+                | "signed short"
+                | "signed short int"
+                | "unsigned short"
+                | "unsigned short int"
+                | "int"
+                | "signed"
+                | "signed int"
+                | "unsigned"
+                | "unsigned int"
+                | "long"
+                | "long int"
+                | "signed long"
+                | "signed long int"
+                | "unsigned long"
+                | "unsigned long int"
+                | "long long"
+                | "long long int"
+                | "signed long long"
+                | "signed long long int"
+                | "unsigned long long"
+                | "unsigned long long int"
+                | "float"
+                | "double"
+                | "long double"
+                | "_Bool"
+                | "__int128"
+                | "unsigned __int128"
+        ) {
+            return Some(self.state.types.contains_key(ty));
+        }
+        if !complete && ty.starts_with("struct ") || !complete && ty.starts_with("union ") {
+            // An incomplete tag can be introduced by a pointer declaration.
+            return Some(true);
+        }
+        self.unknown_or_absent()
+    }
+
+    fn name_exists(
+        &self,
+        name: &str,
+        locals: &BTreeMap<String, Local>,
+        allow_typedef: bool,
+    ) -> Option<bool> {
+        if locals.contains_key(name)
+            || self.index.names.contains(name)
+            || (allow_typedef && self.index.typedefs.contains_key(name))
+        {
+            return Some(true);
+        }
+        // Macro names that expand to themselves (usually enum constants) do
+        // not create a C identifier. A function-like macro without a call
+        // also does not create one.
+        self.unknown_or_absent()
+    }
+
+    fn descriptor(&self, node: Node<'_>, source: &str) -> Option<(String, bool)> {
+        let base = node.child_by_field_name("type")?;
+        let name = tag_name(base, source).unwrap_or_else(|| normalize_type(text(base, source)));
+        if let Some(decl) = node.child_by_field_name("declarator") {
+            if decl.kind() == "abstract_pointer_declarator" {
+                Some((name, true))
+            } else {
+                None
+            }
+        } else {
+            Some((name, false))
+        }
+    }
+
+    fn expr_type(
+        &self,
+        node: Node<'_>,
+        source: &str,
+        locals: &BTreeMap<String, Local>,
+    ) -> Option<String> {
+        match node.kind() {
+            "identifier" => {
+                let name = text(node, source);
+                locals
+                    .get(name)
+                    .map(|local| local.ty.clone())
+                    .or_else(|| self.index.variables.get(name).cloned())
+            }
+            "parenthesized_expression" => self.expr_type(node.named_child(0)?, source, locals),
+            "field_expression" => {
+                let parent =
+                    self.expr_type(node.child_by_field_name("argument")?, source, locals)?;
+                let field = text(node.child_by_field_name("field")?, source);
+                let pointer = node
+                    .child_by_field_name("operator")
+                    .is_some_and(|op| text(op, source) == "->");
+                let parent = if pointer {
+                    parent.strip_suffix(" *")?
+                } else {
+                    &parent
+                };
+                self.index.field(parent, field)
+            }
+            "subscript_expression" => {
+                let ty = self.expr_type(node.child_by_field_name("argument")?, source, locals)?;
+                Some(ty.strip_suffix("[]")?.to_owned())
+            }
+            _ => None,
+        }
+    }
+
+    fn check_expr(
+        &self,
+        node: Node<'_>,
+        source: &str,
+        locals: &BTreeMap<String, Local>,
+        allow_typedef: bool,
+    ) -> Option<bool> {
+        match node.kind() {
+            "number_literal" | "char_literal" => Some(true),
+            "identifier" => self.name_exists(text(node, source), locals, allow_typedef),
+            "parenthesized_expression" => {
+                self.check_expr(node.named_child(0)?, source, locals, allow_typedef)
+            }
+            "sizeof_expression" | "alignof_expression" => {
+                if let Some(ty) = node.child_by_field_name("type") {
+                    let (name, pointer) = self.descriptor(ty, source)?;
+                    self.type_exists(&name, !pointer)
+                } else {
+                    let mut expr = node.child_by_field_name("value")?;
+                    while expr.kind() == "parenthesized_expression" {
+                        expr = expr.named_child(0)?;
+                    }
+                    if expr.kind() == "identifier" {
+                        let name = text(expr, source);
+                        if self.index.typedefs.contains_key(name) {
+                            return self.type_exists(name, true);
+                        }
+                    }
+                    if let Some(name) = self.expr_type(expr, source, locals) {
+                        return self.type_exists(&name, true);
+                    }
+                    self.check_expr(expr, source, locals, false)
+                }
+            }
+            "cast_expression" => {
+                let (ty, pointer) = self.descriptor(node.child_by_field_name("type")?, source)?;
+                // A void cast is useful for type/member probes; other casts
+                // need conversion rules, which are handled only for integer
+                // constant expressions here.
+                if ty == "void" && !pointer {
+                    self.check_expr(node.child_by_field_name("value")?, source, locals, false)
+                } else {
+                    Evaluator {
+                        profile: self.profile,
+                        state: &self.state,
+                        language: self.language,
+                    }
+                    .eval(node, source, false)
+                    .map(|_| true)
+                }
+            }
+            "field_expression" => {
+                let argument = node.child_by_field_name("argument")?;
+                if self.check_expr(argument, source, locals, false) == Some(false) {
+                    return Some(false);
+                }
+                let parent = self.expr_type(argument, source, locals)?;
+                let pointer = node
+                    .child_by_field_name("operator")
+                    .is_some_and(|op| text(op, source) == "->");
+                let parent = if pointer {
+                    parent.strip_suffix(" *")?
+                } else {
+                    &parent
+                };
+                let field = text(node.child_by_field_name("field")?, source);
+                if self.index.field(parent, field).is_some() {
+                    Some(true)
+                } else if self
+                    .index
+                    .aggregates
+                    .get(&self.index.canonical(parent))
+                    .is_some_and(|a| a.complete && a.fields_complete)
+                {
+                    self.unknown_or_absent()
+                } else {
+                    None
+                }
+            }
+            "subscript_expression" => {
+                let base = node.child_by_field_name("argument")?;
+                if base.kind() != "identifier" {
+                    return None;
+                }
+                let name = text(base, source);
+                let local = locals.get(name)?;
+                let len = local.array_len?;
+                let index = Evaluator {
+                    profile: self.profile,
+                    state: &self.state,
+                    language: self.language,
+                }
+                .eval(node.child_by_field_name("index")?, source, false)?
+                .nonnegative()?;
+                // Out-of-bounds indexing is not itself a C compilation
+                // error; leave undefined-behavior cases unanswered.
+                (index < len).then_some(true)
+            }
+            "assignment_expression" => {
+                let lhs = node.child_by_field_name("left")?;
+                let rhs = node.child_by_field_name("right")?;
+                if lhs.kind() == "subscript_expression" && rhs.kind() == "number_literal" {
+                    and(
+                        self.check_expr(lhs, source, locals, false),
+                        self.check_expr(rhs, source, locals, false),
+                    )
+                } else {
+                    None
+                }
+            }
+            "unary_expression" | "binary_expression" | "conditional_expression" => Evaluator {
+                profile: self.profile,
+                state: &self.state,
+                language: self.language,
+            }
+            .eval(node, source, false)
+            .map(|_| true),
+            "call_expression" => {
+                let mut result = Some(true);
+                let args = node.child_by_field_name("arguments")?;
+                for arg in children(args) {
+                    result = and(result, self.check_expr(arg, source, locals, false));
+                }
+                // Do not infer prototype compatibility merely from the
+                // presence of a declaration. Missing arguments are negative
+                // constraints, but valid arguments require signature checking.
+                if result == Some(false) {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            "string_literal" | "concatenated_string" => Some(true),
+            _ => None,
+        }
+    }
+
+    fn check_declaration(
+        &self,
+        node: Node<'_>,
+        source: &str,
+        locals: &mut BTreeMap<String, Local>,
+    ) -> Option<bool> {
+        let base_node = node.child_by_field_name("type")?;
+        let base =
+            tag_name(base_node, source).unwrap_or_else(|| normalize_type(text(base_node, source)));
+        let mut cursor = node.walk();
+        let decls: Vec<_> = node
+            .children_by_field_name("declarator", &mut cursor)
+            .collect();
+        if decls.is_empty() {
+            return self.type_exists(&base, false);
+        }
+        let mut result = Some(true);
+        for decl in decls {
+            let (decl, initializer) = if decl.kind() == "init_declarator" {
+                (
+                    decl.child_by_field_name("declarator")?,
+                    decl.child_by_field_name("value"),
+                )
+            } else {
+                (decl, None)
+            };
+            let name = decl_name(decl, source)?;
+            let pointer = decl.kind() == "pointer_declarator";
+            result = and(result, self.type_exists(&base, !pointer));
+            let (ty, len) = match decl.kind() {
+                "identifier" => (base.clone(), None),
+                "pointer_declarator"
+                    if decl
+                        .child_by_field_name("declarator")
+                        .is_some_and(|d| d.kind() == "identifier") =>
+                {
+                    (format!("{base} *"), None)
+                }
+                "array_declarator" => {
+                    let value = Evaluator {
+                        profile: self.profile,
+                        state: &self.state,
+                        language: self.language,
+                    }
+                    .eval(decl.child_by_field_name("size")?, source, false);
+                    let bound = value.and_then(Value::nonnegative);
+                    result = and(
+                        result,
+                        match value {
+                            Some(v) if v.negative() => Some(false),
+                            Some(v) if v.truth() => Some(true),
+                            _ => None,
+                        },
+                    );
+                    (format!("{base}[]"), bound)
+                }
+                _ => return None,
+            };
+            if locals.contains_key(&name) {
+                return None;
+            }
+            if let Some(initializer) = initializer {
+                result = and(result, self.check_expr(initializer, source, locals, false));
+                if initializer.kind() != "number_literal" && result != Some(false) {
+                    return None;
+                }
+            }
+            locals.insert(name, Local { ty, array_len: len });
+        }
+        result
+    }
+
+    fn check_function(&self, node: Node<'_>, source: &str) -> Option<bool> {
+        let ty = node.child_by_field_name("type")?;
+        if !matches!(text(ty, source), "int" | "void") {
+            return None;
+        }
+        let decl = node.child_by_field_name("declarator")?;
+        if decl.kind() != "function_declarator" {
+            return None;
+        }
+        let params = decl.child_by_field_name("parameters")?;
+        let parameters = children(params).collect::<Vec<_>>();
+        if !(parameters.is_empty()
+            || parameters.len() == 1 && text(parameters[0], source).trim() == "void")
+        {
+            return None;
+        }
+        let body = node.child_by_field_name("body")?;
+        let mut locals = BTreeMap::new();
+        let mut result = Some(true);
+        for stmt in children(body) {
+            let valid = match stmt.kind() {
+                "declaration" => self.check_declaration(stmt, source, &mut locals),
+                "expression_statement" => {
+                    if let Some(expr) = stmt.named_child(0) {
+                        self.check_expr(expr, source, &locals, true)
+                    } else {
+                        Some(true)
+                    }
+                }
+                "return_statement" => {
+                    if let Some(expr) = stmt.named_child(0) {
+                        if text(ty, source) == "void" {
+                            None
+                        } else {
+                            self.check_expr(expr, source, &locals, false)
+                        }
+                    } else if text(ty, source) == "void" {
+                        Some(true)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            result = and(result, valid);
+        }
+        result
+    }
+
+    fn query(&self, source: &str) -> Option<bool> {
+        if self.language != Language::C || !self.inventory_complete() {
+            return None;
+        }
+        let tree = parser(self.language).parse(source, None)?;
+        if tree.root_node().has_error() {
+            return None;
+        }
+        let mut result = Some(true);
+        let mut n = 0;
+        for node in children(tree.root_node()) {
+            n += 1;
+            let value = if node.kind() == "function_definition" {
+                self.check_function(node, source)
+            } else {
+                None
+            };
+            result = and(result, value);
+        }
+        if n == 0 { None } else { result }
+    }
+}

@@ -219,6 +219,47 @@ impl Evaluator<'_> {
         Some(Value::new(u128::from(value), self.int(pp)?))
     }
 
+    fn character(&self, source: &str, pp: bool) -> Option<Value> {
+        let (source, character_type) = if let Some(s) = source.strip_prefix('L') {
+            (s, "wchar_t")
+        } else {
+            (source, "char")
+        };
+        let body = source.strip_prefix('\'')?.strip_suffix('\'')?;
+        let n = if let Some(escape) = body.strip_prefix('\\') {
+            match escape {
+                "a" => 7,
+                "b" => 8,
+                "f" => 12,
+                "n" => 10,
+                "r" => 13,
+                "t" => 9,
+                "v" => 11,
+                "\\" => 92,
+                "'" => 39,
+                "\"" => 34,
+                "?" => 63,
+                _ if escape.starts_with('x') => u32::from_str_radix(&escape[1..], 16).ok()?,
+                _ if escape.len() <= 3 && escape.bytes().all(|b| matches!(b, b'0'..=b'7')) => {
+                    u32::from_str_radix(escape, 8).ok()?
+                }
+                _ => return None,
+            }
+        } else {
+            let mut chars = body.chars();
+            let ch = chars.next()?;
+            if !ch.is_ascii() || chars.next().is_some() {
+                return None;
+            }
+            u32::from(ch)
+        };
+        let ty = self.integer(character_type)?;
+        if u128::from(n) > ty.mask() {
+            return None;
+        }
+        Some(Value::new(u128::from(n), ty).convert(self.int(pp)?))
+    }
+
     pub(crate) fn literal(&self, s: &str, pp: bool) -> Option<Value> {
         if let Some(rest) = s.strip_prefix('-') {
             let value = self.literal(rest, pp)?.promote(self.int(pp)?);
@@ -310,6 +351,15 @@ impl Evaluator<'_> {
                 } else {
                     Some(base)
                 }
+            }
+            "struct_specifier" | "union_specifier" | "enum_specifier" => {
+                let name = text(node.child_by_field_name("name")?, source);
+                let kind = match node.kind() {
+                    "struct_specifier" => "struct",
+                    "union_specifier" => "union",
+                    _ => "enum",
+                };
+                self.state.types.get(&format!("{kind} {name}")).copied()
             }
             "primitive_type"
             | "sized_type_specifier"
@@ -437,7 +487,8 @@ impl Evaluator<'_> {
                 self.eval_inner(expression, &wrapper, pp, depth + 1)
             }
             Some(Macro::Undefined) => pp.then(|| self.bool_value(false, true)).flatten(),
-            Some(Macro::Function | Macro::Unknown) => None,
+            Some(Macro::Function(_)) if pp => self.bool_value(false, true),
+            Some(Macro::Function(_) | Macro::Unknown) => None,
             None if pp && self.state.missing_macros_known => self.bool_value(false, true),
             None => None,
         }
@@ -528,6 +579,46 @@ impl Evaluator<'_> {
         self.eval_inner(node, source, pp, 0)
     }
 
+    pub(crate) fn preprocessor_truth(&self, source: &str) -> Option<bool> {
+        let expanded = crate::syntax::expand_preprocessor(source, self.state, self.profile)?;
+        let wrapper = format!("int f(void) {{ return {expanded}; }}");
+        let input = crate::syntax::parser_input(&wrapper);
+        let tree = parser(self.language).parse(input.as_ref(), None)?;
+        if tree.root_node().has_error() {
+            return None;
+        }
+        let expression = tree
+            .root_node()
+            .named_child(0)?
+            .child_by_field_name("body")?
+            .named_child(0)?
+            .named_child(0)?;
+        self.truth_inner(expression, &wrapper, 0)
+    }
+
+    fn truth_inner(&self, node: Node<'_>, source: &str, depth: u8) -> Option<bool> {
+        if depth > 64 {
+            return None;
+        }
+        match node.kind() {
+            "parenthesized_expression" => self.truth_inner(node.named_child(0)?, source, depth + 1),
+            "conditional_expression" => {
+                let condition =
+                    self.truth_inner(node.child_by_field_name("condition")?, source, depth + 1)?;
+                self.truth_inner(
+                    node.child_by_field_name(if condition {
+                        "consequence"
+                    } else {
+                        "alternative"
+                    })?,
+                    source,
+                    depth + 1,
+                )
+            }
+            _ => self.eval_inner(node, source, true, depth).map(Value::truth),
+        }
+    }
+
     fn eval_inner(&self, node: Node<'_>, source: &str, pp: bool, depth: u8) -> Option<Value> {
         if depth > 64 {
             return None;
@@ -535,6 +626,7 @@ impl Evaluator<'_> {
         let eval = |n| self.eval_inner(n, source, pp, depth + 1);
         match node.kind() {
             "number_literal" => self.literal(text(node, source), pp),
+            "char_literal" => self.character(text(node, source), pp),
             "true" => self.bool_value(true, pp),
             "false" => self.bool_value(false, pp),
             "identifier" => self.macro_value(text(node, source), pp, depth),

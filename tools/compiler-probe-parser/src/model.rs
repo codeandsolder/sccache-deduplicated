@@ -64,6 +64,7 @@ pub struct Profile {
     pub declarations: BTreeMap<String, bool>,
     pub function_arities: BTreeMap<String, Vec<usize>>,
     pub exports: BTreeMap<String, bool>,
+    pub header_index: Option<crate::header_index::HeaderConfig>,
 }
 
 impl Profile {

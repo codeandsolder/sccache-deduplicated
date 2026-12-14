@@ -490,3 +490,74 @@ fn linker_symbol_probe_distinguishes_external_reference_and_local_definition() {
     );
     assert!(!result.rejected);
 }
+
+#[test]
+fn function_macro_arguments_are_expanded_before_integer_evaluation() {
+    let source = "#define ADD(a,b) ((a)+(b))\n#define MUL(a,b) ((a)*(b))\nint a[ADD(2,MUL(3,4))==14 ? 1 : -1];";
+    let result = c(source, &Profile::lp64());
+    assert!(
+        result
+            .facts
+            .iter()
+            .any(|f| f.kind == "array_bound" && f.value.as_deref() == Some("1"))
+    );
+}
+
+#[test]
+fn header_index_resolves_active_macros_declarations_and_nested_members() {
+    use compiler_probe_parser::options::OptionCatalog;
+    use compiler_probe_parser::{analyze_invocation, header_index::HeaderConfig};
+    struct Fixture(std::path::PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let root =
+        Fixture(std::env::temp_dir().join(format!("compiler-probe-header-{}", std::process::id())));
+    std::fs::create_dir_all(&root.0).unwrap();
+    std::fs::write(root.0.join("types.h"), "#ifndef TYPES_H\n#define TYPES_H\nstruct inner { int value; };\nstruct outer { struct inner member; };\ntypedef struct outer outer_t;\n#endif\n").unwrap();
+    std::fs::write(root.0.join("api.h"), "#ifndef API_H\n#define API_H\n#include \"types.h\"\n#if FEATURE\nint provided(void);\n#define HAS_FEATURE 1\n#endif\n#endif\n").unwrap();
+    let mut profile = Profile::lp64();
+    profile.include_dirs.push(root.0.clone());
+    profile.include_dirs_complete = true;
+    profile.header_index = Some(HeaderConfig {
+        complete_predefines: true,
+        ..HeaderConfig::default()
+    });
+    profile.macros.insert("FEATURE".into(), "1".into());
+    let run = |source: &str, profile: &Profile| {
+        let catalog = OptionCatalog::default();
+        analyze_invocation(
+            source,
+            Language::C,
+            Mode::Compile,
+            profile,
+            &[],
+            Some(&catalog),
+        )
+    };
+    let source = "#include <api.h>\nint main(void) { outer_t x; (void) x.member.value; provided; return 0; }";
+    let result = run(source, &profile);
+    assert_eq!(
+        result.decision.as_ref().map(|d| d.answer),
+        Some(true),
+        "{:?}",
+        result.header_report
+    );
+    assert_eq!(
+        run(
+            "#include <api.h>\nvoid check(void){outer_t x; (void) x.member.missing;}",
+            &profile
+        )
+        .decision
+        .unwrap()
+        .answer,
+        false
+    );
+    profile.macros.insert("FEATURE".into(), "0".into());
+    assert_eq!(run(source, &profile).decision.unwrap().answer, false);
+    profile.macros.remove("FEATURE");
+    profile.header_index.as_mut().unwrap().complete_predefines = false;
+    assert!(run(source, &profile).decision.is_none());
+}
