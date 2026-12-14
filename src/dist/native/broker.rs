@@ -13,6 +13,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 
+#[cfg(test)]
 use sccache_build::process_spawn::ProtectedFile;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -35,6 +36,7 @@ use super::{
         validate_manifest, verify_destinations,
     },
     codec, copy_verified,
+    result_target::ResultTarget,
 };
 
 mod descriptors;
@@ -416,7 +418,7 @@ fn serve_result_bytes(
                     download(&mut files)?;
                     for (blob, file) in &files {
                         ensure!(
-                            file.metadata()?.len() == blob.size,
+                            file.len()? == blob.size,
                             "invalid verified result descriptor length"
                         );
                     }
@@ -429,13 +431,12 @@ fn serve_result_bytes(
                     // result transport.
                     let mut files = requested
                         .into_iter()
-                        .map(|blob| Ok((blob, ProtectedFile::open(tempfile::tempfile)?)))
+                        .map(|blob| Ok((blob, ResultTarget::buffered(blob)?)))
                         .collect::<Result<Vec<_>>>()?;
                     download(&mut files)?;
                     let mut writer = BufWriter::with_capacity(stream.chunk_bytes(), &mut *stream);
-                    for (_, mut file) in files {
-                        std::io::Seek::rewind(&mut file)?;
-                        std::io::copy(&mut file, &mut writer)?;
+                    for (_, file) in files {
+                        file.write_to(&mut writer)?;
                     }
                     writer.flush()?;
                 }
@@ -696,7 +697,8 @@ fn download_result_bytes(
             .iter()
             .map(|(_, file)| {
                 if stream.descriptors().is_some() {
-                    descriptors::can_transfer(file)
+                    file.as_file()
+                        .map_or(Ok(false), |file| descriptors::can_transfer(file))
                 } else {
                     Ok(false)
                 }
@@ -721,7 +723,7 @@ fn download_result_bytes(
 
 fn download_result_run(
     stream: &mut pipe::CallerStream<'_>,
-    files: &mut [(BlobRef, ProtectedFile)],
+    files: &mut [(BlobRef, ResultTarget)],
     direct: bool,
     limit: u64,
 ) -> Result<()> {
@@ -751,7 +753,7 @@ fn download_result_run(
         );
         for (blob, file) in files {
             ensure!(
-                file.metadata()?.len() == blob.size,
+                file.len()? == blob.size,
                 "invalid staged result descriptor length"
             );
         }
@@ -951,7 +953,7 @@ mod tests {
         request(&mut exchange, &InputSource::Stream, limit).await?;
         exchange.write(input.to_vec()).await?;
         let mut direct_file = ProtectedFile::open(tempfile::tempfile)?;
-        let token = caller.send(&[(direct, direct_file.try_clone()?)])?;
+        let token = caller.send(&[(direct, ResultTarget::from_file(direct_file.try_clone()?))])?;
         request(
             &mut exchange,
             &ResultRequest::Blobs {
@@ -993,7 +995,7 @@ mod tests {
             id: ContentId::of(&payload),
             size: u64::try_from(payload.len())?,
         };
-        let mut files = [(blob, ProtectedFile::open(tempfile::tempfile)?)];
+        let files = [(blob, ResultTarget::temporary()?)];
         let token = caller.send(&files)?;
         let declared = BTreeMap::from([(blob.id, blob.size)]);
         let expected = payload.clone();
@@ -1027,10 +1029,8 @@ mod tests {
         );
         request(&mut exchange, &ResultRequest::Finish, limit).await?;
         exchange.finish().await?;
-        files[0].1.rewind()?;
-        let mut bytes = Vec::new();
-        files[0].1.read_to_end(&mut bytes)?;
-        assert_eq!(bytes, expected);
+        let [(_, file)] = files;
+        assert_eq!(file.into_bytes()?, expected);
         Ok(())
     }
 
@@ -1044,7 +1044,10 @@ mod tests {
                 size: 4,
             };
             let output = tempfile::NamedTempFile::new()?;
-            let token = caller.send(&[(blob, ProtectedFile::open(|| output.reopen())?)])?;
+            let token = caller.send(&[(
+                blob,
+                ResultTarget::from_file(ProtectedFile::open(|| output.reopen())?),
+            )])?;
             let declared = if corrupt {
                 BTreeMap::from([(blob.id, blob.size)])
             } else {

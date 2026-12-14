@@ -98,7 +98,7 @@ impl WireFrames {
     pub(in crate::dist) async fn next_frame<T: Send + 'static>(
         mut self,
         retained: T,
-    ) -> Result<Option<(Vec<u8>, usize, Self)>> {
+    ) -> Result<Option<(crate::build_runtime::WireFrame, usize, Self)>> {
         if let Some(window) = &mut self.window
             && let Some((frame, width)) = window.next_frame().await?
         {
@@ -126,10 +126,10 @@ impl WireFrames {
                 .context("empty CAS read-ahead window")?;
             (source, frame, width, wire, Some(window))
         } else {
-            let (source, bytes, retained) = source.read_frame(offset, width, retained).await?;
+            let (source, mut bytes, retained) = source.read_frame(offset, width, retained).await?;
             let (frame, wire) = compute(move || {
                 let _retained = retained;
-                let frame = wire.frame(&bytes)?;
+                let frame = wire.frame(&mut bytes)?;
                 Ok((frame, wire))
             })
             .await?;
@@ -148,7 +148,11 @@ impl WireFrames {
         ))
     }
 
-    fn emitted(mut self, frame: Vec<u8>, width: usize) -> Result<(Vec<u8>, usize, Self)> {
+    fn emitted(
+        mut self,
+        frame: crate::build_runtime::WireFrame,
+        width: usize,
+    ) -> Result<(crate::build_runtime::WireFrame, usize, Self)> {
         self.offset = self
             .offset
             .checked_add(u64::try_from(width)?)
@@ -374,7 +378,9 @@ mod wire_frame_tests {
             let Some((frame, width, next)) = step else {
                 break;
             };
-            physical.write_all(&frame)?;
+            for chunk in frame.into_chunks() {
+                physical.write_all(&chunk)?;
+            }
             emitted += u64::try_from(width)?;
             encoder = next;
         }

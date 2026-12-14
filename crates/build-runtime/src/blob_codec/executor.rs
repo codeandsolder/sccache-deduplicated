@@ -1,7 +1,8 @@
 //! Opt-in process-shared CAS encoder. Read-ahead credits cover input,
 //! executing work and completed frames until the stream drains its window.
 use super::{
-    BlobRef, BlobWireEncoder, CHUNK, FrameEncoder, FrameSink, encode_with, write_physical_frame,
+    BlobRef, BlobWireEncoder, CHUNK, FrameEncoder, FrameSink, WireFrame, encode_with,
+    write_physical_frame,
 };
 use anyhow::{Context, Result, ensure};
 use gpu_coprocessing::dispatch::{
@@ -612,7 +613,7 @@ impl Drop for SyncFrames<'_> {
 }
 
 struct ReadyFrame {
-    bytes: Vec<u8>,
+    bytes: WireFrame,
     width: usize,
     credit: OwnedSemaphorePermit,
 }
@@ -633,12 +634,10 @@ async fn collect_window<T: Send + 'static>(
             continue;
         }
         match result.map_err(anyhow::Error::from).and_then(|result| {
-            let capacity = 8 + match &result.frame {
-                EncodedFrame::Raw(bytes) => bytes.len(),
-                EncodedFrame::Compressed(bytes) => bytes.len(),
+            let frame = match result.frame {
+                EncodedFrame::Raw(bytes) => WireFrame::new(size, bytes, true)?,
+                EncodedFrame::Compressed(bytes) => WireFrame::new(size, bytes, false)?,
             };
-            let mut frame = Vec::with_capacity(capacity);
-            write_result(&mut frame, size, &result.frame)?;
             Ok(ReadyFrame {
                 bytes: frame,
                 width: size,
@@ -669,7 +668,7 @@ impl EncodedWindow {
     /// Await the next physical frame and logical width, in original blob order.
     /// # Errors
     /// Returns an encoding error from the shared executor.
-    pub async fn next_frame(&mut self) -> Result<Option<(Vec<u8>, usize)>> {
+    pub async fn next_frame(&mut self) -> Result<Option<(WireFrame, usize)>> {
         if self.remaining == 0 {
             return Ok(None);
         }
@@ -730,9 +729,11 @@ mod tests {
                 .read_window(&mut wire, Arc::clone(&file), offset, (), None)
                 .await?;
             while let Some((frame, width)) = window.next_frame().await? {
-                let stored = u32::from_le_bytes(frame[..4].try_into()?);
+                let [header, payload] = frame.into_chunks();
+                let stored = u32::from_le_bytes(header[..4].try_into()?);
                 raw_flags.push(stored & super::super::RAW_CHUNK != 0);
-                physical.write_all(&frame)?;
+                physical.write_all(&header)?;
+                physical.write_all(&payload)?;
                 offset += width as u64;
             }
         }
@@ -771,7 +772,9 @@ mod tests {
                 .await?;
             reader = next;
             while let Some((frame, _)) = window.next_frame().await? {
-                physical.write_all(&frame)?;
+                for chunk in frame.into_chunks() {
+                    physical.write_all(&chunk)?;
+                }
             }
         }
         assert_eq!(reader.position(), plain.len() as u64);
