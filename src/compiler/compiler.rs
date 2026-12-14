@@ -876,8 +876,8 @@ fn is_nvidia_ptxas<P: AsRef<Path>>(p: P) -> bool {
 /// Returns true if the given path looks like a c compiler program
 ///
 /// This does not check c compilers, it only report programs that are definitely not rustc
-fn is_known_c_compiler<P: AsRef<Path>>(p: P) -> bool {
-    let Some(name) = p.as_ref().file_name().and_then(OsStr::to_str) else {
+fn is_gnu_driver_name(p: &Path) -> bool {
+    let Some(name) = p.file_name().and_then(OsStr::to_str) else {
         return false;
     };
     let name = name.to_ascii_lowercase();
@@ -904,7 +904,17 @@ fn is_known_c_compiler<P: AsRef<Path>>(p: P) -> bool {
                     .strip_suffix(family)
                     .is_some_and(|target| target.ends_with('-'))
         })
-        || matches!(name, "cl" | "nvc" | "nvc++" | "nvcc")
+}
+
+fn is_known_c_compiler<P: AsRef<Path>>(p: P) -> bool {
+    let p = p.as_ref();
+    is_gnu_driver_name(p)
+        || p.file_stem().and_then(OsStr::to_str).is_some_and(|name| {
+            matches!(
+                name.to_ascii_lowercase().as_str(),
+                "cl" | "nvc" | "nvc++" | "nvcc"
+            )
+        })
 }
 
 /// Installed compiler inputs needed during discovery. Native compilation
@@ -1576,11 +1586,25 @@ compiler_version=__VERSION__
     let resolved_executable = resolve_compiler_avoiding_wrapper(executable, &env);
     let mut probe_arguments = vendor_detection_arguments(arguments);
     probe_arguments.push("-E".into());
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    let probe_environment = if discovery.uses_native_identity()
+        && is_gnu_driver_name(&resolved_executable)
+        && !env
+            .iter()
+            .any(|(name, value)| name == "CCC_OVERRIDE_OPTIONS" && !value.is_empty())
+        && super::c::validate_automatic_c_toolchain(&resolved_executable, &env).is_ok()
+    {
+        super::c_driver_environment::link_environment(&probe_arguments, env.clone(), false)
+    } else {
+        env.clone()
+    };
+    #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+    let probe_environment = env.clone();
     let output = if let Some(output) = discovery
         .native_probe(
             &resolved_executable,
             cwd,
-            &env,
+            &probe_environment,
             probe_arguments.clone(),
             Some(test.clone()),
             &pool,

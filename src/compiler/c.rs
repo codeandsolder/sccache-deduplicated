@@ -1685,9 +1685,16 @@ pub(super) fn is_driver_query(kind: CCompilerKind, args: &[OsString]) -> bool {
                 if flag == "-###"
                     || matches!(
                         flag.to_str(),
-                        Some("-dumpmachine" | "-dumpversion" | "-dumpfullversion")
+                        Some(
+                            "-dumpmachine"
+                                | "-dumpversion"
+                                | "-dumpfullversion"
+                                | "--help"
+                                | "--version"
+                        )
                     )
-                    || flag.as_encoded_bytes().starts_with(b"-print-") =>
+                    || flag.as_encoded_bytes().starts_with(b"-print-")
+                    || flag.as_encoded_bytes().starts_with(b"--help=") =>
             {
                 query = true;
             }

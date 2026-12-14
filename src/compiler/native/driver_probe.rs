@@ -49,6 +49,7 @@ struct QueryShape {
     native_cpu: bool,
     compile: bool,
     source_action: bool,
+    caller_query: bool,
 }
 
 fn searches_caller(flag: &[u8]) -> bool {
@@ -79,6 +80,7 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
         native_cpu: false,
         compile: false,
         source_action: false,
+        caller_query: false,
     };
     let mut preprocess = false;
     let mut scalar = false;
@@ -110,6 +112,7 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
             b"-E" | b"-M" | b"-MM" => preprocess = true,
             b"-###" => {
                 dry_run = true;
+                shape.caller_query = true;
                 shape.compiler_fact = false;
             }
             b"-dumpmachine" | b"-dumpversion" | b"-dumpfullversion" => scalar = true,
@@ -118,6 +121,7 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
             // search paths. Other built-in driver queries use the normalized
             // managed environment and can be shared across clients.
             value if searches_caller(value) => {
+                shape.caller_query = true;
                 shape.compiler_fact = false;
             }
             _ => {}
@@ -225,7 +229,7 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
             // producers keep the existing artifact-aware compiler route.
             Some(ArgData::Output(_)) if args.iter().any(|arg| arg == "-###") => {}
             Some(ArgData::TooHardFlag)
-                if matches!(flag, b"-fsyntax-only" | b"-E" | b"-M" | b"-MM") => {}
+                if matches!(flag, b"-fsyntax-only" | b"-E" | b"-M" | b"-MM" | b"-P") => {}
             Some(
                 ArgData::TooHard(_)
                 | ArgData::TooHardFlag
@@ -569,12 +573,6 @@ impl NativeCompilerClient {
         }) {
             return Ok(None);
         }
-        if ![CCompilerKind::Gcc, CCompilerKind::Clang]
-            .into_iter()
-            .any(|kind| query_shape(kind, args).is_some())
-        {
-            return Ok(None);
-        }
         let memo = self.compiler_probes();
         let managed =
             crate::compiler::preparation::blocking(pool, move || memo.managed_environment())
@@ -680,7 +678,7 @@ impl DriverProbe {
         if global {
             return self.run_global(stdin, report);
         }
-        if self.shape.source_action && !self.shape.native_cpu {
+        if !self.shape.caller_query && !self.shape.native_cpu {
             let closed = closed && self.shape.compiler_fact;
             return self.run_observed(stdin.as_deref(), closed);
         }
@@ -873,7 +871,12 @@ impl DriverProbe {
     fn run_global(self, stdin: Option<Vec<u8>>, report: bool) -> Result<CompileFinished> {
         let started = Instant::now();
         let memo = self.client.compiler_probes();
-        let env = closed_environment(&self.environment);
+        let env = if self.shape.scalar {
+            // Scalar driver facts do not consume the source compilation clock.
+            closed_environment(&[])
+        } else {
+            closed_environment(&self.environment)
+        };
         let identity = if let Some(managed) = &self.managed {
             ContentId(managed.id().0)
         } else {
@@ -892,14 +895,16 @@ impl DriverProbe {
                 .unwrap_or(self.executable.as_os_str())
         };
         let key = sccache_binary_codec::encoding().digest(
-            b"sccache-global-c-driver-probe-v1\0",
+            b"sccache-global-c-driver-probe-v2\0",
             &(
                 self.client.policy.platform,
                 identity,
                 name.as_encoded_bytes(),
                 crate::compiler::invocation_argv0(self.executable.as_os_str()),
                 &self.args,
-                &env,
+                env.iter()
+                    .find(|(name, _)| name == "SOURCE_DATE_EPOCH")
+                    .map(|(_, value)| value),
                 &stdin,
             ),
         )?;
@@ -1104,6 +1109,8 @@ fn driver_facts_and_caller_queries_have_distinct_scopes() {
     let args = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<_>>();
     let shape = |values: &[&str]| query_shape(CCompilerKind::Gcc, &args(values));
     assert!(shape(&["-dumpmachine"]).unwrap().scalar);
+    assert!(shape(&["-Q", "--help=target"]).unwrap().compiler_fact);
+    assert!(shape(&["-E", "-P", "-x", "c", "/dev/null"]).unwrap().closed);
     assert!(shape(&["-dumpversion", "-m32"]).unwrap().compiler_fact);
     assert!(!shape(&["-print-prog-name=ld"]).unwrap().compiler_fact);
     assert!(

@@ -4174,6 +4174,10 @@ fn native_driver_probe_replay() -> Result<()> {
             .env("SCCACHE_CONF", &config)
             .env("SCCACHE_LOG", "sccache::native_action=info")
             .env("GITHUB_RUN_ID", job)
+            .env(
+                "SOURCE_DATE_EPOCH",
+                if job == "second" { "123" } else { "0" },
+            )
             .output()?)
     };
     let first = query(&directory, "first", &["-dumpmachine"])?;
