@@ -127,7 +127,6 @@ impl TreePath {
     }
 
     /// Split into the parent (empty bytes for the root) and basename.
-    #[cfg(all(target_os = "linux", feature = "store"))]
     pub(crate) fn parent_and_name(&self) -> (&[u8], &[u8]) {
         let bytes = self.as_bytes();
         self.ancestors().next().map_or((&b""[..], bytes), |parent| {
@@ -251,6 +250,44 @@ impl TreeManifest {
         }
     }
 
+    /// Iterate immediate children by seeking past entire descendant ranges.
+    ///
+    /// The empty parent denotes the root. No per-directory index is required.
+    pub(crate) fn direct_children<'a>(
+        &'a self,
+        parent: &[u8],
+    ) -> impl Iterator<Item = (&'a TreePath, &'a TreeEntry)> + 'a {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        let prefix = if parent.is_empty() {
+            Vec::new()
+        } else {
+            [parent, b"/"].concat()
+        };
+        let mut cursor = prefix.clone();
+        let mut inclusive = true;
+        std::iter::from_fn(move || {
+            loop {
+                let start = if inclusive {
+                    Included(cursor.as_slice())
+                } else {
+                    Excluded(cursor.as_slice())
+                };
+                let (key, entry) = self.entries.range::<[u8], _>((start, Unbounded)).next()?;
+                let name = key.as_bytes().strip_prefix(prefix.as_slice())?;
+                if let Some(slash) = name.iter().position(|byte| *byte == b'/') {
+                    // A descendant range is contiguous, but direct siblings
+                    // with names sorting before '/' must not be skipped.
+                    cursor = [&prefix[..], &name[..slash], b"0"].concat();
+                    inclusive = true;
+                    continue;
+                }
+                cursor = key.as_bytes().to_vec();
+                inclusive = false;
+                return Some((key, entry));
+            }
+        })
+    }
+
     /// Check topology and metadata, including all deserialized paths.
     ///
     /// # Errors
@@ -266,19 +303,37 @@ impl TreeManifest {
     /// # Errors
     /// Returns an error for invalid topology, metadata or conflicting content lengths.
     pub fn blobs(&self) -> Result<BTreeMap<ContentId, u64>> {
+        self.blobs_with_links(|_, _| {})
+    }
+
+    fn blobs_with_links(
+        &self,
+        link: impl FnMut(&TreePath, &TreePath),
+    ) -> Result<BTreeMap<ContentId, u64>> {
         let mut blobs = BTreeMap::new();
-        self.collect_validated_blobs(|id, size| {
-            if let Some(previous) = blobs.insert(id, size) {
-                ensure!(previous == size, "inconsistent tree content length");
-            }
-            Ok(())
-        })?;
+        self.collect_validated_blobs_with_links(
+            |id, size| {
+                if let Some(previous) = blobs.insert(id, size) {
+                    ensure!(previous == size, "inconsistent tree content length");
+                }
+                Ok(())
+            },
+            link,
+        )?;
         Ok(blobs)
     }
 
     pub(crate) fn collect_validated_blobs(
         &self,
+        insert: impl FnMut(ContentId, u64) -> Result<()>,
+    ) -> Result<()> {
+        self.collect_validated_blobs_with_links(insert, |_, _| {})
+    }
+
+    fn collect_validated_blobs_with_links(
+        &self,
         mut insert: impl FnMut(ContentId, u64) -> Result<()>,
+        mut link: impl FnMut(&TreePath, &TreePath),
     ) -> Result<()> {
         self.root.validate()?;
         for (path, entry) in &self.entries {
@@ -311,6 +366,7 @@ impl TreeManifest {
                         ),
                         "hardlink must refer directly to a regular file or symlink"
                     );
+                    link(target, path);
                 }
             }
         }
@@ -331,6 +387,18 @@ impl TreeManifest {
     /// Returns an error for an invalid tree or serialization failure.
     pub fn identity_and_blobs(&self) -> Result<(TreeId, BTreeMap<ContentId, u64>)> {
         let blobs = self.blobs()?;
+        Ok((TreeId(typed_digest(b"sccache-tree-v1\0", self)?), blobs))
+    }
+
+    /// Index aliases during the existing identity/closure traversal.
+    #[cfg(all(target_os = "linux", feature = "store"))]
+    pub(crate) fn identity_and_blobs_with_links(
+        &self,
+        links: &mut BTreeMap<TreePath, Vec<TreePath>>,
+    ) -> Result<(TreeId, BTreeMap<ContentId, u64>)> {
+        let blobs = self.blobs_with_links(|target, alias| {
+            links.entry(target.clone()).or_default().push(alias.clone());
+        })?;
         Ok((TreeId(typed_digest(b"sccache-tree-v1\0", self)?), blobs))
     }
 }
