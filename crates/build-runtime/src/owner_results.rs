@@ -102,9 +102,9 @@ impl OwnerCompilePermit {
     pub(crate) async fn publish_discovery(
         self,
         producer: PeerId,
-        discovery: ResultManifest,
+        discovery: Arc<VerifiedOwnerManifest<ResultManifest>>,
         fingerprint: ActionFingerprint,
-        manifest: ResultManifest,
+        manifest: Arc<VerifiedOwnerManifest<ResultManifest>>,
         timeout: Duration,
     ) -> Result<RemoteResult> {
         let final_lease = tokio::time::timeout(timeout, async {
@@ -132,14 +132,18 @@ impl OwnerCompilePermit {
     /// The detached transaction retains its exclusive compile permit.
     /// # Errors
     /// Missing producer content, expiry, stale receipt or storage failure.
-    pub async fn publish(self, producer: PeerId, manifest: ResultManifest) -> Result<RemoteResult> {
+    pub async fn publish(
+        self,
+        producer: PeerId,
+        manifest: Arc<VerifiedOwnerManifest<ResultManifest>>,
+    ) -> Result<RemoteResult> {
         self.publish_inner(producer, manifest, false).await
     }
 
     async fn publish_inner(
         self,
         producer: PeerId,
-        manifest: ResultManifest,
+        verified: Arc<VerifiedOwnerManifest<ResultManifest>>,
         discovery: bool,
     ) -> Result<RemoteResult> {
         ensure!(
@@ -148,7 +152,6 @@ impl OwnerCompilePermit {
             "recomputation producer differs from the reserved worker"
         );
         let results = self.results.clone();
-        let verified = VerifiedOwnerManifest::new(manifest)?;
         let lease = results
             .owners
             .acquire_on(producer, Arc::clone(&verified))
@@ -600,7 +603,9 @@ mod tests {
             anyhow::bail!("expected compile permit");
         };
         assert_eq!(permit.previous, expected);
-        permit.publish(producer, manifest).await
+        permit
+            .publish(producer, VerifiedOwnerManifest::new(manifest)?)
+            .await
     }
 
     async fn assert_disconnected_owner_miss(
@@ -651,9 +656,9 @@ mod tests {
         let result = permit
             .publish_discovery(
                 producer,
-                receipt.clone(),
+                VerifiedOwnerManifest::new(receipt.clone())?,
                 resolved,
-                manifest.clone(),
+                VerifiedOwnerManifest::new(manifest.clone())?,
                 Duration::from_secs(2),
             )
             .await?;
@@ -1104,7 +1109,7 @@ mod tests {
                 .await?,
             OwnerAdmission::Hit(_)
         ));
-        assert!(permit.publish(a, original.clone()).await.is_err());
+        assert!(permit.publish(a, lease.verified_manifest()).await.is_err());
         let permit = results
             .reserve_recompute(None, fingerprint.clone(), witness, b)
             .await?
@@ -1114,8 +1119,8 @@ mod tests {
             .reserve_recompute(None, fingerprint.clone(), witness, b)
             .await?
             .context("cancelled reservation was not released")?;
-        let replacement = publish_worker(&second, &fingerprint, b"same bytes")?;
-        let updated = permit.publish(b, replacement).await?;
+        publish_worker(&second, &fingerprint, b"same bytes")?;
+        let updated = permit.publish(b, lease.verified_manifest()).await?;
         assert_eq!(updated.id(), lease.id());
         assert_eq!(updated.worker(), b);
         assert!(lease.valid());
@@ -1181,7 +1186,9 @@ mod tests {
             anyhow::bail!("cancelled permit not released")
         };
         let original = publish_worker(&store, &fingerprint, b"old")?;
-        let lease = permit.publish(peer, original.clone()).await?;
+        let lease = permit
+            .publish(peer, VerifiedOwnerManifest::new(original.clone())?)
+            .await?;
         let OwnerAdmission::Compile(refresh) = results
             .admit(None, fingerprint.clone(), ActionMode::Refresh)
             .await?
@@ -1197,7 +1204,9 @@ mod tests {
         };
         assert_eq!(hit.id(), original.id()?);
         let updated = publish_worker(&store, &fingerprint, b"new")?;
-        let new_lease = refresh.publish(peer, updated.clone()).await?;
+        let new_lease = refresh
+            .publish(peer, VerifiedOwnerManifest::new(updated.clone())?)
+            .await?;
         assert_eq!(new_lease.id(), updated.id()?);
         assert!(lease.valid() && hit.valid());
         let OwnerAdmission::Hit(hit) = results.admit(None, fingerprint, ActionMode::Reuse).await?

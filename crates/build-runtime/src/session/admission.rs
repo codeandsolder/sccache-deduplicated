@@ -475,7 +475,7 @@ impl NativeSessions {
                 } else {
                     request.validate_output_contract(lease.manifest())?;
                 }
-                let logical_bytes = self.validate_result_limits(lease.manifest(), lease.blobs())?;
+                let logical_bytes = self.validate_result_limits(&lease.verified_manifest())?;
                 ensure!(lease.valid(), NativeLeaseRejected::Expired);
                 let owner = AdmissionOwnerEvidence::Hit {
                     result: lease.id(),
