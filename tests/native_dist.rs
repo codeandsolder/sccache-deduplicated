@@ -3345,6 +3345,10 @@ fn trace_rust_single_execution_pair(
         previous = Some((reports[0].0.clone(), bytes));
         fs::remove_file(&artifact)?;
     }
+    verify_rust_single_execution_traces(collector)
+}
+
+fn verify_rust_single_execution_traces(collector: &TraceCollector) -> Result<()> {
     let linked = |span: &opentelemetry_proto::tonic::trace::v1::Span, outcome: &str| {
         span.name == "compile"
             && span.parent_span_id.is_empty()
