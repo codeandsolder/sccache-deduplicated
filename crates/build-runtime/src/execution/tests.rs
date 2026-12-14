@@ -212,6 +212,7 @@ fn shell_output_fixture(
     let spec = ExecutionSpec {
         unkeyed_environment: std::collections::BTreeSet::new(),
         late_link: None,
+        incremental_auxiliary: None,
         rust_argument_offset: None,
         incremental_toolchain: Some(ContentId::of(b"test-toolchain")),
         early_outputs: std::collections::BTreeSet::new(),
@@ -709,6 +710,7 @@ fn executes_from_content_addressed_inputs_and_captures_outputs_without_archives(
     let mut spec = ExecutionSpec {
         unkeyed_environment: std::collections::BTreeSet::new(),
         late_link: None,
+        incremental_auxiliary: None,
         rust_argument_offset: None,
         incremental_toolchain: Some(ContentId::of(b"test-toolchain")),
         early_outputs: std::collections::BTreeSet::new(),
@@ -943,6 +945,7 @@ fn rejects_symlink_and_fifo_outputs_without_following_or_blocking() -> Result<()
     let spec = ExecutionSpec {
         unkeyed_environment: std::collections::BTreeSet::new(),
         late_link: None,
+        incremental_auxiliary: None,
         rust_argument_offset: None,
         incremental_toolchain: Some(ContentId::of(b"test-toolchain")),
         early_outputs: std::collections::BTreeSet::new(),
@@ -1019,6 +1022,7 @@ fn generated_identity_spec() -> Result<ExecutionSpec> {
     Ok(ExecutionSpec {
         unkeyed_environment: std::collections::BTreeSet::new(),
         late_link: None,
+        incremental_auxiliary: None,
         rust_argument_offset: None,
         incremental_toolchain: Some(ContentId::of(b"test-toolchain")),
         early_outputs: std::collections::BTreeSet::new(),

@@ -55,7 +55,8 @@ case "$tier" in
       execution::tests::concurrent_namespace_operations_preserve_observation_order
       execution::tests::process_aliases_resolve_through_caller_symlinks_without_importing_procfs
       execution::tests::descriptor_aliases_preserve_unnamed_and_unlinked_inodes
-      compiler::native::tests::native_rust_incremental_reuses_only_validated_work_products
+      compiler::native::tests::native_rust_incremental_reuses_work_products
+      compiler::native::tests::native_incremental_declared_assembly_payload_changes
       execution::tests::distinct_roots_execute_their_own_source_bytes_via_cached_file_overlays
       compiler::native::tests::native_substituted_assembler_declares_inputs_and_invalidates
       compiler::native::tests::native_c_header_probe_compiles_once_and_tracks_header_changes
