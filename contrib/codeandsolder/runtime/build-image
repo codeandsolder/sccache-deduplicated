@@ -1,36 +1,15 @@
 #!/usr/bin/env bash
-# Build the runtime once on a provisioned host; distribute the exact image.
+# Build the shared system runtime; project Rust releases are acquired from CAS.
 set -euo pipefail
 
-[[ $# == 3 ]] || {
-    echo 'Usage: build-image BASE_LOCAL_TAG TOOLCHAIN_NAME OUTPUT_LOCAL_TAG' >&2
+[[ $# == 1 ]] || {
+    echo 'Usage: build-image OUTPUT_LOCAL_TAG' >&2
     exit 64
 }
-base=$1
-toolchain=$2
-output=$3
-[[ $toolchain =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*-unknown-linux-gnu$ ]] || {
-    echo 'Specify the complete Linux Rustup toolchain name' >&2
-    exit 64
-}
+output=$1
 here=$(dirname -- "$(realpath -- "$0")")
-# Rustup acquires the exact selected channel if it is not installed yet.
-# The path follows Rustup's installation layout; no rustc probe is needed.
-sysroot=${RUSTUP_HOME:-$HOME/.rustup}/toolchains/$toolchain
-if [[ ! -x $sysroot/bin/rustc || ! -x $sysroot/bin/cargo || ! -x $sysroot/bin/clippy-driver || ! -x $sysroot/bin/rustfmt ]]; then
-    rustup toolchain install "$toolchain" --profile minimal --component clippy --component rustfmt --no-self-update >&2
-fi
-[[ -d $sysroot/bin && -d $sysroot/lib ]] || exit 65
 docker build --pull=false --provenance=false --sbom=false \
-    -t "$base" -f "$here/Dockerfile.base" "$here"
-base_id=$(docker image inspect --format '{{.Id}}' "$base")
-docker build --pull=false --provenance=false --sbom=false \
-    -t "$output" -f "$here/Dockerfile" --build-arg "BASE=$base" \
-    --build-arg "TOOLCHAIN=$toolchain" "$sysroot"
-[[ $(docker image inspect --format '{{.Id}}' "$base") == "$base_id" ]] || {
-    echo 'Base image changed during build' >&2
-    exit 65
-}
+    -t "$output" -f "$here/Dockerfile.base" "$here"
 image=$(docker image inspect --format '{{.Id}}' "$output")
 "$here/verify-image" "$image"
 printf '%s\n' "$image"

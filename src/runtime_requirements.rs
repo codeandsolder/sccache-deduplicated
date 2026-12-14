@@ -1,15 +1,16 @@
 //! Runtime package requirements independent of the build frontend.
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
-#[cfg(feature = "dist-client")]
-use std::ffi::{OsStr, OsString};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Read as _},
-    os::unix::ffi::OsStringExt as _,
     path::{Path, PathBuf},
-    process::Command,
+};
+#[cfg(feature = "dist-client")]
+use std::{
+    ffi::{OsStr, OsString},
+    os::unix::ffi::OsStringExt as _,
 };
 
 #[cfg(feature = "dist-client")]
@@ -39,23 +40,75 @@ fn read_declaration(path: &Path, declarations: &mut BTreeSet<String>) -> Result<
     Ok(())
 }
 
-pub fn repository_root(directory: &Path) -> Result<Option<PathBuf>> {
-    let output = Command::new("git")
-        .args(["rev-parse", "--show-toplevel"])
-        .current_dir(directory)
-        .output()?;
-    if !output.status.success() {
-        return Ok(None);
+/// Locate the worktree containing a package, rather than inheriting an
+/// unrelated GIT_DIR from the process which launched the build. A gitfile
+/// covers linked worktrees, submodules and separately stored Git directories.
+#[cfg(feature = "dist-client")]
+#[derive(Default)]
+struct RepositoryRoots(BTreeMap<PathBuf, Option<PathBuf>>);
+
+#[cfg(feature = "dist-client")]
+impl RepositoryRoots {
+    fn find(&mut self, directory: &Path) -> Result<Option<PathBuf>> {
+        let directory = directory.canonicalize()?;
+        let mut visited = Vec::new();
+        let mut result = None;
+        for ancestor in directory.ancestors() {
+            if let Some(root) = self.0.get(ancestor) {
+                result = root.clone();
+                break;
+            }
+            visited.push(ancestor.to_owned());
+            if worktree_marker(ancestor)? {
+                result = Some(ancestor.to_owned());
+                break;
+            }
+        }
+        for path in visited {
+            self.0.insert(path, result.clone());
+        }
+        Ok(result)
     }
-    // Git writes the raw pathname followed by exactly one newline, not
-    // a UTF-8 string or an escaped display path.
-    let path = output
-        .stdout
-        .strip_suffix(b"\n")
-        .context("missing Git path terminator")?;
-    let path = PathBuf::from(std::ffi::OsString::from_vec(path.to_vec()));
-    ensure!(path.is_absolute(), "Git repository root is not absolute");
-    Ok(Some(path))
+}
+
+#[cfg(feature = "dist-client")]
+fn worktree_marker(root: &Path) -> Result<bool> {
+    let marker = root.join(".git");
+    let metadata = match fs::metadata(&marker) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let gitdir = if metadata.is_dir() {
+        marker
+    } else if metadata.is_file() {
+        let contents = sccache_bounded_io::read_file(fs::File::open(&marker)?, 64 * 1024)?;
+        let Some(path) = contents.strip_prefix(b"gitdir: ") else {
+            return Ok(false);
+        };
+        let path = path.trim_ascii_end();
+        if path.is_empty() {
+            return Ok(false);
+        }
+        root.join(std::ffi::OsString::from_vec(path.to_vec()))
+    } else {
+        return Ok(false);
+    };
+    if !gitdir.join("HEAD").is_file() {
+        return Ok(false);
+    }
+    let common = match fs::File::open(gitdir.join("commondir")) {
+        Ok(file) => {
+            let bytes = sccache_bounded_io::read_file(file, 64 * 1024)?;
+            gitdir.join(std::ffi::OsString::from_vec(
+                bytes.trim_ascii_end().to_vec(),
+            ))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => gitdir,
+        Err(error) => return Err(error.into()),
+    };
+    Ok(common.join("objects").is_dir()
+        && (common.join("refs").is_dir() || common.join("reftable").is_dir()))
 }
 
 // Every active compilation domain must support dlopen before the lighter
@@ -180,6 +233,7 @@ fn native_declarations(
     }));
     let force_dlopen = environment.contains_key(OsStr::new("RUST_FONTCONFIG_DLOPEN"));
     let mut requirements = Requirements::default();
+    let mut repositories = RepositoryRoots::default();
     requirements.add_configuration(configuration)?;
     requirements.add_paths(workspace_root, None);
     for (index, dlopen) in active {
@@ -187,7 +241,10 @@ fn native_declarations(
         let source = graph.sources[index].as_deref();
         match source {
             None => {
-                requirements.add_paths(&manifest.root, repository_root(&manifest.root)?.as_deref());
+                requirements.add_paths(
+                    &manifest.root,
+                    repositories.find(&manifest.root)?.as_deref(),
+                );
             }
             Some(source) if source.starts_with("git+") => {
                 requirements.add_pinned_paths(&manifest.root, graph.source_roots[index].path())?;
@@ -242,6 +299,7 @@ pub fn native_request(
 #[cfg(all(test, feature = "dist-client"))]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     fn native_manifest(
         root: &Path,
@@ -276,8 +334,43 @@ mod tests {
                     .success(),
                 "initialize repository fixture"
             );
-            assert_eq!(repository_root(&member)?, Some(root));
+            assert_eq!(RepositoryRoots::default().find(&member)?, Some(root));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn repository_discovery_shares_ancestors_without_crossing_nested_worktrees() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let outer = root.join("outer");
+        let nested = outer.join("nested");
+        let linked = root.join("linked");
+        let common = outer.join(".git");
+        fs::create_dir_all(common.join("objects"))?;
+        fs::create_dir_all(common.join("refs"))?;
+        fs::write(common.join("HEAD"), "ref: refs/heads/main\n")?;
+        fs::create_dir_all(nested.join("pkg"))?;
+        let nested_git = common.join("modules/nested");
+        fs::create_dir_all(nested_git.join("objects"))?;
+        fs::create_dir_all(nested_git.join("refs"))?;
+        fs::write(nested_git.join("HEAD"), "ref: refs/heads/main\n")?;
+        fs::write(nested.join(".git"), "gitdir: ../.git/modules/nested\n")?;
+        let linked_git = common.join("worktrees/linked");
+        fs::create_dir_all(&linked_git)?;
+        fs::write(linked_git.join("HEAD"), "ref: refs/heads/linked\n")?;
+        fs::write(linked_git.join("commondir"), "../..\n")?;
+        fs::create_dir_all(linked.join("pkg"))?;
+        fs::write(
+            linked.join(".git"),
+            "gitdir: ../outer/.git/worktrees/linked\n",
+        )?;
+        fs::create_dir_all(outer.join("other/pkg"))?;
+        let mut roots = RepositoryRoots::default();
+        assert_eq!(roots.find(&outer.join("other/pkg"))?, Some(outer));
+        assert_eq!(roots.find(&nested.join("pkg"))?, Some(nested));
+        assert_eq!(roots.find(&linked.join("pkg"))?, Some(linked));
+        assert_eq!(roots.find(&root)?, None);
         Ok(())
     }
 

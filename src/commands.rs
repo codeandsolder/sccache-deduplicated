@@ -497,6 +497,51 @@ where
     }
 }
 
+/// Execute a source-free managed planner query through the ordinary compiler
+/// request path. Its synthetic stdin is empty, never the frontend's stdin.
+#[cfg(all(
+    feature = "dist-client",
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(crate) fn capture_planner_query(
+    executable: &Path,
+    cwd: &Path,
+    arguments: &[OsString],
+    environment: Vec<(OsString, OsString)>,
+) -> Result<process::Output> {
+    use std::os::unix::process::ExitStatusExt as _;
+    let mut conn = connect_to_server(&get_addr())?;
+    let mut response = conn.request(Request::Compile(Compile {
+        client_pid: std::process::id(),
+        exe: executable.to_owned().into(),
+        cwd: cwd.to_owned().into(),
+        args: arguments.to_vec(),
+        env_vars: environment,
+        planned: None,
+    }))?;
+    if let Response::Compile(CompileResponse::StdinRequired(chunk_bytes)) = response {
+        response = upload_compile_stdin(&mut conn, std::io::empty(), chunk_bytes)?;
+    }
+    anyhow::ensure!(
+        matches!(response, Response::Compile(CompileResponse::CompileStarted)),
+        "managed planner query was not admitted: {response:?}"
+    );
+    let Response::CompileFinished(finished) = conn.read_one_response()? else {
+        bail!("managed planner query missing terminal result");
+    };
+    Ok(process::Output {
+        status: process::ExitStatus::from_raw(
+            finished
+                .signal
+                .unwrap_or_else(|| finished.retcode.unwrap_or(1) << 8),
+        ),
+        stdout: finished.stdout,
+        stderr: finished.stderr,
+    })
+}
+
 /// Upload the typed source stream only after the compiler frontend requests it.
 fn upload_compile_stdin(
     conn: &mut ServerConnection,

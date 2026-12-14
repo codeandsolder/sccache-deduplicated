@@ -1151,6 +1151,15 @@ pub fn run_if_requested() -> Option<Result<i32>> {
     }
     let mut args: Vec<_> = std::env::args_os().collect();
     let first = args.get(1)?.to_str()?;
+    let channel = first.strip_prefix('+');
+    let index = if channel.is_some() { 2 } else { 1 };
+    if let Some(tool @ ("rustc" | "clippy-driver")) = args.get(index).and_then(|arg| arg.to_str()) {
+        return Some(managed_toolchain::run_tool(
+            channel,
+            tool,
+            &args[index + 1..],
+        ));
+    }
     let purpose = match first {
         "--native-toolchain-run" => return Some(managed_toolchain::run_runtime(&args[2..])),
         "--native-project-directory" => Purpose::ProjectDirectory,

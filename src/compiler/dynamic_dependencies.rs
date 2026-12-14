@@ -122,7 +122,13 @@ impl ElfLoader {
             OsString::from("--list"),
             cwd.join(&self.executable).into_os_string(),
         ]);
-        let output = resolve_loader(interpreter, arguments, environment, cwd)?;
+        let output = resolve_loader(
+            interpreter,
+            &cwd.join(&self.executable),
+            arguments,
+            environment,
+            cwd,
+        )?;
         ensure!(
             output.status.success(),
             "loader could not resolve {}: {}",
@@ -167,6 +173,7 @@ pub(super) fn loader_probe_environment(
 /// candidates; a changed library search path is never a cached selection.
 fn resolve_loader(
     interpreter: &Path,
+    executable: &Path,
     arguments: Vec<OsString>,
     environment: &BTreeMap<OsString, OsString>,
     cwd: &Path,
@@ -178,6 +185,24 @@ fn resolve_loader(
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     {
+        // A managed tool and immutable system image already identify all
+        // default loader search inputs. Share the result across executors;
+        // overridden searches retain their usual lookup semantics.
+        if !environment.iter().any(|(name, value)| {
+            !value.is_empty()
+                && (name.as_encoded_bytes().starts_with(b"LD_") || name == "GLIBC_TUNABLES")
+        }) && let Some(memo) = super::preparation::probe_memo()
+            && let Some(identity) = memo.managed_fact_identity(executable)?
+        {
+            let invocation = super::probe_memo::Invocation::from_environment(
+                interpreter,
+                cwd,
+                environment,
+                arguments,
+                None,
+            );
+            return memo.host_facts().run_immutable(&invocation, identity);
+        }
         super::compiler_query::run_sync(
             interpreter,
             cwd,
@@ -193,6 +218,7 @@ fn resolve_loader(
         any(target_arch = "x86_64", target_arch = "aarch64")
     )))]
     {
+        let _ = executable;
         let mut command = Command::new(interpreter);
         command
             .current_dir(cwd)

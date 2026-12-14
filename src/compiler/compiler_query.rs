@@ -160,6 +160,10 @@ pub(super) fn run_sync(
                 }
                 _ => reuse,
             };
+            let closed_loader = !environment.iter().any(|(name, value)| {
+                !value.is_empty()
+                    && (name.as_encoded_bytes().starts_with(b"LD_") || name == "GLIBC_TUNABLES")
+            });
             let invocation = super::probe_memo::Invocation::from_environment(
                 executable,
                 cwd,
@@ -170,7 +174,22 @@ pub(super) fn run_sync(
             .capture_only(reuse == Reuse::CaptureOnly)
             .interval(reuse.interval());
             return match reuse {
-                Reuse::Immutable(identity) => memo.run_immutable(&invocation, identity),
+                Reuse::Immutable(identity) => {
+                    // A legacy or loader-overridden query keeps the original
+                    // filesystem scope. Admitted release/base pairs share
+                    // their synthetic facts across build containers.
+                    if closed_loader
+                        && let Some(managed) = memo.managed_fact_identity(executable)?
+                    {
+                        let key = crate::build_runtime::ContentId(
+                            sccache_binary_codec::encoding()
+                                .digest(b"managed-synthetic-query-v1", &(identity, managed))?,
+                        );
+                        memo.host_facts().run_immutable(&invocation, key)
+                    } else {
+                        memo.run_immutable(&invocation, identity)
+                    }
+                }
                 _ => memo.run_sync(&invocation),
             };
         }

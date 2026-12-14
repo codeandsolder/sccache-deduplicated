@@ -24,8 +24,7 @@ use crate::compiler::args::{
 use crate::compiler::canonical_paths::CanonicalRustPaths;
 use crate::compiler::{
     ColorMode, Compilation, Compiler, CompilerArguments, CompilerDiscovery, CompilerHasher,
-    CompilerKind, CompilerProxy, GenerateHashKeyContext, HashResult, Language,
-    c::ArtifactDescriptor,
+    CompilerKind, GenerateHashKeyContext, HashResult, Language, c::ArtifactDescriptor,
 };
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 use crate::compiler::{NativePackaging, packaging::RustToolchainScope};
@@ -43,16 +42,14 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env::consts::DLL_EXTENSION;
 use std::ffi::{OsStr, OsString};
-use std::future::Future;
 use std::hash::Hash;
 #[cfg(any(feature = "dist-client", test))]
 use std::io::Read;
 use std::iter;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::process;
 use std::sync::{Arc, LazyLock};
-use std::time::{self, SystemTime};
+use std::time;
 use walkdir::WalkDir;
 mod clippy;
 mod command;
@@ -160,12 +157,6 @@ pub struct RustHasher {
     // Normally resolved lazily only for invocations that actually request
     // target-cpu=native. Tests may inject a profile to avoid spawning rustc.
     native_profile: Option<String>,
-}
-
-/// a lookup proxy for determining the actual compiler used per file or directory
-#[derive(Debug, Clone)]
-pub struct RustupProxy {
-    proxy_executable: PathBuf,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2616,198 +2607,6 @@ where
     }
 }
 
-impl<T> CompilerProxy<T> for RustupProxy
-where
-    T: CommandCreatorSync,
-{
-    fn resolve_proxied_executable(
-        &self,
-        mut creator: T,
-        cwd: PathBuf,
-        env: &[(OsString, OsString)],
-    ) -> Pin<Box<dyn Future<Output = Result<(PathBuf, SystemTime)>> + Send>> {
-        let mut child = creator.new_command_sync(&self.proxy_executable);
-        child
-            .current_dir(&cwd)
-            .env_clear()
-            .envs(env.to_vec())
-            .args(&["which", "rustc"]);
-
-        Box::pin(async move {
-            let output = run_input_output(child, None)
-                .await
-                .context("Failed to execute rustup which rustc")?;
-
-            let stdout = String::from_utf8(output.stdout)
-                .context("Failed to parse output of rustup which rustc")?;
-
-            let proxied_compiler = PathBuf::from(stdout.trim());
-            trace!(
-                "proxy: rustup which rustc produced: {}",
-                crate::util::debug_display(&proxied_compiler)
-            );
-            // TODO: Delegate FS access to a thread pool if possible
-            let attr = fs::metadata(proxied_compiler.as_path())
-                .context("Failed to obtain metadata of the resolved, true rustc")?;
-
-            if attr.is_file() {
-                attr.modified()
-                    .context("Failed to read the resolved rustc modification time")
-            } else {
-                Err(anyhow!(
-                    "proxy: rustup resolved compiler is not of type file"
-                ))
-            }
-            .map(move |mtime| (proxied_compiler, mtime))
-        })
-    }
-
-    fn box_clone(&self) -> Box<dyn CompilerProxy<T>> {
-        Box::new((*self).clone())
-    }
-}
-
-impl RustupProxy {
-    pub fn new<P>(proxy_executable: P) -> Self
-    where
-        P: AsRef<Path>,
-    {
-        let proxy_executable = proxy_executable.as_ref().to_owned();
-        Self { proxy_executable }
-    }
-
-    pub async fn find_proxy_executable<T>(
-        compiler_executable: &Path,
-        proxy_name: &str,
-        mut creator: T,
-        cwd: &Path,
-        env: &[(OsString, OsString)],
-    ) -> Result<Result<Option<Self>>>
-    where
-        T: CommandCreatorSync,
-    {
-        enum ProxyPath {
-            Candidate(PathBuf),
-            ToBeDiscovered,
-            None,
-        }
-
-        // verification if rustc is a proxy or not
-        //
-        // the process is multistaged
-        //
-        // if it is determined that rustc is a proxy,
-        // then check if there is a rustup binary next to rustc
-        // if not then check if which() knows about a rustup and use that.
-        //
-        // The produced candidate is then tested if it is a rustup.
-        //
-        //
-        // The test for rustc being a proxy or not is done as follows
-        // and follow firefox rustc detection closely:
-        //
-        // https://searchfox.org/mozilla-central/rev/c79c0d65a183d9d38676855f455a5c6a7f7dadd3/build/moz.configure/rust.configure#23-80
-        //
-        // which boils down to
-        //
-        // `rustc +stable` returns retcode 0 if it is the rustup proxy
-        // `rustc +stable` returns retcode 1 (!=0) if it is installed via i.e. rpm packages
-
-        // verify rustc is proxy
-        let mut child = creator.new_command_sync(compiler_executable);
-        child
-            .current_dir(cwd)
-            .env_clear()
-            .envs(env.to_vec())
-            .args(&["+stable"]);
-        let state = run_input_output(child, None).await.map(move |output| {
-            if output.status.success() {
-                trace!("proxy: Found a compiler proxy managed by rustup");
-                ProxyPath::ToBeDiscovered
-            } else {
-                trace!("proxy: Found a regular compiler");
-                ProxyPath::None
-            }
-        });
-
-        let state = match state {
-            Ok(candidate @ ProxyPath::Candidate(_)) => Ok(candidate),
-            Ok(ProxyPath::ToBeDiscovered) => {
-                // simple check: is there a rustup in the same parent dir as rustc?
-                // that would be the preferred one
-                Ok(compiler_executable.parent().map(Path::to_owned).map_or(
-                    ProxyPath::ToBeDiscovered,
-                    |parent| {
-                        let proxy_candidate = parent
-                            .join(proxy_name)
-                            .with_extension(std::env::consts::EXE_EXTENSION);
-                        if proxy_candidate.exists() {
-                            trace!(
-                                "proxy: Found a compiler proxy at {}",
-                                proxy_candidate.display()
-                            );
-                            ProxyPath::Candidate(proxy_candidate)
-                        } else {
-                            ProxyPath::ToBeDiscovered
-                        }
-                    },
-                ))
-            }
-            x => x,
-        };
-        let state = match state {
-            Ok(ProxyPath::ToBeDiscovered) => {
-                // still no rustup found, use which crate to find one
-                let paths = env
-                    .iter()
-                    .find(|(key, _)| key == "PATH")
-                    .map(|(_, value)| value);
-                match which::which_in(proxy_name, paths, cwd) {
-                    Ok(proxy_candidate) => {
-                        warn!(
-                            "proxy: rustup found, but not where it was expected (next to rustc {})",
-                            compiler_executable.display()
-                        );
-                        Ok(ProxyPath::Candidate(proxy_candidate))
-                    }
-                    Err(e) => {
-                        trace!("proxy: rustup is not present: {e}");
-                        Ok(ProxyPath::ToBeDiscovered)
-                    }
-                }
-            }
-            x => x,
-        };
-
-        match state {
-            Err(e) => Err(e),
-            Ok(ProxyPath::ToBeDiscovered) => Ok(Err(anyhow!(
-                "Failed to discover a rustup executable, but rustc behaves like a proxy"
-            ))),
-            Ok(ProxyPath::None) => Ok(Ok(None)),
-            Ok(ProxyPath::Candidate(proxy_executable)) => {
-                // verify the candidate is a rustup
-                let mut child = creator.new_command_sync(&proxy_executable);
-                child
-                    .current_dir(cwd)
-                    .env_clear()
-                    .envs(env.to_vec())
-                    .args(&["--version"]);
-                let rustup_candidate_check = run_input_output(child, None).await?;
-
-                let stdout = String::from_utf8(rustup_candidate_check.stdout)
-                    .map_err(|_e| anyhow!("Response of `rustup --version` is not valid UTF-8"))?;
-                Ok(if stdout.trim().starts_with("rustup ") {
-                    trace!("PROXY rustup --version produced: {stdout}");
-                    Ok(Some(Self::new(&proxy_executable)))
-                } else {
-                    Err(anyhow!("Unexpected output or `rustup --version`"))
-                })
-            }
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq)]
 struct ArgCrateTypes {
     rlib: bool,
@@ -3153,6 +2952,21 @@ pub(super) fn closed_planner_query(arguments: &[OsString], targets: &BTreeSet<St
         }
     }
     print.is_some()
+}
+
+#[cfg(all(
+    feature = "dist-client",
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(super) fn planner_query_uses_native_cpu(arguments: &[OsString]) -> bool {
+    let arguments = ArgsIter::new(arguments.iter().cloned(), ARGS)
+        .with_double_dashes()
+        .collect::<Result<Vec<_>, _>>();
+    arguments.map_or(true, |args| {
+        NativeCpuField::Target.requested(&args) || NativeCpuField::Tune.requested(&args)
+    })
 }
 
 #[cfg(all(

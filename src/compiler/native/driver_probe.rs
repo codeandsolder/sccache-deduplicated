@@ -435,7 +435,8 @@ pub fn driver_fact_environment(
 pub struct DriverProbe {
     client: Arc<NativeCompilerClient>,
     executable: PathBuf,
-    kind: CCompilerKind,
+    kind: Option<CCompilerKind>,
+    rust_release: Option<(PathBuf, crate::build_runtime::TreeId)>,
     cwd: PathBuf,
     args: Vec<OsString>,
     environment: Vec<(OsString, OsString)>,
@@ -481,7 +482,8 @@ impl NativeCompilerClient {
         let probe = DriverProbe {
             client: Arc::clone(self),
             executable: executable.to_owned(),
-            kind,
+            kind: Some(kind),
+            rust_release: None,
             cwd: cwd.to_owned(),
             args: arguments.to_vec(),
             environment: environment
@@ -506,6 +508,72 @@ impl NativeCompilerClient {
         }))
     }
 
+    /// The native Rust planner issues the same closed compiler queries as
+    /// any other client. Admit the selected CAS release and use the ordinary
+    /// distributed result cache rather than running rustc in every planner.
+    fn rust_planner_probe(
+        self: &Arc<Self>,
+        executable: PathBuf,
+        cwd: PathBuf,
+        args: Vec<OsString>,
+        mut environment: Vec<(OsString, OsString)>,
+        mode: ActionMode,
+        pool: Handle,
+    ) -> Result<Option<DriverProbe>> {
+        use crate::server::shared::installations::{VerifiedRoot, compiler_descriptor};
+        if environment
+            .iter()
+            .any(|(name, value)| caller_override(name, value))
+            || super::super::rust::planner_query_uses_native_cpu(&args)
+        {
+            return Ok(None);
+        }
+        let memo = self.compiler_probes();
+        let Some(managed) = memo.managed_environment()? else {
+            return Ok(None);
+        };
+        let Some(compiler) = compiler_descriptor(&executable, |file| memo.installation(file))?
+        else {
+            return Ok(None);
+        };
+        if !matches!(
+            compiler.driver,
+            crate::build_runtime::CompilerDriver::Rust { .. }
+        ) {
+            return Ok(None);
+        }
+        let file = std::fs::File::open(&compiler.root)?;
+        let proof = memo
+            .installation(&file)?
+            .context("missing managed Rust release")?;
+        let root = VerifiedRoot::new(compiler.root.clone(), file, proof)?;
+        if !super::super::rust::closed_planner_query(&args, &root.proof.index.targets) {
+            return Ok(None);
+        }
+        environment.retain(|(name, _)| name == "RUSTC_BOOTSTRAP");
+        Ok(Some(DriverProbe {
+            client: Arc::clone(self),
+            executable,
+            kind: None,
+            rust_release: Some((compiler.root, root.proof.index.tree)),
+            cwd,
+            shape: QueryShape {
+                stdin: args.iter().any(|arg| arg == "-"),
+                closed: true,
+                compiler_fact: true,
+                scalar: true,
+                native_cpu: false,
+                syntax_check: false,
+                caller_query: false,
+            },
+            args,
+            environment,
+            managed: Some(managed),
+            mode,
+            pool,
+        }))
+    }
+
     /// Recognize indexed drivers before ordinary compiler detection. For an
     /// unmanaged compiler the caller supplies the detected grammar instead.
     #[expect(
@@ -522,6 +590,27 @@ impl NativeCompilerClient {
         cache_control: crate::compiler::CacheControl,
         pool: &Handle,
     ) -> Result<Option<DriverProbe>> {
+        if kind.is_none()
+            && executable.file_name() == Some(OsStr::new("rustc"))
+            && args
+                .iter()
+                .any(|arg| arg == "--print" || arg.as_encoded_bytes().starts_with(b"--print="))
+        {
+            let client = Arc::clone(self);
+            let executable = cwd.join(&executable);
+            let args = args.to_vec();
+            let environment = environment.to_vec();
+            let cwd = cwd.clone();
+            let mode = cache_control.native_mode()?;
+            let runtime = pool.clone();
+            if let Some(probe) = crate::compiler::preparation::blocking(pool, move || {
+                client.rust_planner_probe(executable, cwd, args, environment, mode, runtime)
+            })
+            .await??
+            {
+                return Ok(Some(probe));
+            }
+        }
         if !args.iter().any(|arg| {
             let flag = arg.as_encoded_bytes();
             matches!(
@@ -602,7 +691,8 @@ impl NativeCompilerClient {
         Ok(Some(DriverProbe {
             client: Arc::clone(self),
             executable,
-            kind,
+            kind: Some(kind),
+            rust_release: None,
             cwd,
             args,
             environment,
@@ -635,6 +725,13 @@ impl DriverProbe {
     }
 
     fn run_sync(self, stdin: Option<Vec<u8>>, report: bool) -> Result<CompileFinished> {
+        if self.rust_release.is_some() {
+            ensure!(
+                stdin.as_ref().is_none_or(Vec::is_empty),
+                "managed source-free Rust compiler query requires empty stdin"
+            );
+            return self.run_global(stdin, report);
+        }
         let overrides = self.environment.iter().any(|(name, value)| {
             caller_override(name, value) && !(self.shape.scalar && name == "STAGING_DIR")
         });
@@ -677,7 +774,7 @@ impl DriverProbe {
                 .as_ref()
                 .and_then(|managed| managed.compiler_identity(&self.executable))
         {
-            memo.run_immutable(&invocation, identity)?
+            memo.host_facts().run_immutable(&invocation, identity)?
         } else {
             memo.run_sync(&invocation)?
         };
@@ -798,7 +895,7 @@ impl DriverProbe {
         // package inventory at preflight, after global lookup. A warm
         // replay supplies only the paths it actually consumed.
         if self.managed.is_none() {
-            plan.probe_bootstrap = Some(self.kind);
+            plan.probe_bootstrap = self.kind;
         }
         plan.spec
             .unkeyed_environment
@@ -831,7 +928,9 @@ impl DriverProbe {
     fn run_global(self, stdin: Option<Vec<u8>>, report: bool) -> Result<CompileFinished> {
         let started = Instant::now();
         let memo = self.client.compiler_probes();
-        let env = if self.shape.scalar {
+        let env = if self.rust_release.is_some() {
+            self.environment.clone()
+        } else if self.shape.scalar {
             // Scalar driver facts do not consume the source compilation clock.
             closed_environment(&[])
         } else {
@@ -853,28 +952,44 @@ impl DriverProbe {
         };
         // The scalar unmanaged query is a fact of the binary and its
         // invocation name. Its installation/worktree prefix is incidental.
-        let name = if self.managed.is_some() {
+        let name = if self.rust_release.is_some() {
+            OsStr::new("/rust/bin/rustc")
+        } else if self.managed.is_some() {
             self.executable.as_os_str()
         } else {
             self.executable
                 .file_name()
                 .unwrap_or(self.executable.as_os_str())
         };
-        let key = sccache_binary_codec::encoding().digest(
-            b"sccache-global-c-driver-probe-v5\0",
-            &(
-                // Managed scalar facts depend on the admitted compiler, not worker placement.
-                (self.managed.is_none() || !self.shape.scalar)
-                    .then_some(self.client.policy.platform),
-                identity,
-                name.as_encoded_bytes(),
-                crate::compiler::invocation_argv0(self.executable.as_os_str()),
-                &self.args,
-                &stdin,
-            ),
-        )?;
+        let key = if let Some((_, release)) = &self.rust_release {
+            sccache_binary_codec::encoding().digest(
+                b"sccache-global-rust-planner-fact-v1",
+                &(
+                    self.client.policy.platform,
+                    identity,
+                    release,
+                    &self.args,
+                    &env,
+                    &stdin,
+                ),
+            )?
+        } else {
+            sccache_binary_codec::encoding().digest(
+                b"sccache-global-c-driver-probe-v5\0",
+                &(
+                    // Managed scalar facts depend on the admitted compiler, not worker placement.
+                    (self.managed.is_none() || !self.shape.scalar)
+                        .then_some(self.client.policy.platform),
+                    identity,
+                    name.as_encoded_bytes(),
+                    crate::compiler::invocation_argv0(self.executable.as_os_str()),
+                    &self.args,
+                    &stdin,
+                ),
+            )?
+        };
         let mode = self.mode;
-        let (mut finished, local_hit) = memo.memo_immutable_value(
+        let (mut finished, local_hit) = memo.host_facts().memo_immutable_value(
             key,
             mode == ActionMode::Refresh,
             || self.execute_global(env, stdin, ContentId(key), report),
@@ -928,12 +1043,36 @@ impl DriverProbe {
                     .prepare_with_cache(&self.client.toolchain_digests, None)?,
             ]
         };
+        let rust = self
+            .rust_release
+            .as_ref()
+            .map(|(root, id)| {
+                let memo = self.client.compiler_probes();
+                let tree = crate::server::shared::installations::prepared_installation(
+                    root,
+                    |descriptor| memo.installation(descriptor),
+                )?;
+                ensure!(tree.id() == *id, "selected Rust release changed");
+                let mut skeleton = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
+                skeleton.add_directory(TreePath::new(b"rust".to_vec())?)?;
+                inputs.push(skeleton.prepare()?);
+                Ok::<_, anyhow::Error>(tree)
+            })
+            .transpose()?;
         let mut command = CommandSpec {
             address_space: crate::build_runtime::AddressSpaceLayout::Inherited,
             umask: 0o022,
-            executable: BuildPath::new(self.executable.as_os_str().as_bytes().to_vec())?,
-            argv0: crate::compiler::invocation_argv0(self.executable.as_os_str())
-                .map(|value| value.as_encoded_bytes().to_vec()),
+            executable: BuildPath::new(if rust.is_some() {
+                b"/rust/bin/rustc".to_vec()
+            } else {
+                self.executable.as_os_str().as_bytes().to_vec()
+            })?,
+            argv0: if rust.is_some() {
+                None
+            } else {
+                crate::compiler::invocation_argv0(self.executable.as_os_str())
+                    .map(|value| value.as_encoded_bytes().to_vec())
+            },
             stdin: None,
             arguments: self
                 .args
@@ -957,7 +1096,7 @@ impl DriverProbe {
             scratch.insert(BuildPath::new(b"/tmp".to_vec())?);
         }
         let directories = TreeMetadata::COMPILER_DIRECTORY;
-        let (recipe, mounts) = if let Some(image) = &image {
+        let (recipe, mut mounts) = if let Some(image) = &image {
             let coordinates = crate::dist::PathLayout::default();
             let excluded =
                 super::image_mount_exclusions(&scratch, &outputs, [&coordinates, &coordinates])?;
@@ -979,6 +1118,15 @@ impl DriverProbe {
                 BTreeMap::new(),
             )
         };
+        if let Some(rust) = rust {
+            ensure!(
+                mounts
+                    .insert(BuildPath::new(b"/rust".to_vec())?, rust.id())
+                    .is_none(),
+                "system image contains a Rust installation"
+            );
+            inputs.push(rust);
+        }
         let root = ExecutionRoot::resolve_prepared(recipe, &inputs)?;
         if let Some(bytes) = stdin {
             let mut mapping = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);

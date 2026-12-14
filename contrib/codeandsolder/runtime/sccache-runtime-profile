@@ -64,7 +64,7 @@ validate_image_metadata() {
     valid_image "$image"
     mapfile -t fields <<< "$metadata"
     [[ ${#fields[@]} == 4 && ${fields[0]} == "\"$image\"" ]] || fail "Runtime image ID mismatch: $image"
-    [[ ${fields[1]} == '"1"' ]] || fail "Incompatible runtime image: $image"
+    [[ ${fields[1]} == '"2"' ]] || fail "Incompatible runtime image: $image"
     case ${fields[2]} in
         null|'""') key= ;;
         *)

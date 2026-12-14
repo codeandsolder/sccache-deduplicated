@@ -290,20 +290,6 @@ for directory in /usr/local/cuda /usr/local/cuda-* /usr/lib/nvidia-cuda-toolkit;
         printf '%s\0%s\0%s\0' "$role" "$path" "$version"
     done
 done
-for compiler in /opt/sccache-rustup/toolchains/*/bin/rustc; do
-    [ -x "$compiler" ] || continue
-    root=${compiler%/bin/rustc}
-    version=$(awk '/^\[pkg\.rustc\]$/ { selected=1; next } selected && /^\[/ { exit } selected && /^version = / { sub(/^version = "/, ""); sub(/"$/, ""); print; exit }' "$root/lib/rustlib/multirust-channel-manifest.toml")
-    [ -n "$version" ]
-    host="$(uname -m)-unknown-linux-gnu"
-    release=${version%% *}
-    verbose=$(printf 'rustc %s\nbinary: rustc\nhost: %s\nrelease: %s\n' "$version" "$host" "$release")
-    printf '%s\0%s\0%s\0' rust "$compiler" "$verbose"
-    path=${compiler%/*}/clippy-driver
-    if [ -x "$path" ]; then
-        printf '%s\0%s\0%s\0' rust "$path" "$verbose"
-    fi
-done
 "#;
 
 fn compiler_roles(image: &str) -> Result<CompilerDescriptors> {
@@ -360,9 +346,6 @@ fn parse_compilers(bytes: &[u8]) -> Result<CompilerDescriptors> {
             "cudafe" => CompilerDriver::CudaFrontend { version },
             "cicc" => CompilerDriver::CudaOptimizer { version },
             "ptxas" => CompilerDriver::CudaAssembler { version },
-            "rust" => CompilerDriver::Rust {
-                verbose_version: version,
-            },
             _ => anyhow::bail!("unknown runtime compiler role"),
         };
         ensure!(

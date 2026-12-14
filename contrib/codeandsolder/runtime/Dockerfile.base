@@ -22,6 +22,7 @@ RUN apt-get update -o APT::Update::Error-Mode=any \
 # No service or compiler cache inside the runtime.
 
 FROM resolved AS locked
+LABEL org.codeandsolder.sccache-runtime.version="2"
 COPY stable-packages.amd64.lock /usr/share/sccache-runtime/base-packages.txt
 RUN test "$(dpkg --print-architecture)" = amd64 \
  && cmp /usr/share/sccache-runtime/base-packages.txt /usr/share/sccache-runtime/packages.txt
