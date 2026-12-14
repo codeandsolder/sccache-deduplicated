@@ -11,3 +11,5 @@ live snapshot if its journal overflows. Transport loss never means release.
 The new reverse registration acknowledgment is incompatible with wire 52.
 Use a coordinated drained rollout and rollback. CAS and result identities
 remain unchanged.
+
+Schema-change: c7b74969eb5e7dc29328bd878992a581881f64843b4be3a6e99e5463190306e2
