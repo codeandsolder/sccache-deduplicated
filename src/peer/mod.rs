@@ -2576,6 +2576,37 @@ impl Scheduler {
 }
 
 #[async_trait::async_trait]
+impl Scheduler {
+    fn revalidate_blob_sources(
+        &self,
+        blobs: &[(sccache::build_runtime::BlobRef, Option<ServerId>)],
+        signed: SignedSources,
+    ) -> Result<Vec<Vec<dist::NativeBlobSource>>> {
+        let servers = self
+            .servers
+            .lock()
+            .map_err(|_| anyhow::anyhow!("servers mutex poisoned"))?
+            .clone();
+        let plans = signed
+            .into_iter()
+            .zip(blobs)
+            .map(|(sources, (_, producer))| {
+                sources
+                    .into_iter()
+                    .filter_map(|(source, nonce)| {
+                        let current = servers.get(&source.server)?;
+                        (current.server_nonce == nonce
+                            && current.source_available(source.server, *producer))
+                        .then_some(source)
+                    })
+                    .collect()
+            })
+            .collect();
+        drop(servers);
+        Ok(plans)
+    }
+}
+
 impl SchedulerIncoming for Scheduler {
     fn placement_package_inputs(
         &self,
@@ -2969,35 +3000,6 @@ impl SchedulerIncoming for Scheduler {
         drop(snapshot);
         drop(current);
         self.revalidate_blob_sources(blobs, signed)
-    }
-
-    fn revalidate_blob_sources(
-        &self,
-        blobs: &[(sccache::build_runtime::BlobRef, Option<ServerId>)],
-        signed: SignedSources,
-    ) -> Result<Vec<Vec<dist::NativeBlobSource>>> {
-        let servers = self
-            .servers
-            .lock()
-            .map_err(|_| anyhow::anyhow!("servers mutex poisoned"))?
-            .clone();
-        let plans = signed
-            .into_iter()
-            .zip(blobs)
-            .map(|(sources, (_, producer))| {
-                sources
-                    .into_iter()
-                    .filter_map(|(source, nonce)| {
-                        let current = servers.get(&source.server)?;
-                        (current.server_nonce == nonce
-                            && current.source_available(source.server, *producer))
-                        .then_some(source)
-                    })
-                    .collect()
-            })
-            .collect();
-        drop(servers);
-        Ok(plans)
     }
 
     fn handle_heartbeat_server(
