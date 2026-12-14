@@ -585,15 +585,16 @@ mod tests {
             if *count == READY {
                 drop(count);
                 all_started.notify_all();
-            } else {
-                let (count, _) = all_started
-                    .wait_timeout_while(count, std::time::Duration::from_secs(10), |count| {
-                        *count < READY
-                    })
-                    .map_err(|_| anyhow::anyhow!("start counter poisoned"))?;
-                ensure!(*count == READY, "ready work was throttled");
-                drop(count);
+                return Ok(());
             }
+            let (remaining, _) = all_started
+                .wait_timeout_while(count, std::time::Duration::from_secs(10), |count| {
+                    *count < READY
+                })
+                .map_err(|_| anyhow::anyhow!("start counter poisoned"))?;
+            let ready = *remaining == READY;
+            drop(remaining);
+            ensure!(ready, "ready work was throttled");
             Ok(())
         })
     }
