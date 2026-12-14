@@ -110,7 +110,7 @@ that the default compiler context supports all generated objects.
 
 ## Remaining integration
 
-Regular file-based C compilation still uses `src/compiler/c.rs` and the
+Unadmitted file-based C compilation still uses `src/compiler/c.rs` and the
 native action planner in `src/compiler/native.rs`. Compound driver links use
 `native/direct_link.rs` and `native/link_inputs/compile/projection.rs`.
 For a link action, materialize the generated relocatable as an admitted

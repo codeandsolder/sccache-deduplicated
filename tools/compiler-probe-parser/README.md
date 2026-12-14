@@ -56,3 +56,22 @@ See [ARTIFACT-CONTRACT.md](ARTIFACT-CONTRACT.md) for the typed codegen API and p
 ## Bound artifact admission
 
 The typed admission API binds exact driver and profile identities to an installation generation, applies ordered macro options, selects effective context, and returns an ELF artifact with a revalidatable namespace witness. The managed driver-probe integration is described in ARTIFACT-CONTRACT.md. The initial route is closed GCC stdin/null C object probes; authoritative profiles are release metadata, not the exploratory corpus profiles. All 24 evaluator tests passed; the 696-case corpus replay retained 362 successful objects, 10/10 executable behavioral fixtures, 12/12 previously unresolved link replays, and zero semantic regressions or mismatches.
+
+## Release metadata and file-backed probe admission
+
+The release profile producer consumes a managed compiler's actual predefines,
+include search output and effective option state, and writes a BLAKE3-driver-
+digest-named profile. See ARTIFACT-CONTRACT.md for the input contract and
+capture commands. The first captured GCC 14.2.0 context contains 383 object-like
+and 10 function-like predefines, 655 Boolean option states and four include
+roots; it processes stdc-predef.h before source tokens, after command-line
+macro changes. The producer correctly distinguishes ABI-internal size/intmax/
+wchar types from public header typedefs. Current profile contexts must disable
+unmodelled function instrumentation and unwind features.
+
+The managed driver adapter now admits ordinary single-file explicit object
+requests as well as closed stdin/null probes; admission and revalidation
+happen before staged output delivery, and ordinary unadmitted requests keep
+their existing native planner. No release profile is installed by these
+research commits. The runtime adapter and compound-link integration still
+need integrated validation before deployment.
