@@ -10367,6 +10367,10 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercise semantic and operational inputs in a single key fixture"
+    )]
     fn rust_cache_key_tracks_semantic_inputs_and_ignores_operational_environment() -> Result<()> {
         use ar::{Builder, Header};
         let f = TestFixture::new();

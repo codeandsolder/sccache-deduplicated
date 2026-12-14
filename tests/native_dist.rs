@@ -4184,6 +4184,10 @@ fn run_c_driver_environment_audit(
 /// environments, relocated output destinations, and a mutable source dependency.
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC and ldd"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercise the complete remote driver query and replay lifecycle"
+)]
 fn native_driver_probe_replay() -> Result<()> {
     let temporary = tempfile::Builder::new()
         .prefix("native-driver-probe-")
