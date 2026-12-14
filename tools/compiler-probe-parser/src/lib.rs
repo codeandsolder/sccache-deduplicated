@@ -885,3 +885,6 @@ pub fn analyze(source: &str, language: Language, mode: Mode, profile: &Profile) 
         mode,
     }
 }
+
+#[cfg(test)]
+mod tests;

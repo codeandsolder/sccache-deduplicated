@@ -207,8 +207,8 @@ scheduler-dashboard = ["dist-server", "dep:sccache-dashboard"]
 dist-tests = ["dist-client", "dist-server"]
 
 [workspace]
-exclude = ["tests/test-crate", "tools/compiler-probe-parser"]
-members = ["crates/atomic-file", "crates/binary-codec", "crates/bounded-io", "crates/rust-build", "crates/build-runtime", "crates/cluster-identity", "crates/peer-identity", "crates/timing", "crates/scheduler-dashboard", "tools/cpu-target-profile", "tools/release-schema"]
+exclude = ["tests/test-crate"]
+members = ["crates/atomic-file", "crates/binary-codec", "crates/bounded-io", "crates/rust-build", "crates/build-runtime", "crates/cluster-identity", "crates/peer-identity", "crates/timing", "crates/scheduler-dashboard", "tools/cpu-target-profile", "tools/release-schema", "tools/compiler-probe-parser"]
 
 [workspace.package]
 edition = "2024"

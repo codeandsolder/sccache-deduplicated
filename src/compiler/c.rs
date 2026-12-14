@@ -54,6 +54,13 @@ where
 {
     executable: PathBuf,
     executable_digest: ContentId,
+    #[cfg(all(
+        feature = "dist-client",
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    raw_executable_digest: ContentId,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     script_driver: bool,
     compiler: I,
@@ -71,6 +78,13 @@ where
     stdin: Option<Arc<[u8]>>,
     executable: PathBuf,
     executable_digest: ContentId,
+    #[cfg(all(
+        feature = "dist-client",
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    raw_executable_digest: ContentId,
     compiler: I,
 }
 
@@ -1560,6 +1574,13 @@ where
     ) -> Self {
         Self {
             executable,
+            #[cfg(all(
+                feature = "dist-client",
+                target_os = "linux",
+                target_env = "gnu",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            raw_executable_digest: digest,
             executable_digest: compiler.version().map_or(digest, |version| {
                 let mut m = CompilerKeyHasher::new();
                 m.update(digest.as_bytes());
@@ -2145,6 +2166,13 @@ impl<T: CommandCreatorSync, I: CCompilerImpl> Compiler<T> for CCompiler<I> {
                     stdin: None,
                     executable: self.executable.clone(),
                     executable_digest: self.executable_digest,
+                    #[cfg(all(
+                        feature = "dist-client",
+                        target_os = "linux",
+                        target_env = "gnu",
+                        any(target_arch = "x86_64", target_arch = "aarch64")
+                    ))]
+                    raw_executable_digest: self.raw_executable_digest,
                     compiler: self.compiler.clone(),
                 }))
             }
@@ -2222,7 +2250,7 @@ where
             return Ok(None);
         };
         let executable = self.executable.clone();
-        let digest = self.executable_digest;
+        let digest = self.raw_executable_digest;
         let cwd = context.cwd.clone();
         let stdin = self.stdin.clone();
         let environment = context.env_vars.clone();
@@ -6579,6 +6607,9 @@ mod test {
                     stdin: None,
                     executable: compiler_path.clone(),
                     executable_digest: ContentId::of(b"same-compiler"),
+                    #[cfg(all(feature = "dist-client", target_os = "linux", target_env = "gnu",
+                        any(target_arch = "x86_64", target_arch = "aarch64")))]
+                    raw_executable_digest: ContentId::of(b"same-compiler"),
                     compiler: compiler.clone(),
                 };
                 let hash = runtime.block_on(

@@ -1,3 +1,4 @@
+use crate as compiler_probe_parser;
 use compiler_probe_parser::{Header, Language, Mode, Profile, TypeLayout, analyze};
 use std::collections::BTreeMap;
 

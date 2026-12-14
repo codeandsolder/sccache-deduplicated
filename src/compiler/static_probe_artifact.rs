@@ -14,7 +14,7 @@ use compiler_probe_parser::{
     namespace::{Lookup, Namespace},
 };
 use std::{
-    ffi::{OsStr, OsString},
+    ffi::OsString,
     fs,
     io::{ErrorKind, Write},
     os::unix::{
@@ -41,15 +41,16 @@ impl Candidate {
     /// the original option ordering, including options that the ordinary
     /// compiler result key might normally erase after preprocessing.
     pub fn from_parsed(parsed: &ParsedArguments, original: &[OsString]) -> Option<Self> {
-        if parsed.language != Language::C || parsed.compilation_flag != "-c"
+        if parsed.language != Language::C
+            || parsed.compilation_flag != "-c"
             || parsed.outputs.len() != 1
-            || !parsed.dependency_args.is_empty() || parsed.depfile.is_some()
-            || !parsed.extra_hash_files.is_empty() || !parsed.extra_dist_files.is_empty()
-            || !parsed.named_module_files.is_empty() || parsed.profile_generate
+            || !parsed.dependency_args.is_empty()
+            || parsed.depfile.is_some()
+            || !parsed.extra_hash_files.is_empty()
+            || !parsed.extra_dist_files.is_empty()
+            || !parsed.named_module_files.is_empty()
+            || parsed.profile_generate
             || super::canonical_native::observes_invocation(parsed)
-            // Only explicitly quiet compilations can substitute an object
-            // without having to reproduce the compiler's warning wording.
-            || !original.iter().any(|arg| arg == "-w")
         {
             return None;
         }
@@ -87,7 +88,11 @@ impl Candidate {
                 },
             }
         }
-        if !compile || !source || !compiler_probe_parser::admission::supports_options(&options) {
+        if !compile || !source
+            // A -w operand of another option is not a quiet compilation.
+            || !options.iter().any(|option| option == "-w")
+            || !compiler_probe_parser::admission::supports_options(&options)
+        {
             return None;
         }
         Some(Self {
