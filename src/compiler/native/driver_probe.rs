@@ -6,7 +6,7 @@ use super::{NativeCompilerClient, broker};
 use crate::{
     build_runtime::{
         ActionMode, BuildPath, CommandSpec, ContentId, ExecutionRoot, ExecutionSpec, MappedTree,
-        OutputKind, OutputSpec, TreeMetadata, TreePath, TreeRecipe, wire::RuntimeDependencies,
+        TreeMetadata, TreePath, TreeRecipe, wire::RuntimeDependencies,
     },
     compiler::{
         CCompilerKind,
@@ -25,8 +25,7 @@ use anyhow::{Result, ensure};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
-    io::Write,
-    os::unix::{ffi::OsStrExt, fs::PermissionsExt, process::ExitStatusExt},
+    os::unix::{ffi::OsStrExt, process::ExitStatusExt},
     path::{Path, PathBuf},
     sync::Arc,
     time::Instant,
@@ -47,7 +46,7 @@ struct QueryShape {
     /// A scalar driver identity query does not require the frontend or sysroot.
     scalar: bool,
     native_cpu: bool,
-    compile: bool,
+    syntax_check: bool,
     caller_query: bool,
 }
 
@@ -77,16 +76,14 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
         compiler_fact: true,
         scalar: false,
         native_cpu: false,
-        compile: false,
+        syntax_check: false,
         caller_query: false,
     };
     let mut preprocess = false;
     let mut scalar = false;
     let mut scalar_only = true;
     let mut dry_run = false;
-    let mut null_source = false;
-    let mut syntax_only = false;
-    let mut discard_output = false;
+    let mut produces_output = false;
     let mut output_count = 0;
     let mut global_safe = true;
     for arg in ArgsIter::new(args.iter().cloned(), (gcc::ARGS, clang::ARGS)).with_double_dashes() {
@@ -94,7 +91,7 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
         let flag = arg.flag_or_raw().as_encoded_bytes();
         match &arg {
             Argument::Raw(path) if path == "-" => shape.stdin = true,
-            Argument::Raw(path) if path == "/dev/null" => null_source = true,
+            Argument::Raw(path) if path == "/dev/null" => {}
             Argument::Raw(_) => shape.closed = false,
             _ => {}
         }
@@ -102,10 +99,8 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
             shape.native_cpu = true;
         }
         match flag {
-            b"-c" | b"-S" => shape.compile = true,
             b"-fsyntax-only" => {
-                shape.compile = true;
-                syntax_only = true;
+                shape.syntax_check = true;
             }
             b"-E" | b"-M" | b"-MM" => preprocess = true,
             b"-###" => {
@@ -213,13 +208,7 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
             Some(ArgData::StdinInput) => shape.stdin = true,
             Some(ArgData::Output(path)) if !driver_query => {
                 output_count += 1;
-                discard_output = path == Path::new("/dev/null");
-                if path == Path::new("-")
-                    || (path != Path::new("/dev/null")
-                        && args.iter().any(|arg| arg == "-fsyntax-only"))
-                {
-                    return None;
-                }
+                produces_output |= path != Path::new("/dev/null");
             }
             Some(ArgData::Output(path))
                 if path == Path::new("/dev/null") || path == Path::new("-") => {}
@@ -280,19 +269,14 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
         }
     }
     if driver_query {
-        shape.compile = false;
+        shape.syntax_check = false;
     } else {
-        // A syntax check, a stdin compile, or a compile that explicitly
-        // discards its output is a source query irrespective of the name,
-        // size, or content of the translation unit. Regular artifact-bearing
-        // source compiles keep the ordinary compiler pipeline.
-        let source_query =
-            syntax_only || shape.stdin || discard_output || (shape.closed && null_source);
-        if !shape.compile
-            || output_count > 1
-            || (output_count != 1 && !syntax_only)
-            || !source_query
-        {
+        // A query must actually be an information-only invocation. Real
+        // code generation always uses the compiler's semantic/action plan:
+        // stdin and /dev/null are input/output transports, not compiler
+        // stages. In particular an empty translation unit still needs
+        // ordinary option qualification and canonical artifact identity.
+        if !shape.syntax_check || output_count > 1 || produces_output {
             return None;
         }
     }
@@ -311,48 +295,6 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
         shape.compiler_fact = false;
     }
     Some(shape)
-}
-
-/// Canonicalize only the declared destination, not any other argument.
-fn normalize_destination(args: &mut Vec<OsString>, cwd: &Path) -> Option<PathBuf> {
-    let mut normalized = Vec::with_capacity(args.len());
-    let mut destination = None;
-    for arg in ArgsIter::new(args.iter().cloned(), (gcc::ARGS, clang::ARGS)).with_double_dashes() {
-        let arg = arg.ok()?;
-        if let Some(ArgData::Output(path)) = arg.get_data()
-            && path != Path::new("/dev/null")
-        {
-            destination = Some(cwd.join(path));
-            normalized.extend([
-                OsString::from("-o"),
-                OsString::from("/sccache-probe-output/probe"),
-            ]);
-        } else {
-            normalized.extend(arg.iter_os_strings());
-        }
-    }
-    *args = normalized;
-    destination
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct ProbeAnswer {
-    finished: CompileFinished,
-    artifact: Option<Vec<u8>>,
-}
-
-fn deliver_probe(bytes: &[u8], destination: &Path) -> Result<()> {
-    let parent = destination
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("probe destination has no parent"))?;
-    let mut stages = crate::output_staging::StageDirectories::default();
-    let (stage, file) = stages.create(parent)?;
-    (&file).write_all(bytes)?;
-    file.set_permissions(std::fs::Permissions::from_mode(
-        0o666 & !crate::util::current_umask().unwrap_or(0o022),
-    ))?;
-    drop(file);
-    stage.persist(destination)
 }
 
 fn caller_override(name: &OsStr, value: &OsStr) -> bool {
@@ -426,7 +368,7 @@ pub fn driver_fact_environment(
         };
         if let Some(shape) = kind.and_then(|kind| query_shape(kind, args))
             && shape.closed
-            && !shape.compile
+            && !shape.syntax_check
             && (shape.compiler_fact || args.iter().any(|arg| arg == "-###"))
             && !args
                 .iter()
@@ -455,7 +397,6 @@ pub struct DriverProbe {
     environment: Vec<(OsString, OsString)>,
     managed: Option<Arc<ManagedEnvironment>>,
     shape: QueryShape,
-    destination: Option<PathBuf>,
     mode: ActionMode,
     pool: Handle,
 }
@@ -493,15 +434,6 @@ impl NativeCompilerClient {
         {
             return Ok(None);
         }
-        // Internal facts never write to a caller destination. The synthetic
-        // option-table compilation explicitly discards its output.
-        if shape.compile
-            && !arguments
-                .windows(2)
-                .any(|pair| pair[0] == "-o" && pair[1] == "/dev/null")
-        {
-            return Ok(None);
-        }
         let probe = DriverProbe {
             client: Arc::clone(self),
             executable: executable.to_owned(),
@@ -514,7 +446,6 @@ impl NativeCompilerClient {
                 .collect(),
             managed: Some(managed),
             shape,
-            destination: None,
             mode: ActionMode::Reuse,
             pool: Handle::current(),
         };
@@ -551,11 +482,8 @@ impl NativeCompilerClient {
             let flag = arg.as_encoded_bytes();
             matches!(
                 flag,
-                b"/dev/null"
-                    | b"-E"
+                b"-E"
                     | b"-fsyntax-only"
-                    | b"-"
-                    | b"-o/dev/null"
                     | b"-M"
                     | b"-MM"
                     | b"-###"
@@ -623,15 +551,10 @@ impl NativeCompilerClient {
         environment.retain(|(name, _)| name != "SOURCE_DATE_EPOCH");
         environment.extend(epoch);
         environment.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        if shape.compile && shape.native_cpu {
+        if shape.syntax_check && shape.native_cpu {
             return Ok(None);
         }
-        let mut args = args.to_vec();
-        let destination = if shape.compile {
-            normalize_destination(&mut args, &cwd)
-        } else {
-            None
-        };
+        let args = args.to_vec();
         Ok(Some(DriverProbe {
             client: Arc::clone(self),
             executable,
@@ -639,7 +562,6 @@ impl NativeCompilerClient {
             cwd,
             args,
             environment,
-            destination,
             managed,
             shape,
             mode: cache_control.native_mode()?,
@@ -812,27 +734,11 @@ impl DriverProbe {
                 .context("non-UTF8 compiler working directory")?
                 .to_owned(),
         };
-        let outputs = self
-            .destination
-            .map(|path| -> Result<_> {
-                Ok(super::NativeOutput {
-                    name: "probe".into(),
-                    source: path.clone(),
-                    destination: path,
-                    remote: Some(BuildPath::new(b"/sccache-probe-output/probe".to_vec())?),
-                    private_directory: Some(BuildPath::new(b"/sccache-probe-output".to_vec())?),
-                    required: true,
-                    kind: OutputKind::File,
-                })
-            })
-            .transpose()?
-            .into_iter()
-            .collect();
         let native = super::NativePreparation::new(Arc::clone(&self.client));
         let mut plan = super::CompilerPlan::prepare(
             command,
             &self.cwd,
-            (outputs, Vec::new()),
+            (Vec::new(), Vec::new()),
             transformer,
             packaging,
             (
@@ -902,7 +808,7 @@ impl DriverProbe {
                 .unwrap_or(self.executable.as_os_str())
         };
         let key = sccache_binary_codec::encoding().digest(
-            b"sccache-global-c-driver-probe-v3\0",
+            b"sccache-global-c-driver-probe-v4\0",
             &(
                 self.client.policy.platform,
                 identity,
@@ -913,20 +819,12 @@ impl DriverProbe {
             ),
         )?;
         let mode = self.mode;
-        let destination = self.destination.clone();
-        let (answer, local_hit) = memo.memo_immutable_value(
+        let (mut finished, local_hit) = memo.memo_immutable_value(
             key,
             mode == ActionMode::Refresh,
             || self.execute_global(env, stdin, ContentId(key), report),
-            |result| result.finished.retcode.is_some() && result.finished.signal.is_none(),
+            |result| result.retcode.is_some() && result.signal.is_none(),
         )?;
-        let ProbeAnswer {
-            mut finished,
-            artifact,
-        } = answer;
-        if let (Some(bytes), Some(destination)) = (artifact, destination) {
-            deliver_probe(&bytes, &destination)?;
-        }
         if local_hit {
             for report in &mut finished.native {
                 report.source = NativeBuildSource::Hit;
@@ -954,7 +852,7 @@ impl DriverProbe {
         stdin: Option<Vec<u8>>,
         semantic: ContentId,
         report: bool,
-    ) -> Result<ProbeAnswer> {
+    ) -> Result<CompileFinished> {
         let started = Instant::now();
         let image = self
             .managed
@@ -998,29 +896,9 @@ impl DriverProbe {
                 })
                 .collect(),
         };
-        let mut outputs = BTreeMap::new();
-        let mut destinations = BTreeMap::new();
+        let outputs = BTreeMap::new();
         let mut scratch = BTreeSet::new();
-        let temporary = if self.destination.is_some() {
-            Some(tempfile::tempdir()?)
-        } else {
-            None
-        };
-        if let Some(directory) = &temporary {
-            let mut mapping = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
-            mapping.add_directory(TreePath::new(b"sccache-probe-output".to_vec())?)?;
-            inputs.push(mapping.prepare()?);
-            outputs.insert(
-                "probe".to_owned(),
-                OutputSpec {
-                    path: BuildPath::new(b"/sccache-probe-output/probe".to_vec())?,
-                    required: true,
-                    kind: OutputKind::File,
-                },
-            );
-            destinations.insert("probe".to_owned(), directory.path().join("probe"));
-        }
-        if self.shape.compile {
+        if self.shape.syntax_check {
             scratch.insert(BuildPath::new(b"/tmp".to_vec())?);
         }
         let directories = TreeMetadata::COMPILER_DIRECTORY;
@@ -1075,7 +953,7 @@ impl DriverProbe {
             early_outputs: BTreeSet::new(),
             working_inputs: BTreeSet::new(),
             working_producer: None,
-            compiler_result: (!self.shape.compile)
+            compiler_result: (!self.shape.syntax_check)
                 .then_some(crate::build_runtime::CompilerResultIdentity { semantic }),
             scratch,
         };
@@ -1090,7 +968,7 @@ impl DriverProbe {
                 spec,
                 mode: self.mode,
                 inputs,
-                destinations,
+                destinations: BTreeMap::new(),
                 retained: BTreeSet::new(),
                 native_descriptors: self.client.native_descriptors.clone(),
                 relocate_split_dwarf: false,
@@ -1098,31 +976,20 @@ impl DriverProbe {
             },
             &self.pool,
         ))?;
-        let artifact = if result.output.status.success() {
-            temporary
-                .as_ref()
-                .map(|directory| std::fs::read(directory.path().join("probe")))
-                .transpose()?
-        } else {
-            None
-        };
-        Ok(ProbeAnswer {
-            artifact,
-            finished: CompileFinished {
-                retcode: result.output.status.code(),
-                signal: result.output.status.signal(),
-                stdout: result.output.stdout,
-                stderr: result.output.stderr,
-                native: vec![NativeCompileReport {
-                    key,
-                    source: result.source,
-                    mode: self.mode,
-                    stage: NativeStage::Command,
-                    successful: result.output.status.success(),
-                    duration: started.elapsed(),
-                }],
-                ..CompileFinished::default()
-            },
+        Ok(CompileFinished {
+            retcode: result.output.status.code(),
+            signal: result.output.status.signal(),
+            stdout: result.output.stdout,
+            stderr: result.output.stderr,
+            native: vec![NativeCompileReport {
+                key,
+                source: result.source,
+                mode: self.mode,
+                stage: NativeStage::Command,
+                successful: result.output.status.success(),
+                duration: started.elapsed(),
+            }],
+            ..CompileFinished::default()
         })
     }
 }
@@ -1153,13 +1020,15 @@ fn driver_facts_and_caller_queries_have_distinct_scopes() {
             "-o",
             "a.o"
         ])
-        .unwrap()
-        .compile
+        .is_none()
     );
     assert!(shape(&["-c", "real.c", "-o", "a.o"]).is_none());
     assert!(shape(&["-fsyntax-only", "-I", "headers", "feature.c"]).is_some());
-    assert!(shape(&["-c", "feature.c", "-o", "/dev/null"]).is_some());
-    assert!(shape(&["-c", "-x", "c", "-", "-o", "feature.o"]).is_some());
+    assert!(shape(&["-c", "feature.c", "-o", "/dev/null"]).is_none());
+    assert!(shape(&["-c", "-x", "c", "-", "-o", "feature.o"]).is_none());
+    assert!(shape(&["-c", "-x", "c", "-", "-o", "/dev/stdout"]).is_none());
+    assert!(shape(&["-S", "-x", "c", "-", "-o", "-"]).is_none());
+    assert!(shape(&["-fsyntax-only", "-x", "c", "-", "-o", "/dev/null"]).is_some());
     assert!(shape(&["-E", "-I", "headers", "feature.c"]).is_some());
 
     assert!(shape(&["-c", "-x", "c", "/dev/null", "-MF", "dep", "-o", "a.o"]).is_none());
@@ -1178,70 +1047,4 @@ fn driver_facts_and_caller_queries_have_distinct_scopes() {
             ("CARGO_MANIFEST_DIR".into(), "/other".into())
         ])
     );
-}
-
-#[test]
-fn probe_results_replay_to_independent_destinations_and_retain_failures() -> Result<()> {
-    use crate::compiler::probe_memo::ProbeMemo;
-    use std::cell::Cell;
-    let directory = tempfile::tempdir()?;
-    let memo = ProbeMemo::default();
-    let calls = Cell::new(0);
-    let mut previous = None;
-    for name in ["first.o", "second.o"] {
-        let mut args = ["-c", "-x", "c", "/dev/null", "-o", name]
-            .map(OsString::from)
-            .to_vec();
-        let destination = normalize_destination(&mut args, directory.path())
-            .ok_or_else(|| anyhow::anyhow!("missing probe destination"))?;
-        if let Some(previous) = &previous {
-            assert_eq!(previous, &args);
-        }
-        previous = Some(args);
-        let (answer, hit) = memo.memo_immutable_value(
-            [1; 32],
-            false,
-            || {
-                calls.set(calls.get() + 1);
-                Ok(ProbeAnswer {
-                    finished: CompileFinished {
-                        retcode: Some(0),
-                        ..CompileFinished::default()
-                    },
-                    artifact: Some(b"object bytes".to_vec()),
-                })
-            },
-            |answer| answer.finished.retcode.is_some(),
-        )?;
-        assert_eq!(hit, name == "second.o");
-        let bytes = answer
-            .artifact
-            .ok_or_else(|| anyhow::anyhow!("missing replayed object"))?;
-        deliver_probe(&bytes, &destination)?;
-        assert_eq!(std::fs::read(destination)?, b"object bytes");
-    }
-    assert_eq!(calls.get(), 1);
-    for _ in 0..2 {
-        let (answer, _) = memo.memo_immutable_value(
-            [2; 32],
-            false,
-            || {
-                calls.set(calls.get() + 1);
-                Ok(ProbeAnswer {
-                    finished: CompileFinished {
-                        retcode: Some(1),
-                        stderr: b"unsupported option".to_vec(),
-                        ..CompileFinished::default()
-                    },
-                    artifact: None,
-                })
-            },
-            |answer| answer.finished.retcode.is_some(),
-        )?;
-        assert_eq!(answer.finished.retcode, Some(1));
-        assert_eq!(answer.finished.stderr, b"unsupported option");
-        assert!(answer.artifact.is_none());
-    }
-    assert_eq!(calls.get(), 2);
-    Ok(())
 }

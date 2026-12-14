@@ -459,7 +459,10 @@ pub struct SessionStatus {
 /// Scheduler metadata allocation is separate from worker CAS residency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResultCatalogStats {
+    /// Completed action result receipts, excluding discovery metadata.
     pub entries: u64,
+    /// Scheduler-owned dependency replay receipts with no worker result body.
+    pub discovery_entries: u64,
     pub metadata_bytes: u64,
     pub allocated_bytes: u64,
     pub metadata_limit: u64,

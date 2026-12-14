@@ -233,6 +233,10 @@ pub(super) fn write_charge(write: &WriteTransaction) -> Result<u64> {
         .context("discovery charge overflow")
 }
 
+pub(super) fn entries(read: &ReadTransaction) -> Result<u64> {
+    Ok(read.open_table(GROUPS)?.len()?)
+}
+
 pub(super) fn read_charge(read: &ReadTransaction) -> Result<u64> {
     charge(&read.open_table(GROUPS)?)?
         .checked_add(
