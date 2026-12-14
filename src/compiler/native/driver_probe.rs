@@ -141,9 +141,11 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
                 | b"-"
                 | b"-pedantic"
                 | b"-pedantic-errors"
+                | b"-Q"
         ) || [b"-W".as_slice(), b"-O", b"-m", b"-std=", b"-D", b"-U"]
             .iter()
             .any(|prefix| flag.starts_with(prefix))
+            || flag.starts_with(b"--help=")
             || matches!(
                 flag,
                 b"-fPIC"
@@ -203,9 +205,7 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
                 if path == Path::new("/dev/null") || path == Path::new("-") => {}
             // Dry runs do not create the requested output; all other file
             // producers keep the existing artifact-aware compiler route.
-            Some(ArgData::Output(_)) if args.iter().any(|arg| arg == "-###") => {
-                shape.closed = false;
-            }
+            Some(ArgData::Output(_)) if args.iter().any(|arg| arg == "-###") => {}
             Some(
                 ArgData::Output(_)
                 | ArgData::DepArgumentPath(_)
@@ -371,7 +371,7 @@ fn closed_environment(environment: &[(OsString, OsString)]) -> Vec<(OsString, Os
 /// The native target expansion is consumed as target flags, not as the
 /// driver transcript's host-specific paths. Its complete immutable toolchain
 /// and normalized invocation are sufficient within the originating host.
-pub fn native_target_environment(
+pub fn driver_fact_environment(
     memo: &crate::compiler::probe_memo::ProbeMemo,
     executable: &Path,
     args: &[OsString],
@@ -390,7 +390,10 @@ pub fn native_target_environment(
         };
         if let Some(shape) = kind.and_then(|kind| query_shape(kind, args))
             && shape.closed
-            && shape.native_cpu
+            && !shape.compile
+            && !args
+                .iter()
+                .any(|arg| searches_caller(arg.as_encoded_bytes()))
             && !normalized
                 .iter()
                 .any(|(name, value)| caller_override(name, value))
@@ -417,6 +420,75 @@ pub struct DriverProbe {
 }
 
 impl NativeCompilerClient {
+    /// Internal synthetic driver queries use the exact same global result
+    /// cache and local read-through as explicit compiler invocations.
+    pub(in crate::compiler) fn installed_driver_fact(
+        self: &Arc<Self>,
+        executable: &Path,
+        cwd: &Path,
+        arguments: &[OsString],
+        environment: &BTreeMap<OsString, OsString>,
+        stdin: Option<&[u8]>,
+    ) -> Result<Option<std::process::Output>> {
+        let Some(managed) = self.compiler_probes().managed_environment()? else {
+            return Ok(None);
+        };
+        let kind = match managed.driver(executable) {
+            Some(crate::build_runtime::CompilerDriver::Gcc { .. }) => CCompilerKind::Gcc,
+            Some(crate::build_runtime::CompilerDriver::Clang { .. }) => CCompilerKind::Clang,
+            _ => return Ok(None),
+        };
+        let Some(shape) = query_shape(kind, arguments) else {
+            return Ok(None);
+        };
+        if !shape.closed
+            || !shape.compiler_fact
+            || shape.native_cpu
+            || stdin.is_some_and(|bytes| !bytes.is_empty())
+            || shape.stdin != stdin.is_some()
+            || environment
+                .iter()
+                .any(|(name, value)| caller_override(name, value))
+        {
+            return Ok(None);
+        }
+        // Internal facts never write to a caller destination. The synthetic
+        // option-table compilation explicitly discards its output.
+        if shape.compile
+            && !arguments
+                .windows(2)
+                .any(|pair| pair[0] == "-o" && pair[1] == "/dev/null")
+        {
+            return Ok(None);
+        }
+        let probe = DriverProbe {
+            client: Arc::clone(self),
+            executable: executable.to_owned(),
+            cwd: cwd.to_owned(),
+            args: arguments.to_vec(),
+            environment: environment
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect(),
+            managed: Some(managed),
+            shape,
+            destination: None,
+            mode: ActionMode::Reuse,
+            pool: Handle::current(),
+        };
+        let finished = probe.run_sync(stdin.map(<[u8]>::to_vec), false)?;
+        let status = std::process::ExitStatus::from_raw(
+            finished
+                .signal
+                .unwrap_or_else(|| finished.retcode.unwrap_or(1) << 8),
+        );
+        Ok(Some(std::process::Output {
+            status,
+            stdout: finished.stdout,
+            stderr: finished.stderr,
+        }))
+    }
+
     /// Recognize indexed drivers before ordinary compiler detection. For an
     /// unmanaged compiler the caller supplies the detected grammar instead.
     #[expect(
@@ -433,6 +505,27 @@ impl NativeCompilerClient {
         cache_control: crate::compiler::CacheControl,
         pool: &Handle,
     ) -> Result<Option<DriverProbe>> {
+        if !args.iter().any(|arg| {
+            let flag = arg.as_encoded_bytes();
+            matches!(
+                flag,
+                b"/dev/null"
+                    | b"-E"
+                    | b"-M"
+                    | b"-MM"
+                    | b"-###"
+                    | b"-v"
+                    | b"-V"
+                    | b"-version"
+                    | b"-qversion"
+                    | b"--version"
+                    | b"--help"
+            ) || [b"-dump".as_slice(), b"-print-", b"--help="]
+                .iter()
+                .any(|prefix| flag.starts_with(prefix))
+        }) {
+            return Ok(None);
+        }
         if ![CCompilerKind::Gcc, CCompilerKind::Clang]
             .into_iter()
             .any(|kind| query_shape(kind, args).is_some())
@@ -525,12 +618,12 @@ impl DriverProbe {
         let client = Arc::clone(&self.client);
         crate::compiler::preparation::limit_detection(
             &client,
-            crate::compiler::preparation::blocking(&pool, move || self.run_sync(stdin)),
+            crate::compiler::preparation::blocking(&pool, move || self.run_sync(stdin, true)),
         )
         .await?
     }
 
-    fn run_sync(self, stdin: Option<Vec<u8>>) -> Result<CompileFinished> {
+    fn run_sync(self, stdin: Option<Vec<u8>>, report: bool) -> Result<CompileFinished> {
         let started = Instant::now();
         let overrides = self.environment.iter().any(|(name, value)| {
             caller_override(name, value) && !(self.shape.scalar && name == "STAGING_DIR")
@@ -577,7 +670,7 @@ impl DriverProbe {
             let (answer, local_hit) = memo.memo_immutable_value(
                 key,
                 mode == ActionMode::Refresh,
-                || self.execute_global(env, stdin, ContentId(key)),
+                || self.execute_global(env, stdin, ContentId(key), report),
                 |result| result.finished.retcode.is_some() && result.finished.signal.is_none(),
             )?;
             let ProbeAnswer {
@@ -594,11 +687,13 @@ impl DriverProbe {
                     report.mode = mode;
                 }
             }
-            finished.native = finished
-                .native
-                .into_iter()
-                .map(activity::native_stage)
-                .collect();
+            if report {
+                finished.native = finished
+                    .native
+                    .into_iter()
+                    .map(activity::native_stage)
+                    .collect();
+            }
             return Ok(finished);
         }
         let environment = if closed
@@ -646,6 +741,7 @@ impl DriverProbe {
         environment: Vec<(OsString, OsString)>,
         stdin: Option<Vec<u8>>,
         semantic: ContentId,
+        report: bool,
     ) -> Result<ProbeAnswer> {
         let started = Instant::now();
         let mut inputs = if let Some(managed) = &self.managed {
@@ -752,7 +848,11 @@ impl DriverProbe {
                 .then_some(crate::build_runtime::CompilerResultIdentity { semantic }),
             scratch,
         };
-        let (_, key) = activity::record_action_fingerprint(&spec)?;
+        let key = if report {
+            activity::record_action_fingerprint(&spec)?.1
+        } else {
+            spec.action_request()?.action_fingerprint()?.key()?
+        };
         let result = self.pool.block_on(Arc::clone(&self.client).execute_action(
             broker::ActionSubmission {
                 dependency_resolver: None,
@@ -840,4 +940,70 @@ fn driver_facts_and_caller_queries_have_distinct_scopes() {
             ("CARGO_MANIFEST_DIR".into(), "/other".into())
         ])
     );
+}
+
+#[test]
+fn probe_results_replay_to_independent_destinations_and_retain_failures() -> Result<()> {
+    use crate::compiler::probe_memo::ProbeMemo;
+    use std::cell::Cell;
+    let directory = tempfile::tempdir()?;
+    let memo = ProbeMemo::default();
+    let calls = Cell::new(0);
+    let mut previous = None;
+    for name in ["first.o", "second.o"] {
+        let mut args = ["-c", "-x", "c", "/dev/null", "-o", name]
+            .map(OsString::from)
+            .to_vec();
+        let destination = normalize_destination(&mut args, directory.path())
+            .ok_or_else(|| anyhow::anyhow!("missing probe destination"))?;
+        if let Some(previous) = &previous {
+            assert_eq!(previous, &args);
+        }
+        previous = Some(args);
+        let (answer, hit) = memo.memo_immutable_value(
+            [1; 32],
+            false,
+            || {
+                calls.set(calls.get() + 1);
+                Ok(ProbeAnswer {
+                    finished: CompileFinished {
+                        retcode: Some(0),
+                        ..CompileFinished::default()
+                    },
+                    artifact: Some(b"object bytes".to_vec()),
+                })
+            },
+            |answer| answer.finished.retcode.is_some(),
+        )?;
+        assert_eq!(hit, name == "second.o");
+        let bytes = answer
+            .artifact
+            .ok_or_else(|| anyhow::anyhow!("missing replayed object"))?;
+        deliver_probe(&bytes, &destination)?;
+        assert_eq!(std::fs::read(destination)?, b"object bytes");
+    }
+    assert_eq!(calls.get(), 1);
+    for _ in 0..2 {
+        let (answer, _) = memo.memo_immutable_value(
+            [2; 32],
+            false,
+            || {
+                calls.set(calls.get() + 1);
+                Ok(ProbeAnswer {
+                    finished: CompileFinished {
+                        retcode: Some(1),
+                        stderr: b"unsupported option".to_vec(),
+                        ..CompileFinished::default()
+                    },
+                    artifact: None,
+                })
+            },
+            |answer| answer.finished.retcode.is_some(),
+        )?;
+        assert_eq!(answer.finished.retcode, Some(1));
+        assert_eq!(answer.finished.stderr, b"unsupported option");
+        assert!(answer.artifact.is_none());
+    }
+    assert_eq!(calls.get(), 2);
+    Ok(())
 }

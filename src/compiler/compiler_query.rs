@@ -17,8 +17,8 @@ use crate::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Reuse {
     Verified,
-    /// Target features are observed on the originating client, never a worker.
-    NativeTarget,
+    /// Synthetic C driver facts, with native target state kept on the client.
+    DriverInformation,
     /// A synthetic query of an already identified compiler on this host.
     Immutable(crate::build_runtime::ContentId),
     /// A synthetic information query of an installed immutable tool.
@@ -138,8 +138,19 @@ pub(super) fn run_sync(
                 Reuse::InstalledInformation => {
                     installed_information_reuse(&memo, executable, &mut environment)?
                 }
-                Reuse::NativeTarget => {
-                    let identity = super::native::native_target_environment(
+                Reuse::DriverInformation => {
+                    if let Some(client) = super::preparation::native_client()
+                        && let Some(output) = client.installed_driver_fact(
+                            executable,
+                            cwd,
+                            &arguments,
+                            &environment,
+                            stdin.as_deref(),
+                        )?
+                    {
+                        return Ok(output);
+                    }
+                    let identity = super::native::driver_fact_environment(
                         &memo,
                         executable,
                         &arguments,

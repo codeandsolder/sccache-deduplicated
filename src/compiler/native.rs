@@ -56,7 +56,7 @@ pub use driver_probe::DriverProbe;
     target_env = "gnu",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-pub(super) use driver_probe::native_target_environment;
+pub(super) use driver_probe::driver_fact_environment;
 mod provenance_capture;
 pub(super) mod runtime_dependencies;
 
@@ -629,7 +629,9 @@ impl NativeCompilerClient {
         Arc::clone(&self.compiler_probes)
     }
 
-    pub(super) async fn acquire_preparation(&self) -> Result<super::preparation::Admission> {
+    pub(super) async fn acquire_preparation(
+        self: &Arc<Self>,
+    ) -> Result<super::preparation::Admission> {
         let permit = if let Some(budget) = &self.preparation {
             crate::server::activity::phase(crate::server::activity::Phase::PreparationAdmission);
             Some(budget.acquire().await?)
@@ -641,7 +643,7 @@ impl NativeCompilerClient {
             target_env = "gnu",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        let admission = admission.with_probes(self.compiler_probes());
+        let admission = admission.with_client(self);
         Ok(admission)
     }
 

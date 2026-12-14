@@ -177,7 +177,7 @@ async fn target_information<T: CommandCreatorSync>(
         {
             super::compiler_query::Reuse::CaptureOnly
         } else {
-            super::compiler_query::Reuse::Verified
+            super::compiler_query::Reuse::DriverInformation
         };
         super::compiler_query::CompilerQuery {
             executable,
