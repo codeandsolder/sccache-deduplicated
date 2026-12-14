@@ -833,33 +833,6 @@ impl CallerNamespace for Capture<'_> {
     }
 }
 
-pub(super) struct ObservableInodes(BTreeMap<TreePath, Vec<TreePath>>);
-
-impl ObservableInodes {
-    pub(super) fn new(root: &TreeManifest) -> Self {
-        let mut groups = BTreeMap::<TreePath, Vec<TreePath>>::new();
-        for (path, entry) in &root.entries {
-            if let TreeEntry::Hardlink(target) = entry {
-                groups.entry(target.clone()).or_default().push(path.clone());
-            }
-        }
-        Self(groups)
-    }
-
-    fn retain(&self, content: &mut BTreeSet<TreePath>, topology: &BTreeSet<TreePath>) {
-        // Retain inode equivalence and link counts of every observable alias.
-        for (target, aliases) in &self.0 {
-            if std::iter::once(target)
-                .chain(aliases)
-                .any(|path| content.contains(path) || topology.contains(path))
-            {
-                content.insert(target.clone());
-                content.extend(aliases.iter().cloned());
-            }
-        }
-    }
-}
-
 /// Retain the observed caller inputs without replacing the namespace that
 /// already produced a valid result. Only the replay coordinates are reduced.
 fn selected_runtime_seed(
@@ -878,7 +851,11 @@ fn selected_runtime_seed(
     let mut content = relative(content)?;
     content.extend(plan.runtime_link_required.iter().cloned());
     let topology = relative(topology)?;
-    namespace.inodes.retain(&mut content, &topology);
+    namespace.prepared.manifest().retain_linked_paths(
+        namespace.prepared.hardlinks(),
+        &mut content,
+        &topology,
+    );
     RuntimeSeed::selected(
         &plan.spec.root,
         |id| {
@@ -1218,7 +1195,7 @@ impl ClosureAudit {
 
 fn projected_runtime_evidence<'a>(
     (root, environment): (&'a TreeManifest, Option<&PreparedTree>),
-    inodes: &ObservableInodes,
+    inodes: &BTreeMap<TreePath, Vec<TreePath>>,
     [content, metadata, topology]: [&BTreeSet<BuildPath>; 3],
     negative: ContentId,
     live_links: &'a [ContentId],
@@ -1240,7 +1217,7 @@ fn projected_runtime_evidence<'a>(
         .map(|path| TreePath::new(path.as_bytes()[1..].to_vec()))
         .collect::<Result<BTreeSet<_>>>()?;
     let observed_names = metadata.union(&topology).cloned().collect();
-    inodes.retain(&mut content, &observed_names);
+    root.retain_linked_paths(inodes, &mut content, &observed_names);
     let mut projected = BTreeMap::new();
     // Only observed names enter the runtime identity. An unchanged entry
     // of the immutable image is already described by its generation ID.
@@ -1508,7 +1485,7 @@ impl ReplayEvidence {
         ];
         let projection = projected_runtime_evidence(
             (root, capture.environment),
-            &namespace.inodes,
+            namespace.prepared.hardlinks(),
             roles,
             negative,
             live_links,
@@ -1792,7 +1769,7 @@ mod tests {
             let empty = BTreeSet::new();
             projected_runtime_evidence(
                 (namespace.manifest(), Some(&environment)),
-                &ObservableInodes::new(namespace.manifest()),
+                namespace.hardlinks(),
                 [&content, &empty, &empty],
                 ContentId::of(b"absence"),
                 &[],
@@ -1838,7 +1815,7 @@ mod tests {
         let key = |root: &TreeManifest, negative| {
             projected_runtime_evidence(
                 (root, None),
-                &ObservableInodes::new(root),
+                &root.hardlink_index(),
                 [&content, &metadata, &topology],
                 negative,
                 &[],
@@ -1875,7 +1852,7 @@ mod tests {
             before,
             projected_runtime_evidence(
                 (&root, None),
-                &ObservableInodes::new(&root),
+                &root.hardlink_index(),
                 [&content, &metadata, &enumerated],
                 negative,
                 &[],
@@ -1926,7 +1903,7 @@ mod tests {
          -> Result<_> {
             let projection = projected_runtime_evidence(
                 (root, None),
-                &ObservableInodes::new(root),
+                &root.hardlink_index(),
                 [&selected, &metadata, &topology],
                 absence_identity(absent)?,
                 links,
@@ -2015,7 +1992,7 @@ mod tests {
         let fields = |root: &TreeManifest| -> Result<_> {
             let projection = projected_runtime_evidence(
                 (root, None),
-                &ObservableInodes::new(root),
+                &root.hardlink_index(),
                 [&empty, &metadata, &empty],
                 absence_identity(&absent)?,
                 &[],
