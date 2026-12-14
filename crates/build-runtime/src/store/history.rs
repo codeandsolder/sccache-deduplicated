@@ -859,6 +859,32 @@ mod tests {
     }
 
     #[test]
+    fn retirement_removes_only_linker_replay_metadata() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let catalog = ResultCatalog::open(dir.path(), 11, 1 << 20)?;
+        let exact = action("ordinary compilation");
+        let replay = action("retired continuation");
+        let manifest = VerifiedOwnerManifest::new(result(b"object"))?;
+        catalog.publish(&exact, &manifest, peer(1), None, ActionMode::Reuse)?;
+        let exact_receipt = catalog.lookup(exact.key()?)?;
+        let exact_bytes = catalog.stats()?.metadata_bytes;
+        catalog.publish(&replay, &manifest, peer(1), None, ActionMode::Refresh)?;
+        let write = catalog.db.begin_write()?;
+        let table = TableDefinition::<&[u8; 32], &[u8]>::new("discovery_replay_metadata_v1");
+        write
+            .open_table(table)?
+            .insert(&replay.key()?.0, b"retired replay".as_slice())?;
+        write.commit()?;
+        drop(catalog);
+        let catalog = ResultCatalog::open(dir.path(), 11, 1 << 20)?;
+        assert_eq!(catalog.lookup(exact.key()?)?, exact_receipt);
+        assert!(catalog.lookup(replay.key()?)?.is_none());
+        assert_eq!(catalog.stats()?.entries, 1);
+        assert_eq!(catalog.stats()?.metadata_bytes, exact_bytes);
+        Ok(())
+    }
+
+    #[test]
     fn concurrent_alias_lookups_share_verified_metadata_but_not_catalog_state() -> Result<()> {
         use std::sync::atomic::Ordering;
         let dir = tempfile::tempdir()?;

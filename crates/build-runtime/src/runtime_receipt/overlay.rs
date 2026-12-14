@@ -427,17 +427,6 @@ impl<'a> RuntimeOverlay<'a> {
         Ok(overlay)
     }
 
-    #[cfg(all(
-        feature = "normalized-discovery",
-        feature = "mapping",
-        target_os = "linux",
-        target_env = "gnu",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    pub(super) fn extend_root(&mut self, next: &crate::TreeManifest) -> Result<()> {
-        self.baseline.extend_root(next)
-    }
-
     /// Compiler-visible identity of an ordinary admitted or generated
     /// inode. The mount point used for a particular lookup is deliberately
     /// separate from its backing group: a writable binding can preserve a

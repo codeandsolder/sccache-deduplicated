@@ -1302,32 +1302,12 @@ impl NativeSessions {
         request: &ActionRequest,
         declared: BTreeMap<TreeId, TreeManifest>,
     ) -> Result<InputResolution> {
-        self.resolve_action_inputs_with(request, declared, None, |_| Ok(()))
-    }
-
-    fn resolve_action_inputs_with(
-        &self,
-        request: &ActionRequest,
-        declared: BTreeMap<TreeId, TreeManifest>,
-        pinned: Option<&ResolvedInputs>,
-        validate_root: impl FnOnce(&TreeManifest) -> Result<()>,
-    ) -> Result<InputResolution> {
-        let mut inputs = pinned
-            .into_iter()
-            .flat_map(|inputs| inputs.iter())
-            .filter(|(id, _)| request.input_trees.contains(id))
-            .map(|(&id, input)| (id, Arc::clone(input)))
-            .collect();
+        let mut inputs = BTreeMap::new();
         let missing = self.collect_action_inputs(request, declared, &mut inputs, |_| {})?;
         if !missing.is_empty() {
             return Ok(Err(missing));
         }
-        Ok(Ok(self.validate_action_inputs(
-            request,
-            inputs,
-            pinned.is_some(),
-            validate_root,
-        )?))
+        Ok(Ok(self.validate_action_inputs(request, inputs)?))
     }
 
     fn collect_action_inputs(
@@ -1366,16 +1346,11 @@ impl NativeSessions {
         &self,
         request: &ActionRequest,
         inputs: BTreeMap<TreeId, Arc<InputManifest>>,
-        continuation: bool,
-        validate_root: impl FnOnce(&TreeManifest) -> Result<()>,
     ) -> Result<ResolvedInputs> {
         let packages = inputs
             .iter()
             .map(|(&id, input)| (id, input.manifest()))
             .collect();
-        if continuation {
-            log::debug!(target: "native_runtime_observation", "scheduler continuation root composition");
-        }
         #[cfg(test)]
         self.preparation_counts
             .root_compositions
@@ -1385,13 +1360,9 @@ impl NativeSessions {
         self.preparation_counts
             .root_identities
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if continuation {
-            log::debug!(target: "native_runtime_observation", "scheduler continuation root identity and blob closure");
-        }
         let (root_id, blobs) = composed.identity_and_blobs()?;
         request.root.verify(root_id)?;
         self.limits.check_blobs(Kind::Tree, &blobs)?;
-        validate_root(&composed)?;
         Ok(Arc::new(inputs))
     }
 

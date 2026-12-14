@@ -482,17 +482,6 @@ impl LiveReplay {
         }))
     }
 
-    pub fn shadowed_link_operands(
-        &self,
-        missing: &BTreeSet<ObservedPath>,
-    ) -> Result<BTreeSet<ObservedPath>> {
-        shadowed_operands(&self.0.overlay, missing)
-    }
-
-    pub fn extend_root(&mut self, next: &crate::TreeManifest) -> Result<()> {
-        self.0.overlay.extend_root(next)
-    }
-
     pub fn record(&mut self, observation: &RuntimeObservation) -> Result<()> {
         // Read-only operations cannot affect inode topology. Reserved
         // blocking opens are handled by the observer before reaching here.
@@ -600,36 +589,6 @@ impl LiveReplay {
     }
 }
 
-fn shadowed_operands<'a>(
-    overlay: &RuntimeOverlay<'_>,
-    missing: impl IntoIterator<Item = &'a ObservedPath>,
-) -> Result<BTreeSet<ObservedPath>> {
-    let mut shadowed = BTreeSet::new();
-    for operand in missing {
-        match overlay.resolve(operand, ResolutionPolicy::ordinary(true))? {
-            NamespaceLookup::Failed {
-                path,
-                reason: LookupFailure::Absent,
-                ..
-            } => {
-                if overlay.entry(&path)? == PathState::PrivateAbsent {
-                    shadowed.insert(operand.clone());
-                }
-            }
-            NamespaceLookup::Failed {
-                reason: LookupFailure::NotDirectory,
-                ..
-            } => {
-                shadowed.insert(operand.clone());
-            }
-            other => anyhow::bail!(
-                "missing live linker operand contradicts runtime prefix: {operand:?}: {other:?}"
-            ),
-        }
-    }
-    Ok(shadowed)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -706,68 +665,6 @@ mod tests {
             link: None,
             opened: None,
         })
-    }
-
-    #[test]
-    fn live_link_misses_follow_the_observed_overlay_not_the_baseline() -> Result<()> {
-        let manifest = baseline()?;
-        let ns = ManifestNamespace::new(&manifest, BTreeMap::new())?;
-        let mutation = |name: &[u8], kind, target| -> Result<_> {
-            Ok(RuntimeObservation::Mutation {
-                path: operand(name)?,
-                target,
-                kind,
-                kernel_entries: BTreeMap::new(),
-                outcome: LookupOutcome::Success {
-                    resolved: None,
-                    link: None,
-                    opened: None,
-                },
-            })
-        };
-        let receipt = receipt(vec![
-            mutation(b"/lib/selected", MutationKind::Remove, None)?,
-            mutation(b"/tmp/generated", MutationKind::CreateDirectory, None)?,
-            mutation(
-                b"/src",
-                MutationKind::Rename { flags: 0 },
-                Some(operand(b"/tmp/moved")?),
-            )?,
-            open(
-                b"/tmp/generated/object",
-                libc::O_CREAT | libc::O_WRONLY,
-                opened(b"/tmp/generated/object")?,
-            )?,
-        ])?;
-        let missing = [
-            b"/lib/selected".as_slice(),
-            b"/tmp/generated/missing",
-            b"/tmp/generated/object/child",
-            b"/src/missing",
-            b"/tmp/moved/missing",
-            b"/lib/unadmitted",
-        ]
-        .into_iter()
-        .map(operand)
-        .collect::<Result<BTreeSet<_>>>()?;
-        let mut live = LiveReplay::new(&ns, receipt.private_mounts.clone())?;
-        for observation in &receipt.observations {
-            live.record(observation)?;
-        }
-        let shadowed = live.shadowed_link_operands(&missing)?;
-        assert_eq!(
-            shadowed,
-            [
-                b"/lib/selected".as_slice(),
-                b"/tmp/generated/missing",
-                b"/tmp/generated/object/child",
-                b"/src/missing",
-            ]
-            .into_iter()
-            .map(operand)
-            .collect::<Result<BTreeSet<_>>>()?
-        );
-        Ok(())
     }
 
     #[test]

@@ -542,8 +542,7 @@ impl NativeSessions {
                     added.push(id);
                 })?;
             if missing.is_empty() {
-                let inputs =
-                    sessions.validate_action_inputs(&request, partial.inputs, false, |_| Ok(()))?;
+                let inputs = sessions.validate_action_inputs(&request, partial.inputs)?;
                 let mut charge = partial.charge;
                 let capacity = match Arc::clone(&sessions.session_slots).try_acquire_owned() {
                     Ok(capacity) => Some(capacity),
