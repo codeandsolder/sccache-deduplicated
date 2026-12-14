@@ -264,3 +264,54 @@ pub(super) fn capture(
     }
     Ok(identities)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::build_runtime::{
+        BlobRef, TreeMetadata, runtime_receipt::namespace::ManifestNamespace,
+    };
+
+    #[test]
+    fn unrelated_installed_packages_do_not_partition_compiler_results() -> Result<()> {
+        let manifest = |implementation: &[u8], unrelated: &[u8]| -> Result<TreeManifest> {
+            let mut entries = BTreeMap::new();
+            for name in ["bin", "lib", "opt"] {
+                entries.insert(
+                    TreePath::new(name.as_bytes().to_vec())?,
+                    TreeEntry::Directory(TreeMetadata::COMPILER_DIRECTORY),
+                );
+            }
+            for (name, bytes) in [
+                ("bin/compiler", b"driver".as_slice()),
+                ("lib/compiler-helper", implementation),
+                ("opt/unrelated-sdk", unrelated),
+            ] {
+                entries.insert(
+                    TreePath::new(name.as_bytes().to_vec())?,
+                    TreeEntry::File {
+                        blob: BlobRef {
+                            id: ContentId::of(bytes),
+                            size: u64::try_from(bytes.len())?,
+                        },
+                        metadata: TreeMetadata::compiler_file(0o755),
+                    },
+                );
+            }
+            Ok(TreeManifest {
+                root: TreeMetadata::COMPILER_DIRECTORY,
+                entries,
+            })
+        };
+        let identity = |tree: &TreeManifest| {
+            content_identity(
+                &ManifestNamespace::new(tree, BTreeMap::new())?,
+                [b"bin/compiler".to_vec(), b"lib/compiler-helper".to_vec()],
+            )
+        };
+        let first = identity(&manifest(b"codegen", b"SDK A")?)?;
+        assert_eq!(first, identity(&manifest(b"codegen", b"SDK B")?)?);
+        assert_ne!(first, identity(&manifest(b"changed codegen", b"SDK A")?)?);
+        Ok(())
+    }
+}
