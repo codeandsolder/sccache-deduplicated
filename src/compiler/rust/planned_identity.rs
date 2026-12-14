@@ -41,6 +41,12 @@ impl Coordinates {
             layout.runtime_logical_path(plan.source.as_path()),
             PathBuf::from("/source"),
         )];
+        if command.cwd.as_path() != roots[0].0 {
+            roots.push((
+                command.cwd.as_path().to_owned(),
+                PathBuf::from("/workspace"),
+            ));
+        }
         if let Some(generated) = &plan.generated {
             roots.push((
                 layout.runtime_logical_path(generated.as_path()),
@@ -89,7 +95,22 @@ impl Coordinates {
 
     fn file(&self, path: &Path) -> PathBuf {
         self.mapped(path).unwrap_or_else(|| {
-            Path::new("/external").join(path.file_name().unwrap_or(path.as_os_str()))
+            let source = self
+                .roots
+                .iter()
+                .find(|(_, logical)| logical == Path::new("/source"))
+                .map(|(root, _)| root.as_path())
+                .unwrap_or(Path::new("/"));
+            let common = source
+                .ancestors()
+                .find(|ancestor| path.starts_with(ancestor))
+                .unwrap_or(Path::new("/"));
+            let up = source
+                .strip_prefix(common)
+                .map_or(0, |suffix| suffix.components().count());
+            Path::new("/external")
+                .join(up.to_string())
+                .join(path.strip_prefix(common).unwrap_or(path))
         })
     }
 
@@ -473,6 +494,7 @@ mod tests {
             registry: None,
             cargo_metadata: None,
             environment_inputs: BTreeSet::from([b"BUILD_SETTING".to_vec()]),
+            source_exclusions: BTreeSet::new(),
             artifacts: BTreeSet::from([BuildPath::new(artifact.as_bytes().to_vec())?]),
             artifact_directories: BTreeSet::from([path("target")?]),
             generated: None,

@@ -55,6 +55,8 @@ pub struct CompilerInputs {
     pub cargo_metadata: Option<CargoMetadataInputs>,
     /// Program environment supplied by build configuration and build scripts.
     pub environment_inputs: BTreeSet<Vec<u8>>,
+    /// Nested packages own their own source inputs, not their parent's.
+    pub source_exclusions: BTreeSet<BuildPath>,
     /// Rust library outputs reachable through this action's crate graph.
     /// Metadata-only consumers may receive early metadata instead of an
     /// unfinished library. Paths describe outputs, not content identities.
@@ -82,6 +84,8 @@ pub struct CompilerPlanRequest {
     pub cargo_metadata: Option<CargoMetadataInputs>,
     /// Program environment supplied by build configuration and build scripts.
     pub environment_inputs: BTreeSet<Vec<u8>>,
+    /// Nested packages own their own source inputs, not their parent's.
+    pub source_exclusions: BTreeSet<BuildPath>,
     pub artifacts: BTreeSet<BuildPath>,
     /// Graph-owned Rust search directories, including empty ones.
     pub artifact_directories: BTreeSet<BuildPath>,
@@ -98,6 +102,13 @@ impl CompilerPlanRequest {
     /// Invalid or conflicting input/output paths and undeclared early outputs.
     pub fn validate(&self, cwd: &BuildPath) -> Result<()> {
         self.source.validate()?;
+        for exclusion in &self.source_exclusions {
+            exclusion.validate()?;
+            ensure!(
+                exclusion != &self.source && exclusion.within(self.source.as_bytes()),
+                "excluded package must be nested in source root"
+            );
+        }
         for name in &self.environment_inputs {
             crate::spec::validate_environment_entry(name, b"")?;
         }
@@ -203,6 +214,7 @@ impl CompilerInputs {
             }),
             cargo_metadata: self.cargo_metadata.clone(),
             environment_inputs: self.environment_inputs.clone(),
+            source_exclusions: self.source_exclusions.clone(),
             artifacts: self.artifacts.clone(),
             artifact_directories: self.artifact_directories.clone(),
             generated: self.generated.clone(),
@@ -716,6 +728,7 @@ mod tests {
                 inputs: CompilerInputs {
                     cargo_metadata: None,
                     environment_inputs: BTreeSet::new(),
+                    source_exclusions: BTreeSet::new(),
                     source: CompilerSource::Filesystem(PathBuf::from("/source")),
                     artifacts: BTreeSet::new(),
                     artifact_directories: BTreeSet::new(),

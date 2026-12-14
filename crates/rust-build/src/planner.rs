@@ -1587,6 +1587,66 @@ impl<'a> Planner<'a> {
         }
     }
 
+    fn compiler_source_inventory(
+        &self,
+        unit: usize,
+    ) -> Result<(sccache_build::CompilerSource, BTreeSet<BuildPath>)> {
+        let package = self.graph.units[unit].package;
+        let root = &self.graph.packages[package].root;
+        let source = match &self.graph.source_roots[package] {
+            sccache_build::CompilerSource::Registry(projection) => {
+                return Ok((
+                    sccache_build::CompilerSource::Registry(Arc::clone(projection)),
+                    BTreeSet::new(),
+                ));
+            }
+            sccache_build::CompilerSource::Filesystem(_) => {
+                sccache_build::CompilerSource::Filesystem(root.clone())
+            }
+        };
+        let exclusions = self
+            .graph
+            .packages
+            .iter()
+            .map(|manifest| &manifest.root)
+            .chain(&self.workspace.members)
+            .filter(|member| *member != root && member.starts_with(root))
+            .map(|member| path(member))
+            .collect::<Result<_>>()?;
+        Ok((source, exclusions))
+    }
+
+    fn compiler_environment_inputs(&self, unit: usize, script: bool) -> Result<BTreeSet<Vec<u8>>> {
+        let mut environment_inputs = self
+            .settings
+            .document
+            .get("env")
+            .and_then(toml::Value::as_table)
+            .into_iter()
+            .flat_map(|table| table.keys())
+            .map(|name| name.as_bytes().to_vec())
+            .collect::<BTreeSet<_>>();
+        if !script && let Some(output) = self.script_result(unit)? {
+            environment_inputs.extend(output.env.keys().map(|name| name.as_bytes().to_vec()));
+        }
+        if let Some(names) = self
+            .unit_manifest(unit)
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get("sccache"))
+            .and_then(|metadata| metadata.get("environment"))
+            .and_then(toml::Value::as_array)
+        {
+            environment_inputs.extend(
+                names
+                    .iter()
+                    .filter_map(toml::Value::as_str)
+                    .map(|name| name.as_bytes().to_vec()),
+            );
+        }
+        Ok(environment_inputs)
+    }
+
     /// Follow the compiler dependency graph, not the contents of the shared
     /// output directories. A procedural macro must be available as executable
     /// code even when its caller only needs metadata. Its own prerequisite
@@ -1646,34 +1706,10 @@ impl<'a> Planner<'a> {
         if !host {
             artifact_directories.insert(path(&self.output_dir(true))?);
         }
-        let mut environment_inputs = self
-            .settings
-            .document
-            .get("env")
-            .and_then(toml::Value::as_table)
-            .into_iter()
-            .flat_map(|table| table.keys())
-            .map(|name| name.as_bytes().to_vec())
-            .collect::<BTreeSet<_>>();
-        if !script && let Some(output) = self.script_result(unit)? {
-            environment_inputs.extend(output.env.keys().map(|name| name.as_bytes().to_vec()));
-        }
-        if let Some(names) = self
-            .unit_manifest(unit)
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get("sccache"))
-            .and_then(|metadata| metadata.get("environment"))
-            .and_then(toml::Value::as_array)
-        {
-            environment_inputs.extend(
-                names
-                    .iter()
-                    .filter_map(toml::Value::as_str)
-                    .map(|name| name.as_bytes().to_vec()),
-            );
-        }
+        let environment_inputs = self.compiler_environment_inputs(unit, script)?;
+        let (source, source_exclusions) = self.compiler_source_inventory(unit)?;
         Ok(CompilerInputs {
+            source_exclusions,
             environment_inputs,
             cargo_metadata: if self.uses_clippy(unit, script) {
                 self.cargo_metadata.clone()
@@ -1681,7 +1717,7 @@ impl<'a> Planner<'a> {
                 None
             },
             artifact_directories,
-            source: self.graph.source_roots[self.graph.units[unit].package].clone(),
+            source,
             artifacts,
             dep_info: Some(path(
                 &self

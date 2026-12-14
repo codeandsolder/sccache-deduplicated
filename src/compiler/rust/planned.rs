@@ -45,7 +45,6 @@ impl RustHasher {
             .iter()
             .map(|p| p.as_path().to_owned())
             .collect::<BTreeSet<_>>();
-        inputs.extend(plan.generated.iter().map(|p| p.as_path().to_owned()));
         inputs.extend(target_spec);
         if let Some(manifest) = super::cargo_manifest_input(&env_vars, &cwd) {
             inputs.extend(super::cargo_manifest_declared_inputs(&manifest)?.files);
@@ -88,6 +87,18 @@ impl RustHasher {
             inputs.extend(files);
             observed_dirs.extend(directories);
         }
+        if let Some(generated) = &plan.generated {
+            for entry in walkdir::WalkDir::new(generated.as_path()).follow_links(true) {
+                let entry = entry?;
+                if entry.file_type().is_dir() {
+                    observed_dirs.push(entry.into_path());
+                } else if entry.file_type().is_file() {
+                    inputs.insert(entry.into_path());
+                }
+            }
+        }
+        let generated_files =
+            super::planned_source::capture_shared_sources(&mut inputs, &env_vars)?;
         if let Some(paths) = canonical_paths.as_mut() {
             paths.allow_literal_inputs();
             let mut relocated = arguments.clone();
@@ -219,7 +230,7 @@ impl RustHasher {
                 sysroot: self.sysroot.clone(),
                 arguments,
                 inputs: inputs.into_iter().collect(),
-                generated_files: BTreeMap::new(),
+                generated_files,
                 delivery: RustDelivery::default(),
                 outputs,
                 crate_link_paths: self.parsed_args.crate_link_paths.clone(),
@@ -250,7 +261,11 @@ fn declared_source_tree(
     environment: &[(OsString, OsString)],
 ) -> Result<(BTreeSet<PathBuf>, Vec<PathBuf>)> {
     let source = plan.source.as_path();
-    let mut excluded = BTreeSet::new();
+    let mut excluded = plan
+        .source_exclusions
+        .iter()
+        .map(|path| path.as_path().to_owned())
+        .collect::<BTreeSet<_>>();
     for (name, value) in environment {
         if matches!(
             name.to_str(),
@@ -355,6 +370,7 @@ mod tests {
             registry: None,
             cargo_metadata: None,
             environment_inputs: BTreeSet::new(),
+            source_exclusions: BTreeSet::new(),
             artifacts: BTreeSet::from([path(&artifact)?]),
             artifact_directories: BTreeSet::from([path(&target)?]),
             generated: None,
@@ -433,6 +449,7 @@ mod tests {
             registry: None,
             cargo_metadata: None,
             environment_inputs: BTreeSet::new(),
+            source_exclusions: BTreeSet::new(),
             artifacts: BTreeSet::new(),
             artifact_directories: BTreeSet::from([path(&target)?]),
             generated: None,
@@ -458,6 +475,7 @@ mod tests {
             registry: None,
             cargo_metadata: None,
             environment_inputs: BTreeSet::new(),
+            source_exclusions: BTreeSet::new(),
             artifacts: BTreeSet::new(),
             artifact_directories: BTreeSet::new(),
             generated: None,
