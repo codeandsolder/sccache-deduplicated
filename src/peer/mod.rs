@@ -2607,6 +2607,7 @@ impl Scheduler {
 }
 
 #[async_trait::async_trait]
+#[async_trait::async_trait]
 impl SchedulerIncoming for Scheduler {
     fn placement_package_inputs(
         &self,
