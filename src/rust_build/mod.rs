@@ -206,6 +206,12 @@ impl RustBuildArgs {
         }
     }
 
+    /// Executed binaries and their compile-time paths belong to this
+    /// invocation, not to the public compile-only target directory.
+    const fn executes_programs(&self) -> bool {
+        matches!(self.mode, Mode::Run) || (matches!(self.mode, Mode::Test) && !self.no_run)
+    }
+
     fn dev_dependencies(&self) -> bool {
         self.mode == Mode::Test
             || self.all_targets
@@ -391,8 +397,8 @@ enum Purpose {
 }
 
 impl Purpose {
-    const fn layout(self) -> crate::cargo_launcher::ScratchLayout {
-        use crate::cargo_launcher::ScratchLayout;
+    const fn layout(self) -> crate::build_namespace::ScratchLayout {
+        use crate::build_namespace::ScratchLayout;
         match self {
             Self::ExecutePrimary => ScratchLayout::RuntimePrimary,
             Self::Execute | Self::RuntimePackages | Self::ProjectDirectory => ScratchLayout::Unique,
@@ -670,7 +676,9 @@ fn generate_lockfile(
 
 impl BuildRequest<'_> {
     fn resolve_and_execute(self) -> Result<i32> {
-        let output = if self.args.mode == Mode::Metadata || self.purpose == Purpose::RuntimePackages
+        let output = if self.args.mode == Mode::Metadata
+            || self.purpose == Purpose::RuntimePackages
+            || self.args.executes_programs()
         {
             None
         } else {
@@ -686,8 +694,15 @@ impl BuildRequest<'_> {
             "--locked requires an existing lockfile"
         );
         let result =
-            crate::cargo_launcher::with_build_namespace(self.purpose.layout(), |namespace| {
-                self.leased_build(namespace, lock, &target_root)
+            crate::build_namespace::with_build_namespace(self.purpose.layout(), |namespace| {
+                let execution_target;
+                let target_root = if self.args.executes_programs() {
+                    execution_target = namespace.lease().root().join("final");
+                    execution_target.as_path()
+                } else {
+                    target_root.as_path()
+                };
+                self.leased_build(namespace, lock, target_root)
             });
         drop(output);
         result
@@ -708,7 +723,7 @@ impl BuildRequest<'_> {
 
     fn leased_build(
         self,
-        namespace: &crate::cargo_launcher::BuildNamespace,
+        namespace: &crate::build_namespace::BuildNamespace,
         lock: Lockfile,
         target_root: &Path,
     ) -> Result<i32> {
@@ -936,7 +951,7 @@ fn execute_plan(
     readiness: crate::build_runtime::BuildGraph,
     graph: &Graph,
     args: &RustBuildArgs,
-    lease: &crate::cargo_launcher::ScratchLease,
+    lease: &crate::build_namespace::ScratchLease,
 ) -> Result<i32> {
     let config = Config::load()?;
     let session = CompileSession::new(&config, true)?.with_lease(lease);
