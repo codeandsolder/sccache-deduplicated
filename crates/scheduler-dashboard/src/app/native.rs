@@ -245,7 +245,6 @@ fn CasPanel(telemetry: Memo<Option<NativeTelemetry>>, tab: RwSignal<Tab>) -> imp
             {move || telemetry.with(|value| value.as_ref().and_then(|value| value.result_catalog)).map(|catalog|view! {
                 <div class=styles::stats>
                     <Stat label="Result receipts" value=catalog.entries.to_string()/>
-                    <Stat label="Discovery receipts" value=catalog.discovery_entries.to_string()/>
                     <Stat label="Receipt metadata / limit" value=format!("{} / {}",bytes(catalog.metadata_bytes),bytes(catalog.metadata_limit))/>
                     <Stat label="Index allocated bytes" value=bytes(catalog.allocated_bytes)/>
                 </div>

@@ -676,224 +676,45 @@ pub(super) fn locate(
         .with_context(|| format!("captured linker tool {} unavailable", path.display()))
 }
 
-fn captured_response_data(capture: &CapturedInvocation) -> Result<BTreeMap<PathBuf, &[u8]>> {
-    let mut response_data = BTreeMap::<PathBuf, &[u8]>::new();
-    for (index, bytes) in &capture.responses {
-        let arg = capture
-            .arguments
-            .get(*index)
-            .context("response capture index out of bounds")?;
-        let path = arg
-            .as_bytes()
-            .strip_prefix(b"@")
-            .context("response capture argument mismatch")?;
-        let logical = capture.cwd.join(OsStr::from_bytes(path));
-        let resolved = capture.existing_paths.get(&logical).cloned();
-        for path in std::iter::once(logical).chain(resolved) {
-            if let Some(previous) = response_data.insert(path, bytes.as_slice()) {
-                ensure!(previous == bytes, "linker response changed during capture");
-            }
-        }
-    }
-    Ok(response_data)
-}
-
 fn expand_capture(
     input: &LinkInputs,
     capture: &CapturedInvocation,
     syntax: closure::ResponseSyntax,
     budget: &mut ResponseBudget,
 ) -> Result<(Vec<OsString>, closure::ResponseFiles)> {
-    let response_data = captured_response_data(capture)?;
     closure::expand_response(
         &capture.arguments,
         &capture.cwd,
         syntax,
         budget,
-        |logical| {
-            let resolved = capture
-                .existing_paths
-                .get(logical)
-                .map_or(logical, PathBuf::as_path);
-            if let Some(bytes) = response_data
-                .get(logical)
-                .or_else(|| response_data.get(resolved))
-            {
-                if capture.use_captured_response(logical) {
-                    Ok(closure::ResponseSource::Captured(bytes))
-                } else {
-                    Ok(closure::ResponseSource::File(input.physical(logical)?))
-                }
-            } else if let Some(bytes) = capture.contents_snapshot(logical)? {
-                Ok(closure::ResponseSource::Captured(bytes))
-            } else {
-                Ok(closure::ResponseSource::File(input.physical(logical)?))
-            }
-        },
+        |logical| Ok(closure::ResponseSource::File(input.physical(logical)?)),
     )
 }
 
-#[cfg(test)]
-fn captured_generated_responses(
-    request: &crate::build_runtime::wire::LinkRequest,
-) -> Result<CapturedInvocation> {
-    let mut capture = CapturedInvocation::from_request(request)?;
-    // These paths are created in the worker's private namespace.
-    capture
-        .live
-        .as_mut()
-        .context("missing live capture")?
-        .generated
-        .extend([
-            PathBuf::from("/captured/outer"),
-            PathBuf::from("/captured/inner with space"),
-            PathBuf::from("/captured/third"),
-        ]);
-    Ok(capture)
-}
-
 #[test]
-fn nested_worker_responses_use_actual_parser_and_resumable_snapshots() -> Result<()> {
-    use crate::build_runtime::{
-        BuildPath,
-        runtime_receipt::ObservedPath,
-        wire::{
-            LinkProbe, LinkProbeKind, LinkProbeOutcome, LinkRequest, LinkResponse,
-            LinkResponseSnapshot,
-        },
-    };
-    use crate::compiler::native::link_capture::NeedLinkProbe;
-    let transformer = crate::dist::PathTransformer::new();
-    let input = LinkInputs::new(
-        "/bin/false".into(),
-        "/captured".into(),
-        Vec::new(),
-        &transformer,
-    );
-    let mut request = LinkRequest {
-        arguments: vec![b"@outer".to_vec()],
-        cwd: BuildPath::new(b"/captured".to_vec())?,
-        environment: BTreeMap::new(),
-        responses: BTreeMap::new(),
-        snapshots: BTreeMap::new(),
-        existing_paths: BTreeMap::new(),
-    };
-    let syntax = linker_response_syntax(b"LLD 23.1.5 (compatible with GNU linkers)", false, &[])?;
-    let expand = |request: &LinkRequest| {
-        let capture = captured_generated_responses(request)?;
-        expand_capture(&input, &capture, syntax, &mut ResponseBudget::default())
-    };
-    let invocation = request.invocation_id()?;
-    for (name, resolved, contents) in [
-        (
-            "outer",
-            "/tmp/generated-outer",
-            br#"@"inner with space""#.as_slice(),
-        ),
-        (
-            "inner with space",
-            "/tmp/generated-inner",
-            br#""-Lpath with space" @third"#,
-        ),
-        ("third", "/tmp/generated-third", b"-lselected"),
-    ] {
-        let error = expand(&request).err().context("missing snapshot demand")?;
-        let need = error
-            .downcast_ref::<NeedLinkProbe>()
-            .context("wrong error for missing snapshot")?;
-        let probe = LinkProbe {
-            path: ObservedPath::new(format!("/captured/{name}").into_bytes())?,
-            kind: LinkProbeKind::Contents,
-        };
-        assert_eq!(need.0, BTreeSet::from([probe.clone()]));
-        request.append_response(LinkResponse {
-            invocation,
-            snapshots: BTreeMap::from([(
-                probe,
-                LinkProbeOutcome::Present(LinkResponseSnapshot {
-                    resolved: BuildPath::new(resolved.as_bytes().to_vec())?,
-                    modified_input: false,
-                    bytes: Some(contents.to_vec()),
-                }),
-            )]),
-        })?;
-    }
-    let (arguments, snapshots) = expand(&request)?;
-    assert_eq!(arguments, ["-Lpath with space", "-lselected"]);
-    assert_eq!(snapshots.len(), 3);
-    let capture = CapturedInvocation::from_request(&request)?;
-    assert_eq!(
-        capture.existing_paths[Path::new("/captured/third")],
-        Path::new("/tmp/generated-third")
-    );
-    // A response passed from the driver to the linker is queried in the
-    // second dialect expansion, not in an independent token scanner.
-    let mut snapshots = snapshots;
-    let error = prepare_linker_responses(
-        &input,
-        &capture,
-        b"LLD 23.1.5 (compatible with GNU linkers)",
-        false,
-        vec!["@forwarded".into()],
-        &mut snapshots,
-        &mut ResponseBudget::default(),
-    )
-    .err()
-    .context("missing forwarded snapshot demand")?;
-    assert_eq!(
-        error
-            .downcast_ref::<NeedLinkProbe>()
-            .context("wrong forwarded error")?
-            .0,
-        BTreeSet::from([LinkProbe {
-            path: ObservedPath::new(b"/captured/forwarded".to_vec())?,
-            kind: LinkProbeKind::Contents
-        }])
-    );
-    Ok(())
-}
-
-#[test]
-fn retained_caller_response_is_read_from_current_origin() -> Result<()> {
-    use crate::build_runtime::{
-        BuildPath,
-        runtime_receipt::ObservedPath,
-        wire::{LinkProbe, LinkProbeKind, LinkProbeOutcome, LinkRequest, LinkResponseSnapshot},
-    };
+fn nested_caller_responses_resolve_current_files() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("caller.rsp");
+    let cwd = dir.path().canonicalize()?;
     let transformer = crate::dist::PathTransformer::new();
-    let input = LinkInputs::new(
-        PathBuf::from("/bin/false"),
-        dir.path().to_owned(),
-        Vec::new(),
-        &transformer,
-    );
-    let request = LinkRequest {
-        arguments: vec![b"@caller.rsp".to_vec()],
-        cwd: BuildPath::new(dir.path().as_os_str().as_bytes().to_vec())?,
+    let input = LinkInputs::new("/bin/false".into(), cwd.clone(), Vec::new(), &transformer);
+    let capture = CapturedInvocation {
+        arguments: vec!["@outer".into()],
+        cwd: cwd.clone(),
         environment: BTreeMap::new(),
-        responses: BTreeMap::new(),
-        snapshots: BTreeMap::from([(
-            LinkProbe {
-                path: ObservedPath::new(path.as_os_str().as_bytes().to_vec())?,
-                kind: LinkProbeKind::Contents,
-            },
-            LinkProbeOutcome::Present(LinkResponseSnapshot {
-                resolved: BuildPath::new(path.as_os_str().as_bytes().to_vec())?,
-                modified_input: false,
-                bytes: Some(b"-lold".to_vec()),
-            }),
-        )]),
-        existing_paths: BTreeMap::new(),
     };
-    let capture = CapturedInvocation::from_request(&request)?;
     let syntax = linker_response_syntax(b"LLD 23.1.5 (compatible with GNU linkers)", false, &[])?;
-    for library in ["-lfirst", "-lsecond"] {
-        std::fs::write(&path, library)?;
-        let (arguments, _) =
+    std::fs::write(cwd.join("outer"), br#"@"inner with space""#)?;
+    std::fs::write(
+        cwd.join("inner with space"),
+        br#""-Lpath with space" @third"#,
+    )?;
+    for name in ["-lfirst", "-lsecond"] {
+        std::fs::write(cwd.join("third"), name)?;
+        let (arguments, snapshots) =
             expand_capture(&input, &capture, syntax, &mut ResponseBudget::default())?;
-        assert_eq!(arguments, [library]);
+        assert_eq!(arguments, ["-Lpath with space", name]);
+        assert_eq!(snapshots.len(), 3);
+        assert_eq!(snapshots[&cwd.join("third")], name.as_bytes());
     }
     Ok(())
 }
@@ -1479,26 +1300,9 @@ fn prepare_linker_responses(
     if !has_response_files(&arguments) && !arguments.iter().any(|arg| arg == "@") {
         return Ok(arguments);
     }
-    let captured = captured_response_data(capture)?;
     let (expanded, selected) =
         closure::expand_response(&arguments, &capture.cwd, syntax, budget, |logical| {
-            let resolved = capture
-                .existing_paths
-                .get(logical)
-                .map_or(logical, PathBuf::as_path);
-            if let Some(bytes) = captured
-                .get(logical)
-                .or_else(|| captured.get(resolved))
-                .copied()
-                .or_else(|| {
-                    response_files
-                        .get(logical)
-                        .or_else(|| response_files.get(resolved))
-                        .map(Vec::as_slice)
-                })
-            {
-                Ok(closure::ResponseSource::Captured(bytes))
-            } else if let Some(bytes) = capture.contents_snapshot(logical)? {
+            if let Some(bytes) = response_files.get(logical) {
                 Ok(closure::ResponseSource::Captured(bytes))
             } else {
                 Ok(closure::ResponseSource::File(input.physical(logical)?))
@@ -1855,10 +1659,9 @@ mod tests {
                     r#"/pdb:"second name.pdb" @"ambient options.rsp""#.into(),
                 ),
             ]),
-            responses: BTreeMap::from([(2, b"/lldignoreenv '/out:original name.exe'".to_vec())]),
-            live: None,
-            existing_paths: BTreeMap::new(),
         };
+        let original = b"/lldignoreenv '/out:original name.exe'";
+        std::fs::write(cwd.join("original.rsp"), original)?;
         std::fs::write(cwd.join("ambient options.rsp"), b"'/libpath:ambient libs'")?;
         let mut files = BTreeMap::new();
         let expanded = prepare_linker_responses(
@@ -1883,7 +1686,7 @@ mod tests {
                 "--rsp-quoting=posix",
             ]
         );
-        assert_eq!(files[&cwd.join("original.rsp")], capture.responses[&2]);
+        assert_eq!(files[&cwd.join("original.rsp")], original);
         assert_eq!(
             files[&cwd.join("ambient options.rsp")],
             b"'/libpath:ambient libs'"

@@ -154,9 +154,6 @@ impl LinkCompilation {
             arguments,
             cwd: cwd.clone(),
             environment: environment.iter().cloned().collect(),
-            responses: BTreeMap::new(),
-            live: None,
-            existing_paths: BTreeMap::new(),
         };
         let (
             DirectDriverPlan {

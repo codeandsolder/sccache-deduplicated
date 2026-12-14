@@ -20,14 +20,6 @@ fn prepare(
     root: &TreeManifest,
     check: &mut Checkpoint<'_>,
 ) -> Result<(SandboxInvocation, Option<PreparedTree>)> {
-    let mut physical;
-    let spec = if let Some(link) = &spec.late_link {
-        physical = spec.clone();
-        physical.command.arguments.clone_from(&link.relay_arguments);
-        &physical
-    } else {
-        spec
-    };
     let Some(offset) = spec.rust_response_offset() else {
         return Ok((SandboxInvocation::from_spec(&spec.command)?, None));
     };

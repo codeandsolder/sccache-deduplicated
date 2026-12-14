@@ -393,9 +393,6 @@ fn managed_compound_driver_uses_installed_tools_and_captures_external_ones() -> 
         arguments: vec!["main.c".into(), "-o".into(), "program".into()],
         cwd: root.to_owned(),
         environment: BTreeMap::new(),
-        responses: BTreeMap::new(),
-        live: None,
-        existing_paths: BTreeMap::new(),
     };
     let mut driver = driver::DriverPlan {
         executable: "/bin/clang".into(),
@@ -1042,22 +1039,9 @@ impl LinkInputs {
                     if generated(path) {
                         return Ok(closure::LinkFileState::Generated);
                     }
-                    capture.ensure_file_known(path)?;
-                    Ok(if capture.shadowed(path) {
-                        closure::LinkFileState::Shadowed
-                    } else {
-                        closure::LinkFileState::Caller
-                    })
+                    Ok(closure::LinkFileState::Caller)
                 },
-                &|path, budget| {
-                    if let Some(bytes) = capture.contents_snapshot(path)? {
-                        budget.charge_argument(path.as_os_str())?;
-                        budget.charge(u64::try_from(bytes.len())?)?;
-                        Ok(bytes.to_vec())
-                    } else {
-                        budget.read(&self.physical(path)?)
-                    }
-                },
+                &|path, budget| budget.read(&self.physical(path)?),
             )
         } else {
             Ok(closure::LinkClosure::default())

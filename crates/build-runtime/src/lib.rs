@@ -275,8 +275,7 @@ pub mod sandbox;
 #[cfg(all(target_os = "linux", feature = "store"))]
 pub use execution::{
     CapturedExecution, CompilerCgroup, EarlyArtifact, EarlyArtifactObserver, ExecutionObserver,
-    ExecutionPhase, ExecutionPolicy, ExecutionTimings, LinkExecution, LinkExit, LinkReply,
-    LinkRequest, LiveLinker, acquire_execution_inputs, execute, execute_with_linker,
+    ExecutionPhase, ExecutionPolicy, ExecutionTimings, acquire_execution_inputs, execute,
     runtime_response_tree,
 };
 

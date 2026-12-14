@@ -21,11 +21,8 @@ use std::{
 use anyhow::{Context, Result, ensure};
 
 use rustix::{
-    event::{PollFd, PollFlags, poll},
     fs::{Mode, OFlags, ResolveFlags, Stat, openat2},
     io::Errno,
-    process::{Pid, PidfdFlags, pidfd_open},
-    time::Timespec,
 };
 
 use crate::{
@@ -33,18 +30,36 @@ use crate::{
     NativeStore, OutputKind, ResultManifest, StageBudget, StagedBlob, TreeEntry, TreeId, TreeLease,
     TreeManifest, TreePath,
     checkpoint::CheckedReader,
-    process_capture::RunningChild,
     sandbox::{MountAccess, SandboxInvocation, SandboxPath, SandboxPlan},
     store::CapturedStage,
 };
 
+#[cfg(any(
+    test,
+    not(all(
+        feature = "normalized-discovery",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))
+))]
+use crate::process_capture::RunningChild;
+#[cfg(any(
+    test,
+    not(all(
+        feature = "normalized-discovery",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))
+))]
+use rustix::{
+    event::{PollFd, PollFlags, poll},
+    process::{Pid, PidfdFlags, pidfd_open},
+    time::Timespec,
+};
+
 mod cgroup;
-mod late_inputs;
-mod link_probe;
-mod link_relay;
 mod response;
 pub use cgroup::CompilerCgroup;
-pub use link_relay::{LinkExit, LinkReply, LinkRequest};
 pub use response::runtime_response_tree;
 mod early;
 pub use early::{EarlyArtifact, EarlyArtifactObserver};
@@ -587,9 +602,7 @@ struct PreparedBuild {
     plan: SandboxPlan,
     stdin: Stdio,
     outputs: BTreeMap<String, OutputLocation>,
-    late_outputs: std::cell::RefCell<(crate::wire::LinkOutputs, BTreeMap<String, OutputLocation>)>,
     views: BTreeMap<BuildPath, MountedTree>,
-    root: Arc<TreeLease>,
     writable: BTreeSet<BuildPath>,
     incremental: Option<IncrementalWorkspace>,
 }
@@ -780,11 +793,9 @@ fn mount_input_views(
 fn bind_file_overlays(
     plan: &mut SandboxPlan,
     views: &BTreeMap<BuildPath, MountedTree>,
-    overrides: &BTreeMap<BuildPath, MountedTree>,
     check: &mut Checkpoint<'_>,
 ) -> Result<()> {
     for (point, view) in views {
-        let view = overrides.get(point).unwrap_or(view);
         if let Some(stats) = view.overlay_stats() {
             log::debug!(
                 "native CAS action mount {} reused base with {} block clones and {} bytes copied",
@@ -862,7 +873,6 @@ fn prepare_stdin(
 fn sandbox_plan_with_views(
     views: &BTreeMap<BuildPath, MountedTree>,
     writable: &BTreeSet<BuildPath>,
-    overrides: &BTreeMap<BuildPath, MountedTree>,
     check: &mut Checkpoint<'_>,
 ) -> Result<SandboxPlan> {
     let root_point = &BuildPath::new(b"/".to_vec())?;
@@ -871,7 +881,7 @@ fn sandbox_plan_with_views(
     let root_source = if root_writable {
         root.writable_path(Path::new(""))?.to_owned()
     } else {
-        overrides.get(root_point).unwrap_or(root).root().to_owned()
+        root.root().to_owned()
     };
     let mut plan = SandboxPlan::new(
         &root_source,
@@ -888,7 +898,7 @@ fn sandbox_plan_with_views(
             let source = if is_writable {
                 view.writable_path(Path::new(""))?.to_owned()
             } else {
-                overrides.get(path).unwrap_or(view).root().to_owned()
+                view.root().to_owned()
             };
             plan.bind(
                 &source,
@@ -915,7 +925,7 @@ fn sandbox_plan_with_views(
             MountAccess::Writable,
         )?;
     }
-    bind_file_overlays(&mut plan, views, overrides, check)?;
+    bind_file_overlays(&mut plan, views, check)?;
     Ok(plan)
 }
 
@@ -986,7 +996,7 @@ impl PreparedBuild {
                 .context("native input view missing")?
                 .mark_writable(&relative, check)?;
         }
-        let mut plan = sandbox_plan_with_views(&views, &writable, &BTreeMap::new(), check)?;
+        let mut plan = sandbox_plan_with_views(&views, &writable, check)?;
         if let Some(workspace) = &incremental {
             plan.bind(
                 workspace.tree.root(),
@@ -1002,30 +1012,21 @@ impl PreparedBuild {
             plan,
             stdin,
             outputs,
-            late_outputs: std::cell::RefCell::new((BTreeMap::new(), BTreeMap::new())),
             views,
-            root,
             writable,
             incremental,
         })
     }
 }
 
-fn drain_link_requests(
-    relay: &mut link_relay::LinkRelay,
-    progress: &mut Checkpoint<'_>,
-    resolve: &mut dyn FnMut(&LinkRequest, &mut Checkpoint<'_>) -> Result<LinkReply>,
-    reply: &mut dyn FnMut(link_relay::PendingLink, &LinkReply) -> Result<()>,
-) -> Result<()> {
-    while let Some(pending) = relay.next()? {
-        progress()?;
-        let result = resolve(&pending.request, progress)?;
-        progress()?;
-        reply(pending, &result)?;
-    }
-    Ok(())
-}
-
+#[cfg(any(
+    test,
+    not(all(
+        feature = "normalized-discovery",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))
+))]
 impl RunningChild {
     fn wait(
         &mut self,
@@ -1034,22 +1035,6 @@ impl RunningChild {
         early: Option<&mut EarlyCapture<'_, '_>>,
         progress: &mut Checkpoint<'_>,
     ) -> Result<ExitStatus> {
-        self.wait_with(deadline, stderr, early, progress, None, &mut |_, _| {
-            anyhow::bail!("unexpected linker continuation")
-        })
-    }
-
-    fn wait_with(
-        &mut self,
-        deadline: Instant,
-        stderr: &File,
-        early: Option<&mut EarlyCapture<'_, '_>>,
-        progress: &mut Checkpoint<'_>,
-        mut relay: Option<&mut link_relay::LinkRelay>,
-        resolve: &mut dyn FnMut(&LinkRequest, &mut Checkpoint<'_>) -> Result<LinkReply>,
-    ) -> Result<ExitStatus> {
-        // The unreaped child PID cannot be recycled. Wake on child exit or
-        // linker demand; do not spin or wait a polling interval for a handoff.
         let mut early = early
             .map(|capture| -> Result<_> { Ok((MetadataEvents::new(stderr)?, capture)) })
             .transpose()?;
@@ -1066,27 +1051,16 @@ impl RunningChild {
             }
             ensure!(Instant::now() < deadline, "native execution timed out");
             progress()?;
-            if let Some(relay) = relay.as_deref_mut() {
-                drain_link_requests(relay, progress, resolve, &mut |pending, result| {
-                    pending.reply(result, &mut |_, _| Ok(()))
-                })?;
-            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             ensure!(!remaining.is_zero(), "native execution timed out");
             let interval = Timespec::try_from(remaining.min(Duration::from_millis(50)))?;
-            let notifications = relay.as_ref().map(|relay| relay.notifications());
             let mut fds = [
-                PollFd::new(&pidfd, PollFlags::IN),
                 PollFd::new(&pidfd, PollFlags::IN),
                 PollFd::new(&pidfd, PollFlags::IN),
             ];
             let mut count = 1;
             if let Some((events, _)) = &early {
                 fds[count] = PollFd::new(&events.watch, PollFlags::IN);
-                count += 1;
-            }
-            if let Some(notifications) = &notifications {
-                fds[count] = PollFd::new(notifications, PollFlags::IN);
                 count += 1;
             }
             let result = poll(&mut fds[..count], Some(&interval));
@@ -1275,11 +1249,27 @@ impl ChildFiles {
     }
 }
 
+#[cfg(any(
+    test,
+    not(all(
+        feature = "normalized-discovery",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))
+))]
 struct ChildExecution {
     child: RunningChild,
     files: ChildFiles,
 }
 
+#[cfg(any(
+    test,
+    not(all(
+        feature = "normalized-discovery",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))
+))]
 impl ChildExecution {
     fn start(
         plan: &SandboxPlan,
@@ -1297,6 +1287,14 @@ impl ChildExecution {
     }
 }
 
+#[cfg(any(
+    test,
+    not(all(
+        feature = "normalized-discovery",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))
+))]
 fn run_child(
     plan: &SandboxPlan,
     stdin: Stdio,
@@ -1310,367 +1308,6 @@ fn run_child(
     let status = execution
         .child
         .wait(deadline, &execution.files.stderr, early, check)?;
-    execution.files.finish(status, check)
-}
-
-/// Execute the real linker with the compiler's live writable mounts.
-/// The worker, not the compiler or origin, controls the sandbox and deadline.
-pub struct LinkExecution<'a> {
-    namespace: link_probe::LinkNamespace<'a>,
-    build: &'a PreparedBuild,
-    store: &'a NativeStore,
-    late: std::cell::RefCell<late_inputs::LateInputs>,
-    policy: &'a ExecutionPolicy,
-    deadline: Instant,
-    diagnostic_limit: u64,
-    #[cfg(all(
-        feature = "normalized-discovery",
-        target_env = "gnu",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    observation: Option<&'a crate::discovery::runtime::ObservationSession>,
-}
-
-impl LinkExecution<'_> {
-    /// The original execution plan, including live private writable mounts.
-    #[must_use = "the resolver needs the live compiler namespace"]
-    pub const fn plan(&self) -> &SandboxPlan {
-        &self.build.plan
-    }
-
-    /// Inspect independent operands in the actual paused compiler namespace
-    /// under a single pathname-operation permit and aggregate metadata budget.
-    ///
-    /// # Errors
-    /// Invalid response, sandbox, budget, cancellation or deadline failure.
-    pub fn snapshot_link_paths(
-        &self,
-        probes: &BTreeSet<crate::wire::LinkProbe>,
-        check: &mut Checkpoint<'_>,
-    ) -> Result<BTreeMap<crate::wire::LinkProbe, crate::wire::LinkProbeOutcome>> {
-        #[cfg(all(
-            feature = "normalized-discovery",
-            target_env = "gnu",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
-        let _permit = self
-            .observation
-            .map(crate::discovery::runtime::ObservationSession::path_permit)
-            .transpose()?;
-        ensure!(!probes.is_empty(), "empty linker probe batch");
-        // Measure the actual representation, including map/variant overhead,
-        // instead of assuming a particular codec's integer or option widths.
-        let header = sccache_binary_codec::encoding().encoded_size(&crate::wire::LinkResponse {
-            invocation: ContentId([0; 32]),
-            snapshots: BTreeMap::new(),
-        })?;
-        let absent = sccache_binary_codec::encoding()
-            .encoded_size(&crate::wire::LinkProbeOutcome::Missing)?;
-        let mut remaining = self
-            .diagnostic_limit
-            .checked_sub(header)
-            .context("linker probe budget too small")?;
-        let mut snapshots = BTreeMap::new();
-        for probe in probes {
-            check()?;
-            let overhead = sccache_binary_codec::encoding()
-                .encoded_size(&(probe, crate::wire::LinkProbeOutcome::Missing))?;
-            remaining = remaining
-                .checked_sub(overhead)
-                .context("linker probe batch exceeds metadata limit")?;
-            let snapshot = self
-                .namespace
-                .snapshot(probe, self.build, remaining, check)?;
-            let bytes = sccache_binary_codec::encoding()
-                .encoded_size(&snapshot)?
-                .checked_sub(absent)
-                .context("invalid snapshot size")?;
-            remaining = remaining
-                .checked_sub(bytes)
-                .context("linker probe batch exceeds metadata limit")?;
-            snapshots.insert(probe.clone(), snapshot);
-        }
-        #[cfg(all(
-            feature = "normalized-discovery",
-            target_env = "gnu",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
-        // Distinguish deleted or shadowed admitted operands from absent
-        // caller inputs using the existing live namespace metadata.
-        if let Some(session) = self.observation {
-            use crate::wire::LinkProbeOutcome;
-            let missing = snapshots
-                .iter()
-                .filter(|(_, outcome)| **outcome == LinkProbeOutcome::Missing)
-                .map(|(probe, _)| probe.path.clone())
-                .collect::<BTreeSet<_>>();
-            if !missing.is_empty() {
-                let shadowed = session.shadowed_link_operands(&missing)?;
-                for (probe, outcome) in &mut snapshots {
-                    if *outcome == LinkProbeOutcome::Missing && shadowed.contains(&probe.path) {
-                        *outcome = LinkProbeOutcome::Shadowed;
-                    }
-                }
-            }
-        }
-        Ok(snapshots)
-    }
-
-    /// Admit linker sidecars into existing writable mounts before the
-    /// linker executes. Capture them with the same compiler invocation.
-    /// # Errors
-    /// Invalid or conflicting output declaration, or missing writable parent.
-    pub fn declare_outputs(
-        &self,
-        outputs: &crate::wire::LinkOutputs,
-        check: &mut Checkpoint<'_>,
-    ) -> Result<()> {
-        crate::wire::validate_link_outputs(outputs)?;
-        let mut late = self.build.late_outputs.borrow_mut();
-        for (name, output) in outputs {
-            if let Some(previous) = late.0.get_mut(name) {
-                ensure!(
-                    previous.path == output.path && previous.kind == output.kind,
-                    "linker output changed during execution"
-                );
-                previous.required |= output.required;
-                continue;
-            }
-            ensure!(
-                !self.build.outputs.contains_key(name),
-                "linker output replaces compiler output"
-            );
-            check()?;
-            let parent = self
-                .build
-                .writable
-                .iter()
-                .filter(|path| output.path.within(path.as_bytes()))
-                .max_by_key(|path| path.as_bytes().len())
-                .context("linker output has no declared writable parent")?;
-            let (point, view) = backing(&self.build.views, parent)?;
-            let mut location = OutputLocation {
-                directory: File::open(view.writable_path(relative(parent, point)?)?)?,
-                relative: relative(&output.path, parent)?.to_owned(),
-                baseline: None,
-                previous_file: None,
-            };
-            let caller_input = view
-                .manifest()
-                .entries
-                .contains_key(relative(&output.path, point)?.as_os_str().as_bytes());
-            location.observe_file(output.kind, caller_input)?;
-            late.0.insert(name.clone(), output.clone());
-            late.1.insert(name.clone(), location);
-        }
-        Ok(())
-    }
-
-    /// Run a resolved linker in the original prepared namespace. The
-    /// caller must have verified the complete immutable input closure.
-    ///
-    /// # Errors
-    /// Sandbox, cancellation, deadline, or diagnostic capture failure.
-    pub fn run(
-        &self,
-        command: &crate::CommandSpec,
-        check: &mut Checkpoint<'_>,
-    ) -> Result<LinkReply> {
-        self.run_continuation(command, None, check)
-    }
-
-    /// Run with an append-only extension of the original immutable CAS root.
-    /// All input leases must already be authorized and pinned by the caller.
-    /// # Errors
-    /// Invalid or conflicting input closure, sandbox or execution failure.
-    pub fn run_extended(
-        &self,
-        command: &crate::CommandSpec,
-        root: &crate::ExecutionRoot,
-        inputs: &[Arc<TreeLease>],
-        check: &mut Checkpoint<'_>,
-    ) -> Result<LinkReply> {
-        let inputs = inputs
-            .iter()
-            .map(|lease| (lease.id(), Arc::clone(lease)))
-            .collect();
-        let lease = self.store.resident_recipe(root, &inputs, check)?;
-        {
-            #[cfg(all(
-                feature = "normalized-discovery",
-                target_env = "gnu",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
-            let _permit = self
-                .observation
-                .map(crate::discovery::runtime::ObservationSession::path_permit)
-                .transpose()?;
-            self.late
-                .borrow_mut()
-                .extend(self.build, Arc::clone(&lease), check)?;
-            #[cfg(all(
-                feature = "normalized-discovery",
-                target_env = "gnu",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
-            if let Some(session) = self.observation {
-                session.extend_root(lease.manifest())?;
-            }
-        }
-        self.run_continuation(command, Some(lease), check)
-    }
-
-    fn run_process(
-        &self,
-        plan: &SandboxPlan,
-        invocation: &SandboxInvocation,
-        check: &mut Checkpoint<'_>,
-    ) -> Result<ProcessResult> {
-        #[cfg(all(
-            feature = "normalized-discovery",
-            target_env = "gnu",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
-        if let Some(session) = self.observation {
-            return run_normalized_process(
-                plan,
-                Stdio::null(),
-                invocation,
-                self.policy,
-                session,
-                check,
-            );
-        }
-        run_child(
-            plan,
-            Stdio::null(),
-            invocation,
-            self.policy,
-            self.deadline,
-            check,
-            None,
-        )
-    }
-
-    fn run_continuation(
-        &self,
-        command: &crate::CommandSpec,
-        extended_root: Option<Arc<TreeLease>>,
-        check: &mut Checkpoint<'_>,
-    ) -> Result<LinkReply> {
-        ensure!(
-            command.stdin.is_none(),
-            "linker continuation stdin is not supported"
-        );
-        let invocation = SandboxInvocation::from_spec(command)?;
-        let (plan, _overrides) = self.build.continuation_plan(
-            self.store,
-            &self.policy.scratch,
-            &invocation,
-            extended_root,
-            check,
-        )?;
-        let mut result = self.run_process(&plan, &invocation, check)?;
-        let mut remaining = self.diagnostic_limit;
-        let mut read = |file: &mut File| -> Result<Vec<u8>> {
-            file.rewind()?;
-            let mut bytes = Vec::new();
-            CheckedReader::new(file.take(remaining.saturating_add(1)), check)
-                .read_to_end(&mut bytes)?;
-            let length = u64::try_from(bytes.len())?;
-            ensure!(length <= remaining, "linker diagnostics exceed budget");
-            remaining -= length;
-            Ok(bytes)
-        };
-        let status = if let Some(code) = result.status.code() {
-            LinkExit::Code(u8::try_from(code)?)
-        } else {
-            LinkExit::Signal(u8::try_from(
-                result.status.signal().context("missing linker status")?,
-            )?)
-        };
-        Ok(LinkReply {
-            status,
-            stdout: read(&mut result.stdout)?,
-            stderr: read(&mut result.stderr)?,
-        })
-    }
-}
-
-type LinkResolver<'a> =
-    dyn FnMut(&LinkRequest, &LinkExecution<'_>, &mut Checkpoint<'_>) -> Result<LinkReply> + 'a;
-
-/// A live compiler/linker handoff.
-///
-/// The resolver may execute the captured
-/// command against the compiler's existing writable mounts and a separately
-/// verified immutable linker closure. It must not publish the parent action
-/// before that closure has been incorporated into its result identity.
-pub struct LiveLinker<'a> {
-    pub control: BuildPath,
-    pub metadata_limit: u64,
-    pub max_requests: usize,
-    pub resolve: &'a mut LinkResolver<'a>,
-}
-
-fn prepare_link_relay(
-    build: &PreparedBuild,
-    linker: &LiveLinker<'_>,
-) -> Result<link_relay::LinkRelay> {
-    let (point, view) = backing(&build.views, &linker.control)?;
-    let directory = view.writable_path(relative(&linker.control, point)?)?;
-    link_relay::LinkRelay::new(directory, linker.metadata_limit, linker.max_requests)
-}
-
-#[cfg(not(all(
-    feature = "normalized-discovery",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-)))]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "live execution retains its verified CAS store"
-)]
-fn run_live_child(
-    build: &PreparedBuild,
-    store: &NativeStore,
-    stdin: Stdio,
-    invocation: &SandboxInvocation,
-    policy: &ExecutionPolicy,
-    deadline: Instant,
-    check: &mut Checkpoint<'_>,
-    linker: &mut LiveLinker<'_>,
-    early: Option<&mut EarlyCapture<'_, '_>>,
-) -> Result<ProcessResult> {
-    let mut relay = prepare_link_relay(build, linker)?;
-    let mut execution = ChildExecution::start(&build.plan, stdin, invocation, policy, check)?;
-    let context = LinkExecution {
-        namespace: link_probe::LinkNamespace::new(&execution.files.sandbox_status),
-        build,
-        store,
-        late: std::cell::RefCell::new(late_inputs::LateInputs::default()),
-        policy,
-        deadline,
-        diagnostic_limit: linker.metadata_limit,
-        #[cfg(all(
-            feature = "normalized-discovery",
-            target_env = "gnu",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
-        observation: None,
-    };
-    let mut resolve = |request: &LinkRequest, check: &mut Checkpoint<'_>| {
-        (linker.resolve)(request, &context, check)
-    };
-    let status = execution.child.wait_with(
-        deadline,
-        &execution.files.stderr,
-        early,
-        check,
-        Some(&mut relay),
-        &mut resolve,
-    )?;
-    context.late.into_inner().finish(check)?;
     execution.files.finish(status, check)
 }
 
@@ -1702,78 +1339,7 @@ pub fn execute(
     mut progress: impl FnMut() -> Result<()>,
     observer: ExecutionObserver<'_, impl FnMut(ExecutionPhase)>,
 ) -> Result<CapturedExecution> {
-    execute_inner(
-        spec,
-        store,
-        policy,
-        inputs,
-        budget,
-        &mut progress,
-        observer,
-        ExecutionMode::Plain,
-    )
-}
-
-/// Run one live compiler with an explicit linker continuation resolver.
-///
-/// The caller owns the final verified dependency identity and lease; this
-/// execution primitive does not register a cache receipt itself.
-///
-/// # Errors
-/// Invalid declarations, capture/response failures, cancellation, or
-/// compiler sandbox failures.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "explicit continuation configuration"
-)]
-pub fn execute_with_linker(
-    spec: &ExecutionSpec,
-    store: &NativeStore,
-    policy: &ExecutionPolicy,
-    inputs: &[Arc<TreeLease>],
-    budget: Option<StageBudget>,
-    mut progress: impl FnMut() -> Result<()>,
-    observer: ExecutionObserver<'_, impl FnMut(ExecutionPhase)>,
-    linker: &mut LiveLinker<'_>,
-) -> Result<CapturedExecution> {
-    ensure!(
-        spec.scratch.contains(&linker.control),
-        "linker control directory is not declared scratch"
-    );
-    execute_inner(
-        spec,
-        store,
-        policy,
-        inputs,
-        budget,
-        &mut progress,
-        observer,
-        ExecutionMode::Link(linker),
-    )
-}
-
-enum ExecutionMode<'a, 'b> {
-    Plain,
-    Link(&'a mut LiveLinker<'b>),
-}
-
-#[cfg(all(
-    feature = "normalized-discovery",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-fn run_normalized_process(
-    plan: &SandboxPlan,
-    stdin: Stdio,
-    invocation: &SandboxInvocation,
-    policy: &ExecutionPolicy,
-    session: &crate::discovery::runtime::ObservationSession,
-    check: &mut Checkpoint<'_>,
-) -> Result<ProcessResult> {
-    let ChildLaunch { command, files } =
-        ChildLaunch::new(plan, stdin, invocation, policy, check, true)?;
-    let status = crate::discovery::runtime::observe_command(command, session, check)?;
-    files.finish(status, check)
+    execute_inner(spec, store, policy, inputs, budget, &mut progress, observer)
 }
 
 #[cfg(all(
@@ -1798,6 +1364,36 @@ fn observe_with_early(
         }
         Ok(())
     })
+}
+
+impl PreparedBuild {
+    #[cfg(all(
+        feature = "normalized-discovery",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(super) fn live_manifest_namespace(
+        &self,
+    ) -> Result<crate::runtime_receipt::namespace::ManifestNamespace<'_>> {
+        use crate::runtime_receipt::namespace::ManifestNamespace;
+        let root = self
+            .views
+            .get(&BuildPath::new(b"/".to_vec())?)
+            .context("missing live namespace root")?;
+        let mounts = self
+            .views
+            .iter()
+            .filter(|(point, _)| point.as_bytes() != b"/")
+            .map(|(point, view)| (point.clone(), view.manifest()))
+            .collect();
+        let mut writable = self.writable.clone();
+        if self.incremental.is_some() {
+            writable.insert(BuildPath::new(
+                crate::RUST_INCREMENTAL_DIRECTORY.as_bytes().to_vec(),
+            )?);
+        }
+        Ok(ManifestNamespace::new(root.manifest(), mounts)?.with_runtime_mounts(writable))
+    }
 }
 
 #[cfg(all(
@@ -1839,93 +1435,20 @@ fn prepare_observation(
     target_env = "gnu",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared traced compiler and linker lifecycle"
-)]
-fn run_traced_process(
-    build: &PreparedBuild,
-    store: &NativeStore,
-    stdin: Stdio,
-    (policy, deadline): (&ExecutionPolicy, Instant),
-    session: &crate::discovery::runtime::ObservationSession,
-    linker: Option<&mut LiveLinker<'_>>,
-    early: Option<&mut EarlyCapture<'_, '_>>,
-    check: &mut Checkpoint<'_>,
-) -> Result<ProcessResult> {
-    if let Some(linker) = linker {
-        let mut relay = prepare_link_relay(build, linker)?;
-        let control = linker.control.clone();
-        session.created_node(
-            &BuildPath::new([control.as_bytes(), b"/requests"].concat())?,
-            libc::S_IFIFO,
-        )?;
-        let ChildLaunch { command, files } =
-            ChildLaunch::new(&build.plan, stdin, &build.invocation, policy, check, true)?;
-        let context = LinkExecution {
-            namespace: link_probe::LinkNamespace::new(&files.sandbox_status),
-            build,
-            store,
-            policy,
-            deadline,
-            late: std::cell::RefCell::new(late_inputs::LateInputs::default()),
-            diagnostic_limit: linker.metadata_limit,
-            observation: Some(session),
-        };
-        let mut resolve = |request: &LinkRequest, check: &mut Checkpoint<'_>| {
-            (linker.resolve)(request, &context, check)
-        };
-        let status = observe_with_early(command, &files.stderr, session, early, &mut || {
-            check()?;
-            drain_link_requests(&mut relay, check, &mut resolve, &mut |pending, result| {
-                let permit = session.path_permit()?;
-                pending.reply(result, &mut |index, name| {
-                    let suffix = format!("/invocation-{index}/{name}");
-                    session.created_node(
-                        &BuildPath::new([control.as_bytes(), suffix.as_bytes()].concat())?,
-                        libc::S_IFREG,
-                    )
-                })?;
-                drop(permit);
-                Ok(())
-            })
-        })?;
-        context.late.into_inner().finish(check)?;
-        files.finish(status, check)
-    } else {
-        let ChildLaunch { command, files } =
-            ChildLaunch::new(&build.plan, stdin, &build.invocation, policy, check, true)?;
-        let status = observe_with_early(command, &files.stderr, session, early, check)?;
-        files.finish(status, check)
-    }
-}
-
-#[cfg(all(
-    feature = "normalized-discovery",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 fn run_static_traced(
     build: &PreparedBuild,
-    store: &NativeStore,
     stdin: Stdio,
-    limits: (&ExecutionPolicy, Instant),
-    linker: Option<&mut LiveLinker<'_>>,
+    policy: &ExecutionPolicy,
     early: Option<&mut EarlyCapture<'_, '_>>,
     check: &mut Checkpoint<'_>,
 ) -> Result<ProcessResult> {
     let session = prepare_observation(build)?;
-    run_traced_process(build, store, stdin, limits, &session, linker, early, check)
+    let ChildLaunch { command, files } =
+        ChildLaunch::new(&build.plan, stdin, &build.invocation, policy, check, true)?;
+    let status = observe_with_early(command, &files.stderr, &session, early, check)?;
+    files.finish(status, check)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one execution lifecycle owns preparation, process, capture, and timing"
-)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one execution lifecycle owns preparation, process, capture, and timing"
-)]
 fn execute_inner(
     spec: &ExecutionSpec,
     store: &NativeStore,
@@ -1934,7 +1457,6 @@ fn execute_inner(
     budget: Option<StageBudget>,
     progress: &mut dyn FnMut() -> Result<()>,
     observer: ExecutionObserver<'_, impl FnMut(ExecutionPhase)>,
-    mode: ExecutionMode<'_, '_>,
 ) -> Result<CapturedExecution> {
     let ExecutionObserver { mut phase, early } = observer;
     let started = Instant::now();
@@ -1983,66 +1505,26 @@ fn execute_inner(
     let running = Instant::now();
     phase(ExecutionPhase::Process);
     let stdin = std::mem::replace(&mut build.stdin, Stdio::null());
-    let process_result = match mode {
-        #[cfg(all(
-            feature = "normalized-discovery",
-            target_env = "gnu",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
-        ExecutionMode::Link(linker) => run_static_traced(
-            &build,
-            store,
-            stdin,
-            (policy, deadline),
-            Some(linker),
-            early.as_mut(),
-            &mut check,
-        )?,
-        #[cfg(all(
-            feature = "normalized-discovery",
-            target_env = "gnu",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
-        ExecutionMode::Plain => run_static_traced(
-            &build,
-            store,
-            stdin,
-            (policy, deadline),
-            None,
-            early.as_mut(),
-            &mut check,
-        )?,
-        #[cfg(not(all(
-            feature = "normalized-discovery",
-            target_env = "gnu",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        )))]
-        ExecutionMode::Link(linker) => run_live_child(
-            &build,
-            store,
-            stdin,
-            &build.invocation,
-            policy,
-            deadline,
-            &mut check,
-            linker,
-            early.as_mut(),
-        )?,
-        #[cfg(not(all(
-            feature = "normalized-discovery",
-            target_env = "gnu",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        )))]
-        ExecutionMode::Plain => run_child(
-            &build.plan,
-            stdin,
-            &build.invocation,
-            policy,
-            deadline,
-            &mut check,
-            early.as_mut(),
-        )?,
-    };
+    #[cfg(all(
+        feature = "normalized-discovery",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    let process_result = run_static_traced(&build, stdin, policy, early.as_mut(), &mut check)?;
+    #[cfg(not(all(
+        feature = "normalized-discovery",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    let process_result = run_child(
+        &build.plan,
+        stdin,
+        &build.invocation,
+        policy,
+        deadline,
+        &mut check,
+        early.as_mut(),
+    )?;
     let process = running.elapsed();
     phase(ExecutionPhase::Capture);
     check()?;
@@ -2054,16 +1536,10 @@ fn execute_inner(
         remaining: policy.max_result_bytes,
         scratch: policy.scratch.clone(),
     };
-    let (late_outputs, locations) = std::mem::take(build.late_outputs.get_mut());
-    let completed_spec = if late_outputs.is_empty() {
-        std::borrow::Cow::Borrowed(spec)
-    } else {
-        std::borrow::Cow::Owned(spec.with_link_outputs(&late_outputs)?)
-    };
     let mut result = capture_process_result(
         process_result,
-        &completed_spec,
-        (&build.outputs, &locations),
+        spec,
+        &build.outputs,
         capture,
         early,
         &mut check,
@@ -2100,10 +1576,7 @@ fn record_timings(
 fn capture_process_result(
     process: ProcessResult,
     spec: &ExecutionSpec,
-    locations: (
-        &BTreeMap<String, OutputLocation>,
-        &BTreeMap<String, OutputLocation>,
-    ),
+    locations: &BTreeMap<String, OutputLocation>,
     mut capture: Capture,
     early: Option<EarlyCapture<'_, '_>>,
     check: &mut Checkpoint<'_>,
@@ -2352,10 +1825,7 @@ impl Capture {
 
     fn remaining_outputs(
         &mut self,
-        (locations, late_locations): (
-            &BTreeMap<String, OutputLocation>,
-            &BTreeMap<String, OutputLocation>,
-        ),
+        locations: &BTreeMap<String, OutputLocation>,
         spec: &ExecutionSpec,
         mut outputs: BTreeMap<String, Artifact>,
         check: &mut Checkpoint<'_>,
@@ -2378,7 +1848,6 @@ impl Capture {
             }
             let location = locations
                 .get(name)
-                .or_else(|| late_locations.get(name))
                 .context("declared output location missing")?;
             let file = location
                 .open(output.kind, output.required)

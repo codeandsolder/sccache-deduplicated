@@ -362,10 +362,8 @@ impl ManifestCatalog {
 }
 
 mod backfill;
-mod dependency;
 
 struct PendingAction {
-    dependency: Option<dependency::DependencyState>,
     recompute: Option<RecomputeConstraint>,
     request: ActionRequest,
     permit: OwnerCompilePermit,
@@ -379,27 +377,12 @@ struct PendingAction {
 }
 
 impl PendingAction {
-    async fn publish(self, publisher: Publisher, timeout: Duration) -> Result<Ready> {
+    async fn publish(self, publisher: Publisher) -> Result<Ready> {
         let Publisher::Worker { peer, .. } = publisher else {
             bail!("action publication requires an assigned worker");
         };
         let manifest = self.result.context("missing result declaration")?;
-        let lease = if let Some(dependency) = self.dependency {
-            let fingerprint = self.request.resolved_dependencies()?.action_fingerprint()?;
-            self.permit
-                .publish_discovery(
-                    peer,
-                    dependency
-                        .discovery
-                        .context("missing dependency discovery")?,
-                    fingerprint,
-                    manifest,
-                    timeout,
-                )
-                .await?
-        } else {
-            self.permit.publish(peer, manifest).await?
-        };
+        let lease = self.permit.publish(peer, manifest).await?;
         Ok(Ready::Result(Arc::new(lease)))
     }
 }
@@ -446,8 +429,6 @@ fn validate_archive_selections(
 type ClaimedOffer = Arc<tokio::sync::Mutex<Option<RemoteInputOffer>>>;
 
 enum InputSelection {
-    InitialStagingComplete,
-    Dependency(Box<crate::wire::DependencyDemand>),
     Complete,
     Waiting,
     Claimed {
@@ -627,7 +608,7 @@ impl Session {
         // Only delegated worker actions have a negotiated result preview.
         self.allocation.as_ref()?;
         match &self.phase {
-            Phase::Pending(action) if action.dependency.is_none() => action.result.as_ref(),
+            Phase::Pending(action) => action.result.as_ref(),
             Phase::Publishing(manifest) => manifest.as_ref(),
             _ => None,
         }
@@ -1791,12 +1772,6 @@ impl NativeSessions {
                 action
                     .request
                     .validate_output_contract(verified.manifest())?;
-                if let Some(dependency) = &action.dependency {
-                    ensure!(
-                        dependency.discovery.is_some() && action.inputs_staged,
-                        "dependency continuation has not completed"
-                    );
-                }
                 action.early.validate_result(verified.manifest())?;
                 action.result = Some(verified);
                 action.early.changed();
@@ -2456,9 +2431,7 @@ impl NativeSessions {
             match start {
                 CommitStart::Ready(reply) => Ok(reply),
                 CommitStart::Pending { session, pending } => {
-                    let result = pending
-                        .publish(publisher, sessions.limits.idle_timeout)
-                        .await;
+                    let result = pending.publish(publisher).await;
                     tokio::task::spawn_blocking(move || sessions.finish_commit(&session, result))
                         .await?
                 }
@@ -2836,16 +2809,6 @@ impl NativeSessions {
         };
         let action = &**pending;
         if action.inputs_staged {
-            if let Some(dependency) = &action.dependency {
-                if !request.initial_staging_seen {
-                    return Ok(InputSelection::InitialStagingComplete);
-                }
-                return Ok(dependency
-                    .pending_demand()
-                    .map_or(InputSelection::Waiting, |demand| {
-                        InputSelection::Dependency(Box::new(demand.clone()))
-                    }));
-            }
             return Ok(InputSelection::Complete);
         }
         if action.demands.is_some() {
@@ -2873,11 +2836,7 @@ impl NativeSessions {
             #[cfg(test)]
             self.backfills.record_selection(start.elapsed());
             match selected {
-                InputSelection::InitialStagingComplete => {
-                    return Ok(InputPoll::InitialStagingComplete);
-                }
                 InputSelection::Complete => return Ok(InputPoll::Complete),
-                InputSelection::Dependency(demand) => return Ok(InputPoll::Dependency(demand)),
                 InputSelection::Waiting => return Ok(InputPoll::Waiting),
                 InputSelection::Claimed {
                     demand,

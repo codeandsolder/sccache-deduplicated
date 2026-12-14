@@ -293,7 +293,6 @@ fn telemetry(phase: u64) -> NativeTelemetry {
         sampled_at: now(),
         result_catalog: Some(ResultCatalogStats {
             entries: 17,
-            discovery_entries: 5,
             metadata_bytes: 12288,
             allocated_bytes: 16384,
             metadata_limit: 32 << 20,

@@ -12,8 +12,6 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use tokio_util::sync::CancellationToken;
 
-mod dependency;
-
 use super::{LeaseCheck, NativeCacheClient, PackageDiscoverRequest, PackagePinRequest, ingress};
 use crate::build_runtime::{
     ArchiveLength, BlobRef, CapturedExecution, ContentId, ExecutionPhase, ExecutionPolicy,
@@ -775,30 +773,6 @@ impl NativeCacheClient {
         .await
     }
 
-    async fn prepare_dependency_discovery(
-        &self,
-        ticket: Ticket,
-        discovery: Option<&crate::build_runtime::wire::DependencyDiscovery>,
-        deadline: Instant,
-        check: &LeaseCheck<'_>,
-    ) -> Result<()> {
-        let Some(discovery) = discovery else {
-            return Ok(());
-        };
-        let discovery = discovery.clone();
-        let receipt = tokio::task::spawn_blocking(move || discovery.manifest()).await??;
-        super::retry_publication(deadline, || async {
-            check()?;
-            self.control_with_timeout_async::<_, ()>(
-                "dependency_begin",
-                &(ticket, &receipt),
-                self.timeout,
-            )
-            .await
-        })
-        .await
-    }
-
     #[expect(
         clippy::too_many_lines,
         reason = "one worker publication transaction owns validation, leases, receipt and completion"
@@ -813,11 +787,7 @@ impl NativeCacheClient {
     ) -> Result<CapturedExecution> {
         let check = &|| lease.check();
         let ExecutionContext { ticket, .. } = context;
-        let MeasuredExecution {
-            captured,
-            duration,
-            link,
-        } = measured;
+        let MeasuredExecution { captured, duration } = measured;
         check()?;
         let Some(manifest) = captured.cacheable_result().cloned() else {
             self.lifecycle_until(super::ActionLifecycle::Fail(ticket), self.timeout)
@@ -836,24 +806,9 @@ impl NativeCacheClient {
                 // Compilation has finished. Publication needs the result descriptors,
                 // not leases over the compiler's input closure.
                 prepared.inputs.clear();
-                // A continuation can change both the root and the named
-                // result contract. Validate against the exact declaration
-                // used to publish the final action, not the discovery key.
-                link.as_ref()
-                    .map_or(&prepared.request, |(resolved, _)| resolved)
-                    .validate_result(&manifest)?;
+                prepared.request.validate_result(&manifest)?;
                 let mut captured = captured;
-                self.prepare_dependency_discovery(
-                    ticket,
-                    link.as_ref().map(|(_, discovery)| discovery),
-                    deadline,
-                    check,
-                )
-                .await?;
-                let fingerprint = link
-                    .as_ref()
-                    .map_or(&prepared.request, |(request, _)| request)
-                    .action_fingerprint()?;
+                let fingerprint = prepared.request.action_fingerprint()?;
                 let retained = prepared
                     .grace
                     .publish(
@@ -1070,10 +1025,6 @@ fn service_nanoseconds(duration: Duration) -> Option<u64> {
 }
 
 struct MeasuredExecution {
-    link: Option<(
-        ActionRequest,
-        crate::build_runtime::wire::DependencyDiscovery,
-    )>,
     captured: CapturedExecution,
     duration: Duration,
 }
@@ -1083,9 +1034,8 @@ fn compile(
     inputs: &[Arc<TreeLease>],
     check: &LeaseCheck<'_>,
     observer: crate::build_runtime::ExecutionObserver<'_, impl FnMut(WorkerExecutionEvent)>,
-    continuation: (&WorkerLease, WorkerDelivery<'_>),
+    delivery: WorkerDelivery<'_>,
 ) -> Result<MeasuredExecution> {
-    let (_, delivery) = continuation;
     let _permit = delivery.execution_queue.acquire(check)?;
     let started = Instant::now();
     let crate::build_runtime::ExecutionObserver { mut phase, early } = observer;
@@ -1094,41 +1044,24 @@ fn compile(
         phase: |event| phase(WorkerExecutionEvent::Sandbox(event)),
         early,
     };
-    let (captured, link) = if context.spec.discovers_dependencies() {
-        let (captured, discovery) =
-            dependency::DependencyExecution::new(context, continuation, inputs, check, started)?
-                .execute(observer)?;
-        (captured, Some(discovery))
-    } else {
-        // Only actual captured output bytes enter managed CAS admission.
-        let budget = Some(context.store.reserve_staging(0)?);
-        (
-            execute(
-                context.spec,
-                context.store,
-                context.policy,
-                inputs,
-                budget,
-                check,
-                observer,
-            )?,
-            None,
-        )
-    };
+    let budget = Some(context.store.reserve_staging(0)?);
+    let captured = execute(
+        context.spec,
+        context.store,
+        context.policy,
+        inputs,
+        budget,
+        check,
+        observer,
+    )?;
     let duration = started.elapsed();
     if captured.successful_result().is_some() {
         delivery.transport.observe_execution(duration);
-        if link.is_none()
-            && let Err(error) = context.store.defer_successful_input_demand(inputs)
-        {
+        if let Err(error) = context.store.defer_successful_input_demand(inputs) {
             log::warn!("could not observe successful CAS execution demand: {error:#}");
         }
     }
-    Ok(MeasuredExecution {
-        link,
-        captured,
-        duration,
-    })
+    Ok(MeasuredExecution { captured, duration })
 }
 
 // The lease owns cancellation and renewal across queue handoffs. Errors
@@ -1330,7 +1263,7 @@ impl PreparedWorker {
                 phase: on_phase,
                 early,
             },
-            (&self.lease, delivery),
+            delivery,
         );
         // Terminal capture supersedes an unfinished early publication.
         drop(publications);
