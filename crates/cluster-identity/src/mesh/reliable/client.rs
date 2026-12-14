@@ -632,6 +632,12 @@ impl Mesh {
                 ReceiverReplacedBeforeDispatch.into()
             });
         }
+        // Heartbeats update RTT concurrently. Capture each ranking key
+        // once; reevaluating it during a comparison violates total order.
+        links.sort_by_cached_key(|link| {
+            let info = link.info();
+            (info.round_trip.unwrap_or(Duration::MAX), info.connection)
+        });
         Ok(links)
     }
 
@@ -650,13 +656,7 @@ impl Mesh {
                 self.authorized(peer.0, peer.1),
                 "reliable RPC peer authorization revoked"
             );
-            let mut links = self.receiver_links(receiver, pending.is_empty(), dispatched)?;
-            // Heartbeats update RTT concurrently. Capture each ranking key
-            // once; reevaluating it during a comparison violates total order.
-            links.sort_by_cached_key(|link| {
-                let info = link.info();
-                (info.round_trip.unwrap_or(Duration::MAX), info.connection)
-            });
+            let links = self.receiver_links(receiver, pending.is_empty(), dispatched)?;
             attempted.retain(|connection| {
                 links
                     .iter()
