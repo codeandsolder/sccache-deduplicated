@@ -1346,6 +1346,7 @@ rustflags = ["--cfg", "predicate"]
                 "--cfg env".into(),
             )]),
             environment: BTreeMap::from([("RUSTFLAGS".into(), "--cfg child".into())]),
+            ..Settings::default()
         };
         let platform = Platform::parse("test".into(), "unix")?;
         assert_eq!(
