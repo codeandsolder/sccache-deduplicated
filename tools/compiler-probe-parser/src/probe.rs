@@ -329,19 +329,29 @@ pub fn analyze_invocation(
     } else {
         None
     };
-    let header_report = if decision.is_none() && known_options && mode == Mode::Compile {
-        profile
-            .header_index
-            .as_ref()
-            .map(|config| crate::header_index::scan_headers(source, language, profile, config))
+    let header_report = if decision.is_none()
+        && known_options
+        && matches!(
+            mode,
+            Mode::Compile | Mode::Preprocess | Mode::Link | Mode::Run
+        ) {
+        profile.header_index.as_ref().map(|config| {
+            crate::header_index::scan_headers(source, language, profile, config, mode)
+        })
     } else {
         None
     };
     if let Some(answer) = header_report.as_ref().and_then(|report| report.decision) {
-        decision = Some(ProbeDecision {
-            kind: "header_semantics",
-            answer,
-        });
+        if !matches!(mode, Mode::Link | Mode::Run) || !answer {
+            decision = Some(ProbeDecision {
+                kind: if mode == Mode::Preprocess {
+                    "preprocessor_output"
+                } else {
+                    "header_semantics"
+                },
+                answer,
+            });
+        }
     }
     InvocationAnalysis {
         analysis,

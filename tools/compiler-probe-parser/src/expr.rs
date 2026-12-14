@@ -89,6 +89,14 @@ impl Value {
         }
     }
 
+    pub(crate) fn promoted(self, int: TypeLayout) -> Option<Self> {
+        Some(self.promote(int.int_type()?))
+    }
+
+    pub(crate) fn matches_layout(self, layout: TypeLayout) -> bool {
+        layout.int_type() == Some(self.ty)
+    }
+
     fn promote(self, int: IntType) -> Self {
         if self.ty.rank >= int.rank {
             self

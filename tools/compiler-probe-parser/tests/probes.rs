@@ -561,3 +561,132 @@ fn header_index_resolves_active_macros_declarations_and_nested_members() {
     profile.header_index.as_mut().unwrap().complete_predefines = false;
     assert!(run(source, &profile).decision.is_none());
 }
+
+#[test]
+fn headers_handle_splicing_comments_and_gnu_variadic_macros() {
+    use compiler_probe_parser::options::OptionCatalog;
+    use compiler_probe_parser::{analyze_invocation, header_index::HeaderConfig};
+    let mut profile = Profile::lp64();
+    profile.header_index = Some(HeaderConfig {
+        complete_predefines: true,
+        ..HeaderConfig::default()
+    });
+    let catalog = OptionCatalog::default();
+    let source = "#define X 3 /* a comment\ncontinued */\n#define ITEM(n,v) item_ ## n = v,\n#define LIST(F, ctx...) F(first, X, ##ctx) F(second, 4, ##ctx)\nenum E { LIST(ITEM) };\n";
+    let out = analyze_invocation(
+        source,
+        Language::C,
+        Mode::Preprocess,
+        &profile,
+        &[],
+        Some(&catalog),
+    );
+    assert_eq!(
+        out.decision.as_ref().map(|d| d.answer),
+        Some(true),
+        "{:?}",
+        out.header_report
+    );
+    let output = out.header_report.unwrap().preprocessed.unwrap();
+    let compact: String = output.chars().filter(|c| !c.is_whitespace()).collect();
+    assert_eq!(compact, "enumE{item_first=3,item_second=4,};");
+    let bad = analyze_invocation(
+        "#define bad(void *) 1\n",
+        Language::C,
+        Mode::Preprocess,
+        &profile,
+        &[],
+        Some(&catalog),
+    );
+    assert_eq!(bad.decision.unwrap().answer, false);
+}
+
+#[test]
+fn generic_selection_uses_function_prototype_structure() {
+    use compiler_probe_parser::options::OptionCatalog;
+    use compiler_probe_parser::{analyze_invocation, header_index::HeaderConfig};
+    let mut profile = Profile::lp64();
+    let root =
+        std::env::temp_dir().join(format!("compiler-probe-signatures-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let result = (|| {
+        std::fs::write(root.join("api.h"), "typedef unsigned long size_t;\ntypedef int (*compare_t)(const void *, const void *, void *);\nextern void sort(void *, size_t, size_t, compare_t, void *);\n").unwrap();
+        profile.include_dirs.push(root.clone());
+        profile.header_index = Some(HeaderConfig {
+            complete_predefines: true,
+            ..HeaderConfig::default()
+        });
+        let catalog = OptionCatalog::default();
+        for (parameters, expected) in [
+            (
+                "void *, size_t, size_t, int (*)(const void *, const void *, void *), void *",
+                true,
+            ),
+            (
+                "void *, size_t, size_t, void *, int (*)(void *, const void *, const void *)",
+                false,
+            ),
+        ] {
+            let source = format!(
+                "#include <api.h>\n_Static_assert(_Generic((sort), void (*)({parameters}): 1, default: 0), \"prototype\");"
+            );
+            let result = analyze_invocation(
+                &source,
+                Language::C,
+                Mode::Compile,
+                &profile,
+                &[],
+                Some(&catalog),
+            );
+            assert_eq!(
+                result.decision.as_ref().map(|d| d.answer),
+                Some(expected),
+                "{:?}",
+                result.header_report
+            );
+        }
+    })();
+    std::fs::remove_dir_all(root).unwrap();
+    result
+}
+
+#[test]
+fn runtime_probe_formats_constant_integer_results_and_exit_status() {
+    use compiler_probe_parser::options::OptionCatalog;
+    use compiler_probe_parser::{analyze_invocation, header_index::HeaderConfig};
+    let mut profile = Profile::lp64();
+    let root = std::env::temp_dir().join(format!("compiler-probe-runtime-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("stdio.h"),
+        "extern int printf(const char *, ...);\n",
+    )
+    .unwrap();
+    profile.include_dirs.push(root.clone());
+    profile.header_index = Some(HeaderConfig {
+        complete_predefines: true,
+        ..HeaderConfig::default()
+    });
+    let catalog = OptionCatalog::default();
+    let result = analyze_invocation(
+        "#include <stdio.h>\nint main(void) { printf(\"%ld %x %%\\n\", (long)sizeof(void *), 255U); return 257; }",
+        Language::C,
+        Mode::Run,
+        &profile,
+        &[],
+        Some(&catalog),
+    );
+    let runtime = result.header_report.unwrap().runtime.unwrap();
+    assert_eq!(runtime.stdout, "8 ff %\n");
+    assert_eq!(runtime.exit_code, 1);
+    let result = analyze_invocation(
+        "#include <stdio.h>\nint main(void) { printf(\"%ld\", 1); return 0; }",
+        Language::C,
+        Mode::Run,
+        &profile,
+        &[],
+        Some(&catalog),
+    );
+    assert!(result.header_report.unwrap().runtime.is_none());
+    std::fs::remove_dir_all(root).unwrap();
+}

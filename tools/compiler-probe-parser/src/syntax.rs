@@ -194,12 +194,15 @@ pub(crate) struct FunctionMacro {
 
 pub(crate) fn function_macro(rest: &str) -> Option<FunctionMacro> {
     let (params, body) = rest.strip_prefix('(')?.split_once(')')?;
-    let mut params: Vec<_> = params
-        .split(',')
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .map(str::to_owned)
-        .collect();
+    let mut params: Vec<_> = if params.trim().is_empty() {
+        Vec::new()
+    } else {
+        params
+            .split(',')
+            .map(str::trim)
+            .map(str::to_owned)
+            .collect()
+    };
     let variadic = params
         .last()
         .is_some_and(|p| p == "..." || p.ends_with("..."));
@@ -211,9 +214,12 @@ pub(crate) fn function_macro(rest: &str) -> Option<FunctionMacro> {
             last.trim_end_matches("...").trim().into()
         };
     }
-    if params
-        .iter()
-        .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    if params.iter().any(|p| {
+        !p.bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            || !p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    }) || params.iter().collect::<BTreeSet<_>>().len() != params.len()
     {
         return None;
     }
@@ -306,7 +312,7 @@ fn substitute(
     depth: u8,
 ) -> Option<String> {
     // __VA_OPT__ and GNU comma deletion require a separate variadic rule.
-    if function.body.contains("__VA_OPT__") || function.body.contains(", ##") {
+    if function.body.contains("__VA_OPT__") {
         return None;
     }
     let mut args = args;
@@ -317,6 +323,7 @@ fn substitute(
     if args.len() < fixed || (!function.variadic && args.len() != fixed) {
         return None;
     }
+    let omitted_variadic = function.variadic && args.len() == fixed;
     let mut raw = args[..fixed]
         .iter()
         .map(|s| s.to_string())
@@ -337,6 +344,22 @@ fn substitute(
     let mut previous_end = 0;
     while i < significant.len() {
         let t = significant[i];
+        if function.variadic
+            && t.value == ","
+            && significant.get(i + 1).is_some_and(|t| t.value == "#")
+            && significant.get(i + 2).is_some_and(|t| t.value == "#")
+            && significant
+                .get(i + 3)
+                .is_some_and(|t| Some(t.value) == function.params.last().map(String::as_str))
+        {
+            if !omitted_variadic {
+                out.push_str(", ");
+                out.push_str(expanded.last()?);
+            }
+            previous_end = significant[i + 3].start + significant[i + 3].value.len();
+            i += 4;
+            continue;
+        }
         if t.value == "#" && significant.get(i + 1).is_some_and(|t| t.value == "#") {
             paste = true;
             i += 2;
@@ -722,6 +745,7 @@ pub(crate) fn canonical_gnu_tokens(source: &str) -> String {
                 "__volatile__" | "__volatile" => "volatile",
                 "__restrict__" | "__restrict" => "restrict",
                 "__inline__" | "__inline" => "inline",
+                "__extension__" => " ",
                 _ => t.value,
             }
         })
@@ -766,4 +790,12 @@ pub(crate) fn expand_preprocessor(
         out.push_str(if value { " 1 " } else { " 0 " });
     }
     Some(out)
+}
+
+/// Translation phases 2 and 3, in that order. A block comment is a single
+/// whitespace token, including when it crosses a directive's physical line.
+/// Splicing must precede tokenization (even inside comments and literals).
+pub(crate) fn preprocessing_text(source: &str) -> String {
+    let spliced = source.replace("\\\r\n", "").replace("\\\n", "");
+    strip_comments(&spliced)
 }

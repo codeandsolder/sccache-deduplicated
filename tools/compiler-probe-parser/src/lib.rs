@@ -1,8 +1,10 @@
+mod c_type;
 mod expr;
 pub mod header_index;
 mod model;
 pub mod options;
 mod probe;
+mod runtime;
 pub use probe::{InvocationAnalysis, ProbeDecision, analyze_invocation};
 mod syntax;
 

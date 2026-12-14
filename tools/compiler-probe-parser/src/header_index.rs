@@ -1,6 +1,7 @@
 //! Header-aware C capability analysis. The preprocessing environment is
 //! explicitly supplied by the caller; an unresolved directive never certifies
 //! a complete header inventory.
+use crate::c_type::CType;
 use crate::{
     Language, Macro, Profile, State, TypeLayout,
     expr::{Evaluator, Value},
@@ -30,6 +31,12 @@ pub struct HeaderReport {
     pub types: usize,
     pub aggregates: usize,
     pub decision: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preprocessed: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<crate::runtime::RuntimeOutput>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub preprocessing_errors: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -46,6 +53,8 @@ struct Index {
     typedefs: BTreeMap<String, String>,
     aggregates: BTreeMap<String, Aggregate>,
     variables: BTreeMap<String, String>,
+    signatures: BTreeMap<String, CType>,
+    type_aliases: BTreeMap<String, CType>,
 }
 
 struct Scan<'a> {
@@ -56,6 +65,7 @@ struct Scan<'a> {
     stack: Vec<PathBuf>,
     once: BTreeSet<PathBuf>,
     index: Index,
+    emit: Option<String>,
 }
 
 fn identifier_prefix(s: &str) -> &str {
@@ -183,6 +193,7 @@ impl<'a> Scan<'a> {
             stack: Vec::new(),
             once: BTreeSet::new(),
             index: Index::default(),
+            emit: None,
         }
     }
 
@@ -295,7 +306,13 @@ impl<'a> Scan<'a> {
         let value = if uncertain {
             Macro::Unknown
         } else if rest.starts_with('(') {
-            Macro::Function(syntax::function_macro(rest))
+            let function = syntax::function_macro(rest);
+            if function.is_none() {
+                self.report
+                    .preprocessing_errors
+                    .push(format!("invalid macro parameter list: {name}"));
+            }
+            Macro::Function(function)
         } else {
             Macro::Object(rest.trim().into())
         };
@@ -349,15 +366,24 @@ impl<'a> Scan<'a> {
     }
 
     fn preprocess(&mut self, source: &str, current: Option<&Path>) -> String {
+        let source = syntax::preprocessing_text(source);
+        let source = source.as_str();
         let mut out = String::new();
         let mut activity = Some(true);
         let mut frames = Vec::new();
         let mut cursor = 0;
         for d in syntax::directives(source) {
             if activity == Some(true) {
-                out.push_str(&syntax::expand_code(&source[cursor..d.start], &self.state));
+                let expanded = syntax::expand_code(&source[cursor..d.start], &self.state);
+                out.push_str(&expanded);
+                if let Some(emit) = &mut self.emit {
+                    emit.push_str(&expanded);
+                }
             }
             out.push('\n');
+            if let Some(emit) = &mut self.emit {
+                emit.push('\n');
+            }
             cursor = d.end;
             let arg = directive_arg(source, &d);
             match d.name.as_str() {
@@ -424,7 +450,8 @@ impl<'a> Scan<'a> {
                     self.include(&arg, d.name == "include_next", current)
                 }
                 "include" | "include_next" => self.problem(format!("conditional include: {arg}")),
-                "error" => self.problem(format!("preprocessor error: {arg}")),
+                "error" if activity == Some(true) => self.report.preprocessing_errors.push(arg),
+                "error" => self.problem(format!("conditional preprocessor error: {arg}")),
                 "pragma" if activity == Some(true) && arg == "once" => {
                     if let Some(path) = current.and_then(|p| p.canonicalize().ok()) {
                         self.once.insert(path);
@@ -438,7 +465,11 @@ impl<'a> Scan<'a> {
             }
         }
         if activity == Some(true) {
-            out.push_str(&syntax::expand_code(&source[cursor..], &self.state));
+            let expanded = syntax::expand_code(&source[cursor..], &self.state);
+            out.push_str(&expanded);
+            if let Some(emit) = &mut self.emit {
+                emit.push_str(&expanded);
+            }
         }
         if !frames.is_empty() {
             self.problem("unterminated conditional");
@@ -658,13 +689,22 @@ impl<'a> Scan<'a> {
                         continue;
                     };
                     let (ty, layout) = self.declarator_type(decl, &base, source);
+                    let signature =
+                        CType::from_base(node.child_by_field_name("type").unwrap(), node, source)
+                            .and_then(|ty| ty.declarator(decl, source));
                     if node.kind() == "type_definition" {
+                        if let Some(signature) = signature {
+                            self.index.type_aliases.insert(name.clone(), signature);
+                        }
                         self.index.typedefs.insert(name.clone(), ty);
                         if let Some(layout) = layout {
                             self.state.types.insert(name, layout);
                         }
                     } else {
                         self.index.names.insert(name.clone());
+                        if let Some(signature) = signature {
+                            self.index.signatures.insert(name.clone(), signature);
+                        }
                         self.index.variables.insert(name, ty);
                     }
                 }
@@ -730,13 +770,48 @@ pub(crate) fn scan_headers(
     language: Language,
     profile: &Profile,
     config: &HeaderConfig,
+    mode: crate::Mode,
 ) -> HeaderReport {
     let mut scan = Scan::new(profile, config, language);
+    if mode == crate::Mode::Preprocess {
+        scan.emit = Some(String::new());
+    }
     let active = scan.preprocess(source, None);
     scan.report.declarations = scan.index.names.len();
     scan.report.types = scan.index.typedefs.len();
     scan.report.aggregates = scan.index.aggregates.len();
-    scan.report.decision = scan.query(&active);
+    if matches!(mode, crate::Mode::Link | crate::Mode::Run)
+        && scan.inventory_complete()
+        && scan.report.preprocessing_errors.is_empty()
+    {
+        // Runtime prediction is independent of link/artifact availability.
+        // printf must actually have a declaration in the included headers.
+        if let Some(tree) = parser(language).parse(&active, None)
+            && !tree.root_node().has_error()
+            && let Some(runtime) = crate::runtime::evaluate_main(
+                tree.root_node(),
+                &active,
+                profile,
+                &scan.state,
+                language,
+            )
+            && (runtime.stdout.is_empty() || scan.index.names.contains("printf"))
+        {
+            scan.report.runtime = Some(runtime);
+        }
+    }
+    scan.report.decision = if !scan.report.preprocessing_errors.is_empty() {
+        Some(false)
+    } else if mode == crate::Mode::Preprocess {
+        if scan.report.unresolved.is_empty() {
+            scan.report.preprocessed = scan.emit.take();
+            Some(true)
+        } else {
+            None
+        }
+    } else {
+        scan.query(&active)
+    };
     scan.report
 }
 #[derive(Clone, Debug)]
@@ -1005,6 +1080,10 @@ impl Scan<'_> {
             "assignment_expression" => {
                 let lhs = node.child_by_field_name("left")?;
                 let rhs = node.child_by_field_name("right")?;
+                let rhs_valid = self.check_expr(rhs, source, locals, false);
+                if rhs_valid == Some(false) {
+                    return Some(false);
+                }
                 if lhs.kind() == "subscript_expression" && rhs.kind() == "number_literal" {
                     and(
                         self.check_expr(lhs, source, locals, false),
@@ -1162,6 +1241,88 @@ impl Scan<'_> {
         result
     }
 
+    fn generic_value(&self, node: Node<'_>, source: &str) -> Option<Value> {
+        if node.kind() != "generic_expression" {
+            return None;
+        }
+        let nodes = children(node).collect::<Vec<_>>();
+        let mut control = *nodes.first()?;
+        while control.kind() == "parenthesized_expression" {
+            control = control.named_child(0)?;
+        }
+        let ty = match control.kind() {
+            "identifier" => self.index.signatures.get(text(control, source))?.clone(),
+            "cast_expression" => CType::descriptor(control.child_by_field_name("type")?, source)?,
+            _ => return None,
+        }
+        .resolve(&self.index.type_aliases, 0)?
+        .decay();
+        let mut matched = None;
+        let mut default = None;
+        let mut types = Vec::new();
+        let mut associations = nodes[1..].chunks_exact(2);
+        for pair in &mut associations {
+            let association = pair[0];
+            let expression = pair[1];
+            if text(association, source).trim() == "default" {
+                if default.replace(expression).is_some() {
+                    return None;
+                }
+                continue;
+            }
+            let candidate =
+                CType::descriptor(association, source)?.resolve(&self.index.type_aliases, 0)?;
+            if types.contains(&candidate) {
+                return None;
+            }
+            if candidate == ty {
+                matched = Some(expression);
+            }
+            types.push(candidate);
+        }
+        if !associations.remainder().is_empty() {
+            return None;
+        }
+        let value = matched.or(default)?;
+        Evaluator {
+            profile: self.profile,
+            state: &self.state,
+            language: self.language,
+        }
+        .eval(value, source, false)
+    }
+
+    fn static_assert(&self, node: Node<'_>, source: &str) -> Option<bool> {
+        // The C grammar represents _Static_assert as a function-style AST.
+        let condition = if node.kind() == "static_assert_declaration" {
+            node.child_by_field_name("condition")?
+        } else if node.kind() == "expression_statement" {
+            let call = node.named_child(0)?;
+            if call.kind() != "call_expression"
+                || !matches!(
+                    text(call.child_by_field_name("function")?, source),
+                    "_Static_assert" | "static_assert"
+                )
+            {
+                return None;
+            }
+            call.child_by_field_name("arguments")?.named_child(0)?
+        } else {
+            return None;
+        };
+        let value = if condition.kind() == "generic_expression" {
+            self.generic_value(condition, source)
+        } else {
+            Evaluator {
+                profile: self.profile,
+                state: &self.state,
+                language: self.language,
+            }
+            .eval(condition, source, false)
+        }?;
+        Some(value.truth())
+    }
+
     fn query(&self, source: &str) -> Option<bool> {
         if self.language != Language::C || !self.inventory_complete() {
             return None;
@@ -1177,7 +1338,7 @@ impl Scan<'_> {
             let value = if node.kind() == "function_definition" {
                 self.check_function(node, source)
             } else {
-                None
+                self.static_assert(node, source)
             };
             result = and(result, value);
         }
