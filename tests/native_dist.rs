@@ -5997,6 +5997,31 @@ rustc-cfg = ['custom="value"']
     Ok(())
 }
 
+fn run_native_plan_executable_tests(
+    run: impl Fn(&[&str]) -> Result<std::process::Output>,
+    workspace: &Path,
+) -> Result<()> {
+    let arguments = [
+        "test",
+        "--locked",
+        "--offline",
+        "--test",
+        "executable",
+        "--no-doc",
+    ];
+    run(&arguments)?;
+    // A cached test must not embed the former publication coordinate.
+    // Remove that binary so an incorrect warm hit cannot accidentally pass.
+    fs::remove_file(workspace.join("target/debug/native-plan-fixture"))?;
+    run(&[arguments.as_slice(), &["--target-dir", "alternate-target"]].concat())?;
+    assert!(
+        workspace
+            .join("alternate-target/debug/native-plan-fixture")
+            .is_file()
+    );
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires real FUSE and an isolated distributed test fleet"]
 fn native_frontend_build_scripts_proc_macros_and_content_invalidation() -> Result<()> {
@@ -6027,14 +6052,7 @@ fn native_frontend_build_scripts_proc_macros_and_content_invalidation() -> Resul
     run(&["build", "--locked", "--offline"])?;
     verify(b"native-plan-ok\n")?;
     run(&["check", "--locked", "--offline", "--all-targets"])?;
-    run(&[
-        "test",
-        "--locked",
-        "--offline",
-        "--test",
-        "executable",
-        "--no-doc",
-    ])?;
+    run_native_plan_executable_tests(&run, &workspace)?;
     let source = workspace.join("src/main.rs");
     let modified = fs::metadata(&source)?.modified()?;
     let previous = fs::read_to_string(&source)?;

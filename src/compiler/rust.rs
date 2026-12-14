@@ -11412,6 +11412,59 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
     }
 
     #[test]
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn planned_rust_preserves_caller_runtime_paths_in_command_identity() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (mut compilation, _) = cached_clippy_fixture(temp.path())?;
+        compilation.planned = true;
+        let intermediate = compilation.cwd.join("target");
+        compilation
+            .env_vars
+            .push(("CARGO_TARGET_DIR".into(), intermediate.into_os_string()));
+        let mut previous = None;
+        for destination in ["published", "alternate"] {
+            let final_root = compilation.cwd.join(destination).join("debug");
+            let binary = final_root.join("fixture");
+            let temp_dir = final_root.join("test-tmp");
+            let mut invocation = compilation.clone();
+            invocation.env_vars.extend([
+                (
+                    "CARGO_BIN_EXE_fixture".into(),
+                    binary.clone().into_os_string(),
+                ),
+                (
+                    "CARGO_TARGET_TMPDIR".into(),
+                    temp_dir.clone().into_os_string(),
+                ),
+            ]);
+            let command = invocation
+                .generate_native_command(&mut dist::PathTransformer::new())?
+                .into_spec()?;
+            assert_eq!(
+                command.environment[b"CARGO_BIN_EXE_fixture".as_slice()],
+                binary.as_os_str().as_encoded_bytes()
+            );
+            assert_eq!(
+                command.environment[b"CARGO_TARGET_TMPDIR".as_slice()],
+                temp_dir.as_os_str().as_encoded_bytes()
+            );
+            assert_eq!(
+                command.environment[b"CARGO_TARGET_DIR".as_slice()],
+                b"/target"
+            );
+            let identity = command.input_components()?;
+            if let Some(previous) = previous {
+                assert_ne!(
+                    identity, previous,
+                    "different runtime destinations must not share a test binary"
+                );
+            }
+            previous = Some(identity);
+        }
+        Ok(())
+    }
+
+    #[test]
     #[cfg(target_os = "linux")]
     fn native_manifest_coordinates_follow_unobserved_source_projection() -> Result<()> {
         let temp = tempfile::tempdir()?;

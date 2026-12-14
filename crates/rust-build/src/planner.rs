@@ -972,6 +972,13 @@ impl<'a> Planner<'a> {
         self.publication_destination(compiler, 0)
     }
 
+    /// The caller output directory is locked through test execution. Keep
+    /// runtime scratch at a stable caller-owned coordinate rather than
+    /// embedding a new private compiler lease in every integration test.
+    fn test_directory(&self) -> PathBuf {
+        self.final_root.join("test-tmp")
+    }
+
     fn docs_directory(&self) -> PathBuf {
         self.final_root
             .parent()
@@ -1476,7 +1483,7 @@ impl<'a> Planner<'a> {
         if matches!(target.kind, TargetKind::Test | TargetKind::Bench) {
             set(
                 "CARGO_TARGET_TMPDIR",
-                self.intermediate.join("test-tmp").into_os_string(),
+                self.test_directory().into_os_string(),
             );
         }
         set("CARGO_CRATE_NAME", crate_name(&target.name).into());
@@ -2232,7 +2239,7 @@ impl<'a> Planner<'a> {
                 TargetKind::Test | TargetKind::Bench
             )
         {
-            directories.push(path(&self.intermediate.join("test-tmp"))?);
+            directories.push(path(&self.test_directory())?);
         }
         Ok(PlanNode {
             label: node.label.clone(),
