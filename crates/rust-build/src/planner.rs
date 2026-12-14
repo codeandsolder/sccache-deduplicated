@@ -972,7 +972,7 @@ impl<'a> Planner<'a> {
         self.publication_destination(compiler, 0)
     }
 
-    /// A test's scratch and CARGO_BIN_EXE paths use the same publication
+    /// A test's scratch and `CARGO_BIN_EXE` paths use the same publication
     /// root: invocation-owned for execution, durable for compile-only exports.
     fn test_directory(&self) -> PathBuf {
         self.final_root.join("test-tmp")
