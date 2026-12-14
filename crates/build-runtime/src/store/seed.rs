@@ -99,6 +99,10 @@ impl NativeStore {
             for (&blob, input) in &linked {
                 link_seed_blob(self, source, blob, input, &link, &mut publication)?;
                 live.insert(&blob.0, input.size)?;
+                publication.reclamation.membership(blob, true);
+                publication
+                    .reclamation
+                    .installed(blob, input.metadata.len());
                 birth.insert(&blob.0, self.inner.demand_generation)?;
                 regret.admit(blob, input.size, super::space::now_ms())?;
                 layouts.insert(&blob.0, input.encoding as u8)?;
