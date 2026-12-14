@@ -13842,7 +13842,8 @@ fn preprocessing_query_contract(fixture: &DirectCompilerFixture<'_>) -> Result<(
                 .current_dir(cwd)
                 .output()?;
             let actual = fixture.run_raw(compiler, args, None, |command| {
-                command.env("LC_ALL", "C");
+                // Compare the actual compiler streams, not opt-in sccache telemetry.
+                command.env("LC_ALL", "C").env_remove("SCCACHE_LOG");
             })?;
             assert_eq!(actual.status, expected.status, "{compiler:?} {args:?}");
             assert_eq!(actual.stdout, expected.stdout, "{compiler:?} {args:?}");
@@ -13899,7 +13900,8 @@ fn preprocessing_query_contract(fixture: &DirectCompilerFixture<'_>) -> Result<(
                     assert!(expected_depfile.is_some(), "{compiler:?} {args:?}");
                 }
                 let actual = fixture.run_raw(compiler, args, Some(source), |command| {
-                    command.env("LC_ALL", "C");
+                    // Compare the actual compiler streams, not opt-in sccache telemetry.
+                    command.env("LC_ALL", "C").env_remove("SCCACHE_LOG");
                 })?;
                 assert_eq!(actual.status, expected.status, "{compiler:?} {args:?}");
                 assert_eq!(actual.stdout, expected.stdout, "{compiler:?} {args:?}");

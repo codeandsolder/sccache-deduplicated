@@ -908,8 +908,15 @@ impl ResultCatalog {
     pub fn stats(&self) -> Result<ResultCatalogStats> {
         let read = self.db.begin_read()?;
         let state = read.open_table(STATE)?;
+        let discovery_entries = discovery::entries(&read)?;
+        let entries = read
+            .open_table(MANIFESTS)?
+            .len()?
+            .checked_sub(discovery_entries)
+            .context("discovery receipt count exceeds catalog entries")?;
         Ok(ResultCatalogStats {
-            entries: read.open_table(MANIFESTS)?.len()?,
+            entries,
+            discovery_entries,
             metadata_bytes: state
                 .get(BYTES)?
                 .context("missing result catalog size")?
@@ -1420,7 +1427,8 @@ mod tests {
         assert_eq!(charge, 2 * first_charge);
         catalog.publish_discovery(group, &second, peer(2))?;
         assert_eq!(catalog.stats()?.metadata_bytes, charge);
-        assert_eq!(catalog.stats()?.entries, 2);
+        assert_eq!(catalog.stats()?.entries, 0);
+        assert_eq!(catalog.stats()?.discovery_entries, 2);
         assert_eq!(
             candidates(&catalog, group, &BTreeSet::from([second_generation]))?,
             vec![second_key, first_key]
@@ -1431,6 +1439,8 @@ mod tests {
         // index in the same transaction as the result receipt.
         let catalog = ResultCatalog::open(dir.path(), 11, first_charge)?;
         assert_eq!(catalog.stats()?.metadata_bytes, first_charge);
+        assert_eq!(catalog.stats()?.entries, 0);
+        assert_eq!(catalog.stats()?.discovery_entries, 1);
         assert_eq!(candidates(&catalog, group, &empty)?, vec![second_key]);
         assert!(catalog.lookup(first_key)?.is_none());
         let other_key = key(other_group, &first)?;

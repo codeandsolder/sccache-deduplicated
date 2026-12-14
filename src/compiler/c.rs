@@ -2306,9 +2306,17 @@ where
         } else {
             false
         };
+        // Cargo's planner coordinates describe the caller's filesystem,
+        // not variables consumed by the compiler. Consult the original
+        // invocation metadata before narrowing the execution environment.
+        // Do not add these variables back to the compiler or action key.
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let placement_environment = original_environment.as_deref().unwrap_or(&env_vars);
+        #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+        let placement_environment = &env_vars;
         let canonical_native = if native_identity {
             NativeSourcePaths::discover_native(
-                &env_vars,
+                placement_environment,
                 self.compiler.kind(),
                 self.compiler.version().as_deref(),
                 &parsed_args,
@@ -2316,7 +2324,7 @@ where
             )
         } else {
             NativeSourcePaths::discover(
-                &env_vars,
+                placement_environment,
                 self.compiler.kind(),
                 self.compiler.version().as_deref(),
                 &parsed_args,
