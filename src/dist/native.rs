@@ -1815,8 +1815,8 @@ pub(super) fn stage_local_candidate(
     blob: BlobRef,
     mut destination: &File,
 ) -> Result<()> {
-    reset_file(destination)?;
     use crate::build_runtime::{BlobDestinationError, OpenedBlob, transfer_native_blob};
+    reset_file(destination)?;
     match source {
         OpenedBlob::File(mut source) => {
             // A clone error may originate at either descriptor. Use the same

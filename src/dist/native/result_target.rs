@@ -145,6 +145,7 @@ impl Write for ResultTarget {
                     return Err(io::Error::other("result buffer limit exceeded"));
                 }
                 bytes.extend_from_slice(data);
+                drop(bytes);
                 Ok(data.len())
             }
         }

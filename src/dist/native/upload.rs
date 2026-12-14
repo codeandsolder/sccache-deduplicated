@@ -325,6 +325,28 @@ fn send(
     }
 }
 
+#[cfg(all(unix, feature = "native-store"))]
+fn file_upload_header(
+    header: Bytes,
+    file: &std::sync::Arc<std::fs::File>,
+    size: u64,
+    framed_deadline: Option<RequestDeadline>,
+) -> Result<(Bytes, Option<super::ingress::WireFrames>)> {
+    Ok(if let Some(deadline) = framed_deadline {
+        let (encoder, wire_header) = super::ingress::WireFrames::new(
+            super::ingress::WireSource::File(std::sync::Arc::clone(file)),
+            size,
+            Some(deadline.std_deadline()),
+        )?;
+        let mut combined = Vec::with_capacity(header.len() + wire_header.len());
+        combined.extend_from_slice(&header);
+        combined.extend_from_slice(&wire_header);
+        (Bytes::from(combined), Some(encoder))
+    } else {
+        (header, None)
+    })
+}
+
 /// Demand-driven immutable file upload. There is no synchronous producer,
 /// no temporary copy, and at most one completion read per body poll.
 #[cfg(all(unix, feature = "native-store"))]
@@ -345,19 +367,7 @@ async fn send_file(
         .checked_add(header.len() as u64)
         .context("native upload length overflow")?;
     let length = BodyLength::new(estimate, framed_deadline.is_some());
-    let (header, encoder) = if let Some(deadline) = framed_deadline {
-        let (encoder, wire_header) = super::ingress::WireFrames::new(
-            super::ingress::WireSource::File(Arc::clone(&file)),
-            size,
-            Some(deadline.std_deadline()),
-        )?;
-        let mut combined = Vec::with_capacity(header.len() + wire_header.len());
-        combined.extend_from_slice(&header);
-        combined.extend_from_slice(&wire_header);
-        (Bytes::from(combined), Some(encoder))
-    } else {
-        (header, None)
-    };
+    let (header, encoder) = file_upload_header(header, &file, size, framed_deadline)?;
     let consumed = Arc::new(AtomicU64::new(0));
     let complete = Arc::new(AtomicBool::new(false));
     let local_error = Arc::new(Mutex::new(None));
@@ -664,7 +674,7 @@ impl NativeCacheClient {
                         return Ok(Some(header));
                     }
                     match &mut body {
-                        CallerBody::Framed(frames) => frames.next_chunk(),
+                        CallerBody::Framed(encoder) => encoder.next_chunk(),
                         CallerBody::Raw(reader) => read_chunk(reader, width),
                     }
                 },
