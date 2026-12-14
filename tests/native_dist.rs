@@ -3810,6 +3810,11 @@ fn run_environment_audit(
     let ((same, source), bytes) = compile("second", None)?;
     assert_eq!((same, source), (absent, "hit".into()));
     assert_eq!(missing, bytes);
+    fs::write(directory.join("audit.rs"), b"pub const VALUE: u32 = 19;\n")?;
+    let ((key, _), first) = compile("first", Some("1700000000"))?;
+    let ((same, origin), second) = compile("second", Some("1800000000"))?;
+    assert_eq!((same, origin), (key, "hit".into()));
+    assert_eq!(first, second);
     Ok(())
 }
 

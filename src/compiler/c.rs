@@ -2079,6 +2079,19 @@ where
                 CCompilerKind::Gcc | CCompilerKind::Clang
             ) {
             super::c_driver_environment::link_environment(&self.original_arguments, env_vars, false)
+        } else if native_identity && self.compiler.clang_cl_includes_prefix().is_some() {
+            let opaque = [
+                &self.parsed_args.preprocessor_args,
+                &self.parsed_args.common_args,
+                &self.parsed_args.arch_args,
+            ]
+            .iter()
+            .any(|args| super::c_driver_environment::opaque_driver_extension(args));
+            super::c_driver_environment::clang_cl_environment(
+                &self.original_arguments,
+                env_vars,
+                opaque,
+            )
         } else {
             env_vars
         };
@@ -2606,6 +2619,9 @@ where
             let mut digest = CompilerKeyHasher::audited("clang-cl-source-replay-v1");
             hash_arguments(&mut digest, &parsed_args.preprocessor_args, &[]);
             for (name, value) in &env_vars {
+                if name == "SOURCE_DATE_EPOCH" {
+                    continue;
+                }
                 hash_length_prefixed(&mut digest, name.as_os_str().as_encoded_bytes());
                 hash_length_prefixed(&mut digest, value.as_os_str().as_encoded_bytes());
             }
@@ -2616,10 +2632,23 @@ where
                     .iter()
                     .any(|path| !known.contains(path))
             });
+            let mut environment = env_vars;
+            environment.retain(|(name, _)| name != "SOURCE_DATE_EPOCH");
+            environment.extend(
+                original_environment
+                    .as_ref()
+                    .and_then(|env| {
+                        env.iter()
+                            .rev()
+                            .find(|(name, _)| name == "SOURCE_DATE_EPOCH")
+                    })
+                    .cloned(),
+            );
+            environment.sort_unstable_by(|a, b| a.0.cmp(&b.0));
             (
                 Some(output),
                 Some((opaque_executable, paths, true)),
-                env_vars,
+                environment,
                 super::gcc::SourceQuery::Preprocessor,
             )
         } else if native_identity

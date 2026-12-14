@@ -238,9 +238,9 @@ pub(super) fn opaque_driver_extension(arguments: &[OsString]) -> bool {
     arguments.iter().any(|arg| {
         let bytes = arg.as_encoded_bytes();
         extension_option(bytes)
-            || bytes
-                .strip_prefix(b"-Xclang=")
-                .is_some_and(extension_option)
+            || [b"-Xclang=".as_slice(), b"/clang:"]
+                .iter()
+                .any(|prefix| bytes.strip_prefix(*prefix).is_some_and(extension_option))
             || [b"-Wl,".as_slice(), b"-Wp,", b"-Wa,"].iter().any(|prefix| {
                 bytes
                     .strip_prefix(*prefix)
@@ -257,6 +257,53 @@ pub(super) fn link_environment(
     arguments: &[OsString],
     environment: Vec<(OsString, OsString)>,
     opaque_executable: bool,
+) -> Vec<(OsString, OsString)> {
+    normalized_driver_environment(arguments, environment, opaque_executable, link_variable)
+}
+
+/// The CL-compatible driver has additional SDK/include search controls.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) fn clang_cl_environment(
+    arguments: &[OsString],
+    environment: Vec<(OsString, OsString)>,
+    opaque_executable: bool,
+) -> Vec<(OsString, OsString)> {
+    normalized_driver_environment(arguments, environment, opaque_executable, |name| {
+        link_variable(name)
+            || name.to_str().is_some_and(|name| {
+                [
+                    "INCLUDE",
+                    "LIBPATH",
+                    "EXTERNAL_INCLUDE",
+                    "WindowsLibPath",
+                    "VCINSTALLDIR",
+                    "VCToolsInstallDir",
+                    "VCToolsVersion",
+                    "VSINSTALLDIR",
+                    "VisualStudioVersion",
+                    "WindowsSdkDir",
+                    "WindowsSDKVersion",
+                    "UniversalCRTSdkDir",
+                    "UCRTVersion",
+                    "SystemRoot",
+                    "SystemDrive",
+                    "ProgramFiles",
+                    "ProgramFiles(x86)",
+                    "ProgramW6432",
+                    "DXSDK_DIR",
+                ]
+                .iter()
+                .any(|candidate| name.eq_ignore_ascii_case(candidate))
+            })
+    })
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+fn normalized_driver_environment(
+    arguments: &[OsString],
+    environment: Vec<(OsString, OsString)>,
+    opaque_executable: bool,
+    relevant: impl Fn(&OsStr) -> bool,
 ) -> Vec<(OsString, OsString)> {
     let mut environment = deterministic_environment(environment);
     // Private writable scratch belongs to the worker. A caller's temporary
@@ -297,7 +344,7 @@ pub(super) fn link_environment(
     // search inputs are discovered independently. Retain MAKE for GCC LTO.
     environment
         .into_iter()
-        .filter(|(name, _)| link_variable(name))
+        .filter(|(name, _)| relevant(name))
         .collect()
 }
 
@@ -443,6 +490,33 @@ mod tests {
                     .any(|(key, val)| key == name && val == value)
             );
         }
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    #[test]
+    fn clang_cl_preserves_sdk_selection_but_not_build_metadata() {
+        let env = |sdk: &str, build: &str| {
+            vec![
+                ("INCLUDE".into(), sdk.into()),
+                ("LIBPATH".into(), "/sdk/lib".into()),
+                ("UNRELATED_BUILD_VALUE".into(), build.into()),
+                ("GITHUB_RUN_ID".into(), build.into()),
+            ]
+        };
+        let baseline = clang_cl_environment(&[], env("/sdk/a", "first"), false);
+        assert_eq!(
+            baseline,
+            clang_cl_environment(&[], env("/sdk/a", "second"), false)
+        );
+        assert_ne!(
+            baseline,
+            clang_cl_environment(&[], env("/sdk/b", "first"), false)
+        );
+        let plugin = ["/clang:-fplugin=extension.so".into()];
+        assert_ne!(
+            clang_cl_environment(&plugin, env("/sdk/a", "first"), false),
+            clang_cl_environment(&plugin, env("/sdk/a", "second"), false)
+        );
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]

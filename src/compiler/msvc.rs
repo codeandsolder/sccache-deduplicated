@@ -1271,6 +1271,8 @@ pub(super) fn trace_source_preprocessing(
         .cloned()
         .collect();
     environment.insert("TMPDIR".into(), private.path().as_os_str().to_owned());
+    // This is the identity observation, not the actual compilation.
+    environment.insert("SOURCE_DATE_EPOCH".into(), "0".into());
     let args = preprocessing_arguments(parsed_args, PreprocessMode::PreserveSourceLocations, true);
     let interval = crate::server::activity::TraceInterval::new(
         crate::server::activity::IntervalKind::CPreprocessor,
