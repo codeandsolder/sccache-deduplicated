@@ -4181,7 +4181,7 @@ fn native_driver_probe_replay() -> Result<()> {
     let (key, _) = action_report(&first).context("initial driver probe")?;
     assert_eq!(action_report(&second)?, (key, "hit".into()));
     assert_eq!(first.stdout, second.stdout);
-    assert!(!first.stdout.is_empty());
+    assert_ne!(first.stdout, b"");
 
     let compile = |cwd: &Path, output: &str| {
         query(
