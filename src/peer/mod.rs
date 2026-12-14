@@ -1331,7 +1331,7 @@ struct SourceBatch<'a> {
     workers: &'a [SourceWorker<'a>],
     current: &'a ServerRegistry,
     recipient: sccache::build_runtime::wire::BlobRecipient,
-    recovery: Option<&'a placement::PeerRecoveryPlan<'a>>,
+    recovery: Option<&'a placement::PeerRecoveryPlan>,
     now: Instant,
     allow_unknown: bool,
     limit: usize,
