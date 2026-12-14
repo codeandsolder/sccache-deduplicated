@@ -11,7 +11,8 @@ license.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = []
+default = ["btls-source-build"]
+btls-source-build = ["wreq?/btls-source-build"]
 server = ["dep:sccache-bounded-io", "dep:object", "dep:tar", "dep:sha2", "dep:serde_json", "dep:axum", "dep:tokio", "dep:tower-http", "dep:wreq", "dep:url", "dep:futures", "dep:anyhow", "dep:log", "dep:jiff"]
 browser = ["dep:leptos", "dep:stylance", "dep:jiff", "dep:serde_json", "dep:wasm-bindgen", "dep:gloo-events", "dep:gloo-net", "dep:web-sys", "dep:send_wrapper", "dep:serde_urlencoded"]
 
