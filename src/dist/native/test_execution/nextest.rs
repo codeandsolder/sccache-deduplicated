@@ -150,13 +150,46 @@ pub fn run_if_requested() -> Option<Result<i32>> {
     Some(run_cli(&args.collect::<Vec<_>>()))
 }
 
+/// The observer is a runner, not a second build frontend. Require
+/// complete prebuilt inventories before allowing any Nextest execution.
+fn prebuilt_command(metadata: &OsString, binaries: &OsString, rest: &[OsString]) -> Command {
+    let mut command = Command::new("cargo-nextest");
+    command
+        .args(["nextest", "run", "--cargo-metadata"])
+        .arg(metadata)
+        .arg("--binaries-metadata")
+        .arg(binaries)
+        .args([
+            "--message-format",
+            "libtest-json-plus",
+            "--message-format-version",
+            "0.1",
+        ])
+        .env("NEXTEST_EXPERIMENTAL_LIBTEST_JSON", "1")
+        .args(rest);
+    command
+}
+
 fn run_cli(args: &[OsString]) -> Result<i32> {
-    let [listing, destination, budget, separator, rest @ ..] = args else {
+    let [
+        listing,
+        destination,
+        budget,
+        metadata,
+        binaries,
+        separator,
+        rest @ ..,
+    ] = args
+    else {
         anyhow::bail!(
-            "usage: sccache --native-nextest-observe LISTING REPORT MAX_METADATA_BYTES -- [Nextest run arguments]"
+            "usage: sccache --native-nextest-observe LISTING REPORT MAX_METADATA_BYTES CARGO_METADATA BINARIES_METADATA -- [Nextest run arguments]"
         );
     };
     ensure!(separator == "--", "missing Nextest argument separator");
+    ensure!(
+        !metadata.is_empty() && !binaries.is_empty(),
+        "Nextest observation requires both prebuilt metadata files"
+    );
     let budget: usize = budget
         .to_str()
         .context("invalid metadata budget")?
@@ -169,18 +202,14 @@ fn run_cli(args: &[OsString]) -> Result<i32> {
     );
     let bytes = sccache_bounded_io::read_file(File::open(listing)?, u64::try_from(budget)?)
         .context("read Nextest listing")?;
-    let mut command = Command::new("cargo");
-    command
-        .args([
-            "nextest",
-            "run",
-            "--message-format",
-            "libtest-json-plus",
-            "--message-format-version",
-            "0.1",
-        ])
-        .env("NEXTEST_EXPERIMENTAL_LIBTEST_JSON", "1")
-        .args(rest);
+    for path in [metadata, binaries] {
+        ensure!(
+            Path::new(path).is_file(),
+            "missing Nextest prebuilt inventory: {}",
+            Path::new(path).display()
+        );
+    }
+    let mut command = prebuilt_command(metadata, binaries, rest);
     let report = observe_nextest(&bytes, None, &mut command, &mut io::stdout().lock(), budget)?;
     let code = report.exit_code();
     if let Some(error) = &report.observation_error {
@@ -224,6 +253,44 @@ mod tests {
                 }
             }
         }))?)
+    }
+
+    #[test]
+    fn observer_requires_both_prebuilt_inventories() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let listing = root.path().join("listing.json");
+        std::fs::write(&listing, b"{}")?;
+        let report = root.path().join("report.json");
+        let metadata = root.path().join("metadata.json");
+        let binaries = root.path().join("binaries.json");
+        let args = [
+            listing.into_os_string(),
+            report.clone().into_os_string(),
+            "4096".into(),
+            metadata.clone().into_os_string(),
+            binaries.into_os_string(),
+            "--".into(),
+        ];
+        assert!(run_cli(&args[..3]).is_err());
+        let error = run_cli(&args)
+            .err()
+            .context("missing inventory was accepted")?;
+        assert!(
+            error
+                .to_string()
+                .contains("missing Nextest prebuilt inventory")
+        );
+        std::fs::write(metadata, b"{}")?;
+        let error = run_cli(&args)
+            .err()
+            .context("missing inventory was accepted")?;
+        assert!(
+            error
+                .to_string()
+                .contains("missing Nextest prebuilt inventory")
+        );
+        assert!(!report.exists());
+        Ok(())
     }
 
     #[test]
