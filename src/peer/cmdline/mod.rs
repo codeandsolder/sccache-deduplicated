@@ -109,6 +109,16 @@ pub enum Command {
         output: std::path::PathBuf,
     },
     #[cfg(target_os = "linux")]
+    NativeResolveRust {
+        manifest: std::path::PathBuf,
+        host: String,
+        targets: Vec<String>,
+        components: Vec<String>,
+        client_config: std::path::PathBuf,
+        recipe_output: std::path::PathBuf,
+        jobs: std::num::NonZeroUsize,
+    },
+    #[cfg(target_os = "linux")]
     NativeSyncRust {
         root: std::path::PathBuf,
         client_config: std::path::PathBuf,

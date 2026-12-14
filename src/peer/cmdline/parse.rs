@@ -96,6 +96,18 @@ fn get_clap_command() -> ClapCommand {
             .arg(flag_infer_long("specification").value_parser(clap::value_parser!(PathBuf)).required(true))
             .arg(flag_infer_long("output").value_parser(clap::value_parser!(PathBuf)).required(true)),
     );
+    #[cfg(target_os = "linux")]
+    let command = command.subcommand(
+        ClapCommand::new("native-resolve-rust")
+            .about("Acquire a selected Rust release and target components through CAS without a local Rustup installation")
+            .arg(flag_infer_long("manifest").value_parser(clap::value_parser!(PathBuf)).required(true))
+            .arg(flag_infer_long("host").value_parser(clap::value_parser!(String)).required(true))
+            .arg(flag_infer_long("target").value_parser(clap::value_parser!(String)).action(clap::ArgAction::Append))
+            .arg(flag_infer_long("component").value_parser(clap::value_parser!(String)).action(clap::ArgAction::Append))
+            .arg(flag_infer_long("client-config").value_parser(clap::value_parser!(PathBuf)).required(true))
+            .arg(flag_infer_long("recipe-output").value_parser(clap::value_parser!(PathBuf)).required(true))
+            .arg(flag_infer_long("jobs").value_parser(clap::value_parser!(std::num::NonZeroUsize)).default_value("2")),
+    );
     let command = command.subcommand(
         ClapCommand::new("native-sync-rust")
             .about("Acquire original packages for an installed Rustup sysroot and emit its recipe and verified catalog")
@@ -464,6 +476,7 @@ pub fn parse_command(matches: &clap::ArgMatches) -> anyhow::Result<Command> {
         Some((
             name @ ("native-sync-system"
             | "native-sync-rust"
+            | "native-resolve-rust"
             | "native-attest-installation"
             | "native-compose-installation"),
             matches,
@@ -815,6 +828,40 @@ fn parse_installation(name: &str, matches: &clap::ArgMatches) -> anyhow::Result<
                 .get_one::<PathBuf>("output")
                 .context("missing installation recipe output")?
                 .clone(),
+        },
+        #[cfg(target_os = "linux")]
+        "native-resolve-rust" => Command::NativeResolveRust {
+            manifest: matches
+                .get_one::<PathBuf>("manifest")
+                .context("missing release manifest")?
+                .clone(),
+            host: matches
+                .get_one::<String>("host")
+                .context("missing Rust host")?
+                .clone(),
+            targets: matches
+                .get_many::<String>("target")
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect(),
+            components: matches
+                .get_many::<String>("component")
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect(),
+            client_config: matches
+                .get_one::<PathBuf>("client-config")
+                .context("missing client configuration")?
+                .clone(),
+            recipe_output: matches
+                .get_one::<PathBuf>("recipe-output")
+                .context("missing recipe output")?
+                .clone(),
+            jobs: *matches
+                .get_one::<std::num::NonZeroUsize>("jobs")
+                .context("missing acquisition concurrency")?,
         },
         #[cfg(target_os = "linux")]
         "native-sync-rust" => Command::NativeSyncRust {

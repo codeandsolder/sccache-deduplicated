@@ -328,6 +328,26 @@ unsafe fn run(command: Command) -> Result<i32> {
             specification,
             output,
         } => toolchain_installation::compose(&store, &specification, &output).map(|()| 0),
+        #[cfg(target_os = "linux")]
+        Command::NativeResolveRust {
+            manifest,
+            host,
+            targets,
+            components,
+            client_config,
+            recipe_output,
+            jobs,
+        } => rustup::resolve_release(
+            &manifest,
+            &host,
+            &targets,
+            &components,
+            &client_config,
+            &recipe_output,
+            jobs,
+        )
+        .map(|()| 0),
+        #[cfg(target_os = "linux")]
         Command::NativeSyncRust {
             root,
             client_config,
