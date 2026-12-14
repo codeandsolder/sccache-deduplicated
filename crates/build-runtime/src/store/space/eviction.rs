@@ -262,13 +262,12 @@ impl OwnerIndex {
             if root.kind == RootKind::Ordinary
                 && let EvictionTarget::Tree(id) = root.target
             {
-                let singleton = match retention {
-                    Some(id) => id,
-                    None => {
-                        let id = NativeStore::blob_retention_manifest(blob)?.id()?;
-                        retention = Some(id);
-                        id
-                    }
+                let singleton = if let Some(id) = retention {
+                    id
+                } else {
+                    let id = NativeStore::blob_retention_manifest(blob)?.id()?;
+                    retention = Some(id);
+                    id
                 };
                 if id == singleton {
                     root.kind = RootKind::Singleton;
