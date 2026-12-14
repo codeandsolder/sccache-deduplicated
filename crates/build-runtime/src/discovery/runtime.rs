@@ -13,11 +13,13 @@ use super::{
     DiscoveryMode, Observations, Operation, PathArgument, Pending, QueryMonitor, SyscallArguments,
     Tracees, descriptor_path, filter, read_bytes, trace,
 };
+#[cfg(test)]
+use crate::runtime_receipt::RuntimeReceipt;
 use crate::{
     BuildPath, Checkpoint,
     runtime_receipt::{
         DirectoryCursor, DirectoryEntry, LookupKind, LookupOutcome, MutationKind, ObservedPath,
-        RuntimeObservation, RuntimeReceipt,
+        RuntimeObservation,
         namespace::ManifestNamespace,
         overlay::{LogicalIdentity, PathKind},
         validation::LiveReplay,
@@ -249,7 +251,7 @@ impl DirectoryCall {
                 kernel_entries,
             }
         };
-        receipt.record(observation)
+        receipt.record(&observation)
     }
 }
 
@@ -1160,18 +1162,16 @@ fn blocking_open(receipt: &Receipt, pid: Pid, pending: &Pending) -> Result<OpenB
     ))
 }
 
-/// Shared attempt evidence, including separately launched linker processes.
-/// The lock orders observations from all tracer threads and owns their one
-/// aggregate metadata budget.
+/// Shared logical topology, including separately launched linker processes.
+/// The lock orders namespace mutations from all tracer threads.
 pub struct ObservationSession {
     shared: Arc<Mutex<ReceiptData>>,
     gate: Arc<PathGate>,
 }
 
 struct ReceiptData {
-    retain_receipt: bool,
+    #[cfg(test)]
     observations: Vec<Option<RuntimeObservation>>,
-    private_mounts: BTreeMap<BuildPath, crate::TreeManifest>,
     live: Option<LiveReplay>,
     directory_identities: BTreeMap<(u64, u64), LogicalIdentity>,
     mount_numbers: mounts::MountNumbers,
@@ -1183,73 +1183,51 @@ struct ReceiptData {
 }
 
 impl ObservationSession {
-    /// Start one bounded execution attempt.
-    ///
-    /// # Errors
-    /// The budget cannot contain even the receipt vector length.
-    pub fn new(limit: u64) -> Result<Self> {
-        Self::with_private_mounts(limit, BTreeMap::new(), None, None)
-    }
-
-    /// Start a bounded receipt with the worker's initial private topology.
-    ///
-    /// # Errors
-    /// The mount metadata does not fit within the receipt budget.
-    pub fn with_private_mounts(
-        limit: u64,
-        private_mounts: BTreeMap<BuildPath, crate::TreeManifest>,
-        mut physical_directories: Option<BTreeSet<BuildPath>>,
-        namespace: Option<&ManifestNamespace<'_>>,
-    ) -> Result<Self> {
-        if let Some(physical) = &mut physical_directories {
-            physical.extend(private_mounts.keys().cloned());
-        }
-        let header = sccache_binary_codec::encoding().encoded_size(&private_mounts)?;
+    /// Test-only raw syscall capture, without logical metadata rewriting.
+    #[cfg(test)]
+    pub(crate) fn new(limit: u64) -> Result<Self> {
         Ok(Self {
             gate: Arc::default(),
             shared: Arc::new(Mutex::new(ReceiptData {
-                retain_receipt: true,
                 observations: Vec::new(),
-                live: namespace
-                    .map(|namespace| LiveReplay::new(namespace, &private_mounts))
-                    .transpose()?,
-                private_mounts,
+                live: None,
                 directory_identities: BTreeMap::new(),
                 mount_numbers: mounts::MountNumbers::default(),
+                remaining: limit
+                    .checked_sub(8)
+                    .context("diagnostic observation limit too small")?,
                 descriptors: BTreeMap::new(),
                 next_descriptor: 0,
-                physical_directories,
+                physical_directories: None,
                 directory_snapshot: directory::Snapshot::default(),
-                remaining: limit
-                    .checked_sub(header)
-                    .and_then(|remaining| remaining.checked_sub(8))
-                    .context("runtime receipt limit too small")?,
             })),
         })
     }
 
-    /// Static execution requires the same logical filesystem, but does
-    /// not need to retain or encode the complete dependency history.
+    /// Normalize metadata in the running, declared namespace.
+    /// No receipt, historical observations or caller dependency negotiation.
     pub(crate) fn metadata_only(
         private_mounts: BTreeMap<BuildPath, crate::TreeManifest>,
-        physical_directories: BTreeSet<BuildPath>,
+        mut physical_directories: BTreeSet<BuildPath>,
         namespace: &ManifestNamespace<'_>,
     ) -> Result<Self> {
-        let session = Self::with_private_mounts(
-            u64::MAX,
-            private_mounts,
-            Some(physical_directories),
-            Some(namespace),
-        )?;
-        let mut data = session
-            .shared
-            .lock()
-            .map_err(|_| anyhow::anyhow!("runtime observation lock poisoned"))?;
-        data.retain_receipt = false;
-        // Bound each tracee buffer/snapshot, not the cumulative history.
-        data.remaining = 64 << 20;
-        drop(data);
-        Ok(session)
+        physical_directories.extend(private_mounts.keys().cloned());
+        let live = LiveReplay::new(namespace, private_mounts)?;
+        Ok(Self {
+            gate: Arc::default(),
+            shared: Arc::new(Mutex::new(ReceiptData {
+                #[cfg(test)]
+                observations: Vec::new(),
+                live: Some(live),
+                directory_identities: BTreeMap::new(),
+                mount_numbers: mounts::MountNumbers::default(),
+                remaining: 64 << 20,
+                descriptors: BTreeMap::new(),
+                next_descriptor: 0,
+                physical_directories: Some(physical_directories),
+                directory_snapshot: directory::Snapshot::default(),
+            })),
+        })
     }
 
     /// Update the admitted topology under the same pathname permit as the
@@ -1276,28 +1254,22 @@ impl ObservationSession {
     #[cfg(feature = "mapping")]
     pub(crate) fn shadowed_link_operands(
         &self,
-        namespace: &crate::runtime_receipt::namespace::ManifestNamespace<'_>,
         missing: &BTreeSet<ObservedPath>,
     ) -> Result<BTreeSet<ObservedPath>> {
-        let mut data = self
+        let data = self
             .shared
             .lock()
             .map_err(|_| anyhow::anyhow!("runtime receipt lock poisoned"))?;
-        if let Some(live) = &mut data.live {
-            return live.shadowed_link_operands(missing);
-        }
-        crate::runtime_receipt::validation::shadowed_link_operands(
-            namespace,
-            &data.private_mounts,
-            data.observations.iter().flatten(),
-            missing,
-        )
+        data.live
+            .as_ref()
+            .context("missing live namespace")?
+            .shadowed_link_operands(missing)
     }
 
     /// Record a successful worker-owned creation before releasing the
     /// waiting compiler. Such mutations are outside the traced process tree.
     pub(crate) fn created_node(&self, path: &BuildPath, mode: u32) -> Result<()> {
-        Receipt::new(self).record(RuntimeObservation::Mutation {
+        Receipt::new(self).record(&RuntimeObservation::Mutation {
             path: ObservedPath::new(path.as_bytes().to_vec())?,
             target: None,
             kind: MutationKind::CreateNode { mode },
@@ -1314,14 +1286,15 @@ impl ObservationSession {
     ///
     /// # Errors
     /// An observer is still active, the lock was poisoned, or evidence is invalid.
-    pub fn finish(self) -> Result<RuntimeReceipt> {
+    #[cfg(test)]
+    pub(crate) fn finish(self) -> Result<RuntimeReceipt> {
         let data = Arc::try_unwrap(self.shared)
             .map_err(|_| anyhow::anyhow!("runtime observers still active"))?
             .into_inner()
             .map_err(|_| anyhow::anyhow!("runtime receipt lock poisoned"))?;
         let receipt = RuntimeReceipt {
             observations: data.observations.into_iter().flatten().collect(),
-            private_mounts: data.private_mounts,
+            private_mounts: BTreeMap::new(),
         };
         receipt.validate()?;
         Ok(receipt)
@@ -1358,69 +1331,71 @@ impl Receipt {
             OpenBlocking::No => Ok(false),
             OpenBlocking::Unknown => Ok(true),
             OpenBlocking::Named(file, path) => {
-                let mut data = self
-                    .shared
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("runtime receipt lock poisoned"))?;
-                let slot = data.observations.len();
-                if data.retain_receipt {
-                    data.observations.push(None);
-                }
+                #[cfg(test)]
+                let slot = {
+                    let mut data = self
+                        .shared
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("runtime observation lock poisoned"))?;
+                    let slot = data.observations.len();
+                    if data.live.is_none() {
+                        data.observations.push(None);
+                    }
+                    slot
+                };
+                #[cfg(not(test))]
+                let slot = 0;
                 pending
                     .runtime
                     .as_mut()
                     .context("missing runtime open")?
                     .blocking = Some(BlockedOpen { slot, file, path });
-                drop(data);
                 Ok(true)
             }
         }
     }
 
-    fn record(&self, observation: RuntimeObservation) -> Result<()> {
+    fn record(&self, observation: &RuntimeObservation) -> Result<()> {
         self.record_at(None, observation)
     }
 
-    fn record_at(&self, slot: Option<usize>, observation: RuntimeObservation) -> Result<()> {
+    fn record_at(&self, slot: Option<usize>, observation: &RuntimeObservation) -> Result<()> {
         let mut data = self
             .shared
             .lock()
             .map_err(|_| anyhow::anyhow!("runtime receipt lock poisoned"))?;
         if matches!(
-            &observation,
+            observation,
             RuntimeObservation::Mutation {
                 outcome: LookupOutcome::Success { .. },
                 ..
             }
-        ) || matches!(&observation, RuntimeObservation::Lookup { kind: LookupKind::Open { flags, .. }, outcome: LookupOutcome::Success { .. }, .. } if flags & u64::from(libc::O_CREAT.cast_unsigned()) != 0)
+        ) || matches!(observation, RuntimeObservation::Lookup { kind: LookupKind::Open { flags, .. }, outcome: LookupOutcome::Success { .. }, .. } if flags & u64::from(libc::O_CREAT.cast_unsigned()) != 0)
         {
             data.directory_snapshot.invalidate();
         }
         if slot.is_none()
             && let Some(live) = &mut data.live
         {
-            live.record(&observation)?;
+            live.record(observation)?;
         }
-        if !data.retain_receipt {
-            return Ok(());
-        }
-        let size = sccache_binary_codec::encoding().encoded_size(&observation)?;
-        data.remaining = data
-            .remaining
-            .checked_sub(size)
-            .context("runtime dependency receipt exceeds budget")?;
-        if let Some(slot) = slot {
-            let entry = data
-                .observations
-                .get_mut(slot)
-                .context("missing reserved runtime observation")?;
-            ensure!(
-                entry.is_none(),
-                "runtime observation slot was already filled"
-            );
-            *entry = Some(observation);
-        } else {
-            data.observations.push(Some(observation));
+        #[cfg(test)]
+        if data.live.is_none() {
+            let size = sccache_binary_codec::encoding().encoded_size(observation)?;
+            data.remaining = data
+                .remaining
+                .checked_sub(size)
+                .context("diagnostic observation limit exceeded")?;
+            if let Some(slot) = slot {
+                let entry = data
+                    .observations
+                    .get_mut(slot)
+                    .context("missing reserved observation")?;
+                ensure!(entry.is_none(), "observation slot already filled");
+                *entry = Some(observation.clone());
+            } else {
+                data.observations.push(Some(observation.clone()));
+            }
         }
         drop(data);
         Ok(())
@@ -1639,7 +1614,7 @@ impl Receipt {
 
     fn anonymous_file(&self, pid: Pid, result: i64, failed: bool) -> Result<()> {
         if !failed && let Some(opened) = self.register_descriptor(pid, result)? {
-            self.record(RuntimeObservation::AnonymousFile { opened })?;
+            self.record(&RuntimeObservation::AnonymousFile { opened })?;
         }
         Ok(())
     }
@@ -1829,7 +1804,7 @@ impl Receipt {
             }
             CallKind::DirectorySeek(Some(seek)) => {
                 let extent = seek.complete(pid, result)?;
-                return self.record(RuntimeObservation::DirectoryExtent {
+                return self.record(&RuntimeObservation::DirectoryExtent {
                     path,
                     extent,
                     kernel_entries: call.kernel_entries?,
@@ -1859,7 +1834,7 @@ impl Receipt {
                 }
                 self.record_at(
                     slot,
-                    RuntimeObservation::Lookup {
+                    &RuntimeObservation::Lookup {
                         path,
                         kind,
                         outcome,
@@ -1869,7 +1844,7 @@ impl Receipt {
             }
             CallKind::Mutation { kind, target } => {
                 let target = target?.as_deref().map(path_bytes).transpose()?;
-                self.record(RuntimeObservation::Mutation {
+                self.record(&RuntimeObservation::Mutation {
                     path,
                     target,
                     kind,
@@ -1883,7 +1858,7 @@ impl Receipt {
                     Err(_) if failed && result == -i64::from(libc::EFAULT) => return Ok(()),
                     Err(error) => return Err(error),
                 };
-                self.record(RuntimeObservation::Mutation {
+                self.record(&RuntimeObservation::Mutation {
                     path,
                     target: None,
                     kind: MutationKind::Symlink { target },
@@ -1914,7 +1889,7 @@ impl Receipt {
             .context("missing runtime exec entry")?
             .exec
             .context("missing executable entry capture")??;
-        self.record(selection.installed(self, pid)?)
+        self.record(&selection.installed(self, pid)?)
     }
 }
 

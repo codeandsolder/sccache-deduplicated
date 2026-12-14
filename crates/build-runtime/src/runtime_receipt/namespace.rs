@@ -383,6 +383,7 @@ impl<'a> ManifestNamespace<'a> {
 
     #[cfg(all(
         feature = "normalized-discovery",
+        feature = "mapping",
         target_os = "linux",
         target_env = "gnu",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -404,6 +405,7 @@ impl<'a> ManifestNamespace<'a> {
     /// Keep synthetic initial entries (such as lowered response files).
     #[cfg(all(
         feature = "normalized-discovery",
+        feature = "mapping",
         target_os = "linux",
         target_env = "gnu",
         any(target_arch = "x86_64", target_arch = "aarch64")

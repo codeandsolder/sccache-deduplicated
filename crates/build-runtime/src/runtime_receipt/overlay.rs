@@ -68,6 +68,14 @@ impl PathKind {
         }
     }
 
+    #[cfg(all(
+        test,
+        target_os = "linux",
+        feature = "mapping",
+        feature = "normalized-discovery",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     pub(super) fn validate_kernel_entry(&self, path: &BuildPath) -> Result<()> {
         match self {
             Self::MagicLink(target) => {
@@ -220,7 +228,13 @@ impl RuntimeNode {
         self.inode == other.inode
     }
 
-    #[cfg(all(target_os = "linux", feature = "mapping"))]
+    #[cfg(all(
+        target_os = "linux",
+        feature = "mapping",
+        feature = "normalized-discovery",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     pub(super) fn resolved_spelling<'a>(&'a self, path: &'a BuildPath) -> &'a [u8] {
         self.descriptor_spelling
             .as_deref()
@@ -356,7 +370,13 @@ impl<'a> RuntimeOverlay<'a> {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(
+        target_os = "linux",
+        feature = "mapping",
+        feature = "normalized-discovery",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     pub(super) fn kernel_entries(
         &mut self,
         entries: &std::collections::BTreeMap<BuildPath, PathKind>,
@@ -364,24 +384,12 @@ impl<'a> RuntimeOverlay<'a> {
         self.kernel_entries.clone_from(entries);
     }
 
-    #[cfg(all(target_os = "linux", feature = "mapping"))]
-    pub(super) fn mount_private(
-        &mut self,
-        mounts: &'a std::collections::BTreeMap<BuildPath, crate::TreeManifest>,
-    ) -> Result<()> {
-        self.mount_private_cow(std::borrow::Cow::Borrowed(mounts))
-    }
-
     #[cfg(all(
         target_os = "linux",
-        any(
-            feature = "mapping",
-            all(
-                feature = "normalized-discovery",
-                target_env = "gnu",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            )
-        )
+        feature = "mapping",
+        feature = "normalized-discovery",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     fn mount_private_cow(
         &mut self,
@@ -405,6 +413,7 @@ impl<'a> RuntimeOverlay<'a> {
 
     #[cfg(all(
         feature = "normalized-discovery",
+        feature = "mapping",
         target_os = "linux",
         target_env = "gnu",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -420,6 +429,7 @@ impl<'a> RuntimeOverlay<'a> {
 
     #[cfg(all(
         feature = "normalized-discovery",
+        feature = "mapping",
         target_os = "linux",
         target_env = "gnu",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -735,19 +745,37 @@ impl<'a> RuntimeOverlay<'a> {
         self.changes.push(Change::Create { path, node });
     }
 
-    #[cfg(all(target_os = "linux", feature = "mapping"))]
+    #[cfg(all(
+        target_os = "linux",
+        feature = "mapping",
+        feature = "normalized-discovery",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     pub(super) const fn unnamed_file(&mut self, birth: Option<BuildPath>) -> RuntimeNode {
         self.allocate(birth, PathKind::File)
     }
 
-    #[cfg(all(target_os = "linux", feature = "mapping"))]
+    #[cfg(all(
+        target_os = "linux",
+        feature = "mapping",
+        feature = "normalized-discovery",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     pub(super) fn descriptor(&self, opened: u64) -> Result<&RuntimeNode> {
         self.descriptors
             .get(&opened)
             .context("unknown observed inode identity")
     }
 
-    #[cfg(all(target_os = "linux", feature = "mapping"))]
+    #[cfg(all(
+        target_os = "linux",
+        feature = "mapping",
+        feature = "normalized-discovery",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     pub(super) fn remember_descriptor(&mut self, opened: u64, mut node: RuntimeNode) -> Result<()> {
         ensure!(
             node.kind == PathKind::File || node.kind.symlink_target().is_some(),

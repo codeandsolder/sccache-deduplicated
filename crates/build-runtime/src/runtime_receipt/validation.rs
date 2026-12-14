@@ -1,387 +1,48 @@
-//! Reconcile an ordered execution receipt with the admitted root and caller.
-//! No caller filesystem operation is performed by the worker.
+//! Logical inode topology for declared execution. No caller discovery or historical replay.
 
 use super::{
-    DirectoryCursor, DirectoryEntry, LookupKind, LookupOutcome, MutationKind, ObservedPath,
-    RuntimeObservation, RuntimeReceipt,
+    DirectoryEntry, LookupKind, LookupOutcome, MutationKind, ObservedPath, RuntimeObservation,
     namespace::{
         Boundary, LookupFailure, ManifestNamespace, NamespaceEntry, NamespaceLookup,
-        ResolutionPolicy, child, resolve_path_with_parent,
+        ResolutionPolicy, child,
     },
     overlay::{PathKind, PathState, RuntimeNode, RuntimeOverlay},
 };
-use crate::{BuildPath, ContentId, identity::typed_digest};
+use crate::BuildPath;
 use anyhow::{Context, Result, ensure};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// A caller can supply a missing node, establish its absence, or identify
-/// an explicitly private location which is not sourced from the caller.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CallerEntry {
-    Present(PathKind),
-    Absent,
-    Private,
-}
-
-/// Lazily capture exactly the caller nodes queried by runtime validation.
-/// No recursion or inventory outside an observed directory is required.
-pub trait CallerNamespace {
-    /// Record an admitted caller node consumed by the actual attempt.
-    /// Directory records require topology; named lookups require content.
-    fn used(&mut self, _path: &BuildPath, _content: bool) {}
-
-    /// A named lookup consumes the inode's metadata, not necessarily
-    /// its regular-file contents. The default retains full content for
-    /// callers which do not support separate dependency identities.
-    fn used_metadata(&mut self, path: &BuildPath) {
-        self.used(path, true);
-    }
-
-    /// Retain the verified negative witnesses for composing independent attempts.
-    fn negative_witnesses(&mut self, _paths: &BTreeSet<BuildPath>) {}
-
-    /// Check that a real parent step preserves the caller projection.
-    /// The observed namespace has already followed any symlink.
-    ///
-    /// # Errors
-    /// The caller cannot qualify this projected parent relationship.
-    fn parent_step(&mut self, _from: &BuildPath, _to: &BuildPath) -> Result<()> {
-        Ok(())
-    }
-
-    /// Record the current immutable input if the caller has this name.
-    /// # Errors
-    /// The caller namespace cannot establish the exact entry.
-    fn discover(&mut self, path: &BuildPath) -> Result<CallerEntry>;
-
-    /// Discover a directory record's name and type without consuming file
-    /// contents. Implementations may defer regular-file materialization.
-    /// # Errors
-    /// The caller namespace cannot establish the member.
-    fn member(&mut self, path: &BuildPath) -> Result<CallerEntry> {
-        self.discover(path)
-    }
-
-    /// Discover a name requested by an observation of the original
-    /// namespace, rather than a mutation destination. A compiler-selected
-    /// output can also be a read-before-write input. When an earlier
-    /// observation already requires extending the namespace, a later
-    /// replacement read may be an artifact of that incomplete execution.
-    ///
-    /// # Errors
-    /// The caller namespace cannot establish the observed name.
-    fn observed_member(&mut self, path: &BuildPath, _provisional: bool) -> Result<CallerEntry> {
-        self.member(path)
-    }
-
-    /// Enumerate immediate caller names at a directory which was read.
-    /// # Errors
-    /// The directory snapshot cannot be established.
-    fn children(&mut self, path: &BuildPath) -> Result<Vec<Vec<u8>>>;
-}
-
-impl<T: CallerNamespace + ?Sized> CallerNamespace for &mut T {
-    fn used(&mut self, path: &BuildPath, content: bool) {
-        (**self).used(path, content);
-    }
-    fn used_metadata(&mut self, path: &BuildPath) {
-        (**self).used_metadata(path);
-    }
-    fn negative_witnesses(&mut self, paths: &BTreeSet<BuildPath>) {
-        (**self).negative_witnesses(paths);
-    }
-    fn parent_step(&mut self, from: &BuildPath, to: &BuildPath) -> Result<()> {
-        (**self).parent_step(from, to)
-    }
-    fn discover(&mut self, path: &BuildPath) -> Result<CallerEntry> {
-        (**self).discover(path)
-    }
-    fn member(&mut self, path: &BuildPath) -> Result<CallerEntry> {
-        (**self).member(path)
-    }
-    fn observed_member(&mut self, path: &BuildPath, provisional: bool) -> Result<CallerEntry> {
-        (**self).observed_member(path, provisional)
-    }
-    fn children(&mut self, path: &BuildPath) -> Result<Vec<Vec<u8>>> {
-        (**self).children(path)
-    }
-}
-
-/// Successful reconciliation either extends the closure or authorizes reuse
-/// of the exact root with these verified negative witnesses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Validation {
-    Retry,
-    Verified(ContentId),
-}
-
-/// A membership observation cannot authorize materialized contents. A
-/// complete observation satisfies either request for the rest of the replay.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum DiscoveryLevel {
-    Member,
-    Complete,
-}
-
-struct DiscoveredEntry {
-    level: DiscoveryLevel,
-    entry: CallerEntry,
-    observed: bool,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LookupIntent {
-    Mutation,
-    Creation,
-    Observation,
-}
-
-impl LookupIntent {
-    const fn mutation(creation: bool) -> Self {
-        if creation {
-            Self::Creation
-        } else {
-            Self::Mutation
-        }
-    }
-}
-
-struct Reconciliation<'a, C> {
-    overlay: RuntimeOverlay<'a>,
+/// The actual worker namespace, including files created by the running process.
+struct LiveTopology {
+    overlay: RuntimeOverlay<'static>,
     mount_points: BTreeSet<BuildPath>,
-    caller: C,
-    discovered: BTreeMap<BuildPath, DiscoveredEntry>,
-    members: &'a BTreeSet<BuildPath>,
-    absence: BTreeSet<BuildPath>,
-    enumerated: BTreeSet<BuildPath>,
-    observed_directories: BTreeMap<BuildPath, (usize, Vec<Vec<u8>>)>,
-    extended: bool,
     executed_images: Vec<RuntimeNode>,
 }
 
-impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
-    fn new(
-        namespace: &'a ManifestNamespace<'a>,
-        caller: C,
-        private_mounts: &'a BTreeMap<BuildPath, crate::TreeManifest>,
-        members: &'a BTreeSet<BuildPath>,
-    ) -> Result<Self> {
-        let mut overlay = RuntimeOverlay::new(namespace);
-        overlay.mount_private(private_mounts)?;
-        Ok(Self::from_overlay(
-            overlay,
-            namespace.mount_points().clone(),
-            caller,
-            members,
-        ))
-    }
-
-    const fn from_overlay(
-        overlay: RuntimeOverlay<'a>,
-        mount_points: BTreeSet<BuildPath>,
-        caller: C,
-        members: &'a BTreeSet<BuildPath>,
-    ) -> Self {
-        Self {
-            overlay,
-            mount_points,
-            caller,
-            discovered: BTreeMap::new(),
-            members,
-            absence: BTreeSet::new(),
-            enumerated: BTreeSet::new(),
-            observed_directories: BTreeMap::new(),
-            extended: false,
-            executed_images: Vec::new(),
-        }
-    }
-
-    fn replay<'b>(
-        &mut self,
-        observations: impl IntoIterator<Item = &'b RuntimeObservation>,
-    ) -> Result<()> {
-        for observation in observations {
-            self.observe(observation)
-                .with_context(|| format!("runtime observation {observation:?}"))?;
-        }
-        Ok(())
-    }
-
-    fn discover(
-        &mut self,
-        path: &BuildPath,
-        level: DiscoveryLevel,
-        record_absence: bool,
-    ) -> Result<CallerEntry> {
-        self.discover_with_intent(path, level, record_absence, false)
-    }
-
-    fn discover_with_intent(
-        &mut self,
-        path: &BuildPath,
-        level: DiscoveryLevel,
-        record_absence: bool,
-        observed: bool,
-    ) -> Result<CallerEntry> {
-        let entry = if let Some(cached) = self.discovered.get(path).filter(|cached| {
-            cached.level >= level
-                && (!observed || cached.observed || cached.entry != CallerEntry::Private)
-        }) {
-            cached.entry.clone()
-        } else {
-            let entry = match level {
-                DiscoveryLevel::Member if observed => {
-                    self.caller.observed_member(path, self.extended)?
-                }
-                DiscoveryLevel::Member => self.caller.member(path)?,
-                DiscoveryLevel::Complete => self.caller.discover(path)?,
-            };
-            self.extended |= matches!(entry, CallerEntry::Present(_));
-            // Promotion replaces weaker evidence, rather than retaining
-            // two copies of the path and its now superseded observation.
-            self.discovered.insert(
-                path.clone(),
-                DiscoveredEntry {
-                    level,
-                    entry: entry.clone(),
-                    observed,
-                },
-            );
-            entry
-        };
-        if record_absence && entry == CallerEntry::Absent {
-            self.absence.insert(path.clone());
-        }
-        Ok(entry)
-    }
-
+impl LiveTopology {
     fn lookup(
-        &mut self,
+        &self,
         path: &ObservedPath,
         policy: ResolutionPolicy<'_>,
     ) -> Result<NamespaceLookup<RuntimeNode>> {
-        self.lookup_with_creation(path, policy, false)
+        self.overlay.resolve(path, policy)
     }
 
-    fn materialize_member(&mut self, node: &RuntimeNode) -> Result<()> {
-        if let Some(origin) = &node.origin
-            && self.members.contains(origin)
-        {
-            ensure!(
-                self.discover(origin, DiscoveryLevel::Complete, true)?
-                    == CallerEntry::Present(PathKind::File),
-                "directory member changed before materialization"
-            );
-        }
-        Ok(())
-    }
-
-    fn lookup_with_creation(
-        &mut self,
-        path: &ObservedPath,
-        policy: ResolutionPolicy<'_>,
-        creation: bool,
-    ) -> Result<NamespaceLookup<RuntimeNode>> {
-        self.lookup_with_intent(path, policy, LookupIntent::mutation(creation))
-    }
-
-    fn lookup_with_intent(
-        &mut self,
-        path: &ObservedPath,
-        policy: ResolutionPolicy<'_>,
-        intent: LookupIntent,
-    ) -> Result<NamespaceLookup<RuntimeNode>> {
-        // Any actual lookup (including failed access, metadata or traversal
-        // through a regular-file prefix) promotes a membership-only inode.
-        // Never approve execution which could have observed placeholder bytes
-        // or metadata. Directory enumeration does not perform this promotion.
-        let observed = resolve_path_with_parent(path, policy, |path, from| {
-            if let Some(from) = from {
-                self.caller.parent_step(from, path)?;
-            }
-            Ok(match self.overlay.entry(path)? {
-                PathState::Present(node) => {
-                    if let Some(origin) = &node.origin {
-                        self.caller.used_metadata(origin);
-                    }
-                    self.materialize_member(&node)?;
-                    Some(node)
-                }
-                PathState::CallerAbsent(_) | PathState::PrivateAbsent => None,
-            })
-        })?;
-        if let NamespaceLookup::Failed {
-            path: missing,
-            reason: LookupFailure::Absent,
-            final_component,
-        } = &observed
-        {
-            // The final name allocated by a successful creation is a
-            // precondition, not a selected input. Recheck that precondition
-            // on every receipt replay, but do not salt identity with a new
-            // random name. Earlier ordinary negative probes remain keyed.
-            let created_origin = if intent == LookupIntent::Creation && *final_component {
-                match self.overlay.entry(missing)? {
-                    PathState::CallerAbsent(origin) => Some(origin),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            // Keep hypothetical traversal separate from actual overlay.
-            // Admit missing regular names before their contents: an earlier
-            // candidate can change control flow and make a later failed
-            // lookup irrelevant. Only an attempt that actually saw the
-            // member may promote it to a full input.
-            resolve_path_with_parent(path, policy, |path, from| {
-                if let Some(from) = from {
-                    self.caller.parent_step(from, path)?;
-                }
-                Ok(match self.overlay.entry(path)? {
-                    PathState::Present(node) => {
-                        self.materialize_member(&node)?;
-                        Some(node.kind)
-                    }
-                    PathState::PrivateAbsent => None,
-                    PathState::CallerAbsent(origin) => {
-                        match self.discover_with_intent(
-                            &origin,
-                            DiscoveryLevel::Member,
-                            created_origin.as_ref() != Some(&origin),
-                            intent == LookupIntent::Observation,
-                        )? {
-                            CallerEntry::Present(kind) => Some(kind),
-                            CallerEntry::Absent | CallerEntry::Private => None,
-                        }
-                    }
-                })
-            })?;
-        }
-        Ok(observed)
-    }
-
-    fn present(
-        &mut self,
-        path: &ObservedPath,
-        follow_final: bool,
-    ) -> Result<(BuildPath, RuntimeNode)> {
+    fn present(&self, path: &ObservedPath, follow_final: bool) -> Result<(BuildPath, RuntimeNode)> {
         let NamespaceLookup::Present { path, object } =
             self.lookup(path, ResolutionPolicy::ordinary(follow_final))?
         else {
             anyhow::bail!("successful observation has no runtime inode: {path:?}");
         };
-        if let Some(origin) = &object.origin {
-            self.caller.used(origin, true);
-        }
         Ok((path, object))
     }
 
-    fn absent_destination(&mut self, path: &ObservedPath) -> Result<BuildPath> {
+    fn absent_destination(&self, path: &ObservedPath) -> Result<BuildPath> {
         let NamespaceLookup::Failed {
             path: missing,
             reason: LookupFailure::Absent,
             ..
-        } = self.lookup_with_creation(path, ResolutionPolicy::ordinary(false), true)?
+        } = self.lookup(path, ResolutionPolicy::ordinary(false))?
         else {
             anyhow::bail!("successful creation does not name an absent entry: {path:?}");
         };
@@ -397,357 +58,67 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
         Ok(missing)
     }
 
-    fn observe_directory_membership(
-        &mut self,
-        directory: &BuildPath,
-        node: &RuntimeNode,
-    ) -> Result<()> {
-        if let Some(origin) = &node.origin
-            && self.enumerated.insert(origin.clone())
-        {
-            // Enumerating a caller directory establishes its immediate
-            // membership, including candidates the worker could not see.
-            // New files are captured only in this actually read directory.
-            for name in self.caller.children(origin)? {
-                let current = child(directory, &name)?;
-                if let PathState::CallerAbsent(path) = self.overlay.entry(&current)? {
-                    self.discover_with_intent(&path, DiscoveryLevel::Member, false, true)?;
-                }
-            }
-        }
-        // A partial stream still depends on the admitted directory order
-        // and all its immediate members. Do not retain descendant bytes.
-        let revision = self.overlay.revision();
-        if self
-            .observed_directories
-            .get(directory)
-            .is_none_or(|(current, _)| *current != revision)
-        {
-            let mut names = vec![b".".to_vec(), b"..".to_vec()];
-            for name in self.overlay.children(directory)? {
-                if let PathState::Present(node) = self.overlay.entry(&child(directory, &name)?)?
-                    && let Some(origin) = &node.origin
-                {
-                    self.caller.used(origin, false);
-                }
-                names.push(name);
-            }
-            self.observed_directories
-                .insert(directory.clone(), (revision, names));
-        }
-        Ok(())
-    }
-
-    fn directory_extent(&mut self, path: &ObservedPath, extent: u64) -> Result<()> {
-        let (directory, node) = self.present(path, true)?;
-        ensure!(node.kind.is_directory(), "extent of a non-directory");
-        ensure!(
-            !super::kernel::mounted(&directory),
-            "kernel directory extent is not canonical"
-        );
-        self.observe_directory_membership(&directory, &node)?;
-        let (_, names) = self
-            .observed_directories
-            .get(&directory)
-            .context("missing observed directory")?;
-        ensure!(
-            extent == u64::try_from(names.len())?,
-            "canonical directory extent differs from admitted membership"
-        );
-        Ok(())
-    }
-
-    fn directory(
-        &mut self,
-        path: &ObservedPath,
-        entries: &[DirectoryEntry],
-        cursor: DirectoryCursor,
-        end: bool,
-    ) -> Result<()> {
-        let (directory, node) = self.present(path, true)?;
-        ensure!(node.kind.is_directory(), "enumeration of a non-directory");
-        if super::kernel::mounted(&directory) {
-            // The returned directory records are kernel-platform topology;
-            // names of descriptors (including pipes and sockets) are not
-            // caller filesystem objects. Subsequent named accesses still
-            // require their own lookup evidence.
-            ensure!(
-                node.origin.is_none(),
-                "kernel directory has caller provenance"
-            );
-            return Ok(());
-        }
-        self.observe_directory_membership(&directory, &node)?;
-        for entry in entries {
-            if matches!(entry.name.as_slice(), b"." | b"..") {
-                ensure!(
-                    matches!(entry.kind, 0 | libc::DT_DIR),
-                    "invalid dot directory record"
-                );
-                continue;
-            }
-            let PathState::Present(node) = self.overlay.entry(&child(&directory, &entry.name)?)?
-            else {
-                anyhow::bail!(
-                    "directory record not present in the runtime namespace: {:?}",
-                    entry.name
-                );
-            };
-            let kind = match node.kind {
-                PathKind::Directory => libc::DT_DIR,
-                PathKind::File => libc::DT_REG,
-                PathKind::Symlink(_)
-                | PathKind::MagicLink(_)
-                | PathKind::AnonymousLink(_)
-                | PathKind::ExternalFileLink(_)
-                | PathKind::DescriptorLink { .. } => libc::DT_LNK,
-                PathKind::CharacterDevice => libc::DT_CHR,
-                PathKind::Fifo => libc::DT_FIFO,
-                PathKind::Socket => libc::DT_SOCK,
-            };
-            ensure!(
-                entry.kind == 0 || entry.kind == kind,
-                "directory entry type changed"
-            );
-        }
-        let (_, names) = self
-            .observed_directories
-            .get(&directory)
-            .context("missing observed directory")?;
-        let start = usize::try_from(cursor.start)?;
-        let remaining = names.get(start..).unwrap_or_default();
-        ensure!(
-            cursor.next
-                == cursor
-                    .start
-                    .checked_add(i64::try_from(entries.len())?)
-                    .context("directory cursor overflow")?
-                && if end {
-                    remaining.is_empty()
-                } else {
-                    entries.len() <= remaining.len()
-                        && entries
-                            .iter()
-                            .zip(remaining)
-                            .all(|(entry, name)| entry.name == *name)
-                },
-            "canonical directory page differs from actual admitted membership: {directory:?}"
-        );
-        Ok(())
-    }
-
-    fn missing_exec_interpreters(
-        &mut self,
-        invoked: &NamespaceLookup<RuntimeNode>,
-        chain: &[ObservedPath],
-    ) -> Result<()> {
-        ensure!(
-            matches!(invoked, NamespaceLookup::Present { object, .. } if object.kind == PathKind::File),
-            "interpreter chain without a resolved executable"
-        );
-        let (missing, preceding) = chain.split_last().context("missing interpreter evidence")?;
-        for interpreter in preceding {
-            let (_, node) = self.present(interpreter, true)?;
-            ensure!(
-                node.kind == PathKind::File,
-                "exec interpreter is not a regular file"
-            );
-        }
-        let lookup = self.lookup(missing, ResolutionPolicy::ordinary(true))?;
-        ensure!(
-            matches!(
-                lookup,
-                NamespaceLookup::Failed {
-                    reason: LookupFailure::Absent,
-                    ..
-                }
-            ),
-            "missing exec interpreter contradicts admitted topology"
-        );
-        Ok(())
-    }
-
-    fn record_lookup_content(
-        &mut self,
-        kind: &LookupKind,
-        outcome: &LookupOutcome,
-        observed: &NamespaceLookup<RuntimeNode>,
-    ) {
-        // An open may supply file bytes (including via a later mmap).
-        // O_PATH and metadata/access probes can only consume inode
-        // attributes. A failed exec can inspect the executable format.
-        if matches!(kind, LookupKind::Metadata { .. })
-            && matches!(outcome, LookupOutcome::Success { .. })
-            && let NamespaceLookup::Present { object, .. } = observed
-            && let Some(origin) = &object.origin
-        {
-            self.caller.used_metadata(origin);
-        }
-        let consumes_content = match kind {
-            LookupKind::Open { flags, .. } => {
-                *flags & libc::O_PATH as u64 == 0
-                    && matches!(outcome, LookupOutcome::Success { .. })
-            }
-            LookupKind::Execute { .. } => true,
-            _ => false,
-        };
-        if consumes_content
-            && let NamespaceLookup::Present { object, .. } = observed
-            && let Some(origin) = &object.origin
-        {
-            self.caller.used(origin, true);
-        }
-    }
-
     fn lookup_observation(
         &mut self,
         path: &ObservedPath,
         kind: &LookupKind,
         outcome: &LookupOutcome,
     ) -> Result<()> {
-        let mount_points = self.mount_points.clone();
         let mut policy = lookup_policy(kind)?;
         if matches!(kind, LookupKind::Open { resolve, .. } if resolve & libc::RESOLVE_NO_XDEV != 0)
         {
-            policy.mount_points = Some(&mount_points);
+            policy.mount_points = Some(&self.mount_points);
         }
-        let creation =
-            matches!(kind, LookupKind::Open { flags, .. } if flags & libc::O_CREAT as u64 != 0);
-        let intent = if creation {
-            LookupIntent::Creation
-        } else if matches!(kind, LookupKind::Open { flags, .. } if flags & (libc::O_WRONLY | libc::O_TRUNC) as u64 != 0)
-        {
-            LookupIntent::Mutation
-        } else {
-            LookupIntent::Observation
+        let observed = self.lookup(path, policy)?;
+        let LookupOutcome::Success {
+            resolved,
+            link,
+            opened,
+        } = outcome
+        else {
+            return Ok(());
         };
-        let observed = self.lookup_with_intent(path, policy, intent)?;
-        self.record_lookup_content(kind, outcome, &observed);
-
-        match outcome {
-            LookupOutcome::Error(errno) => {
-                if let LookupKind::Execute {
-                    missing_interpreters,
-                    inaccessible_script,
-                    ..
-                } = kind
-                    && (!missing_interpreters.is_empty() || *inaccessible_script)
+        let node = match observed {
+            NamespaceLookup::Present { path, object } => {
+                validate_success(&path, &object, kind, resolved.as_ref(), link.as_deref())?;
+                if matches!(kind, LookupKind::Open { flags, .. } if flags & libc::O_TMPFILE as u64 == libc::O_TMPFILE as u64)
                 {
-                    ensure!(
-                        *errno == libc::ENOENT
-                            && missing_interpreters.len() <= 8
-                            && (!*inaccessible_script || missing_interpreters.is_empty()),
-                        "invalid failed executable interpreter evidence"
-                    );
-                    if *inaccessible_script {
-                        ensure!(
-                            matches!(observed, NamespaceLookup::Present { object, .. } if object.kind == PathKind::File),
-                            "inaccessible script does not name an admitted file"
-                        );
-                        return Ok(());
+                    // An allocation whose descriptor was already closed
+                    // cannot participate in any later descriptor operation.
+                    if opened.is_some() {
+                        self.overlay.unnamed_file(Some(path))
+                    } else {
+                        object
                     }
-                    return self.missing_exec_interpreters(&observed, missing_interpreters);
+                } else {
+                    object
                 }
-                validate_error(&observed, *errno, kind)
             }
-            LookupOutcome::Success {
-                resolved,
-                link,
-                opened,
-            } => {
-                let node = match observed {
-                    NamespaceLookup::Present { path, object } => {
-                        validate_success(&path, &object, kind, resolved.as_ref(), link.as_deref())?;
-                        if matches!(kind, LookupKind::Open { flags, .. } if flags & libc::O_TMPFILE as u64 == libc::O_TMPFILE as u64)
-                        {
-                            // An allocation whose descriptor was already closed
-                            // cannot participate in any later descriptor operation.
-                            if opened.is_some() {
-                                self.overlay.unnamed_file(Some(path))
-                            } else {
-                                object
-                            }
-                        } else {
-                            object
-                        }
-                    }
-                    NamespaceLookup::Failed {
-                        path: missing,
-                        reason: LookupFailure::Absent,
-                        final_component: true,
-                    } if matches!(kind, LookupKind::Open { flags, .. } if flags & libc::O_CREAT as u64 != 0) =>
-                    {
-                        let resolved = resolved
-                            .as_ref()
-                            .context("created file has no descriptor path")?;
-                        ensure!(
-                            resolved.as_bytes() == missing.as_bytes(),
-                            "creation did not reach missing component"
-                        );
-                        self.overlay.create(missing.clone(), PathKind::File);
-                        let PathState::Present(node) = self.overlay.entry(&missing)? else {
-                            anyhow::bail!("created inode unavailable")
-                        };
-                        node
-                    }
-                    NamespaceLookup::Failed { .. } => anyhow::bail!(
-                        "successful runtime lookup contradicts admitted topology: {path:?}"
-                    ),
+            NamespaceLookup::Failed {
+                path: missing,
+                reason: LookupFailure::Absent,
+                final_component: true,
+            } if matches!(kind, LookupKind::Open { flags, .. } if flags & libc::O_CREAT as u64 != 0) =>
+            {
+                let resolved = resolved
+                    .as_ref()
+                    .context("created file has no descriptor path")?;
+                ensure!(
+                    resolved.as_bytes() == missing.as_bytes(),
+                    "creation did not reach missing component"
+                );
+                self.overlay.create(missing.clone(), PathKind::File);
+                let PathState::Present(node) = self.overlay.entry(&missing)? else {
+                    anyhow::bail!("created inode unavailable")
                 };
-                if let Some(opened) = opened {
-                    self.overlay.remember_descriptor(*opened, node)?;
-                }
-                Ok(())
+                node
             }
-        }
-    }
-
-    fn failed_mutation(
-        &mut self,
-        path: &ObservedPath,
-        target: Option<&ObservedPath>,
-        kind: &MutationKind,
-        errno: i32,
-    ) -> Result<()> {
-        let creates_path = matches!(
-            kind,
-            MutationKind::CreateDirectory
-                | MutationKind::CreateNode { .. }
-                | MutationKind::Symlink { .. }
-        );
-        let lookup = self.lookup_with_creation(
-            path,
-            ResolutionPolicy::ordinary(mutation_follows(kind)),
-            creates_path,
-        )?;
-        if let Some(target) = target {
-            // A failed output allocation still checks the caller for
-            // shadowing, but its final destination name is not an
-            // independent negative search. In particular a cross-mount
-            // hardlink can fail before the compiler copies the same
-            // bytes to a freshly allocated output.
-            let creates_target = match kind {
-                MutationKind::Hardlink { .. } => true,
-                MutationKind::Rename { flags } => flags & u64::from(libc::RENAME_EXCHANGE) == 0,
-                _ => false,
-            };
-            self.lookup_with_creation(target, ResolutionPolicy::ordinary(false), creates_target)?;
-        }
-        // Mutation errors may depend on both operands and write policy;
-        // the immutable root, recorded predecessors and operation
-        // semantics establish those outcomes. Check source absence
-        // where the kernel must resolve it.
-        if errno == libc::ENOENT && target.is_none() && !creates_path {
-            ensure!(
-                matches!(
-                    lookup,
-                    NamespaceLookup::Failed {
-                        reason: LookupFailure::Absent,
-                        ..
-                    }
-                ),
-                "mutation ENOENT contradicts admitted topology"
-            );
+            NamespaceLookup::Failed { .. } => {
+                anyhow::bail!("successful runtime lookup contradicts admitted topology: {path:?}")
+            }
+        };
+        if let Some(opened) = opened {
+            self.overlay.remember_descriptor(*opened, node)?;
         }
         Ok(())
     }
@@ -759,8 +130,8 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
         kind: &MutationKind,
         outcome: &LookupOutcome,
     ) -> Result<()> {
-        if let LookupOutcome::Error(errno) = outcome {
-            return self.failed_mutation(path, target, kind, *errno);
+        if matches!(outcome, LookupOutcome::Error(_)) {
+            return Ok(());
         }
         match kind {
             MutationKind::CreateDirectory => {
@@ -789,11 +160,7 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
             MutationKind::Rename { flags } => {
                 let (source, _) = self.present(path, false)?;
                 let target = target.context("missing rename destination")?;
-                let destination = match self.lookup_with_creation(
-                    target,
-                    ResolutionPolicy::ordinary(false),
-                    true,
-                )? {
+                let destination = match self.lookup(target, ResolutionPolicy::ordinary(false))? {
                     NamespaceLookup::Present { path, .. } => path,
                     NamespaceLookup::Failed {
                         reason: LookupFailure::Absent,
@@ -923,27 +290,8 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
                 self.overlay.kernel_entries(&BTreeMap::new());
                 result
             }
-            RuntimeObservation::Directory {
-                path,
-                entries,
-                kernel_entries,
-                cursor,
-                end,
-            } => {
-                self.install_kernel_entries(kernel_entries)?;
-                let result = self.directory(path, entries, *cursor, *end);
-                self.overlay.kernel_entries(&BTreeMap::new());
-                result
-            }
-            RuntimeObservation::DirectoryExtent {
-                path,
-                extent,
-                kernel_entries,
-            } => {
-                self.install_kernel_entries(kernel_entries)?;
-                let result = self.directory_extent(path, *extent);
-                self.overlay.kernel_entries(&BTreeMap::new());
-                result
+            RuntimeObservation::Directory { .. } | RuntimeObservation::DirectoryExtent { .. } => {
+                Ok(())
             }
             RuntimeObservation::Mutation {
                 path,
@@ -974,7 +322,7 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
     }
 }
 
-pub(crate) fn mutation_follows(kind: &MutationKind) -> bool {
+pub fn mutation_follows(kind: &MutationKind) -> bool {
     matches!(
         kind,
         MutationKind::Truncate | MutationKind::Metadata { follow_final: true }
@@ -1001,7 +349,7 @@ fn creation_parent(path: &ObservedPath) -> Result<(ObservedPath, &[u8])> {
     Ok((ObservedPath::new(prefix[..split.max(1)].to_vec())?, name))
 }
 
-pub(crate) fn lookup_policy(kind: &LookupKind) -> Result<ResolutionPolicy<'_>> {
+pub fn lookup_policy(kind: &LookupKind) -> Result<ResolutionPolicy<'_>> {
     let follow = match kind {
         LookupKind::Open { flags, .. } => {
             flags & libc::O_NOFOLLOW as u64 == 0
@@ -1064,59 +412,6 @@ pub(crate) fn lookup_policy(kind: &LookupKind) -> Result<ResolutionPolicy<'_>> {
     Ok(policy)
 }
 
-fn validate_error(
-    lookup: &NamespaceLookup<RuntimeNode>,
-    errno: i32,
-    kind: &LookupKind,
-) -> Result<()> {
-    let reason = match errno {
-        libc::ENOENT => LookupFailure::Absent,
-        libc::ENOTDIR => LookupFailure::NotDirectory,
-        libc::ELOOP => LookupFailure::SymlinkLoop,
-        libc::ENAMETOOLONG => LookupFailure::NameTooLong,
-        libc::EXDEV => LookupFailure::BoundaryEscape,
-        // These failures do not imply absence. Their existing immutable
-        // dependencies and operation semantics remain part of the key.
-        _ => return Ok(()),
-    };
-    if let NamespaceLookup::Failed { reason: actual, .. } = lookup {
-        ensure!(
-            *actual == reason,
-            "failed lookup contradicts admitted topology: {lookup:?}, errno {errno}"
-        );
-    } else if let NamespaceLookup::Present { object, .. } = lookup {
-        // The operation may impose a requirement beyond traversal.
-        let operation_error = match kind {
-            LookupKind::Open { flags, resolve, .. } => {
-                (errno == libc::ENOTDIR
-                    && flags & libc::O_DIRECTORY as u64 != 0
-                    && !object.kind.is_directory())
-                    || (errno == libc::ELOOP
-                        && object.kind.symlink_target().is_some()
-                        && (flags & libc::O_NOFOLLOW as u64 != 0
-                            || resolve & libc::RESOLVE_NO_SYMLINKS != 0))
-            }
-            LookupKind::ChangeDirectory | LookupKind::Enumerate => {
-                errno == libc::ENOTDIR && !object.kind.is_directory()
-            }
-            LookupKind::Execute { flags, .. } => {
-                errno == libc::ELOOP
-                    && flags & libc::AT_SYMLINK_NOFOLLOW as u64 != 0
-                    && object.kind.symlink_target().is_some()
-            }
-            // exec can fail ENOENT because an interpreter is absent. The
-            // observer must report the interpreter lookup separately before
-            // that failure can be approved.
-            _ => false,
-        };
-        ensure!(
-            operation_error,
-            "lookup error is not established by admitted topology: {lookup:?}, errno {errno}"
-        );
-    }
-    Ok(())
-}
-
 fn validate_success(
     path: &BuildPath,
     node: &RuntimeNode,
@@ -1172,99 +467,33 @@ fn validate_success(
     Ok(())
 }
 
-/// Replay actual execution against the exact admitted namespace.
-///
-/// The caller records any new immutable nodes while resolving absent
-/// names; if any exist, this attempt must be discarded. Final evidence
-/// binds negative caller lookups, not incidental generated inode names.
-///
-/// # Errors
-/// Malformed or inconsistent receipt, unsupported semantics, or a caller
-/// namespace that cannot establish an input.
-pub fn reconcile<'a>(
-    namespace: &'a ManifestNamespace<'a>,
-    caller: &mut impl CallerNamespace,
-    receipt: &'a RuntimeReceipt,
-    authorized_private_mounts: &BTreeSet<BuildPath>,
-    members: &'a BTreeSet<BuildPath>,
-) -> Result<Validation> {
-    receipt.validate()?;
-    ensure!(
-        receipt.private_mounts.keys().eq(authorized_private_mounts),
-        "runtime receipt private mounts differ from execution contract"
-    );
-    let mut replay = Reconciliation::new(namespace, caller, &receipt.private_mounts, members)?;
-    replay.replay(&receipt.observations)?;
-    if replay.extended {
-        return Ok(Validation::Retry);
-    }
-    replay.caller.negative_witnesses(&replay.absence);
-    Ok(Validation::Verified(absence_identity(&replay.absence)?))
-}
+/// Maintain logical inode identities for one running compiler.
+pub struct LiveReplay(LiveTopology);
 
-#[cfg(all(
-    feature = "normalized-discovery",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-struct AdmittedOnly;
-
-#[cfg(all(
-    feature = "normalized-discovery",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-impl CallerNamespace for AdmittedOnly {
-    fn discover(&mut self, _: &BuildPath) -> Result<CallerEntry> {
-        Ok(CallerEntry::Private)
-    }
-
-    fn children(&mut self, _: &BuildPath) -> Result<Vec<Vec<u8>>> {
-        Ok(Vec::new())
-    }
-}
-
-#[cfg(all(
-    feature = "normalized-discovery",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-/// Apply each completed topology operation once on the worker. The origin
-/// still independently reconciles the receipt; this replay only provides
-/// the same semantic inode identities to the compiler's syscall ABI.
-pub(crate) struct LiveReplay(Reconciliation<'static, AdmittedOnly>);
-
-#[cfg(all(
-    feature = "normalized-discovery",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 impl LiveReplay {
-    pub(crate) fn new(
+    pub fn new(
         namespace: &ManifestNamespace<'_>,
-        private_mounts: &BTreeMap<BuildPath, crate::TreeManifest>,
+        private_mounts: BTreeMap<BuildPath, crate::TreeManifest>,
     ) -> Result<Self> {
-        static NO_MEMBERS: BTreeSet<BuildPath> = BTreeSet::new();
-        Ok(Self(Reconciliation::from_overlay(
-            RuntimeOverlay::owned(namespace.clone().into_owned(), private_mounts.clone())?,
-            namespace.mount_points().clone(),
-            AdmittedOnly,
-            &NO_MEMBERS,
-        )))
+        Ok(Self(LiveTopology {
+            overlay: RuntimeOverlay::owned(namespace.clone().into_owned(), private_mounts)?,
+            mount_points: namespace.mount_points().clone(),
+            executed_images: Vec::new(),
+        }))
     }
 
-    pub(crate) fn shadowed_link_operands(
+    pub fn shadowed_link_operands(
         &self,
         missing: &BTreeSet<ObservedPath>,
     ) -> Result<BTreeSet<ObservedPath>> {
         shadowed_operands(&self.0.overlay, missing)
     }
 
-    pub(crate) fn extend_root(&mut self, next: &crate::TreeManifest) -> Result<()> {
+    pub fn extend_root(&mut self, next: &crate::TreeManifest) -> Result<()> {
         self.0.overlay.extend_root(next)
     }
 
-    pub(crate) fn record(&mut self, observation: &RuntimeObservation) -> Result<()> {
+    pub fn record(&mut self, observation: &RuntimeObservation) -> Result<()> {
         // Read-only operations cannot affect inode topology. Reserved
         // blocking opens are handled by the observer before reaching here.
         if matches!(
@@ -1289,7 +518,7 @@ impl LiveReplay {
     /// Mount IDs describe namespace boundaries, rather than backing inode
     /// groups. Use an ordinal of the declared topology, never a worker
     /// kernel mount ID. Late per-file bindings are implementation details.
-    pub(crate) fn mount_number(&self, path: Option<&BuildPath>, unique: bool) -> Result<u64> {
+    pub fn mount_number(&self, path: Option<&BuildPath>, unique: bool) -> Result<u64> {
         let points = &self.0.mount_points;
         let ordinal = path.map_or_else(
             || points.len() + 2,
@@ -1311,7 +540,7 @@ impl LiveReplay {
         Ok(if unique { (1 << 32) + number } else { number })
     }
 
-    pub(crate) fn descriptor_identity(
+    pub fn descriptor_identity(
         &self,
         opened: u64,
     ) -> Result<Option<super::overlay::LogicalIdentity>> {
@@ -1320,7 +549,7 @@ impl LiveReplay {
             .logical_identity(self.0.overlay.descriptor(opened)?)
     }
 
-    pub(crate) fn lookup_identity(
+    pub fn lookup_identity(
         &mut self,
         operand: &ObservedPath,
         kind: &LookupKind,
@@ -1339,7 +568,7 @@ impl LiveReplay {
         result
     }
 
-    pub(crate) fn directory_identities(
+    pub fn directory_identities(
         &mut self,
         operand: &ObservedPath,
         names: &[DirectoryEntry],
@@ -1371,32 +600,6 @@ impl LiveReplay {
     }
 }
 
-/// Replay the completed prefix against the worker's own admitted root.
-/// No caller discovery occurs here: the origin still has to reconcile
-/// the complete receipt before it can authorize reuse or publication.
-#[cfg(all(
-    feature = "normalized-discovery",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-pub(crate) fn shadowed_link_operands<'a>(
-    namespace: &'a ManifestNamespace<'a>,
-    private_mounts: &'a BTreeMap<BuildPath, crate::TreeManifest>,
-    observations: impl IntoIterator<Item = &'a RuntimeObservation>,
-    missing: impl IntoIterator<Item = &'a ObservedPath>,
-) -> Result<BTreeSet<ObservedPath>> {
-    let members = BTreeSet::new();
-    let mut caller = AdmittedOnly;
-    let mut replay = Reconciliation::new(namespace, &mut caller, private_mounts, &members)?;
-    replay.replay(observations)?;
-    shadowed_operands(&replay.overlay, missing)
-}
-
-#[cfg(all(
-    feature = "normalized-discovery",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 fn shadowed_operands<'a>(
     overlay: &RuntimeOverlay<'_>,
     missing: impl IntoIterator<Item = &'a ObservedPath>,
@@ -1427,66 +630,13 @@ fn shadowed_operands<'a>(
     Ok(shadowed)
 }
 
-/// Identity of a complete set of independently verified absent names.
-///
-/// # Errors
-/// The witness set cannot be encoded.
-pub fn absence_identity(paths: &BTreeSet<BuildPath>) -> Result<ContentId> {
-    Ok(ContentId(typed_digest(
-        b"sccache-runtime-absence-v2\0",
-        paths,
-    )?))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BlobRef, TreeEntry, TreeManifest, TreeMetadata, TreePath};
-
-    #[derive(Default)]
-    struct Caller {
-        nodes: BTreeMap<BuildPath, PathKind>,
-        probed: BTreeSet<BuildPath>,
-        materialized: BTreeSet<BuildPath>,
-        enumerated: BTreeSet<BuildPath>,
-        member_calls: usize,
-        materialization_calls: usize,
-    }
-
-    impl CallerNamespace for Caller {
-        fn discover(&mut self, path: &BuildPath) -> Result<CallerEntry> {
-            self.materialization_calls += 1;
-            self.materialized.insert(path.clone());
-            self.member(path)
-        }
-
-        fn member(&mut self, path: &BuildPath) -> Result<CallerEntry> {
-            self.member_calls += 1;
-            self.probed.insert(path.clone());
-            Ok(self
-                .nodes
-                .get(path)
-                .cloned()
-                .map_or(CallerEntry::Absent, CallerEntry::Present))
-        }
-
-        fn children(&mut self, path: &BuildPath) -> Result<Vec<Vec<u8>>> {
-            self.enumerated.insert(path.clone());
-            let prefix = [path.as_bytes(), b"/"].concat();
-            Ok(self
-                .nodes
-                .keys()
-                .filter_map(|name| {
-                    let name = name.as_bytes().strip_prefix(prefix.as_slice())?;
-                    (!name.contains(&b'/')).then(|| name.to_vec())
-                })
-                .collect())
-        }
-    }
-
-    fn path(bytes: &[u8]) -> Result<BuildPath> {
-        BuildPath::new(bytes.to_vec())
-    }
+    use crate::{
+        BlobRef, ContentId, TreeEntry, TreeManifest, TreeMetadata, TreePath,
+        runtime_receipt::RuntimeReceipt,
+    };
 
     fn operand(bytes: &[u8]) -> Result<ObservedPath> {
         ObservedPath::new(bytes.to_vec())
@@ -1559,64 +709,6 @@ mod tests {
     }
 
     #[test]
-    fn search_shadowing_appears_even_when_the_original_selection_is_unchanged() -> Result<()> {
-        let manifest = baseline()?;
-        let ns = ManifestNamespace::new(&manifest, std::collections::BTreeMap::new())?;
-        let receipt = receipt(vec![
-            open(
-                b"/src/nested/selected",
-                libc::O_RDONLY,
-                LookupOutcome::Error(libc::ENOENT),
-            )?,
-            open(b"/lib/selected", libc::O_RDONLY, opened(b"/lib/selected")?)?,
-        ])?;
-        let mut caller = Caller::default();
-        let Validation::Verified(initial) = reconcile(
-            &ns,
-            &mut caller,
-            &receipt,
-            &BTreeSet::new(),
-            &BTreeSet::new(),
-        )?
-        else {
-            anyhow::bail!("absent candidate must permit existing selection");
-        };
-        assert_eq!(caller.probed, BTreeSet::from([path(b"/src/nested")?]));
-        caller.nodes.extend([
-            (path(b"/src/nested")?, PathKind::Directory),
-            (path(b"/src/nested/selected")?, PathKind::File),
-        ]);
-        assert_eq!(
-            reconcile(
-                &ns,
-                &mut caller,
-                &receipt,
-                &BTreeSet::new(),
-                &BTreeSet::new()
-            )?,
-            Validation::Retry
-        );
-        assert!(caller.probed.contains(&path(b"/src/nested/selected")?));
-        caller.nodes.clear();
-        assert_eq!(
-            reconcile(
-                &ns,
-                &mut caller,
-                &receipt,
-                &BTreeSet::new(),
-                &BTreeSet::new()
-            )?,
-            Validation::Verified(initial)
-        );
-        Ok(())
-    }
-
-    #[cfg(all(
-        feature = "normalized-discovery",
-        target_env = "gnu",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    #[test]
     fn live_link_misses_follow_the_observed_overlay_not_the_baseline() -> Result<()> {
         let manifest = baseline()?;
         let ns = ManifestNamespace::new(&manifest, BTreeMap::new())?;
@@ -1658,12 +750,11 @@ mod tests {
         .into_iter()
         .map(operand)
         .collect::<Result<BTreeSet<_>>>()?;
-        let shadowed = shadowed_link_operands(
-            &ns,
-            &receipt.private_mounts,
-            &receipt.observations,
-            &missing,
-        )?;
+        let mut live = LiveReplay::new(&ns, receipt.private_mounts.clone())?;
+        for observation in &receipt.observations {
+            live.record(observation)?;
+        }
+        let shadowed = live.shadowed_link_operands(&missing)?;
         assert_eq!(
             shadowed,
             [
@@ -1680,196 +771,6 @@ mod tests {
     }
 
     #[test]
-    fn generated_directory_is_not_an_origin_inventory() -> Result<()> {
-        let manifest = baseline()?;
-        let ns = ManifestNamespace::new(&manifest, std::collections::BTreeMap::new())?;
-        let directory = operand(b"/tmp/generated")?;
-        let receipt = receipt(vec![
-            RuntimeObservation::Mutation {
-                path: directory.clone(),
-                target: None,
-                kind: MutationKind::CreateDirectory,
-                kernel_entries: BTreeMap::new(),
-                outcome: LookupOutcome::Success {
-                    resolved: None,
-                    link: None,
-                    opened: None,
-                },
-            },
-            open(
-                b"/tmp/generated/object",
-                libc::O_CREAT | libc::O_WRONLY,
-                opened(b"/tmp/generated/object")?,
-            )?,
-            open(
-                b"/tmp/generated/object",
-                libc::O_RDONLY,
-                opened(b"/tmp/generated/object")?,
-            )?,
-            open(
-                b"/tmp/generated/absent",
-                libc::O_RDONLY,
-                LookupOutcome::Error(libc::ENOENT),
-            )?,
-            RuntimeObservation::Directory {
-                path: directory,
-                entries: vec![super::super::DirectoryEntry {
-                    name: b"object".to_vec(),
-                    kind: libc::DT_REG,
-                }],
-                end: false,
-                cursor: DirectoryCursor {
-                    task: 1,
-                    descriptor: 3,
-                    start: 2,
-                    next: 3,
-                },
-                kernel_entries: BTreeMap::new(),
-            },
-        ])?;
-        let mut caller = Caller::default();
-        assert!(matches!(
-            reconcile(
-                &ns,
-                &mut caller,
-                &receipt,
-                &BTreeSet::new(),
-                &BTreeSet::new()
-            )?,
-            Validation::Verified(_)
-        ));
-        assert_eq!(caller.probed, BTreeSet::from([path(b"/tmp/generated")?]));
-        assert!(caller.enumerated.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn directory_seek_end_binds_exact_extent_without_reading_entries() -> Result<()> {
-        let manifest = baseline()?;
-        let ns = ManifestNamespace::new(&manifest, BTreeMap::new())?;
-        let observation = |extent| {
-            receipt(vec![RuntimeObservation::DirectoryExtent {
-                path: operand(b"/lib")?,
-                extent,
-                kernel_entries: BTreeMap::new(),
-            }])
-        };
-        let verify = |caller: &mut Caller, extent| {
-            reconcile(
-                &ns,
-                caller,
-                &observation(extent)?,
-                &BTreeSet::new(),
-                &BTreeSet::new(),
-            )
-        };
-        let mut caller = Caller::default();
-        assert!(matches!(verify(&mut caller, 3)?, Validation::Verified(_)));
-        assert!(caller.enumerated.contains(&path(b"/lib")?));
-        assert!(verify(&mut Caller::default(), 4).is_err());
-        let mut caller = Caller::default();
-        caller.nodes.insert(path(b"/lib/new")?, PathKind::File);
-        assert_eq!(verify(&mut caller, 3)?, Validation::Retry);
-        assert!(!caller.probed.contains(&path(b"/lib/new/child")?));
-        assert!(!caller.materialized.contains(&path(b"/lib/new")?));
-        Ok(())
-    }
-
-    #[test]
-    fn enumeration_extends_only_immediate_caller_membership() -> Result<()> {
-        let manifest = baseline()?;
-        let ns = ManifestNamespace::new(&manifest, std::collections::BTreeMap::new())?;
-        let receipt = receipt(vec![RuntimeObservation::Directory {
-            path: operand(b"/src")?,
-            entries: vec![],
-            end: true,
-            cursor: DirectoryCursor {
-                task: 1,
-                descriptor: 3,
-                start: 2,
-                next: 2,
-            },
-            kernel_entries: BTreeMap::new(),
-        }])?;
-        let mut caller = Caller::default();
-        caller.nodes.extend([
-            (path(b"/src/new")?, PathKind::Directory),
-            (path(b"/src/new/file")?, PathKind::File),
-            (path(b"/lib/unrelated")?, PathKind::File),
-        ]);
-        assert_eq!(
-            reconcile(
-                &ns,
-                &mut caller,
-                &receipt,
-                &BTreeSet::new(),
-                &BTreeSet::new()
-            )?,
-            Validation::Retry
-        );
-        assert_eq!(caller.probed, BTreeSet::from([path(b"/src/new")?]));
-        assert_eq!(caller.enumerated, BTreeSet::from([path(b"/src")?]));
-        Ok(())
-    }
-    #[test]
-    fn private_seed_is_verified_without_consulting_or_extending_caller_inputs() -> Result<()> {
-        let manifest = baseline()?;
-        let ns = ManifestNamespace::new(&manifest, BTreeMap::new())?;
-        let mut receipt = receipt(vec![
-            open(
-                b"/tmp/worker/seed",
-                libc::O_RDONLY,
-                opened(b"/tmp/worker/seed")?,
-            )?,
-            open(
-                b"/tmp/worker/missing",
-                libc::O_RDONLY,
-                LookupOutcome::Error(libc::ENOENT),
-            )?,
-        ])?;
-        let point = path(b"/tmp/worker")?;
-        let seed = TreeManifest {
-            root: TreeMetadata::COMPILER_DIRECTORY,
-            entries: BTreeMap::from([(
-                TreePath::new(b"seed".to_vec())?,
-                TreeEntry::File {
-                    blob: BlobRef {
-                        id: ContentId::of(b"worker-local"),
-                        size: 12,
-                    },
-                    metadata: TreeMetadata::compiler_file(0o644),
-                },
-            )]),
-        };
-        receipt.private_mounts.insert(point.clone(), seed);
-        let mut caller = Caller::default();
-        caller
-            .nodes
-            .insert(path(b"/tmp/worker/missing")?, PathKind::File);
-        assert!(
-            reconcile(
-                &ns,
-                &mut caller,
-                &receipt,
-                &BTreeSet::new(),
-                &BTreeSet::new()
-            )
-            .is_err()
-        );
-        assert!(matches!(
-            reconcile(
-                &ns,
-                &mut caller,
-                &receipt,
-                &BTreeSet::from([point]),
-                &BTreeSet::new()
-            )?,
-            Validation::Verified(_)
-        ));
-        assert!(caller.probed.is_empty());
-        Ok(())
-    }
-    #[test]
     fn only_a_missing_final_name_can_be_created_even_through_symlinks() -> Result<()> {
         let mut manifest = baseline()?;
         manifest.entries.insert(
@@ -1880,22 +781,19 @@ mod tests {
             },
         );
         let ns = ManifestNamespace::new(&manifest, BTreeMap::new())?;
-        let mut caller = Caller::default();
         let create = libc::O_CREAT | libc::O_WRONLY;
         let successful = receipt(vec![
             open(b"/src/link", create, opened(b"/src/target")?)?,
             open(b"/src/target", libc::O_RDONLY, opened(b"/src/target")?)?,
         ])?;
-        assert!(matches!(
-            reconcile(
-                &ns,
-                &mut caller,
-                &successful,
-                &BTreeSet::new(),
-                &BTreeSet::new()
-            )?,
-            Validation::Verified(_)
-        ));
+        let verify = |receipt: &RuntimeReceipt| -> Result<()> {
+            let mut live = LiveReplay::new(&ns, receipt.private_mounts.clone())?;
+            for event in &receipt.observations {
+                live.record(event)?;
+            }
+            Ok(())
+        };
+        verify(&successful)?;
 
         // A missing ancestor sharing the destination's basename must
         // not be treated as the final component of a successful mkdir.
@@ -1910,598 +808,13 @@ mod tests {
                 opened: None,
             },
         }])?;
-        assert!(
-            reconcile(
-                &ns,
-                &mut caller,
-                &invalid,
-                &BTreeSet::new(),
-                &BTreeSet::new()
-            )
-            .is_err()
-        );
+        assert!(verify(&invalid).is_err());
         let invalid = receipt(vec![open(
             b"/src/target/target",
             create,
             opened(b"/src/target")?,
         )?])?;
-        assert!(
-            reconcile(
-                &ns,
-                &mut caller,
-                &invalid,
-                &BTreeSet::new(),
-                &BTreeSet::new()
-            )
-            .is_err()
-        );
-        Ok(())
-    }
-    #[test]
-    fn caller_evidence_promotes_membership_once_and_retains_later_absence_witnesses() -> Result<()>
-    {
-        let manifest = baseline()?;
-        let ns = ManifestNamespace::new(&manifest, BTreeMap::new())?;
-        let file = path(b"/src/member")?;
-        let missing = path(b"/src/missing")?;
-        let mut caller = Caller::default();
-        caller.nodes.insert(file.clone(), PathKind::File);
-        let private = BTreeMap::new();
-        let members = BTreeSet::new();
-        let mut replay = Reconciliation::new(&ns, &mut caller, &private, &members)?;
-        for level in [
-            DiscoveryLevel::Member,
-            DiscoveryLevel::Member,
-            DiscoveryLevel::Complete,
-            DiscoveryLevel::Complete,
-            DiscoveryLevel::Member,
-        ] {
-            assert_eq!(
-                replay.discover(&file, level, false)?,
-                CallerEntry::Present(PathKind::File)
-            );
-        }
-        // The first missing name is a creation precondition; a later
-        // ordinary lookup of the same name must still key the absence.
-        assert_eq!(
-            replay.discover(&missing, DiscoveryLevel::Member, false)?,
-            CallerEntry::Absent
-        );
-        assert_eq!(replay.absence, BTreeSet::new());
-        assert_eq!(
-            replay.discover(&missing, DiscoveryLevel::Member, true)?,
-            CallerEntry::Absent
-        );
-        assert_eq!(replay.absence, BTreeSet::from([missing]));
-        drop(replay);
-        assert_eq!(caller.materialization_calls, 1);
-        assert_eq!(caller.member_calls, 3);
-        assert_eq!(caller.materialized, BTreeSet::from([file]));
-        Ok(())
-    }
-
-    #[test]
-    fn enumeration_is_not_a_file_content_dependency_until_lookup() -> Result<()> {
-        let mut manifest = baseline()?;
-        let member = path(b"/src/member")?;
-        manifest.entries.insert(
-            TreePath::new(b"src/member".to_vec())?,
-            TreeEntry::File {
-                blob: BlobRef {
-                    id: ContentId::of(b""),
-                    size: 0,
-                },
-                metadata: TreeMetadata::MEMBERSHIP_FILE,
-            },
-        );
-        let ns = ManifestNamespace::new(&manifest, BTreeMap::new())?;
-        let mut caller = Caller::default();
-        caller.nodes.insert(member.clone(), PathKind::File);
-        let members = BTreeSet::from([member.clone()]);
-        let enumeration = RuntimeObservation::Directory {
-            path: operand(b"/src")?,
-            entries: vec![super::super::DirectoryEntry {
-                name: b"member".to_vec(),
-                kind: libc::DT_REG,
-            }],
-            end: false,
-            cursor: DirectoryCursor {
-                task: 1,
-                descriptor: 3,
-                start: 2,
-                next: 3,
-            },
-            kernel_entries: BTreeMap::new(),
-        };
-        let read = receipt(vec![enumeration.clone()])?;
-        assert!(matches!(
-            reconcile(&ns, &mut caller, &read, &BTreeSet::new(), &members)?,
-            Validation::Verified(_)
-        ));
-        assert!(caller.probed.is_empty());
-        // Even a failed open of the provisional marker must force a
-        // new attempt with real contents; it cannot certify failure.
-        let read = receipt(vec![
-            enumeration,
-            open(
-                b"/src/member",
-                libc::O_RDONLY,
-                LookupOutcome::Error(libc::EACCES),
-            )?,
-        ])?;
-        assert_eq!(
-            reconcile(&ns, &mut caller, &read, &BTreeSet::new(), &members)?,
-            Validation::Retry
-        );
-        assert_eq!(caller.probed, BTreeSet::from([member]));
-        Ok(())
-    }
-
-    #[test]
-    fn creation_names_are_rechecked_but_not_salted_into_action_identity() -> Result<()> {
-        let manifest = baseline()?;
-        let ns = ManifestNamespace::new(&manifest, BTreeMap::new())?;
-        let mut caller = Caller::default();
-        let create = |name| {
-            receipt(vec![open(
-                name,
-                libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY,
-                opened(name)?,
-            )?])
-        };
-        let first = create(b"/tmp/generated-a")?;
-        let second = create(b"/tmp/generated-b")?;
-        let verify = |caller: &mut Caller, receipt: &RuntimeReceipt| {
-            reconcile(&ns, caller, receipt, &BTreeSet::new(), &BTreeSet::new())
-        };
-        assert_eq!(verify(&mut caller, &first)?, verify(&mut caller, &second)?);
-        assert_eq!(
-            caller.probed,
-            BTreeSet::from([path(b"/tmp/generated-a")?, path(b"/tmp/generated-b")?])
-        );
-        let explicit = receipt(vec![
-            open(
-                b"/tmp/generated-a",
-                libc::O_RDONLY,
-                LookupOutcome::Error(libc::ENOENT),
-            )?,
-            open(
-                b"/tmp/generated-a",
-                libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY,
-                opened(b"/tmp/generated-a")?,
-            )?,
-        ])?;
-        assert_ne!(
-            verify(&mut caller, &first)?,
-            verify(&mut caller, &explicit)?
-        );
-        caller
-            .nodes
-            .insert(path(b"/tmp/generated-a")?, PathKind::File);
-        assert_eq!(verify(&mut caller, &first)?, Validation::Retry);
-        Ok(())
-    }
-    #[test]
-    fn failed_allocations_preserve_required_source_and_parent_absence() -> Result<()> {
-        let manifest = baseline()?;
-        let ns = ManifestNamespace::new(&manifest, BTreeMap::new())?;
-        let verify = |observation| {
-            reconcile(
-                &ns,
-                &mut Caller::default(),
-                &receipt(vec![observation])?,
-                &BTreeSet::new(),
-                &BTreeSet::new(),
-            )
-        };
-        let open_output = |name| {
-            open(
-                name,
-                libc::O_CREAT | libc::O_WRONLY,
-                LookupOutcome::Error(libc::EACCES),
-            )
-        };
-        assert_eq!(
-            verify(open_output(b"/src/output-a")?)?,
-            verify(open_output(b"/src/output-b")?)?,
-        );
-        let mutate = |source, target, kind, errno| -> Result<_> {
-            Ok(RuntimeObservation::Mutation {
-                path: operand(source)?,
-                target: Some(operand(target)?),
-                kind,
-                outcome: LookupOutcome::Error(errno),
-                kernel_entries: BTreeMap::new(),
-            })
-        };
-        let link = |source, target| {
-            mutate(
-                source,
-                target,
-                MutationKind::Hardlink { flags: 0 },
-                libc::ENOENT,
-            )
-        };
-        assert_ne!(
-            verify(link(b"/lib/selected", b"/src/missing-a/output")?)?,
-            verify(link(b"/lib/selected", b"/src/missing-b/output")?)?,
-        );
-        assert_ne!(
-            verify(link(b"/lib/missing-a", b"/src/output")?)?,
-            verify(link(b"/lib/missing-b", b"/src/output")?)?,
-        );
-        let exchange = |target| {
-            mutate(
-                b"/lib/selected",
-                target,
-                MutationKind::Rename {
-                    flags: u64::from(libc::RENAME_EXCHANGE),
-                },
-                libc::ENOENT,
-            )
-        };
-        assert_ne!(
-            verify(exchange(b"/src/missing-a")?)?,
-            verify(exchange(b"/src/missing-b")?)?,
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn failed_cross_mount_allocation_rechecks_destination_without_keying_its_name() -> Result<()> {
-        let manifest = baseline()?;
-        let ns = ManifestNamespace::new(&manifest, BTreeMap::new())?;
-        let point = path(b"/tmp/worker")?;
-        let seed = TreeManifest {
-            root: TreeMetadata::COMPILER_DIRECTORY,
-            entries: BTreeMap::from([(
-                TreePath::new(b"seed".to_vec())?,
-                TreeEntry::File {
-                    blob: BlobRef {
-                        id: ContentId::of(b"saved"),
-                        size: 5,
-                    },
-                    metadata: TreeMetadata::compiler_file(0o644),
-                },
-            )]),
-        };
-        let build = |name: &[u8], explicit_probe: bool| -> Result<RuntimeReceipt> {
-            let mut observations = Vec::new();
-            if explicit_probe {
-                observations.push(open(
-                    name,
-                    libc::O_RDONLY,
-                    LookupOutcome::Error(libc::ENOENT),
-                )?);
-            }
-            observations.extend([
-                RuntimeObservation::Mutation {
-                    path: operand(b"/tmp/worker/seed")?,
-                    target: Some(operand(name)?),
-                    kind: MutationKind::Hardlink { flags: 0 },
-                    outcome: LookupOutcome::Error(libc::EXDEV),
-                    kernel_entries: BTreeMap::new(),
-                },
-                open(
-                    b"/tmp/worker/seed",
-                    libc::O_RDONLY,
-                    opened(b"/tmp/worker/seed")?,
-                )?,
-                open(
-                    name,
-                    libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
-                    opened(name)?,
-                )?,
-            ]);
-            let mut receipt = receipt(observations)?;
-            receipt.private_mounts.insert(point.clone(), seed.clone());
-            Ok(receipt)
-        };
-        let verify = |caller: &mut Caller, receipt: &RuntimeReceipt| {
-            reconcile(
-                &ns,
-                caller,
-                receipt,
-                &BTreeSet::from([point.clone()]),
-                &BTreeSet::new(),
-            )
-        };
-        let first = build(b"/src/generated-a", false)?;
-        let second = build(b"/src/generated-b", false)?;
-        let explicit = build(b"/src/generated-a", true)?;
-        let mut caller = Caller::default();
-        assert_eq!(verify(&mut caller, &first)?, verify(&mut caller, &second)?);
-        assert_ne!(
-            verify(&mut caller, &first)?,
-            verify(&mut caller, &explicit)?
-        );
-        assert_eq!(
-            caller.probed,
-            BTreeSet::from([path(b"/src/generated-a")?, path(b"/src/generated-b")?])
-        );
-        caller
-            .nodes
-            .insert(path(b"/src/generated-a")?, PathKind::File);
-        assert_eq!(verify(&mut caller, &first)?, Validation::Retry);
-        Ok(())
-    }
-
-    #[test]
-    fn rename_creation_preconditions_do_not_bind_generated_destination_names() -> Result<()> {
-        let manifest = baseline()?;
-        let ns = ManifestNamespace::new(&manifest, BTreeMap::new())?;
-        let make = |name: &[u8]| {
-            receipt(vec![
-                open(
-                    b"/tmp/generated",
-                    libc::O_CREAT | libc::O_WRONLY,
-                    opened(b"/tmp/generated")?,
-                )?,
-                RuntimeObservation::Mutation {
-                    path: operand(b"/tmp/generated")?,
-                    target: Some(operand(name)?),
-                    kind: MutationKind::Rename { flags: 0 },
-                    outcome: LookupOutcome::Success {
-                        resolved: None,
-                        link: None,
-                        opened: None,
-                    },
-                    kernel_entries: BTreeMap::new(),
-                },
-                open(name, libc::O_RDONLY, opened(name)?)?,
-            ])
-        };
-        let verify = |caller: &mut Caller, receipt: &RuntimeReceipt| {
-            reconcile(&ns, caller, receipt, &BTreeSet::new(), &BTreeSet::new())
-        };
-        let mut caller = Caller::default();
-        let first = make(b"/tmp/renamed-a")?;
-        let second = make(b"/tmp/renamed-b")?;
-        assert_eq!(verify(&mut caller, &first)?, verify(&mut caller, &second)?);
-        caller
-            .nodes
-            .insert(path(b"/tmp/renamed-b")?, PathKind::File);
-        assert_eq!(verify(&mut caller, &second)?, Validation::Retry);
-        Ok(())
-    }
-
-    #[test]
-    fn missing_search_names_do_not_import_counterfactual_contents() -> Result<()> {
-        let mut manifest = baseline()?;
-        let first = path(b"/src/first")?;
-        let second = path(b"/src/second")?;
-        let mut caller = Caller::default();
-        for path in [&first, &second] {
-            caller.nodes.insert(path.clone(), PathKind::File);
-        }
-        let missing = receipt(vec![
-            open(
-                first.as_bytes(),
-                libc::O_RDONLY,
-                LookupOutcome::Error(libc::ENOENT),
-            )?,
-            open(
-                second.as_bytes(),
-                libc::O_RDONLY,
-                LookupOutcome::Error(libc::ENOENT),
-            )?,
-        ])?;
-        let ns = ManifestNamespace::new(&manifest, BTreeMap::new())?;
-        assert_eq!(
-            reconcile(
-                &ns,
-                &mut caller,
-                &missing,
-                &BTreeSet::new(),
-                &BTreeSet::new()
-            )?,
-            Validation::Retry
-        );
-        assert!(caller.materialized.is_empty());
-        assert_eq!(
-            caller.probed,
-            BTreeSet::from([first.clone(), second.clone()])
-        );
-        // Once both candidate names are visible, the actual compiler
-        // selects the earlier one. Only that regular file is promoted.
-        for path in [&first, &second] {
-            manifest.entries.insert(
-                TreePath::new(path.as_bytes()[1..].to_vec())?,
-                TreeEntry::File {
-                    blob: BlobRef {
-                        id: ContentId::of(b""),
-                        size: 0,
-                    },
-                    metadata: TreeMetadata::MEMBERSHIP_FILE,
-                },
-            );
-        }
-        let ns = ManifestNamespace::new(&manifest, BTreeMap::new())?;
-        let selected = receipt(vec![open(
-            first.as_bytes(),
-            libc::O_RDONLY,
-            opened(first.as_bytes())?,
-        )?])?;
-        assert_eq!(
-            reconcile(
-                &ns,
-                &mut caller,
-                &selected,
-                &BTreeSet::new(),
-                &BTreeSet::from([first.clone(), second])
-            )?,
-            Validation::Retry
-        );
-        assert_eq!(caller.materialized, BTreeSet::from([first]));
-        Ok(())
-    }
-
-    #[test]
-    fn executable_aliases_cannot_claim_an_unexecuted_inode() -> Result<()> {
-        let manifest = baseline()?;
-        let ns = ManifestNamespace::new(&manifest, BTreeMap::new())?;
-        let mut caller = Caller::default();
-        let executable_link = |opened, target: &[u8]| -> Result<RuntimeObservation> {
-            Ok(RuntimeObservation::Lookup {
-                path: operand(b"/proc/123/exe")?,
-                kind: LookupKind::Readlink { capacity: 64 },
-                outcome: LookupOutcome::Success {
-                    resolved: None,
-                    link: Some(target.to_vec()),
-                    opened: None,
-                },
-                kernel_entries: BTreeMap::from([
-                    (path(b"/proc/123")?, PathKind::Directory),
-                    (
-                        path(b"/proc/123/exe")?,
-                        PathKind::DescriptorLink {
-                            target: target.to_vec(),
-                            opened,
-                        },
-                    ),
-                ]),
-            })
-        };
-        let open_unexecuted = open(
-            b"/lib/selected",
-            libc::O_PATH,
-            LookupOutcome::Success {
-                resolved: Some(operand(b"/lib/selected")?),
-                link: None,
-                opened: Some(1),
-            },
-        )?;
-        let verify = |caller: &mut Caller, receipt: &RuntimeReceipt| {
-            reconcile(&ns, caller, receipt, &BTreeSet::new(), &BTreeSet::new())
-        };
-        let valid = receipt(vec![open_unexecuted.clone(), executable_link(0, b"/cc")?])?;
-        assert!(matches!(
-            verify(&mut caller, &valid)?,
-            Validation::Verified(_)
-        ));
-        let wrong_alias = receipt(vec![open_unexecuted, executable_link(1, b"/lib/selected")?])?;
-        assert!(verify(&mut caller, &wrong_alias).is_err());
-        let mut wrong_image = valid;
-        let RuntimeObservation::Executed { image, .. } = &mut wrong_image.observations[0] else {
-            anyhow::bail!("missing execution observation");
-        };
-        *image = operand(b"/lib/selected")?;
-        assert!(verify(&mut caller, &wrong_image).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn failed_exec_resolves_the_missing_interpreter_not_the_existing_script() -> Result<()> {
-        let manifest = baseline()?;
-        let ns = ManifestNamespace::new(&manifest, BTreeMap::new())?;
-        let mut caller = Caller::default();
-        let exec = |chain| {
-            receipt(vec![RuntimeObservation::Lookup {
-                path: operand(b"/cc")?,
-                kind: LookupKind::Execute {
-                    flags: 0,
-                    by_descriptor: false,
-                    missing_interpreters: chain,
-                    inaccessible_script: false,
-                },
-                outcome: LookupOutcome::Error(libc::ENOENT),
-                kernel_entries: BTreeMap::new(),
-            }])
-        };
-        let chain = vec![operand(b"/lib/selected")?, operand(b"/lib/loader")?];
-        let failed = exec(chain)?;
-        let verify = |caller: &mut Caller, receipt: &RuntimeReceipt| {
-            reconcile(&ns, caller, receipt, &BTreeSet::new(), &BTreeSet::new())
-        };
-        assert!(verify(&mut caller, &exec(Vec::new())?).is_err());
-        assert!(matches!(
-            verify(&mut caller, &failed)?,
-            Validation::Verified(_)
-        ));
-        assert_eq!(caller.probed, BTreeSet::from([path(b"/lib/loader")?]));
-        caller.nodes.insert(path(b"/lib/loader")?, PathKind::File);
-        assert_eq!(verify(&mut caller, &failed)?, Validation::Retry);
-        assert!(caller.materialized.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn complete_directory_stream_checks_membership_and_independent_descriptors() -> Result<()> {
-        let mut manifest = baseline()?;
-        let file = manifest
-            .entries
-            .get(&TreePath::new(b"cc".to_vec())?)
-            .context("fixture file")?
-            .clone();
-        for name in [b"src/a".as_slice(), b"src/b"] {
-            manifest
-                .entries
-                .insert(TreePath::new(name.to_vec())?, file.clone());
-        }
-        let ns = ManifestNamespace::new(&manifest, BTreeMap::new())?;
-        let page = |descriptor, start, next, names: &[&[u8]]| -> Result<RuntimeObservation> {
-            Ok(RuntimeObservation::Directory {
-                path: operand(b"/src")?,
-                entries: names
-                    .iter()
-                    .map(|name| DirectoryEntry {
-                        name: name.to_vec(),
-                        kind: if matches!(*name, b"." | b"..") {
-                            libc::DT_DIR
-                        } else {
-                            libc::DT_REG
-                        },
-                    })
-                    .collect(),
-                end: names.is_empty(),
-                cursor: DirectoryCursor {
-                    task: 1,
-                    descriptor,
-                    start,
-                    next,
-                },
-                kernel_entries: BTreeMap::new(),
-            })
-        };
-        let verify = |observations| -> Result<Validation> {
-            reconcile(
-                &ns,
-                &mut Caller::default(),
-                &receipt(observations)?,
-                &BTreeSet::new(),
-                &BTreeSet::new(),
-            )
-        };
-        assert!(matches!(
-            verify(vec![
-                page(3, 0, 3, &[b".", b"..", b"a"])?,
-                page(4, 3, 4, &[b"b"])?,
-                page(3, 3, 4, &[b"b"])?,
-                page(3, 4, 4, &[])?,
-            ])?,
-            Validation::Verified(_)
-        ));
-        assert!(
-            verify(vec![
-                page(3, 0, 3, &[b".", b"..", b"a"])?,
-                page(3, 3, 3, &[])?
-            ])
-            .is_err()
-        );
-        assert!(
-            verify(vec![
-                page(3, 0, 3, &[b".", b"..", b"a"])?,
-                page(3, 3, 4, &[b"a"])?,
-                page(3, 4, 4, &[])?
-            ])
-            .is_err()
-        );
-        // A stream beginning at an independently seeked offset is not a
-        // complete directory inventory.
-        assert!(matches!(
-            verify(vec![page(3, 3, 4, &[b"b"])?, page(3, 4, 4, &[])?])?,
-            Validation::Verified(_)
-        ));
+        assert!(verify(&invalid).is_err());
         Ok(())
     }
 }
