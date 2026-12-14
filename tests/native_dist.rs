@@ -4183,20 +4183,20 @@ fn native_driver_probe_replay() -> Result<()> {
     assert_eq!(first.stdout, second.stdout);
     assert!(!first.stdout.is_empty());
 
-    let compile = |output: &str| {
+    let compile = |cwd: &Path, output: &str| {
         query(
-            &directory,
+            cwd,
             output,
             &["-Werror", "-c", "-x", "c", "/dev/null", "-o", output],
         )
     };
-    let first = compile("first.o")?;
-    let second = compile("second.o")?;
+    let first = compile(&directory, "first.o")?;
+    let second = compile(&other, "second.o")?;
     let (key, _) = action_report(&first).context("initial empty-source capability probe")?;
     assert_eq!(action_report(&second)?, (key, "hit".into()));
     assert_eq!(
         fs::read(directory.join("first.o"))?,
-        fs::read(directory.join("second.o"))?
+        fs::read(other.join("second.o"))?
     );
 
     fs::write(

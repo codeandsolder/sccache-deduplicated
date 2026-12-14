@@ -443,7 +443,6 @@ pub fn driver_fact_environment(
 pub struct DriverProbe {
     client: Arc<NativeCompilerClient>,
     executable: PathBuf,
-    kind: CCompilerKind,
     cwd: PathBuf,
     args: Vec<OsString>,
     environment: Vec<(OsString, OsString)>,
@@ -499,7 +498,6 @@ impl NativeCompilerClient {
         let probe = DriverProbe {
             client: Arc::clone(self),
             executable: executable.to_owned(),
-            kind,
             cwd: cwd.to_owned(),
             args: arguments.to_vec(),
             environment: environment
@@ -630,7 +628,6 @@ impl NativeCompilerClient {
         Ok(Some(DriverProbe {
             client: Arc::clone(self),
             executable,
-            kind,
             cwd,
             args,
             environment,
@@ -677,7 +674,8 @@ impl DriverProbe {
             return self.run_global(stdin, report);
         }
         if self.shape.source_action && !self.shape.native_cpu {
-            return self.run_observed(stdin.as_deref());
+            let closed = closed && self.shape.compiler_fact;
+            return self.run_observed(stdin.as_deref(), closed);
         }
         let environment = if closed
             && self.managed.is_some()
@@ -724,9 +722,21 @@ impl DriverProbe {
         clippy::too_many_lines,
         reason = "source query preparation and native execution use the ordinary compiler plan in one transaction"
     )]
-    fn run_observed(self, stdin: Option<&[u8]>) -> Result<CompileFinished> {
+    fn run_observed(mut self, stdin: Option<&[u8]>, closed: bool) -> Result<CompileFinished> {
         use anyhow::Context as _;
         let started = Instant::now();
+        // Closed source actions cannot read a relative operand. Preserve
+        // actual executable search, but do not distinguish worktree cwd or
+        // temporary output names when the PATH itself is absolute.
+        if closed
+            && self
+                .environment
+                .iter()
+                .find(|(name, _)| name == "PATH")
+                .is_none_or(|(_, path)| std::env::split_paths(path).all(|path| path.is_absolute()))
+        {
+            self.cwd = PathBuf::from("/");
+        }
         let transformer = crate::dist::PathTransformer::new();
         let mut sources = crate::dist::pkg::CompilerInputs::new(transformer.fork_layout());
         for arg in
@@ -742,8 +752,11 @@ impl DriverProbe {
                 }
             }
         }
-        // A provisioned base already supplies its compiler. Other toolchains
-        // use the ordinary C package inventory, not a second selection policy.
+        // A provisioned base already supplies its compiler. For an unmanaged
+        // installation bootstrap only the actual driver and its startup ELF
+        // dependencies. Existing runtime dependency replay owns all frontend,
+        // assembler, header and additional library selections. There is no
+        // reason to query every possible GCC helper before looking up a probe.
         let toolchain = if self.managed.is_some() {
             crate::dist::pkg::NativeToolchain {
                 mapping: MappedTree::new(TreeMetadata::COMPILER_DIRECTORY),
@@ -752,13 +765,14 @@ impl DriverProbe {
                 runtime_bootstrap: BTreeSet::new(),
             }
         } else {
-            c::CToolchainPackager::probe_package(
+            let mut builder = crate::dist::pkg::ToolchainPackageBuilder::new();
+            builder.add_common()?;
+            builder.add_executable_and_deps(
                 self.executable.clone(),
-                self.kind,
-                self.cwd.clone(),
-                self.environment.clone(),
-                self.args.clone(),
-            )?
+                &self.environment,
+                &self.cwd,
+            )?;
+            builder.into_native_toolchain()?
         };
         let packaging = crate::compiler::NativePackaging::direct_driver(
             sources.into_native_mapping()?,
