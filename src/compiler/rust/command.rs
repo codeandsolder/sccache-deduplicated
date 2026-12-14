@@ -111,8 +111,10 @@ impl RustCompilation {
                         && !name.as_encoded_bytes().starts_with(b"SCCACHE_CANONICAL_")
                 })
                 .map(|(name, value)| {
-                    // The native frontend owns these path coordinates.
-                    // All other values and absences are observable inputs.
+                    // Only compiler-side coordinates follow the worker layout.
+                    // CARGO_BIN_EXE_* and CARGO_TARGET_TMPDIR are caller-side
+                    // runtime coordinates, often embedded by env! in a test.
+                    // Their literal values must reach rustc and its action key.
                     let owned = matches!(
                         name.to_str(),
                         Some(
@@ -120,12 +122,11 @@ impl RustCompilation {
                                 | "CARGO_MANIFEST_DIR"
                                 | "CARGO_MANIFEST_PATH"
                                 | "CARGO_TARGET_DIR"
-                                | "CARGO_TARGET_TMPDIR"
                                 | "OUT_DIR"
                                 | "RUSTC"
                                 | "RUSTDOC"
                         )
-                    ) || name.as_encoded_bytes().starts_with(b"CARGO_BIN_EXE_");
+                    );
                     let value = if owned {
                         self.canonical_paths.as_ref().map_or_else(
                             || value.clone(),
