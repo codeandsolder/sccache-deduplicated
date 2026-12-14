@@ -664,9 +664,10 @@ impl NativeStore {
             (free, resident, charges) = observe()?;
             progress |= free > previous_free;
         }
-        if targets.needs_reclaim(self, free, resident, charges)? {
+        let deficit = targets.reclaim_deficit(self, free, resident, charges)?;
+        if deficit != 0 {
             let plan = timed(&mut timing.planning, || {
-                self.plan_evictions(policy.max_evictions_per_pass)
+                self.plan_evictions_for(policy.max_evictions_per_pass, deficit)
             })?;
             reclamation = Some(plan.report);
             let previous_free = free;
@@ -780,22 +781,41 @@ impl ReclaimTargets {
         resident: u64,
         charges: SpaceCharges,
     ) -> Result<bool> {
-        Ok(
-            (charges.forecast <= self.staging_limit.saturating_sub(self.incoming.forecast)
-                && free.saturating_sub(charges.forecast) < self.available)
-                || (charges.admitted
-                    <= self
-                        .policy
-                        .resident_limit()
-                        .saturating_sub(self.incoming.resident)
-                    && store.confirmed_resident(resident)?.saturating_add(
-                        if store.inner.allocation_policy.deferred() {
-                            0
-                        } else {
-                            charges.admitted
-                        },
-                    ) > self.resident),
-        )
+        Ok(self.reclaim_deficit(store, free, resident, charges)? != 0)
+    }
+
+    fn reclaim_deficit(
+        &self,
+        store: &NativeStore,
+        free: u64,
+        resident: u64,
+        charges: SpaceCharges,
+    ) -> Result<u64> {
+        let physical =
+            if charges.forecast <= self.staging_limit.saturating_sub(self.incoming.forecast) {
+                self.available
+                    .saturating_sub(free.saturating_sub(charges.forecast))
+            } else {
+                0
+            };
+        let resident = if charges.admitted
+            <= self
+                .policy
+                .resident_limit()
+                .saturating_sub(self.incoming.resident)
+        {
+            store
+                .confirmed_resident(resident)?
+                .saturating_add(if store.inner.allocation_policy.deferred() {
+                    0
+                } else {
+                    charges.admitted
+                })
+                .saturating_sub(self.resident)
+        } else {
+            0
+        };
+        Ok(physical.max(resident))
     }
 }
 
@@ -834,13 +854,13 @@ impl UsageRecord {
     }
 
     fn observe(&mut self, count: u64, observed: u64) {
-        self.recent_hits_q16 = decay_heat(
-            self.recent_hits_q16,
-            observed.saturating_sub(self.last_used_ms),
-        )
-        .saturating_add(count.saturating_mul(HIT_UNIT));
+        let newest = self.last_used_ms.max(observed);
+        self.recent_hits_q16 =
+            decay_heat(self.recent_hits_q16, newest - self.last_used_ms).saturating_add(
+                decay_heat(count.saturating_mul(HIT_UNIT), newest - observed),
+            );
         self.hits = self.hits.saturating_add(count);
-        self.last_used_ms = observed;
+        self.last_used_ms = newest;
     }
 }
 

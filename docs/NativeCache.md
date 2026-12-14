@@ -602,9 +602,13 @@ if all reclaimable roots are pinned or reclamation is stalled, the regular
 one-second observation avoids repeated scans. Admission remains separate from
 reclamation, and compiler input leases are released before output publication.
 
-Under cache pressure, maintenance reads one reverse-reference snapshot and
-ranks sets of immutable roots by expected reuse cost per reclaimable allocated
-byte. All aliases of a result share a root; package archives are attributed
+Under cache pressure, maintenance initializes an in-memory ownership-group
+index from the durable reverse references and allocation ledger. Committed
+ownership, allocation, usage and pin changes update only affected groups and
+their ranked candidates. Subsequent passes do not rescan unchanged content.
+A bounded change journal permits rebuilding the derived index after overflow.
+The planner ranks sets of immutable roots by expected reuse cost per
+reclaimable allocated byte and stops once it covers the current deficit. All aliases of a result share a root; package archives are attributed
 to their owning expanded tree. A shared blob contributes its allocation once,
 only if every owning root is selected. Active result/tree leases or content
 pins exclude that allocation. Complete owner sets that fit the bounded batch
@@ -615,8 +619,13 @@ Explicit single-action eviction still removes only the requested alias.
 The rank combines root reuse and blob demand. Local foreground admission
 and successful authorized source opens are independently observed; the
 stronger content score is used rather than summing overlapping signals.
-Logical lengths represent transfer cost; the denominator uses the allocation ledger rather
-than logical length. Snapshots and block clones may retain filesystem blocks:
+Recent access intensity decays with a six-hour half-life. Result roots use
+observed preparation, execution and capture time, smoothed across
+regenerations. Unmeasured roots and blob demand use a transfer-cost estimate
+(5 ms setup plus approximately 100 MiB/s). Heat and regeneration estimates
+are checkpointed as advisory local observations without changing action or
+content identities. The denominator uses physical allocation rather than
+logical length. Snapshots and block clones may retain filesystem blocks:
 only post-GC statvfs establishes free space. A healthy pass also performs a
 bounded, opportunistic sweep of synthetic singleton retention roots. It can
 remove such a root only when another non-incremental tree still owns the

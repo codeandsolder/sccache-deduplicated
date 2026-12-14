@@ -86,6 +86,81 @@ fn eviction_roots(store: &NativeStore, count: usize) -> Result<Vec<UsageRoot>> {
 }
 
 #[test]
+fn reclamation_keeps_expensive_results_across_restart_and_new_hits() -> Result<()> {
+    let dir = crate::store::immediate_allocation_tempdir()?;
+    let store = NativeStore::open(dir.path())?;
+    let expensive = publish(&store, "expensive result")?;
+    let cheap = publish(&store, "cheap result")?;
+    let expensive_lease = store
+        .lookup(expensive)?
+        .context("missing expensive result")?;
+    expensive_lease.record_regeneration(Duration::from_secs(30))?;
+    drop(expensive_lease);
+    let cheap_lease = store.lookup(cheap)?.context("missing cheap result")?;
+    cheap_lease.record_regeneration(Duration::from_millis(10))?;
+    drop(cheap_lease);
+    for _ in 0..8 {
+        drop(store.lookup(cheap)?.context("missing cheap result")?);
+    }
+    assert_eq!(
+        eviction_roots(&store, 1)?,
+        vec![result_usage(&store, cheap)?]
+    );
+    store.checkpoint_usage()?;
+    drop(store);
+    let store = NativeStore::open(dir.path())?;
+    assert_eq!(
+        eviction_roots(&store, 1)?,
+        vec![result_usage(&store, cheap)?]
+    );
+    let pin = store.lookup(cheap)?.context("missing cheap result")?;
+    assert_eq!(
+        eviction_roots(&store, 1)?,
+        vec![result_usage(&store, expensive)?]
+    );
+    drop(pin);
+    let plan = store.plan_evictions_for(4, 1)?;
+    assert_eq!(
+        plan.targets
+            .iter()
+            .map(|target| target.root())
+            .collect::<Vec<_>>(),
+        vec![result_usage(&store, cheap)?]
+    );
+    assert!(matches!(store.evict(cheap)?, Eviction::Removed { .. }));
+    assert!(store.lookup(expensive)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn reclamation_prefers_recent_demand_to_stale_popularity() -> Result<()> {
+    let dir = crate::store::immediate_allocation_tempdir()?;
+    let store = NativeStore::open(dir.path())?;
+    let old = publish(&store, "old popular result")?;
+    let recent = publish(&store, "recent result")?;
+    let root = result_usage(&store, old)?;
+    let timestamp = now_ms().saturating_sub(7 * 24 * 60 * 60 * 1000);
+    {
+        let mut pins = store.inner.lock_pins()?;
+        pins.forget_usage(root);
+        for _ in 0..256 {
+            pins.touch_at(root, timestamp);
+        }
+    }
+    assert_eq!(eviction_roots(&store, 1)?, vec![root]);
+    // The existing candidate index must notice real hits, not continue
+    // ranking the old snapshot.
+    for _ in 0..16 {
+        drop(store.lookup(old)?.context("missing old result")?);
+    }
+    assert_eq!(
+        eviction_roots(&store, 1)?,
+        vec![result_usage(&store, recent)?]
+    );
+    Ok(())
+}
+
+#[test]
 fn offline_preview_matches_the_unpinned_production_plan_without_writes() -> Result<()> {
     let directory = crate::store::immediate_allocation_tempdir()?;
     let store = NativeStore::open(directory.path())?;

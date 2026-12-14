@@ -180,11 +180,16 @@ pub(in crate::store) fn preview_reclamation(
     let mut graph = Graph::load(&read, observed)?;
     graph.observe_all(&usage, &HashSet::new(), &HashSet::new());
     graph.refresh_ranks();
-    Ok(graph.select(limit).report)
+    Ok(graph.select(limit, u64::MAX).report)
 }
 
 impl NativeStore {
+    #[cfg(test)]
     pub(super) fn plan_evictions(&self, limit: usize) -> Result<EvictionPlan> {
+        self.plan_evictions_for(limit, u64::MAX)
+    }
+
+    pub(super) fn plan_evictions_for(&self, limit: usize, needed: u64) -> Result<EvictionPlan> {
         let mut index = self
             .inner
             .reclamation
@@ -211,7 +216,7 @@ impl NativeStore {
             graph.observe_live(self, touched, reset)?;
             graph.rebase(now);
             graph.refresh_ranks();
-            Ok(graph.select(limit))
+            Ok(graph.select(limit, needed))
         })();
         if result.is_err() {
             index.0 = None;

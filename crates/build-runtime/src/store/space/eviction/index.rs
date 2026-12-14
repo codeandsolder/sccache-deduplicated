@@ -296,6 +296,9 @@ impl Graph {
         read: &ReadTransaction,
         mut changes: ReclamationChanges,
     ) -> Result<ReclamationChanges> {
+        if changes.is_empty() {
+            return Ok(changes);
+        }
         let blobs = read.open_table(BLOBS)?;
         let owners = read.open_multimap_table(BLOB_ROOTS)?;
         let allocation = crate::store::allocation::allocated(read)?;
@@ -691,7 +694,7 @@ impl Graph {
         }
     }
 
-    pub(super) fn select(&self, limit: usize) -> EvictionPlan {
+    pub(super) fn select(&self, limit: usize, needed_bytes: u64) -> EvictionPlan {
         let mut report = ReclamationPlan {
             demand_generation: self.generation,
             pinned_allocated_bytes: self.pinned_allocated,
@@ -707,27 +710,43 @@ impl Graph {
         let mut batches = Vec::new();
         // Keep the incident groups of selected roots. They are the only
         // groups whose marginal cost/fit can change during this selection.
-        let mut incident = HashSet::new();
-        while targets.len() < limit {
+        let mut incident = HashMap::<GroupId, usize>::new();
+        // Track the exact newly unreferenced union as roots are selected,
+        // and stop at the actual deficit rather than ranking a full batch.
+        let add_root =
+            |root, incident: &mut HashMap<GroupId, usize>, report: &mut ReclamationPlan| {
+                for &id in &self.roots[&root].groups {
+                    let count = incident.entry(id).or_default();
+                    *count += 1;
+                    let group = &self.groups[&id];
+                    let eligible = group.eligible();
+                    if *count == group.owners.len() && eligible != 0 {
+                        report.predicted_allocated_bytes += eligible;
+                        report
+                            .predicted_demand_allocated_bytes
+                            .merge(group.stats.demand);
+                        if group.owners.len() > 1 {
+                            report.predicted_shared_allocated_bytes += eligible;
+                        }
+                    }
+                }
+            };
+        while targets.len() < limit && report.predicted_allocated_bytes < needed_bytes {
             let remaining = limit - targets.len();
             let mut best = None::<(Score, GroupId)>;
             // Disjoint candidates retain their indexed priority. The first
             // untouched entry from each eligible size bucket is sufficient.
             for (_, bucket) in self.ranked.range(..=remaining) {
-                if let Some(&candidate) = bucket.iter().find(|(_, id)| !incident.contains(id)) {
+                if let Some(&candidate) = bucket.iter().find(|(_, id)| !incident.contains_key(id)) {
                     best = Some(best.map_or(candidate, |old| old.min(candidate)));
                 }
             }
-            for &id in &incident {
+            for (&id, &covered) in &incident {
                 let group = &self.groups[&id];
                 if group.eligible() == 0 {
                     continue;
                 }
-                let needed = group
-                    .owners
-                    .iter()
-                    .filter(|root| !selected.contains(*root))
-                    .count();
+                let needed = group.owners.len() - covered;
                 if needed == 0 || needed > remaining {
                     continue;
                 }
@@ -741,37 +760,22 @@ impl Graph {
             for &root in self.groups[&id].owners.iter() {
                 if selected.insert(root) {
                     targets.push(root);
-                    incident.extend(self.roots[&root].groups.iter().copied());
+                    add_root(root, &mut incident, &mut report);
                 }
             }
             batches.push(targets.len());
         }
         // Oversized owner sets still need to make bounded progress. These
         // partial candidates have positive fractional space credit only.
-        if targets.len() < limit {
+        if targets.len() < limit && report.predicted_allocated_bytes < needed_bytes {
             for &(_, root) in &self.partial {
                 if selected.insert(root) {
                     targets.push(root);
-                    incident.extend(self.roots[&root].groups.iter().copied());
+                    add_root(root, &mut incident, &mut report);
                     batches.push(targets.len());
-                    if targets.len() == limit {
+                    if targets.len() == limit || report.predicted_allocated_bytes >= needed_bytes {
                         break;
                     }
-                }
-            }
-        }
-        // Exact union of newly unreferenced allocations. No global scan,
-        // fractional accounting, or double-counted shared blobs.
-        for id in incident {
-            let group = &self.groups[&id];
-            let eligible = group.eligible();
-            if eligible != 0 && group.owners.iter().all(|root| selected.contains(root)) {
-                report.predicted_allocated_bytes += eligible;
-                report
-                    .predicted_demand_allocated_bytes
-                    .merge(group.stats.demand);
-                if group.owners.len() > 1 {
-                    report.predicted_shared_allocated_bytes += eligible;
                 }
             }
         }
