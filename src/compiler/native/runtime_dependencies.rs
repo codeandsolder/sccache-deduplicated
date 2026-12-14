@@ -11,7 +11,7 @@ use crate::{
             overlay::PathKind,
             validation::{CallerEntry, CallerNamespace, Validation, absence_identity, reconcile},
         },
-        wire::{DependencyDecision, IncrementalProof, RuntimeDependencies, RuntimeSeed},
+        wire::{DependencyDecision, RuntimeDependencies, RuntimeSeed},
     },
     dist::PathLayout,
 };
@@ -434,16 +434,6 @@ fn companion_destination(
         "missing caller linker companion parent: {logical:?}"
     );
     Ok(destination)
-}
-
-/// Prior cold observation revalidated by this origin before seed restoration.
-#[derive(Clone)]
-pub(super) struct RetainedRuntimeProof {
-    pub(super) proof: IncrementalProof,
-    /// Full evidence revalidated at preflight using the current source bytes.
-    pub(super) evidence: ContentId,
-    pub(super) link_contexts: Vec<ContentId>,
-    pub(super) link_required: BTreeSet<TreePath>,
 }
 
 struct Capture<'a> {
@@ -1533,61 +1523,13 @@ fn projected_runtime_evidence<'a>(
     })
 }
 
-/// Rustc owns the invalidation of its declared inputs. The native runtime
-/// only needs to invalidate a session when inputs discovered outside that
-/// declaration change (e.g. assembler or native linker inputs). Hash the
-/// composed runtime entries, not the action key or the shape of the layers.
-fn incremental_guard(
-    plan: &CompilerPlan,
-    root: &TreeManifest,
-    full: ContentId,
-    seed: &RuntimeSeed,
-) -> Result<ContentId> {
-    let Some(family) = plan.spec.rust_incremental_family()? else {
-        return Ok(full);
-    };
-    let mut external = BTreeMap::new();
-    for layer in &plan.spec.root.recipe.layers {
-        if layer.kind != crate::build_runtime::TreeLayerKind::RuntimeContent {
-            continue;
-        }
-        let tree = plan
-            .inputs
-            .iter()
-            .find(|tree| tree.id() == layer.tree)
-            .context("missing runtime input layer")?;
-        for path in tree.manifest().entries.keys() {
-            if seed.content.contains(path)
-                && let Some(entry) = root.entries.get(path)
-                && !matches!(entry, TreeEntry::Directory(_))
-            {
-                external.insert(path, entry);
-            }
-        }
-    }
-    let mut digest = crate::util::CompilerKeyHasher::new();
-    digest.delimiter(b"native-rust-incremental-runtime-inputs-v1");
-    digest.update(family.as_bytes());
-    digest.update(&sccache_binary_codec::encoding().encode(&external)?);
-    Ok(digest.finish())
-}
-
 fn reconcile_attempt(
     namespace: &ManifestNamespace<'_>,
     capture: &mut Capture<'_>,
     receipt: &RuntimeReceipt,
     private_mounts: &BTreeSet<BuildPath>,
     members: &BTreeSet<BuildPath>,
-    warm: bool,
 ) -> Result<Validation> {
-    let prior_usage = (warm && log::log_enabled!(log::Level::Debug)).then(|| {
-        (
-            capture.used_content.clone(),
-            capture.used_metadata.clone(),
-            capture.used_topology.clone(),
-            capture.negative.clone(),
-        )
-    });
     let validation = match reconcile(namespace, capture, receipt, private_mounts, members) {
         Ok(validation) => validation,
         Err(error) => {
@@ -1598,50 +1540,7 @@ fn reconcile_attempt(
             return Err(error);
         }
     };
-    if let Some((content, metadata, topology, negative)) = prior_usage {
-        for (role, current, previous) in [
-            ("content", &capture.used_content, &content),
-            ("metadata", &capture.used_metadata, &metadata),
-            ("topology", &capture.used_topology, &topology),
-            ("absence", &capture.negative, &negative),
-        ] {
-            debug!(
-                "warm runtime additional {role}: {:?}",
-                current
-                    .difference(previous)
-                    .map(host_path)
-                    .collect::<Vec<_>>()
-            );
-        }
-    }
     Ok(validation)
-}
-
-fn replay_retained(
-    prior: &RetainedRuntimeProof,
-    current_contexts: &[ContentId],
-    namespace: &ManifestNamespace<'_>,
-    capture: &mut Capture<'_>,
-    private_mounts: &BTreeSet<BuildPath>,
-    members: &BTreeSet<BuildPath>,
-) -> bool {
-    if !current_contexts.is_empty() && current_contexts != prior.link_contexts {
-        return false;
-    }
-    match reconcile(
-        namespace,
-        capture,
-        &prior.proof.replay.receipt,
-        private_mounts,
-        members,
-    ) {
-        Ok(Validation::Verified(_)) => true,
-        Ok(Validation::Retry) => false,
-        Err(error) => {
-            debug!("retained dependency proof changed during execution: {error:#}");
-            false
-        }
-    }
 }
 
 fn extend_discovered_inputs(
@@ -1677,34 +1576,10 @@ enum ValidationScope {
 }
 
 impl ValidationScope {
-    fn unverified(self, complete: DependencyDecision) -> DependencyDecision {
-        match self {
-            Self::Complete => complete,
-            Self::Early => DependencyDecision::EarlyArtifact { approved: false },
-        }
-    }
-
-    fn verified(
-        self,
-        receipt: &RuntimeReceipt,
-        evidence: ContentId,
-        incremental_guard: ContentId,
-        seed: RuntimeSeed,
-    ) -> DependencyDecision {
-        if receipt
-            .incremental_guard
-            .is_some_and(|previous| previous != incremental_guard)
-        {
-            debug!(
-                "retained incremental external dependency proof changed; retrying cold: {:?} -> {incremental_guard:?}",
-                receipt.incremental_guard
-            );
-            return self.unverified(DependencyDecision::RetryCold);
-        }
+    fn verified(self, evidence: ContentId, seed: RuntimeSeed) -> DependencyDecision {
         match self {
             Self::Complete => DependencyDecision::Verified {
                 evidence,
-                incremental_guard,
                 seed: Box::new(seed),
             },
             Self::Early => DependencyDecision::EarlyArtifact { approved: true },
@@ -1798,15 +1673,11 @@ fn finish_verified_link_source(
     plan: &mut CompilerPlan,
     used_content: &BTreeSet<BuildPath>,
     used_topology: &BTreeSet<BuildPath>,
-    retained_links: Option<&BTreeSet<TreePath>>,
 ) -> Result<bool> {
     if plan.live_link_source.is_none() {
         return Ok(false);
     }
-    let mut actual = plan.runtime_link_required.clone();
-    if let Some(prior) = retained_links {
-        actual.extend(prior.iter().cloned());
-    }
+    let actual = plan.runtime_link_required.clone();
     let observed = used_content
         .iter()
         .chain(used_topology)
@@ -1831,50 +1702,14 @@ fn resolve_attempt(
             .with_execution_layout(&plan.spec)?;
     let mut capture = Capture::new(plan);
     let private_mounts = authorized_private_mounts(&plan.spec)?;
-    // A warm compiler can skip reads entirely. Independently replay the cold
-    // attempt in a fresh overlay, retaining its dependencies alongside the
-    // actual warm observations. Never replay mutations into the warm overlay.
-    let retained = if let Some(guard) = receipt.incremental_guard {
-        let prior = plan
-            .retained_runtime
-            .as_deref()
-            .context("missing approved incremental proof")?;
-        ensure!(
-            prior.proof.guard == guard,
-            "incremental proof changed after preflight"
-        );
-        if !replay_retained(
-            prior,
-            &plan.runtime_link_contexts,
-            &namespace,
-            &mut capture,
-            &private_mounts,
-            members,
-        ) {
-            return Ok(scope.unverified(DependencyDecision::RetryCold));
-        }
-        Some(prior)
-    } else {
-        None
-    };
     let mount_layout = namespace.mount_layout_identity()?;
-    let link_contexts = retained.map_or(plan.runtime_link_contexts.as_slice(), |prior| {
-        prior.link_contexts.as_slice()
-    });
-    let validation = reconcile_attempt(
-        &namespace,
-        &mut capture,
-        receipt,
-        &private_mounts,
-        members,
-        retained.is_some(),
-    )?;
+    let link_contexts = plan.runtime_link_contexts.as_slice();
+    let validation =
+        reconcile_attempt(&namespace, &mut capture, receipt, &private_mounts, members)?;
     capture.log(validation);
     if let Validation::Verified(_) = validation {
         capture.recheck()?;
-        // A cold compiler has no reused work products to qualify.
-        // Its completed namespace observations suffice for this artifact.
-        if scope == ValidationScope::Early && retained.is_none() {
+        if scope == ValidationScope::Early {
             return Ok(DependencyDecision::EarlyArtifact { approved: true });
         }
         let proof = ReplayEvidence::capture(
@@ -1884,36 +1719,18 @@ fn resolve_attempt(
             mount_layout,
             scope == ValidationScope::Complete && plan.runtime_closure_audit.enabled(),
         )?;
-        if retained.is_some_and(|prior| prior.evidence != proof.full) {
-            debug!(
-                "warm dependency closure differs from the current preflight replay; retrying cold"
-            );
-            return Ok(scope.unverified(DependencyDecision::RetryCold));
-        }
         let mut used_content = std::mem::take(&mut capture.used_content);
         // Replay metadata uses the original file attributes, not membership markers.
         used_content.append(&mut capture.used_metadata);
         let used_topology = std::mem::take(&mut capture.used_topology);
         drop(capture);
-        let retained_links = retained.map(|prior| prior.link_required.clone());
-        if let Some(prior) = &retained_links {
-            for path in prior {
-                used_content.insert(BuildPath::new([b"/", path.as_bytes()].concat())?);
-            }
-        }
         if scope == ValidationScope::Complete
-            && finish_verified_link_source(
-                plan,
-                &used_content,
-                &used_topology,
-                retained_links.as_ref(),
-            )?
+            && finish_verified_link_source(plan, &used_content, &used_topology)?
         {
             return Ok(DependencyDecision::Retry);
         }
         let seed = selected_runtime_seed(plan, &immutable, used_content, used_topology)?;
-        let incremental_guard = incremental_guard(plan, evidence_root, proof.full, &seed)?;
-        let decision = scope.verified(receipt, proof.full, incremental_guard, seed);
+        let decision = scope.verified(proof.full, seed);
         plan.runtime_closure_audit.approve(proof.audit, &decision);
         return Ok(decision);
     }

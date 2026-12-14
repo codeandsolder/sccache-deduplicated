@@ -6624,7 +6624,6 @@ async fn observed_early_artifacts_require_their_exact_runtime_prefix() -> Result
     let prefix = RuntimeReceipt {
         observations: vec![runtime_execution_observation(b"/rustc", 0)?],
         private_mounts: BTreeMap::new(),
-        incremental_guard: None,
     };
     for approved in [false, true] {
         let NativeAdmission::Compile { ticket } = service.admit(
@@ -6766,291 +6765,6 @@ async fn early_wait_finishes_without_notification_on_terminal_transition() -> Re
 #[test]
 fn live_link_discovers_once_and_separates_final_result_identity() -> Result<()> {
     dependency_publication(false, true)
-}
-
-#[test]
-fn runtime_cold_retry_requires_a_retained_incremental_session() -> Result<()> {
-    use crate::{
-        BuildPath,
-        runtime_receipt::{ObservedPath, RuntimeObservation, RuntimeReceipt},
-        wire::{DependencyDecision, DependencyDemand, DependencyRequest, DependencyResolution},
-    };
-    let root = request()?.root;
-    let path = ObservedPath::new(b"/rustc".to_vec())?;
-    let mut receipt = RuntimeReceipt {
-        incremental_guard: Some(ContentId::of(b"retained external dependencies")),
-        private_mounts: BTreeMap::new(),
-        observations: vec![RuntimeObservation::Executed {
-            path: path.clone(),
-            image: path.clone(),
-            chain: vec![path],
-            interpreter: None,
-            opened: 0,
-            kernel_entries: BTreeMap::new(),
-        }],
-    };
-    assert!(receipt.validate().is_err());
-    receipt.private_mounts.insert(
-        BuildPath::new(crate::RUST_INCREMENTAL_DIRECTORY.as_bytes().to_vec())?,
-        empty_root(),
-    );
-    receipt.validate()?;
-    let demand = |receipt| DependencyDemand {
-        sequence: 0,
-        request: DependencyRequest::Runtime(Box::new(receipt)),
-    };
-    let resolution = DependencyResolution {
-        root: root.clone(),
-        outputs: BTreeMap::new(),
-        decision: DependencyDecision::RetryCold,
-    };
-    resolution.validate(
-        &demand(receipt.clone()),
-        &root,
-        root.id,
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        true,
-    )?;
-    let guard = receipt.incremental_guard.context("missing proof")?;
-    for (proof, valid) in [(guard, true), (ContentId::of(b"different proof"), false)] {
-        let approval = DependencyResolution {
-            root: root.clone(),
-            outputs: BTreeMap::new(),
-            decision: DependencyDecision::Verified {
-                evidence: ContentId::of(b"verified result"),
-                incremental_guard: proof,
-                seed: Box::default(),
-            },
-        };
-        assert_eq!(
-            approval
-                .validate(
-                    &demand(receipt.clone()),
-                    &root,
-                    root.id,
-                    &BTreeMap::new(),
-                    &BTreeMap::new(),
-                    true,
-                )
-                .is_ok(),
-            valid
-        );
-    }
-    receipt.incremental_guard = None;
-    assert!(
-        resolution
-            .validate(
-                &demand(receipt),
-                &root,
-                root.id,
-                &BTreeMap::new(),
-                &BTreeMap::new(),
-                true,
-            )
-            .is_err()
-    );
-    Ok(())
-}
-
-#[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "exercise the complete seed authorization transaction"
-)]
-fn runtime_incremental_preflight_authorizes_only_matching_seed() -> Result<()> {
-    use crate::{
-        BuildPath,
-        incremental::IncrementalIdentity,
-        runtime_receipt::{ObservedPath, RuntimeObservation, RuntimeReceipt},
-        wire::{
-            DependencyDecision, DependencyDemand, DependencyDiscovery, DependencyRequest,
-            DependencyResolution, DependencySupply, IncrementalProof, RuntimeDependencies,
-            RuntimeReplay, RuntimeSeed,
-        },
-    };
-    for (offer, reuse, retry_cold) in [
-        (false, false, false),
-        (true, false, false),
-        (true, true, false),
-        (true, true, true),
-    ] {
-        let dir = tempfile::tempdir()?;
-        let service = service(dir.path())?;
-        let sender = test_peer(3);
-        let mut initial = request()?;
-        initial.incremental = offer.then_some(IncrementalIdentity {
-            family: ContentId::of(b"family"),
-            disambiguator: ContentId::of(b"disambiguator"),
-        });
-        initial.runtime_dependencies = RuntimeDependencies::Observe { max_attempts: 2 };
-        let NativeAdmission::Compile { ticket } = service.admit(
-            None,
-            initial.clone(),
-            Publisher::Client,
-            ActionMode::Reuse,
-            BTreeMap::new(),
-        )?
-        else {
-            bail!("expected observed compilation");
-        };
-        let worker = delegate_input(&service, ticket, &initial, sender, 43)?;
-        service.inputs_staged(ticket, worker)?;
-        let guard = ContentId::of(b"verified cold closure");
-        let observation = |name: &[u8], incremental_guard| -> Result<RuntimeReceipt> {
-            let path = ObservedPath::new(name.to_vec())?;
-            Ok(RuntimeReceipt {
-                incremental_guard,
-                private_mounts: BTreeMap::from([(
-                    BuildPath::new(crate::RUST_INCREMENTAL_DIRECTORY.as_bytes().to_vec())?,
-                    empty_root(),
-                )]),
-                observations: vec![RuntimeObservation::Executed {
-                    path: path.clone(),
-                    image: path.clone(),
-                    chain: vec![path],
-                    interpreter: None,
-                    opened: 0,
-                    kernel_entries: BTreeMap::new(),
-                }],
-            })
-        };
-        let replay = RuntimeReplay {
-            links: Vec::new(),
-            seed: RuntimeSeed::default(),
-            receipt: observation(b"/cold", None)?,
-        };
-        let prior = DependencyRequest::Preflight(offer.then(|| {
-            Box::new(IncrementalProof {
-                guard,
-                replay: replay.clone(),
-            })
-        }));
-        let runtime = |sequence, guard| -> Result<DependencyDemand> {
-            Ok(DependencyDemand {
-                sequence,
-                request: DependencyRequest::Runtime(Box::new(observation(b"/actual", guard)?)),
-            })
-        };
-        assert!(
-            service
-                .dependency_request(ticket, worker, runtime(0, Some(guard))?)
-                .is_err()
-        );
-        let supply = |sequence, decision| -> Result<()> {
-            let supply = DependencySupply {
-                sequence,
-                resolution: DependencyResolution {
-                    root: initial.root.clone(),
-                    outputs: BTreeMap::new(),
-                    decision,
-                },
-                manifests: BTreeMap::new(),
-            };
-            let mut unexpected = supply.clone();
-            unexpected.manifests.insert(initial.root.id, empty_root());
-            assert!(
-                service
-                    .dependency_supply(ticket, sender, unexpected)
-                    .is_err()
-            );
-            service.dependency_supply(ticket, sender, supply.clone())?;
-            service.dependency_supply(ticket, sender, supply.clone())?;
-            let mut unexpected = supply;
-            unexpected.manifests.insert(initial.root.id, empty_root());
-            assert!(
-                service
-                    .dependency_supply(ticket, sender, unexpected)
-                    .is_err()
-            );
-            assert!(!service.inputs_staged(ticket, worker)?);
-            Ok(())
-        };
-        service.dependency_request(
-            ticket,
-            worker,
-            DependencyDemand {
-                sequence: 0,
-                request: prior.clone(),
-            },
-        )?;
-        if !offer {
-            assert!(supply(0, DependencyDecision::Preflight { reuse: true }).is_err());
-        }
-        supply(0, DependencyDecision::Preflight { reuse })?;
-        assert!(
-            service
-                .begin(ticket, worker, manifest(b"premature"))
-                .is_err()
-        );
-        assert!(
-            service
-                .dependency_request(ticket, worker, runtime(1, Some(ContentId::of(b"wrong")))?)
-                .is_err()
-        );
-        let mut requests = vec![prior];
-        let final_demand = if retry_cold {
-            let warm = runtime(1, Some(guard))?;
-            service.dependency_request(ticket, worker, warm.clone())?;
-            supply(1, DependencyDecision::RetryCold)?;
-            requests.push(warm.request);
-            assert!(
-                service
-                    .dependency_request(ticket, worker, runtime(2, Some(guard))?)
-                    .is_err()
-            );
-            runtime(2, None)?
-        } else if reuse {
-            runtime(1, Some(guard))?
-        } else {
-            assert!(
-                service
-                    .dependency_request(ticket, worker, runtime(1, Some(guard))?)
-                    .is_err()
-            );
-            runtime(1, None)?
-        };
-        service.dependency_request(ticket, worker, final_demand.clone())?;
-        supply(
-            final_demand.sequence,
-            DependencyDecision::Verified {
-                evidence: ContentId::of(b"verified result"),
-                incremental_guard: guard,
-                seed: Box::default(),
-            },
-        )?;
-        service.fail(ticket, worker)?;
-        assert!(
-            service
-                .dependency_request(ticket, worker, final_demand.clone())
-                .is_err()
-        );
-        requests.push(final_demand.request);
-        drop(service);
-        let discovery = DependencyDiscovery::from_execution(
-            requests,
-            &initial.root,
-            None,
-            Some(crate::wire::RuntimeSeed::default()),
-            |id| {
-                ensure!(id == initial.root.id, "unexpected manifest");
-                // No runtime extension layers in this fixture.
-                bail!("unexpected manifest request")
-            },
-        )?;
-        let DependencyDiscovery::Runtime(published) = discovery else {
-            bail!("expected runtime discovery");
-        };
-        if reuse && !retry_cold {
-            assert_eq!(
-                *published, replay,
-                "warm publication lost the complete cold proof"
-            );
-        } else {
-            assert_eq!(published.receipt, observation(b"/actual", None)?);
-        }
-    }
-    Ok(())
 }
 
 #[test]
@@ -7279,7 +6993,6 @@ fn runtime_refinement_releases_removed_tree_authority() -> Result<()> {
     let observation = |number: u32| -> Result<DependencyRequest> {
         let path = ObservedPath::new(format!("/attempt-{number}").into_bytes())?;
         Ok(DependencyRequest::Runtime(Box::new(RuntimeReceipt {
-            incremental_guard: None,
             private_mounts: BTreeMap::new(),
             observations: vec![RuntimeObservation::Executed {
                 path: path.clone(),
@@ -7321,7 +7034,6 @@ fn runtime_refinement_releases_removed_tree_authority() -> Result<()> {
         observation(2)?,
         DependencyDecision::Verified {
             evidence,
-            incremental_guard: evidence,
             seed: Box::new(seed.clone()),
         },
         &refined,
@@ -7377,7 +7089,7 @@ fn same_digest_recipe_refinement_is_validated_without_reopening_staging() -> Res
     assert!(service.inputs_staged(ticket, worker)?);
     let demand = DependencyDemand {
         sequence: 0,
-        request: DependencyRequest::Preflight(None),
+        request: DependencyRequest::Preflight,
     };
     service.dependency_request(ticket, worker, demand.clone())?;
     let extra = input_tree(&[("new", b"new content")])?;
@@ -7395,7 +7107,7 @@ fn same_digest_recipe_refinement_is_validated_without_reopening_staging() -> Res
             resolution: DependencyResolution {
                 root,
                 outputs: BTreeMap::new(),
-                decision: DependencyDecision::Preflight { reuse: false },
+                decision: DependencyDecision::Preflight,
             },
             manifests,
         }
@@ -7495,7 +7207,7 @@ fn dependency_refinement_preserves_immutable_inode_partition() -> Result<()> {
         worker,
         DependencyDemand {
             sequence: 0,
-            request: DependencyRequest::Preflight(None),
+            request: DependencyRequest::Preflight,
         },
     )?;
     recipe.layers.push(TreeLayer {
@@ -7513,7 +7225,7 @@ fn dependency_refinement_preserves_immutable_inode_partition() -> Result<()> {
             resolution: DependencyResolution {
                 root: root(recipe)?,
                 outputs: BTreeMap::new(),
-                decision: DependencyDecision::Preflight { reuse: false },
+                decision: DependencyDecision::Preflight,
             },
             manifests: BTreeMap::from([(alias_id, alias.clone())]),
         })
@@ -7543,7 +7255,6 @@ fn dependency_refinement_preserves_immutable_inode_partition() -> Result<()> {
         DependencyDemand {
             sequence: 1,
             request: DependencyRequest::Runtime(Box::new(RuntimeReceipt {
-                incremental_guard: None,
                 private_mounts: BTreeMap::new(),
                 observations: vec![RuntimeObservation::Executed {
                     path: observed.clone(),
@@ -8049,7 +7760,6 @@ fn approve_runtime_attempt(
     };
     let path = ObservedPath::new(b"/cc".to_vec())?;
     let request = DependencyRequest::Runtime(Box::new(RuntimeReceipt {
-        incremental_guard: None,
         private_mounts: BTreeMap::new(),
         observations: vec![RuntimeObservation::Executed {
             path: path.clone(),
@@ -8070,7 +7780,6 @@ fn approve_runtime_attempt(
                 .context("request sequence overflow")?,
             DependencyDecision::Verified {
                 evidence,
-                incremental_guard: evidence,
                 seed: Box::new(seed.clone()),
             },
         ),
@@ -8098,7 +7807,6 @@ fn approve_runtime_attempt(
         let invalid = if sequence == first_sequence {
             DependencyDecision::Verified {
                 evidence,
-                incremental_guard: evidence,
                 seed: Box::new(seed.clone()),
             }
         } else {

@@ -20,10 +20,9 @@ pub(crate) use dependency::validate_link_outputs;
 pub use dependency::{
     DEPENDENCY_DISCOVERY_OUTPUT, DependencyDecision, DependencyDemand, DependencyDiscovery,
     DependencyInputTransition, DependencyLimits, DependencyRequest, DependencyResolution,
-    DependencySupply, EarlyArtifactProof, IncrementalProof, LinkContinuation, LinkOutputs,
-    LinkProbe, LinkProbeKind, LinkProbeOutcome, LinkRequest, LinkResponse, LinkResponseSnapshot,
-    RuntimeDependencies, RuntimeReplay, RuntimeSeed, WorkingProducer, WorkingRuntimeReplay,
-    link_output_name,
+    DependencySupply, EarlyArtifactProof, LinkContinuation, LinkOutputs, LinkProbe, LinkProbeKind,
+    LinkProbeOutcome, LinkRequest, LinkResponse, LinkResponseSnapshot, RuntimeDependencies,
+    RuntimeReplay, RuntimeSeed, WorkingProducer, WorkingRuntimeReplay, link_output_name,
 };
 
 /// Correlation only; never included in an action fingerprint or execution spec.
@@ -615,10 +614,13 @@ impl ActionRequest {
     /// # Errors
     /// Invalid discovery request limits.
     pub fn dependency_limits(&self) -> Result<DependencyLimits> {
+        ensure!(
+            self.incremental.is_none() || self.runtime_dependencies == RuntimeDependencies::Static,
+            "incremental compilation requires declared inputs"
+        );
         DependencyLimits::new(
             self.late_link.as_ref(),
             self.runtime_dependencies,
-            self.incremental.is_some(),
             self.early_outputs.len(),
         )
     }

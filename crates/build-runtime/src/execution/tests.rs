@@ -536,10 +536,7 @@ printf '%s:%s' "$left" "$right" > /out/nested/object"#,
     assert_eq!(read_shell_output(&spec, &store, &policy)?, b"old:old");
     spec.mounts = changed_trees;
     let inputs = acquire_execution_inputs(&spec, &store)?;
-    let build =
-        PreparedBuild::prepare(&spec, &store, directory.path(), &inputs, None, &mut || {
-            Ok(())
-        })?;
+    let build = PreparedBuild::prepare(&spec, &store, directory.path(), &inputs, &mut || Ok(()))?;
     // The short original invocation permits both five-file overlays. The
     // actual linker argv leaves room for only six, not ten. A continuation
     // must keep its live writable mounts while changing immutable views.
@@ -671,8 +668,7 @@ header=$(/usr/bin/stat -c %d /src/header-000)
 test -n "$source" && test "$source" = "$header""#
         .to_vec();
     let inputs = acquire_execution_inputs(spec, store)?;
-    let build =
-        PreparedBuild::prepare(spec, store, &policy.scratch, &inputs, None, &mut || Ok(()))?;
+    let build = PreparedBuild::prepare(spec, store, &policy.scratch, &inputs, &mut || Ok(()))?;
     let (continuation, _views) =
         build.continuation_plan(store, &policy.scratch, &build.invocation, None, &mut || {
             Ok(())
@@ -3200,7 +3196,6 @@ fn observed_linker_probes_share_live_compiler_namespace() -> Result<()> {
             early: None,
             approve_early: None,
             metadata_limit: 8 << 20,
-            incremental_seed: None,
             linker: Some(&mut LiveLinker {
                 control, metadata_limit: 4096, max_requests: 1,
                 resolve: &mut |request, execution, check| {
@@ -3227,7 +3222,7 @@ fn observed_linker_probes_share_live_compiler_namespace() -> Result<()> {
                     if path.as_bytes() == b"/tmp/alias"
                 )));
                 approved = true;
-                Ok(Some(ContentId::of(b"observed linker guard")))
+                Ok(true)
             },
         },
     )?.context("observed linker attempt not approved")?;
@@ -3282,7 +3277,6 @@ printf 'object' > /out/nested/object"#,
         let result = execute_observed(
             &spec, &store, &policy, &inputs, || Ok(()), |_| {},
             ObservationAttempt {
-                incremental_seed: None,
                 metadata_limit: 8 << 20,
                 linker: None,
                 early: Some(EarlyArtifactObserver {
@@ -3312,7 +3306,7 @@ printf 'object' > /out/nested/object"#,
                     let prefix = prefix.as_ref().context("missing early proof")?;
                     let mut observations = receipt.observations.iter();
                     assert!(prefix.observations.iter().all(|entry| observations.any(|actual| actual == entry)));
-                    Ok(Some(ContentId::of(b"final guard")))
+                    Ok(true)
                 },
             },
         )?.context("missing approved execution")?;
@@ -3404,7 +3398,6 @@ fn observed_retry_captures_only_the_approved_attempt() -> Result<()> {
             ObservationAttempt {
                 early: None,
                 approve_early: None,
-                incremental_seed: None,
                 metadata_limit: 8 << 20,
                 linker: None,
                 approve: &mut |status, receipt, _| {
@@ -3419,8 +3412,7 @@ fn observed_retry_captures_only_the_approved_attempt() -> Result<()> {
                     )
                     .with_context(|| format!("actual receipt: {receipt:?}"))?;
                     decision = Some(validated);
-                    Ok(matches!(validated, Validation::Verified(_))
-                        .then_some(ContentId::of(b"test guard")))
+                    Ok(matches!(validated, Validation::Verified(_)))
                 },
             },
         )?;
@@ -3531,7 +3523,6 @@ printf 'complete' > /out/nested/object"#,
         ObservationAttempt {
             early: None,
             approve_early: None,
-            incremental_seed: None,
             metadata_limit: 64 << 20,
             linker: None,
             approve: &mut |status, receipt, _| {
@@ -3546,7 +3537,7 @@ printf 'complete' > /out/nested/object"#,
                     )?,
                     Validation::Verified(_)
                 ));
-                Ok(Some(ContentId::of(b"test guard")))
+                Ok(true)
             },
         },
     )?;
@@ -3784,7 +3775,6 @@ fn verify_descriptor_fixture(
         ObservationAttempt {
             early: None,
             approve_early: None,
-            incremental_seed: None,
             metadata_limit: 8 << 20,
             linker: None,
             approve: &mut |status, receipt, _| {
@@ -3794,7 +3784,7 @@ fn verify_descriptor_fixture(
                 );
                 assert!(receipt.observes_mount_crossing());
                 verify_descriptor_receipt(&ns, &receipt)?;
-                Ok(Some(ContentId::of(b"verified descriptor fixture")))
+                Ok(true)
             },
         },
     )?
@@ -3907,7 +3897,6 @@ fn process_aliases_resolve_through_caller_symlinks_without_importing_procfs() ->
             ObservationAttempt {
                 early: None,
                 approve_early: None,
-                incremental_seed: None,
                 metadata_limit: 8 << 20,
                 linker: None,
                 approve: &mut |status, receipt, _| {
@@ -3933,7 +3922,7 @@ fn process_aliases_resolve_through_caller_symlinks_without_importing_procfs() ->
                         &std::collections::BTreeSet::new(),
                     )?;
                     assert_eq!(decision == Validation::Retry, missing);
-                    Ok((!missing).then_some(ContentId::of(b"test guard")))
+                    Ok(!missing)
                 },
             },
         )?;

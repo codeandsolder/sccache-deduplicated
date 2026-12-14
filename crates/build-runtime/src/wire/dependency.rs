@@ -319,7 +319,6 @@ pub struct DependencyLimits {
     pub links_per_attempt: u32,
     pub runtime_attempts: u32,
     pub early_per_attempt: u32,
-    pub incremental_preflight: bool,
 }
 
 impl DependencyLimits {
@@ -330,12 +329,10 @@ impl DependencyLimits {
     pub fn new(
         link: Option<&LinkContinuation>,
         runtime: RuntimeDependencies,
-        incremental: bool,
         early_outputs: usize,
     ) -> Result<Self> {
         runtime.validate()?;
         let limits = Self {
-            incremental_preflight: incremental && runtime.observes(),
             early_per_attempt: if runtime.observes() {
                 u32::try_from(early_outputs)?
             } else {
@@ -379,7 +376,6 @@ pub struct DependencySequence {
     attempts: u32,
     links: u32,
     early: u32,
-    seed_guard: Option<ContentId>,
     pub(crate) active_link: Option<ContentId>,
 }
 
@@ -396,14 +392,11 @@ impl DependencySequence {
             "runtime observation attempt limit exceeded"
         );
         match request {
-            DependencyRequest::Preflight(proof) => {
+            DependencyRequest::Preflight => {
                 ensure!(
-                    limits.runtime_attempts != 0
-                        && index == 0
-                        && (proof.is_none() || limits.incremental_preflight),
+                    limits.runtime_attempts != 0 && index == 0,
                     "runtime preflight must precede all observed requests"
                 );
-                self.seed_guard = proof.as_ref().map(|proof| proof.guard);
             }
             DependencyRequest::Link(request) => {
                 ensure!(
@@ -423,24 +416,15 @@ impl DependencySequence {
                     "response outside active linker invocation"
                 );
             }
-            DependencyRequest::EarlyArtifact(prefix) => {
+            DependencyRequest::EarlyArtifact(_) => {
                 ensure!(
-                    self.early < limits.early_per_attempt
-                        && prefix
-                            .receipt
-                            .incremental_guard
-                            .is_none_or(|guard| Some(guard) == self.seed_guard),
+                    self.early < limits.early_per_attempt,
                     "unexpected early artifact observation"
                 );
                 self.early += 1;
             }
-            DependencyRequest::Runtime(receipt) => {
+            DependencyRequest::Runtime(_) => {
                 self.active_link = None;
-                ensure!(
-                    receipt.incremental_guard.is_none()
-                        || receipt.incremental_guard == self.seed_guard,
-                    "runtime receipt refers to a seed that was not offered"
-                );
                 ensure!(
                     self.attempts < limits.runtime_attempts,
                     "unexpected runtime receipt"
@@ -482,9 +466,8 @@ impl EarlyArtifactProof {
 /// One observed dependency demand from the assigned worker.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DependencyRequest {
-    /// Establish known bootstrap inputs before starting the compiler and,
-    /// when offered, validate the retained session's earlier approved closure.
-    Preflight(Option<Box<IncrementalProof>>),
+    /// Establish known bootstrap inputs before starting the compiler.
+    Preflight,
     Link(Box<LinkRequest>),
     LinkResponse(Box<LinkResponse>),
     Runtime(Box<RuntimeReceipt>),
@@ -511,7 +494,7 @@ impl DependencyRequest {
     /// Malformed linker request or runtime observation.
     pub fn validate(&self) -> Result<()> {
         match self {
-            Self::Preflight(proof) => proof.as_ref().map_or(Ok(()), |proof| proof.validate()),
+            Self::Preflight => Ok(()),
             Self::Link(request) => request.validate(),
             Self::LinkResponse(response) => response.validate(),
             Self::Runtime(receipt) => receipt.validate(),
@@ -536,9 +519,7 @@ pub struct DependencyDemand {
 pub enum DependencyDecision {
     /// Preflight only. The restored caller closure may be used for a cold
     /// attempt too, but this decision never approves any compiler output.
-    Preflight {
-        reuse: bool,
-    },
+    Preflight,
     Link(Box<CommandSpec>),
     /// Request independent operands selected by the real linker dialect.
     LinkSnapshot(BTreeSet<LinkProbe>),
@@ -547,12 +528,8 @@ pub enum DependencyDecision {
         approved: bool,
     },
     Retry,
-    /// The observed compiler reused an incremental session whose prior
-    /// external dependency proof no longer matches this execution.
-    RetryCold,
     Verified {
         evidence: ContentId,
-        incremental_guard: ContentId,
         /// Only the inputs consumed by the approved attempt are needed for replay.
         seed: Box<RuntimeSeed>,
     },
@@ -712,13 +689,12 @@ impl DependencyResolution {
             "dependency root changes directory metadata"
         );
         match (&demand.request, &self.decision) {
-            (DependencyRequest::Preflight(proof), DependencyDecision::Preflight { reuse }) => {
+            (DependencyRequest::Preflight, DependencyDecision::Preflight) => {
                 ensure!(
                     demand.sequence == 0
                         && previous.id == attempt_root
                         && self.preserves_immutable_inputs(previous)
-                        && (!reuse || proof.is_some())
-                        && (*reuse || same_outputs),
+                        && same_outputs,
                     "invalid runtime preflight resolution"
                 );
             }
@@ -769,24 +745,7 @@ impl DependencyResolution {
                     "runtime retry must change the attempt contract"
                 );
             }
-            (DependencyRequest::Runtime(receipt), DependencyDecision::RetryCold) => {
-                ensure!(
-                    receipt.incremental_guard.is_some()
-                        && &self.root == previous
-                        && self.root.id == attempt_root
-                        && same_outputs
-                        && stable_attempt,
-                    "cold retry requires a restored session and an unchanged attempt root"
-                );
-            }
-            (
-                DependencyRequest::Runtime(receipt),
-                DependencyDecision::Verified {
-                    incremental_guard,
-                    seed,
-                    ..
-                },
-            ) => {
+            (DependencyRequest::Runtime(_), DependencyDecision::Verified { seed, .. }) => {
                 seed.validate()?;
                 ensure!(
                     &self.root == previous
@@ -795,22 +754,11 @@ impl DependencyResolution {
                         && stable_attempt,
                     "runtime approval requires one unchanged immutable attempt root"
                 );
-                validate_approved_guard(receipt, *incremental_guard)?;
             }
             _ => anyhow::bail!("dependency decision does not match the observed request"),
         }
         Ok(())
     }
-}
-
-fn validate_approved_guard(receipt: &RuntimeReceipt, incremental_guard: ContentId) -> Result<()> {
-    ensure!(
-        receipt
-            .incremental_guard
-            .is_none_or(|guard| guard == incremental_guard),
-        "runtime approval cannot change a restored incremental proof"
-    );
-    Ok(())
 }
 
 /// A discovery receipt contains only the observed invocations, never final
@@ -959,10 +907,6 @@ impl WorkingRuntimeReplay {
             path.validate()?;
             tree.validate()?;
         }
-        ensure!(
-            self.runtime.receipt.incremental_guard.is_none(),
-            "working replay must be a complete observation"
-        );
         self.runtime.validate()
     }
 }
@@ -985,37 +929,6 @@ impl RuntimeReplay {
         for link in &self.links {
             link.validate()?;
         }
-        Ok(())
-    }
-}
-
-/// Origin-approved dependency proof retained with a compiler session.
-///
-/// The receipt is re-resolved against the new caller, never trusted merely
-/// because it accompanied a local or replicated CAS tree.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IncrementalProof {
-    pub guard: ContentId,
-    pub replay: RuntimeReplay,
-}
-
-impl IncrementalProof {
-    /// # Errors
-    /// Invalid retained observation or inconsistent seed proof.
-    pub fn validate(&self) -> Result<()> {
-        self.replay.validate()?;
-        ensure!(
-            self.replay.receipt.incremental_guard.is_none(),
-            "retained incremental proof must describe a complete cold observation"
-        );
-        ensure!(
-            self.replay
-                .receipt
-                .private_mounts
-                .keys()
-                .any(|path| path.as_bytes() == crate::RUST_INCREMENTAL_DIRECTORY.as_bytes()),
-            "retained incremental proof lacks its compiler session mount"
-        );
         Ok(())
     }
 }
@@ -1058,14 +971,12 @@ impl DependencyDiscovery {
     ) -> Result<Self> {
         let mut links = Vec::new();
         let mut receipt = None;
-        let mut incremental = None;
         let mut preflight = false;
         for request in requests {
             match request {
-                DependencyRequest::Preflight(proof) => {
+                DependencyRequest::Preflight => {
                     ensure!(!preflight, "multiple runtime preflights");
                     preflight = true;
-                    incremental = proof;
                 }
                 DependencyRequest::Link(link) => {
                     if receipt.take().is_some() {
@@ -1095,21 +1006,6 @@ impl DependencyDiscovery {
             }
         }
         let discovery = if let Some(receipt) = receipt {
-            if let Some(guard) = receipt.incremental_guard {
-                let proof = incremental.context("warm observation has no preflight proof")?;
-                ensure!(
-                    proof.guard == guard,
-                    "warm observation changed its approved proof"
-                );
-                proof.validate()?;
-                // The origin revalidated this cold replay against the current
-                // source and required its full result evidence to equal the
-                // union of cold and warm observations. The retained guard
-                // binds the external dependency obligations, not necessarily
-                // the source bytes. Replaying the same receipt rehashes the
-                // current bytes; no old result key or receipt chain survives.
-                return Ok(Self::Runtime(Box::new(proof.replay)));
-            }
             let runtime = RuntimeReplay {
                 links,
                 seed: seed.context("missing approved runtime replay seed")?,
