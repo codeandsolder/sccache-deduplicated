@@ -318,7 +318,10 @@ fn normalize_destination(args: &mut Vec<OsString>, cwd: &Path) -> Option<PathBuf
             && path != Path::new("/dev/null")
         {
             destination = Some(cwd.join(path));
-            normalized.extend([OsString::from("-o"), OsString::from("/out/probe")]);
+            normalized.extend([
+                OsString::from("-o"),
+                OsString::from("/sccache-probe-output/probe"),
+            ]);
         } else {
             normalized.extend(arg.iter_os_strings());
         }
@@ -794,8 +797,8 @@ impl DriverProbe {
                     name: "probe".into(),
                     source: path.clone(),
                     destination: path,
-                    remote: Some(BuildPath::new(b"/out/probe".to_vec())?),
-                    private_directory: Some(BuildPath::new(b"/out".to_vec())?),
+                    remote: Some(BuildPath::new(b"/sccache-probe-output/probe".to_vec())?),
+                    private_directory: Some(BuildPath::new(b"/sccache-probe-output".to_vec())?),
                     required: true,
                     kind: OutputKind::File,
                 })
@@ -964,12 +967,12 @@ impl DriverProbe {
         };
         if let Some(directory) = &temporary {
             let mut mapping = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
-            mapping.add_directory(TreePath::new(b"out".to_vec())?)?;
+            mapping.add_directory(TreePath::new(b"sccache-probe-output".to_vec())?)?;
             inputs.push(mapping.prepare()?);
             outputs.insert(
                 "probe".to_owned(),
                 OutputSpec {
-                    path: BuildPath::new(b"/out/probe".to_vec())?,
+                    path: BuildPath::new(b"/sccache-probe-output/probe".to_vec())?,
                     required: true,
                     kind: OutputKind::File,
                 },

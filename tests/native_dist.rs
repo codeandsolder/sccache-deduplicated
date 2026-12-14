@@ -4150,7 +4150,17 @@ fn run_c_driver_environment_audit(
 
 /// Exercise actual driver results through the existing fleet: unrelated build
 /// environments, relocated output destinations, and a mutable source dependency.
-fn run_driver_probe_replay(service: &LocalService, root: &Path, config: &Path) -> Result<()> {
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC and ldd"]
+fn native_driver_probe_replay() -> Result<()> {
+    let temporary = tempfile::Builder::new()
+        .prefix("native-driver-probe-")
+        .tempdir_in("/tmp")?;
+    let root = temporary.path().canonicalize()?;
+    let fleet = Fleet::start_warm(&root, 120)?;
+    let mut service = LocalService::start(&root, &fleet)?;
+    let config = root.join("direct.toml");
+    fs::write(&config, "client_side_mode = false\n")?;
     let directory = root.join("driver-probe-replay");
     let other = root.join("other-driver-probe");
     fs::create_dir(&directory)?;
@@ -4161,14 +4171,14 @@ fn run_driver_probe_replay(service: &LocalService, root: &Path, config: &Path) -
             .arg("/usr/bin/gcc")
             .args(arguments)
             .current_dir(cwd)
-            .env("SCCACHE_CONF", config)
+            .env("SCCACHE_CONF", &config)
             .env("SCCACHE_LOG", "sccache::native_action=info")
             .env("GITHUB_RUN_ID", job)
             .output()?)
     };
     let first = query(&directory, "first", &["-dumpmachine"])?;
     let second = query(&other, "second", &["-dumpmachine"])?;
-    let (key, _) = action_report(&first)?;
+    let (key, _) = action_report(&first).context("initial driver probe")?;
     assert_eq!(action_report(&second)?, (key, "hit".into()));
     assert_eq!(first.stdout, second.stdout);
     assert!(!first.stdout.is_empty());
@@ -4182,7 +4192,7 @@ fn run_driver_probe_replay(service: &LocalService, root: &Path, config: &Path) -
     };
     let first = compile("first.o")?;
     let second = compile("second.o")?;
-    let (key, _) = action_report(&first)?;
+    let (key, _) = action_report(&first).context("initial empty-source capability probe")?;
     assert_eq!(action_report(&second)?, (key, "hit".into()));
     assert_eq!(
         fs::read(directory.join("first.o"))?,
@@ -4196,7 +4206,7 @@ fn run_driver_probe_replay(service: &LocalService, root: &Path, config: &Path) -
     fs::write(directory.join("feature.h"), b"#define VALUE 1\n")?;
     let check = || query(&directory, "syntax", &["-fsyntax-only", "feature.c"]);
     let first = check()?;
-    let (key, _) = action_report(&first)?;
+    let (key, _) = action_report(&first).context("initial source syntax probe")?;
     assert_eq!(action_report(&check()?)?, (key, "hit".into()));
     fs::write(directory.join("feature.h"), b"#define VALUE 2\n")?;
     let first = check()?;
@@ -4221,6 +4231,8 @@ fn run_driver_probe_replay(service: &LocalService, root: &Path, config: &Path) -
             .key,
         terminal.key
     );
+    service.stop()?;
+    fleet.finish()?;
     Ok(())
 }
 
@@ -4277,7 +4289,6 @@ fn native_compiler_semantic_reuse_across_ephemeral_inputs() -> Result<()> {
     }
     run_c_epoch_audit(&service, &root, &config)?;
     run_c_driver_environment_audit(&service, &root, &config)?;
-    run_driver_probe_replay(&service, &root, &config)?;
     service.stop()?;
     fleet.finish()?;
     Ok(())

@@ -592,6 +592,7 @@ impl ManagedEnvironment {
             .index
             .compilers
             .get(relative.as_os_str().as_encoded_bytes())
+            .map(|compiler| &compiler.driver)
     }
 
     /// The invocation name, not the symlink's target basename, selects
