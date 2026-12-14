@@ -2311,7 +2311,8 @@ where
                 self.stdin.as_ref(),
                 &env_vars,
             )
-            && preparation.managed_compiler(&self.executable)?.is_some()
+            && let Some(compiler_identity) =
+                preparation.managed_compiler_identity(&self.executable)?
             && preparation
                 .qualify_static_probe(
                     &self.executable,
@@ -2330,9 +2331,7 @@ where
             let key = sccache_binary_codec::encoding().digest(
                 b"sccache-static-source-replay-v1\0",
                 &(
-                    preparation
-                        .managed_compiler_identity(&self.executable)?
-                        .context("missing admitted probe compiler identity")?,
+                    compiler_identity,
                     source.identity(),
                     source.original == Path::new("-"),
                     format!("{:?}", parsed_args.language),

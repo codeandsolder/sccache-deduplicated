@@ -309,15 +309,6 @@ impl NativePreparation {
         Ok(None)
     }
 
-    pub(super) fn managed_compiler(&self, executable: &Path) -> Result<Option<ContentId>> {
-        let Some(environment) = self.managed_environment()? else {
-            return Ok(None);
-        };
-        Ok(environment
-            .compiler(executable)?
-            .map(|_| ContentId(environment.id().0)))
-    }
-
     /// The selected implementation, not the complete execution image.
     pub(super) fn managed_compiler_identity(&self, executable: &Path) -> Result<Option<ContentId>> {
         Ok(self
