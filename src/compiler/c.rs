@@ -2072,6 +2072,16 @@ where
         } else {
             env_vars
         };
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let env_vars = if native_identity
+            && matches!(
+                self.compiler.kind(),
+                CCompilerKind::Gcc | CCompilerKind::Clang
+            ) {
+            super::c_driver_environment::link_environment(&self.original_arguments, env_vars, false)
+        } else {
+            env_vars
+        };
         let mut parsed_args = self.parsed_args.clone();
         if native_identity {
             super::c_reproducibility::normalize_metadata_options(
@@ -2413,8 +2423,10 @@ where
                 .cloned()
                 .collect::<Vec<_>>();
             let opaque = super::c_driver_environment::opaque_driver_extension(&arguments);
-            let environment =
-                super::c_driver_environment::link_environment(&arguments, env_vars, true);
+            // The effective driver environment was established before any
+            // toolchain or CPU probe. Use that same contract for the source
+            // observation, not the original build-process environment.
+            let environment = env_vars;
             let executable = self.executable.clone();
             let kind = self.compiler.kind();
             let args = parsed_args.clone();

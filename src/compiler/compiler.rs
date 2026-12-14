@@ -917,6 +917,50 @@ fn is_known_c_compiler<P: AsRef<Path>>(p: P) -> bool {
         })
 }
 
+/// Version and sysroot discovery of the known Rust driver does not run
+/// source or build scripts. Preserve Rustup selection only at the proxy
+/// boundary, and leave explicitly arbitrary wrappers to their own contract.
+#[cfg(all(
+    feature = "dist-client",
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn rust_discovery_environment<'a>(
+    executable: &Path,
+    arguments: &[OsString],
+    environment: &'a [(OsString, OsString)],
+) -> Cow<'a, [(OsString, OsString)]> {
+    if !is_rustc_like(executable)
+        || !matches!(arguments, [arg] if arg == "-vV" || arg == "--print=sysroot")
+        || !crate::build_runtime::executable::script_interpreter(executable)
+            .is_ok_and(|script| script.is_none())
+        || environment.iter().any(|(name, value)| {
+            !value.is_empty() && matches!(name.to_str(), Some("LD_PRELOAD" | "LD_AUDIT"))
+        })
+    {
+        return Cow::Borrowed(environment);
+    }
+    let direct = executable
+        .parent()
+        .and_then(Path::parent)
+        .is_some_and(|root| root.join("lib/rustlib").is_dir());
+    let mut effective = super::rust::fact_environment(environment, false);
+    effective.retain(|(name, _)| name != "RUSTC_BOOTSTRAP");
+    if !direct {
+        effective.extend(
+            environment
+                .iter()
+                .filter(|(name, _)| {
+                    name.as_encoded_bytes().starts_with(b"RUSTUP_")
+                        || matches!(name.to_str(), Some("HOME" | "CARGO_HOME" | "USERPROFILE"))
+                })
+                .cloned(),
+        );
+    }
+    Cow::Owned(effective)
+}
+
 /// Installed compiler inputs needed during discovery. Native compilation
 /// shares the content memo with its subsequent executable-tree preparation.
 #[derive(Clone, Default)]
@@ -952,10 +996,15 @@ impl CompilerDiscovery {
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         if let Some(memo) = &self.native_probes {
+            let environment = if source.is_none() {
+                rust_discovery_environment(executable, &arguments, environment)
+            } else {
+                Cow::Borrowed(environment)
+            };
             let invocation = super::probe_memo::Invocation::new(
                 executable,
                 cwd,
-                environment,
+                &environment,
                 arguments,
                 source.map(super::probe_memo::ProbeInput::SourceFile),
             );

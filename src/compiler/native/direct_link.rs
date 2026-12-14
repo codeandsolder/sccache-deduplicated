@@ -121,19 +121,22 @@ impl LinkCompilation {
         // A direct driver action (multiple phases, assembly, linking) uses
         // the same macro spelling policy as a staged compilation. Keep
         // arbitrary extension/wrapper argv and override semantics intact.
-        let arguments = if matches!(kind, CCompilerKind::Gcc | CCompilerKind::Clang)
+        let ordinary = matches!(kind, CCompilerKind::Gcc | CCompilerKind::Clang)
             && !super::super::c_driver_environment::opaque_driver_extension(&arguments)
             && super::super::c::validate_automatic_c_toolchain(&executable, &environment).is_ok()
             && !environment
                 .iter()
-                .any(|(name, value)| name == "CCC_OVERRIDE_OPTIONS" && !value.is_empty())
-        {
+                .any(|(name, value)| name == "CCC_OVERRIDE_OPTIONS" && !value.is_empty());
+        let arguments = if ordinary {
             super::super::gcc::canonical_macro_options(&arguments)?
         } else {
             arguments
         };
-        let environment =
-            super::super::c_driver_environment::link_environment(&arguments, environment, true);
+        let environment = super::super::c_driver_environment::link_environment(
+            &arguments,
+            environment,
+            !ordinary,
+        );
         let arguments = super::super::c::lower_direct_native_target(
             &executable,
             arguments,

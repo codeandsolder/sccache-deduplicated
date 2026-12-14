@@ -137,6 +137,9 @@ pub(super) async fn normalize<T: CommandCreatorSync>(
         _ => return Ok(environment),
     };
     environment = deterministic_environment(environment).into_iter().collect();
+    if kind == CCompilerKind::Gcc {
+        environment.retain(|(name, _)| name != "CCC_OVERRIDE_OPTIONS");
+    }
     if environment.iter().any(|(name, _)| darwin_variable(name)) {
         let arguments = parsed
             .preprocessor_args
@@ -179,10 +182,11 @@ async fn target_information<T: CommandCreatorSync>(
         } else {
             super::compiler_query::Reuse::DriverInformation
         };
+        let effective = link_environment(&arguments, environment.to_vec(), false);
         super::compiler_query::CompilerQuery {
             executable,
             cwd,
-            environment,
+            environment: &effective,
             pool: &tokio::runtime::Handle::current(),
         }
         .run_checked(creator, arguments, None, reuse)
@@ -276,7 +280,16 @@ pub(super) fn link_environment(
     // External specifications, wrappers and plugins are arbitrary code.
     // Ordinary -B, -Xlinker and -Xclang options alone do not imply that
     // arbitrary environment is a compiler input.
-    if opaque_executable || opaque_driver_extension(arguments) {
+    if opaque_executable
+        || opaque_driver_extension(arguments)
+        || environment.iter().any(|(name, value)| {
+            !value.is_empty()
+                && matches!(
+                    name.to_str(),
+                    Some("LD_PRELOAD" | "LD_AUDIT" | "CCC_OVERRIDE_OPTIONS")
+                )
+        })
+    {
         return environment.into_iter().collect();
     }
     // AS, LD, AR, NM and RANLIB select commands in build systems, not
