@@ -66,6 +66,7 @@ case "$tier" in
       compiler::native::link_inputs::closure::tests::thin_archive_references_are_part_of_the_closure
       compiler::native::link_inputs::compile::tests::universal_driver_discovers_both_architecture_headers
       compiler::native::link_inputs::compile::tests::dependency_scan_captures_successful_header_existence_probes
+      compiler::native::link_inputs::compile::tests::compound_projection_captures_all_source_dependencies_in_one_scan
       compiler::probe_memo::tests::mature_compiler_probe_contracts
       compiler::rust::test::native_rust_compiler_files_include_actual_versioned_libraries
       compiler::rust::test::target_facts_reuse_across_crates_and_workspaces
