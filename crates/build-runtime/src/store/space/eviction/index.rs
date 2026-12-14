@@ -1020,17 +1020,17 @@ impl Graph {
         }
         self.anchor = now;
         for blob in self.blobs.values_mut() {
-            let demand = blob.demand;
-            let pinned = blob.pinned;
-            if update_blob(
-                blob,
-                demand,
-                pinned,
-                self.anchor,
-                self.generation,
-                &mut self.groups,
-            )? {
-                self.dirty_groups.insert(blob.group);
+            let value = demand_value(blob.demand, blob.size, self.anchor);
+            if value != blob.value {
+                if !blob.pinned {
+                    let group = self
+                        .groups
+                        .get_mut(&blob.group)
+                        .context("missing rebased blob group")?;
+                    group.stats.demand_value = group.stats.demand_value - blob.value + value;
+                    self.dirty_groups.insert(blob.group);
+                }
+                blob.value = value;
             }
         }
         self.dirty_roots.extend(self.roots.keys().copied());
@@ -1229,10 +1229,17 @@ fn update_blob(
     generation: Option<u64>,
     groups: &mut HashMap<GroupId, Group>,
 ) -> Result<bool> {
-    let value = demand_value(demand, blob.size, anchor);
-    if blob.demand == demand && blob.pinned == pinned && blob.value == value {
+    if blob.demand == demand && blob.pinned == pinned {
         return Ok(false);
     }
+    // A pin transition changes eligibility, not the underlying reuse
+    // estimate. In particular, do not redo fixed-point decay arithmetic
+    // for every leased input in an otherwise unchanged group.
+    let value = if blob.demand == demand {
+        blob.value
+    } else {
+        demand_value(demand, blob.size, anchor)
+    };
     let group = groups
         .get_mut(&blob.group)
         .context("missing observed blob group")?;
