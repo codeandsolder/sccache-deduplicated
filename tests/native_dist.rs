@@ -1451,7 +1451,8 @@ fn verify_learned_placement_trace(log: &Path, expected_archive_bytes: u64) -> Re
             _ => (),
         }
     }
-    assert_eq!(completed.len(), 9);
+    // Both the cold failure and its explicit refresh now publish terminal results.
+    assert_eq!(completed.len(), 11);
     let cold = completed.first().context("missing cold completion")?;
     assert!(cold["warm_staging_nanoseconds"].is_null());
     let id = cold["job"].as_u64().context("missing cold job")?;
@@ -10703,8 +10704,8 @@ fn native_rust_live_link_failure(fixture: &DirectCompilerFixture<'_>) -> Result<
             native_worker_assignments(fixture.root)?
                 .difference(&after)
                 .count(),
-            1,
-            "{mode}: retry should allocate only the failing link action"
+            0,
+            "{mode}: unchanged terminal failure should be replayed without worker execution"
         );
     }
     Ok(())

@@ -1847,7 +1847,6 @@ type PendingLiveLink = (
 struct RuntimeNamespace {
     prepared: PreparedNamespace,
     members: BTreeSet<BuildPath>,
-    inodes: runtime_dependencies::ObservableInodes,
 }
 
 impl RuntimeNamespace {
@@ -1857,12 +1856,7 @@ impl RuntimeNamespace {
             .iter()
             .map(|path| BuildPath::new([b"/", path.as_bytes()].concat()))
             .collect::<Result<_>>()?;
-        let inodes = runtime_dependencies::ObservableInodes::new(prepared.manifest());
-        Ok(Self {
-            prepared,
-            members,
-            inodes,
-        })
+        Ok(Self { prepared, members })
     }
 }
 
