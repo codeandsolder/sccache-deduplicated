@@ -2606,6 +2606,14 @@ impl ServerStats {
     ) {
         use crate::protocol::NativeBuildSource;
         for report in reports {
+            debug!(
+                "native stage completed: {} {:?} {:?} {:?} successful={}",
+                blake3::Hash::from_bytes(report.key.0).to_hex(),
+                report.source,
+                report.mode,
+                report.stage,
+                report.successful,
+            );
             match report.source {
                 NativeBuildSource::Hit => {
                     self.cache_hits.increment(kind, lang);

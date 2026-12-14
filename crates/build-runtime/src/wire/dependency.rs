@@ -1173,23 +1173,23 @@ impl DependencyDiscovery {
 
     /// # Errors
     /// Malformed, empty or oversized discovery.
-    pub fn decode(bytes: &[u8], limits: DependencyLimits) -> Result<Self> {
+    pub fn decode(bytes: &[u8], runtime: RuntimeDependencies, has_link: bool) -> Result<Self> {
         let discovery: Self = sccache_binary_codec::decode(bytes, u64::try_from(bytes.len())?)?;
         discovery.validate()?;
+        // Historical receipts describe completed work, not a new execution.
+        // The metadata byte limit bounds decoding; the request/attempt budget
+        // is enforced only on actual worker continuation requests.
         match &discovery {
-            Self::Link(links) => ensure!(
-                limits.runtime_attempts == 0
-                    && u32::try_from(links.len())? <= limits.links_per_attempt,
+            Self::Link(_) => ensure!(
+                runtime == RuntimeDependencies::Static && has_link,
                 "unexpected linker discovery"
             ),
             Self::Runtime(replay) => ensure!(
-                limits.runtime_attempts > 0
-                    && u32::try_from(replay.links.len())? <= limits.links_per_attempt,
+                runtime.observes() && (has_link || replay.links.is_empty()),
                 "unexpected runtime discovery"
             ),
             Self::WorkingRuntime(replay) => ensure!(
-                limits.runtime_attempts > 0
-                    && u32::try_from(replay.runtime.links.len())? <= limits.links_per_attempt,
+                runtime.observes() && (has_link || replay.runtime.links.is_empty()),
                 "unexpected working runtime discovery"
             ),
         }

@@ -970,6 +970,51 @@ mod tests {
     }
 
     #[test]
+    fn discovery_budget_does_not_change_reusable_identity() -> Result<()> {
+        let mut initial = spec()?;
+        let control = BuildPath::new(b"/relay".to_vec())?;
+        initial.scratch.insert(control.clone());
+        initial.late_link = Some(crate::wire::LinkContinuation {
+            control,
+            relay_arguments: vec![b"relay".to_vec()],
+            max_requests: 4,
+        });
+        initial.runtime_dependencies =
+            crate::wire::RuntimeDependencies::Observe { max_attempts: 4 };
+        let original = initial.action_request()?;
+        let mut limited = initial.clone();
+        limited.runtime_dependencies =
+            crate::wire::RuntimeDependencies::Observe { max_attempts: 1 };
+        limited
+            .late_link
+            .as_mut()
+            .context("missing relay")?
+            .max_requests = 1;
+        let limited_request = limited.action_request()?;
+        assert_eq!(
+            original.action_fingerprint()?,
+            limited_request.action_fingerprint()?
+        );
+        assert_ne!(
+            original.declaration_digest()?,
+            limited_request.declaration_digest()?
+        );
+        assert_eq!(limited.dependency_limits()?.runtime_attempts, 1);
+        assert_eq!(limited.dependency_limits()?.links_per_attempt, 1);
+        limited
+            .late_link
+            .as_mut()
+            .context("missing relay")?
+            .relay_arguments
+            .push(b"changed".to_vec());
+        assert_ne!(
+            original.action_fingerprint()?,
+            limited.action_request()?.action_fingerprint()?
+        );
+        Ok(())
+    }
+
+    #[test]
     fn live_link_output_contract_matches_exact_worker_action() -> Result<()> {
         let mut initial = spec()?;
         let control = BuildPath::new(b"/relay".to_vec())?;
@@ -1043,7 +1088,12 @@ mod tests {
         assert_ne!(key(&a)?, key(&changed)?);
         changed = b.clone();
         changed.root.recipe.layers[0].tree = TreeId([6; 32]);
-        assert_ne!(key(&a)?, key(&changed)?);
+        changed.root.id = TreeId([7; 32]);
+        assert_eq!(key(&a)?, key(&changed)?);
+        assert_ne!(
+            request_a.declaration_digest()?,
+            changed.action_request()?.declaration_digest()?
+        );
         changed = b.clone();
         changed
             .command
@@ -1053,6 +1103,17 @@ mod tests {
         let evidence = Some(ContentId::of(b"validated external observations"));
         a.resolve_dependencies(evidence)?;
         b.resolve_dependencies(evidence)?;
+        // A replay of the same original coherent working tree and same
+        // observed external closure must select the same completed result
+        // even when an unrelated declared tree was changed.
+        let mut external = a.clone();
+        external.root.recipe.layers[0].tree = TreeId([6; 32]);
+        external.root.id = TreeId([7; 32]);
+        assert_eq!(key(&a)?, key(&external)?);
+        external.runtime_dependencies = crate::wire::RuntimeDependencies::Verified {
+            evidence: ContentId::of(b"changed observed external dependency"),
+        };
+        assert_ne!(key(&a)?, key(&external)?);
         assert_ne!(key(&a)?, key(&b)?);
         Ok(())
     }
@@ -1702,7 +1763,13 @@ mod tests {
         let mut second = initial.clone();
         second.root.id = TreeId([9; 32]);
         second.root.recipe.layers[0].tree = TreeId([12; 32]);
-        assert_ne!(key(&initial)?, key(&second)?);
+        // Different speculative roots must consult the same discovery
+        // history. Their exact worker declarations still differ.
+        assert_eq!(key(&initial)?, key(&second)?);
+        assert_ne!(
+            initial.action_request()?.declaration_digest()?,
+            second.action_request()?.declaration_digest()?
+        );
         let evidence = ContentId::of(b"same verified namespace");
         initial.resolve_dependencies(Some(evidence))?;
         second.resolve_dependencies(Some(evidence))?;

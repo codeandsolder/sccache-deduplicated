@@ -149,12 +149,24 @@ impl ExecutionEvidence {
         })
     }
 
-    pub fn verify_reuse(&self, previous: &Self, new_executions: usize) -> Result<()> {
+    pub fn verify_reuse(
+        &self,
+        previous: &Self,
+        new_executions: usize,
+        stage_log: &Path,
+    ) -> Result<()> {
         let new_identities = self.executed.difference(&previous.executed).count();
-        ensure!(
-            new_executions == new_identities,
-            "{new_executions} executions but only {new_identities} new action identities; repeated execution or missing provenance"
-        );
+        if new_executions != new_identities {
+            let stages = fs::read_to_string(stage_log)?;
+            let stages = stages
+                .lines()
+                .filter(|line| line.contains("native stage completed:"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            anyhow::bail!(
+                "{new_executions} executions but only {new_identities} new action identities; repeated execution or missing provenance\n{stages}"
+            );
+        }
         println!("Verified {new_identities} new compiler identities and no repeated executions");
         Ok(())
     }

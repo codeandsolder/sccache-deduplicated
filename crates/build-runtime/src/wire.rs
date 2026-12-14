@@ -480,7 +480,10 @@ impl ActionRequest {
                     .components
                     .insert(
                         "native/link-discovery".into(),
-                        ContentId(typed_digest(b"native-link-discovery-v4\0", continuation)?),
+                        ContentId(typed_digest(
+                            b"native-link-discovery-v5\0",
+                            &(&continuation.control, &continuation.relay_arguments),
+                        )?),
                     )
                     .is_none(),
                 "reserved linker discovery component"
@@ -503,15 +506,15 @@ impl ActionRequest {
                 .all(|layer| self.input_trees.contains(&layer.tree)),
             "native root recipe references an undeclared input"
         );
-        // An observed execution uses the exact root for admission and
-        // attempt approval. A completed receipt instead binds the
-        // selected namespace, including metadata and negative witnesses.
+        // Runtime discovery groups are indexed by the command and output
+        // contract, not the speculative root. Every candidate is replayed
+        // against the current caller and admitted under its verified closure.
+        // Exact roots remain in allocation declarations and attempt approval.
+        // Only a static execution has no receipt with which to refine its
+        // input identity.
         if !opaque
             && self.result_fingerprint.is_none()
-            && !matches!(
-                self.runtime_dependencies,
-                RuntimeDependencies::Verified { .. }
-            )
+            && self.runtime_dependencies == RuntimeDependencies::Static
         {
             ensure!(
                 fingerprint
@@ -548,17 +551,11 @@ impl ActionRequest {
                 // A discovery hit revalidates the original coherent producer
                 // tree; a worker reservation still carries the exact declaration.
                 fingerprint.components.remove("output/working-inputs");
-                let mut base = self.root.recipe.clone();
-                base.layers.retain(|layer| {
-                    !layer
-                        .destination
-                        .as_ref()
-                        .is_some_and(|path| producer.roots.contains(path))
-                });
-                fingerprint.components.insert(
-                    "root/working-base".into(),
-                    ContentId(typed_digest(b"native-working-base-v1\0", &base)?),
-                );
+                // The non-producer root is an execution declaration, not
+                // a discovery identity. Replay validates the original
+                // coherent working set and all observed external inputs
+                // against the caller's current namespace. Unobserved input
+                // changes and recipe partitioning must not hide that receipt.
                 true
             } else {
                 false
@@ -593,14 +590,14 @@ impl ActionRequest {
                     .components
                     .insert(
                         "native/runtime-dependencies".into(),
-                        ContentId(typed_digest(
-                            if self.runtime_dependencies.observes() {
-                                b"native-runtime-discovery-v3\0"
-                            } else {
-                                b"native-runtime-dependencies-v2\0"
-                            },
-                            &self.runtime_dependencies
-                        )?)
+                        if self.runtime_dependencies.observes() {
+                            ContentId::of(b"native-runtime-discovery-v4")
+                        } else {
+                            ContentId(typed_digest(
+                                b"native-runtime-dependencies-v2\0",
+                                &self.runtime_dependencies,
+                            )?)
+                        }
                     )
                     .is_none(),
                 "reserved runtime dependency component"
