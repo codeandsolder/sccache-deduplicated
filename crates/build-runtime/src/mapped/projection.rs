@@ -22,7 +22,9 @@ fn local_replacement<R: std::io::Read + std::io::Seek + Send + 'static>(
     let projected = projection.projected();
     let provider = ReferenceBlobProvider::new(move |requested| {
         ensure!(requested == projected, "undeclared projected archive");
-        Ok(Box::new(projection.reader(original, open()?)?))
+        Ok(crate::OpenedBlob::Reader(Box::new(
+            projection.reader(original, open()?)?,
+        )))
     });
     ReferenceReplacement {
         original,
@@ -169,7 +171,7 @@ mod tests {
     fn retained(session: Ticket, bytes: &'static [u8]) -> ReferenceBlobProvider {
         ReferenceBlobProvider::retained(session, move |requested| {
             ensure!(requested == blob(bytes), "wrong retained identity");
-            Ok(Box::new(Cursor::new(bytes)))
+            Ok(crate::OpenedBlob::Reader(Box::new(Cursor::new(bytes))))
         })
     }
 

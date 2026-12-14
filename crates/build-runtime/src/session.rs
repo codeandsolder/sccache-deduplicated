@@ -278,7 +278,7 @@ impl PlacementInputs {
 fn input_manifest_bytes(input: &InputManifest) -> Result<usize> {
     let manifest = input.manifest();
     let blobs = input.blobs();
-    let serialized = usize::try_from(sccache_binary_codec::encoding().encoded_size(manifest)?)?;
+    let serialized = usize::try_from(input.encoded_size())?;
     let bytes = serialized
         .saturating_add(size_of::<InputManifest>())
         .saturating_add(size_of::<TreeManifest>())

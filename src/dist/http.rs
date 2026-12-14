@@ -1917,6 +1917,23 @@ mod server {
             })
         }
 
+        fn offer<'a>(
+            &'a self,
+            worker: ServerId,
+            request: &'a crate::build_runtime::TreeOfferRequest,
+        ) -> crate::build_runtime::TreeIngressFuture<'a> {
+            Box::pin(async move {
+                self.worker_control_encoded(
+                    worker,
+                    "/api/v1/distserver/tree_ingress",
+                    request.encoded()?,
+                    Instant::now() + sccache_timing::timeouts().cluster_assignment(),
+                )
+                .await
+                .map_err(crate::dist::native::classify_worker_ingress_error)
+            })
+        }
+
         fn ingress(
             &self,
             worker: ServerId,

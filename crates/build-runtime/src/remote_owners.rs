@@ -65,7 +65,7 @@ pub trait OwnerManifest: sealed::Sealed + Clone + Send + Sync + 'static {
     type Summary: fmt::Debug + Eq + Send + Sync + 'static;
     /// # Errors
     /// Malformed manifest or inconsistent content references.
-    fn verified_identity(&self) -> Result<(Self::Id, BTreeMap<ContentId, u64>)>;
+    fn verified_identity(&self) -> Result<(Self::Id, BTreeMap<ContentId, u64>, u64)>;
     /// Derive the immutable type-specific accounting from the verified closure.
     /// # Errors
     /// The materialized or distinct byte count overflows.
@@ -86,8 +86,9 @@ impl OwnerManifest for ResultManifest {
     type Id = ResultId;
     type Summary = ResultSizes;
 
-    fn verified_identity(&self) -> Result<(Self::Id, BTreeMap<ContentId, u64>)> {
-        Ok((self.id()?, self.blobs()?))
+    fn verified_identity(&self) -> Result<(Self::Id, BTreeMap<ContentId, u64>, u64)> {
+        let (id, size) = self.identity_with_size()?;
+        Ok((id, self.blobs()?, size))
     }
 
     fn summarize(&self, blobs: &BTreeMap<ContentId, u64>) -> Result<Self::Summary> {
@@ -122,8 +123,8 @@ impl OwnerManifest for TreeManifest {
             .context("native tree distinct size overflow")
     }
 
-    fn verified_identity(&self) -> Result<(Self::Id, BTreeMap<ContentId, u64>)> {
-        self.identity_and_blobs()
+    fn verified_identity(&self) -> Result<(Self::Id, BTreeMap<ContentId, u64>, u64)> {
+        self.identity_blobs_and_size()
     }
 
     fn object(manifest: Arc<Self>, id: Self::Id) -> OwnerObject {
@@ -143,9 +144,13 @@ impl OwnerManifest for RetainedPackage {
         Ok(())
     }
 
-    fn verified_identity(&self) -> Result<(Self::Id, BTreeMap<ContentId, u64>)> {
+    fn verified_identity(&self) -> Result<(Self::Id, BTreeMap<ContentId, u64>, u64)> {
         let identity = self.receipt.source.identity;
-        Ok((identity, self.verified_blobs(identity)?))
+        Ok((
+            identity,
+            self.verified_blobs(identity)?,
+            sccache_binary_codec::encoding().encoded_size(self)?,
+        ))
     }
 
     fn object(manifest: Arc<Self>, _id: Self::Id) -> OwnerObject {
@@ -165,20 +170,26 @@ pub struct VerifiedOwnerManifest<M: OwnerManifest> {
     id: M::Id,
     blobs: Arc<BTreeMap<ContentId, u64>>,
     summary: M::Summary,
+    encoded_size: u64,
 }
 
 impl<M: OwnerManifest> VerifiedOwnerManifest<M> {
     /// # Errors
     /// Malformed manifest or inconsistent content references.
     pub fn new(manifest: M) -> Result<Arc<Self>> {
-        let (id, blobs) = manifest.verified_identity()?;
+        let (id, blobs, encoded_size) = manifest.verified_identity()?;
         let summary = manifest.summarize(&blobs)?;
         Ok(Arc::new(Self {
             manifest: Arc::new(manifest),
             id,
             blobs: Arc::new(blobs),
             summary,
+            encoded_size,
         }))
+    }
+
+    pub(crate) const fn encoded_size(&self) -> u64 {
+        self.encoded_size
     }
 
     #[must_use = "the identity binds the verified manifest"]

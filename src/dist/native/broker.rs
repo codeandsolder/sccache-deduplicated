@@ -45,7 +45,7 @@ pub use descriptors::NativeDescriptors;
 pub use pipe::{DaemonStream, NativeExchange};
 
 #[derive(Serialize, Deserialize)]
-enum Event {
+enum Event<'a> {
     DependencyDemand(Box<crate::build_runtime::wire::DependencyDemand>),
     Progress(NativeProgress),
     EarlyArtifact(EarlyArtifactReceipt),
@@ -56,7 +56,7 @@ enum Event {
     },
     Ready {
         source: NativeBuildSource,
-        manifest: ResultManifest,
+        manifest: std::borrow::Cow<'a, ResultManifest>,
     },
     Failed {
         source: NativeBuildSource,
@@ -84,12 +84,12 @@ enum ResultRequest {
     Finish,
 }
 
-fn send<T: Serialize>(stream: &mut impl Write, value: &T, limit: u64) -> Result<()> {
+fn send<T: Serialize>(stream: &mut impl pipe::OwnedSink, value: &T, limit: u64) -> Result<()> {
     let mut bytes = vec![0; 8];
     codec().with_limit(limit).encode_append(&mut bytes, value)?;
     let length = u64::try_from(bytes.len() - 8)?;
     bytes[..8].copy_from_slice(&length.to_le_bytes());
-    stream.write_all(&bytes)?;
+    stream.send_owned(bytes.into())?;
     stream.flush()?;
     Ok(())
 }
@@ -102,14 +102,7 @@ fn receive<T: DeserializeOwned>(stream: &mut impl Read, limit: u64) -> Result<T>
         length <= limit,
         "native namespace message exceeds configured limit"
     );
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(usize::try_from(length)?)?;
-    stream.take(length).read_to_end(&mut bytes)?;
-    ensure!(
-        u64::try_from(bytes.len())? == length,
-        "truncated native namespace message"
-    );
-    Ok(sccache_binary_codec::decode(&bytes, limit)?)
+    Ok(codec().with_limit(limit).decode_from(stream, length)?)
 }
 
 impl NativeNamespacePolicy {
@@ -318,7 +311,7 @@ fn serve_inner(
                     inputs.stream,
                     &Event::Ready {
                         source,
-                        manifest: manifest.clone(),
+                        manifest: std::borrow::Cow::Borrowed(&manifest),
                     },
                     policy.max_metadata_bytes,
                 )?;
@@ -648,7 +641,7 @@ fn run_inner(
                 return Ok(NativeBuildResult {
                     source,
                     output,
-                    manifest: manifest.success().then_some(manifest),
+                    manifest: manifest.success().then(|| manifest.into_owned()),
                 });
             }
             Event::Failed { source, failure } => {
@@ -781,7 +774,7 @@ fn receive_result_event(
     limit: u64,
     event_limit: u64,
     early: &EarlyInstall<'_>,
-) -> Result<Event> {
+) -> Result<Event<'static>> {
     loop {
         match receive(stream, event_limit)? {
             Event::Progress(progress) => progress.apply(),
@@ -846,7 +839,7 @@ mod tests {
         let mut encoded = Vec::new();
         send(&mut encoded, value, limit)?;
         for chunk in encoded.chunks(64) {
-            exchange.write(chunk.to_vec()).await?;
+            exchange.write(bytes::Bytes::copy_from_slice(chunk)).await?;
         }
         Ok(())
     }
@@ -886,13 +879,13 @@ mod tests {
         )?;
         let message = exchange.read().await?;
         assert!(
-            matches!(receive(&mut message.as_slice(), limit)?, Event::NeedBlob { tree: actual, blob: requested } if actual == tree && requested == blob)
+            matches!(receive(&mut message.as_ref(), limit)?, Event::NeedBlob { tree: actual, blob: requested } if actual == tree && requested == blob)
         );
         let token = caller.send_input(&file)?;
         request(&mut exchange, &InputSource::Descriptor(token), limit).await?;
         let message = exchange.read().await?;
         assert!(matches!(
-            receive(&mut message.as_slice(), limit)?,
+            receive(&mut message.as_ref(), limit)?,
             Event::Done
         ));
         exchange.finish().await?;
@@ -948,10 +941,10 @@ mod tests {
         )?;
         let message = exchange.read().await?;
         assert!(
-            matches!(receive(&mut message.as_slice(), limit)?, Event::NeedBlob { tree: actual, blob: requested } if actual == tree && requested == source)
+            matches!(receive(&mut message.as_ref(), limit)?, Event::NeedBlob { tree: actual, blob: requested } if actual == tree && requested == source)
         );
         request(&mut exchange, &InputSource::Stream, limit).await?;
-        exchange.write(input.to_vec()).await?;
+        exchange.write(bytes::Bytes::copy_from_slice(input)).await?;
         let mut direct_file = ProtectedFile::open(tempfile::tempfile)?;
         let token = caller.send(&[(direct, ResultTarget::from_file(direct_file.try_clone()?))])?;
         request(
@@ -965,7 +958,7 @@ mod tests {
         .await?;
         let response = exchange.read().await?;
         assert!(
-            matches!(receive(&mut response.as_slice(), limit)?, Event::DescriptorsReady(actual) if actual == token)
+            matches!(receive(&mut response.as_ref(), limit)?, Event::DescriptorsReady(actual) if actual == token)
         );
         request(
             &mut exchange,
@@ -976,7 +969,7 @@ mod tests {
             limit,
         )
         .await?;
-        assert_eq!(exchange.read().await?, result);
+        assert_eq!(exchange.read().await?.as_ref(), result.as_slice());
         request(&mut exchange, &ResultRequest::Finish, limit).await?;
         exchange.finish().await?;
         direct_file.rewind()?;
@@ -1025,7 +1018,7 @@ mod tests {
         .await?;
         let reply = exchange.read().await?;
         assert!(
-            matches!(receive(&mut reply.as_slice(), limit)?, Event::DescriptorsReady(actual) if actual == token)
+            matches!(receive(&mut reply.as_ref(), limit)?, Event::DescriptorsReady(actual) if actual == token)
         );
         request(&mut exchange, &ResultRequest::Finish, limit).await?;
         exchange.finish().await?;

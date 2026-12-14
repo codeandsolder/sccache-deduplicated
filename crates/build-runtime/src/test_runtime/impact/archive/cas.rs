@@ -114,7 +114,7 @@ impl StoredBaseline {
             // Retain the result lease for the lifetime of every source reader.
             // Decode only the requested changed file, not the entire snapshot.
             let reader = source_lease.open_decoded(blob.id)?;
-            Ok(Box::new(reader))
+            Ok(crate::OpenedBlob::Reader(Box::new(reader)))
         });
         let source = PreparedTree::from_references(tree, &provider)?;
         Ok(Some(Self {

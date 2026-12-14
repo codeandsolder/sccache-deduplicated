@@ -290,9 +290,13 @@ impl Mounted {
             }),
             provider: ReferenceBlobProvider::new(move |blob| {
                 let (file, encoding) = mount.open(blob)?;
-                Ok(Box::new(crate::build_runtime::BlobReader::open(
-                    file, encoding,
-                )?))
+                Ok(if encoding == crate::build_runtime::BlobEncoding::Raw {
+                    crate::build_runtime::OpenedBlob::File(file)
+                } else {
+                    crate::build_runtime::OpenedBlob::Reader(Box::new(
+                        crate::build_runtime::BlobReader::open(file, encoding)?,
+                    ))
+                })
             }),
         }
     }

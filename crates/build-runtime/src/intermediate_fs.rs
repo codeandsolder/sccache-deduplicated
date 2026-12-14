@@ -102,6 +102,13 @@ pub trait IntermediateContent: Send + Sync + 'static {
     /// # Errors
     /// Returns an error if the reference is not authorized.
     fn authorize(&self, reference: IntermediateReference) -> Result<()>;
+    /// Return an already verified immutable read-only descriptor, if the
+    /// provider can transfer ownership without copying.
+    /// # Errors
+    /// Returns an error if authorization or retrieval fails.
+    fn open_verified(&self, _reference: IntermediateReference) -> Result<Option<File>> {
+        Ok(None)
+    }
     /// Retrieve content into the caller-owned staging file.
     /// # Errors
     /// Returns an error if the content cannot be retrieved.
@@ -350,6 +357,39 @@ impl std::ops::Deref for IntermediateFs {
     }
 }
 
+fn copy_private_file(source: &File, destination: &File, size: u64) -> Result<()> {
+    use rustix::io::Errno;
+    let mut offset = 0;
+    while offset < size {
+        let mut input = offset;
+        let mut output = offset;
+        let count = usize::try_from((size - offset).min(1 << 30))?;
+        match rfs::copy_file_range(
+            source,
+            Some(&mut input),
+            destination,
+            Some(&mut output),
+            count,
+        ) {
+            Ok(0) => anyhow::bail!("truncated intermediate spool"),
+            Ok(n) => offset += n as u64,
+            Err(Errno::INTR) => {}
+            Err(Errno::XDEV | Errno::OPNOTSUPP | Errno::NOSYS | Errno::INVAL) => break,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if offset < size {
+        let mut buffer = vec![0; usize::try_from((size - offset).min(128 * 1024))?];
+        while offset < size {
+            let count = usize::try_from((size - offset).min(buffer.len() as u64))?;
+            source.read_exact_at(&mut buffer[..count], offset)?;
+            destination.write_all_at(&buffer[..count], offset)?;
+            offset += count as u64;
+        }
+    }
+    Ok(())
+}
+
 impl IntermediateFs {
     fn inode_work<T: Send + 'static>(
         &self,
@@ -360,6 +400,27 @@ impl IntermediateFs {
         + 'static,
         reply: impl FnOnce(Result<T>) + Send + 'static,
     ) {
+        self.inode_work_with(
+            ino,
+            needs_bytes,
+            work,
+            |work, state, node, pin| work(state, node, pin),
+            |work| work,
+            reply,
+        );
+    }
+
+    fn inode_work_with<T: Send + 'static, W, F>(
+        &self,
+        ino: INodeNo,
+        needs_bytes: bool,
+        payload: W,
+        work: impl FnOnce(W, &IntermediateState, &Arc<Node>, Option<Arc<Spool>>) -> Result<T>,
+        defer: impl FnOnce(W) -> F,
+        reply: impl FnOnce(Result<T>) + Send + 'static,
+    ) where
+        F: FnOnce(&IntermediateState, &Arc<Node>, Option<Arc<Spool>>) -> Result<T> + Send + 'static,
+    {
         let node = match self.node(ino) {
             Ok(node) => node,
             Err(error) => {
@@ -376,13 +437,14 @@ impl IntermediateFs {
         };
         match self.local_content(&node, needs_bytes) {
             Ok(LocalContent::Ready(pin)) => {
-                let result = work(&self.state, &node, pin);
+                let result = work(payload, &self.state, &node, pin);
                 drop(guard);
                 reply(result);
             }
             Ok(LocalContent::Missing(reference)) => {
                 drop(guard);
                 let state = Arc::clone(&self.state);
+                let work = defer(payload);
                 // Async coordination parks aliases without consuming a
                 // blocking worker; only actual spool acquisition uses one.
                 drop(self.content_runtime.spawn(async move {
@@ -466,10 +528,13 @@ impl IntermediateState {
             "foreign intermediate reference"
         );
         let content = Arc::clone(&self.content);
+        let direct = Arc::clone(&content);
         self.spools
-            .open(reference.blob, move |writer| {
-                content.fetch(reference, writer)
-            })
+            .open_with(
+                reference.blob,
+                move || direct.open_verified(reference),
+                move |writer| content.fetch(reference, writer),
+            )
             .await
     }
 
@@ -559,14 +624,16 @@ impl IntermediateState {
                 .filter(|pin| pin.blob == reference.blob)
                 .context("missing verified detach content")?;
             let previous = node.fd.metadata()?;
-            let mut offset = 0;
-            let mut bytes = vec![0; 128 * 1024];
-            while offset < reference.blob.size {
-                let n = source.reader()?.read_at(&mut bytes, offset)?;
-                ensure!(n != 0, "truncated intermediate spool");
-                destination.write_all_at(&bytes[..n], offset)?;
-                offset += n as u64;
+            let source = source.reader()?;
+            destination.set_len(0)?;
+            if !crate::try_reflink(source, &destination)? {
+                destination.set_len(0)?;
+                copy_private_file(source, &destination, reference.blob.size)?;
             }
+            ensure!(
+                destination.metadata()?.len() == reference.blob.size,
+                "intermediate detach length mismatch"
+            );
             destination.set_times(
                 fs::FileTimes::new()
                     .set_accessed(previous.accessed()?)

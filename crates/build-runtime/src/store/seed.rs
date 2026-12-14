@@ -123,10 +123,10 @@ impl NativeStore {
         let staged = self.prepare_staging(blobs, staged)?;
         self.attach_tree(
             &write,
-            id,
-            &record.manifest,
+            (id, &record.manifest),
             blobs,
             staged,
+            false,
             &mut publication,
         )?;
         publication.commit(&self.inner, write)?;

@@ -377,8 +377,13 @@ impl ResultManifest {
     /// # Errors
     /// Returns an error if the manifest cannot be encoded.
     pub fn id(&self) -> Result<ResultId> {
+        Ok(self.identity_with_size()?.0)
+    }
+
+    pub(crate) fn identity_with_size(&self) -> Result<(ResultId, u64)> {
         self.validate_outcome()?;
-        Ok(ResultId(typed_digest(b"sccache-result-v3\0", self)?))
+        let (digest, size) = encoding().digest_with_size(b"sccache-result-v3\0", self)?;
+        Ok((ResultId(digest), size))
     }
 
     #[must_use = "distinguishes successful producer results from diagnostic-only failures"]

@@ -232,7 +232,7 @@ mod remote_ingress;
 #[cfg(all(unix, feature = "store"))]
 pub use remote_ingress::{
     PackageCatalogFuture, PackageCatalogQuery, RemoteTreeOffers, TreeIngressFuture,
-    TreeIngressTransport,
+    TreeIngressTransport, TreeOfferRequest,
 };
 #[cfg(all(unix, feature = "store"))]
 mod transfer;
