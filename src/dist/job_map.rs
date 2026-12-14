@@ -42,16 +42,24 @@ impl<V> JobMap<V> {
         self.len == 0
     }
 
-    const fn key(id: &JobId) -> u64 {
+    const fn key(id: JobId) -> u64 {
         id.0 >> CHUNK_SHIFT
     }
 
     #[must_use = "the job record belongs to this snapshot"]
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "map key lookups borrow the key, like the underlying ordered map and Index implementation"
+    )]
     pub fn get(&self, id: &JobId) -> Option<&V> {
-        self.chunks.as_ref()?.get(&Self::key(id))?.get(id)
+        self.chunks.as_ref()?.get(&Self::key(*id))?.get(id)
     }
 
     #[must_use = "the inventory records whether a job is present"]
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "map key lookups borrow the key, like the underlying ordered map and Index implementation"
+    )]
     pub fn contains_key(&self, id: &JobId) -> bool {
         self.get(id).is_some()
     }
@@ -77,17 +85,21 @@ impl<V> JobMap<V> {
 }
 
 impl<V: Clone> JobMap<V> {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "map key lookups borrow the key, like the underlying ordered map and Index implementation"
+    )]
     pub fn get_mut(&mut self, id: &JobId) -> Option<&mut V> {
         if !self.contains_key(id) {
             return None;
         }
         let chunks = Arc::make_mut(self.chunks.as_mut()?);
-        Arc::make_mut(chunks.get_mut(&Self::key(id))?).get_mut(id)
+        Arc::make_mut(chunks.get_mut(&Self::key(*id))?).get_mut(id)
     }
 
     pub fn insert(&mut self, id: JobId, value: V) -> Option<V> {
         let chunks = Arc::make_mut(self.chunks.get_or_insert_with(Arc::default));
-        let chunk = Arc::make_mut(chunks.entry(Self::key(&id)).or_default());
+        let chunk = Arc::make_mut(chunks.entry(Self::key(id)).or_default());
         let previous = chunk.insert(id, value);
         if previous.is_none() {
             self.len += 1;
@@ -95,12 +107,16 @@ impl<V: Clone> JobMap<V> {
         previous
     }
 
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "map key lookups borrow the key, like the underlying ordered map and Index implementation"
+    )]
     pub fn remove(&mut self, id: &JobId) -> Option<V> {
         if !self.contains_key(id) {
             return None;
         }
         let chunks = Arc::make_mut(self.chunks.as_mut()?);
-        let key = Self::key(id);
+        let key = Self::key(*id);
         let chunk = Arc::make_mut(chunks.get_mut(&key)?);
         let removed = chunk.remove(id)?;
         if chunk.is_empty() {
@@ -124,7 +140,7 @@ impl<V: Clone> JobMap<V> {
 impl<V> Index<&JobId> for JobMap<V> {
     type Output = V;
     fn index(&self, id: &JobId) -> &V {
-        &self.chunks.as_slice()[0][&Self::key(id)][id]
+        &self.chunks.as_slice()[0][&Self::key(*id)][id]
     }
 }
 
@@ -173,10 +189,10 @@ mod tests {
             .collect::<BTreeMap<_, _>>();
         let mut map: JobMap<_> = expected.clone().into_iter().collect();
         let before = map.clone();
-        map.insert(JobId(1024), 123456);
+        map.insert(JobId(1024), 123_456);
         map.remove(&JobId(1025));
         assert_eq!(map.len(), expected.len() - 1);
-        assert_eq!(map.get(&JobId(1024)), Some(&123456));
+        assert_eq!(map.get(&JobId(1024)), Some(&123_456));
         assert_eq!(before.get(&JobId(1024)), Some(&1024));
         assert_eq!(before.get(&JobId(1025)), Some(&1025));
         let encoded = sccache_cluster_identity::mesh::encode(&before)?;
