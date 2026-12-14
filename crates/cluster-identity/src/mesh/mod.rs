@@ -89,7 +89,7 @@ impl Default for Policy {
 
 type PeerGate = dyn Fn(PeerId, Role) -> bool + Send + Sync;
 type HandlerFuture = Pin<Box<dyn Future<Output = Result<PreparedReply>> + Send>>;
-type Handler = dyn Fn(RemotePeer, Vec<u8>) -> HandlerFuture + Send + Sync;
+type Handler = dyn Fn(RemotePeer, Option<Arc<Link>>, Vec<u8>) -> HandlerFuture + Send + Sync;
 /// Independent RPC admission lanes; lifecycle traffic retains reserved capacity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Lane {
@@ -309,6 +309,48 @@ impl Mesh {
         Fut: Future<Output = Result<R>> + Send + 'static,
         R: Into<PreparedReply> + Send + 'static,
     {
+        let handler: Arc<Handler> = Arc::new(move |peer, _, bytes| {
+            let future = handler(peer, bytes);
+            Box::pin(async move { future.await.map(Into::into) })
+        });
+        self.register_handler(method, handler, lane, reliable)
+    }
+
+    /// Register an RPC that belongs to the exact authenticated physical link.
+    /// Unlike reliable peer-scoped RPCs, a connection-owned subscription may
+    /// use this link to acknowledge registration and scope all later requests.
+    /// # Errors
+    /// Returns an error if another handler already owns the method.
+    pub fn register_connected<F, Fut>(
+        self: &Arc<Self>,
+        method: u16,
+        lane: Lane,
+        handler: F,
+    ) -> Result<ServiceRegistration>
+    where
+        F: Fn(RemotePeer, Arc<Link>, Vec<u8>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Vec<u8>>> + Send + 'static,
+    {
+        let handler = Arc::new(handler);
+        let handler: Arc<Handler> = Arc::new(move |peer, link, bytes| {
+            let handler = Arc::clone(&handler);
+            Box::pin(async move {
+                let link = link.ok_or_else(|| {
+                    anyhow::anyhow!("connection-owned RPC requires its physical link")
+                })?;
+                handler(peer, link, bytes).await.map(Into::into)
+            })
+        });
+        self.register_handler(method, handler, lane, None)
+    }
+
+    fn register_handler(
+        self: &Arc<Self>,
+        method: u16,
+        handler: Arc<Handler>,
+        lane: Lane,
+        reliable: Option<ReliablePolicy>,
+    ) -> Result<ServiceRegistration> {
         ensure!(
             !reliable::reserved(method),
             "reserved mesh transport method"
@@ -321,10 +363,7 @@ impl Mesh {
         handlers.insert(
             method,
             Service {
-                handler: Arc::new(move |peer, bytes| {
-                    let future = handler(peer, bytes);
-                    Box::pin(async move { future.await.map(Into::into) })
-                }),
+                handler,
                 lane,
                 reliable,
             },

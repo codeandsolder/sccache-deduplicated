@@ -945,3 +945,9 @@ checks the embedded generation before activation; no dashboard sidecar or
 asset-selection symlink is required. Rollout epoch 20 removes the old
 `dashboard.assets` setting through an explicit configuration migration;
 wire protocol and persistent CAS epoch are unchanged by this packaging change.
+
+Receipt ownership subscriptions acknowledge registration on the exact authenticated
+mesh connection, retain observers until the owning open RPC ends, and replay
+ordered bounded release batches until exact removals arrive. The worker's
+coalesced membership journal is bounded independently of disconnection time;
+overflow resubscribes from its authoritative live membership.

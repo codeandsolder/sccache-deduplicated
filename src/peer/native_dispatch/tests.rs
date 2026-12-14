@@ -899,7 +899,7 @@ fn compound_execution_age_includes_preflight_and_all_sandbox_attempts() {
 
 #[test]
 fn completion_reports_are_deadline_ordered_and_reconciliation_preserves_results() -> Result<()> {
-    let (events, _event_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let events = Arc::new(receipt_watch::Journal::default());
     let mut reservations = Reservations::new(1024, 16 * 1024, events);
     let (states, _state_receiver) = mpsc::channel();
     let (_release, releases) = tokio::sync::watch::channel(HashSet::new());
