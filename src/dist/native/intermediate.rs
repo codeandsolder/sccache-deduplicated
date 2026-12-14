@@ -2,11 +2,11 @@
 //! cross the existing daemon connection.
 use crate::{
     build_runtime::{
-        Artifact, ContentId, ExecutionSpec, OutputKind, ReferenceBlobProvider, ResultManifest,
-        RetainedPackage, TreeEntry,
+        Artifact, ContentId, ExecutionSpec, OutputKind, ReferenceBlobProvider, RegistryProjection,
+        ResultManifest, RetainedPackage, TreeEntry,
         intermediate_fs::{
-            IntermediateContent, IntermediateReference, attach_intermediate, create_intermediate,
-            intermediate_session, project_registry_package,
+            IntermediateContent, IntermediateReference, RegistryPublisher, attach_intermediate,
+            create_intermediate, intermediate_session,
         },
         materialize_tree,
         wire::{EarlyArtifactReceipt, Ticket},
@@ -89,7 +89,8 @@ impl Content {
         offline: bool,
         destination: &Path,
         stem: &str,
-    ) -> Result<bool> {
+        registry: &RegistryPublisher,
+    ) -> Result<Option<RegistryProjection>> {
         locator.validate()?;
         let mut connection = connection()?;
         let TransferReply::ReadStarted(length) =
@@ -104,7 +105,7 @@ impl Content {
             anyhow::bail!("unexpected package tree reply");
         };
         let Some(length) = length else {
-            return Ok(false);
+            return Ok(None);
         };
         let mut reader = RetainedReader::started(connection, length);
         let package: RetainedPackage =
@@ -116,7 +117,14 @@ impl Content {
                 .is_none_or(|size| size == package.receipt.source.size),
             "incorrect original package length"
         );
-        let verified = package.verify_registry(locator.identity, stem)?;
+        let projection = RegistryProjection::new(
+            destination.join(stem),
+            self.session,
+            package,
+            locator.identity,
+            stem,
+        )?;
+        let verified = projection.verified();
         {
             // The daemon already authorized every member of this exact
             // package closure. No per-file IPC round trips during projection.
@@ -133,12 +141,8 @@ impl Content {
             );
             retained.extend(verified.blobs().iter().map(|(&id, &size)| (id, size)));
         }
-        let parent = destination
-            .parent()
-            .context("missing package destination parent")?;
-        std::fs::create_dir_all(parent)?;
-        project_registry_package(&verified, self.session, destination)?;
-        Ok(true)
+        registry.publish(&projection)?;
+        Ok(Some(projection))
     }
 }
 
@@ -262,6 +266,41 @@ pub fn open() -> Result<(Ticket, ServerConnection)> {
         anyhow::bail!("unexpected intermediate session response");
     };
     Ok((token, conn))
+}
+
+/// Resolve an exact package receipt authorized by this build session.
+/// The public intermediate connection is independent of the action stream.
+pub(crate) fn retained_package(
+    reference: &crate::build_runtime::RegistrySourceRef,
+) -> Result<RetainedPackage> {
+    let mut conn = connection()?;
+    let TransferReply::ReadStarted(Some(length)) =
+        conn.transfer(TransferRequest::IntermediatePackageReceipt {
+            session: reference.session,
+            receipt: reference.receipt,
+        })?
+    else {
+        anyhow::bail!("unexpected retained package receipt reply");
+    };
+    let mut reader = RetainedReader::started(conn, length);
+    let package: RetainedPackage =
+        sccache_binary_codec::encoding().decode_from(&mut reader, length)?;
+    ensure!(
+        reader.unread() == 0 && package.receipt == reference.receipt,
+        "retained package receipt mismatch"
+    );
+    Ok(package)
+}
+
+/// A provider for a whole retained closure. Every requested blob is checked
+/// by the daemon against the session, not a caller-supplied filename.
+pub(crate) fn session_source(session: Ticket) -> ReferenceBlobProvider {
+    ReferenceBlobProvider::retained(session, move |blob| {
+        Ok(Box::new(RetainedReader::open(IntermediateReference {
+            session,
+            blob,
+        })?))
+    })
 }
 
 pub(crate) fn source(reference: IntermediateReference) -> ReferenceBlobProvider {

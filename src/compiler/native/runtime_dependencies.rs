@@ -488,6 +488,8 @@ struct Capture<'a> {
     private_outputs: &'a BTreeSet<BuildPath>,
     projected_dirs: &'a BTreeSet<BuildPath>,
     private_roots: &'a BTreeSet<BuildPath>,
+    immutable_roots: &'a BTreeSet<BuildPath>,
+    graph_owned_search_dirs: bool,
     mapping: MappedTree,
     members: MappedTree,
     /// Recheck all lookup witnesses after hashing. A path appearing during
@@ -558,6 +560,8 @@ impl<'a> Capture<'a> {
             private_outputs: &plan.runtime_private_outputs,
             projected_dirs: &plan.runtime_projected_dirs,
             private_roots: &plan.runtime_private_roots,
+            immutable_roots: &plan.runtime_immutable_roots,
+            graph_owned_search_dirs: plan.graph_owned_search_dirs,
             mapping: MappedTree::new(TreeMetadata::COMPILER_DIRECTORY),
             members: MappedTree::new(TreeMetadata::COMPILER_DIRECTORY),
             witnesses: BTreeMap::new(),
@@ -592,6 +596,25 @@ impl<'a> Capture<'a> {
         if self.private(path) {
             return Ok(Candidate::Private);
         }
+        if self
+            .immutable_roots
+            .iter()
+            .any(|root| path.within(root.as_bytes()))
+        {
+            // Every entry below this root was admitted from the exact retained
+            // package tree. A missing entry cannot be supplied by the caller.
+            return Ok(Candidate::Absent);
+        }
+        if self.graph_owned_search_dirs
+            && self
+                .projected_dirs
+                .iter()
+                .any(|root| host_path(path).parent() == Some(host_path(root)))
+        {
+            // The graph-owned search directory contains precisely its
+            // admitted artifacts, not other unrelated build results.
+            return Ok(Candidate::Absent);
+        }
         let candidates = self.coordinates.candidates(host_path(path));
         if candidates.is_empty() {
             // A literal absolute reference to a moved source name is not
@@ -619,7 +642,13 @@ impl<'a> Capture<'a> {
         // origin-side, no-codegen query. The worker enumerates that
         // admitted projection, not unrelated crate candidates. Named
         // runtime lookups still resolve normally against the caller.
-        if self.private(path) || self.projected_dirs.contains(path) {
+        if self.private(path)
+            || self.projected_dirs.contains(path)
+            || self
+                .immutable_roots
+                .iter()
+                .any(|root| path.within(root.as_bytes()))
+        {
             return Ok(Vec::new());
         }
         let mut names = BTreeSet::new();

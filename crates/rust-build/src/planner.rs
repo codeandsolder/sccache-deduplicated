@@ -11,8 +11,8 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use sccache_build::{
-    ArtifactPublication, BuildGraph, BuildPath, CommandSpec, JOBSERVER_ENV, PlanAction,
-    PlanCompletion, PlanNode, ScriptOutputs,
+    ArtifactPublication, BuildGraph, BuildPath, CommandSpec, CompilerInputs, JOBSERVER_ENV,
+    PlanAction, PlanCompletion, PlanNode, ScriptOutputs,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -1494,7 +1494,7 @@ impl<'a> Planner<'a> {
         // A Git checkout may contain several sibling crates and shared
         // generated source paths. Canonicalize the complete source root, not
         // the transient location of each individual package.
-        let build_root = &self.graph.source_roots[self.graph.units[unit].package];
+        let build_root = self.graph.source_roots[self.graph.units[unit].package].path();
         set("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1".into());
         set(
             "SCCACHE_CANONICAL_BUILD_ROOT",
@@ -1505,6 +1505,10 @@ impl<'a> Planner<'a> {
             self.intermediate.as_os_str().to_owned(),
         );
         set("CARGO_TARGET_DIR", self.intermediate.as_os_str().to_owned());
+        set(
+            "CARGO_BUILD_BUILD_DIR",
+            self.intermediate.as_os_str().to_owned(),
+        );
         set("RUSTC", self.toolchain.rustc.as_os_str().to_owned());
         if let Some(rustdoc) = &self.rustdoc {
             set("RUSTDOC", rustdoc.as_os_str().to_owned());
@@ -1561,12 +1565,12 @@ impl<'a> Planner<'a> {
     }
 
     fn set_compiler_root(&self, unit: usize, cwd: &Path, env: &mut BTreeMap<OsString, OsString>) {
-        let source_root = &self.graph.source_roots[self.graph.units[unit].package];
+        let source_root = self.graph.source_roots[self.graph.units[unit].package].path();
         // Preserve the full verified source root when it already contains
         // the compiler directory. A nested local package compiled from
         // the invoking workspace needs the enclosing root instead.
         let root = if cwd.starts_with(source_root) {
-            source_root.as_path()
+            source_root
         } else {
             cwd
         };
@@ -1584,6 +1588,82 @@ impl<'a> Planner<'a> {
         } else {
             "dep-info,link"
         }
+    }
+
+    /// Follow the compiler dependency graph, not the contents of the shared
+    /// output directories. A procedural macro must be available as executable
+    /// code even when its caller only needs metadata. Its own prerequisite
+    /// libraries therefore use the full-artifact closure.
+    fn compile_inputs(
+        &self,
+        index: usize,
+        unit: usize,
+        target: &Target,
+        tag: &str,
+        script: bool,
+    ) -> Result<CompilerInputs> {
+        let mut artifacts = BTreeSet::new();
+        let mut visited = BTreeSet::new();
+        let mut pending = vec![(index, self.metadata_consumer(index))];
+        while let Some((consumer, prefer_metadata)) = pending.pop() {
+            for &producer in &self.nodes[consumer].deps {
+                // Script execution, test binaries and publications are not
+                // Rust library dependencies. Their effects are independent
+                // inputs, not an excuse to traverse their compiler graphs.
+                let Action::Compile {
+                    unit,
+                    target,
+                    test: false,
+                    script: false,
+                    ..
+                } = self.nodes[producer].action
+                else {
+                    continue;
+                };
+                if self.target(unit, target).kind != TargetKind::Library {
+                    continue;
+                }
+                if !visited.insert((producer, prefer_metadata)) {
+                    continue;
+                }
+                if prefer_metadata && let Some(metadata) = self.early_path(producer) {
+                    artifacts.insert(path(metadata)?);
+                } else {
+                    for output in &self.nodes[producer].outputs {
+                        if matches!(
+                            output.extension().and_then(OsStr::to_str),
+                            Some("rlib" | "rmeta" | "so" | "dll" | "dylib")
+                        ) {
+                            artifacts.insert(path(output)?);
+                        }
+                    }
+                }
+                pending.push((
+                    producer,
+                    prefer_metadata && self.metadata_consumer(producer),
+                ));
+            }
+        }
+        let host = self.host(unit, script);
+        let mut artifact_directories = BTreeSet::from([path(&self.output_dir(host))?]);
+        if !host {
+            artifact_directories.insert(path(&self.output_dir(true))?);
+        }
+        Ok(CompilerInputs {
+            artifact_directories,
+            source: self.graph.source_roots[self.graph.units[unit].package].clone(),
+            artifacts,
+            dep_info: Some(path(
+                &self
+                    .output_dir(self.host(unit, script))
+                    .join(format!("{}-{tag}.d", crate_name(&target.name))),
+            )?),
+            generated: if script {
+                None
+            } else {
+                self.script_out(unit).map(path).transpose()?
+            },
+        })
     }
 
     fn compile_action(&self, index: usize) -> Result<PlanAction> {
@@ -1682,6 +1762,7 @@ impl<'a> Planner<'a> {
         self.set_compiler_root(unit, cwd, &mut env);
         Ok(PlanAction::Compile {
             command: self.command(exe, cwd, args, env)?,
+            inputs: self.compile_inputs(index, unit, target, tag, script)?,
         })
     }
 
@@ -2140,6 +2221,11 @@ impl<'a> Planner<'a> {
             .filter_map(|path| path.parent())
             .map(path)
             .collect::<Result<Vec<_>>>()?;
+        if let PlanAction::Compile { inputs, .. } = &action {
+            directories.extend(inputs.artifact_directories.iter().cloned());
+            directories.sort();
+            directories.dedup();
+        }
         if let Action::Compile { unit, target, .. } = node.action
             && matches!(
                 self.target(unit, target).kind,
@@ -2407,7 +2493,7 @@ mod tests {
             .lower()?;
             let compiler = readiness.take_ready().context("missing compiler action")?;
             let prepared = planner.prepare(compiler)?;
-            let PlanAction::Compile { command } = prepared.action else {
+            let PlanAction::Compile { command, .. } = prepared.action else {
                 bail!("expected compiler");
             };
             assert_eq!(
@@ -2756,14 +2842,14 @@ default-run = "shared"
             }
             let prepared = planner.prepare(index)?;
             prepared.validate()?;
-            if let PlanAction::Compile { command }
+            if let PlanAction::Compile { command, .. }
             | PlanAction::BuildScript { command, .. }
             | PlanAction::Process { command, .. } = &prepared.action
             {
                 assert_eq!(command.umask, planner.options.umask);
                 assert!(command.stdin.is_none());
             }
-            if let PlanAction::Compile { command } = &prepared.action {
+            if let PlanAction::Compile { command, .. } = &prepared.action {
                 assert_script_consumer(planner, index, command)?;
                 assert!(
                     command
@@ -3070,7 +3156,7 @@ default-run = "shared"
         let [metadata] = leaf.1.early_outputs.as_slice() else {
             bail!("leaf has no early metadata");
         };
-        let PlanAction::Compile { command } = &leaf.1.action else {
+        let PlanAction::Compile { command, inputs } = &leaf.1.action else {
             bail!("expected leaf compile");
         };
         assert!(
@@ -3079,6 +3165,19 @@ default-run = "shared"
                 .iter()
                 .any(|arg| arg == b"dep-info,metadata,link")
         );
+        assert!(inputs.artifacts.is_empty());
+        // Both compiler search directories are owned by the graph even
+        // before any dependency artifact is published.
+        assert_eq!(inputs.artifact_directories.len(), 2);
+        for directory in &inputs.artifact_directories {
+            assert!(leaf.1.directories.contains(directory));
+            assert!(
+                command
+                    .arguments
+                    .iter()
+                    .any(|arg| { arg.strip_prefix(b"dependency=") == Some(directory.as_bytes()) })
+            );
+        }
         assert!(ready.take_ready().is_none());
         ready.artifact_ready(leaf.0, metadata)?;
         let middle = ready
@@ -3086,12 +3185,13 @@ default-run = "shared"
             .context("metadata did not release consumer")?;
         let node = planner.prepare(middle)?;
         assert!(node.label.starts_with("middle "));
-        let PlanAction::Compile { command } = &node.action else {
+        let PlanAction::Compile { command, inputs } = &node.action else {
             bail!("expected middle compile");
         };
         let mut extern_arg = b"leaf=".to_vec();
         extern_arg.extend_from_slice(metadata.as_bytes());
         assert!(command.arguments.iter().any(|arg| arg == &extern_arg));
+        assert_eq!(inputs.artifacts, BTreeSet::from([metadata.clone()]));
         ready.complete(middle)?;
         assert!(
             ready.take_ready().is_none(),
@@ -3100,7 +3200,7 @@ default-run = "shared"
         ready.complete(leaf.0)?;
         let bin = ready.take_ready().context("missing final link")?;
         let node = planner.prepare(bin)?;
-        let PlanAction::Compile { command } = &node.action else {
+        let PlanAction::Compile { command, inputs } = &node.action else {
             bail!("expected final link");
         };
         assert!(
@@ -3109,6 +3209,29 @@ default-run = "shared"
                 .iter()
                 .any(|arg| arg.starts_with(b"middle=") && arg.ends_with(b".rlib"))
         );
+        let libraries = inputs
+            .artifacts
+            .iter()
+            .filter(|artifact| {
+                artifact
+                    .as_path()
+                    .extension()
+                    .is_some_and(|extension| extension == "rlib")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(libraries.len(), 2);
+        assert!(libraries.iter().any(|artifact| {
+            artifact
+                .as_path()
+                .file_name()
+                .is_some_and(|name| name.as_encoded_bytes().starts_with(b"libleaf-"))
+        }));
+        assert!(libraries.iter().any(|artifact| {
+            artifact
+                .as_path()
+                .file_name()
+                .is_some_and(|name| name.as_encoded_bytes().starts_with(b"libmiddle-"))
+        }));
         ready.complete(bin)?;
         let publication = ready.take_ready().context("missing final publication")?;
         assert!(matches!(

@@ -242,7 +242,10 @@ mod tests {
                 dependency("2.0.0")?,
             ],
             sources: vec![None; 4],
-            source_roots: vec![root.path().to_owned(); 4],
+            source_roots: vec![
+                sccache_build::CompilerSource::Filesystem(root.path().to_owned());
+                4
+            ],
             roots: vec![0],
             units: vec![
                 unit(0, Target, &[(1, Normal), (2, Normal), (4, Normal)]),
@@ -309,7 +312,10 @@ mod tests {
                 dependency("4.0.0")?,
             ],
             sources: vec![None; 6],
-            source_roots: vec![root.path().to_owned(); 6],
+            source_roots: vec![
+                sccache_build::CompilerSource::Filesystem(root.path().to_owned());
+                6
+            ],
             roots: vec![0, 1],
             units: vec![
                 unit(0, Target, &[]),

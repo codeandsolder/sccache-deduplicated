@@ -2,6 +2,10 @@
 
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 /// Compression of the original upstream tar package.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -206,7 +210,7 @@ pub fn validate_upstream_name(name: &str) -> Result<()> {
 
 /// Verified archive provenance and its normalized content tree. This is
 /// transport metadata, not a declaration of any installed filesystem.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct PackageReceipt {
     pub source: PackageSource,
     pub tree: crate::TreeId,
@@ -227,7 +231,7 @@ pub struct RetainedPackage {
 /// does not itself authorize a lease or grant access to retained content.
 pub struct VerifiedRegistryPackage<'a> {
     manifest: &'a crate::TreeManifest,
-    blobs: std::collections::BTreeMap<crate::ContentId, u64>,
+    blobs: Arc<std::collections::BTreeMap<crate::ContentId, u64>>,
 }
 
 impl<'a> VerifiedRegistryPackage<'a> {
@@ -237,7 +241,7 @@ impl<'a> VerifiedRegistryPackage<'a> {
     }
 
     #[must_use = "use the verified content closure"]
-    pub const fn blobs(&self) -> &std::collections::BTreeMap<crate::ContentId, u64> {
+    pub fn blobs(&self) -> &std::collections::BTreeMap<crate::ContentId, u64> {
         &self.blobs
     }
 }
@@ -277,8 +281,75 @@ impl RetainedPackage {
         validate_registry_tree(&self.manifest, stem)?;
         Ok(VerifiedRegistryPackage {
             manifest: &self.manifest,
+            blobs: Arc::new(blobs),
+        })
+    }
+}
+
+/// Verified registry source projected into one retained build namespace.
+/// The lease is routing provenance, not part of the portable tree identity.
+/// Consumers must keep the namespace alive and authorize retained content.
+/// The physical projection is a mutable view, not evidence that the files
+/// still have these contents. The manifest identifies the original CAS tree.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RegistryProjection {
+    root: PathBuf,
+    session: crate::wire::Ticket,
+    receipt: PackageReceipt,
+    manifest: Arc<crate::TreeManifest>,
+    blobs: Arc<std::collections::BTreeMap<crate::ContentId, u64>>,
+}
+
+impl RegistryProjection {
+    /// Bind an exact archive and validated tree to its physical package root.
+    /// The caller owns the actual projection and its lease lifetime.
+    ///
+    /// # Errors
+    /// Invalid package root, provenance or manifest.
+    pub fn new(
+        root: PathBuf,
+        session: crate::wire::Ticket,
+        package: RetainedPackage,
+        identity: PackageIdentity,
+        stem: &str,
+    ) -> Result<Self> {
+        ensure!(
+            root.is_absolute() && root.file_name().is_some_and(|name| name == stem),
+            "registry projection has an invalid package root"
+        );
+        let blobs = package.verify_registry(identity, stem)?.blobs;
+        Ok(Self {
+            root,
+            session,
+            receipt: package.receipt,
+            manifest: Arc::new(package.manifest),
             blobs,
         })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+    pub const fn session(&self) -> crate::wire::Ticket {
+        self.session
+    }
+    pub const fn receipt(&self) -> PackageReceipt {
+        self.receipt
+    }
+    pub fn manifest(&self) -> &crate::TreeManifest {
+        &self.manifest
+    }
+
+    #[cfg(all(target_os = "linux", feature = "mapping"))]
+    pub(crate) fn shared_manifest(&self) -> Arc<crate::TreeManifest> {
+        Arc::clone(&self.manifest)
+    }
+
+    pub fn verified(&self) -> VerifiedRegistryPackage<'_> {
+        VerifiedRegistryPackage {
+            manifest: self.manifest(),
+            blobs: Arc::clone(&self.blobs),
+        }
     }
 }
 
