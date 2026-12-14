@@ -1996,7 +1996,7 @@ where
             let compiler = crate::server::shared::installations::compiler_descriptor(&executable, |root| {
                 memo.installation(root)
             })?;
-            ensure!(compiler.is_some() || environment.is_none(),
+            anyhow::ensure!(compiler.is_some() || environment.is_none(),
                 "compiler {} is not part of the selected managed environment or an admitted installation",
                 executable.display());
             Ok(compiler)
