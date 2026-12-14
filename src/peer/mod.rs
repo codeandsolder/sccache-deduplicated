@@ -2575,7 +2575,6 @@ impl Scheduler {
     }
 }
 
-#[async_trait::async_trait]
 impl Scheduler {
     fn revalidate_blob_sources(
         &self,
@@ -2607,6 +2606,7 @@ impl Scheduler {
     }
 }
 
+#[async_trait::async_trait]
 impl SchedulerIncoming for Scheduler {
     fn placement_package_inputs(
         &self,
