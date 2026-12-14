@@ -245,6 +245,8 @@ pub struct RustCompilation {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     planned: bool,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    planned_environment_paths: BTreeSet<Vec<u8>>,
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
     managed_implementation: Option<ContentId>,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     incremental: bool,
@@ -5735,6 +5737,8 @@ where
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 planned: false,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                planned_environment_paths: BTreeSet::new(),
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 managed_implementation: self
                     .managed_identity
                     .as_ref()
@@ -6056,6 +6060,7 @@ impl Compilation for RustCompilation {
             native_link,
             planned,
             managed_implementation,
+            planned_environment_paths,
             ..
         } = *self;
         let physical_sysroot = sysroot.canonicalize()?;
@@ -6103,14 +6108,15 @@ impl Compilation for RustCompilation {
                 )
             });
         let inputs_packager = RustInputsPackager {
-            source_environment: planned.then(|| {
-                env_dep_names
+            source_environment: planned.then(|| crate::dist::pkg::RustSourceEnvironment {
+                literal: env_dep_names
                     .into_iter()
                     .map(|name| {
                         use std::os::unix::ffi::OsStringExt as _;
                         name.into_vec()
                     })
-                    .collect()
+                    .collect(),
+                coordinates: planned_environment_paths,
             }),
             incremental_auxiliary_inputs: incremental_auxiliary_inputs
                 .into_iter()
@@ -6259,7 +6265,7 @@ fn rust_input_directories(
 
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 pub(super) struct RustInputsPackager {
-    source_environment: Option<BTreeSet<Vec<u8>>>,
+    source_environment: Option<crate::dist::pkg::RustSourceEnvironment>,
     incremental_auxiliary_inputs: BTreeSet<PathBuf>,
     input_dirs: Vec<PathBuf>,
     projected_dependency_dirs: BTreeSet<PathBuf>,
@@ -11045,6 +11051,8 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 planned: false,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                planned_environment_paths: BTreeSet::new(),
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 managed_implementation: None,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 incremental: false,
@@ -11445,6 +11453,8 @@ const _: () = {{
         let compilation = RustCompilation {
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             planned: false,
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            planned_environment_paths: BTreeSet::new(),
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             managed_implementation: None,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]

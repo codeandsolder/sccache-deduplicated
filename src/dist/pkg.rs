@@ -82,6 +82,15 @@ pub struct NativeSearchEnvironment {
 #[cfg(target_os = "linux")]
 pub type SourcePrefixMaps = Vec<(Vec<u8>, Vec<u8>)>;
 
+/// Rust environment inputs selected from the captured source. Include-only
+/// coordinates are normalized, but literal program values are not.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Default)]
+pub struct RustSourceEnvironment {
+    pub literal: std::collections::BTreeSet<Vec<u8>>,
+    pub coordinates: std::collections::BTreeSet<Vec<u8>>,
+}
+
 /// Native input contents and the frontend's explicit codegen-only roles.
 #[cfg(target_os = "linux")]
 pub struct NativeInputPlan {
@@ -91,8 +100,8 @@ pub struct NativeInputPlan {
     pub link_metadata: std::collections::BTreeSet<crate::build_runtime::TreePath>,
     pub link_archives: std::collections::BTreeSet<crate::build_runtime::TreePath>,
     pub source_prefix_maps: Option<SourcePrefixMaps>,
-    /// Literal program environment inputs from captured mutable Rust sources.
-    pub source_environment: Option<std::collections::BTreeSet<Vec<u8>>>,
+    /// Program and include-coordinate inputs from captured Rust sources.
+    pub source_environment: Option<RustSourceEnvironment>,
 }
 
 #[cfg(all(

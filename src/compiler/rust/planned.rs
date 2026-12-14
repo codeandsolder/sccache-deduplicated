@@ -119,6 +119,7 @@ impl RustHasher {
         let generated_files = capture.bytes;
         let mut env_dep_names = capture
             .environment
+            .literal
             .into_iter()
             .chain(plan.environment_inputs.iter().cloned())
             .map(|name| {
@@ -245,6 +246,7 @@ impl RustHasher {
             key: ContentId::of(b"native-planned-rust-v2"),
             compilation: Box::new(RustCompilation {
                 planned: true,
+                planned_environment_paths: capture.environment.coordinates,
                 managed_implementation: self
                     .managed_identity
                     .as_ref()

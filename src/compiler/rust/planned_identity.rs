@@ -182,13 +182,14 @@ fn environment(
     plan: &CompilerPlanRequest,
     command: &CommandSpec,
     coordinates: &Coordinates,
-    names: &BTreeSet<Vec<u8>>,
+    names: &crate::dist::pkg::RustSourceEnvironment,
 ) -> BTreeMap<Vec<u8>, Vec<u8>> {
     command
         .environment
         .iter()
         .filter(|(name, _)| {
-            names.contains(*name)
+            names.literal.contains(*name)
+                || names.coordinates.contains(*name)
                 || plan.environment_inputs.contains(*name)
                 || matches!(
                     name.as_slice(),
@@ -209,7 +210,7 @@ fn environment(
                 )
         })
         .map(|(name, value)| {
-            let value = if names.contains(name) || plan.environment_inputs.contains(name) {
+            let value = if names.literal.contains(name) || plan.environment_inputs.contains(name) {
                 value.clone()
             } else {
                 coordinates.env(value)
@@ -334,7 +335,7 @@ pub(in crate::compiler) fn key(
     layout: &PathLayout,
     tree: &PreparedTree,
     registry: Option<&(PreparedTree, TreeLayer)>,
-    observed: BTreeSet<Vec<u8>>,
+    observed: crate::dist::pkg::RustSourceEnvironment,
 ) -> Result<ContentId> {
     let parsed = ArgsIter::new(
         command
@@ -371,7 +372,7 @@ pub(in crate::compiler) fn key(
         .map(|(flag, value)| (flag.into_vec(), value.map(OsString::into_vec)))
         .collect::<Vec<_>>();
     Ok(ContentId(sccache_binary_codec::encoding().digest(
-        b"declared-rust-semantic-inputs-v2\0",
+        b"declared-rust-semantic-inputs-v3\0",
         &(
             pairs,
             arguments.externs,
@@ -456,7 +457,10 @@ mod tests {
             &PathLayout::default(),
             &tree,
             None,
-            super::super::planned_source::source_facts(source).environment,
+            crate::dist::pkg::RustSourceEnvironment {
+                literal: super::super::planned_source::source_facts(source).environment,
+                ..Default::default()
+            },
         )
     }
 

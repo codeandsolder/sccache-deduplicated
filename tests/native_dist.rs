@@ -5312,7 +5312,7 @@ fn cargo_leased_intermediates_recreate_target(
                 "2",
                 "--rustc",
             ])
-            .arg(seed::pinned_rustc()?)
+            .arg(seed::read_seed()?.rustc)
             .env("SCCACHE_CONF", &direct_config)
             .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
             .env("RUSTC_WRAPPER", executable::sccache())
@@ -5595,7 +5595,7 @@ fn native_intermediate_leases_survive_idle_and_overlapping_builds() -> Result<()
         command
             .current_dir(root.join(role))
             .args(["--native-rust", "--", "build", "--offline", "--rustc"])
-            .arg(seed::pinned_rustc()?)
+            .arg(seed::read_seed()?.rustc)
             .env("SCCACHE_CONF", &config)
             .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
             .env("RUSTC_WRAPPER", executable::sccache())
@@ -5882,7 +5882,9 @@ fn native_fixture_command(
             command.args(["--native-rust", "--snapshot"]).arg(snapshot);
         }
     }
-    command.args(["--", "--rustc"]).arg(seed::pinned_rustc()?);
+    command
+        .args(["--", "--rustc"])
+        .arg(seed::read_seed()?.rustc);
     Ok(command)
 }
 

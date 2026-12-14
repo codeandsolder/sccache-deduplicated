@@ -41,6 +41,7 @@ struct Reference {
 pub(super) struct SourceFacts {
     references: Vec<Reference>,
     pub(super) environment: BTreeSet<Vec<u8>>,
+    coordinates: BTreeSet<Vec<u8>>,
 }
 
 impl Reference {
@@ -69,9 +70,10 @@ impl SourceFacts {
         &self,
         file: &Path,
         environment: &Environment<'_>,
-        names: &mut BTreeSet<Vec<u8>>,
+        names: &mut crate::dist::pkg::RustSourceEnvironment,
     ) -> References {
-        names.extend(self.environment.iter().cloned());
+        names.literal.extend(self.environment.iter().cloned());
+        names.coordinates.extend(self.coordinates.iter().cloned());
         let mut paths = BTreeMap::new();
         let Some(parent) = file.parent() else {
             return paths;
@@ -240,10 +242,12 @@ fn references(tokens: TokenStream, module_path: &Path, facts: &mut SourceFacts) 
                 let arguments = arguments.stream().into_iter().collect::<Vec<_>>();
                 if let Some(expression) = string_expression(first_argument(&arguments)) {
                     for segment in &expression {
-                        if let Segment::Environment(name) = segment
-                            && !owned_path(OsStr::new(name))
-                        {
-                            facts.environment.insert(name.as_bytes().to_vec());
+                        if let Segment::Environment(name) = segment {
+                            if owned_path(OsStr::new(name)) {
+                                facts.coordinates.insert(name.as_bytes().to_vec());
+                            } else {
+                                facts.environment.insert(name.as_bytes().to_vec());
+                            }
                         }
                     }
                     facts.references.push(Reference {
@@ -322,7 +326,7 @@ pub(super) fn source_facts(bytes: &[u8]) -> SourceFacts {
 /// digest identifies the lexical facts and the actual CAS input.
 pub(super) struct SourceCapture {
     pub(super) bytes: BTreeMap<PathBuf, crate::build_runtime::CapturedBytes>,
-    pub(super) environment: BTreeSet<Vec<u8>>,
+    pub(super) environment: crate::dist::pkg::RustSourceEnvironment,
 }
 
 struct RegistrySource<'a> {
@@ -413,7 +417,7 @@ pub(super) fn capture_shared_sources(
     ))]
     {
         let key = sccache_binary_codec::encoding()
-            .digest(b"rust-source-facts-index-v2\0", &crate_name)?;
+            .digest(b"rust-source-facts-index-v3\0", &crate_name)?;
         native
             .installed_tree_memo()
             .host_facts()
@@ -456,7 +460,7 @@ fn capture(
     }
     let mut captured = BTreeMap::new();
     let mut scanned = BTreeSet::new();
-    let mut names = BTreeSet::new();
+    let mut names = crate::dist::pkg::RustSourceEnvironment::default();
     let mut used = BTreeSet::new();
     while let Some(path) = pending.pop() {
         if !scanned.insert(path.clone()) {
@@ -551,7 +555,7 @@ mod tests {
             ])
         );
         assert_eq!(captured.bytes.len(), 3);
-        assert!(captured.environment.is_empty());
+        assert!(captured.environment.literal.is_empty());
         Ok(())
     }
     #[test]
@@ -589,7 +593,7 @@ mod tests {
             None,
         )?;
         assert_eq!(files, BTreeSet::from([source, a]));
-        assert!(result.environment.is_empty());
+        assert!(result.environment.literal.is_empty());
         Ok(())
     }
     #[test]
@@ -625,10 +629,57 @@ mod tests {
             None,
         )?;
         assert_eq!(
-            result.environment,
+            result.environment.literal,
             BTreeSet::from([b"CARGO_MANIFEST_DIR".to_vec(), b"RUSTDOC".to_vec()])
         );
         assert!(result.bytes.contains_key(&generated.canonicalize()?));
+        Ok(())
+    }
+    #[test]
+    fn registry_capture_uses_retained_source_and_follows_extensionless_includes() -> Result<()> {
+        use crate::build_runtime::{MappedTree, TreeMetadata, TreePath};
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("pkg");
+        let mut mapped = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
+        for (path, bytes) in [
+            (
+                "pkg/lib.rs",
+                br#"include!(concat!(env!("CARGO_MANIFEST_DIR"), "/generated.inc"));"#.as_slice(),
+            ),
+            (
+                "pkg/generated.inc",
+                br#"const VALUE: &str = env!("CARGO_MANIFEST_DIR");"#.as_slice(),
+            ),
+        ] {
+            mapped.add_bytes(
+                TreePath::new(path.as_bytes().to_vec())?,
+                bytes.to_vec(),
+                TreeMetadata::compiler_file(0o644),
+            )?;
+        }
+        let tree = mapped.prepare()?;
+        let registry = RegistrySource::new(&tree, &root)?;
+        let mut inputs = BTreeSet::new();
+        let capture = capture(
+            &mut inputs,
+            &[("CARGO_MANIFEST_DIR".into(), root.clone().into_os_string())],
+            &mut FactsIndex::new(),
+            Some(&registry),
+        )?;
+        assert!(inputs.is_empty());
+        assert!(capture.bytes.is_empty());
+        assert!(
+            capture
+                .environment
+                .literal
+                .contains(b"CARGO_MANIFEST_DIR".as_slice())
+        );
+        assert!(
+            capture
+                .environment
+                .coordinates
+                .contains(b"CARGO_MANIFEST_DIR".as_slice())
+        );
         Ok(())
     }
 }

@@ -95,9 +95,9 @@ fn toolchain_inputs(sysroot: &Path) -> Result<ToolchainPackageBuilder> {
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
-struct FixtureSeed {
+pub struct FixtureSeed {
     tree: TreeId,
-    rustc: PathBuf,
+    pub rustc: PathBuf,
 }
 
 fn discover_rustc() -> Result<PathBuf> {
@@ -119,15 +119,11 @@ fn seed_name() -> String {
 /// The exact executable whose bytes were admitted to the shared input seed.
 /// Native workspace tests select it explicitly, never a release alias or
 /// Rustup proxy. Managed release acquisition has its own integration test.
-#[allow(
-    dead_code,
-    reason = "shared fixture module; this accessor is used by native_dist, not system"
-)]
-pub fn pinned_rustc() -> Result<PathBuf> {
+pub fn read_seed() -> Result<FixtureSeed> {
     let marker = fixture_directory()?.join(seed_name()).join("ready.json");
     let seed: FixtureSeed = serde_json::from_reader(File::open(marker)?)?;
     ensure!(seed.rustc.is_file(), "seed compiler disappeared");
-    Ok(seed.rustc)
+    Ok(seed)
 }
 
 fn prepare(seed: &Path) -> Result<FixtureSeed> {
@@ -405,7 +401,7 @@ pub fn initialize(destination: &Path, space: SpacePolicy) -> Result<()> {
     let marker = seed.join("ready.json");
     let selection: FixtureSeed = if marker.is_file() && seed.join("installation.catalog").is_file()
     {
-        serde_json::from_reader(File::open(marker)?)?
+        read_seed()?
     } else {
         prepare(&seed)?
     };
