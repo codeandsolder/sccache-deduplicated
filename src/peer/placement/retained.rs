@@ -1,9 +1,12 @@
 //! Short-lived residency hints from authenticated native publication.
 //! The worker's real grace and consumer leases, not this index, own the bytes.
 
-use sccache::build_runtime::{ContentId, ResultManifest};
+use sccache::{
+    build_runtime::{ContentId, ResultManifest},
+    dist::{NativeInputBlobs, NativeInputClosure},
+};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -66,6 +69,87 @@ impl ExpiringBlobs {
     }
 }
 
+// Small, frequently changing input trees are cheaper to record directly.
+// Large shared image maps are indexed once and refresh only their expiry.
+const SHARED_TREE_MIN_BLOBS: usize = 256;
+const MAX_SHARED_TREE_REFERENCES: usize = MAX_INPUT_BLOBS * 4;
+
+#[derive(Clone, Default)]
+struct SharedInputHints {
+    trees: BTreeMap<usize, (Arc<NativeInputBlobs>, Instant)>,
+    expiry: BTreeSet<(Instant, usize)>,
+    // Shared independently of the short-lived expiry snapshot. Refreshing
+    // an already known tree must not copy or iterate the SDK index.
+    index: Arc<HashMap<ContentId, Vec<(usize, u64)>>>,
+    references: usize,
+}
+
+impl SharedInputHints {
+    fn contains(&self, id: ContentId, size: u64, now: Instant) -> bool {
+        self.index.get(&id).is_some_and(|trees| {
+            trees.iter().any(|&(key, bytes)| {
+                bytes == size
+                    && self
+                        .trees
+                        .get(&key)
+                        .is_some_and(|(_, expires)| *expires > now)
+            })
+        })
+    }
+
+    fn remove_oldest(&mut self) {
+        let Some((_, key)) = self.expiry.pop_first() else {
+            return;
+        };
+        let Some((tree, _)) = self.trees.remove(&key) else {
+            return;
+        };
+        self.references -= tree.len();
+        let index = Arc::make_mut(&mut self.index);
+        for id in tree.keys() {
+            if let std::collections::hash_map::Entry::Occupied(mut entry) = index.entry(*id) {
+                entry.get_mut().retain(|&(owner, _)| owner != key);
+                if entry.get().is_empty() {
+                    entry.remove();
+                }
+            }
+        }
+    }
+
+    fn reap(&mut self, now: Instant) {
+        while self
+            .expiry
+            .first()
+            .is_some_and(|(expires, _)| *expires <= now)
+        {
+            self.remove_oldest();
+        }
+    }
+
+    fn record(&mut self, tree: &Arc<NativeInputBlobs>, expires: Instant) {
+        // The Arc retained in the entry prevents pointer reuse until removal.
+        let key = Arc::as_ptr(tree) as usize;
+        if let Some((_, previous)) = self.trees.get_mut(&key) {
+            if *previous < expires {
+                self.expiry.remove(&(*previous, key));
+                *previous = expires;
+                self.expiry.insert((expires, key));
+            }
+            return;
+        }
+        let index = Arc::make_mut(&mut self.index);
+        for (&id, &size) in tree.iter() {
+            index.entry(id).or_default().push((key, size));
+        }
+        self.references += tree.len();
+        self.trees.insert(key, (Arc::clone(tree), expires));
+        self.expiry.insert((expires, key));
+        while self.references > MAX_SHARED_TREE_REFERENCES && self.trees.len() > 1 {
+            self.remove_oldest();
+        }
+    }
+}
+
 /// The two evidence sources have different lifetimes and strength.
 /// Acquired inputs were verified and pinned at publication, but may be
 /// evicted after the job releases its leases. They bridge the heartbeat
@@ -74,11 +158,14 @@ impl ExpiringBlobs {
 pub struct RecentResidency {
     retained: Arc<ExpiringBlobs>,
     acquired: Arc<ExpiringBlobs>,
+    shared: Arc<SharedInputHints>,
 }
 
 impl RecentResidency {
     pub(crate) fn contains(&self, id: ContentId, bytes: u64, now: Instant) -> bool {
-        self.retained.contains(id, bytes, now) || self.acquired.contains(id, bytes, now)
+        self.retained.contains(id, bytes, now)
+            || self.acquired.contains(id, bytes, now)
+            || self.shared.contains(id, bytes, now)
     }
 
     pub(crate) fn retained(&self, id: ContentId, bytes: u64, now: Instant) -> bool {
@@ -94,6 +181,14 @@ impl RecentResidency {
             {
                 Arc::make_mut(tier).reap(now);
             }
+        }
+        if self
+            .shared
+            .expiry
+            .first()
+            .is_some_and(|(expires, _)| *expires <= now)
+        {
+            Arc::make_mut(&mut self.shared).reap(now);
         }
     }
 
@@ -112,20 +207,24 @@ impl RecentResidency {
         Ok(())
     }
 
-    pub(crate) fn record_inputs<'a>(
-        &mut self,
-        inputs: impl IntoIterator<Item = (&'a ContentId, &'a u64)>,
-        now: Instant,
-    ) {
-        if let Some(expires) =
+    pub(crate) fn record_inputs(&mut self, inputs: &NativeInputClosure, now: Instant) {
+        let Some(expires) =
             now.checked_add(sccache_timing::timeouts().scheduler_input_hint_lifetime())
-        {
-            Arc::make_mut(&mut self.acquired).record(
-                inputs.into_iter().map(|(&id, &size)| (id, size)),
-                expires,
-                now,
-                MAX_INPUT_BLOBS,
-            );
+        else {
+            return;
+        };
+        self.reap(now);
+        for tree in inputs.trees() {
+            if tree.len() >= SHARED_TREE_MIN_BLOBS {
+                Arc::make_mut(&mut self.shared).record(tree, expires);
+            } else {
+                Arc::make_mut(&mut self.acquired).record(
+                    tree.iter().map(|(&id, &size)| (id, size)),
+                    expires,
+                    now,
+                    MAX_INPUT_BLOBS,
+                );
+            }
         }
     }
 }
@@ -150,9 +249,12 @@ mod tests {
         let first = ContentId::of(b"first");
         let second = ContentId::of(b"second");
         let mut live = RecentResidency::default();
-        live.record_inputs(&BTreeMap::from([(first, 5)]), now);
+        live.record_inputs(&NativeInputClosure::from(BTreeMap::from([(first, 5)])), now);
         let snapshot = live.clone();
-        live.record_inputs(&BTreeMap::from([(second, 6)]), now);
+        live.record_inputs(
+            &NativeInputClosure::from(BTreeMap::from([(second, 6)])),
+            now,
+        );
         assert!(live.contains(second, 6, now));
         assert!(!snapshot.contains(second, 6, now));
         live.reap(now + sccache_timing::timeouts().scheduler_input_hint_lifetime());
@@ -162,6 +264,42 @@ mod tests {
             5,
             now + sccache_timing::timeouts().scheduler_input_hint_lifetime()
         ));
+    }
+
+    #[test]
+    fn shared_input_hints_keep_independent_expiry_across_overlapping_trees_and_snapshots() {
+        let now = Instant::now();
+        let lifetime = sccache_timing::timeouts().scheduler_input_hint_lifetime();
+        let overlap = ContentId::of(b"common SDK input");
+        let first_only = ContentId::of(b"only first");
+        let second_only = ContentId::of(b"only second");
+        let make_tree = |only| {
+            let mut blobs = (0..SHARED_TREE_MIN_BLOBS)
+                .map(|n| (ContentId::of(&n.to_le_bytes()), 1))
+                .collect::<BTreeMap<_, _>>();
+            blobs.extend([(overlap, 16), (only, 2)]);
+            NativeInputClosure::from(blobs)
+        };
+        let first = make_tree(first_only);
+        let second = make_tree(second_only);
+        let mut recent = RecentResidency::default();
+        recent.record_inputs(&first, now);
+        recent.record_inputs(&second, now);
+        let snapshot = recent.clone();
+        let later = now + lifetime / 2;
+        recent.record_inputs(&second, later);
+        assert!(Arc::ptr_eq(&snapshot.shared.index, &recent.shared.index));
+        let expired_first = now + lifetime;
+        assert!(!recent.contains(first_only, 2, expired_first));
+        assert!(recent.contains(second_only, 2, expired_first));
+        assert!(recent.contains(overlap, 16, expired_first));
+        assert!(!snapshot.contains(overlap, 16, expired_first));
+        recent.reap(expired_first);
+        assert!(recent.contains(overlap, 16, expired_first));
+        assert!(!recent.contains(overlap, 17, expired_first));
+        recent.reap(later + lifetime);
+        assert!(!recent.contains(overlap, 16, later + lifetime));
+        assert!(recent.shared.index.is_empty());
     }
 
     #[test]
@@ -177,7 +315,7 @@ mod tests {
         let mut recent = RecentResidency::default();
         recent.record(&manifest(retained), now, grace, now)?;
         recent.record_inputs(
-            &BTreeMap::from([(blob, 5), (retained.id, retained.size)]),
+            &NativeInputClosure::from(BTreeMap::from([(blob, 5), (retained.id, retained.size)])),
             now,
         );
         assert!(recent.contains(blob, 5, now));
@@ -190,7 +328,10 @@ mod tests {
         assert!(recent.retained(retained.id, retained.size, later));
         assert!(recent.acquired.blobs.is_empty());
         assert!(recent.acquired.expiry.is_empty());
-        recent.record_inputs(&BTreeMap::from([(blob, 5)]), later);
+        recent.record_inputs(
+            &NativeInputClosure::from(BTreeMap::from([(blob, 5)])),
+            later,
+        );
         assert!(recent.contains(blob, 5, later));
         assert!(!recent.retained(blob, 5, later));
         recent.reap(now + grace);
