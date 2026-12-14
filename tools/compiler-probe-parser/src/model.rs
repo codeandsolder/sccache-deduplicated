@@ -197,6 +197,7 @@ pub struct Fact {
 #[derive(Clone, Debug, Serialize)]
 pub struct Analysis {
     pub syntax_errors: usize,
+    pub raw_syntax_errors: usize,
     pub facts: Vec<Fact>,
     /// Definite active source-level failure under the supplied profile.
     /// This does not claim that absence of a failure means the compiler succeeds.

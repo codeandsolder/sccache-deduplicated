@@ -98,6 +98,12 @@ impl State {
     }
 }
 
+#[derive(Clone)]
+struct MacroSnapshot {
+    macros: BTreeMap<String, Macro>,
+    missing_macros_known: bool,
+}
+
 struct Analyzer<'a> {
     profile: &'a Profile,
     source: &'a str,
@@ -105,6 +111,10 @@ struct Analyzer<'a> {
     mode: Mode,
     facts: Vec<Fact>,
     unresolved_conditions: usize,
+    record_macro_events: bool,
+    macro_events: Vec<(usize, MacroSnapshot)>,
+    macro_timeline: &'a [(usize, MacroSnapshot)],
+    timeline_cursor: usize,
 }
 
 fn named_children(node: Node<'_>) -> Vec<Node<'_>> {
@@ -127,7 +137,50 @@ fn declarator_name(node: Node<'_>, source: &str) -> Option<String> {
     }
 }
 
-impl Analyzer<'_> {
+impl<'a> Analyzer<'a> {
+    fn new(profile: &'a Profile, source: &'a str, language: Language, mode: Mode) -> Self {
+        Self {
+            profile,
+            source,
+            language,
+            mode,
+            facts: Vec::new(),
+            unresolved_conditions: 0,
+            record_macro_events: false,
+            macro_events: Vec::new(),
+            macro_timeline: &[],
+            timeline_cursor: 0,
+        }
+    }
+
+    fn record_state(&mut self, node: Node<'_>, state: &State, conditional: bool) {
+        if self.record_macro_events && !conditional {
+            self.macro_events.push((
+                node.end_byte(),
+                MacroSnapshot {
+                    macros: state.macros.clone(),
+                    missing_macros_known: state.missing_macros_known,
+                },
+            ));
+        }
+    }
+
+    fn sync_state(&mut self, node: Node<'_>, state: &mut State) {
+        let start = self.timeline_cursor;
+        while self
+            .macro_timeline
+            .get(self.timeline_cursor)
+            .is_some_and(|(offset, _)| *offset <= node.start_byte())
+        {
+            self.timeline_cursor += 1;
+        }
+        if self.timeline_cursor > start {
+            let (_, snapshot) = &self.macro_timeline[self.timeline_cursor - 1];
+            state.macros.clone_from(&snapshot.macros);
+            state.missing_macros_known = snapshot.missing_macros_known;
+        }
+    }
+
     fn evaluator<'s>(&'s self, state: &'s State) -> Evaluator<'s> {
         Evaluator {
             profile: self.profile,
@@ -446,14 +499,17 @@ impl Analyzer<'_> {
     }
 
     fn visit(&mut self, node: Node<'_>, state: &mut State, conditional: bool) {
+        self.sync_state(node, state);
         let kind = node.kind();
         match kind {
             "preproc_if" | "preproc_ifdef" | "preproc_elif" | "preproc_elifdef" => {
                 self.branch(node, state, conditional);
+                self.record_state(node, state, conditional);
                 return;
             }
             "preproc_include" => {
                 self.include(node, state, conditional);
+                self.record_state(node, state, conditional);
                 return;
             }
             "preproc_def" | "preproc_function_def" => {
@@ -469,6 +525,7 @@ impl Analyzer<'_> {
                     };
                     state.macros.insert(text(name, self.source).into(), value);
                 }
+                self.record_state(node, state, conditional);
                 return;
             }
             "preproc_call" => {
@@ -494,6 +551,7 @@ impl Analyzer<'_> {
                     "pragma" => self.fact(node, "pragma", arg, None, conditional, false),
                     _ => {}
                 }
+                self.record_state(node, state, conditional);
                 return;
             }
             "compound_statement" => {
@@ -658,26 +716,79 @@ pub fn analyze(source: &str, language: Language, mode: Mode, profile: &Profile) 
     let tree = parser(language)
         .parse(input.as_ref(), None)
         .expect("no parser cancellation");
-    let mut analyzer = Analyzer {
-        profile,
-        source,
-        language,
-        mode,
-        facts: Vec::new(),
-        unresolved_conditions: 0,
+    let raw_errors = syntax_errors(tree.root_node());
+    let directives = syntax::directives(source);
+    let (facts, errors, unresolved_conditions) = if directives.is_empty() {
+        let mut analyzer = Analyzer::new(profile, source, language, mode);
+        analyzer.visit(tree.root_node(), &mut State::new(profile), false);
+        (analyzer.facts, raw_errors, analyzer.unresolved_conditions)
+    } else {
+        // Preprocessor branches are token streams, not C declarations. Parse
+        // their structure even if either branch splits a declaration or is
+        // intentionally ill-formed, then parse the definitely active code.
+        let shadow = syntax::directive_shadow(source, &directives);
+        let shadow_input = syntax::parser_input(&shadow);
+        let shadow_tree = parser(language)
+            .parse(shadow_input.as_ref(), None)
+            .expect("no parser cancellation");
+        let mut pp = Analyzer::new(profile, &shadow, language, mode);
+        pp.record_macro_events = true;
+        pp.visit(shadow_tree.root_node(), &mut State::new(profile), false);
+        pp.macro_events.sort_by_key(|(offset, _)| *offset);
+        let conditions = pp
+            .facts
+            .iter()
+            .filter(|f| f.kind == "preprocessor_condition")
+            .map(|f| (f.line, f.answer))
+            .collect();
+        let projection = syntax::project_known(source, &directives, &conditions);
+        let projected_input = syntax::parser_input(&projection.source);
+        let projected_tree = parser(language)
+            .parse(projected_input.as_ref(), None)
+            .expect("no parser cancellation");
+        let mut code = Analyzer::new(profile, &projection.source, language, mode);
+        code.macro_timeline = &pp.macro_events;
+        code.visit(projected_tree.root_node(), &mut State::new(profile), false);
+        let mut facts = pp.facts;
+        facts.extend(
+            code.facts
+                .into_iter()
+                .filter(|f| !projection.directive_lines.contains(&f.line)),
+        );
+        if pp.unresolved_conditions > 0 {
+            // Recover requirements from unresolved arms when their syntax is
+            // independently parseable. None may reject the known-active path.
+            let mut raw = Analyzer::new(profile, source, language, mode);
+            raw.visit(tree.root_node(), &mut State::new(profile), false);
+            facts.extend(
+                raw.facts
+                    .into_iter()
+                    .filter(|f| {
+                        projection.conditional_lines.contains(&f.line)
+                            && !projection.directive_lines.contains(&f.line)
+                    })
+                    .map(|mut f| {
+                        f.conditional = true;
+                        f
+                    }),
+            );
+        }
+        let errors =
+            syntax_errors(shadow_tree.root_node()) + syntax_errors(projected_tree.root_node());
+        (facts, errors, pp.unresolved_conditions)
     };
-    analyzer.visit(tree.root_node(), &mut State::new(profile), false);
-    let rejected = analyzer.facts.iter().any(|f| {
+    let rejected = facts.iter().any(|f| {
         f.required
             && !f.conditional
             && f.answer == Some(false)
             && (mode != Mode::Preprocess || matches!(f.kind, "include" | "preprocessor_error"))
     });
     Analysis {
-        syntax_errors: syntax_errors(tree.root_node()),
-        facts: analyzer.facts,
+        syntax_errors: errors,
+        raw_syntax_errors: raw_errors,
+        facts,
         rejected,
-        unresolved_conditions: analyzer.unresolved_conditions,
+        unresolved_conditions,
         mode,
     }
 }

@@ -265,3 +265,219 @@ pub(crate) fn normalize_expression(source: &str, state: &State, pp: bool) -> Str
     }
     normalized
 }
+
+#[derive(Debug)]
+pub(crate) struct Directive {
+    pub start: usize,
+    pub end: usize,
+    pub line: usize,
+    pub name: String,
+}
+
+fn continued(bytes: &[u8], newline: usize) -> bool {
+    let before = if newline > 0 && bytes[newline - 1] == b'\r' {
+        newline - 1
+    } else {
+        newline
+    };
+    before > 0 && bytes[before - 1] == b'\\'
+}
+
+fn line_end(source: &str, start: usize) -> usize {
+    let bytes = source.as_bytes();
+    for (offset, b) in bytes[start..].iter().enumerate() {
+        let i = start + offset;
+        if *b == b'\n' && !continued(bytes, i) {
+            return i + 1;
+        }
+    }
+    source.len()
+}
+
+fn line_starts(source: &str) -> Vec<usize> {
+    std::iter::once(0)
+        .chain(
+            source
+                .bytes()
+                .enumerate()
+                .filter_map(|(i, b)| (b == b'\n').then_some(i + 1)),
+        )
+        .collect()
+}
+
+fn line_at(starts: &[usize], offset: usize) -> usize {
+    starts.partition_point(|start| *start <= offset)
+}
+
+pub(crate) fn directives(source: &str) -> Vec<Directive> {
+    let tokens = tokens(source);
+    let lines = line_starts(source);
+    let mut result = Vec::new();
+    let mut at_start = true;
+    let mut skip_until = 0;
+    for (i, token) in tokens.iter().enumerate() {
+        if token.start < skip_until {
+            continue;
+        }
+        if token.kind == Kind::Trivia {
+            for (offset, b) in token.value.bytes().enumerate() {
+                if b == b'\n' && !continued(source.as_bytes(), token.start + offset) {
+                    at_start = true;
+                }
+            }
+        } else if at_start && token.value == "#" {
+            let end = line_end(source, token.start);
+            let name = tokens[i + 1..]
+                .iter()
+                .take_while(|t| t.start < end)
+                .find(|t| t.kind != Kind::Trivia)
+                .map_or("", |t| t.value)
+                .to_owned();
+            result.push(Directive {
+                start: token.start,
+                end,
+                line: line_at(&lines, token.start),
+                name,
+            });
+            skip_until = end;
+            at_start = true;
+        } else {
+            at_start = false;
+        }
+    }
+    result
+}
+
+fn blank(bytes: &mut [u8]) {
+    for b in bytes {
+        if !matches!(*b, b'\n' | b'\r') {
+            *b = b' ';
+        }
+    }
+}
+
+/// Parse the preprocessor independently of C syntax. In particular, a
+/// conditional may surround half of a declaration or deliberately invalid code.
+pub(crate) fn directive_shadow(source: &str, directives: &[Directive]) -> String {
+    let mut bytes = source.as_bytes().to_vec();
+    let mut cursor = 0;
+    for d in directives {
+        blank(&mut bytes[cursor..d.start]);
+        cursor = d.end;
+    }
+    blank(&mut bytes[cursor..]);
+    String::from_utf8(bytes).expect("ASCII substitutions")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Activity {
+    Active,
+    Conditional,
+    Inactive,
+}
+
+impl Activity {
+    fn and(self, condition: Option<bool>) -> Self {
+        match (self, condition) {
+            (Self::Inactive, _) | (_, Some(false)) => Self::Inactive,
+            (activity, Some(true)) => activity,
+            (_, None) => Self::Conditional,
+        }
+    }
+}
+
+struct Frame {
+    parent: Activity,
+    remaining: Activity,
+}
+
+pub(crate) struct Projection {
+    pub source: String,
+    pub conditional_lines: BTreeSet<usize>,
+    pub directive_lines: BTreeSet<usize>,
+}
+
+pub(crate) fn project_known(
+    source: &str,
+    directives: &[Directive],
+    conditions: &std::collections::BTreeMap<usize, Option<bool>>,
+) -> Projection {
+    let lines = line_starts(source);
+    let mut bytes = source.as_bytes().to_vec();
+    let mut conditional_lines = BTreeSet::new();
+    let mut directive_lines = BTreeSet::new();
+    let mut activity = Activity::Active;
+    let mut frames = Vec::new();
+    let mut cursor = 0;
+    let mark = |start: usize,
+                end: usize,
+                activity: Activity,
+                bytes: &mut Vec<u8>,
+                conditional_lines: &mut BTreeSet<usize>| {
+        if start >= end {
+            return;
+        }
+        if activity != Activity::Active {
+            blank(&mut bytes[start..end]);
+        }
+        if activity == Activity::Conditional {
+            conditional_lines.extend(line_at(&lines, start)..=line_at(&lines, end - 1));
+        }
+    };
+    for d in directives {
+        mark(
+            cursor,
+            d.start,
+            activity,
+            &mut bytes,
+            &mut conditional_lines,
+        );
+        directive_lines.extend(d.line..=line_at(&lines, d.end.saturating_sub(1)));
+        let condition = conditions.get(&d.line).copied().flatten();
+        match d.name.as_str() {
+            "if" | "ifdef" | "ifndef" => {
+                frames.push(Frame {
+                    parent: activity,
+                    remaining: activity.and(condition.map(|v| !v)),
+                });
+                activity = activity.and(condition);
+                blank(&mut bytes[d.start..d.end]);
+            }
+            "elif" | "elifdef" | "elifndef" => {
+                if let Some(frame) = frames.last_mut() {
+                    activity = frame.remaining.and(condition);
+                    frame.remaining = frame.remaining.and(condition.map(|v| !v));
+                }
+                blank(&mut bytes[d.start..d.end]);
+            }
+            "else" => {
+                if let Some(frame) = frames.last_mut() {
+                    activity = frame.remaining;
+                    frame.remaining = Activity::Inactive;
+                }
+                blank(&mut bytes[d.start..d.end]);
+            }
+            "endif" => {
+                if let Some(frame) = frames.pop() {
+                    activity = frame.parent;
+                }
+                blank(&mut bytes[d.start..d.end]);
+            }
+            _ if activity != Activity::Active => blank(&mut bytes[d.start..d.end]),
+            _ => {}
+        }
+        cursor = d.end;
+    }
+    mark(
+        cursor,
+        source.len(),
+        activity,
+        &mut bytes,
+        &mut conditional_lines,
+    );
+    Projection {
+        source: String::from_utf8(bytes).expect("ASCII substitutions"),
+        conditional_lines,
+        directive_lines,
+    }
+}

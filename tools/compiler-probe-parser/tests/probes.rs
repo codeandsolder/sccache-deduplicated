@@ -235,3 +235,52 @@ fn preprocessing_does_not_enforce_c_semantic_constraints() {
     assert!(analyze(source, Language::C, Mode::Compile, &profile).rejected);
     assert!(!analyze(source, Language::C, Mode::Preprocess, &profile).rejected);
 }
+
+#[test]
+fn preprocessor_can_split_declarations_and_exclude_invalid_code() {
+    let mut profile = Profile::lp64();
+    profile.undefined_macros.insert("__cplusplus".into());
+    let source = r#"
+#ifdef __cplusplus
+extern "C"
+#endif
+char probe(void);
+#if defined __stub_probe
+fail fail fail this function is not going to work
+#endif
+int main(void) { return probe(); }
+"#;
+    let result = analyze(source, Language::C, Mode::Link, &profile);
+    assert_eq!(result.syntax_errors, 0);
+    assert_eq!(result.unresolved_conditions, 1);
+    assert!(
+        result
+            .facts
+            .iter()
+            .any(|f| f.kind == "link_symbol" && f.subject == "probe" && !f.conditional)
+    );
+    profile.macros.insert("__stub_probe".into(), "1".into());
+    assert!(c(source, &profile).syntax_errors > 0);
+}
+
+#[test]
+fn macro_state_after_unresolved_branches_does_not_inherit_stale_definitions() {
+    let mut profile = Profile::lp64();
+    profile.macros.insert("SIZE".into(), "1".into());
+    let source = "#if UNKNOWN\n#undef SIZE\n#define SIZE 2\n#else\n#undef SIZE\n#define SIZE 3\n#endif\nint a[SIZE==1?1:-1];";
+    let result = c(source, &profile);
+    assert!(
+        result
+            .facts
+            .iter()
+            .any(|f| f.kind == "array_bound" && f.answer.is_none())
+    );
+    let source = "#if UNKNOWN\n#undef SIZE\n#define SIZE 2\n#else\n#undef SIZE\n#define SIZE 2\n#endif\nint a[SIZE==2?1:-1];";
+    let result = c(source, &profile);
+    assert!(
+        result
+            .facts
+            .iter()
+            .any(|f| f.kind == "array_bound" && f.answer == Some(true))
+    );
+}
