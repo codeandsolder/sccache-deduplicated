@@ -32,6 +32,12 @@ pub enum OwnerAdmission {
     Compile(Box<OwnerCompilePermit>),
 }
 
+/// A lookup-only replay candidate never acquires compiler ownership.
+pub(crate) enum ExactProbe {
+    Available(OwnerAdmission),
+    Missing(Option<(ResultId, OwnerMissEvidence)>),
+}
+
 impl RecomputeWitness {
     fn new(action: ActionKey, receipt: &ResultReceipt) -> Self {
         Self {
@@ -243,6 +249,34 @@ impl OwnerResults {
         mode: ActionMode,
     ) -> Result<OwnerAdmission> {
         Ok(self.admit_selected(trace, fingerprint, mode, None).await?.0)
+    }
+
+    /// Look up a reconstructed exact action without reserving a compiler.
+    /// If an actual producer is active, wait for that producer instead of
+    /// discarding a candidate which may shortly become a hit.
+    pub(crate) async fn probe_exact(&self, key: ActionKey) -> Result<ExactProbe> {
+        let prior = self.flights.observe_exact(key)?;
+        if let Some(observation) = &prior
+            && observation.confirmed_miss
+        {
+            return Ok(ExactProbe::Available(OwnerAdmission::InFlight(
+                observation.clone(),
+            )));
+        }
+        let missing = match self.lookup(key).await? {
+            OwnerLookup::Hit(lease) => {
+                return Ok(ExactProbe::Available(OwnerAdmission::Hit(lease)));
+            }
+            OwnerLookup::MissingReceipt => None,
+            OwnerLookup::Unavailable { previous, evidence } => Some((previous, evidence)),
+        };
+        // A producer may have arrived during owner discovery. Even an
+        // already-finished observation is useful: the caller immediately
+        // retries against its publication without negotiating any inputs.
+        if let Some(observation) = self.flights.observe_exact(key)?.or(prior) {
+            return Ok(ExactProbe::Available(OwnerAdmission::InFlight(observation)));
+        }
+        Ok(ExactProbe::Missing(missing))
     }
 
     /// The discovery group and its exact final results share ordinary

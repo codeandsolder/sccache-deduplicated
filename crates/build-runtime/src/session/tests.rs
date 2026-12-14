@@ -8232,6 +8232,72 @@ async fn publish_negotiated_result(
 }
 
 #[tokio::test]
+async fn exact_replay_lookup_never_negotiates_inputs_and_observes_publication() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let (request, trees) = negotiation_request()?;
+    let owner = test_peer(3);
+    let reader = test_peer(4);
+    let lookup = async |ticket| {
+        let mut policy: crate::wire::AdmissionPolicy = ActionMode::Reuse.into();
+        policy.lookup_only = true;
+        service
+            .sessions
+            .admit(
+                ticket,
+                reader,
+                None,
+                request.clone(),
+                policy,
+                BTreeMap::new(),
+            )
+            .await
+    };
+    let available = service.session_slots.available_permits();
+    let first = service.open_admission(reader)?;
+    let miss = lookup(first).await?;
+    assert_eq!(miss.reply(), &NativeAdmission::LookupMiss);
+    assert_eq!(miss.reason(), AdmissionReason::LookupMiss);
+    assert_eq!(negotiation_usage(&service), 0);
+    assert_eq!(service.session_slots.available_permits(), available);
+    service.cancel_admission(first, reader)?;
+    let producer = service.open_admission(owner)?;
+    assert_eq!(
+        admit_negotiation(
+            &service,
+            producer,
+            owner,
+            &request,
+            ActionMode::Reuse,
+            trees
+        )
+        .await?
+        .reply(),
+        &NativeAdmission::Compile { ticket: producer }
+    );
+    let waiting = service.open_admission(reader)?;
+    let NativeAdmission::InFlight { generation, .. } = lookup(waiting).await?.into_reply() else {
+        bail!("lookup must observe the actual existing producer");
+    };
+    let output = publish_negotiated_result(&service, producer, b"published object").await?;
+    service
+        .wait_admission(
+            reader,
+            crate::wire::AdmissionWatch {
+                ticket: waiting,
+                generation,
+            },
+        )
+        .await?;
+    let hit = lookup(waiting).await?;
+    assert!(matches!(hit.reply(), NativeAdmission::Hit { manifest, .. } if manifest == &output));
+    assert_eq!(negotiation_usage(&service), 0);
+    service.cancel_admission(waiting, reader)?;
+    service.cancel_admission(producer, owner)?;
+    Ok(())
+}
+
+#[tokio::test]
 #[expect(
     clippy::too_many_lines,
     reason = "verify a single unavailable-owner flight across partial declarations, replay and both waiting clients"

@@ -25,6 +25,17 @@ struct Running {
     confirmed_miss: Option<ReuseSelection>,
 }
 
+impl Running {
+    fn observe(&self, selection: Option<ReuseSelection>) -> FlightObservation {
+        FlightObservation {
+            generation: self.generation,
+            trace: self.trace,
+            finished: self.finished.subscribe(),
+            confirmed_miss: selection.is_some() && self.confirmed_miss == selection,
+        }
+    }
+}
+
 /// A particular producer incarnation, not an action-key-wide wait.
 #[derive(Clone)]
 pub struct FlightObservation {
@@ -57,6 +68,17 @@ pub struct ActionFlight {
 }
 
 impl ActionFlights {
+    /// Observe an existing producer without becoming one.
+    pub(crate) fn observe_exact(&self, key: ActionKey) -> Result<Option<FlightObservation>> {
+        let running = self
+            .running
+            .lock()
+            .map_err(|_| anyhow!("native action admission lock poisoned"))?;
+        Ok(running
+            .get(&key)
+            .map(|owner| owner.observe(Some(ReuseSelection::Exact))))
+    }
+
     pub(crate) fn reserve(
         &self,
         key: ActionKey,
@@ -70,12 +92,7 @@ impl ActionFlights {
         match running.entry(key) {
             std::collections::btree_map::Entry::Occupied(entry) => {
                 let owner = entry.get();
-                Ok(FlightAdmission::InFlight(FlightObservation {
-                    generation: owner.generation,
-                    trace: owner.trace,
-                    finished: owner.finished.subscribe(),
-                    confirmed_miss: selection.is_some() && owner.confirmed_miss == selection,
-                }))
+                Ok(FlightAdmission::InFlight(owner.observe(selection)))
             }
             std::collections::btree_map::Entry::Vacant(entry) => {
                 entry.insert(Running {

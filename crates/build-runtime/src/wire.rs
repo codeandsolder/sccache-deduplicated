@@ -685,6 +685,8 @@ impl EarlyArtifactReceipt {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdmissionPolicy {
     pub mode: crate::ActionMode,
+    /// A replay candidate can hit or wait but must never negotiate compilation.
+    pub lookup_only: bool,
     /// Catalog generations already replayed by this origin for this action.
     pub rejected_discoveries: BTreeSet<u64>,
 }
@@ -693,6 +695,7 @@ impl From<crate::ActionMode> for AdmissionPolicy {
     fn from(mode: crate::ActionMode) -> Self {
         Self {
             mode,
+            lookup_only: false,
             rejected_discoveries: BTreeSet::new(),
         }
     }
@@ -718,6 +721,7 @@ pub enum NativeAdmission {
     Compile {
         ticket: Ticket,
     },
+    LookupMiss,
 }
 
 /// A short-lived comparison is bound to the exact catalog generation and
