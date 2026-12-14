@@ -80,7 +80,7 @@ fn native_exploration_prefers_a_real_near_equivalent_unanswered_overlap_once() -
         choose_worker(
             &options,
             &servers,
-            &demand(),
+            &demand().into(),
             &BTreeMap::new(),
             &plan,
             &mut history,
@@ -92,7 +92,7 @@ fn native_exploration_prefers_a_real_near_equivalent_unanswered_overlap_once() -
         choose_worker(
             &options,
             &servers,
-            &demand(),
+            &demand().into(),
             &BTreeMap::new(),
             &plan,
             &mut history,
@@ -104,7 +104,7 @@ fn native_exploration_prefers_a_real_near_equivalent_unanswered_overlap_once() -
         choose_worker(
             &options,
             &servers,
-            &demand(),
+            &demand().into(),
             &BTreeMap::new(),
             &plan,
             &mut history,
@@ -126,6 +126,7 @@ fn native_exploration_never_increases_required_payload_or_exceeds_eta_budget() -
     for &blob in requested.keys() {
         filter.insert(blob);
     }
+    let requested = NativeInputClosure::from(requested);
     warm.residency = Some(filter);
     register(&scheduler, id(1), warm)?;
     register(&scheduler, id(2), fixture_compute_placement())?;
@@ -203,7 +204,7 @@ fn native_exploration_skips_answered_or_unmeasurable_overlap() -> anyhow::Result
             choose_worker(
                 &options,
                 &servers,
-                &demand(),
+                &demand().into(),
                 &BTreeMap::new(),
                 &plan,
                 &mut history,
@@ -223,7 +224,7 @@ fn native_exploration_skips_answered_or_unmeasurable_overlap() -> anyhow::Result
             choose_worker(
                 &options,
                 &servers,
-                &demand(),
+                &demand().into(),
                 &BTreeMap::new(),
                 &plan,
                 &mut history,
@@ -244,7 +245,7 @@ fn native_exploration_skips_answered_or_unmeasurable_overlap() -> anyhow::Result
         choose_worker(
             &options,
             &servers,
-            &demand(),
+            &demand().into(),
             &BTreeMap::new(),
             &plan,
             &mut history,
@@ -265,7 +266,7 @@ fn native_exploration_skips_answered_or_unmeasurable_overlap() -> anyhow::Result
         choose_worker(
             &options,
             &servers,
-            &demand(),
+            &demand().into(),
             &BTreeMap::new(),
             &plan,
             &mut history,

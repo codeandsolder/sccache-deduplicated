@@ -1032,8 +1032,8 @@ impl RetainedTreeMetadata {
     pub fn from_lease(lease: &crate::TreeLease) -> Self {
         Self {
             id: lease.id(),
-            manifest: Arc::new(lease.manifest().clone()),
-            blobs: Arc::new(lease.blobs().clone()),
+            manifest: lease.shared_manifest(),
+            blobs: lease.shared_blobs(),
         }
     }
 
@@ -2102,6 +2102,12 @@ mod tests {
         };
         let indexed = RetainedTreeMetadata::new(manifest)?;
         let bytes = sccache_binary_codec::encoding().encode(&indexed)?;
+        let expected = sccache_binary_codec::encoding().encode(&(
+            indexed.id(),
+            indexed.manifest(),
+            indexed.blobs.as_ref(),
+        ))?;
+        assert_eq!(bytes, expected);
         let decoded: RetainedTreeMetadata = sccache_binary_codec::encoding().decode(&bytes)?;
         let provider = ReferenceBlobProvider::new(move |blob| {
             ensure!(blob == first, "unexpected blob request");

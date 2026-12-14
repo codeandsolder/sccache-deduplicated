@@ -60,6 +60,7 @@ impl Images {
             },
             BTreeSet::new(),
             compilers,
+            Some(store),
         )?;
         self.generations
             .lock()

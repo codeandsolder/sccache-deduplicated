@@ -760,10 +760,13 @@ impl CompileGraph {
         graph.inputs.extend(inputs);
         let modules = gcc_modules::ModuleAction::select(stages, environment)?;
         let ast_reader = !gcc && clang::selected_ast_input(stages) != clang::AstInput::None;
-        if modules.is_some() {
-            graph.source_probe =
-                gcc_modules::source_probe(stages, arguments, &query, &graph.generated, cwd)?;
-            query = gcc_modules::metadata_arguments(&query, false)?;
+        if let Some(modules) = &modules {
+            let phase = modules.metadata_phase();
+            if phase == gcc_modules::MetadataPhase::Reader {
+                graph.source_probe =
+                    gcc_modules::source_probe(stages, arguments, &query, &graph.generated, cwd)?;
+            }
+            query = gcc_modules::metadata_arguments(&query, phase)?;
         } else if ast_reader {
             query.splice(..DEP_PREFIX.len(), AST_DEP_PREFIX.map(OsString::from));
         } else {

@@ -2097,7 +2097,7 @@ pub use grace::ArtifactGrace;
 #[cfg(all(target_os = "linux", feature = "native-store"))]
 pub use worker::{
     CompletedWorker, PackageTransportTracker, PreparedWorker, WorkerDelivery, WorkerExecutionEvent,
-    WorkerInputProgress, WorkerPreparation,
+    WorkerPreparation,
 };
 
 #[cfg(all(target_os = "linux", feature = "dist-client"))]

@@ -172,19 +172,14 @@ impl<'a> DependencyExecution<'a> {
                     &mut |_| {},
                 )
                 .await?;
-            trace_tree_access(id, &lease, hit)?;
+            trace_tree_access(id, &lease, hit);
             self.leases.push(lease);
         }
         if !added.is_empty() {
             self.client
                 .announce_worker_inputs(self.context.ticket, self.deadline, self.check)
                 .await?;
-            super::record_worker_input_demand(
-                self.context.store,
-                &self.leases[first_new..],
-                self.delivery.transport,
-            )
-            .await;
+            super::record_worker_input_demand(self.context.store, &self.leases[first_new..]).await;
         }
         // An executing attempt owns its own leases. After refinement, no
         // obsolete speculative tree remains pinned by continuation state.
@@ -275,7 +270,7 @@ impl<'a> DependencyExecution<'a> {
             && let Err(error) = self
                 .context
                 .store
-                .record_successful_input_demand(self.leases.iter().map(Arc::as_ref))
+                .defer_successful_input_demand(&self.leases)
         {
             log::warn!("could not observe successful dependency execution demand: {error:#}");
         }

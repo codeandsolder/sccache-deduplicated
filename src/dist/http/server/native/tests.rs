@@ -82,7 +82,8 @@ fn limits() -> SessionLimits {
     }
 }
 
-type ObservedPlacementInputs = Arc<Mutex<Vec<std::sync::Weak<crate::dist::NativeInputBlobs>>>>;
+type ObservedPlacementInputs =
+    Arc<Mutex<Vec<std::sync::Weak<[Arc<crate::dist::NativeInputBlobs>]>>>>;
 
 #[derive(Default, Clone, Copy)]
 enum TreeOfferFault {
@@ -853,6 +854,10 @@ fn fixture_result_observer(observations: Arc<Observations>) -> Arc<ResultObserve
     })
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "configure the complete fixture transport and its paired control endpoints"
+)]
 fn fixture_native_router(
     sessions: &Arc<NativeSessions>,
     network: &Arc<NetworkMeter>,
@@ -924,12 +929,21 @@ fn fixture_native_router(
                     inputs
                         .lock()
                         .unwrap()
-                        .push(Arc::downgrade(&assignment.input_blobs));
+                        .push(Arc::downgrade(assignment.input_closure.shared_trees()));
                     let pause = Arc::clone(&pause);
                     async move {
                         pause.wait().await?;
                         Ok(fixture_allocation(worker, reject))
                     }
+                }),
+                Arc::new(|assignment| {
+                    Ok(Arc::new(
+                        assignment
+                            .input_closure
+                            .iter()
+                            .map(|(&id, &size)| (id, size))
+                            .collect(),
+                    ))
                 }),
                 1024 * 1024,
                 allocation_timeout,
@@ -947,6 +961,15 @@ fn fixture_native_router(
                         completion: Duration::from_secs(1),
                         cost: Duration::from_secs(2),
                     }))
+                }),
+                Arc::new(|assignment| {
+                    Ok(Arc::new(
+                        assignment
+                            .input_closure
+                            .iter()
+                            .map(|(&id, &size)| (id, size))
+                            .collect(),
+                    ))
                 }),
                 1024 * 1024,
             )
@@ -1790,7 +1813,9 @@ fn prepare_peer_input_fixture(
                 delivery,
                 WorkerPreparation {
                     cancelled: tokio_util::sync::CancellationToken::new(),
-                    input_blobs: blobs.into_iter().map(|blob| (blob.id, blob.size)).collect(),
+                    input_totals: crate::dist::NativeInputTotals::from_blobs(
+                        &blobs.into_iter().map(|blob| (blob.id, blob.size)).collect(),
+                    ),
                     on_progress: &mut |_| {},
                     on_authorized: || std::future::ready(Ok(())),
                 },
@@ -2340,10 +2365,10 @@ fn verify_local_projected_input(
         delivery,
         WorkerPreparation {
             cancelled: tokio_util::sync::CancellationToken::new(),
-            input_blobs: BTreeMap::from([
+            input_totals: crate::dist::NativeInputTotals::from_blobs(&BTreeMap::from([
                 (original.id, original.size),
                 (projected.id, projected.size),
-            ]),
+            ])),
             on_progress: &mut |_| {},
             on_authorized: || std::future::ready(Ok(())),
         },
@@ -2529,7 +2554,7 @@ fn expired_allocation_releases_dispatch_for_retry() -> Result<()> {
             .store(false, Ordering::Release);
         assert!(client.schedule(ticket, spec.clone()).is_ok());
         // The real HTTP allocation timeout cancels the first dispatch.
-        // Weak references distinguish identity without retaining the blob union.
+        // Weak references distinguish identity without retaining the shared tree reference array.
         {
             let observed = endpoint.allocation_inputs.lock().unwrap();
             assert!(observed.len() >= 2);
@@ -3889,7 +3914,8 @@ fn native_action_transfers_inputs_executes_and_retains_worker_result() -> Result
             ticket,
             directory.path(),
             &artifact_grace,
-            root.blobs()
+            &root
+                .blobs()
                 .iter()
                 .chain(source.blobs())
                 .map(|(&id, &size)| (id, size))
@@ -4009,7 +4035,7 @@ fn execute_shell_fixture(
     ticket: crate::build_runtime::wire::Ticket,
     directory: &std::path::Path,
     artifact_grace: &crate::dist::native::ArtifactGrace,
-    input_blobs: crate::dist::NativeInputBlobs,
+    input_blobs: &crate::dist::NativeInputBlobs,
 ) -> Result<crate::build_runtime::CapturedExecution> {
     use crate::{
         build_runtime::{ExecutionPhase, ExecutionPolicy},
@@ -4049,7 +4075,7 @@ fn execute_shell_fixture(
         delivery,
         crate::dist::native::WorkerPreparation {
             cancelled: tokio_util::sync::CancellationToken::new(),
-            input_blobs,
+            input_totals: crate::dist::NativeInputTotals::from_blobs(input_blobs),
             on_progress: &mut |_| {},
             on_authorized: || std::future::ready(Ok(())),
         },

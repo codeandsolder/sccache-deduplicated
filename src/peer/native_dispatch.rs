@@ -2,7 +2,7 @@
 //! stages; ready jobs retain their inputs without owning a compiler thread.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
+    collections::{HashMap, HashSet, hash_map::Entry},
     num::NonZeroUsize,
     sync::{
         Arc, Mutex, PoisonError,
@@ -25,10 +25,7 @@ use sccache::{
         NativeQueueSnapshot, ServerIncoming, ServerOutgoing, UpdateJobStateResult,
         WorkerCapabilities,
         execution_queue::ExecutionQueue,
-        native::{
-            CompletedWorker, PreparedWorker, WorkerExecutionEvent, WorkerInputProgress,
-            WorkerPreparation,
-        },
+        native::{CompletedWorker, PreparedWorker, WorkerExecutionEvent, WorkerPreparation},
     },
     latency_trace::{PhaseTrace, enabled},
 };
@@ -129,23 +126,7 @@ struct Reservation {
     trace: Option<PhaseTrace>,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-struct RemainingInputs {
-    bytes: u64,
-    blobs: u64,
-}
-
-impl RemainingInputs {
-    fn from_missing(missing: &[sccache::build_runtime::BlobRef]) -> Self {
-        Self {
-            bytes: missing
-                .iter()
-                .map(|blob| blob.size)
-                .fold(0, u64::saturating_add),
-            blobs: u64::try_from(missing.len()).unwrap_or(u64::MAX),
-        }
-    }
-}
+type RemainingInputs = sccache::dist::NativeInputTotals;
 
 const fn trace_phase(phase: NativeJobPhase) -> &'static str {
     match phase {
@@ -304,25 +285,7 @@ impl Shared {
 
     async fn stage(&self, staging: Staging, ready: &SyncSender<Ready>) {
         let Staging { job, assignment } = staging;
-        let mut remaining = RemainingInputs::default();
-        let mut missing = BTreeMap::new();
-        let mut on_progress = |progress: WorkerInputProgress<'_>| {
-            match progress {
-                WorkerInputProgress::Missing(blobs) => {
-                    remaining = RemainingInputs::from_missing(blobs);
-                    missing = blobs.iter().map(|blob| (blob.id, blob.size)).collect();
-                }
-                WorkerInputProgress::Tree(tree) => {
-                    for id in tree.blobs().keys() {
-                        if let Some(bytes) = missing.remove(id) {
-                            remaining.bytes = remaining.bytes.saturating_sub(bytes);
-                            remaining.blobs = remaining.blobs.saturating_sub(1);
-                        }
-                    }
-                }
-            }
-            self.remaining(job.id, remaining);
-        };
+        let mut on_progress = |remaining| self.remaining(job.id, remaining);
         let result = self
             .worker
             .prepare(
@@ -332,7 +295,7 @@ impl Shared {
                 &self.queue,
                 WorkerPreparation {
                     cancelled: job.cancelled.clone(),
-                    input_blobs: Arc::unwrap_or_clone(assignment.input_blobs),
+                    input_totals: assignment.input_totals,
                     on_progress: &mut on_progress,
                     on_authorized: || async {
                         match job
@@ -800,20 +763,13 @@ impl NativeDispatcher {
             self.shared.worker.platform() == Some(spec.spec.platform),
             "native worker platform unavailable"
         );
-        // Exact serialized declaration, without retaining a second copy of
-        // the potentially large input map. The authenticated job ID scopes
-        // replay; a different declaration can never replace an active job.
+        // The serialized spec binds every required tree identity. The
+        // authenticated job ID scopes replay; a different declaration
+        // cannot replace an active job.
         let declaration = ContentId(
             sccache_binary_codec::encoding().digest(b"sccache-native-assignment-v1\0", &spec)?,
         );
-        let remaining = RemainingInputs {
-            bytes: spec
-                .input_blobs
-                .values()
-                .copied()
-                .fold(0, u64::saturating_add),
-            blobs: u64::try_from(spec.input_blobs.len()).unwrap_or(u64::MAX),
-        };
+        let remaining = spec.input_totals;
         let mut reservations = self
             .shared
             .reservations
