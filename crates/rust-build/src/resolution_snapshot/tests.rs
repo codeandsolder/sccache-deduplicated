@@ -338,8 +338,7 @@ fn registry_aliases_share_archive_projection_without_collapsing_graph_or_snapsho
     // Lower the restored graph, not the original physical checkout. A
     // compiler action must carry the new lease and the same verified tree.
     let settings = crate::Settings::default();
-    let toolchain =
-        crate::CompilerIdentity::discover(&app, None, None)?.platforms(None, &settings)?;
+    let toolchain = crate::CompilerIdentity::test_toolchain(&app)?.platforms(None, &settings)?;
     let plan_options = crate::PlanOptions::default();
     let (planner, mut ready) = crate::Planner::select(
         &restored,

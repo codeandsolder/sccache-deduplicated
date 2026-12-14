@@ -1163,7 +1163,7 @@ impl NativeCompilerClient {
         }
     }
 
-    fn connect_http(&self) -> Result<NativeCacheClient> {
+    pub(crate) fn connect_http(&self) -> Result<NativeCacheClient> {
         let Endpoint::Direct(endpoint) = &self.endpoint else {
             anyhow::bail!("namespace client cannot authenticate directly with scheduler");
         };

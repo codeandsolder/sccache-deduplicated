@@ -385,6 +385,7 @@ impl NativeStore {
                 )?);
                 current.map_or(id, |previous| previous.tree)
             };
+            changes.root(super::space::EvictionTarget::Tree(obsolete));
             index.retire_unreferenced(obsolete)?
         };
         {

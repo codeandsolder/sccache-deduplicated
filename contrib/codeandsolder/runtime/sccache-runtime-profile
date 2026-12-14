@@ -7,6 +7,7 @@ usage() {
     cat >&2 <<'EOF'
 Usage: sccache-runtime-profile manifest PROJECT_DIRECTORY
        sccache-runtime-profile native-request BINARY MANIFEST SNAPSHOT [RUST_ARGS...]
+       sccache-runtime-profile run-native BINARY RUNTIME ATTEMPT -- RUNTIME_ARGS...
        sccache-runtime-profile canonical MANIFEST
        sccache-runtime-profile key MANIFEST
        sccache-runtime-profile ensure BASE_IMAGE_ID MANIFEST CATALOG_DIR SOCKET
@@ -309,6 +310,7 @@ build_request() (
 )
 
 case ${1:-} in
+    run-native) (($# >= 6)) || usage; exec "$2" --native-toolchain-run "${@:3}" ;;
     native-request) (($# >= 4)) || usage; build_request "${@:2}" ;;
     manifest)
         [[ $# == 2 ]] || usage

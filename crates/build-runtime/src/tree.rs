@@ -7,7 +7,9 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::{BlobRef, ContentId, identity::typed_digest};
+#[cfg(all(target_os = "linux", any(feature = "store", feature = "mapping")))]
+use crate::identity::typed_digest;
+use crate::{BlobRef, ContentId};
 
 /// Identity of a complete tree, including its directory and inode metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

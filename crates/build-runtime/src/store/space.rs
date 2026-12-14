@@ -825,7 +825,6 @@ pub(super) use eviction::{
 };
 pub use eviction::{ReclamationDemand, ReclamationPlan};
 mod retention;
-pub(super) use retention::RetentionSweep;
 
 // A six-hour half life makes a burst of recent requests matter without
 // preserving yesterday's popularity forever. Linear interpolation between
@@ -1280,7 +1279,7 @@ impl StageBudget {
     fn try_stage_capture_with(
         &mut self,
         size: u64,
-        fill: impl FnOnce(&mut Self) -> Result<(tempfile::NamedTempFile, BlobRef)>,
+        populate: impl FnOnce(&mut Self) -> Result<(tempfile::NamedTempFile, BlobRef)>,
     ) -> Result<Option<super::CapturedStage>> {
         use std::os::unix::fs::PermissionsExt as _;
         let forecast = self
@@ -1295,7 +1294,7 @@ impl StageBudget {
         }
         let mut budget = self.split(forecast)?;
         let encoding = self.store.physical_encoding();
-        let (file, reference) = fill(&mut budget)?;
+        let (file, reference) = populate(&mut budget)?;
         ensure!(
             reference.size == size,
             crate::BlobIntegrityError::Length {

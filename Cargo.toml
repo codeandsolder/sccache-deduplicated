@@ -11,6 +11,11 @@ description = "Native distributed compiler caching with worker-owned content-add
 keywords = ["ccache", "distributed", "build-cache"]
 readme = "README.md"
 
+[package.metadata.cargo-machete]
+# The alias enables std/parallel on the same zlib-rs instance used by flate2.
+# Its purpose is feature unification, not a direct Rust import.
+ignored = ["zlib-rs-fast"]
+
 [[bin]]
 name = "sccache"
 
@@ -243,3 +248,25 @@ unnecessary_semicolon = "warn"
 zlib-rs = { git = "https://github.com/codeandsolder/zlib-rs-fast", rev = "98f76b3a242099f2229b048360eeb4707246a68f" }
 opentelemetry-proto = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/otlp-wire" }
 fuser = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/fuser-nix" }
+tracing-attributes = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/tracing-attributes" }
+nix = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/fuser-nix" }
+hydration_context = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/leptos-modernization" }
+leptos = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/leptos-modernization" }
+leptos_axum = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/leptos-modernization" }
+leptos_dom = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/leptos-modernization" }
+leptos_hot_reload = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/leptos-modernization" }
+leptos_meta = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/leptos-modernization" }
+leptos_router = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/leptos-modernization" }
+leptos_server = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/leptos-modernization" }
+reactive_graph = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/leptos-modernization" }
+reactive_stores = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/leptos-modernization" }
+server_fn = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/leptos-modernization" }
+tachys = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/leptos-modernization" }
+either_of = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/leptos-modernization" }
+leptos_macro = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/leptos-modernization" }
+wasm_split_macros = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/leptos-modernization" }
+config = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/leptos-modernization" }
+cargo-util-schemas = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/cargo-schema-jiff" }
+archspec = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/cpu-discovery-deps" }
+sysctl = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/cpu-discovery-deps" }
+clang-sys = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/clang-runtime-loading" }

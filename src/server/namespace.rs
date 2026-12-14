@@ -25,7 +25,7 @@ impl TransferSession {
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             native: client
                 .native()
-                .map(|client| NativeTransfer::new(Arc::clone(client), role)),
+                .map(|native| NativeTransfer::new(Arc::clone(native), role, client)),
         }
     }
 
@@ -38,9 +38,7 @@ impl TransferSession {
     pub(super) fn owns_intermediate(&self) -> bool {
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         {
-            self.native
-                .as_ref()
-                .is_some_and(|native| native.intermediate.is_some())
+            self.native.as_ref().is_some_and(NativeTransfer::owns_lease)
         }
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         {
@@ -116,6 +114,10 @@ struct NativeTransfer {
     // The opening connection owns the lease even when other connections read it.
     intermediate: Option<Arc<crate::dist::native::result_session::NativeResultSession>>,
     intermediate_read: Option<IntermediateRead>,
+    #[cfg(feature = "dist-server")]
+    broker: Option<Arc<super::shared::digests::Broker>>,
+    #[cfg(feature = "dist-server")]
+    rust_toolchain: Option<super::shared::installations::rust::RustMountLease>,
 }
 
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -144,7 +146,12 @@ impl IntermediateRead {
 
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 impl NativeTransfer {
-    fn new(client: Arc<crate::compiler::NativeCompilerClient>, role: &ConnectionRole) -> Self {
+    fn new(
+        client: Arc<crate::compiler::NativeCompilerClient>,
+        role: &ConnectionRole,
+        node: &NativeClient,
+    ) -> Self {
+        let _ = node;
         let (uid, native_descriptors) = match role {
             ConnectionRole::SharedPublic { peer, .. } => (peer.uid(), None),
             ConnectionRole::PrivateExecutor {
@@ -164,6 +171,10 @@ impl NativeTransfer {
             native_descriptors,
             intermediate: None,
             intermediate_read: None,
+            #[cfg(feature = "dist-server")]
+            broker: node.memo_broker.clone(),
+            #[cfg(feature = "dist-server")]
+            rust_toolchain: None,
         }
     }
 
@@ -211,6 +222,38 @@ impl NativeTransfer {
         }
     }
 
+    const fn owns_lease(&self) -> bool {
+        #[cfg(feature = "dist-server")]
+        if self.rust_toolchain.is_some() {
+            return true;
+        }
+        self.intermediate.is_some()
+    }
+
+    #[cfg(feature = "dist-server")]
+    async fn acquire_rust_toolchain(
+        &mut self,
+        request: crate::rust_toolchain::ReleaseRequest,
+        offline: bool,
+    ) -> Result<TransferReply> {
+        ensure!(
+            self.rust_toolchain.is_none(),
+            "Rust installation already selected on this connection"
+        );
+        let broker = self
+            .broker
+            .clone()
+            .context("managed toolchain broker unavailable")?;
+        let client = Arc::clone(&self.client);
+        let lease = tokio::task::spawn_blocking(move || {
+            broker.acquire_rust_toolchain(&client, &request, offline)
+        })
+        .await??;
+        let root = lease.root().to_owned();
+        self.rust_toolchain = Some(lease);
+        Ok(TransferReply::RustToolchainRoot(root))
+    }
+
     async fn handle_intermediate(
         &mut self,
         request: TransferRequest,
@@ -219,6 +262,10 @@ impl NativeTransfer {
         use tokio::io::AsyncReadExt;
         let uid = self.uid;
         match request {
+            #[cfg(feature = "dist-server")]
+            TransferRequest::RustToolchain { request, offline } => {
+                self.acquire_rust_toolchain(request, offline).await
+            }
             TransferRequest::IntermediateOpen => {
                 ensure!(
                     self.intermediate.is_none(),

@@ -113,6 +113,7 @@ enum FileBacking {
 
 impl FileBacking {
     fn open(lease: &TreeLease, blob: BlobRef) -> Result<Self> {
+        const EAGER_DECODE_LIMIT: u64 = 64 * 1024 * 1024;
         // A completed spool owns admitted immutable bytes independently
         // of the physical representation in the durable store.
         let cache = &lease.data.inner.decoded_spools;
@@ -125,7 +126,6 @@ impl FileBacking {
         }
         // Large archives/debug objects are often opened to read only an
         // index or header. Avoid decoding the entire file just to open it.
-        const EAGER_DECODE_LIMIT: u64 = 64 * 1024 * 1024;
         if blob.size > EAGER_DECODE_LIMIT {
             return Ok(Self::Framed(Mutex::new(reader)));
         }

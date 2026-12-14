@@ -126,8 +126,7 @@ impl<'a> PreparedTree<'a> {
     ) -> Result<()> {
         store.attach_tree(
             write,
-            self.id,
-            self.manifest.as_ref(),
+            (self.id, self.manifest.as_ref()),
             &self.blobs,
             std::mem::take(&mut self.staged),
             self.existing,
@@ -392,13 +391,13 @@ impl NativeStore {
     pub(super) fn attach_tree(
         &self,
         write: &redb::WriteTransaction,
-        id: TreeId,
-        manifest: &TreeManifest,
+        declaration: (TreeId, &TreeManifest),
         blobs: &BTreeMap<ContentId, u64>,
         staged: BTreeMap<ContentId, StagedBlob>,
         verified_existing: bool,
         publication: &mut Publication,
     ) -> Result<()> {
+        let (id, manifest) = declaration;
         let mut trees = write.open_table(TREES)?;
         let exists = if verified_existing {
             ensure!(trees.get(&id.0)?.is_some(), "preflight tree disappeared");
