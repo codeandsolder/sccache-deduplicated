@@ -1140,6 +1140,7 @@ impl DriverProbe {
             unkeyed_environment: BTreeSet::from([b"SOURCE_DATE_EPOCH".to_vec()]),
             late_link: None,
             runtime_dependencies: RuntimeDependencies::Static,
+            incremental_auxiliary: None,
             rust_argument_offset: None,
             incremental_toolchain: None,
             early_outputs: BTreeSet::new(),

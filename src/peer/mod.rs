@@ -4486,6 +4486,7 @@ mod scheduler_tests {
                 unkeyed_environment: std::collections::BTreeSet::new(),
                 late_link: None,
                 runtime_dependencies: sccache_build::wire::RuntimeDependencies::Static,
+                incremental_auxiliary: None,
                 rust_argument_offset: None,
                 incremental_toolchain: None,
                 early_outputs: std::collections::BTreeSet::new(),

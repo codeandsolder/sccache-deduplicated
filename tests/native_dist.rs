@@ -16323,6 +16323,7 @@ fn assembler_fixture_spec(
         unkeyed_environment: std::collections::BTreeSet::new(),
         late_link: None,
         runtime_dependencies: sccache::build_runtime::wire::RuntimeDependencies::Static,
+        incremental_auxiliary: None,
         rust_argument_offset: None,
         incremental_toolchain: None,
         early_outputs: std::collections::BTreeSet::new(),

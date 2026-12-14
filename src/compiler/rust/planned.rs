@@ -78,6 +78,12 @@ impl RustHasher {
             inputs.extend(policy.files);
             policy.directories
         });
+        let mut incremental_auxiliary_inputs = BTreeSet::new();
+        if let Some(manifest) = super::cargo_manifest_input(&env_vars, &cwd) {
+            let declarations = super::cargo_manifest_declared_inputs(&manifest)?;
+            incremental_auxiliary_inputs.extend(declarations.files);
+            inputs.extend(incremental_auxiliary_inputs.iter().cloned());
+        }
         if plan.registry.is_some() {
             inputs.retain(|p| !p.starts_with(plan.source.as_path()));
         } else {
@@ -121,6 +127,7 @@ impl RustHasher {
                         || name.ends_with(".dylib")
                         || name.ends_with(".dll"))
                 {
+                    incremental_auxiliary_inputs.insert(path.clone());
                     inputs.insert(path);
                 }
             }
@@ -205,6 +212,7 @@ impl RustHasher {
                     .as_ref()
                     .map(|identity| identity.selected(&target)),
                 incremental: self.parsed_args.incremental == IncrementalMode::WorkerPrivate,
+                incremental_auxiliary_inputs,
                 result_policy: super::super::packaging::RustResultPolicy::Exact,
                 standalone_source_projection: false,
                 private_output_directory: None,
