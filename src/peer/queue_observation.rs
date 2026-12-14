@@ -3,13 +3,12 @@
 //! headroom reflects the effective queue plus unobserved reservations.
 use sccache::{
     build_runtime::wire::NativeJobPhase as Phase,
-    dist::{JobId, NativeQueueDelta, NativeQueueSnapshot},
+    dist::{JobId, JobMap, NativeQueueDelta, NativeQueueSnapshot},
 };
-use std::collections::HashMap;
 
 #[derive(Clone, Default)]
 pub(super) struct Observation {
-    phases: HashMap<JobId, Phase>,
+    phases: JobMap<Phase>,
     raw_active: usize,
     raw_compiler_active: u32,
     active: usize,
@@ -29,7 +28,7 @@ fn overridden(raw: Option<Phase>, effective: Option<Phase>) -> u32 {
 
 impl Observation {
     pub(super) fn from_report(queue: &NativeQueueSnapshot) -> Self {
-        let phases: HashMap<_, _> = queue
+        let phases: JobMap<_> = queue
             .jobs
             .iter()
             .map(|(&id, progress)| (id, progress.phase))

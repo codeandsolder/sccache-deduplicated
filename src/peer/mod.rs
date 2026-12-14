@@ -1179,7 +1179,7 @@ impl CompletedJobAcks {
     ) {
         use sccache::build_runtime::wire::NativeJobPhase;
         self.prune(now);
-        for (id, progress) in &mut queue.jobs {
+        for (id, progress) in queue.jobs.iter_mut() {
             if let Some(&(server, completed)) = self.recent.get(id)
                 && server == owner
                 && placement::Milestone::reached(NativeJobPhase::Terminal, completed)
@@ -1214,6 +1214,7 @@ pub struct Scheduler {
     maintenance_drain_file: Option<PathBuf>,
     maintenance_frozen: std::sync::atomic::AtomicBool,
     queue_changed: tokio::sync::Notify,
+    compute_registered: std::sync::atomic::AtomicBool,
     worker_mesh: std::sync::OnceLock<Arc<sccache_cluster_identity::mesh::Mesh>>,
     admission: Mutex<admission::Queue>,
     quote_slots: tokio::sync::Semaphore,
@@ -1239,8 +1240,18 @@ impl Drop for DashboardChange<'_> {
 // Forecasts retain a generation of the registry without copying any queues.
 // A mutation copies only the registry pointers and the affected worker if a
 // concurrent reader still owns the old generation.
-#[derive(Clone, Default)]
-struct ServerRegistry(Arc<HashMap<ServerId, Arc<ServerDetails>>>);
+#[derive(Default)]
+struct ServerRegistry(
+    Arc<HashMap<ServerId, Arc<ServerDetails>>>,
+    HashSet<ServerId>,
+);
+
+impl Clone for ServerRegistry {
+    fn clone(&self) -> Self {
+        // Forecast readers never own the admission mutation journal.
+        Self(Arc::clone(&self.0), HashSet::new())
+    }
+}
 
 impl ServerRegistry {
     fn get(&self, id: &ServerId) -> Option<&ServerDetails> {
@@ -1251,15 +1262,36 @@ impl ServerRegistry {
         if !self.0.contains_key(id) {
             return None;
         }
-        Arc::make_mut(&mut self.0).get_mut(id).map(Arc::make_mut)
+        self.1.insert(*id);
+        let worker = Arc::make_mut(Arc::make_mut(&mut self.0).get_mut(id)?);
+        worker.confirmed_inputs = Arc::default();
+        worker.forecast_graph = Arc::default();
+        Some(worker)
     }
 
     fn insert(&mut self, id: ServerId, details: ServerDetails) {
+        self.1.insert(id);
         Arc::make_mut(&mut self.0).insert(id, Arc::new(details));
     }
 
     fn remove(&mut self, id: &ServerId) {
+        self.1.insert(*id);
         Arc::make_mut(&mut self.0).remove(id);
+    }
+
+    fn same_worker(&self, previous: &Self, id: &ServerId) -> bool {
+        self.0
+            .get(id)
+            .zip(previous.0.get(id))
+            .is_some_and(|(current, old)| Arc::ptr_eq(current, old))
+    }
+
+    fn take_dirty(&mut self) -> HashSet<ServerId> {
+        std::mem::take(&mut self.1)
+    }
+
+    fn topology_changed(&mut self) {
+        self.1.extend(self.0.keys().copied());
     }
 
     fn len(&self) -> usize {
@@ -1290,15 +1322,18 @@ impl std::ops::Index<&ServerId> for ServerRegistry {
 #[derive(Clone)]
 struct ServerDetails {
     // Native input closures are reserved with the assignment, even before transfer.
-    jobs_assigned: HashMap<JobId, placement::AssignedNative>,
+    jobs_assigned: dist::JobMap<placement::AssignedNative>,
     // Reservations for assignment RPCs still in flight. Once assigned,
     // the state and unclaimed timeout are owned exclusively by JobDetail.
-    jobs_assigning: HashMap<JobId, Instant>,
+    jobs_assigning: dist::JobMap<Instant>,
+    reservation_version: u64,
     last_seen: Instant,
     // Wire ages are relative to the heartbeat. Locally observed transitions
     // have their own origin; advancing one job never rewrites another job.
     queue_clock: Instant,
-    phase_origins: HashMap<JobId, Instant>,
+    phase_origins: dist::JobMap<Instant>,
+    confirmed_inputs: Arc<std::sync::OnceLock<Arc<placement::pipeline::ConfirmedInputs>>>,
+    forecast_graph: Arc<Mutex<Option<Arc<placement::pipeline::WorkerGraph>>>>,
     queue_observation: queue_observation::Observation,
     visibility: Option<(ServerId, Arc<sccache_cluster_identity::mesh::Mesh>)>,
     last_error: Option<Instant>,
@@ -1453,6 +1488,7 @@ impl SourceBatch<'_> {
 
 impl ServerDetails {
     fn reserve(&mut self, job_id: JobId, assigned: placement::AssignedNative) {
+        self.reservation_version = self.reservation_version.wrapping_add(1);
         self.queue_observation.reserve(
             self.capabilities
                 .native_placement
@@ -1536,7 +1572,7 @@ impl ServerDetails {
     fn apply_milestones(&mut self, now: Instant) {
         self.phase_origins.clear();
         let queue = &mut self.capabilities.native_placement.queue;
-        for (&id, job) in &mut self.jobs_assigned {
+        for (&id, job) in self.jobs_assigned.iter_mut() {
             if let Some(milestone) = job.milestone {
                 milestone.apply(queue, id, now);
             }
@@ -1666,6 +1702,7 @@ impl Scheduler {
             maintenance_drain_file,
             maintenance_frozen: std::sync::atomic::AtomicBool::new(false),
             queue_changed: tokio::sync::Notify::new(),
+            compute_registered: std::sync::atomic::AtomicBool::new(false),
             worker_mesh: std::sync::OnceLock::new(),
             admission: Mutex::new(admission::Queue::new(width)),
             quote_slots: tokio::sync::Semaphore::new((width / 4).max(1)),
@@ -1738,7 +1775,14 @@ impl Scheduler {
             .filter_map(|server| server.last_seen.checked_add(expiry))
             .filter(|&deadline| deadline > now)
             .max();
+        let changed = self
+            .compute_registered
+            .swap(deadline.is_some(), Ordering::AcqRel)
+            != deadline.is_some();
         drop(servers);
+        if changed {
+            self.queue_changed.notify_waiters();
+        }
         Ok((
             dist::SchedulerIncarnation {
                 epoch: self.job_id_base,
@@ -1746,6 +1790,12 @@ impl Scheduler {
             },
             deadline,
         ))
+    }
+
+    fn publish_incarnation(&self) {
+        if let Err(error) = self.incarnation_observation() {
+            warn!("Could not refresh compute registration: {error:#}");
+        }
     }
 
     fn prune_servers(
@@ -1826,6 +1876,9 @@ struct AssignmentGuard {
 impl Drop for AssignmentGuard {
     fn drop(&mut self) {
         if let Ok(mut servers) = self.scheduler.servers.lock()
+            && servers
+                .get(&self.server_id)
+                .is_some_and(|entry| entry.jobs_assigning.contains_key(&self.job_id))
             && let Some(entry) = servers.get_mut(&self.server_id)
             && entry.jobs_assigning.remove(&self.job_id).is_some()
         {
@@ -1882,6 +1935,8 @@ struct CandidateSet {
 }
 
 struct PreparedPlacement {
+    independent: bool,
+    snapshot: ServerRegistry,
     server_id: ServerId,
     nonce: ServerNonce,
     last_error: Option<Instant>,
@@ -1941,6 +1996,7 @@ fn collect_candidates(
     native: &NativeAssignment,
     transfer_plan: &NativeTransferPlan<'_>,
     learned: &BTreeMap<ServerId, placement::ActionCost>,
+    previous: Option<&PreparedPlacement>,
 ) -> CandidateSet {
     let platform = native.spec.platform;
     let mut healthy = Vec::new();
@@ -1963,12 +2019,22 @@ fn collect_candidates(
         else {
             continue;
         };
-        let estimate = native_estimate(
-            forecast,
-            &native.input_closure,
-            Peer::Node(server_id),
-            transfer_plan,
-        );
+        let cached = previous
+            .filter(|previous| {
+                previous.independent
+                    && transfer_plan.independent_candidates()
+                    && servers.same_worker(&previous.snapshot, &server_id)
+            })
+            .and_then(|previous| previous.candidates.predictions.get(&server_id))
+            .filter(|prediction| prediction.cost == forecast.cost);
+        let estimate = cached.copied().unwrap_or_else(|| {
+            native_estimate(
+                forecast,
+                &native.input_closure,
+                Peer::Node(server_id),
+                transfer_plan,
+            )
+        });
         predictions.insert(server_id, estimate);
         let weight = estimate.seconds;
         if details.last_error.is_some() {
@@ -2084,6 +2150,7 @@ impl Scheduler {
         network: &NetworkSnapshot,
         packages: &sccache::build_runtime::PackageCatalog,
         assigned_at: Instant,
+        previous: Option<&PreparedPlacement>,
     ) -> Result<std::result::Result<PreparedPlacement, NoCapacity>> {
         let platform = assignment.spec.platform;
         let inputs = &assignment.input_closure;
@@ -2116,7 +2183,13 @@ impl Scheduler {
         )
         .with_delivery_fractions(costs.delivery_fractions);
         let now = Instant::now();
-        let candidates = collect_candidates(&snapshot, assignment, &transfer_plan, &costs.learned);
+        let candidates = collect_candidates(
+            &snapshot,
+            assignment,
+            &transfer_plan,
+            &costs.learned,
+            previous,
+        );
         let estimated_result_bytes = costs.estimated_result_bytes;
         let mut exploration = self
             .exploration
@@ -2157,6 +2230,8 @@ impl Scheduler {
             candidates,
             estimated_result_bytes,
             exploration,
+            independent: transfer_plan.independent_candidates(),
+            snapshot,
         }))
     }
 
@@ -2167,6 +2242,41 @@ impl Scheduler {
         packages: &Arc<sccache::build_runtime::PackageCatalog>,
         assigned_at: Instant,
     ) -> Result<std::result::Result<Reservation, NoCapacity>> {
+        // A losing optimistic commit keeps its unchanged candidate forecasts.
+        // Bounded repricing releases the admission ticket under sustained contention.
+        let mut previous = None;
+        for _ in 0..3 {
+            let prepared = match self.forecast_job(
+                assignment,
+                network,
+                packages,
+                assigned_at,
+                previous.as_ref(),
+            )? {
+                Ok(prepared) => prepared,
+                Err(reason) => return Ok(Err(reason)),
+            };
+            if let Some(reservation) = self.commit_placement(assignment, packages, &prepared)? {
+                return Ok(Ok(reservation));
+            }
+            previous = Some(prepared);
+        }
+        let servers = self
+            .servers
+            .lock()
+            .map_err(|_| anyhow::anyhow!("servers mutex poisoned"))?;
+        Ok(Err(NoCapacity {
+            servers: servers.len(),
+            saturated_native: !self.is_draining() && assignment.recompute.is_none(),
+        }))
+    }
+
+    fn commit_placement(
+        &self,
+        assignment: &NativeAssignment,
+        packages: &Arc<sccache::build_runtime::PackageCatalog>,
+        prepared: &PreparedPlacement,
+    ) -> Result<Option<Reservation>> {
         let PreparedPlacement {
             server_id,
             nonce,
@@ -2177,10 +2287,11 @@ impl Scheduler {
             candidates,
             estimated_result_bytes,
             exploration,
-        } = match self.forecast_job(assignment, network, packages, assigned_at)? {
-            Ok(forecast) => forecast,
-            Err(reason) => return Ok(Err(reason)),
-        };
+            snapshot,
+            independent: _,
+        } = prepared;
+        let (server_id, class, estimated_result_bytes) =
+            (*server_id, *class, *estimated_result_bytes);
         let platform = assignment.spec.platform;
         #[cfg(feature = "scheduler-dashboard")]
         let description = Some(dashboard::describe_native(assignment));
@@ -2203,32 +2314,32 @@ impl Scheduler {
                 })
             })
         {
-            return Ok(Err(NoCapacity {
-                servers: servers.len(),
-                saturated_native: false,
-            }));
+            return Ok(None);
         }
         // A forecast is advisory. Never let a superseded incarnation,
         // new failure or newly full queue consume an actual reservation.
-        let Some(server_details) = servers.get_mut(&server_id).filter(|details| {
-            details.server_nonce == nonce
-                && details.last_error == last_error
+        let previous = &snapshot[&server_id];
+        if !servers.get(&server_id).is_some_and(|details| {
+            &details.server_nonce == nonce
+                && &details.last_error == last_error
+                && details.reservation_version == previous.reservation_version
                 && details
                     .capabilities
                     .supports_command(platform, assignment.spec.command.address_space)
                 && details.native_headroom() > 0
-        }) else {
-            let mut failure =
-                native_capacity_failure(&servers, platform, assignment.spec.command.address_space)
-                    .unwrap_or(NoCapacity {
-                        servers: servers.len(),
-                        saturated_native: true,
-                    });
-            if assignment.recompute.is_some() {
-                failure.saturated_native = false;
-            }
-            return Ok(Err(failure));
-        };
+        }) {
+            return Ok(None);
+        }
+        let mut history = self
+            .exploration
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !history.proposal_available(exploration, now) {
+            return Ok(None);
+        }
+        let server_details = servers
+            .get_mut(&server_id)
+            .context("worker disappeared during placement commit")?;
         let assigned = placement::AssignedNative {
             #[cfg(feature = "scheduler-dashboard")]
             dashboard: description,
@@ -2243,21 +2354,19 @@ impl Scheduler {
             ),
         };
         server_details.reserve(job_id, assigned);
+        history.commit(exploration.clone());
+        drop(history);
         drop(servers);
-        self.exploration
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .commit(exploration);
         trace_native_assignment(
             job_id,
             server_id,
             Some(class),
-            &candidates,
+            candidates,
             estimated_result_bytes,
-            host_prior,
+            *host_prior,
         );
         info!("Job {job_id} created and will be assigned to server {server_id:?}");
-        Ok(Ok(Reservation {
+        Ok(Some(Reservation {
             #[cfg(feature = "scheduler-dashboard")]
             trace: assignment.trace,
             job_id,
@@ -2788,7 +2897,7 @@ impl SchedulerIncoming for Scheduler {
             assignment.receiver.as_ref(),
         )
         .with_remote_fraction(remote_fraction);
-        let candidates = collect_candidates(&snapshot, assignment, &plan, &costs.learned);
+        let candidates = collect_candidates(&snapshot, assignment, &plan, &costs.learned, None);
         let best = candidates
             .healthy
             .iter()
@@ -2862,13 +2971,20 @@ impl SchedulerIncoming for Scheduler {
         let Some(detail) = jobs.get_mut(&job) else {
             return;
         };
-        let Some(server) = servers.get_mut(&server_id) else {
-            return;
-        };
-        if detail.server_id != server_id || !server.jobs_assigned.contains_key(&job) {
+        if detail.server_id != server_id
+            || !servers
+                .get(&server_id)
+                .is_some_and(|server| server.jobs_assigned.contains_key(&job))
+        {
             return;
         }
         detail.observe_activity(now);
+        if matches!(event, dist::NativeLifecycleEvent::Renewed) {
+            return;
+        }
+        let Some(server) = servers.get_mut(&server_id) else {
+            return;
+        };
         match event {
             dist::NativeLifecycleEvent::Delivered(_) | dist::NativeLifecycleEvent::Renewed => (),
             dist::NativeLifecycleEvent::InputsStaged => {
@@ -3145,6 +3261,7 @@ impl SchedulerIncoming for Scheduler {
                 drop(servers);
                 drop(jobs);
                 self.capacity_changed();
+                self.publish_incarnation();
                 return Ok(result);
             }
             Some(ref mut details) if details.server_nonce != server_nonce => {
@@ -3167,7 +3284,9 @@ impl SchedulerIncoming for Scheduler {
             ServerDetails {
                 last_seen: now,
                 queue_clock: now,
-                phase_origins: HashMap::new(),
+                phase_origins: dist::JobMap::new(),
+                confirmed_inputs: Arc::default(),
+                forecast_graph: Arc::default(),
                 queue_observation: queue_observation::Observation::from_report(
                     &capabilities.native_placement.queue,
                 ),
@@ -3176,8 +3295,9 @@ impl SchedulerIncoming for Scheduler {
                     .get()
                     .map(|mesh| (server_id, Arc::clone(mesh))),
                 last_error: None,
-                jobs_assigned: HashMap::new(),
-                jobs_assigning: HashMap::new(),
+                jobs_assigned: dist::JobMap::new(),
+                jobs_assigning: dist::JobMap::new(),
+                reservation_version: 0,
                 cpu_capacity,
                 server_nonce,
                 worker_name: None,
@@ -3189,6 +3309,7 @@ impl SchedulerIncoming for Scheduler {
         drop(servers);
         drop(jobs);
         self.capacity_changed();
+        self.publish_incarnation();
         Ok(HeartbeatServerResult {
             is_new: true,
             assigned_job_ids: Vec::new(),
@@ -3275,6 +3396,9 @@ impl SchedulerIncoming for Scheduler {
         drop(servers);
         drop(jobs);
         self.capacity_changed();
+        if !self.compute_registered.load(Ordering::Acquire) {
+            self.publish_incarnation();
+        }
         Ok(Some(forgotten))
     }
 
@@ -3288,7 +3412,12 @@ impl SchedulerIncoming for Scheduler {
     }
 
     fn handle_topology_changed(&self) {
+        self.servers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .topology_changed();
         self.capacity_changed();
+        self.publish_incarnation();
         #[cfg(feature = "scheduler-dashboard")]
         self.dashboard_changed();
     }
@@ -3377,7 +3506,7 @@ impl SchedulerIncoming for Scheduler {
                 bail!("Job id {job_id} is not registered on server {server_id:?}")
             }
 
-            let details = servers.get_mut(&server_id).ok_or_else(|| {
+            let details = servers.get(&server_id).ok_or_else(|| {
                 anyhow::anyhow!("Job state updated, but server is not known to scheduler")
             })?;
             if !details.jobs_assigned.contains_key(&job_id) {
@@ -3394,6 +3523,9 @@ impl SchedulerIncoming for Scheduler {
                     entry.get_mut().transition_to(job_state, now);
                 }
                 (_, JobState::Complete) => {
+                    let details = servers
+                        .get_mut(&server_id)
+                        .context("worker disappeared during completion")?;
                     let mut acks = self
                         .completed_acks
                         .lock()
@@ -3633,6 +3765,48 @@ mod scheduler_tests {
         drop(first_grant);
         let (_next, outcome) = tokio::time::timeout(Duration::from_secs(1), pending).await??;
         assert!(matches!(outcome, admission::Outcome::Ready));
+        Ok(())
+    }
+
+    #[test]
+    fn competing_forecasts_reprice_instead_of_overbooking_the_same_worker() -> Result<()> {
+        let scheduler = Scheduler::new();
+        for index in [1, 2] {
+            scheduler.handle_heartbeat_server(
+                ServerId::from_digest([index; 32]),
+                ServerNonce::new(),
+                1.0,
+                &[],
+                Box::new(TestJobAuthorizer),
+                fixture_queue_capabilities(test_platform()),
+            )?;
+        }
+        let assignment = native_test_assignment(test_platform(), BTreeMap::new())?;
+        let network = NetworkSnapshot::default();
+        let packages = Arc::default();
+        let forecast = |previous| {
+            scheduler
+                .forecast_job(&assignment, &network, &packages, Instant::now(), previous)?
+                .map_err(|_| anyhow::anyhow!("no placement capacity"))
+        };
+        let first = forecast(None)?;
+        let competing = forecast(None)?;
+        assert_eq!(first.server_id, competing.server_id);
+        let committed = scheduler
+            .commit_placement(&assignment, &packages, &first)?
+            .context("first reservation")?;
+        assert!(
+            scheduler
+                .commit_placement(&assignment, &packages, &competing)?
+                .is_none()
+        );
+        let fresh = forecast(Some(&competing))?;
+        assert_ne!(fresh.server_id, committed.server_id);
+        assert!(
+            scheduler
+                .commit_placement(&assignment, &packages, &fresh)?
+                .is_some()
+        );
         Ok(())
     }
 
@@ -3924,11 +4098,11 @@ mod scheduler_tests {
         let mut slow = fast.clone();
         slow.timing.transfer.download_bytes_per_second = 1_000_000;
         let inputs = BTreeMap::from([(a, 100_000_000), (b, 1_000_000)]);
-        let empty = HashMap::new();
+        let empty = dist::JobMap::new();
         let network = NetworkSnapshot::default();
         let plan = NativeTransferPlan::new(&network, &ServerRegistry::default(), None, None, None);
         let peer = Peer::Node(ServerId::from_digest([1; 32]));
-        let eta = |capacity, assigned: &HashMap<_, _>, placement: &dist::NativePlacement| {
+        let eta = |capacity, assigned: &dist::JobMap<_>, placement: &dist::NativePlacement| {
             native_estimate(
                 placement::WorkerForecast {
                     observed: None,
@@ -3949,7 +4123,7 @@ mod scheduler_tests {
         filter.insert(a);
         slow.residency = Some(filter);
         assert!(eta(4.0, &empty, &slow) < eta(4.0, &empty, &fast));
-        let queued = HashMap::from([
+        let queued = dist::JobMap::from([
             (
                 JobId(1),
                 placement::AssignedNative {
@@ -4863,7 +5037,11 @@ mod scheduler_tests {
         );
         let delta = dist::NativeQueueDelta {
             header: queue.header(),
-            changed: queue.jobs,
+            changed: queue
+                .jobs
+                .iter()
+                .map(|(&id, &progress)| (id, progress))
+                .collect(),
             removed: std::collections::BTreeSet::new(),
         };
         assert!(
@@ -6131,7 +6309,15 @@ mod scheduler_tests {
             .get_mut(&owner)
             .unwrap()
             .last_seen = expired;
+        let before = scheduler.servers.lock().unwrap().clone();
         scheduler.observe_native_lifecycle(owner, ids[0], dist::NativeLifecycleEvent::Renewed);
+        assert!(
+            scheduler
+                .servers
+                .lock()
+                .unwrap()
+                .same_worker(&before, &owner)
+        );
         scheduler.observe_native_lifecycle(other, ids[1], dist::NativeLifecycleEvent::Renewed);
         let status = scheduler.handle_status()?;
         assert_eq!(status.in_progress, 1);
