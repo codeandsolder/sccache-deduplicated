@@ -106,18 +106,7 @@ impl Groups {
             let tree = if group.manifest.entries.is_empty() {
                 None
             } else {
-                let manifest = RetainedTreeMetadata::new(group.manifest)?;
-                let id = manifest.id();
-                if let Some(previous) = groups.trees.get(&id) {
-                    ensure!(
-                        previous.manifest.manifest() == manifest.manifest(),
-                        "library group identity collision"
-                    );
-                } else {
-                    let encoded = super::super::probe_artifact::encode(&manifest)?;
-                    groups.trees.insert(id, GroupTree { manifest, encoded });
-                }
-                Some(id)
+                Some(groups.insert_tree(group.manifest)?)
             };
             groups.selections.insert(
                 root,
@@ -129,6 +118,22 @@ impl Groups {
             );
         }
         Ok(groups)
+    }
+
+    #[cfg(any(feature = "dist-server", test))]
+    pub(super) fn insert_tree(&mut self, tree: TreeManifest) -> Result<TreeId> {
+        let manifest = RetainedTreeMetadata::new(tree)?;
+        let id = manifest.id();
+        if let Some(previous) = self.trees.get(&id) {
+            ensure!(
+                previous.manifest.manifest() == manifest.manifest(),
+                "installation component identity collision"
+            );
+        } else {
+            let encoded = super::super::probe_artifact::encode(&manifest)?;
+            self.trees.insert(id, GroupTree { manifest, encoded });
+        }
+        Ok(id)
     }
 
     pub fn get(&self, id: &TreeId) -> Result<&GroupTree> {

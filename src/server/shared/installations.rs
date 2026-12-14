@@ -18,7 +18,9 @@ use std::{
 
 #[cfg(feature = "dist-server")]
 mod images;
+mod layout;
 mod libraries;
+pub use layout::PreparedImageLayout;
 use libraries::Groups;
 pub use libraries::LibraryGroup;
 
@@ -41,6 +43,7 @@ pub struct Index {
     pub targets: BTreeSet<String>,
     compilers: BTreeMap<TreePath, IndexedCompiler>,
     pub libraries: BTreeMap<TreePath, LibraryGroup>,
+    layout: Option<layout::ImageLayout>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -82,6 +85,7 @@ impl Index {
         targets: BTreeSet<String>,
         compilers: BTreeMap<TreePath, crate::build_runtime::CompilerDriver>,
         libraries: BTreeMap<TreePath, LibraryGroup>,
+        layout: Option<layout::ImageLayout>,
     ) -> Result<Self> {
         let compilers = compilers
             .into_iter()
@@ -110,6 +114,7 @@ impl Index {
             targets,
             compilers,
             libraries,
+            layout,
         })
     }
 }
@@ -353,12 +358,21 @@ impl Installations {
     ) -> Result<Arc<Mounted>> {
         let tree = source.lease().manifest();
         let mut groups = Groups::new(tree)?;
+        #[cfg(feature = "dist-server")]
+        let layout = if matches!(&source, InstallationSource::Image { .. }) {
+            Some(layout::ImageLayout::publish(tree, &mut groups)?)
+        } else {
+            None
+        };
+        #[cfg(not(feature = "dist-server"))]
+        let layout = None;
         let index = Index::new(
             source.lease().id(),
             tree,
             targets,
             compilers,
             std::mem::take(&mut groups.selections),
+            layout,
         )?;
         let encoded = super::probe_artifact::encode(&index)?;
         let root = RetainedTreeMetadata::from_lease(source.lease());
@@ -561,6 +575,16 @@ impl ManagedEnvironment {
         let tree = prepare_generation(&self.proof)?;
         // A concurrent consumer can only publish the same generation.
         Ok(self.tree.get_or_init(|| tree).clone())
+    }
+
+    /// Reuse the broker's independently indexed image filesystem components.
+    pub fn layout(&self) -> Result<Option<PreparedImageLayout>> {
+        self.proof
+            .index
+            .layout
+            .as_ref()
+            .map(|layout| layout.prepare(&self.proof))
+            .transpose()
     }
 
     /// The invocation name, not the symlink's target basename, selects

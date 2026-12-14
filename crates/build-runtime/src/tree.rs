@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::{BlobRef, ContentId, identity::typed_digest};
@@ -231,6 +231,97 @@ pub struct TreeManifest {
     pub entries: BTreeMap<TreePath, TreeEntry>,
 }
 
+/// Independent immutable directory components and the remaining root.
+///
+/// Component roots remain directories in the residual namespace. No hardlink
+/// equivalence crosses a component boundary; symlink targets retain their
+/// literal spelling and may traverse the complete execution namespace.
+pub struct TreePartition {
+    pub residual: TreeManifest,
+    pub components: BTreeMap<TreePath, TreeManifest>,
+}
+
+impl TreePartition {
+    /// Select maximal eligible directories, without splitting any hardlink
+    /// class. Small or cross-linked directories stay in the residual root.
+    ///
+    /// # Errors
+    /// Invalid input topology or inconsistent component placement.
+    pub fn new(
+        tree: &TreeManifest,
+        eligible: impl Fn(&TreePath) -> bool,
+        minimum_entries: usize,
+    ) -> Result<Self> {
+        use std::collections::BTreeSet;
+        let mut blocked = BTreeSet::new();
+        let mut sizes = BTreeMap::<&[u8], usize>::new();
+        for (path, entry) in &tree.entries {
+            for ancestor in path.ancestors() {
+                *sizes.entry(ancestor).or_default() += 1;
+            }
+            if let TreeEntry::Hardlink(target) = entry {
+                for (member, other) in [(path, target), (target, path)] {
+                    for ancestor in member.ancestors() {
+                        if !other
+                            .as_bytes()
+                            .strip_prefix(ancestor)
+                            .is_some_and(|tail| tail.starts_with(b"/"))
+                        {
+                            blocked.insert(ancestor);
+                        }
+                    }
+                }
+            }
+        }
+        let mut residual = TreeManifest {
+            root: tree.root,
+            entries: BTreeMap::new(),
+        };
+        let mut components = BTreeMap::<TreePath, TreeManifest>::new();
+        for (path, entry) in &tree.entries {
+            if let Some(ancestor) = path
+                .ancestors()
+                .find(|ancestor| components.contains_key(*ancestor))
+            {
+                let component = components
+                    .get_mut(ancestor)
+                    .context("missing selected component")?;
+                let relative = TreePath::new(path.as_bytes()[ancestor.len() + 1..].to_vec())?;
+                let entry = if let TreeEntry::Hardlink(target) = entry {
+                    let relative = target
+                        .as_bytes()
+                        .strip_prefix(ancestor)
+                        .and_then(|tail| tail.strip_prefix(b"/"))
+                        .context("hardlink crosses selected component boundary")?;
+                    TreeEntry::Hardlink(TreePath::new(relative.to_vec())?)
+                } else {
+                    entry.clone()
+                };
+                component.entries.insert(relative, entry);
+                continue;
+            }
+            residual.entries.insert(path.clone(), entry.clone());
+            if let TreeEntry::Directory(metadata) = entry
+                && eligible(path)
+                && !blocked.contains(path.as_bytes())
+                && sizes.get(path.as_bytes()).copied().unwrap_or_default() >= minimum_entries
+            {
+                components.insert(
+                    path.clone(),
+                    TreeManifest {
+                        root: *metadata,
+                        entries: BTreeMap::new(),
+                    },
+                );
+            }
+        }
+        Ok(Self {
+            residual,
+            components,
+        })
+    }
+}
+
 impl TreeManifest {
     /// Canonical metadata for a generated compiler artifact tree. The actual
     /// captured topology and all content references remain unchanged. Apply
@@ -250,11 +341,17 @@ impl TreeManifest {
         }
     }
 
+    /// Whether this directory has any entries strictly below it.
+    #[must_use = "detects dynamic inputs under an immutable component"]
+    pub fn contains_descendant(&self, path: &TreePath) -> bool {
+        path.descendants(&self.entries).next().is_some()
+    }
+
     /// Test whether a path or anything beneath it is present without
     /// traversing unrelated entries of the immutable namespace.
     #[must_use = "detects overlap with an admitted input"]
     pub fn contains_path_or_descendant(&self, path: &TreePath) -> bool {
-        self.entries.contains_key(path) || path.descendants(&self.entries).next().is_some()
+        self.entries.contains_key(path) || self.contains_descendant(path)
     }
 
     /// Iterate immediate children by seeking past entire descendant ranges.
@@ -464,6 +561,85 @@ mod tests {
                 nanoseconds: 0,
             },
         }
+    }
+
+    #[test]
+    fn partition_preserves_hardlink_classes_and_exact_reconstruction() -> Result<()> {
+        let metadata = TreeMetadata::COMPILER_DIRECTORY;
+        let path = |bytes: &[u8]| TreePath::new(bytes.to_vec());
+        let file = TreeEntry::File {
+            blob: BlobRef {
+                id: ContentId::of(b"compiler"),
+                size: 8,
+            },
+            metadata: TreeMetadata::compiler_file(0o755),
+        };
+        let tree = TreeManifest {
+            root: metadata,
+            entries: BTreeMap::from([
+                (path(b"etc")?, TreeEntry::Directory(metadata)),
+                (
+                    path(b"etc/cross")?,
+                    TreeEntry::Hardlink(path(b"usr/lib/cross")?),
+                ),
+                (path(b"usr")?, TreeEntry::Directory(metadata)),
+                (path(b"usr/bin")?, TreeEntry::Directory(metadata)),
+                (path(b"usr/bin/tool")?, file.clone()),
+                (
+                    path(b"usr/bin/tool-alias")?,
+                    TreeEntry::Hardlink(path(b"usr/bin/tool")?),
+                ),
+                (path(b"usr/bin-other")?, file.clone()),
+                (path(b"usr/lib")?, TreeEntry::Directory(metadata)),
+                (path(b"usr/lib/cross")?, file.clone()),
+                (
+                    path(b"usr/lib/independent")?,
+                    TreeEntry::Directory(metadata),
+                ),
+                (path(b"usr/lib/independent/file")?, file),
+                (
+                    path(b"usr/lib/independent/link")?,
+                    TreeEntry::Symlink {
+                        target: b"../../bin/tool".to_vec(),
+                        modified: metadata.modified,
+                    },
+                ),
+                (path(b"usr/local")?, TreeEntry::Directory(metadata)),
+                (
+                    path(b"usr/local/wrapper")?,
+                    TreeEntry::Symlink {
+                        target: b"/usr/bin/tool".to_vec(),
+                        modified: metadata.modified,
+                    },
+                ),
+            ]),
+        };
+        let partition = TreePartition::new(
+            &tree,
+            |path| {
+                path.as_bytes().starts_with(b"usr/") && !path.as_bytes().starts_with(b"usr/local")
+            },
+            1,
+        )?;
+        assert_eq!(
+            partition.components.keys().cloned().collect::<Vec<_>>(),
+            [path(b"usr/bin")?, path(b"usr/lib/independent")?]
+        );
+        let residual = partition.residual.id()?;
+        let mut recipe = crate::TreeRecipe::union(metadata, [residual]);
+        let mut packages = BTreeMap::from([(residual, &partition.residual)]);
+        for (mount, component) in &partition.components {
+            let id = component.id()?;
+            packages.insert(id, component);
+            recipe.layers.push(crate::TreeLayer {
+                tree: id,
+                kind: crate::TreeLayerKind::Immutable,
+                source: None,
+                destination: Some(mount.clone()),
+            });
+        }
+        assert_eq!(recipe.compose(&packages)?, tree);
+        Ok(())
     }
 
     #[test]

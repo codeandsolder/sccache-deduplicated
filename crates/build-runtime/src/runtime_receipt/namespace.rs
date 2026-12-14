@@ -454,7 +454,11 @@ impl<'a> ManifestNamespace<'a> {
             )
     }
 
-    pub(super) fn object_at(&self, path: &BuildPath) -> Result<Option<ManifestObject<'_>>> {
+    /// Look up a canonical, already traversed path in the admitted namespace.
+    ///
+    /// # Errors
+    /// Invalid hardlink topology.
+    pub fn object_at(&self, path: &BuildPath) -> Result<Option<ManifestObject<'_>>> {
         Ok(self.object_identity_at(path)?.map(|(object, _)| object))
     }
 
