@@ -58,12 +58,12 @@ fn signedness_and_integer_width_determine_constant_expressions() {
 #[test]
 fn macro_expansion_and_typedefs_support_abi_constraints() {
     let profile = Profile::lp64();
-    let source = r#"
+    let source = r"
 typedef long off_t;
 #define LARGE_OFF_T (((off_t)1 << 62) - 1 + ((off_t)1 << 62))
 static int large[(LARGE_OFF_T % 2147483629 == 721 &&
                   LARGE_OFF_T % 2147483647 == 1) ? 1 : -1];
-"#;
+";
     let result = c(source, &profile);
     assert!(!result.rejected);
     assert!(
@@ -287,12 +287,11 @@ fn macro_state_after_unresolved_branches_does_not_inherit_stale_definitions() {
     );
 }
 
-#[test]
-fn gcc_options_distinguish_language_diagnostics_unknown_options_and_negation() {
+fn detailed_gcc_option_catalog() -> compiler_probe_parser::options::OptionCatalog {
     use compiler_probe_parser::options::{
-        ArgumentRules, ClassificationRules, OptionCatalog, OptionSpec, OptionStatus, ValueRules,
+        ArgumentRules, ClassificationRules, OptionCatalog, OptionSpec, ValueRules,
     };
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeSet;
     let detailed = OptionSpec {
         classification: ClassificationRules {
             detailed: true,
@@ -300,7 +299,7 @@ fn gcc_options_distinguish_language_diagnostics_unknown_options_and_negation() {
         },
         ..OptionSpec::default()
     };
-    let catalog = OptionCatalog {
+    OptionCatalog {
         complete: true,
         options: BTreeMap::from([
             (
@@ -363,7 +362,13 @@ fn gcc_options_distinguish_language_diagnostics_unknown_options_and_negation() {
             ),
         ]),
         ..OptionCatalog::default()
-    };
+    }
+}
+
+#[test]
+fn gcc_options_distinguish_language_diagnostics_unknown_options_and_negation() {
+    use compiler_probe_parser::options::OptionStatus;
+    let catalog = detailed_gcc_option_catalog();
     let argv = [
         "-Wextra-semi",
         "-Wembedded-directive",
@@ -573,18 +578,17 @@ fn header_index_resolves_active_macros_declarations_and_nested_members() {
         "{:?}",
         result.header_report
     );
-    assert_eq!(
-        run(
+    assert!(
+        !run(
             "#include <api.h>\nvoid check(void){outer_t x; (void) x.member.missing;}",
             &profile
         )
         .decision
         .unwrap()
-        .answer,
-        false
+        .answer
     );
     profile.macros.insert("FEATURE".into(), "0".into());
-    assert_eq!(run(source, &profile).decision.unwrap().answer, false);
+    assert!(!run(source, &profile).decision.unwrap().answer);
     profile.macros.remove("FEATURE");
     profile.header_index.as_mut().unwrap().complete_predefines = false;
     assert!(run(source, &profile).decision.is_none());
@@ -626,7 +630,7 @@ fn headers_handle_splicing_comments_and_gnu_variadic_macros() {
         &[],
         Some(&catalog),
     );
-    assert_eq!(bad.decision.unwrap().answer, false);
+    assert!(!bad.decision.unwrap().answer);
 }
 
 #[test]
@@ -634,48 +638,43 @@ fn generic_selection_uses_function_prototype_structure() {
     use compiler_probe_parser::options::OptionCatalog;
     use compiler_probe_parser::{analyze_invocation, header_index::HeaderConfig};
     let mut profile = Profile::lp64();
-    let root =
-        std::env::temp_dir().join(format!("compiler-probe-signatures-{}", std::process::id()));
-    std::fs::create_dir_all(&root).unwrap();
-    let result = (|| {
-        std::fs::write(root.join("api.h"), "typedef unsigned long size_t;\ntypedef int (*compare_t)(const void *, const void *, void *);\nextern void sort(void *, size_t, size_t, compare_t, void *);\n").unwrap();
-        profile.include_dirs.push(root.clone());
-        profile.header_index = Some(HeaderConfig {
-            complete_predefines: true,
-            ..HeaderConfig::default()
-        });
-        let catalog = OptionCatalog::default();
-        for (parameters, expected) in [
-            (
-                "void *, size_t, size_t, int (*)(const void *, const void *, void *), void *",
-                true,
-            ),
-            (
-                "void *, size_t, size_t, void *, int (*)(void *, const void *, const void *)",
-                false,
-            ),
-        ] {
-            let source = format!(
-                "#include <api.h>\n_Static_assert(_Generic((sort), void (*)({parameters}): 1, default: 0), \"prototype\");"
-            );
-            let result = analyze_invocation(
-                &source,
-                Language::C,
-                Mode::Compile,
-                &profile,
-                &[],
-                Some(&catalog),
-            );
-            assert_eq!(
-                result.decision.as_ref().map(|d| d.answer),
-                Some(expected),
-                "{:?}",
-                result.header_report
-            );
-        }
-    })();
-    std::fs::remove_dir_all(root).unwrap();
-    result
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().to_owned();
+    std::fs::write(root.join("api.h"), "typedef unsigned long size_t;\ntypedef int (*compare_t)(const void *, const void *, void *);\nextern void sort(void *, size_t, size_t, compare_t, void *);\n").unwrap();
+    profile.include_dirs.push(root.clone());
+    profile.header_index = Some(HeaderConfig {
+        complete_predefines: true,
+        ..HeaderConfig::default()
+    });
+    let catalog = OptionCatalog::default();
+    for (parameters, expected) in [
+        (
+            "void *, size_t, size_t, int (*)(const void *, const void *, void *), void *",
+            true,
+        ),
+        (
+            "void *, size_t, size_t, void *, int (*)(void *, const void *, const void *)",
+            false,
+        ),
+    ] {
+        let source = format!(
+            "#include <api.h>\n_Static_assert(_Generic((sort), void (*)({parameters}): 1, default: 0), \"prototype\");"
+        );
+        let result = analyze_invocation(
+            &source,
+            Language::C,
+            Mode::Compile,
+            &profile,
+            &[],
+            Some(&catalog),
+        );
+        assert_eq!(
+            result.decision.as_ref().map(|d| d.answer),
+            Some(expected),
+            "{:?}",
+            result.header_report
+        );
+    }
 }
 
 #[test]
@@ -804,32 +803,12 @@ fn synthesized_elf_preserves_data_and_external_link_requirements() {
     }
 }
 
-#[test]
-fn bound_admission_checks_driver_options_and_namespace_witness() {
+fn admission_fixture_profile(driver: [u8; 32]) -> compiler_probe_parser::admission::DriverProfile {
     use compiler_probe_parser::{
-        admission::{BoundProfile, Context, Decline, DriverProfile, Request},
+        admission::{Context, DriverProfile},
         artifact::{ObjectConfig, Target},
-        namespace::{Lookup, Namespace, Observation},
         options::{ArgumentRules, ClassificationRules, OptionCatalog, OptionSpec},
     };
-    use std::{
-        collections::BTreeMap,
-        path::{Path, PathBuf},
-        sync::Arc,
-    };
-    struct Files(BTreeMap<PathBuf, (PathBuf, Arc<str>)>);
-    impl Namespace for Files {
-        fn lookup(&self, path: &Path) -> Lookup {
-            self.0
-                .get(path)
-                .map_or(Lookup::Missing, |(canonical, contents)| Lookup::File {
-                    canonical: canonical.clone(),
-                    contents: contents.clone(),
-                })
-        }
-    }
-    let driver = [17; 32];
-    let generation = [42; 32];
     let mut profile = Profile::lp64();
     profile.macros_complete = true;
     profile.include_dirs_complete = true;
@@ -872,7 +851,7 @@ fn bound_admission_checks_driver_options_and_namespace_witness() {
             },
         );
     }
-    let release = DriverProfile {
+    DriverProfile {
         schema: 3,
         driver,
         catalog,
@@ -892,15 +871,24 @@ fn bound_admission_checks_driver_options_and_namespace_witness() {
             },
             functions: FunctionPolicy::All,
         }],
-    };
-    let bytes = serde_json::to_vec(&release).unwrap();
-    let hash = *blake3::hash(&bytes).as_bytes();
-    assert!(matches!(
-        BoundProfile::decode(&bytes, [0; 32], driver, generation),
-        Err(Decline::Identity)
-    ));
-    let bound = BoundProfile::decode(&bytes, hash, driver, generation).unwrap();
-    let mut files = Files(BTreeMap::from([
+    }
+}
+
+struct AdmissionFiles(BTreeMap<std::path::PathBuf, (std::path::PathBuf, std::sync::Arc<str>)>);
+impl compiler_probe_parser::namespace::Namespace for AdmissionFiles {
+    fn lookup(&self, path: &std::path::Path) -> compiler_probe_parser::namespace::Lookup {
+        use compiler_probe_parser::namespace::Lookup;
+        self.0
+            .get(path)
+            .map_or(Lookup::Missing, |(canonical, contents)| Lookup::File {
+                canonical: canonical.clone(),
+                contents: contents.clone(),
+            })
+    }
+}
+fn admission_fixture_files() -> AdmissionFiles {
+    use std::{path::PathBuf, sync::Arc};
+    AdmissionFiles(BTreeMap::from([
         (
             PathBuf::from("/virtual/first/api.h"),
             (
@@ -922,7 +910,68 @@ fn bound_admission_checks_driver_options_and_namespace_witness() {
                 Arc::from("#define LOCAL 3\n"),
             ),
         ),
-    ]));
+    ]))
+}
+fn verify_admission_declines(
+    bound: &compiler_probe_parser::admission::BoundProfile,
+    request: compiler_probe_parser::admission::Request<'_>,
+    files: &AdmissionFiles,
+) {
+    use compiler_probe_parser::admission::Request;
+    let mut wrong = request.options.to_vec();
+    wrong.push("-fsanitize=address".into());
+    assert!(
+        bound
+            .admit(
+                Request {
+                    options: &wrong,
+                    ..request
+                },
+                files
+            )
+            .is_err()
+    );
+    assert!(
+        bound
+            .admit(
+                Request {
+                    source: "int main(void){return __LINE__;}",
+                    ..request
+                },
+                files
+            )
+            .is_err()
+    );
+    assert!(
+        bound
+            .admit(
+                Request {
+                    source: "int main(void){return FEATURE;}\n#define FEATURE 10\n",
+                    ..request
+                },
+                files
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn bound_admission_checks_driver_options_and_namespace_witness() {
+    use compiler_probe_parser::{
+        admission::{BoundProfile, Decline, Request},
+        namespace::Observation,
+    };
+    use std::{path::Path, sync::Arc};
+    let driver = [17; 32];
+    let generation = [42; 32];
+    let bytes = serde_json::to_vec(&admission_fixture_profile(driver)).unwrap();
+    let hash = *blake3::hash(&bytes).as_bytes();
+    assert!(matches!(
+        BoundProfile::decode(&bytes, [0; 32], driver, generation),
+        Err(Decline::Identity)
+    ));
+    let bound = BoundProfile::decode(&bytes, hash, driver, generation).unwrap();
+    let mut files = admission_fixture_files();
     let source = "#include \"local.h\"\n#if __has_include(<absent.h>)\n#error unexpected\n#endif\n#include <api.h>\nint main(void){return FEATURE+LOCAL+FROM_HEADER;}";
     let args: Vec<String> = [
         "-O2",
@@ -976,41 +1025,7 @@ fn bound_admission_checks_driver_options_and_namespace_witness() {
         ),
         Err(Decline::Identity)
     ));
-    let mut wrong = args.clone();
-    wrong.push("-fsanitize=address".into());
-    assert!(
-        bound
-            .admit(
-                Request {
-                    options: &wrong,
-                    ..request
-                },
-                &files
-            )
-            .is_err()
-    );
-    assert!(
-        bound
-            .admit(
-                Request {
-                    source: "int main(void){return __LINE__;}",
-                    ..request
-                },
-                &files
-            )
-            .is_err()
-    );
-    assert!(
-        bound
-            .admit(
-                Request {
-                    source: "int main(void){return FEATURE;}\n#define FEATURE 10\n",
-                    ..request
-                },
-                &files
-            )
-            .is_err()
-    );
+    verify_admission_declines(&bound, request, &files);
 }
 
 #[test]
@@ -1040,18 +1055,7 @@ fn macro_expansion_budget_prevents_exponential_work() {
     );
 }
 
-#[test]
-fn release_profile_derives_abi_search_and_effective_options_from_observations() {
-    use compiler_probe_parser::{
-        admission::{BoundProfile, Request},
-        namespace::{Lookup, Namespace},
-        options::OptionCatalog,
-        profile_evidence::{ContextEvidence, Evidence, produce},
-    };
-    use std::{
-        collections::BTreeMap,
-        path::{Path, PathBuf},
-    };
+fn release_observations() -> (&'static str, &'static str, String) {
     let capture = "\
 #define __GNUC__ 14
 #define __linux__ 1
@@ -1096,10 +1100,21 @@ fn release_profile_derives_abi_search_and_effective_options_from_observations() 
         "-finstrument-functions",
         "-fstack-clash-protection",
     ]
-    .iter()
-    .map(|name| format!("{name} [disabled]\n"))
-    .collect::<String>();
-    let evidence = |predefines: &str, search: &str, state: &str| Evidence {
+    .join(" [disabled]\n")
+        + " [disabled]\n";
+    (capture, search, state)
+}
+
+fn release_evidence(
+    predefines: &str,
+    search: &str,
+    state: &str,
+) -> compiler_probe_parser::profile_evidence::Evidence {
+    use compiler_probe_parser::{
+        options::OptionCatalog,
+        profile_evidence::{ContextEvidence, Evidence},
+    };
+    Evidence {
         catalog: OptionCatalog {
             complete: true,
             ..Default::default()
@@ -1114,85 +1129,38 @@ fn release_profile_derives_abi_search_and_effective_options_from_observations() 
             builtins: BTreeMap::new(),
             attributes: BTreeMap::new(),
         }],
-    };
-    let driver = [8; 32];
-    let release = produce(driver, evidence(capture, search, &state)).unwrap();
-    let context = &release.contexts[0];
-    assert_eq!(
-        context.object.target,
-        compiler_probe_parser::artifact::Target::Aarch64
-    );
-    assert!(context.object.no_plt && !context.object.common);
-    assert_eq!(context.profile.types["char"].signed, Some(false));
-    assert!(!context.profile.types.contains_key("size_t"));
-    assert_eq!(context.profile.quote_dirs, vec![PathBuf::from("/quote")]);
-    assert!(
-        produce(
-            driver,
-            evidence(capture, &search.replace("End of search list.", ""), &state)
-        )
-        .is_err()
-    );
-    assert!(
-        produce(
-            driver,
-            evidence(
-                &capture.replace("__SIZEOF_POINTER__ 8", "__SIZEOF_POINTER__ 4"),
-                search,
-                &state
-            )
-        )
-        .is_err()
-    );
-    let default_unwind = produce(
-        driver,
-        evidence(
-            capture,
-            search,
-            &state.replace(
-                "-fasynchronous-unwind-tables [disabled]",
-                "-fasynchronous-unwind-tables [enabled]",
-            ),
-        ),
-    )
-    .unwrap();
-    assert_eq!(default_unwind.contexts[0].functions, FunctionPolicy::All);
-    assert!(default_unwind.contexts[0].object.unwind);
-    let protected = produce(
-        driver,
-        evidence(
-            capture,
-            search,
-            &state.replace(
-                "-fstack-protector [disabled]",
-                "-fstack-protector [enabled]",
-            ),
-        ),
-    )
-    .unwrap();
-    assert_eq!(
-        protected.contexts[0].functions,
-        FunctionPolicy::ScalarFrames
-    );
-    struct Files;
-    impl Namespace for Files {
-        fn lookup(&self, path: &Path) -> Lookup {
-            if path == Path::new("/second/stdc-predef.h") {
-                Lookup::File {
-                    canonical: path.into(),
-                    contents: "#define RELEASE_FEATURE 9\n".into(),
-                }
-            } else if path == Path::new("/first/version-1.h") {
-                Lookup::File {
-                    canonical: path.into(),
-                    contents: "".into(),
-                }
-            } else {
-                Lookup::Missing
+    }
+}
+
+use compiler_probe_parser::namespace::{Lookup, Namespace};
+use std::path::Path;
+struct ReleaseFiles;
+impl Namespace for ReleaseFiles {
+    fn lookup(&self, path: &Path) -> Lookup {
+        if path == Path::new("/second/stdc-predef.h") {
+            Lookup::File {
+                canonical: path.into(),
+                contents: "#define RELEASE_FEATURE 9\n".into(),
             }
+        } else if path == Path::new("/first/version-1.h") {
+            Lookup::File {
+                canonical: path.into(),
+                contents: "".into(),
+            }
+        } else {
+            Lookup::Missing
         }
     }
-    let unwind_bytes = serde_json::to_vec(&default_unwind).unwrap();
+}
+
+fn verify_release_artifact_modes(
+    driver: [u8; 32],
+    default_unwind: &compiler_probe_parser::admission::DriverProfile,
+    protected: &compiler_probe_parser::admission::DriverProfile,
+) {
+    use compiler_probe_parser::admission::{BoundProfile, Request};
+    use object::Object as _;
+    let unwind_bytes = serde_json::to_vec(default_unwind).unwrap();
     let unwind = BoundProfile::decode(
         &unwind_bytes,
         *blake3::hash(&unwind_bytes).as_bytes(),
@@ -1210,17 +1178,16 @@ fn release_profile_derives_abi_search_and_effective_options_from_observations() 
                 source_path: Path::new("/src/test.c"),
                 options: &[],
             },
-            &Files,
+            &ReleaseFiles,
         )
         .unwrap();
-    use object::Object as _;
     assert!(
         object::File::parse(generated.artifact.bytes.as_slice())
             .unwrap()
             .section_by_name(".eh_frame")
             .is_some()
     );
-    let protected_bytes = serde_json::to_vec(&protected).unwrap();
+    let protected_bytes = serde_json::to_vec(protected).unwrap();
     let data_only = BoundProfile::decode(
         &protected_bytes,
         *blake3::hash(&protected_bytes).as_bytes(),
@@ -1236,20 +1203,94 @@ fn release_profile_derives_abi_search_and_effective_options_from_observations() 
         source_path: Path::new("/src/test.c"),
         options: &[],
     };
-    assert!(data_only.admit(request("int value;"), &Files).is_ok());
     assert!(
         data_only
-            .admit(request("int f(void) {return 1;}"), &Files)
+            .admit(request("int value;"), &ReleaseFiles)
+            .is_ok()
+    );
+    assert!(
+        data_only
+            .admit(request("int f(void) {return 1;}"), &ReleaseFiles)
             .is_ok()
     );
     assert!(
         data_only
             .admit(
                 request("int f(void) {char buffer[16]; buffer[0]=1; return 0;}"),
-                &Files
+                &ReleaseFiles
             )
             .is_err()
     );
+}
+
+#[test]
+fn release_profile_derives_abi_search_and_effective_options_from_observations() {
+    use compiler_probe_parser::{
+        admission::{BoundProfile, Request},
+        profile_evidence::produce,
+    };
+    use std::path::PathBuf;
+    let (capture, search, state) = release_observations();
+    let driver = [8; 32];
+    let release = produce(driver, release_evidence(capture, search, &state)).unwrap();
+    let context = &release.contexts[0];
+    assert_eq!(
+        context.object.target,
+        compiler_probe_parser::artifact::Target::Aarch64
+    );
+    assert!(context.object.no_plt && !context.object.common);
+    assert_eq!(context.profile.types["char"].signed, Some(false));
+    assert!(!context.profile.types.contains_key("size_t"));
+    assert_eq!(context.profile.quote_dirs, vec![PathBuf::from("/quote")]);
+    assert!(
+        produce(
+            driver,
+            release_evidence(capture, &search.replace("End of search list.", ""), &state)
+        )
+        .is_err()
+    );
+    assert!(
+        produce(
+            driver,
+            release_evidence(
+                &capture.replace("__SIZEOF_POINTER__ 8", "__SIZEOF_POINTER__ 4"),
+                search,
+                &state
+            )
+        )
+        .is_err()
+    );
+    let default_unwind = produce(
+        driver,
+        release_evidence(
+            capture,
+            search,
+            &state.replace(
+                "-fasynchronous-unwind-tables [disabled]",
+                "-fasynchronous-unwind-tables [enabled]",
+            ),
+        ),
+    )
+    .unwrap();
+    assert_eq!(default_unwind.contexts[0].functions, FunctionPolicy::All);
+    assert!(default_unwind.contexts[0].object.unwind);
+    let protected = produce(
+        driver,
+        release_evidence(
+            capture,
+            search,
+            &state.replace(
+                "-fstack-protector [disabled]",
+                "-fstack-protector [enabled]",
+            ),
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        protected.contexts[0].functions,
+        FunctionPolicy::ScalarFrames
+    );
+    verify_release_artifact_modes(driver, &default_unwind, &protected);
     let bytes = serde_json::to_vec(&release).unwrap();
     let bound =
         BoundProfile::decode(&bytes, *blake3::hash(&bytes).as_bytes(), driver, [5; 32]).unwrap();
@@ -1261,7 +1302,7 @@ fn release_profile_derives_abi_search_and_effective_options_from_observations() 
         source_path: Path::new("/tmp/probe.c"),
         options: &[],
     };
-    let artifact = bound.admit(req, &Files).unwrap();
+    let artifact = bound.admit(req, &ReleaseFiles).unwrap();
     assert_eq!(artifact.receipt.inputs.lookups.len(), 3);
     assert!(
         bound
@@ -1270,7 +1311,7 @@ fn release_profile_derives_abi_search_and_effective_options_from_observations() 
                     source: "size_t x;",
                     ..req
                 },
-                &Files
+                &ReleaseFiles
             )
             .is_err()
     );
@@ -1398,9 +1439,11 @@ fn unwind_tables_describe_generated_frames_across_branch_returns() {
         assert_eq!(relocations.len(), 2);
         for (offset, relocation) in relocations {
             let at = usize::try_from(offset).unwrap();
-            let delta =
-                i32::try_from(text_base as i64 + relocation.addend() - (eh_base + offset) as i64)
-                    .unwrap();
+            let delta = i32::try_from(
+                i64::try_from(text_base).unwrap() + relocation.addend()
+                    - i64::try_from(eh_base + offset).unwrap(),
+            )
+            .unwrap();
             bytes[at..at + 4].copy_from_slice(&delta.to_le_bytes());
         }
         let mut eh = EhFrame::new(&bytes, LittleEndian);
@@ -1480,6 +1523,15 @@ fn generated_shared_object_unwinds_into_its_actual_caller() {
         os::unix::ffi::OsStrExt,
         process::Command,
     };
+    struct Handle(*mut c_void);
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            // SAFETY: this is the unique successful dlopen handle.
+            unsafe {
+                libc::dlclose(self.0);
+            }
+        }
+    }
     let target = if cfg!(target_arch = "x86_64") {
         Target::X86_64
     } else {
@@ -1521,15 +1573,6 @@ fn generated_shared_object_unwinds_into_its_actual_caller() {
         "{}",
         String::from_utf8_lossy(&link.stderr)
     );
-    struct Handle(*mut c_void);
-    impl Drop for Handle {
-        fn drop(&mut self) {
-            // SAFETY: this is the unique successful dlopen handle.
-            unsafe {
-                libc::dlclose(self.0);
-            }
-        }
-    }
     let path = CString::new(library.as_os_str().as_bytes()).unwrap();
     // SAFETY: the C string outlives the loader call; the library is a
     // freshly generated native ELF with the declared symbol signatures.
@@ -1548,7 +1591,10 @@ fn generated_shared_object_unwinds_into_its_actual_caller() {
             (3..=64).contains(&count),
             "unwind stopped inside generated code: {count}"
         );
-        let frames = std::slice::from_raw_parts(frames.cast::<*mut c_void>(), count as usize);
+        let frames = std::slice::from_raw_parts(
+            frames.cast::<*mut c_void>(),
+            usize::try_from(count).unwrap(),
+        );
         for (frame, expected) in frames.iter().zip([c"probe_inner", c"probe_outer"]) {
             let mut info = std::mem::MaybeUninit::<libc::Dl_info>::uninit();
             assert_ne!(libc::dladdr((*frame).cast_const(), info.as_mut_ptr()), 0);
