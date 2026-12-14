@@ -4,14 +4,14 @@ use std::collections::BTreeMap;
 use tree_sitter::Node;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum CType {
+pub enum CType {
     Named(String),
-    Qualified(Box<CType>, Vec<String>),
-    Pointer(Box<CType>),
-    Array(Box<CType>),
+    Qualified(Box<Self>, Vec<String>),
+    Pointer(Box<Self>),
+    Array(Box<Self>),
     Function {
-        result: Box<CType>,
-        parameters: Vec<CType>,
+        result: Box<Self>,
+        parameters: Vec<Self>,
         variadic: bool,
     },
 }
@@ -39,7 +39,7 @@ fn qualify(ty: CType, qualifiers: Vec<String>) -> CType {
 /// Canonical spelling of legal builtin specifier combinations. Preserve
 /// ordinary identifiers/tags and invalid combinations rather than silently
 /// turning an invalid declaration into a different valid type.
-pub(crate) fn canonical_specifiers(name: &str) -> String {
+pub fn canonical_specifiers(name: &str) -> String {
     let words: Vec<_> = name.split_whitespace().collect();
     let count = |word| words.iter().filter(|&&w| w == word).count();
     let unsigned = count("unsigned");
@@ -133,11 +133,11 @@ impl CType {
         }
     }
 
-    pub(crate) fn resolve(self, typedefs: &BTreeMap<String, CType>, depth: usize) -> Option<Self> {
+    pub(crate) fn resolve(self, typedefs: &BTreeMap<String, Self>, depth: usize) -> Option<Self> {
         if depth > 64 {
             return None;
         }
-        let next = |ty: CType| ty.resolve(typedefs, depth + 1);
+        let next = |ty: Self| ty.resolve(typedefs, depth + 1);
         Some(match self {
             Self::Named(name) => {
                 if let Some(ty) = typedefs.get(&name) {
@@ -202,7 +202,7 @@ impl CType {
                 for child in named_children(params) {
                     match child.kind() {
                         "parameter_declaration" => {
-                            parameters.push(Self::descriptor(child, source)?)
+                            parameters.push(Self::descriptor(child, source)?);
                         }
                         "variadic_parameter" => variadic = true,
                         "comment" => {}

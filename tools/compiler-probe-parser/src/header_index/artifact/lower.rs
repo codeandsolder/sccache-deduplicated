@@ -171,7 +171,7 @@ pub(super) fn observed_unit(
     {
         return None;
     }
-    let c99_hosted = scan.state.macros.get("__STDC_VERSION__").is_some_and(|m| matches!(m,crate::Macro::Object(s) if s.trim_end_matches(['L','l']).parse::<u32>().is_ok_and(|v|v>=199901)))
+    let c99_hosted = scan.state.macros.get("__STDC_VERSION__").is_some_and(|m| matches!(m,crate::Macro::Object(s) if s.trim_end_matches(['L','l']).parse::<u32>().is_ok_and(|v|v>=199_901)))
         && !scan.state.macros.get("__STDC_HOSTED__").is_some_and(|m| matches!(m,crate::Macro::Object(s) if s=="0"));
     let remaining_macros = scan
         .state

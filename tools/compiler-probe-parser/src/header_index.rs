@@ -112,7 +112,7 @@ fn directive_arg(source: &str, d: &syntax::Directive) -> String {
     syntax::strip_comments(argument).trim().to_owned()
 }
 
-fn and(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+const fn and(a: Option<bool>, b: Option<bool>) -> Option<bool> {
     match (a, b) {
         (Some(false), _) | (_, Some(false)) => Some(false),
         (Some(true), Some(true)) => Some(true),
@@ -559,10 +559,10 @@ impl<'a> Scan<'a> {
                     }
                 }
                 "pragma" if arg.starts_with("pack") => {
-                    self.problem(format!("packing directive: {arg}"))
+                    self.problem(format!("packing directive: {arg}"));
                 }
                 "pragma" | "line" | "warning" if self.state.strict_expansion => {
-                    self.problem(format!("unmodelled directive {}: {arg}", d.name))
+                    self.problem(format!("unmodelled directive {}: {arg}", d.name));
                 }
                 "pragma" | "line" | "warning" | "" => {}
                 _ => self.problem(format!("directive {}: {arg}", d.name)),

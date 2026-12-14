@@ -111,7 +111,7 @@ fn search_paths(text: &str) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
     for line in text.lines() {
         match line.trim() {
             "#include \"...\" search starts here:" if phase == Phase::Before => {
-                phase = Phase::Quote
+                phase = Phase::Quote;
             }
             "#include <...> search starts here:" if phase == Phase::Quote => phase = Phase::Angle,
             "End of search list." if phase == Phase::Angle => phase = Phase::Done,

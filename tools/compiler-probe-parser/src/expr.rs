@@ -2,14 +2,14 @@ use crate::{Language, Macro, Profile, State, TypeLayout, parser, text};
 use tree_sitter::Node;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct IntType {
+pub struct IntType {
     bits: u32,
     signed: bool,
     rank: u8,
 }
 
 impl IntType {
-    fn mask(self) -> u128 {
+    const fn mask(self) -> u128 {
         u128::MAX >> (128 - self.bits)
     }
 
@@ -33,7 +33,7 @@ impl TypeLayout {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Value {
+pub struct Value {
     raw: u128,
     ty: IntType,
 }
@@ -69,7 +69,7 @@ impl Value {
         )
     }
 
-    pub(crate) fn truth(self) -> bool {
+    pub(crate) const fn truth(self) -> bool {
         self.raw != 0
     }
 
@@ -93,7 +93,7 @@ impl Value {
         self.convert(layout.int_type()?).integer_bits()
     }
 
-    pub(crate) fn integer_bits(self) -> Option<u64> {
+    pub(crate) const fn integer_bits(self) -> Option<u64> {
         if self.ty.bits > 64 {
             return None;
         }
@@ -104,7 +104,7 @@ impl Value {
         Some(self.promote(int.int_type()?))
     }
 
-    pub(crate) fn layout(self) -> TypeLayout {
+    pub(crate) const fn layout(self) -> TypeLayout {
         TypeLayout {
             size: self.ty.bits / 8,
             align: self.ty.bits / 8,
@@ -241,7 +241,7 @@ fn binary(op: &str, a: Value, b: Value, int: IntType) -> Option<Value> {
     }
 }
 
-pub(crate) struct Evaluator<'a> {
+pub struct Evaluator<'a> {
     pub profile: &'a Profile,
     pub state: &'a State,
     pub language: Language,

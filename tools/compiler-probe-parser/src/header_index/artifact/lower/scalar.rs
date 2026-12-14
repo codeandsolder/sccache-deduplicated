@@ -16,13 +16,13 @@ struct Typed {
 }
 
 impl Typed {
-    fn new(ty: CType, repr: Integer, kind: ScalarKind) -> Self {
+    const fn new(ty: CType, repr: Integer, kind: ScalarKind) -> Self {
         Self {
             ty,
             expr: ScalarExpr { repr, kind },
         }
     }
-    fn is_null_constant(&self) -> bool {
+    const fn is_null_constant(&self) -> bool {
         matches!(self.expr.kind, ScalarKind::Constant(0)) && matches!(self.ty, CType::Named(_))
     }
 }
@@ -80,7 +80,7 @@ fn nonvolatile(ty: CType) -> Option<CType> {
     }
 }
 
-fn object_pointer(ty: &CType) -> bool {
+const fn object_pointer(ty: &CType) -> bool {
     !matches!(ty, CType::Function { .. })
 }
 
@@ -113,7 +113,7 @@ fn scalar_spelling(ty: &CType) -> Option<String> {
     }
 }
 
-fn bits_mask(size: u32) -> u64 {
+const fn bits_mask(size: u32) -> u64 {
     u64::MAX >> (64 - size * 8)
 }
 

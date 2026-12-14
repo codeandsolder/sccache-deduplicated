@@ -9,7 +9,7 @@ pub struct RuntimeOutput {
     pub exit_code: u8,
 }
 
-pub(crate) fn literal_string(node: Node<'_>, source: &str) -> Option<String> {
+pub fn literal_string(node: Node<'_>, source: &str) -> Option<String> {
     if node.kind() == "concatenated_string" {
         return named_children(node)
             .into_iter()
@@ -126,7 +126,7 @@ fn printf(format: &str, values: &[crate::Value], profile: &Profile) -> Option<St
     Some(out)
 }
 
-pub(crate) fn evaluate_main(
+pub fn evaluate_main(
     root: Node<'_>,
     source: &str,
     profile: &Profile,

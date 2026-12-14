@@ -102,7 +102,7 @@ enum Binary {
     Ge,
 }
 impl Binary {
-    fn comparison(self) -> bool {
+    const fn comparison(self) -> bool {
         matches!(
             self,
             Self::Eq | Self::Ne | Self::Lt | Self::Le | Self::Gt | Self::Ge
@@ -144,8 +144,8 @@ enum Statement {
     Return(Option<ScalarExpr>),
     If {
         condition: ScalarExpr,
-        yes: Vec<Statement>,
-        no: Vec<Statement>,
+        yes: Vec<Self>,
+        no: Vec<Self>,
     },
 }
 impl ScalarExpr {
@@ -587,7 +587,7 @@ struct Code {
     returns: Vec<usize>,
 }
 impl Code {
-    fn new(config: ObjectConfig) -> Self {
+    const fn new(config: ObjectConfig) -> Self {
         Self {
             config,
             bytes: Vec::new(),
@@ -614,7 +614,7 @@ impl Code {
             flags: RelocationFlags::Elf { r_type },
         });
     }
-    fn argument_register(&self, n: usize) -> u8 {
+    const fn argument_register(&self, n: usize) -> u8 {
         match self.config.target {
             Target::X86_64 => [7, 6, 2, 1, 8, 9][n],
             Target::Aarch64 => n as u8,
@@ -632,19 +632,19 @@ impl Code {
             }
             Target::Aarch64 => {
                 // All frames are bounded by lowering to < 4 KiB.
-                self.a64((if subtract { 0xd10003ff } else { 0x910003ff }) | (bytes << 10));
+                self.a64((if subtract { 0xd100_03ff } else { 0x9100_03ff }) | (bytes << 10));
             }
         }
     }
     fn enter(&mut self, slots: usize) -> [usize; 2] {
         match self.config.target {
-            Target::X86_64 => self.bytes.push(0x55), // push rbp
-            Target::Aarch64 => self.a64(0xa9bf7bfd), // stp x29, x30, [sp, #-16]!
+            Target::X86_64 => self.bytes.push(0x55),  // push rbp
+            Target::Aarch64 => self.a64(0xa9bf_7bfd), // stp x29, x30, [sp, #-16]!
         }
         let saved = self.bytes.len();
         match self.config.target {
             Target::X86_64 => self.bytes.extend_from_slice(&[0x48, 0x89, 0xe5]), // mov rbp,rsp
-            Target::Aarch64 => self.a64(0x910003fd),                             // mov x29,sp
+            Target::Aarch64 => self.a64(0x9100_03fd),                            // mov x29,sp
         }
         let established = self.bytes.len();
         self.frame_bytes = ((slots as u32 * 8) + 15) & !15;
@@ -655,14 +655,14 @@ impl Code {
         self.adjust_stack(self.frame_bytes, false);
         if frame {
             match self.config.target {
-                Target::X86_64 => self.bytes.push(0x5d), // pop rbp
-                Target::Aarch64 => self.a64(0xa8c17bfd), // ldp x29,x30,[sp],#16
+                Target::X86_64 => self.bytes.push(0x5d),  // pop rbp
+                Target::Aarch64 => self.a64(0xa8c1_7bfd), // ldp x29,x30,[sp],#16
             }
         }
         let restored = self.bytes.len();
         match self.config.target {
             Target::X86_64 => self.bytes.push(0xc3),
-            Target::Aarch64 => self.a64(0xd65f03c0),
+            Target::Aarch64 => self.a64(0xd65f_03c0),
         }
         restored
     }
@@ -678,7 +678,7 @@ impl Code {
                 self.bytes.extend_from_slice(&offset.to_le_bytes());
             }
             Target::Aarch64 => self.a64(
-                (if store { 0xf90003e0 } else { 0xf94003e0 })
+                (if store { 0xf900_03e0 } else { 0xf940_03e0 })
                     | ((offset / 8) << 10)
                     | u32::from(reg),
             ),
@@ -710,10 +710,10 @@ impl Code {
             }
             Target::Aarch64 => {
                 let offset = self.bytes.len();
-                self.a64(0x90000000);
+                self.a64(0x9000_0000);
                 self.relocation(offset, symbol, 0, elf::R_AARCH64_ADR_GOT_PAGE);
                 let offset = self.bytes.len();
-                self.a64(0xf9400000);
+                self.a64(0xf940_0000);
                 self.relocation(offset, symbol, 0, elf::R_AARCH64_LD64_GOT_LO12_NC);
             }
         }
@@ -728,10 +728,10 @@ impl Code {
                 _ => unreachable!(),
             }),
             Target::Aarch64 => self.a64(match size {
-                1 => 0x39400000,
-                2 => 0x79400000,
-                4 => 0xb9400000,
-                8 => 0xf9400000,
+                1 => 0x3940_0000,
+                2 => 0x7940_0000,
+                4 => 0xb940_0000,
+                8 => 0xf940_0000,
                 _ => unreachable!(),
             }),
         }
@@ -745,9 +745,9 @@ impl Code {
                 _ => &[],
             }),
             Target::Aarch64 => match size {
-                1 => self.a64(0x53001c00),
-                2 => self.a64(0x53003c00),
-                4 => self.a64(0x2a0003e0),
+                1 => self.a64(0x5300_1c00),
+                2 => self.a64(0x5300_3c00),
+                4 => self.a64(0x2a00_03e0),
                 _ => {}
             },
         }
@@ -791,9 +791,9 @@ impl Code {
             Target::Aarch64 => {
                 if op.comparison() {
                     self.a64(if repr.size == 8 {
-                        0xeb00003f
+                        0xeb00_003f
                     } else {
-                        0x6b00003f
+                        0x6b00_003f
                     });
                     let cc = match (op, repr.signed) {
                         (Binary::Eq, _) => 0,
@@ -808,15 +808,15 @@ impl Code {
                         (Binary::Ge, false) => 2,
                         _ => unreachable!(),
                     };
-                    self.a64(0x1a9f07e0 | ((cc ^ 1) << 12));
+                    self.a64(0x1a9f_07e0 | ((cc ^ 1) << 12));
                 } else {
                     self.a64(match op {
-                        Binary::Add => 0x8b000020,
-                        Binary::Sub => 0xcb000020,
-                        Binary::Mul => 0x9b007c20,
-                        Binary::And => 0x8a000020,
-                        Binary::Or => 0xaa000020,
-                        Binary::Xor => 0xca000020,
+                        Binary::Add => 0x8b00_0020,
+                        Binary::Sub => 0xcb00_0020,
+                        Binary::Mul => 0x9b00_7c20,
+                        Binary::And => 0x8a00_0020,
+                        Binary::Or => 0xaa00_0020,
+                        Binary::Xor => 0xca00_0020,
                         _ => unreachable!(),
                     });
                 }
@@ -833,7 +833,7 @@ impl Code {
             }
             Target::Aarch64 => {
                 let at = self.bytes.len();
-                self.a64(0x14000000);
+                self.a64(0x1400_0000);
                 at
             }
         }
@@ -849,7 +849,7 @@ impl Code {
             }
             Target::Aarch64 => {
                 // CBNZ skips the unconditional far branch.
-                self.a64(0xb5000040);
+                self.a64(0xb500_0040);
                 self.jump()
             }
         }
@@ -862,7 +862,7 @@ impl Code {
                 if delta % 4 != 0 || !(-(1 << 27)..(1 << 27)).contains(&delta) {
                     return None;
                 }
-                0x14000000 | ((delta / 4) as u32 & 0x03ffffff)
+                0x1400_0000 | ((delta / 4) as u32 & 0x03ff_ffff)
             }
         };
         self.bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
@@ -885,11 +885,11 @@ impl Code {
             }
             Target::Aarch64 => {
                 let reg = u32::from(reg);
-                self.a64(0xd2800000 | ((value as u32 & 0xffff) << 5) | reg);
+                self.a64(0xd280_0000 | ((value as u32 & 0xffff) << 5) | reg);
                 for i in 1..4 {
                     let word = ((value >> (i * 16)) & 0xffff) as u32;
                     if word != 0 {
-                        self.a64(0xf2800000 | ((i as u32) << 21) | (word << 5) | reg);
+                        self.a64(0xf280_0000 | ((i as u32) << 21) | (word << 5) | reg);
                     }
                 }
             }
@@ -909,10 +909,10 @@ impl Code {
             }
             Target::Aarch64 => {
                 let offset = self.bytes.len();
-                self.a64(0x90000000 | u32::from(reg));
+                self.a64(0x9000_0000 | u32::from(reg));
                 self.relocation(offset, symbol, 0, elf::R_AARCH64_ADR_PREL_PG_HI21);
                 let offset = self.bytes.len();
-                self.a64(0x91000000 | (u32::from(reg) << 5) | u32::from(reg));
+                self.a64(0x9100_0000 | (u32::from(reg) << 5) | u32::from(reg));
                 self.relocation(offset, symbol, 0, elf::R_AARCH64_ADD_ABS_LO12_NC);
             }
         }
@@ -944,14 +944,14 @@ impl Code {
             Target::Aarch64 => {
                 let offset = self.bytes.len();
                 if self.config.no_plt {
-                    self.a64(0x90000010);
+                    self.a64(0x9000_0010);
                     self.relocation(offset, symbol, 0, elf::R_AARCH64_ADR_GOT_PAGE);
                     let offset = self.bytes.len();
-                    self.a64(0xf9400210);
+                    self.a64(0xf940_0210);
                     self.relocation(offset, symbol, 0, elf::R_AARCH64_LD64_GOT_LO12_NC);
-                    self.a64(0xd63f0200);
+                    self.a64(0xd63f_0200);
                 } else {
-                    self.a64(0x94000000);
+                    self.a64(0x9400_0000);
                     self.relocation(offset, symbol, 0, elf::R_AARCH64_CALL26);
                 }
             }
@@ -984,14 +984,14 @@ impl Code {
             },
             Target::Aarch64 => {
                 let instruction = match (from.size, from.signed, to.size) {
-                    (1, true, 8) => 0x93401c00,
-                    (2, true, 8) => 0x93403c00,
-                    (4, true, 8) => 0x93407c00,
-                    (1, true, _) => 0x13001c00,
-                    (2, true, _) => 0x13003c00,
-                    (1, false, _) => 0x53001c00,
-                    (2, false, _) => 0x53003c00,
-                    (4, false, 8) => 0x2a0003e0,
+                    (1, true, 8) => 0x9340_1c00,
+                    (2, true, 8) => 0x9340_3c00,
+                    (4, true, 8) => 0x9340_7c00,
+                    (1, true, _) => 0x1300_1c00,
+                    (2, true, _) => 0x1300_3c00,
+                    (1, false, _) => 0x5300_1c00,
+                    (2, false, _) => 0x5300_3c00,
+                    (4, false, 8) => 0x2a00_03e0,
                     _ => return,
                 };
                 self.a64(instruction);

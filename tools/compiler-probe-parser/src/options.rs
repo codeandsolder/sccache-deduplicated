@@ -41,7 +41,7 @@ pub enum OptionStatus {
 }
 
 impl OptionStatus {
-    pub fn fatal(self) -> bool {
+    pub const fn fatal(self) -> bool {
         matches!(self, Self::InvalidArgument | Self::UnknownOption)
     }
 }

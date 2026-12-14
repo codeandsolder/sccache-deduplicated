@@ -224,7 +224,7 @@ fn direct_main_return(node: Node<'_>, source: &str) -> bool {
 }
 
 impl<'a> Analyzer<'a> {
-    fn new(profile: &'a Profile, source: &'a str, language: Language, mode: Mode) -> Self {
+    const fn new(profile: &'a Profile, source: &'a str, language: Language, mode: Mode) -> Self {
         Self {
             profile,
             source,
@@ -658,7 +658,7 @@ impl<'a> Analyzer<'a> {
                 return;
             }
             "type_definition" | "declaration" => {
-                self.declaration(node, state, kind == "type_definition")
+                self.declaration(node, state, kind == "type_definition");
             }
             "function_definition" => {
                 if let Some(name) = node

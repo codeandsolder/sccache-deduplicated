@@ -102,7 +102,7 @@ fn tokens(source: &str) -> Vec<Token<'_>> {
 /// The C grammar treats preprocessor calls as integer expressions and does not
 /// accept header-name tokens. Map those opaque operands to identifiers of the
 /// same byte width; all AST spans still refer to the unmodified source.
-pub(crate) fn parser_input(source: &str) -> Cow<'_, str> {
+pub fn parser_input(source: &str) -> Cow<'_, str> {
     let tokens = tokens(source);
     let significant: Vec<_> = tokens.iter().filter(|t| t.kind != Kind::Trivia).collect();
     let mut result: Option<Vec<u8>> = None;
@@ -186,13 +186,13 @@ fn primitive_spelling(layout: TypeLayout, state: &State) -> Option<&'static str>
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct FunctionMacro {
+pub struct FunctionMacro {
     params: Vec<String>,
     variadic: bool,
     body: String,
 }
 
-pub(crate) fn function_macro(rest: &str) -> Option<FunctionMacro> {
+pub fn function_macro(rest: &str) -> Option<FunctionMacro> {
     let (params, body) = rest.strip_prefix('(')?.split_once(')')?;
     let mut params: Vec<_> = if params.trim().is_empty() {
         Vec::new()
@@ -230,7 +230,7 @@ pub(crate) fn function_macro(rest: &str) -> Option<FunctionMacro> {
     })
 }
 
-pub(crate) fn strip_comments(source: &str) -> String {
+pub fn strip_comments(source: &str) -> String {
     tokens(source)
         .into_iter()
         .map(|t| {
@@ -545,7 +545,7 @@ fn expand_objects(
     }
 }
 
-pub(crate) fn expand_code(source: &str, state: &State) -> String {
+pub fn expand_code(source: &str, state: &State) -> String {
     expand_objects(source, state, false, &mut BTreeSet::new(), 0)
 }
 
@@ -603,7 +603,7 @@ fn separate_number_signs(source: &str) -> String {
 
 /// Resolve object-like macro expansion and typedef-dependent scalar casts before
 /// the expression grammar decides precedence. Do not rewrite variable names.
-pub(crate) fn normalize_expression(source: &str, state: &State, pp: bool) -> String {
+pub fn normalize_expression(source: &str, state: &State, pp: bool) -> String {
     let expanded =
         separate_number_signs(&expand_objects(source, state, pp, &mut BTreeSet::new(), 0));
     if pp {
@@ -619,7 +619,7 @@ pub(crate) fn normalize_expression(source: &str, state: &State, pp: bool) -> Str
 
 /// Disambiguate parenthesized type names using a caller's scoped type
 /// inventory. The replacement is a type spelling, never a guessed value.
-pub(crate) fn rewrite_parenthesized_types(
+pub fn rewrite_parenthesized_types(
     source: &str,
     mut spelling: impl FnMut(&str) -> Option<String>,
 ) -> String {
@@ -647,14 +647,14 @@ pub(crate) fn rewrite_parenthesized_types(
 }
 
 #[derive(Debug)]
-pub(crate) struct Directive {
+pub struct Directive {
     pub start: usize,
     pub end: usize,
     pub line: usize,
     pub name: String,
 }
 
-fn continued(bytes: &[u8], newline: usize) -> bool {
+const fn continued(bytes: &[u8], newline: usize) -> bool {
     let before = if newline > 0 && bytes[newline - 1] == b'\r' {
         newline - 1
     } else {
@@ -689,7 +689,7 @@ fn line_at(starts: &[usize], offset: usize) -> usize {
     starts.partition_point(|start| *start <= offset)
 }
 
-pub(crate) fn directives(source: &str) -> Vec<Directive> {
+pub fn directives(source: &str) -> Vec<Directive> {
     let tokens = tokens(source);
     let lines = line_starts(source);
     let mut result = Vec::new();
@@ -738,7 +738,7 @@ fn blank(bytes: &mut [u8]) {
 
 /// Parse the preprocessor independently of C syntax. In particular, a
 /// conditional may surround half of a declaration or deliberately invalid code.
-pub(crate) fn directive_shadow(source: &str, directives: &[Directive]) -> String {
+pub fn directive_shadow(source: &str, directives: &[Directive]) -> String {
     let mut bytes = source.as_bytes().to_vec();
     let mut cursor = 0;
     for d in directives {
@@ -757,7 +757,7 @@ enum Activity {
 }
 
 impl Activity {
-    fn and(self, condition: Option<bool>) -> Self {
+    const fn and(self, condition: Option<bool>) -> Self {
         match (self, condition) {
             (Self::Inactive, _) | (_, Some(false)) => Self::Inactive,
             (activity, Some(true)) => activity,
@@ -771,13 +771,13 @@ struct Frame {
     remaining: Activity,
 }
 
-pub(crate) struct Projection {
+pub struct Projection {
     pub source: String,
     pub conditional_lines: BTreeSet<usize>,
     pub directive_lines: BTreeSet<usize>,
 }
 
-pub(crate) fn project_known(
+pub fn project_known(
     source: &str,
     directives: &[Directive],
     conditions: &std::collections::BTreeMap<usize, Option<bool>>,
@@ -862,7 +862,7 @@ pub(crate) fn project_known(
     }
 }
 
-pub(crate) fn only_directives(source: &str, directives: &[Directive]) -> bool {
+pub fn only_directives(source: &str, directives: &[Directive]) -> bool {
     let mut cursor = 0;
     for d in directives {
         if tokens(&source[cursor..d.start])
@@ -878,7 +878,7 @@ pub(crate) fn only_directives(source: &str, directives: &[Directive]) -> bool {
         .all(|t| t.kind == Kind::Trivia)
 }
 
-pub(crate) fn canonical_gnu_tokens(source: &str) -> String {
+pub fn canonical_gnu_tokens(source: &str) -> String {
     let canonical: String = tokens(source)
         .into_iter()
         .map(|t| {
@@ -899,7 +899,7 @@ pub(crate) fn canonical_gnu_tokens(source: &str) -> String {
     separate_number_signs(&canonical)
 }
 
-pub(crate) fn expand_preprocessor(
+pub fn expand_preprocessor(
     source: &str,
     state: &State,
     profile: &crate::Profile,
@@ -948,7 +948,7 @@ pub(crate) fn expand_preprocessor(
 /// Translation phases 2 and 3, in that order. A block comment is a single
 /// whitespace token, including when it crosses a directive's physical line.
 /// Splicing must precede tokenization (even inside comments and literals).
-pub(crate) fn preprocessing_text(source: &str) -> String {
+pub fn preprocessing_text(source: &str) -> String {
     let spliced = source.replace("\\\r\n", "").replace("\\\n", "");
     strip_comments(&spliced)
 }
