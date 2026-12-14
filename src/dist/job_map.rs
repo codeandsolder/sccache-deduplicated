@@ -123,12 +123,8 @@ impl<V: Clone> JobMap<V> {
 
 impl<V> Index<&JobId> for JobMap<V> {
     type Output = V;
-    #[expect(
-        clippy::expect_used,
-        reason = "map indexing has the standard missing-key panic contract"
-    )]
     fn index(&self, id: &JobId) -> &V {
-        self.get(id).expect("missing job ID")
+        &self.chunks.as_slice()[0][&Self::key(id)][id]
     }
 }
 
