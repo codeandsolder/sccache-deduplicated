@@ -45,30 +45,61 @@ pub(super) fn queued_input_trees<'a>(
     )
 }
 
-/// A completed input closure is exact evidence, independently of the
-/// periodic Bloom inventory. The prediction never authorizes content.
-pub(super) fn confirmed_inputs(
-    assigned: &Assignments,
-    placement: &NativePlacement,
-) -> HashSet<ContentId> {
+/// Complete active leases are exact residency evidence. Retain the immutable
+/// tree maps instead of rebuilding a large SDK digest set for each forecast.
+/// Small changing maps share a compact lookup index.
+struct ConfirmedInputs<'a> {
+    trees: HashSet<*const NativeInputBlobs>,
+    small: HashMap<ContentId, u64>,
+    large: Vec<&'a NativeInputBlobs>,
+}
+
+impl ConfirmedInputs<'_> {
+    fn contains(&self, id: ContentId, size: u64) -> bool {
+        self.small.get(&id) == Some(&size)
+            || self.large.iter().any(|tree| tree.get(&id) == Some(&size))
+    }
+
+    fn contains_tree(&self, tree: &NativeInputBlobs) -> bool {
+        self.trees.contains(&std::ptr::from_ref(tree))
+    }
+}
+
+fn confirmed_inputs<'a>(
+    assigned: &'a Assignments,
+    placement: &'a NativePlacement,
+) -> ConfirmedInputs<'a> {
     let closures = active_assignments(assigned, placement)
         .filter(|(_, progress)| progress.is_some_and(|job| job.remaining_input_blobs == 0))
         .map(|(job, _)| &job.inputs);
-    sccache::dist::NativeInputClosure::distinct_trees(closures)
-        .flat_map(|tree| tree.keys().copied())
-        .collect()
+    let mut result = ConfirmedInputs {
+        trees: HashSet::new(),
+        small: HashMap::new(),
+        large: Vec::new(),
+    };
+    for tree in sccache::dist::NativeInputClosure::distinct_trees(closures) {
+        result.trees.insert(std::ptr::from_ref(tree));
+        if tree.len() >= super::retained::SHARED_TREE_MIN_BLOBS {
+            result.large.push(tree);
+        } else {
+            result
+                .small
+                .extend(tree.iter().map(|(&id, &size)| (id, size)));
+        }
+    }
+    result
 }
 
 pub(super) struct WorkerResidency<'a> {
     placement: &'a NativePlacement,
-    confirmed: HashSet<ContentId>,
+    confirmed: ConfirmedInputs<'a>,
     recent: &'a RecentResidency,
     now: Instant,
 }
 
 impl<'a> WorkerResidency<'a> {
     pub(super) fn new(
-        assigned: &Assignments,
+        assigned: &'a Assignments,
         placement: &'a NativePlacement,
         recent: &'a RecentResidency,
     ) -> Self {
@@ -81,16 +112,22 @@ impl<'a> WorkerResidency<'a> {
     }
 
     pub(super) fn contains(&self, id: ContentId, size: u64) -> bool {
-        self.confirmed.contains(&id)
-            || self
-                .placement
-                .residency
-                .as_ref()
-                .is_some_and(|filter| filter.may_contain(id))
+        self.placement
+            .residency
+            .as_ref()
+            .is_some_and(|filter| filter.may_contain(id))
             || self.recent.contains(id, size, self.now)
+            || self.confirmed.contains(id, size)
+    }
+
+    pub(super) fn contains_tree(&self, tree: &NativeInputBlobs) -> bool {
+        self.confirmed.contains_tree(tree) || self.recent.contains_tree(tree, self.now)
     }
 
     fn missing(&self, requested: &NativeInputBlobs) -> NativeInputBlobs {
+        if self.contains_tree(requested) {
+            return NativeInputBlobs::new();
+        }
         requested
             .iter()
             .filter(|(id, size)| !self.contains(**id, **size))
@@ -110,9 +147,14 @@ pub(super) fn missing_input_bytes(
     let residency = WorkerResidency::new(assigned, placement, recent);
     let mut missing = residency.missing(requested);
     if !missing.is_empty() {
-        for (&id, &size) in queued_input_trees(assigned, placement).flatten() {
-            if !residency.contains(id, size) {
-                missing.entry(id).or_insert(size);
+        for tree in queued_input_trees(assigned, placement) {
+            if residency.contains_tree(tree) {
+                continue;
+            }
+            for (&id, &size) in tree {
+                if !residency.contains(id, size) {
+                    missing.entry(id).or_insert(size);
+                }
             }
         }
     }
@@ -130,8 +172,14 @@ pub(super) fn additional_inputs(
     let residency = WorkerResidency::new(assigned, placement, recent);
     let mut missing = residency.missing(requested);
     if !missing.is_empty() {
-        for id in queued_input_trees(assigned, placement).flat_map(NativeInputBlobs::keys) {
-            missing.remove(id);
+        for tree in queued_input_trees(assigned, placement) {
+            if missing.len() < tree.len() {
+                missing.retain(|id, _| !tree.contains_key(id));
+            } else {
+                for id in tree.keys() {
+                    missing.remove(id);
+                }
+            }
             if missing.is_empty() {
                 break;
             }
@@ -197,6 +245,9 @@ impl<'a> StagingTimeline<'a> {
             trees: Vec::new(),
         };
         for tree in inputs {
+            if self.residency.contains_tree(tree) {
+                continue;
+            }
             // The maps live for the complete forecast, and are immutable.
             let key = std::ptr::from_ref(tree);
             if let Some(&ready) = self.ready_trees.get(&key) {

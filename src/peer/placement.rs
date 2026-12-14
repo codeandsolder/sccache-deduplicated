@@ -328,6 +328,9 @@ fn direct_input_forecasts(
             &details.jobs_assigned,
             placement,
         )) {
+            if receiver_residency.contains_tree(tree) {
+                continue;
+            }
             inputs.extend(tree.iter().filter_map(|(&id, &size)| {
                 (!receiver_residency.contains(id, size)).then_some((id, size))
             }));
