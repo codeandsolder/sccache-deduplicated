@@ -1593,17 +1593,15 @@ impl<'a> Planner<'a> {
     ) -> Result<(sccache_build::CompilerSource, BTreeSet<BuildPath>)> {
         let package = self.graph.units[unit].package;
         let root = &self.graph.packages[package].root;
-        let source = match &self.graph.source_roots[package] {
-            sccache_build::CompilerSource::Registry(projection) => {
-                return Ok((
-                    sccache_build::CompilerSource::Registry(Arc::clone(projection)),
-                    BTreeSet::new(),
-                ));
-            }
-            sccache_build::CompilerSource::Filesystem(_) => {
-                sccache_build::CompilerSource::Filesystem(root.clone())
-            }
-        };
+        if let sccache_build::CompilerSource::Registry(projection) =
+            &self.graph.source_roots[package]
+        {
+            return Ok((
+                sccache_build::CompilerSource::Registry(Arc::clone(projection)),
+                BTreeSet::new(),
+            ));
+        }
+        let source = sccache_build::CompilerSource::Filesystem(root.clone());
         let exclusions = self
             .graph
             .packages

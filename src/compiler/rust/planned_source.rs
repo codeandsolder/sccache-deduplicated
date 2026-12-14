@@ -125,10 +125,7 @@ fn references(
                 TokenTree::Group(arguments),
                 ..,
             ] if bang.as_char() == '!'
-                && matches!(
-                    name.to_string().as_str(),
-                    "include" | "include_bytes" | "include_str"
-                ) =>
+                && (name == "include" || name == "include_bytes" || name == "include_str") =>
             {
                 let arguments = arguments.stream().into_iter().collect::<Vec<_>>();
                 if let Some(path) = string_expression(first_argument(&arguments), environment) {

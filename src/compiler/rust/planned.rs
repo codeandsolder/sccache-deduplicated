@@ -445,6 +445,9 @@ mod tests {
         let target = source.join("target");
         std::fs::create_dir_all(&target)?;
         std::fs::create_dir_all(source.join("assets/empty"))?;
+        let sibling = source.join("nested-package");
+        std::fs::create_dir_all(&sibling)?;
+        std::fs::write(sibling.join("lib.rs"), b"unrelated package")?;
         std::fs::write(
             source.join("lib.rs"),
             b"const DATA: &[u8] = include_bytes!(\"assets/data\");",
@@ -457,7 +460,7 @@ mod tests {
             registry: None,
             cargo_metadata: None,
             environment_inputs: BTreeSet::new(),
-            source_exclusions: BTreeSet::new(),
+            source_exclusions: BTreeSet::from([path(&sibling)?]),
             artifacts: BTreeSet::new(),
             artifact_directories: BTreeSet::from([path(&target)?]),
             generated: None,
@@ -472,6 +475,7 @@ mod tests {
         );
         assert!(directories.contains(&source.join("assets/empty")));
         assert!(!directories.contains(&target));
+        assert!(!directories.contains(&sibling));
         Ok(())
     }
 
