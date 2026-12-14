@@ -1451,7 +1451,8 @@ fn verify_learned_placement_trace(log: &Path, expected_archive_bytes: u64) -> Re
             _ => (),
         }
     }
-    assert_eq!(completed.len(), 9);
+    // Both the cold failure and its explicit refresh now publish terminal results.
+    assert_eq!(completed.len(), 11);
     let cold = completed.first().context("missing cold completion")?;
     assert!(cold["warm_staging_nanoseconds"].is_null());
     let id = cold["job"].as_u64().context("missing cold job")?;
@@ -1646,10 +1647,9 @@ fn native_worker_https_executes_real_assembler_and_reuses_result() -> Result<()>
     verify_reconstructed_packages(&worker_directory, &packages)?;
     // The selected-output compilation is a distinct action with a
     // complete result containing both the object and generated listing.
-    assert_eq!(worker_stats.actions, 5);
-    // Only the five successful action identities are retained; failed
-    // compilation and unavailable placement do not register cached actions.
-    assert_eq!(scheduler_stats.entries, 5);
+    assert_eq!(worker_stats.actions, 6);
+    // The failed compiler action is retained, unlike unavailable placement.
+    assert_eq!(scheduler_stats.entries, 6);
     assert!(worker_stats.trees >= 4);
     Ok(())
 }
@@ -10860,8 +10860,8 @@ fn native_rust_live_link_failure(fixture: &DirectCompilerFixture<'_>) -> Result<
             native_worker_assignments(fixture.root)?
                 .difference(&after)
                 .count(),
-            1,
-            "{mode}: retry should allocate only the failing link action"
+            0,
+            "{mode}: unchanged terminal failure should be replayed without worker execution"
         );
     }
     Ok(())
@@ -16663,37 +16663,40 @@ impl AssemblerExecution<'_> {
             self.spec,
             self.fleet,
         );
-        // A real compiler failure must be reported but never become a hit.
+        // A failed closed compiler action is an ordinary cacheable
+        // terminal outcome, with no producer artifacts.
         let mut invalid = spec.clone();
         invalid
             .command
             .arguments
             .push(b"--invalid-native-test-flag".to_vec());
-        let NativeAdmission::Compile { ticket } = client.admit(
-            None,
-            &invalid,
-            ActionMode::Reuse,
-            &std::collections::BTreeMap::new(),
-        )?
-        else {
-            anyhow::bail!("expected failed-action miss");
-        };
-        let ScheduleReply::Assigned(allocation) = client.schedule(ticket, invalid.clone())? else {
-            anyhow::bail!("worker unavailable");
-        };
-        let NativeRunResult::Failed { code, stderr, .. } =
-            client.run_worker(&allocation, Duration::from_secs(30), 1024 * 1024)?
-        else {
-            anyhow::bail!("expected compiler failure");
-        };
-        assert_ne!(code, Some(0));
-        assert_ne!(stderr, [] as [u8; 0]);
-        assert_eq!(client.status(ticket)?, NativeStatus::Failed);
-        client.close(ticket)?;
-        let failed = client.run_action(&invalid, inputs, destinations, policy)?;
-        assert_eq!(failed.source, NativeBuildSource::Worker(fleet.worker_id));
-        assert!(!failed.output.status.success());
-        assert_ne!(failed.output.stderr, [] as [u8; 0]);
+        let cold = client.run_action(&invalid, inputs, destinations, policy)?;
+        assert_eq!(cold.source, NativeBuildSource::Worker(fleet.worker_id));
+        assert!(!cold.output.status.success());
+        assert_ne!(cold.output.stderr, [] as [u8; 0]);
+        assert!(cold.manifest.is_none());
+        assert!(!self.delivered.exists());
+        let warm = client.run_action(&invalid, inputs, destinations, policy)?;
+        assert_eq!(warm.source, NativeBuildSource::Hit);
+        assert_eq!(warm.output.status, cold.output.status);
+        assert_eq!(warm.output.stdout, cold.output.stdout);
+        assert_eq!(warm.output.stderr, cold.output.stderr);
+        assert!(warm.manifest.is_none());
+        assert!(!self.delivered.exists());
+        let mut refresh = policy.clone();
+        refresh.mode = ActionMode::Refresh;
+        let fresh = client.run_action(&invalid, inputs, destinations, &refresh)?;
+        assert_eq!(fresh.source, NativeBuildSource::Worker(fleet.worker_id));
+        assert_eq!(fresh.output.status, cold.output.status);
+        let warm = client.run_action(&invalid, inputs, destinations, policy)?;
+        assert_eq!(warm.source, NativeBuildSource::Hit);
+        assert_eq!(warm.output.stderr, fresh.output.stderr);
+        // Changing the command to a valid invocation must reuse its
+        // independently cached successful result.
+        let valid = client.run_action(spec, inputs, destinations, policy)?;
+        assert_eq!(valid.source, NativeBuildSource::Hit);
+        assert!(valid.output.status.success());
+        assert_eq!(fs::read(&self.delivered)?, fs::read(self.reference)?);
         Ok(())
     }
 }

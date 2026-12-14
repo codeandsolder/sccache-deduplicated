@@ -50,6 +50,7 @@ fn publish(store: &NativeStore, name: &str) -> Result<ActionKey> {
     };
     let stage = store.stage_expected(blob, Cursor::new(name.as_bytes()))?;
     let manifest = ResultManifest {
+        exit_code: 0,
         outputs: BTreeMap::from([("obj".into(), Artifact::File { blob, mode: None })]),
         stdout: None,
         stderr: None,
@@ -1044,6 +1045,7 @@ fn eviction_ranking_does_not_block_publication_and_revalidates_action_generation
     assert_eq!(candidates[0].root(), result_usage(&store, key)?);
     let staged = store.stage(&b"new"[..])?;
     let manifest = ResultManifest {
+        exit_code: 0,
         outputs: BTreeMap::from([(
             "obj".into(),
             Artifact::File {
@@ -1174,6 +1176,7 @@ fn eviction_reclaims_cold_result_group_before_hot_exclusive_result() -> Result<(
         size: u64::try_from(b"aliased-payload".len())?,
     };
     let manifest = ResultManifest {
+        exit_code: 0,
         outputs: BTreeMap::from([(
             "obj".into(),
             Artifact::File {
@@ -1601,6 +1604,7 @@ fn output_headroom_survives_other_staging_and_converts_without_double_charge() -
             .is_err()
     );
     let manifest = ResultManifest {
+        exit_code: 0,
         outputs: BTreeMap::from([("obj".into(), Artifact::File { blob, mode: None })]),
         stdout: None,
         stderr: None,
@@ -1958,6 +1962,7 @@ fn logical_payload_larger_than_resident_limit_fits_when_allocated_bytes_fit() ->
     assert_eq!(status.staged_bytes, Some(actual));
     assert_eq!(status.reserved_bytes, Some(actual));
     let manifest = ResultManifest {
+        exit_code: 0,
         outputs: BTreeMap::from([(
             "obj".into(),
             Artifact::File {

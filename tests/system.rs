@@ -4627,14 +4627,19 @@ fn test_system_native_unencodable_source_roots() -> anyhow::Result<()> {
             ] {
                 verify_projected_root_reuse(case.root.path(), name, filename, contents, relative)?;
             }
-            // Proving preprocessor equivalence alone is not enough for
-            // frontend-only builtins. Neither observable filename may change.
-            for (name, contents) in [
-                ("macro", "const char *name = __FILE__;\n"),
-                ("builtin", "const char *name = __builtin_FILE();\n"),
-            ] {
-                verify_projection_filename_contract(&case.root.path().join(name), contents)?;
-            }
+            // The projected compiler emits the canonical source coordinate
+            // for ordinary filename macros. Frontend-only builtins retain
+            // their separate unmapped filename contract.
+            verify_projection_filename_contract(
+                &case.root.path().join("macro"),
+                "const char *name = __FILE__;\n",
+                true,
+            )?;
+            verify_projection_filename_contract(
+                &case.root.path().join("builtin"),
+                "const char *name = __builtin_FILE();\n",
+                false,
+            )?;
             Ok(())
         },
     )])
@@ -4719,7 +4724,11 @@ fn verify_projected_root_reuse(
     Ok(())
 }
 
-fn verify_projection_filename_contract(root: &Path, contents: &str) -> anyhow::Result<()> {
+fn verify_projection_filename_contract(
+    root: &Path,
+    contents: &str,
+    canonical: bool,
+) -> anyhow::Result<()> {
     let compiler = which("clang")?;
     zero_stats();
     let mut objects = Vec::new();
@@ -4728,24 +4737,51 @@ fn verify_projection_filename_contract(root: &Path, contents: &str) -> anyhow::R
         fs::create_dir_all(&cwd)?;
         let source = cwd.join("unit.c");
         fs::write(&source, contents)?;
-        sccache_command()
-            .arg(&compiler)
-            .current_dir(&cwd)
-            .args(["-g", "-c"])
-            .arg(&source)
-            .args(["-o", "unit.o"])
-            .assert()
-            .success();
+        let compile = || {
+            sccache_command()
+                .arg(&compiler)
+                .current_dir(&cwd)
+                .args(["-g", "-c"])
+                .arg(&source)
+                .args(["-o", "unit.o"])
+                .assert()
+                .success();
+        };
+        compile();
         let object = fs::read(cwd.join("unit.o"))?;
         let physical = source.as_os_str().as_encoded_bytes();
-        assert!(object_string_data_contains(&object, physical)?);
+        if canonical {
+            assert!(object_string_data_contains(
+                &object,
+                b"/__sccache/native/build/unit.c",
+            )?);
+            assert!(!object_string_data_contains(&object, physical)?);
+        } else {
+            assert!(object_string_data_contains(&object, physical)?);
+        }
+        // Repeat the exact request with no existing output. The cache must
+        // deliver the same observable filename without executing again.
+        fs::remove_file(cwd.join("unit.o"))?;
+        compile();
+        assert_eq!(fs::read(cwd.join("unit.o"))?, object);
         objects.push(object);
     }
-    assert_ne!(objects[0], objects[1]);
-    get_stats(|info| {
-        assert_eq!(2, info.stats.cache_misses.all());
-        assert_eq!(0, info.stats.cache_hits.all());
-    });
+    if canonical {
+        assert_eq!(objects[0], objects[1]);
+        get_stats(|info| {
+            assert_eq!(
+                4,
+                info.stats.cache_hits.all() + info.stats.cache_misses.all()
+            );
+            assert!(info.stats.cache_hits.all() >= 2);
+        });
+    } else {
+        assert_ne!(objects[0], objects[1]);
+        get_stats(|info| {
+            assert_eq!(2, info.stats.cache_misses.all());
+            assert_eq!(2, info.stats.cache_hits.all());
+        });
+    }
     Ok(())
 }
 

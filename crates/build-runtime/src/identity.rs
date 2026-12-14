@@ -33,7 +33,7 @@ impl ContentId {
 #[serde(transparent)]
 pub struct ActionKey(#[serde(with = "serde_bytes")] pub [u8; 32]);
 
-/// Identifies the complete successful result, including diagnostics and metadata.
+/// Identifies the complete terminal result, including exit status, diagnostics and metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ResultId(#[serde(with = "serde_bytes")] pub [u8; 32]);
@@ -348,6 +348,7 @@ impl Artifact {
 /// let blob = BlobRef { id: ContentId::of(b"object"), size: 6 };
 /// let file = Artifact::File { blob, mode: Some(0o644) };
 /// let mut manifest = ResultManifest {
+///     exit_code: 0,
 ///     outputs: BTreeMap::from([("first".into(), file.clone()), ("second".into(), file)]),
 ///     stdout: None,
 ///     stderr: None,
@@ -363,6 +364,8 @@ impl Artifact {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResultManifest {
+    /// Normal compiler exit status. Failed results contain diagnostics only.
+    pub exit_code: u8,
     pub outputs: BTreeMap<String, Artifact>,
     pub stdout: Option<BlobRef>,
     pub stderr: Option<BlobRef>,
@@ -374,7 +377,22 @@ impl ResultManifest {
     /// # Errors
     /// Returns an error if the manifest cannot be encoded.
     pub fn id(&self) -> Result<ResultId> {
-        Ok(ResultId(typed_digest(b"sccache-result-v2\0", self)?))
+        self.validate_outcome()?;
+        Ok(ResultId(typed_digest(b"sccache-result-v3\0", self)?))
+    }
+
+    #[must_use = "distinguishes successful producer results from diagnostic-only failures"]
+    pub const fn success(&self) -> bool {
+        self.exit_code == 0
+    }
+
+    fn validate_outcome(&self) -> Result<()> {
+        ensure!(self.exit_code <= 125, "non-cacheable process status");
+        ensure!(
+            self.success() || self.outputs.is_empty(),
+            "failed result contains producer artifacts"
+        );
+        Ok(())
     }
 
     /// Charge every independently materialized file, including duplicate
@@ -407,6 +425,7 @@ impl ResultManifest {
     /// # Errors
     /// Returns an error if the same digest has conflicting declared lengths.
     pub fn blobs(&self) -> Result<BTreeMap<ContentId, u64>> {
+        self.validate_outcome()?;
         self.collect_blobs(self.outputs.values())
     }
 
@@ -418,6 +437,7 @@ impl ResultManifest {
     /// # Errors
     /// Returns an error for an invalid artifact or inconsistent content length.
     pub fn selected_blobs(&self, selected: &BTreeSet<String>) -> Result<BTreeMap<ContentId, u64>> {
+        self.validate_outcome()?;
         self.collect_blobs(
             self.outputs
                 .iter()
@@ -458,8 +478,9 @@ impl ResultManifest {
         mut required: impl Iterator<Item = &'a String>,
         expected: impl Fn(&str) -> Option<OutputKind>,
     ) -> Result<()> {
+        self.validate_outcome()?;
         ensure!(
-            required.all(|name| self.outputs.contains_key(name)),
+            !self.success() || required.all(|name| self.outputs.contains_key(name)),
             "missing required output"
         );
         for (name, artifact) in &self.outputs {
@@ -624,6 +645,7 @@ mod tests {
             }))
         };
         let mut result = ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::from([
                 ("tree".into(), tree(blob)?),
                 ("file".into(), Artifact::File { blob, mode: None }),
@@ -652,6 +674,7 @@ mod tests {
             size: 4,
         };
         let mut result = ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::from([(
                 "obj".into(),
                 Artifact::File {

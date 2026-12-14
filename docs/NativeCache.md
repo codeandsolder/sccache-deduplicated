@@ -2440,11 +2440,35 @@ registers the configured base and each approved derived image under
 registration read-only at `/run/sccache-environment`; the shared daemon
 imports the image's static compiler filesystem directly into CAS on first
 use, publishes its compiler role table, and records the resulting tree ID.
-Subsequent builds and daemon restarts reuse the resident tree. If it has
+Subsequent builds and daemon restarts reuse the resident tree.
+The daemon publishes the resolved compiler identities and indexed blob
+closure once per admitted generation. Compiler selection reads only the
+role table; an executor needing the full tree reuses its sealed indexed
+metadata and a single immutable content provider instead of revalidating,
+rehashing, or building a provider vector for every installed file. If it has
 been evicted, the same image is imported again. No manual registration,
 second cache daemon, full exported tar file or compiler invocation per
 compilation is needed. Mutable project data and session account/host
 configuration are not part of this image generation.
+
+At image admission, the broker partitions independent immutable directory
+subtrees into reusable CAS components. The execution root contains the
+residual namespace and dynamic project inputs; unaffected components are
+mounted directly by tree identity. Directory cuts never split hardlink
+classes, and launcher-owned mutable paths remain in the residual namespace.
+A component intersecting a relocated caller input or a writable region is
+composed at its original path instead. The full generation still determines
+compiler identity, while mounted components bind their actual execution
+geometry. Components with fewer than 128 descendants remain in the root to
+avoid excessive small mounts.
+
+
+Runtime result identity binds the complete environment generation once and
+projects only observed names not already covered by that generation.
+Directory observations inside immutable image directories use the admitted
+membership rather than enumerating the caller installed files again.
+Launcher-injected account files, site wrappers and project bind directories
+remain ordinary runtime inputs.
 
 A declared native action can specify `"environment_root": "/path/to/managed-mount"`
 to use this tree as its read-only sandbox root layer. Its usual project
@@ -2485,3 +2509,12 @@ tree access is restricted to the admitted generation on the same connection.
 Explicit operands and runtime loader dependencies are discovered for the
 actual invocation. Custom and mutable installations use versioned inventory
 witnesses rather than this proof.
+
+### Runtime replay inputs
+
+A successfully reconciled observed execution retains its admitted filesystem
+through publication. The origin derives a compact replay seed from the
+observed content, metadata, directory topology and required linker inputs.
+Discarding unconsumed speculative inputs from that seed does not require
+executing the compiler again. Missing inputs or changes to the execution
+namespace that affect the current attempt still require reconciliation.

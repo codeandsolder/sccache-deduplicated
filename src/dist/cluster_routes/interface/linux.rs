@@ -1,5 +1,5 @@
 //! Linux interface counters include traffic from every process. Local address
-//! ownership is refreshed on demand; ambiguous addresses supply no evidence.
+//! ownership is refreshed asynchronously on demand; ambiguous addresses supply no evidence.
 #[cfg(feature = "dist-server")]
 mod meter_window;
 mod overlap;
@@ -113,6 +113,7 @@ struct Link {
 #[derive(Default)]
 struct Book {
     updated: Option<Instant>,
+    refresh_pending: bool,
     addresses: Arc<BTreeMap<IpAddr, LocalAddress>>,
     links: BTreeMap<String, Link>,
     bindings: BTreeMap<IpAddr, Binding>,
@@ -232,6 +233,44 @@ fn ethernet_ceiling(path: &Path) -> Option<u64> {
     (speed > 0 && speed <= 1_000_000).then_some(speed.saturating_mul(125_000))
 }
 
+struct KernelLink {
+    index: u32,
+    total: [u64; 2],
+    ceiling: Option<u64>,
+}
+
+struct KernelSample {
+    at: Instant,
+    links: BTreeMap<String, KernelLink>,
+    addresses: BTreeMap<IpAddr, LocalAddress>,
+}
+
+impl KernelSample {
+    fn capture() -> Option<Self> {
+        let contents = fs::read_to_string("/proc/net/dev").ok()?;
+        let at = Instant::now();
+        let links = counters(&contents)
+            .take(MAX_INTERFACES)
+            .filter_map(|(name, total)| {
+                let path = Path::new("/sys/class/net").join(name);
+                Some((
+                    name.to_owned(),
+                    KernelLink {
+                        index: read_number(&path.join("ifindex"))?,
+                        total,
+                        ceiling: ethernet_ceiling(&path),
+                    },
+                ))
+            })
+            .collect();
+        Some(Self {
+            at,
+            links,
+            addresses: interface_addresses(),
+        })
+    }
+}
+
 impl Book {
     fn reconcile_bindings(&mut self) {
         let mut previous = std::mem::take(&mut self.bindings);
@@ -254,48 +293,90 @@ impl Book {
         }
     }
 
+    fn begin_refresh(&mut self, now: Instant) -> bool {
+        if self.refresh_pending
+            || self
+                .updated
+                .is_some_and(|updated| now.saturating_duration_since(updated) < SAMPLE_INTERVAL)
+        {
+            return false;
+        }
+        self.refresh_pending = true;
+        true
+    }
+
     fn refresh(&mut self, now: Instant) {
-        let elapsed = self
-            .updated
-            .map_or(Duration::ZERO, |updated| now.duration_since(updated));
-        if self.updated.is_some() && elapsed < SAMPLE_INTERVAL {
+        if !self.begin_refresh(now) {
             return;
         }
-        let Ok(contents) = fs::read_to_string("/proc/net/dev") else {
+        // Kernel interface enumeration can block in the driver or netlink.
+        // Leave the last completed observation available to every route
+        // reader while one blocking-pool task collects its replacement.
+        match crate::http_client::io_runtime() {
+            Ok(runtime) => {
+                drop(runtime.spawn_blocking(|| {
+                    let sample = KernelSample::capture();
+                    let mut book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
+                    book.complete_refresh(sample, Instant::now());
+                }));
+            }
+            Err(error) => {
+                self.refresh_pending = false;
+                debug!("interface sampler unavailable: {error:#}");
+            }
+        }
+    }
+
+    fn complete_refresh(&mut self, sample: Option<KernelSample>, completed: Instant) {
+        self.refresh_pending = false;
+        let Some(KernelSample {
+            at: now,
+            links,
+            addresses,
+        }) = sample
+        else {
             self.links.clear();
             self.addresses = Arc::default();
             self.bindings.clear();
-            self.updated = None;
+            self.updated = Some(completed);
             self.overlap = overlap::Learner::default();
             return;
         };
-        let mut seen = BTreeSet::new();
-        for (name, total) in counters(&contents).take(MAX_INTERFACES) {
-            let path = Path::new("/sys/class/net").join(name);
-            let Some(index) = read_number::<u32>(&path.join("ifindex")) else {
-                continue;
-            };
-            seen.insert(name);
-            let link = self.links.entry(name.to_owned()).or_insert_with(|| Link {
+        let elapsed = self.updated.map_or(Duration::ZERO, |updated| {
+            now.saturating_duration_since(updated)
+        });
+        self.links.retain(|name, _| links.contains_key(name));
+        for (
+            name,
+            KernelLink {
                 index,
-                ceiling: ethernet_ceiling(&path),
-                directions: total.map(|bytes| Sample::new(bytes, now)),
-            });
-            if link.index != index {
-                *link = Link {
-                    index,
-                    ceiling: ethernet_ceiling(&path),
-                    directions: total.map(|bytes| Sample::new(bytes, now)),
-                };
-            } else if !elapsed.is_zero() {
-                for (sample, bytes) in link.directions.iter_mut().zip(total) {
-                    sample.update(bytes, now, elapsed);
+                total,
+                ceiling,
+            },
+        ) in links
+        {
+            match self.links.entry(name) {
+                std::collections::btree_map::Entry::Occupied(mut entry)
+                    if entry.get().index == index =>
+                {
+                    let link = entry.get_mut();
+                    if !elapsed.is_zero() {
+                        for (sample, bytes) in link.directions.iter_mut().zip(total) {
+                            sample.update(bytes, now, elapsed);
+                        }
+                    }
+                    link.ceiling = ceiling;
                 }
-                link.ceiling = ethernet_ceiling(&path);
+                entry => {
+                    entry.insert_entry(Link {
+                        index,
+                        ceiling,
+                        directions: total.map(|bytes| Sample::new(bytes, now)),
+                    });
+                }
             }
         }
-        self.links.retain(|name, _| seen.contains(name.as_str()));
-        self.addresses = Arc::new(interface_addresses());
+        self.addresses = Arc::new(addresses);
         self.reconcile_bindings();
         if !elapsed.is_zero() {
             let addresses = &self.addresses;
@@ -379,7 +460,7 @@ impl Drop for Activity {
             || self.counters.generation.load(Ordering::Relaxed) != self.generation;
         self.evidence.record(classify(
             self.start_total,
-            read_number(&self.stat),
+            self.start_total.and_then(|_| read_number(&self.stat)),
             self.bytes,
             overlapped,
         ));
@@ -418,7 +499,6 @@ pub(in crate::dist) fn activity(
             Transfer::UploadWire(_) | Transfer::UploadCas(_) => "tx_bytes",
             Transfer::DownloadCas(_) | Transfer::DownloadWire(_) => "rx_bytes",
         });
-    let start_total = read_number(&stat);
     let start_active = counters.active.fetch_add(1, Ordering::Relaxed);
     let generation = counters
         .generation
@@ -441,6 +521,9 @@ pub(in crate::dist) fn activity(
         counters.unknown_epoch.fetch_add(1, Ordering::Relaxed);
     }
     drop(book);
+    let start_total = (transfer.bytes() >= 1 << 20)
+        .then(|| read_number(&stat))
+        .flatten();
     Some(Activity {
         counters,
         stat,
@@ -712,6 +795,47 @@ pub(in crate::dist) fn advertised_routes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_kernel_refresh_keeps_the_last_topology_available() -> anyhow::Result<()> {
+        let now = Instant::now();
+        let ip = "192.0.2.10".parse::<IpAddr>()?;
+        let mask = "255.255.255.0".parse()?;
+        let sample = |at, index| KernelSample {
+            at,
+            links: BTreeMap::from([(
+                "eth0".into(),
+                KernelLink {
+                    index,
+                    total: [0; 2],
+                    ceiling: None,
+                },
+            )]),
+            addresses: BTreeMap::from([(
+                ip,
+                LocalAddress {
+                    name: "eth0".into(),
+                    mask,
+                    priority: 1,
+                },
+            )]),
+        };
+        let mut book = Book::default();
+        assert!(book.begin_refresh(now));
+        assert!(!book.begin_refresh(now));
+        book.complete_refresh(Some(sample(now, 2)), now);
+        let original = book.bindings[&ip].clone();
+        assert!(!book.begin_refresh(now));
+        let next = now + SAMPLE_INTERVAL;
+        assert!(book.begin_refresh(next));
+        assert!(!book.begin_refresh(next + SAMPLE_INTERVAL));
+        assert_eq!(book.bindings[&ip], original);
+        book.complete_refresh(Some(sample(next, 3)), next);
+        assert_eq!(book.bindings[&ip].index, 3);
+        assert_ne!(book.bindings[&ip].generation, original.generation);
+        assert!(!book.begin_refresh(next));
+        Ok(())
+    }
 
     #[test]
     fn source_binding_generations_track_device_changes_and_address_reappearance()

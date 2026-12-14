@@ -816,8 +816,9 @@ impl RouteBook {
         if !routes.valid() {
             return Vec::new();
         }
+        let mut cold = candidates(routes);
         let mut result = self
-            .ranked(peer, role, routes, Some(transfer), false)
+            .rank_candidates(peer, role, &cold, Some(transfer), false)
             .into_iter()
             .map(|rank| DeliveryRoute {
                 address: rank.address,
@@ -827,7 +828,6 @@ impl RouteBook {
                 verified: rank.verified,
             })
             .collect::<Vec<_>>();
-        let mut cold = candidates(routes);
         let now = Instant::now();
         {
             let samples = self.samples.lock().unwrap_or_else(PoisonError::into_inner);

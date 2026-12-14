@@ -448,6 +448,11 @@ impl NativeStore {
             .map(|(&id, lease)| (id, lease.manifest()))
             .collect();
         let manifest = recipe.compose_verified(&packages)?;
+        #[cfg(target_os = "linux")]
+        let mut links = BTreeMap::new();
+        #[cfg(target_os = "linux")]
+        let (id, blobs) = manifest.identity_and_blobs_with_links(&mut links)?;
+        #[cfg(not(target_os = "linux"))]
         let (id, blobs) = manifest.identity_and_blobs()?;
         Ok(TreeLease {
             data: LeasedContent {
@@ -458,6 +463,8 @@ impl NativeStore {
             manifest: Arc::new(manifest),
             pins: Vec::new(),
             constituents: leases.into_values().collect(),
+            #[cfg(target_os = "linux")]
+            hardlinks: std::sync::OnceLock::from(links),
         })
     }
 
@@ -484,6 +491,8 @@ impl NativeStore {
                 id,
             }],
             constituents: Vec::new(),
+            #[cfg(target_os = "linux")]
+            hardlinks: std::sync::OnceLock::new(),
         })
     }
 
@@ -533,6 +542,8 @@ impl NativeStore {
             manifest: tree.shared_manifest(),
             pins: vec![pin],
             constituents: Vec::new(),
+            #[cfg(target_os = "linux")]
+            hardlinks: std::sync::OnceLock::new(),
         }))
     }
 
@@ -601,6 +612,8 @@ impl NativeStore {
                 manifest: Arc::new(record.manifest),
                 pins: vec![record.pin],
                 constituents: Vec::new(),
+                #[cfg(target_os = "linux")]
+                hardlinks: std::sync::OnceLock::new(),
             }))
     }
 
@@ -769,9 +782,17 @@ pub struct TreeLease {
     manifest: Arc<TreeManifest>,
     pins: Vec<TreePin>,
     constituents: Vec<Arc<Self>>,
+    #[cfg(target_os = "linux")]
+    hardlinks: std::sync::OnceLock<BTreeMap<crate::TreePath, Vec<crate::TreePath>>>,
 }
 
 impl TreeLease {
+    #[cfg(target_os = "linux")]
+    fn hardlinks(&self) -> &BTreeMap<crate::TreePath, Vec<crate::TreePath>> {
+        self.hardlinks
+            .get_or_init(|| self.manifest.hardlink_index())
+    }
+
     pub(crate) fn belongs_to(&self, store: &NativeStore) -> bool {
         Arc::ptr_eq(&self.data.inner, &store.inner)
     }

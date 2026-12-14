@@ -553,6 +553,8 @@ pub enum DependencyDecision {
     Verified {
         evidence: ContentId,
         incremental_guard: ContentId,
+        /// Only the inputs consumed by the approved attempt are needed for replay.
+        seed: Box<RuntimeSeed>,
     },
 }
 
@@ -780,9 +782,12 @@ impl DependencyResolution {
             (
                 DependencyRequest::Runtime(receipt),
                 DependencyDecision::Verified {
-                    incremental_guard, ..
+                    incremental_guard,
+                    seed,
+                    ..
                 },
             ) => {
+                seed.validate()?;
                 ensure!(
                     &self.root == previous
                         && self.root.id == attempt_root
@@ -790,17 +795,22 @@ impl DependencyResolution {
                         && stable_attempt,
                     "runtime approval requires one unchanged immutable attempt root"
                 );
-                ensure!(
-                    receipt
-                        .incremental_guard
-                        .is_none_or(|guard| guard == *incremental_guard),
-                    "runtime approval cannot change a restored incremental proof"
-                );
+                validate_approved_guard(receipt, *incremental_guard)?;
             }
             _ => anyhow::bail!("dependency decision does not match the observed request"),
         }
         Ok(())
     }
+}
+
+fn validate_approved_guard(receipt: &RuntimeReceipt, incremental_guard: ContentId) -> Result<()> {
+    ensure!(
+        receipt
+            .incremental_guard
+            .is_none_or(|guard| guard == incremental_guard),
+        "runtime approval cannot change a restored incremental proof"
+    );
+    Ok(())
 }
 
 /// A discovery receipt contains only the observed invocations, never final
@@ -824,9 +834,17 @@ pub struct RuntimeSeed {
 }
 
 impl RuntimeSeed {
-    fn from_root<'a>(
+    /// Select the replay coordinates from an already reconciled attempt.
+    /// The admitted execution root is not modified: unconsumed speculative
+    /// inputs have no bearing on the completed result.
+    ///
+    /// # Errors
+    /// A runtime layer is missing or the selected coordinates conflict.
+    pub fn selected<'a>(
         root: &ExecutionRoot,
         mut manifest: impl FnMut(TreeId) -> Result<&'a TreeManifest>,
+        content: &BTreeSet<TreePath>,
+        topology: &BTreeSet<TreePath>,
     ) -> Result<Self> {
         let mut seed = Self::default();
         for layer in &root.recipe.layers {
@@ -834,9 +852,15 @@ impl RuntimeSeed {
                 continue;
             }
             for (path, entry) in &manifest(layer.tree)?.entries {
+                let read = content.contains(path) || layer.kind.is_link_source();
+                if !read && !topology.contains(path) {
+                    continue;
+                }
                 if matches!(entry, TreeEntry::Directory(_)) {
                     seed.directories.insert(path.clone());
-                } else if layer.kind.is_membership() && matches!(entry, TreeEntry::File { .. }) {
+                } else if matches!(entry, TreeEntry::File { .. })
+                    && (layer.kind.is_membership() || !read)
+                {
                     seed.membership.insert(path.clone());
                 } else {
                     seed.content.insert(path.clone());
@@ -844,10 +868,28 @@ impl RuntimeSeed {
                         seed.archive_projections.insert(path.clone());
                     }
                 }
+                for parent in path.ancestors() {
+                    seed.directories.insert(TreePath::new(parent.to_vec())?);
+                }
             }
         }
         seed.membership.retain(|path| !seed.content.contains(path));
+        seed.validate()?;
         Ok(seed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_root<'a>(
+        root: &ExecutionRoot,
+        mut manifest: impl FnMut(TreeId) -> Result<&'a TreeManifest>,
+    ) -> Result<Self> {
+        let mut all = BTreeSet::new();
+        for layer in &root.recipe.layers {
+            if layer.kind.is_runtime() {
+                all.extend(manifest(layer.tree)?.entries.keys().cloned());
+            }
+        }
+        Self::selected(root, manifest, &all, &all)
     }
 
     fn validate(&self) -> Result<()> {
@@ -1011,6 +1053,7 @@ impl DependencyDiscovery {
         requests: impl IntoIterator<Item = DependencyRequest>,
         root: &ExecutionRoot,
         working: Option<&WorkingProducer>,
+        seed: Option<RuntimeSeed>,
         mut manifest: impl FnMut(TreeId) -> Result<&'a TreeManifest>,
     ) -> Result<Self> {
         let mut links = Vec::new();
@@ -1069,7 +1112,7 @@ impl DependencyDiscovery {
             }
             let runtime = RuntimeReplay {
                 links,
-                seed: RuntimeSeed::from_root(root, &mut manifest)?,
+                seed: seed.context("missing approved runtime replay seed")?,
                 receipt: *receipt,
             };
             if let Some(producer) = working {
@@ -1158,6 +1201,7 @@ impl DependencyDiscovery {
     pub fn manifest(&self) -> Result<ResultManifest> {
         let bytes = self.encode()?;
         Ok(ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::from([(
                 DEPENDENCY_DISCOVERY_OUTPUT.into(),
                 Artifact::File {

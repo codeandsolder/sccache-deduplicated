@@ -8,7 +8,7 @@ use crate::build_runtime::{
     wire::{
         ActionRequest, DependencyDecision, DependencyDemand, DependencyDiscovery,
         DependencyInputTransition, DependencyRequest, DependencyResolution, LinkContinuation,
-        LinkOutputs, LinkRequest, LinkResponse, RuntimeDependencies,
+        LinkOutputs, LinkRequest, LinkResponse, RuntimeDependencies, RuntimeSeed,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -30,6 +30,7 @@ pub(super) struct DependencyExecution<'a> {
     initial_inputs: BTreeSet<TreeId>,
     leases: Vec<Arc<TreeLease>>,
     requests: Vec<DependencyRequest>,
+    approved_seed: Option<RuntimeSeed>,
     reuse_incremental: bool,
     early_request_bytes: u64,
 }
@@ -58,6 +59,7 @@ impl<'a> DependencyExecution<'a> {
             initial_inputs: context.spec.input_trees(),
             leases: inputs.to_vec(),
             requests: Vec::new(),
+            approved_seed: None,
             reuse_incremental: true,
             early_request_bytes: 0,
         })
@@ -291,6 +293,7 @@ impl<'a> DependencyExecution<'a> {
                 .action_request()?
                 .working_producer
                 .as_ref(),
+            self.approved_seed,
             |id| {
                 Ok(self
                     .leases
@@ -479,7 +482,9 @@ impl<'a> DependencyExecution<'a> {
                     DependencyDecision::Verified {
                         evidence: id,
                         incremental_guard,
+                        seed,
                     } => {
+                        state.borrow_mut().approved_seed = Some(*seed);
                         evidence.set(Some(id));
                         Ok(Some(incremental_guard))
                     }

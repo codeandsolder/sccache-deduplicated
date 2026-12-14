@@ -273,7 +273,10 @@ impl InstallationCatalog {
         let Some(clock) = MetadataClock::capture() else {
             return Ok((catalog, report));
         };
-        for (&id, source) in prepared.content.0.iter() {
+        let Some(sources) = prepared.content.local_sources() else {
+            return Ok((catalog, report));
+        };
+        for (&id, source) in sources {
             let Some(PreparedSource::File(files)) = &source.local else {
                 continue;
             };

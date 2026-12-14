@@ -301,6 +301,7 @@ fn query_information(
     cwd: &Path,
     environment: &BTreeMap<OsString, OsString>,
     arguments: Vec<OsString>,
+    reuse: crate::compiler::compiler_query::Reuse,
 ) -> Result<std::process::Output> {
     crate::compiler::compiler_query::run_sync(
         program,
@@ -310,7 +311,7 @@ fn query_information(
             .map(|(key, value)| (key.clone(), value.clone())),
         arguments,
         None,
-        crate::compiler::compiler_query::Reuse::Verified,
+        reuse,
     )
 }
 
@@ -326,7 +327,13 @@ fn query_version(
         .filter(|pair| pair[0] == "-flavor")
         .map_or_else(Vec::new, <[OsString]>::to_vec);
     query.push("--version".into());
-    let version = query_information(program, cwd, environment, query)?;
+    let version = query_information(
+        program,
+        cwd,
+        environment,
+        query,
+        crate::compiler::compiler_query::Reuse::InstalledInformation,
+    )?;
     ensure!(
         version.status.success(),
         "query selected tool version: {}",
@@ -382,6 +389,7 @@ impl BfdScriptDirectory {
                 "-T".into(),
                 absent.as_os_str().to_owned(),
             ],
+            crate::compiler::compiler_query::Reuse::InstalledInformation,
         )?;
         ensure!(
             !output.status.success(),
@@ -469,7 +477,13 @@ fn native_driver_target(
     mut arguments: Vec<OsString>,
 ) -> Result<bool> {
     arguments.push("-dumpmachine".into());
-    let target = query_information(program, cwd, environment, arguments)?;
+    let target = query_information(
+        program,
+        cwd,
+        environment,
+        arguments,
+        crate::compiler::compiler_query::Reuse::Verified,
+    )?;
     ensure!(target.status.success(), "query C link target");
     let target = std::str::from_utf8(&target.stdout)?.trim();
     Ok(target.contains("linux") && native_arch(target.split('-').next().unwrap_or_default()))
@@ -1020,6 +1034,41 @@ impl GccLtoPlan {
 
     pub(super) fn selects_plugin(&self, plugin: &OsStr) -> bool {
         self.plugin.as_deref() == Some(plugin)
+    }
+
+    /// Reuse installed LTO tools without asking the driver for another plan.
+    /// Explicit helper search overrides can select a different LTRANS
+    /// frontend from the one already identified in the normal driver plan.
+    pub(super) fn managed_tools(
+        &self,
+        input: &LinkInputs,
+        capture: &CapturedInvocation,
+        managed: &crate::server::shared::installations::ManagedEnvironment,
+    ) -> Result<bool> {
+        if self
+            .search_arguments
+            .iter()
+            .any(|arg| arg.as_encoded_bytes().starts_with(b"-B"))
+            || capture.environment.iter().any(|(name, value)| {
+                !value.is_empty()
+                    && matches!(
+                        name.to_str(),
+                        Some("GCC_EXEC_PREFIX" | "COMPILER_PATH" | "MAKE")
+                    )
+            })
+        {
+            return Ok(false);
+        }
+        let cwd = input.physical(&capture.cwd)?;
+        let mut environment = environment(input, capture)?;
+        environment.extend(self.collect_environment.clone());
+        for name in [&self.driver, &self.wrapper] {
+            let path = locate(name, &cwd, &environment, input)?;
+            if managed.file(&path)?.is_none() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     pub(super) fn extend_tools(
@@ -1716,6 +1765,7 @@ fn configured_bfd_sysroot(
         cwd,
         &bfd_information_environment(environment),
         vec!["--print-sysroot".into()],
+        crate::compiler::compiler_query::Reuse::InstalledInformation,
     )?;
     ensure!(output.status.success(), "query configured GNU ld sysroot");
     let Some(root) = parse_bfd_sysroot(&output.stdout)? else {
@@ -1777,6 +1827,11 @@ fn gnu_linker_defaults(
     if let Some(emulation) = selection.emulation {
         query.extend(["-m".into(), emulation]);
     }
+    let reuse = if selection.sysroot.is_some() {
+        crate::compiler::compiler_query::Reuse::Verified
+    } else {
+        crate::compiler::compiler_query::Reuse::InstalledInformation
+    };
     if let Some(sysroot) = selection.sysroot {
         let sysroot = if sysroot.is_absolute() && sysroot != Path::new("/") {
             input.physical(&sysroot)?
@@ -1801,6 +1856,7 @@ fn gnu_linker_defaults(
         cwd,
         &bfd_information_environment(environment),
         query,
+        reuse,
     )?;
     ensure!(output.status.success(), "query GNU ld search directories");
     let name = if selection.format.is_some() {

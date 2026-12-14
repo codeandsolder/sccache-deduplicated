@@ -32,6 +32,7 @@ pub(super) struct CompileGraph {
     pub tools: BTreeSet<PathBuf>,
     pub directories: BTreeSet<PathBuf>,
     pub source_probe: Option<SourceProbe>,
+    pub(super) pending_dependencies: Vec<Vec<OsString>>,
 }
 
 fn gcc_frontend(program: &Path) -> bool {
@@ -610,6 +611,119 @@ impl CompileGraph {
         Ok(())
     }
 
+    fn add_observations(&mut self, paths: DiscoveryPaths) {
+        self.inputs.extend(paths.files);
+        self.inputs.extend(paths.executed_files);
+        self.inputs.extend(paths.interpreter_files);
+        self.directories.extend(paths.directories);
+    }
+
+    fn scan_dependencies(
+        &mut self,
+        (driver, cwd, private): (&Path, &Path, &Path),
+        environment: &BTreeMap<OsString, OsString>,
+        queries: Vec<Vec<OsString>>,
+        stdin: Option<&[u8]>,
+        modules: Option<&gcc_modules::ModuleAction<'_>>,
+    ) -> Result<()> {
+        let mut environment = environment.clone();
+        environment.insert("TMPDIR".into(), private.as_os_str().to_owned());
+        for query in queries {
+            let (mut result, mut observed) = DiscoveryPaths::query_native(
+                driver,
+                &query,
+                cwd,
+                &environment,
+                private,
+                &self.generated,
+                stdin,
+                crate::build_runtime::DiscoveryMode::NormalizeAndObserve,
+            )?;
+            let opened = std::mem::take(&mut observed.opened_files);
+            self.add_observations(observed);
+            if modules.is_some() && !result.status.success() {
+                result.stdout.clear();
+                return Err(crate::errors::ProcessError(result).into());
+            }
+            ensure!(
+                result.status.success(),
+                "compound compiler dependency discovery failed: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            ensure!(
+                !result.stdout.is_empty(),
+                "compound dependency discovery produced no dependency rule"
+            );
+            if let Some(modules) = modules {
+                self.record_module_query(modules, &result, cwd, &opened)?;
+            } else {
+                self.inputs.extend(
+                    make_dependencies(&result.stdout)?
+                        .into_iter()
+                        .map(|path| cwd.join(path)),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_inputs(&mut self, stdin: bool) -> Result<()> {
+        let null_input = self.inputs.remove(Path::new("/dev/null"));
+        self.inputs.retain(|path| !self.generated.contains(path));
+        ensure!(
+            !self.inputs.is_empty() || stdin || null_input,
+            "compound compiler has no declared source inputs"
+        );
+        Ok(())
+    }
+
+    /// The ordinary source scan runs once, in the environment selected for
+    /// execution. If relocation needs the preprocessed stream, its observed
+    /// file closure supplies the dependencies as well. AST/module queries
+    /// retain their specialized earlier discovery.
+    pub(super) fn resolve_pending_source(
+        &mut self,
+        driver: &Path,
+        cwd: &Path,
+        environment: &BTreeMap<OsString, OsString>,
+        project: bool,
+    ) -> Result<Option<SourceObservation>> {
+        let queries = std::mem::take(&mut self.pending_dependencies);
+        if queries.is_empty() {
+            return Ok(None);
+        }
+        let probe = self
+            .source_probe
+            .take()
+            .context("missing ordinary source probe")?;
+        if project {
+            match probe.observe(driver, cwd, environment, &self.generated) {
+                Ok((source, observed)) => {
+                    self.add_observations(observed);
+                    self.finish_inputs(false)?;
+                    return Ok(Some(source));
+                }
+                Err(error) => {
+                    // A -M query can still describe a source action whose
+                    // -E output cannot be used for coordinate lowering.
+                    debug!("compound source projection unavailable: {error:#}");
+                }
+            }
+        }
+        let private = tempfile::Builder::new()
+            .prefix("sccache-compound-dependencies-")
+            .tempdir()?;
+        self.scan_dependencies(
+            (driver, cwd, private.path()),
+            environment,
+            queries,
+            None,
+            None,
+        )?;
+        self.finish_inputs(false)?;
+        Ok(None)
+    }
+
     pub(super) fn discover(
         driver: &Path,
         stages: &[(PathBuf, Vec<OsString>)],
@@ -670,57 +784,27 @@ impl CompileGraph {
                 .iter()
                 .any(|(program, args)| preprocesses(program, args))
         {
-            // Make dependency rules do not describe all successful
-            // preprocessor path observations (GCC __has_include, for
-            // example). Capture those observations in the same scan.
-            let mut environment = environment.clone();
-            environment.insert("TMPDIR".into(), private.as_os_str().to_owned());
-            for query in architecture_dependency_queries(query)? {
-                let (mut result, observed) = DiscoveryPaths::query_native(
-                    driver,
-                    &query,
-                    cwd,
-                    &environment,
-                    private,
-                    &graph.generated,
+            let queries = architecture_dependency_queries(query)?;
+            if modules.is_none()
+                && stdin.is_none()
+                && graph.source_probe.is_some()
+                && !crate::compiler::c_driver_environment::opaque_driver_extension(arguments)
+            {
+                graph.pending_dependencies = queries;
+            } else {
+                graph.scan_dependencies(
+                    (driver, cwd, private),
+                    environment,
+                    queries,
                     stdin,
-                    crate::build_runtime::DiscoveryMode::NormalizeAndObserve,
+                    modules.as_ref(),
                 )?;
-                graph.inputs.extend(observed.files);
-                graph.inputs.extend(observed.executed_files);
-                graph.inputs.extend(observed.interpreter_files);
-                graph.directories.extend(observed.directories);
-                if modules.is_some() && !result.status.success() {
-                    result.stdout.clear();
-                    return Err(crate::errors::ProcessError(result).into());
-                }
-                ensure!(
-                    result.status.success(),
-                    "compound compiler dependency discovery failed: {}",
-                    String::from_utf8_lossy(&result.stderr)
-                );
-                ensure!(
-                    !result.stdout.is_empty(),
-                    "compound dependency discovery produced no dependency rule"
-                );
-                if let Some(modules) = &modules {
-                    graph.record_module_query(modules, &result, cwd, &observed.opened_files)?;
-                } else {
-                    graph.inputs.extend(
-                        make_dependencies(&result.stdout)?
-                            .into_iter()
-                            .map(|path| cwd.join(path)),
-                    );
-                }
             }
         }
         add_assembler_sources(cwd, stages, &mut graph, stdin)?;
-        let null_input = graph.inputs.remove(Path::new("/dev/null"));
-        graph.inputs.retain(|path| !graph.generated.contains(path));
-        ensure!(
-            !graph.inputs.is_empty() || stdin.is_some() || null_input,
-            "compound compiler has no declared source inputs"
-        );
+        if graph.pending_dependencies.is_empty() {
+            graph.finish_inputs(stdin.is_some())?;
+        }
         Ok(graph)
     }
 }
@@ -765,8 +849,9 @@ mod tests {
         )?;
         let (link, stages) = crate::compiler::driver_plan::dry_commands(&output.stderr)?;
         assert!(link.is_none());
-        let graph =
+        let mut graph =
             CompileGraph::discover(compiler, &stages, &args, root, &environment, &private, None)?;
+        graph.resolve_pending_source(compiler, root, &environment, false)?;
         assert!(graph.inputs.contains(&root.join("arm.h")));
         assert!(graph.inputs.contains(&root.join("intel.h")));
         assert!(graph.outputs.contains(&root.join("universal.o")));
@@ -834,6 +919,79 @@ mod tests {
         )?;
         assert!(!found.inputs.contains(&present));
         assert!(!found.inputs.contains(&forced));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires GCC, Clang and Linux ptrace"]
+    fn compound_projection_captures_all_source_dependencies_in_one_scan() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let private = root.join("discovery");
+        std::fs::create_dir(&private)?;
+        for (name, contents) in [
+            ("first.c", "#include \"first.h\"\nint first = FIRST;\n"),
+            (
+                "second.c",
+                "#if __has_include(\"present.h\")\n#include \"second.h\"\n#endif\nint second = SECOND;\n",
+            ),
+            ("first.h", "#define FIRST 1\n"),
+            ("second.h", "#define SECOND 2\n"),
+            ("present.h", "#error existence-only input\n"),
+        ] {
+            std::fs::write(root.join(name), contents)?;
+        }
+        let args = ["first.c", "second.c", "-o", "program"].map(OsString::from);
+        let environment = BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())]);
+        for compiler in ["/usr/bin/gcc", "/usr/bin/clang"] {
+            let compiler = Path::new(compiler);
+            let (output, _) = crate::compiler::driver_plan::query_driver(
+                compiler,
+                &args,
+                root,
+                &environment,
+                &private,
+            )?;
+            let (_, stages) = crate::compiler::driver_plan::dry_commands(&output.stderr)?;
+            let scan_log = root.join("scans");
+            std::fs::write(&scan_log, b"")?;
+            let wrapper = root.join("scan-driver");
+            // An extra dependency-only invocation is a regression. Record
+            // each source query while still running the actual frontend.
+            std::fs::write(
+                &wrapper,
+                format!(
+                    "#!/bin/sh\nprintf x >> '{}'\nexec '{}' \"$@\"\n",
+                    scan_log.display(),
+                    compiler.display(),
+                ),
+            )?;
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))?;
+            let mut graph = CompileGraph::discover(
+                &wrapper,
+                &stages,
+                &args,
+                root,
+                &environment,
+                &private,
+                None,
+            )?;
+            graph.generated.insert(scan_log.clone());
+            assert!(
+                graph
+                    .resolve_pending_source(&wrapper, root, &environment, true)?
+                    .is_some()
+            );
+            assert_eq!(std::fs::read(&scan_log)?, b"x");
+            for name in ["first.c", "second.c", "first.h", "second.h", "present.h"] {
+                assert!(
+                    graph.inputs.contains(&root.join(name)),
+                    "missing {name} for {compiler:?}"
+                );
+            }
+            assert!(!graph.inputs.contains(&scan_log));
+        }
         Ok(())
     }
 

@@ -165,6 +165,7 @@ mod tests {
 
     fn result(byte: u8) -> Result<Arc<Manifest>> {
         Manifest::new(ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::from([(
                 "obj".into(),
                 Artifact::File {

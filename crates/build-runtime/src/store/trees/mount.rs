@@ -10,7 +10,7 @@ use std::{
         fs::{MetadataExt, PermissionsExt, symlink},
     },
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, SystemTime},
 };
 
@@ -34,16 +34,59 @@ use crate::{
 const TTL: Duration = Duration::from_secs(3600);
 
 enum Kind {
-    Directory(Vec<(OsString, INodeNo)>),
+    Directory(OnceLock<Directory>),
     File(BlobRef),
     Symlink(Vec<u8>),
 }
 
+struct Directory {
+    children: Vec<OsString>,
+    subdirectories: usize,
+}
+
 struct Node {
+    path: Vec<u8>,
     kind: Kind,
     metadata: TreeMetadata,
     parent: INodeNo,
-    nlink: u32,
+}
+
+impl Node {
+    fn directory<'a>(&'a self, manifest: &TreeManifest) -> Option<&'a Directory> {
+        let Kind::Directory(directory) = &self.kind else {
+            return None;
+        };
+        Some(directory.get_or_init(|| {
+            let mut children = Vec::new();
+            let mut subdirectories = 0;
+            for (path, entry) in manifest.direct_children(&self.path) {
+                let (_, name) = path.parent_and_name();
+                children.push(OsStr::from_bytes(name).to_owned());
+                subdirectories += usize::from(matches!(entry, TreeEntry::Directory(_)));
+            }
+            Directory {
+                children,
+                subdirectories,
+            }
+        }))
+    }
+
+    const fn file_type(&self) -> FileType {
+        match self.kind {
+            Kind::Directory(_) => FileType::Directory,
+            Kind::File(_) => FileType::RegularFile,
+            Kind::Symlink(_) => FileType::Symlink,
+        }
+    }
+
+    fn child_path(&self, name: &OsStr) -> Vec<u8> {
+        let name = name.as_bytes();
+        if self.path.is_empty() {
+            name.to_vec()
+        } else {
+            [&self.path[..], b"/", name].concat()
+        }
+    }
 }
 
 // FUSE page-cache reads must deliver the entire requested logical range
@@ -67,7 +110,7 @@ struct OpenHandles {
 
 struct VirtualFs {
     lease: Arc<TreeLease>,
-    nodes: HashMap<INodeNo, Node>,
+    nodes: Mutex<HashMap<INodeNo, Arc<Node>>>,
     handles: Mutex<OpenHandles>,
     uid: u32,
     gid: u32,
@@ -90,131 +133,102 @@ fn inode_for_path(path: &[u8]) -> INodeNo {
 
 impl VirtualFs {
     fn new(lease: Arc<TreeLease>, check: &mut crate::Checkpoint<'_>) -> Result<Self> {
-        let root = lease.manifest().root;
-        let mut nodes = HashMap::from([(
-            INodeNo::ROOT,
-            Node {
-                kind: Kind::Directory(Vec::new()),
-                metadata: root,
-                parent: INodeNo::ROOT,
-                nlink: 2,
-            },
-        )]);
-        for (path, entry) in &lease.manifest().entries {
-            check()?;
-            if matches!(entry, TreeEntry::Hardlink(_)) {
-                continue;
-            }
-            let (parent_path, name) = path.parent_and_name();
-            let parent = inode_for_path(parent_path);
-            let (kind, metadata) = match entry {
-                TreeEntry::Directory(meta) => (Kind::Directory(Vec::new()), *meta),
-                TreeEntry::File { blob, metadata } => (Kind::File(*blob), *metadata),
-                TreeEntry::Symlink { target, modified } => (
-                    Kind::Symlink(target.clone()),
-                    TreeMetadata {
-                        mode: 0o777,
-                        modified: *modified,
-                    },
-                ),
-                TreeEntry::Hardlink(_) => unreachable!("hardlinks handled in second pass"),
-            };
-            let ino = inode_for_path(path.as_bytes());
-            let is_dir = matches!(&kind, Kind::Directory(_));
-            ensure!(
-                nodes
-                    .insert(
-                        ino,
-                        Node {
-                            kind,
-                            metadata,
-                            parent,
-                            nlink: if is_dir { 2 } else { 1 },
-                        }
-                    )
-                    .is_none(),
-                "virtual inode identity collision at {path:?}"
-            );
-            let parent_node = nodes
-                .get_mut(&parent)
-                .context("missing FUSE parent directory")?;
-            let Kind::Directory(children) = &mut parent_node.kind else {
-                anyhow::bail!("FUSE parent is not a directory");
-            };
-            children.push((OsStr::from_bytes(name).to_owned(), ino));
-            if is_dir {
-                parent_node.nlink = parent_node
-                    .nlink
-                    .checked_add(1)
-                    .context("FUSE directory link count overflow")?;
-            }
-        }
-        for (path, entry) in &lease.manifest().entries {
-            check()?;
-            let TreeEntry::Hardlink(target) = entry else {
-                continue;
-            };
-            let (parent_path, name) = path.parent_and_name();
-            let parent = inode_for_path(parent_path);
-            let ino = inode_for_path(target.as_bytes());
-            let target = nodes
-                .get_mut(&ino)
-                .context("missing FUSE hardlink target")?;
-            ensure!(
-                matches!(target.kind, Kind::File(_) | Kind::Symlink(_)),
-                "hardlink target must be a regular file or symlink"
-            );
-            target.nlink = target
-                .nlink
-                .checked_add(1)
-                .context("FUSE file link count overflow")?;
-            let parent_node = nodes
-                .get_mut(&parent)
-                .context("missing FUSE hardlink parent")?;
-            let Kind::Directory(children) = &mut parent_node.kind else {
-                anyhow::bail!("FUSE hardlink parent is not a directory");
-            };
-            children.push((OsStr::from_bytes(name).to_owned(), ino));
-        }
-        Self::sort_children(&mut nodes, check)?;
-        Ok(Self {
+        check()?;
+        // The leased manifest is the ordered namespace index. Only the
+        // root is needed until the first actual filesystem lookup.
+        let filesystem = Self {
             lease,
-            nodes,
+            nodes: Mutex::new(HashMap::new()),
             handles: Mutex::new(OpenHandles {
                 next: 1,
                 readers: BTreeMap::new(),
             }),
             uid: rustix::process::geteuid().as_raw(),
             gid: rustix::process::getegid().as_raw(),
-        })
+        };
+        filesystem.register(b"")?;
+        Ok(filesystem)
     }
 
-    fn sort_children(
-        nodes: &mut HashMap<INodeNo, Node>,
-        check: &mut crate::Checkpoint<'_>,
-    ) -> Result<()> {
-        // The namespace is immutable after construction. A sorted array
-        // preserves byte-name order for lookup and makes continuation cookies
-        // direct indices instead of walking the preceding tree entries.
-        for node in nodes.values_mut() {
-            check()?;
-            if let Kind::Directory(children) = &mut node.kind {
-                children.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-                ensure!(
-                    children.windows(2).all(|pair| pair[0].0 != pair[1].0),
-                    "duplicate FUSE child"
-                );
-            }
+    fn register(&self, requested: &[u8]) -> Result<(INodeNo, Arc<Node>)> {
+        let tree = self.lease.manifest();
+        let mut path = requested;
+        let mut entry = if path.is_empty() {
+            None
+        } else {
+            Some(tree.entries.get(path).context("missing virtual path")?)
+        };
+        if let Some(TreeEntry::Hardlink(target)) = entry {
+            path = target.as_bytes();
+            entry = Some(
+                tree.entries
+                    .get(target)
+                    .context("missing hardlink target")?,
+            );
         }
-        Ok(())
+        let ino = inode_for_path(path);
+        let mut nodes = self
+            .nodes
+            .lock()
+            .map_err(|_| anyhow::anyhow!("virtual inode table poisoned"))?;
+        if let Some(node) = nodes.get(&ino) {
+            ensure!(node.path == path, "virtual inode identity collision");
+            return Ok((ino, Arc::clone(node)));
+        }
+        let (kind, metadata) = match entry {
+            None => (Kind::Directory(OnceLock::new()), tree.root),
+            Some(TreeEntry::Directory(metadata)) => (Kind::Directory(OnceLock::new()), *metadata),
+            Some(TreeEntry::File { blob, metadata }) => (Kind::File(*blob), *metadata),
+            Some(TreeEntry::Symlink { target, modified }) => (
+                Kind::Symlink(target.clone()),
+                TreeMetadata {
+                    mode: 0o777,
+                    modified: *modified,
+                },
+            ),
+            Some(TreeEntry::Hardlink(_)) => anyhow::bail!("indirect virtual hardlink"),
+        };
+        let parent = path
+            .iter()
+            .rposition(|byte| *byte == b'/')
+            .map_or(&b""[..], |index| &path[..index]);
+        let node = Arc::new(Node {
+            path: path.to_vec(),
+            kind,
+            metadata,
+            parent: inode_for_path(parent),
+        });
+        nodes.insert(ino, Arc::clone(&node));
+        drop(nodes);
+        Ok((ino, node))
     }
 
-    fn node(&self, ino: INodeNo) -> Option<&Node> {
-        self.nodes.get(&ino)
+    fn node(&self, ino: INodeNo) -> Option<Arc<Node>> {
+        self.nodes.lock().ok()?.get(&ino).cloned()
+    }
+
+    fn link_count(&self, node: &Node) -> Result<u32> {
+        if let Some(directory) = node.directory(self.lease.manifest()) {
+            return u32::try_from(directory.subdirectories)?
+                .checked_add(2)
+                .context("directory link count overflow");
+        }
+        let aliases = self
+            .lease
+            .hardlinks()
+            .get(node.path.as_slice())
+            .map_or(0, Vec::len);
+        u32::try_from(aliases)?
+            .checked_add(1)
+            .context("file link count overflow")
     }
 
     fn attr(&self, ino: INodeNo) -> Result<FileAttr> {
         let node = self.node(ino).context("missing virtual inode")?;
+        self.node_attr(ino, &node)
+    }
+
+    fn node_attr(&self, ino: INodeNo, node: &Node) -> Result<FileAttr> {
         let (kind, allocation) = match &node.kind {
             Kind::Directory(_) => (FileType::Directory, LogicalAllocation::directory()),
             Kind::File(blob) => (FileType::RegularFile, LogicalAllocation::file(blob.size)),
@@ -234,7 +248,7 @@ impl VirtualFs {
             crtime: time,
             kind,
             perm: u16::try_from(node.metadata.mode & 0o777)?,
-            nlink: node.nlink,
+            nlink: self.link_count(node)?,
             uid: self.uid,
             gid: self.gid,
             rdev: 0,
@@ -277,14 +291,16 @@ impl Filesystem for VirtualFs {
     }
 
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        let found = self.node(parent).and_then(|node| match &node.kind {
-            Kind::Directory(children) => children
-                .binary_search_by(|(child, _)| child.as_os_str().cmp(name))
-                .ok()
-                .map(|index| children[index].1),
-            _ => None,
+        let found = self.node(parent).and_then(|node| {
+            if !matches!(node.kind, Kind::Directory(_))
+                || name.is_empty()
+                || name.as_bytes().contains(&b'/')
+            {
+                return None;
+            }
+            self.register(&node.child_path(name)).ok()
         });
-        match found.and_then(|ino| self.attr(ino).ok()) {
+        match found.and_then(|(ino, node)| self.node_attr(ino, &node).ok()) {
             Some(attr) => reply.entry(&TTL, &attr, Generation(0)),
             None => reply.error(Errno::ENOENT),
         }
@@ -307,7 +323,8 @@ impl Filesystem for VirtualFs {
     }
 
     fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
-        match self.node(ino).map(|node| &node.kind) {
+        let node = self.node(ino);
+        match node.as_deref().map(|node| &node.kind) {
             Some(Kind::Symlink(target)) => reply.data(target),
             _ => reply.error(Errno::EINVAL),
         }
@@ -325,26 +342,23 @@ impl Filesystem for VirtualFs {
             reply.error(Errno::ENOENT);
             return;
         };
-        let Kind::Directory(children) = &node.kind else {
+        let Some(directory) = node.directory(self.lease.manifest()) else {
             reply.error(Errno::ENOTDIR);
             return;
         };
         crate::fuse_session::reply_directory(
             reply,
             offset,
-            children.len().saturating_add(2),
+            directory.children.len().saturating_add(2),
             |index| match index {
                 0 => Ok((ino, FileType::Directory, OsStr::new("."))),
                 1 => Ok((node.parent, FileType::Directory, OsStr::new(".."))),
                 _ => {
-                    let (name, child) = &children[index - 2];
-                    let kind = match self.node(*child).map(|node| &node.kind) {
-                        Some(Kind::Directory(_)) => FileType::Directory,
-                        Some(Kind::File(_)) => FileType::RegularFile,
-                        Some(Kind::Symlink(_)) => FileType::Symlink,
-                        None => return Err(Errno::EIO),
-                    };
-                    Ok((*child, kind, name.as_os_str()))
+                    let name = &directory.children[index - 2];
+                    let (child, entry) = self
+                        .register(&node.child_path(name))
+                        .map_err(|_| Errno::EIO)?;
+                    Ok((child, entry.file_type(), name.as_os_str()))
                 }
             },
         );
@@ -362,7 +376,8 @@ impl Filesystem for VirtualFs {
             reply.error(Errno::EROFS);
             return;
         }
-        let Some(Kind::File(blob)) = self.node(ino).map(|node| &node.kind) else {
+        let node = self.node(ino);
+        let Some(Kind::File(blob)) = node.as_deref().map(|node| &node.kind) else {
             reply.error(Errno::EISDIR);
             return;
         };
@@ -601,12 +616,15 @@ impl MountedTree {
                 .iter()
                 .position(|region| region.as_os_str().is_empty() || path.starts_with(region))
         };
-        self.manifest().entries.iter().any(|(path, entry)| {
-            let TreeEntry::Hardlink(target) = entry else {
-                return false;
-            };
-            region_for(path.as_bytes()) != region_for(target.as_bytes())
-        })
+        self.target_lease()
+            .hardlinks()
+            .iter()
+            .any(|(target, aliases)| {
+                let target = region_for(target.as_bytes());
+                aliases
+                    .iter()
+                    .any(|path| region_for(path.as_bytes()) != target)
+            })
     }
 
     /// Build a private output-directory view. Hardlinks crossing output
@@ -841,6 +859,84 @@ mod tests {
     use super::super::overlay::compatible_regular_file_overlays;
     use super::*;
     use crate::{Eviction, NativeStore};
+
+    #[test]
+    fn composed_filesystem_resolves_unvisited_aliases_and_directory_attributes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = NativeStore::open(&temp.path().join("store"))?;
+        let metadata = TreeMetadata::COMPILER_DIRECTORY;
+        let path = |bytes: &[u8]| TreePath::new(bytes.to_vec());
+        let staged = store.stage(&b"tool"[..])?;
+        let original = path(b"usr/lib/tool")?;
+        let base = store.publish_tree_pinned(
+            &TreeManifest {
+                root: metadata,
+                entries: BTreeMap::from([
+                    (path(b"usr")?, TreeEntry::Directory(metadata)),
+                    (path(b"usr/lib")?, TreeEntry::Directory(metadata)),
+                    (path(b"usr/libexec")?, TreeEntry::Directory(metadata)),
+                    (
+                        original.clone(),
+                        TreeEntry::File {
+                            blob: staged.reference(),
+                            metadata,
+                        },
+                    ),
+                    (
+                        path(b"usr/libexec/alias")?,
+                        TreeEntry::Hardlink(original.clone()),
+                    ),
+                ]),
+            },
+            vec![staged],
+        )?;
+        let dynamic = store.publish_tree_pinned(
+            &TreeManifest {
+                root: metadata,
+                entries: BTreeMap::from([
+                    (path(b"project")?, TreeEntry::Directory(metadata)),
+                    (
+                        path(b"project/tool")?,
+                        TreeEntry::Symlink {
+                            target: b"/usr/lib/tool".to_vec(),
+                            modified: metadata.modified,
+                        },
+                    ),
+                    (
+                        path(b"project/other-tool")?,
+                        TreeEntry::Hardlink(path(b"project/tool")?),
+                    ),
+                ]),
+            },
+            Vec::new(),
+        )?;
+        let recipe = crate::TreeRecipe::union(metadata, [base.id(), dynamic.id()]);
+        let leases = BTreeMap::from([
+            (base.id(), Arc::new(base)),
+            (dynamic.id(), Arc::new(dynamic)),
+        ]);
+        let lease = Arc::new(store.compose_leased_recipe(&recipe, &leases)?);
+        let fs = VirtualFs::new(lease, &mut || Ok(()))?;
+        let root = fs.attr(INodeNo::ROOT)?;
+        assert_eq!(root.nlink, 4);
+        let (usr, node) = fs.register(b"usr")?;
+        assert_eq!(fs.attr(usr)?.nlink, 4);
+        assert_eq!(
+            node.directory(fs.lease.manifest())
+                .context("usr directory")?
+                .children,
+            [OsString::from("lib"), OsString::from("libexec")]
+        );
+        let (alias, _) = fs.register(b"usr/libexec/alias")?;
+        assert_eq!(fs.attr(alias)?.nlink, 2);
+        assert_eq!(alias, fs.register(original.as_bytes())?.0);
+        let (symlink, node) = fs.register(b"project/other-tool")?;
+        assert_eq!(symlink, fs.register(b"project/tool")?.0);
+        assert_eq!(fs.attr(symlink)?.nlink, 2);
+        assert!(matches!(&node.kind, Kind::Symlink(target) if target == b"/usr/lib/tool"));
+        assert!(fs.register(b"usr/lib/missing").is_err());
+        Ok(())
+    }
 
     #[test]
     fn large_directory_pages_preserve_sorted_byte_names_and_hardlinks() -> Result<()> {

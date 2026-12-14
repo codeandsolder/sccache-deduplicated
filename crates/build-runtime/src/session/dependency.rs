@@ -1,6 +1,7 @@
 //! Scheduler-side continuation coordination. No artifact bytes traverse this state.
 use super::{
-    Context, NativeSessions, Phase, Publisher, Result, ResultManifest, Ticket, bail, ensure,
+    Arc, Context, NativeSessions, Phase, Publisher, Result, ResultManifest, Ticket, VerifiedResult,
+    bail, ensure,
 };
 use crate::{
     ContentId, TreeId,
@@ -30,7 +31,7 @@ pub(super) struct DependencyState {
     answered_probes: std::collections::BTreeSet<LinkProbe>,
     early_attempt_names: std::collections::BTreeMap<String, usize>,
     early_approvals: std::collections::BTreeMap<String, EarlyArtifactReceipt>,
-    pub(super) discovery: Option<ResultManifest>,
+    pub(super) discovery: Option<Arc<VerifiedResult>>,
     request_bytes: u64,
     early_request_bytes: u64,
 }
@@ -189,12 +190,19 @@ impl DependencyState {
         request: &crate::wire::ActionRequest,
         inputs: &super::ResolvedInputs,
     ) -> Result<DependencyDiscovery> {
+        let seed = self.requests.last().and_then(|(_, resolution)| {
+            match &resolution.as_ref()?.resolution.decision {
+                DependencyDecision::Verified { seed, .. } => Some(seed.as_ref().clone()),
+                _ => None,
+            }
+        });
         DependencyDiscovery::from_execution(
             self.requests
                 .iter()
                 .map(|(demand, _)| demand.request.clone()),
             &request.root,
             request.working_producer.as_ref(),
+            seed,
             |id| {
                 Ok(inputs
                     .get(&id)
@@ -504,7 +512,6 @@ impl NativeSessions {
             matches!(publisher, Publisher::Worker { .. }),
             "dependency publication requires assigned worker"
         );
-        self.validate_result_limits(&manifest, &manifest.blobs()?)?;
         let session = self.get(ticket)?;
         let mut state = Self::lock(&session)?;
         let action = self.pending_worker(&mut state, publisher)?;
@@ -512,6 +519,13 @@ impl NativeSessions {
             .dependency
             .as_mut()
             .context("missing continuation state")?;
+        if let Some(previous) = &link.discovery {
+            ensure!(
+                previous.manifest() == &manifest,
+                "discovery declaration changed"
+            );
+            return Ok(());
+        }
         ensure!(
             action.inputs_staged && link.pending_demand().is_none(),
             "dependency inputs not ready"
@@ -543,7 +557,9 @@ impl NativeSessions {
                 <= u64::try_from(self.limits.max_manifest_cache_bytes)?,
             "final discovery exceeds metadata limit"
         );
-        link.discovery = Some(manifest);
+        let verified = VerifiedResult::new(manifest)?;
+        self.validate_result_limits(&verified)?;
+        link.discovery = Some(verified);
         state.changes.send_replace(());
         drop(state);
         Ok(())

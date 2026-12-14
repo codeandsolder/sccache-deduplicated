@@ -272,7 +272,8 @@ impl NativePreparation {
 
     fn omit_environment(&self, mapping: &mut MappedTree) -> Result<()> {
         if let Some(environment) = self.managed_environment()? {
-            mapping.omit_environment(environment.tree()?.manifest());
+            let layout = environment.layout()?;
+            mapping.omit_environment(|path| layout.entry(path));
         }
         Ok(())
     }
@@ -1571,6 +1572,7 @@ fn opaque_compiler_extension(command: &CommandSpec, inputs: &TreeManifest) -> bo
 }
 
 struct PreparedToolchain {
+    environment: Option<Arc<crate::server::shared::installations::PreparedEnvironment>>,
     tree: PreparedTree,
     installed: Vec<PreparedTree>,
     runtime_bootstrap: BTreeSet<PathBuf>,
@@ -1631,7 +1633,7 @@ fn prepare_managed_toolchain(
         && environment.compiler(executable)?.is_some()
         && packager.managed_covers_inputs(&environment)?
     {
-        let tree = environment.tree()?;
+        let layout = environment.layout()?;
         let path = Path::new(std::ffi::OsStr::from_bytes(command.executable.as_bytes()));
         ensure!(
             environment.file(path)?.is_some(),
@@ -1643,7 +1645,8 @@ fn prepare_managed_toolchain(
             packager.preprocessed_c(opaque),
         );
         return Ok(Some(PreparedToolchain {
-            tree,
+            tree: layout.residual().clone(),
+            environment: Some(layout),
             installed: Vec::new(),
             runtime_bootstrap: BTreeSet::new(),
             additional_identity: Some(ContentId(environment.id().0)),
@@ -1674,7 +1677,7 @@ fn prepare_toolchain(
         package,
         preprocessed_c,
         additional_code,
-        mut installed,
+        installed,
     } = packager.discover(opaque, command, native)?;
     if let Some(search) = package.search {
         if let Some(path) = search.path {
@@ -1703,9 +1706,10 @@ fn prepare_toolchain(
         .map(NativePreparation::managed_environment)
         .transpose()?
         .flatten();
-    if let Some(environment) = &environment {
-        installed.push(environment.tree()?);
-    }
+    let environment_tree = environment
+        .as_ref()
+        .map(|environment| environment.layout())
+        .transpose()?;
     #[cfg(all(
         target_env = "gnu",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -1715,7 +1719,11 @@ fn prepare_toolchain(
             .chain(&installed)
             .map(PreparedTree::manifest)
             .collect::<Vec<_>>();
-        driver.verify_toolchain(&manifests, command.executable.as_bytes())?;
+        driver.verify_toolchain(
+            &manifests,
+            environment_tree.as_deref(),
+            command.executable.as_bytes(),
+        )?;
     }
     debug!(
         "native toolchain preparation took {:.3}s",
@@ -1733,6 +1741,7 @@ fn prepare_toolchain(
         additional_stage_identity(prepared.manifest(), &additional_code)?
     };
     Ok(PreparedToolchain {
+        environment: environment_tree,
         tree: prepared,
         installed,
         additional_identity,
@@ -1832,7 +1841,6 @@ type PendingLiveLink = (
 struct RuntimeNamespace {
     prepared: PreparedNamespace,
     members: BTreeSet<BuildPath>,
-    inodes: runtime_dependencies::ObservableInodes,
 }
 
 impl RuntimeNamespace {
@@ -1842,13 +1850,149 @@ impl RuntimeNamespace {
             .iter()
             .map(|path| BuildPath::new([b"/", path.as_bytes()].concat()))
             .collect::<Result<_>>()?;
-        let inodes = runtime_dependencies::ObservableInodes::new(prepared.manifest());
-        Ok(Self {
-            prepared,
-            members,
-            inodes,
-        })
+        Ok(Self { prepared, members })
     }
+}
+
+/// Reopen an admitted namespace only when a new layer actually changes it.
+/// Additional linker and runtime inputs often overlap an already admitted
+/// tree, especially when an immutable environment supplies the selected file.
+enum ExtensionRoot {
+    Existing(Arc<RuntimeNamespace>),
+    Composing(PreparedComposition),
+}
+
+impl ExtensionRoot {
+    fn composition(self) -> PreparedComposition {
+        match self {
+            Self::Existing(namespace) => namespace.prepared.composition(),
+            Self::Composing(composition) => composition,
+        }
+    }
+
+    fn append(self, layer: TreeLayer, tree: &PreparedTree) -> Result<Self> {
+        Ok(Self::Composing(self.composition().append(layer, tree)?))
+    }
+
+    fn entry(&self, path: &TreePath) -> (Option<&TreeEntry>, bool) {
+        match self {
+            Self::Existing(namespace) => (
+                namespace.prepared.entry(path),
+                namespace.prepared.is_membership(path),
+            ),
+            Self::Composing(composition) => {
+                (composition.entry(path), composition.is_membership(path))
+            }
+        }
+    }
+
+    fn select(&self, prepared: &PreparedTree) -> Result<Vec<TreePath>> {
+        let mut selected = Vec::new();
+        for (path, entry) in &prepared.manifest().entries {
+            let (existing, membership) = self.entry(path);
+            let Some(existing) = existing else {
+                selected.push(path.clone());
+                continue;
+            };
+            if membership {
+                ensure!(
+                    matches!(entry, TreeEntry::File { .. }),
+                    "runtime directory member changed type"
+                );
+                selected.push(path.clone());
+                continue;
+            }
+            let equal = match (existing, entry) {
+                (TreeEntry::Directory(_), TreeEntry::Directory(_)) => true,
+                (
+                    TreeEntry::File {
+                        blob: a,
+                        metadata: am,
+                    },
+                    TreeEntry::File {
+                        blob: b,
+                        metadata: bm,
+                    },
+                ) => a == b && am.mode & 0o100 == bm.mode & 0o100,
+                (TreeEntry::Symlink { target: a, .. }, TreeEntry::Symlink { target: b, .. }) => {
+                    a == b
+                }
+                _ => existing == entry,
+            };
+            ensure!(
+                equal,
+                "additional native input conflicts with existing snapshot: {path:?}"
+            );
+        }
+        Ok(selected)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn runtime_extension_preserves_admitted_inputs_and_materializes_members() -> Result<()> {
+    use crate::build_runtime::TreeMetadata;
+    let metadata = TreeMetadata::COMPILER_DIRECTORY;
+    let path = |name: &str| TreePath::new(name.as_bytes().to_vec());
+    let file = |name: &str, bytes: &[u8], attributes| -> Result<PreparedTree> {
+        let mut mapping = MappedTree::new(metadata);
+        mapping.add_bytes(path(name)?, bytes.to_vec(), attributes)?;
+        mapping.prepare()
+    };
+    let attributes = TreeMetadata::compiler_file(0o644);
+    let first = file("original", b"existing", attributes)?;
+    let alias = file("alias", b"existing", attributes)?;
+    let member = file("member", b"", TreeMetadata::MEMBERSHIP_FILE)?;
+    let mut recipe = TreeRecipe::union(metadata, [first.id(), alias.id()]);
+    recipe.hardlinks.insert((path("alias")?, path("original")?));
+    let namespace = PreparedComposition::new(recipe, &[first.clone(), alias.clone()])?
+        .append(
+            TreeLayer {
+                tree: member.id(),
+                kind: TreeLayerKind::RuntimeMembership,
+                source: None,
+                destination: None,
+            },
+            &member,
+        )?
+        .finish_namespace()?;
+    let original = namespace.root().clone();
+    let namespace = Arc::new(RuntimeNamespace::new(namespace)?);
+    let extension = ExtensionRoot::Existing(Arc::clone(&namespace));
+    // Both names already refer to the admitted inode, including the alias
+    // whose physical representation was rewritten by cross-layer binding.
+    assert_eq!(extension.select(&first)?, Vec::<TreePath>::new());
+    assert_eq!(extension.select(&alias)?, Vec::<TreePath>::new());
+    assert!(
+        extension
+            .select(&file("original", b"changed", attributes)?)
+            .is_err()
+    );
+    let materialized = file("member", b"actual bytes", attributes)?;
+    assert_eq!(extension.select(&materialized)?, vec![path("member")?]);
+    let extended = extension.append(
+        TreeLayer {
+            tree: materialized.id(),
+            kind: TreeLayerKind::RuntimeContent,
+            source: None,
+            destination: None,
+        },
+        &materialized,
+    )?;
+    assert_eq!(extended.select(&materialized)?, Vec::<TreePath>::new());
+    let final_root = extended.composition().finish_namespace()?;
+    assert_ne!(original.id, final_root.root().id);
+    assert_eq!(namespace.prepared.root(), &original);
+    assert_eq!(
+        final_root.manifest().entries.get(&path("member")?),
+        materialized.manifest().entries.get(&path("member")?),
+    );
+    assert!(!final_root.is_membership(&path("member")?));
+    assert_eq!(
+        final_root.manifest().entries.get(&path("original")?),
+        Some(&TreeEntry::Hardlink(path("alias")?)),
+    );
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -1861,6 +2005,7 @@ struct CachedRuntimeNamespace {
 
 #[derive(Clone)]
 struct CompilerPlan {
+    environment: Option<Arc<crate::server::shared::installations::PreparedEnvironment>>,
     runtime_namespace: Option<CachedRuntimeNamespace>,
     live_link_inputs: Option<Arc<link_inputs::LinkInputs>>,
     live_link_source: Option<link_projection::LiveSource>,
@@ -2843,6 +2988,7 @@ impl CompilerPlan {
             Ok(DependencyDecision::Verified {
                 evidence,
                 incremental_guard,
+                ..
             }) => Some(RevalidatedRuntime {
                 plan: candidate,
                 evidence,
@@ -2998,9 +3144,12 @@ impl CompilerPlan {
             return Ok(false);
         }
         let mut root = if self.spec.runtime_dependencies.observes() {
-            self.runtime_namespace()?.prepared.composition()
+            ExtensionRoot::Existing(self.runtime_namespace()?)
         } else {
-            PreparedComposition::new(self.spec.root.recipe.clone(), &self.inputs)?
+            ExtensionRoot::Composing(PreparedComposition::new(
+                self.spec.root.recipe.clone(),
+                &self.inputs,
+            )?)
         };
         let mut added = Vec::new();
         if let Some(tree) = membership {
@@ -3016,43 +3165,7 @@ impl CompilerPlan {
             added.push(tree);
         }
         for prepared in additional {
-            let mut selected = Vec::new();
-            for (path, entry) in &prepared.manifest().entries {
-                let Some(existing) = root.entry(path) else {
-                    selected.push(path.clone());
-                    continue;
-                };
-                if root.is_membership(path) {
-                    ensure!(
-                        matches!(entry, TreeEntry::File { .. }),
-                        "runtime directory member changed type"
-                    );
-                    selected.push(path.clone());
-                    continue;
-                }
-                let equal = match (existing, entry) {
-                    (TreeEntry::Directory(_), TreeEntry::Directory(_)) => true,
-                    (
-                        TreeEntry::File {
-                            blob: a,
-                            metadata: am,
-                        },
-                        TreeEntry::File {
-                            blob: b,
-                            metadata: bm,
-                        },
-                    ) => a == b && am.mode & 0o100 == bm.mode & 0o100,
-                    (
-                        TreeEntry::Symlink { target: a, .. },
-                        TreeEntry::Symlink { target: b, .. },
-                    ) => a == b,
-                    _ => existing == entry,
-                };
-                ensure!(
-                    equal,
-                    "additional native input conflicts with existing snapshot: {path:?}"
-                );
-            }
+            let selected = root.select(&prepared)?;
             if selected.is_empty() {
                 continue;
             }
@@ -3070,6 +3183,7 @@ impl CompilerPlan {
         }
         let changed = !added.is_empty();
         if changed {
+            let mut root = root.composition();
             if bind_hardlinks {
                 root.capture_hardlinks(self.inputs.iter().chain(&added))?;
             }
@@ -3144,14 +3258,23 @@ impl CompilerPlan {
             normalized_environment,
             rust_argument_offset.is_some(),
         );
-        let (inputs, root, runtime_namespace) = prepare_execution_layout(
+        let PreparedExecutionLayout {
+            inputs,
+            root,
+            runtime_namespace,
+            mounts,
+        } = prepare_execution_layout(
             layout,
             &mut scratch,
             (&paths, &private_roots),
             &command,
             observes_runtime,
-            (toolchain.tree, toolchain.installed),
-            inputs,
+            (
+                toolchain.tree,
+                toolchain.installed,
+                toolchain.environment.as_deref(),
+            ),
+            (&source_coordinates, &toolchain.coordinates, inputs),
         )?;
         let compiler_result = prepare_compiler_identity(
             compiler_result,
@@ -3173,12 +3296,13 @@ impl CompilerPlan {
             scratch,
             platform: identity.0,
             root,
-            mounts: BTreeMap::new(),
+            mounts,
             command,
             outputs: paths,
         };
         spec.validate()?;
         Ok(Self {
+            environment: toolchain.environment,
             runtime_namespace,
             live_link_inputs: None,
             live_link_source: None,
@@ -3209,19 +3333,56 @@ impl CompilerPlan {
     }
 }
 
+struct PreparedExecutionLayout {
+    inputs: Vec<PreparedTree>,
+    root: crate::build_runtime::ExecutionRoot,
+    runtime_namespace: Option<CachedRuntimeNamespace>,
+    mounts: BTreeMap<BuildPath, crate::build_runtime::TreeId>,
+}
+
+fn image_mount_exclusions(
+    scratch: &BTreeSet<BuildPath>,
+    outputs: &BTreeMap<String, OutputSpec>,
+    coordinates: [&dist::PathLayout; 2],
+) -> Result<BTreeSet<BuildPath>> {
+    let mut excluded = scratch.clone();
+    for output in outputs.values() {
+        excluded.insert(output.path.clone());
+        if !output.kind.is_tree() {
+            let bytes = output.path.as_bytes();
+            let parent = bytes
+                .iter()
+                .rposition(|byte| *byte == b'/')
+                .context("output has no parent")?;
+            excluded.insert(BuildPath::new(bytes[..parent.max(1)].to_vec())?);
+        }
+    }
+    for path in coordinates
+        .into_iter()
+        .flat_map(dist::PathLayout::runtime_relocated_destinations)
+    {
+        excluded.insert(BuildPath::new(path.as_bytes().to_vec())?);
+    }
+    Ok(excluded)
+}
+
 fn prepare_execution_layout(
     layout: pkg::CompilerInputs,
     scratch: &mut BTreeSet<BuildPath>,
     outputs: (&BTreeMap<String, OutputSpec>, &BTreeSet<BuildPath>),
     command: &crate::build_runtime::CommandSpec,
     observes_runtime: bool,
-    (toolchain, installed): (PreparedTree, Vec<PreparedTree>),
-    inputs: PreparedTree,
-) -> Result<(
-    Vec<PreparedTree>,
-    crate::build_runtime::ExecutionRoot,
-    Option<CachedRuntimeNamespace>,
-)> {
+    (toolchain, installed, environment): (
+        PreparedTree,
+        Vec<PreparedTree>,
+        Option<&crate::server::shared::installations::PreparedEnvironment>,
+    ),
+    (source_coordinates, toolchain_coordinates, inputs): (
+        &dist::PathLayout,
+        &dist::PathLayout,
+        PreparedTree,
+    ),
+) -> Result<PreparedExecutionLayout> {
     let (paths, private_roots) = outputs;
     let mut layout = layout.into_native_mapping()?;
     if observes_runtime && runtime_dependencies::private_temp(command) {
@@ -3233,6 +3394,7 @@ fn prepare_execution_layout(
                 .chain(std::iter::once(&inputs))
                 .map(PreparedTree::manifest)
                 .collect::<Vec<_>>(),
+            environment,
             paths,
         )?;
     }
@@ -3249,13 +3411,8 @@ fn prepare_execution_layout(
             ensure!(
                 inputs
                     .iter()
-                    .all(|tree| !tree.manifest().entries.keys().any(|entry| {
-                        entry == &relative
-                            || entry
-                                .as_bytes()
-                                .strip_prefix(relative.as_bytes())
-                                .is_some_and(|tail| tail.starts_with(b"/"))
-                    })),
+                    .all(|tree| !tree.manifest().contains_path_or_descendant(&relative))
+                    && environment.is_none_or(|image| image.entry(relative.as_bytes()).is_none()),
                 "private compiler output directory overlaps an admitted input"
             );
             private.add_directory(relative)?;
@@ -3263,7 +3420,24 @@ fn prepare_execution_layout(
         }
         inputs.push(private.prepare()?);
     }
-    let mut recipe = TreeRecipe::union(directories, inputs.iter().map(PreparedTree::id));
+    let (mut recipe, mounts) = if let Some(image) = environment {
+        let excluded =
+            image_mount_exclusions(scratch, paths, [source_coordinates, toolchain_coordinates])?;
+        let (layers, mounts) = image.apply(&mut inputs, &excluded)?;
+        (
+            TreeRecipe {
+                directories,
+                layers,
+                hardlinks: BTreeSet::new(),
+            },
+            mounts,
+        )
+    } else {
+        (
+            TreeRecipe::union(directories, inputs.iter().map(PreparedTree::id)),
+            BTreeMap::new(),
+        )
+    };
     if observes_runtime {
         recipe.capture_hardlinks(&inputs)?;
     }
@@ -3277,7 +3451,12 @@ fn prepare_execution_layout(
     } else {
         None
     };
-    Ok((inputs, root, runtime_namespace))
+    Ok(PreparedExecutionLayout {
+        inputs,
+        root,
+        runtime_namespace,
+        mounts,
+    })
 }
 
 fn capture_coordinates(
@@ -4496,6 +4675,7 @@ mod tests {
                 })
                 .transpose()?;
             let mut retry = false;
+            let mut approved_seed = None;
             let result = execute_observed(
                 &current.spec,
                 store,
@@ -4533,7 +4713,9 @@ mod tests {
                             DependencyDecision::Verified {
                                 evidence,
                                 incremental_guard,
+                                seed,
                             } => {
+                                approved_seed = Some(*seed);
                                 next.spec.resolve_dependencies(Some(evidence))?;
                                 Ok(Some(incremental_guard))
                             }
@@ -4552,6 +4734,7 @@ mod tests {
                     requests,
                     &next.spec.root,
                     next.spec.action_request()?.working_producer.as_ref(),
+                    approved_seed,
                     |id| {
                         Ok(next
                             .inputs
@@ -5249,26 +5432,9 @@ mod tests {
     /// final approved root and observed attempts. Intermediate attempts are
     /// not executable against a fresh provisional namespace.
     fn cold_fixture_runtime_replay(
-        plan: &CompilerPlan,
-        receipts: Vec<crate::build_runtime::runtime_receipt::RuntimeReceipt>,
+        discovery: crate::build_runtime::wire::DependencyDiscovery,
     ) -> Result<Box<crate::build_runtime::wire::RuntimeReplay>> {
-        use crate::build_runtime::wire::{DependencyDiscovery, DependencyRequest};
-        let discovery = DependencyDiscovery::from_execution(
-            receipts
-                .into_iter()
-                .map(|receipt| DependencyRequest::Runtime(Box::new(receipt))),
-            &plan.spec.root,
-            plan.spec.action_request()?.working_producer.as_ref(),
-            |id| {
-                Ok(plan
-                    .inputs
-                    .iter()
-                    .find(|tree| tree.id() == id)
-                    .context("missing retained dependency layer")?
-                    .manifest())
-            },
-        )?;
-        let DependencyDiscovery::Runtime(replay) = discovery else {
+        let crate::build_runtime::wire::DependencyDiscovery::Runtime(replay) = discovery else {
             anyhow::bail!("missing runtime discovery");
         };
         Ok(replay)
@@ -5292,8 +5458,9 @@ mod tests {
                 max_result_bytes: 64 * 1024 * 1024,
                 compiler_cgroup: None,
             };
-            let (result, complete, receipts) = execute_observed_fixture(plan, store, &policy)?;
-            let replay = cold_fixture_runtime_replay(&complete, receipts)?;
+            let (result, complete, _, discovery) =
+                execute_observed_fixture_with_discovery(plan, store, &policy)?;
+            let replay = cold_fixture_runtime_replay(discovery)?;
             (result, complete, Some(replay))
         } else {
             (
@@ -5905,8 +6072,8 @@ void payload(void) {
             max_result_bytes: 64 * 1024 * 1024,
             compiler_cgroup: None,
         };
-        let (captured, verified, receipts) =
-            execute_observed_fixture(&initial, &fixture.store, &policy)?;
+        let (captured, verified, receipts, discovery) =
+            execute_observed_fixture_with_discovery(&initial, &fixture.store, &policy)?;
         assert!(
             receipts.len() >= 2,
             "substituted file should require a runtime extension"
@@ -5926,7 +6093,7 @@ void payload(void) {
                 .windows(b"original-asm-payload".len())
                 .any(|bytes| bytes == b"original-asm-payload")
         );
-        let record = cold_fixture_runtime_replay(&verified, receipts)?;
+        let record = cold_fixture_runtime_replay(discovery)?;
         verify_observed_prefixes(prepare()?, &verified, &record)?;
         let replay = |mut current: CompilerPlan| -> Result<CompilerPlan> {
             let DependencyDecision::Verified { evidence, .. } =
@@ -6194,14 +6361,36 @@ pub fn value() -> u32 { 42 }
         unseeded.runtime_bootstrap.clear();
         let (old, old_plan, old_receipts) =
             execute_observed_fixture(&unseeded, &fixture.store, &policy)?;
-        let (new, new_plan, new_receipts) =
-            execute_observed_fixture(&plan, &fixture.store, &policy)?;
+        let unused = fixture
+            .root
+            .path()
+            .canonicalize()?
+            .join("unobserved-runtime-input");
+        std::fs::write(&unused, b"speculative input")?;
+        let unused_path = TreePath::new(unused.as_os_str().as_encoded_bytes()[1..].to_vec())?;
+        let mut speculative = plan.clone();
+        runtime_dependencies::restore_seed(
+            &mut speculative,
+            None,
+            &crate::build_runtime::wire::RuntimeSeed {
+                content: BTreeSet::from([unused_path.clone()]),
+                ..Default::default()
+            },
+        )?;
+        let (new, new_plan, new_receipts, discovery) =
+            execute_observed_fixture_with_discovery(&speculative, &fixture.store, &policy)?;
         assert!(
-            old_receipts.len() >= 3,
+            old_receipts.len() > 1,
             "baseline did not reproduce loader retries"
         );
-        assert_eq!(new_receipts.len(), 1, "bootstrap did not eliminate retries");
-        let replay = cold_fixture_runtime_replay(&new_plan, new_receipts)?;
+        assert_eq!(
+            new_receipts.len(),
+            1,
+            "unused speculative input caused a compiler retry"
+        );
+        let replay = cold_fixture_runtime_replay(discovery)?;
+        assert!(!replay.seed.content.contains(&unused_path));
+        std::fs::remove_file(unused)?;
         verify_observed_prefixes(plan, &new_plan, &replay)?;
         assert_eq!(
             old.successful_result()
@@ -6847,9 +7036,9 @@ pub fn value() -> u32 { 42 }
             b"replacement-assembly",
         )?;
         let changed_selection = plan(&source.replace("payload.bin", "replacement.bin"))?;
-        let (reference, reference_plan, reference_receipts) =
-            execute_observed_fixture(&changed_selection, reference_store, policy)?;
-        let discovery = cold_fixture_runtime_replay(&reference_plan, reference_receipts)?;
+        let (reference, reference_plan, _, discovery) =
+            execute_observed_fixture_with_discovery(&changed_selection, reference_store, policy)?;
+        let discovery = cold_fixture_runtime_replay(discovery)?;
         let (result, complete, receipts) =
             execute_observed_fixture(&changed_selection, &fixture.store, policy)?;
         assert!(!result.incremental_seed_used());

@@ -25,6 +25,12 @@ impl NativeInputClosure {
         }
     }
 
+    /// Borrow the immutable tree maps retained by this action.
+    #[must_use = "tree maps are shared across scheduler snapshots"]
+    pub fn trees(&self) -> &[Arc<NativeInputBlobs>] {
+        &self.trees
+    }
+
     /// Find a declared blob in the shared closure without allocating a union.
     #[must_use = "the returned extent is the verified content length"]
     pub fn get(&self, id: &ContentId) -> Option<&u64> {

@@ -389,6 +389,10 @@ impl NativeSessions {
             lease
         };
         ensure!(
+            lease.manifest().success(),
+            "failed execution is not an intermediate producer"
+        );
+        ensure!(
             lease.id() == expected,
             "native retained result differs from observed result"
         );

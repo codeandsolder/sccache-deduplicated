@@ -7,7 +7,6 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, VecDeque},
-    ops::Bound::{Excluded, Included, Unbounded},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -455,7 +454,11 @@ impl<'a> ManifestNamespace<'a> {
             )
     }
 
-    pub(super) fn object_at(&self, path: &BuildPath) -> Result<Option<ManifestObject<'_>>> {
+    /// Look up a canonical, already traversed path in the admitted namespace.
+    ///
+    /// # Errors
+    /// Invalid hardlink topology.
+    pub fn object_at(&self, path: &BuildPath) -> Result<Option<ManifestObject<'_>>> {
         Ok(self.object_identity_at(path)?.map(|(object, _)| object))
     }
 
@@ -551,40 +554,13 @@ impl<'a> ManifestNamespace<'a> {
         );
         let (tree, offset) = self.location(directory);
         let suffix = &directory.as_bytes()[offset..];
-        let prefix = if suffix.is_empty() || suffix == b"/" {
-            Vec::new()
-        } else {
-            [&suffix[1..], b"/"].concat()
-        };
-        let mut cursor = prefix.clone();
-        let mut inclusive = true;
+        let parent = suffix.strip_prefix(b"/").unwrap_or(suffix);
         let mut children = Vec::new();
-        loop {
-            let start = if inclusive {
-                Included(cursor.as_slice())
-            } else {
-                Excluded(cursor.as_slice())
-            };
-            let Some((key, _)) = tree.entries.range::<[u8], _>((start, Unbounded)).next() else {
-                break;
-            };
-            let Some(name) = key.as_bytes().strip_prefix(&prefix[..]) else {
-                break;
-            };
-            if let Some(slash) = name.iter().position(|byte| *byte == b'/') {
-                // All descendants of this child share child + '/'. Jump
-                // past that range, but only after reaching a descendant:
-                // direct children with names sorting before '/' must not
-                // be skipped (for example "a" and "a\x01").
-                cursor = [&prefix[..], &name[..slash], b"0"].concat();
-                inclusive = true;
-                continue;
-            }
+        for (key, _) in tree.direct_children(parent) {
+            let (_, name) = key.parent_and_name();
             let path = child(directory, name)?;
             let object = self.object_at(&path)?.context("missing manifest child")?;
             children.push((name.to_vec(), object));
-            cursor = key.as_bytes().to_vec();
-            inclusive = false;
         }
         if directory.as_bytes() == b"/" && !self.root_files.is_empty() {
             children.extend(

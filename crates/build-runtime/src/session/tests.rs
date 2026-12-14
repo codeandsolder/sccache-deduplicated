@@ -497,15 +497,16 @@ fn decoded_download(
     let result_blob = {
         let state = NativeSessions::lock(&session)?;
         let blob = if state.kind == Kind::Action {
-            let manifest = match &state.phase {
-                Phase::Ready(Ready::Result(lease)) => lease.manifest(),
+            let blobs = match &state.phase {
+                Phase::Ready(Ready::Result(lease)) => lease.blobs(),
                 _ => state
                     .negotiated_result()
-                    .context("missing result preview")?,
+                    .context("missing result preview")?
+                    .blobs(),
             };
             Some(BlobRef {
                 id,
-                size: *manifest.blobs()?.get(&id).context("undeclared blob")?,
+                size: *blobs.get(&id).context("undeclared blob")?,
             })
         } else {
             None
@@ -594,6 +595,7 @@ fn request() -> Result<ActionRequest> {
 
 fn manifest(bytes: &[u8]) -> ResultManifest {
     ResultManifest {
+        exit_code: 0,
         outputs: BTreeMap::from([(
             "obj".into(),
             Artifact::File {
@@ -1456,6 +1458,7 @@ fn verified_hit_still_enforces_logical_materialization_limit() -> Result<()> {
     let staged = service.worker.stage(data.as_slice())?;
     let blob = staged.reference();
     let output = ResultManifest {
+        exit_code: 0,
         outputs: BTreeMap::from([("obj".into(), Artifact::File { blob, mode: None })]),
         stdout: Some(blob),
         stderr: None,
@@ -1475,7 +1478,11 @@ fn verified_hit_still_enforces_logical_materialization_limit() -> Result<()> {
         else {
             bail!("expected owner compile permit");
         };
-        drop(permit.publish(test_peer(1), output).await?);
+        drop(
+            permit
+                .publish(test_peer(1), VerifiedResult::new(output)?)
+                .await?,
+        );
         Ok::<_, anyhow::Error>(())
     })?;
     let result = service.admit(
@@ -2104,6 +2111,166 @@ fn worker_replacement_revokes_only_exact_unfinished_allocations() -> Result<()> 
         },
     )?;
     assert_eq!(service.status(replacement)?, NativeStatus::Ready(result));
+    Ok(())
+}
+
+fn negotiated_tree_fixture(bytes: [&[u8]; 3]) -> Result<(ResultManifest, [BlobRef; 3])> {
+    let blobs = bytes.map(|data| BlobRef {
+        id: ContentId::of(data),
+        size: data.len() as u64,
+    });
+    let mut tree = empty_root();
+    for index in 0..512 {
+        tree.entries.insert(
+            crate::TreePath::new(format!("file-{index:04}").into_bytes())?,
+            crate::TreeEntry::File {
+                blob: blobs[index % 2],
+                metadata: TreeMetadata::compiler_file(0o644),
+            },
+        );
+    }
+    let result = ResultManifest {
+        exit_code: 0,
+        outputs: BTreeMap::from([
+            ("obj".into(), Artifact::Tree(tree)),
+            (
+                "extra".into(),
+                Artifact::File {
+                    blob: blobs[2],
+                    mode: None,
+                },
+            ),
+        ]),
+        stdout: Some(blobs[0]),
+        stderr: None,
+    };
+    Ok((result, blobs))
+}
+
+fn admit_tree_result(service: &TestService) -> Result<(Ticket, Publisher)> {
+    let mut request = request()?;
+    request
+        .required_outputs
+        .insert("obj".into(), crate::OutputKind::Tree);
+    request
+        .optional_outputs
+        .insert("extra".into(), crate::OutputKind::File);
+    let NativeAdmission::Compile { ticket } = service.admit(
+        None,
+        request.clone(),
+        Publisher::Client,
+        ActionMode::Reuse,
+        BTreeMap::new(),
+    )?
+    else {
+        bail!("expected compilation");
+    };
+    let worker = test_peer(1);
+    service.schedule(ticket, &request, test_peer(9), selection(), |_, _| {
+        Ok(ScheduleReply::Assigned(WorkerAllocation {
+            worker_name: None,
+            peer: worker,
+            routes: sccache_peer_identity::RouteSet::new("127.0.0.1:10501".parse()?, []),
+            job: 42,
+            auth: "proof".into(),
+        }))
+    })?;
+    let publisher = Publisher::Worker {
+        peer: worker,
+        job: 42,
+    };
+    Ok((ticket, publisher))
+}
+
+#[test]
+fn negotiated_tree_result_shares_validated_metadata_through_commit() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let service = service_with_limits(
+        dir.path(),
+        1024 * 1024,
+        SessionLimits {
+            max_result_bytes: 4096,
+            ..test_session_limits()
+        },
+    )?;
+    let (ticket, publisher) = admit_tree_result(&service)?;
+    let Publisher::Worker { peer: worker, .. } = publisher else {
+        bail!("expected worker");
+    };
+    let bytes = [b"a".as_slice(), b"b", b"ccc"];
+    let (result, blobs) = negotiated_tree_fixture(bytes)?;
+    let parts = [
+        (blobs[0], bytes[0]),
+        (blobs[1], bytes[1]),
+        (blobs[2], bytes[2]),
+    ];
+    service.begin(ticket, publisher, result.clone())?;
+    let session = service.get(ticket)?;
+    let preview = Arc::clone(
+        NativeSessions::lock(&session)?
+            .negotiated_result()
+            .context("missing negotiated result")?,
+    );
+    assert_eq!(preview.logical_bytes(), 516);
+    assert_eq!(preview.distinct_bytes(), 5);
+    assert_eq!(preview.selected_content(&selection().outputs), (2, 2));
+    service.begin(ticket, publisher, result.clone())?;
+    assert!(Arc::ptr_eq(
+        &preview,
+        NativeSessions::lock(&session)?
+            .negotiated_result()
+            .context("duplicate declaration lost preview")?
+    ));
+    for blob in blobs {
+        assert_eq!(
+            service.authorize_blob_sources(ticket, Publisher::Client, &[blob])?,
+            vec![Some(worker)]
+        );
+    }
+    assert!(
+        service
+            .authorize_blob_sources(
+                ticket,
+                Publisher::Client,
+                &[BlobRef {
+                    size: 2,
+                    ..blobs[0]
+                }]
+            )
+            .is_err()
+    );
+    let mut changed = result.clone();
+    changed.stderr = Some(blobs[1]);
+    assert!(service.begin(ticket, publisher, changed).is_err());
+    service.publish_worker(ticket, &result, &parts)?;
+    assert_eq!(service.commit(ticket, publisher)?, result);
+    assert_eq!(service.commit(ticket, publisher)?, result);
+    let verified = {
+        let state = NativeSessions::lock(&session)?;
+        let Phase::Ready(Ready::Result(lease)) = &state.phase else {
+            bail!("result not committed");
+        };
+        let verified = lease.verified_manifest();
+        drop(state);
+        verified
+    };
+    assert!(Arc::ptr_eq(&preview, &verified));
+    let observation = ClientDeliveryObservation {
+        selected_bytes: 2,
+        direct_bytes: 2,
+        unique_blobs: 2,
+        ..Default::default()
+    };
+    let receipt = service
+        .record_client_delivery(ticket, test_peer(9), observation)?
+        .context("missing delivery receipt")?;
+    assert_eq!(receipt.result_bytes, 5);
+    assert!(
+        service
+            .record_client_delivery(ticket, test_peer(9), observation)?
+            .is_none()
+    );
+    drop(service);
     Ok(())
 }
 
@@ -3180,6 +3347,7 @@ fn tree_result_contract_rejects_wrong_kinds_and_duplicate_logical_overflow() -> 
         ]),
     };
     let mut result = ResultManifest {
+        exit_code: 0,
         outputs: BTreeMap::from([("obj".into(), Artifact::Tree(tree))]),
         stdout: None,
         stderr: None,
@@ -6606,6 +6774,7 @@ fn runtime_cold_retry_requires_a_retained_incremental_session() -> Result<()> {
             decision: DependencyDecision::Verified {
                 evidence: ContentId::of(b"verified result"),
                 incremental_guard: proof,
+                seed: Box::default(),
             },
         };
         assert_eq!(
@@ -6801,6 +6970,7 @@ fn runtime_incremental_preflight_authorizes_only_matching_seed() -> Result<()> {
             DependencyDecision::Verified {
                 evidence: ContentId::of(b"verified result"),
                 incremental_guard: guard,
+                seed: Box::default(),
             },
         )?;
         service.fail(ticket, worker)?;
@@ -6811,11 +6981,17 @@ fn runtime_incremental_preflight_authorizes_only_matching_seed() -> Result<()> {
         );
         requests.push(final_demand.request);
         drop(service);
-        let discovery = DependencyDiscovery::from_execution(requests, &initial.root, None, |id| {
-            ensure!(id == initial.root.id, "unexpected manifest");
-            // No runtime extension layers in this fixture.
-            bail!("unexpected manifest request")
-        })?;
+        let discovery = DependencyDiscovery::from_execution(
+            requests,
+            &initial.root,
+            None,
+            Some(crate::wire::RuntimeSeed::default()),
+            |id| {
+                ensure!(id == initial.root.id, "unexpected manifest");
+                // No runtime extension layers in this fixture.
+                bail!("unexpected manifest request")
+            },
+        )?;
         let DependencyDiscovery::Runtime(published) = discovery else {
             bail!("expected runtime discovery");
         };
@@ -7092,18 +7268,23 @@ fn runtime_refinement_releases_removed_tree_authority() -> Result<()> {
     )?;
     let (request, decision) = link(b"selected")?;
     submit(request, decision, &refined, BTreeMap::new())?;
+    let seed = crate::wire::RuntimeSeed::from_root(&refined, |id| {
+        packages.get(&id).copied().context("missing test manifest")
+    })?;
     submit(
         observation(2)?,
         DependencyDecision::Verified {
             evidence,
             incremental_guard: evidence,
+            seed: Box::new(seed.clone()),
         },
         &refined,
         BTreeMap::new(),
     )?;
-    let discovery = DependencyDiscovery::from_execution(requests, &refined, None, |id| {
-        packages.get(&id).copied().context("missing test manifest")
-    })?;
+    let discovery =
+        DependencyDiscovery::from_execution(requests, &refined, None, Some(seed), |id| {
+            packages.get(&id).copied().context("missing test manifest")
+        })?;
     let DependencyDiscovery::Runtime(replay) = &discovery else {
         bail!("missing final runtime receipt")
     };
@@ -7694,18 +7875,27 @@ fn dependency_publication(observed: bool, add_tree: bool) -> Result<()> {
     assert!(service.begin(ticket, worker, output.clone()).is_err());
     assert_eq!(service.inputs_staged(ticket, worker)?, add_tree);
     let mut requests = vec![demand.request, answer_demand.request];
-    let evidence = if observed {
+    let seed = observed
+        .then(|| {
+            crate::wire::RuntimeSeed::from_root(&root, |id| {
+                ensure!(id == extension_id, "unexpected runtime seed input");
+                Ok(&extension)
+            })
+        })
+        .transpose()?;
+    let evidence = if let Some(seed) = &seed {
         Some(approve_runtime_attempt(
             &service,
             (ticket, worker, sender),
             &root,
             &link_outputs,
             &mut requests,
+            seed,
         )?)
     } else {
         None
     };
-    let discovery = DependencyDiscovery::from_execution(requests, &root, None, |id| {
+    let discovery = DependencyDiscovery::from_execution(requests, &root, None, seed, |id| {
         ensure!(id == extension_id, "unexpected runtime seed input");
         Ok(&extension)
     })?;
@@ -7779,6 +7969,7 @@ fn approve_runtime_attempt(
     root: &ExecutionRoot,
     link_outputs: &crate::wire::LinkOutputs,
     requests: &mut Vec<crate::wire::DependencyRequest>,
+    seed: &crate::wire::RuntimeSeed,
 ) -> Result<ContentId> {
     use crate::{
         runtime_receipt::{ObservedPath, RuntimeObservation, RuntimeReceipt},
@@ -7811,6 +8002,7 @@ fn approve_runtime_attempt(
             DependencyDecision::Verified {
                 evidence,
                 incremental_guard: evidence,
+                seed: Box::new(seed.clone()),
             },
         ),
     ] {
@@ -7838,6 +8030,7 @@ fn approve_runtime_attempt(
             DependencyDecision::Verified {
                 evidence,
                 incremental_guard: evidence,
+                seed: Box::new(seed.clone()),
             }
         } else {
             DependencyDecision::Retry

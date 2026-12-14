@@ -2199,9 +2199,7 @@ impl Scheduler {
             let Some(assigned) = server.jobs_assigned.get(&job) else {
                 return;
             };
-            server
-                .recent_residency
-                .record_inputs(assigned.inputs.iter(), now);
+            server.recent_residency.record_inputs(&assigned.inputs, now);
             let Ok(blobs) = manifest.blobs() else {
                 return;
             };
@@ -2590,9 +2588,7 @@ impl SchedulerIncoming for Scheduler {
                 if detail.publication_began_at.is_none() {
                     detail.publication_began_at = Some(now);
                     if let Some(assigned) = server.jobs_assigned.get(&job) {
-                        server
-                            .recent_residency
-                            .record_inputs(assigned.inputs.iter(), now);
+                        server.recent_residency.record_inputs(&assigned.inputs, now);
                     }
                 }
             }
@@ -3049,7 +3045,7 @@ impl SchedulerIncoming for Scheduler {
                     {
                         details
                             .recent_residency
-                            .record_inputs(assigned.inputs.iter(), now);
+                            .record_inputs(&assigned.inputs, now);
                     }
                     details.native_milestone(
                         job_id,
@@ -4129,6 +4125,7 @@ mod scheduler_tests {
             ..Default::default()
         };
         let manifest = ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::new(),
             stdout: None,
             stderr: None,
@@ -4219,6 +4216,7 @@ mod scheduler_tests {
             size: 512 << 20,
         };
         let manifest = ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::from([("obj".into(), Artifact::File { blob, mode: None })]),
             stdout: None,
             stderr: None,

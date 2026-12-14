@@ -169,7 +169,9 @@ pub use identity::{
     ActionFingerprint, ActionKey, ActionMode, Artifact, BlobIntegrityError, BlobRef, ContentId,
     LocalUploadError, OutputKind, ResultId, ResultManifest, validate_blob_subset,
 };
-pub use tree::{TreeEntry, TreeId, TreeManifest, TreeMetadata, TreePath, TreeTimestamp};
+pub use tree::{
+    TreeEntry, TreeId, TreeManifest, TreeMetadata, TreePartition, TreePath, TreeTimestamp,
+};
 
 #[cfg(feature = "store")]
 mod blob_codec;
@@ -208,7 +210,7 @@ mod remote_owners;
 pub use remote_owners::{
     OwnerDirectory, OwnerDiscovery, OwnerLeaseError, OwnerLeaseFuture, OwnerLeaseTransport,
     OwnerManifest, OwnerMissEvidence, RemoteLease, RemoteOwnerGroup, RemotePackage, RemoteResult,
-    RemoteTree, VerifiedOwnerManifest,
+    RemoteTree, ResultSizes, VerifiedOwnerManifest,
 };
 #[cfg(all(unix, feature = "store"))]
 mod owner_results;
@@ -323,8 +325,8 @@ pub use mapped::{
     DescriptorDigestProvider, DescriptorMemo, DescriptorMiss, DiscoveryFileIdentity,
     InstallationCatalog, InstallationReport, InstalledTreeRecord, InvocationDigests,
     MappedMetadata, MappedTree, OpenedBlob, PinnedInput, PreparedScriptResult, PreparedTree,
-    ReferenceBlobProvider, ReferenceReplacement, ReferenceResolver, SourceDigestCache,
-    hash_descriptor,
+    ReferenceBlobProvider, ReferenceReplacement, ReferenceResolver, RetainedTreeMetadata,
+    SourceDigestCache, hash_descriptor,
 };
 
 #[cfg(all(target_os = "linux", feature = "mapping"))]

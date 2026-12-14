@@ -729,13 +729,13 @@ impl ExecutionSpec {
                     "execution/runtime-receipt".into(),
                     components["execution/runtime-receipt"],
                 );
-                result_components.extend(
-                    components
-                        .iter()
-                        .filter(|(name, _)| name.starts_with("mount/"))
-                        .map(|(name, digest)| (name.clone(), *digest)),
-                );
             }
+            result_components.extend(
+                components
+                    .iter()
+                    .filter(|(name, _)| name.starts_with("mount/"))
+                    .map(|(name, digest)| (name.clone(), *digest)),
+            );
             if let Some(layout) = components.get("command/address-space") {
                 result_components.insert("command/address-space".into(), *layout);
             }
@@ -1316,6 +1316,7 @@ mod tests {
     fn result_fixture() -> Result<ResultManifest> {
         let object = result_blob(b"obj")?;
         Ok(ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::from([
                 ("object".into(), result_file(object)),
                 (
@@ -1478,6 +1479,7 @@ mod tests {
             );
         }
         let result = ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::from([
                 ("object".into(), result_file(blob)),
                 (

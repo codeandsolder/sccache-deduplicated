@@ -30,7 +30,7 @@ impl InstalledTreeRecord {
         let clock = crate::MetadataClock::capture()?;
         let files = tree
             .content
-            .0
+            .local_sources()?
             .iter()
             .map(|(id, source)| {
                 let Some(PreparedSource::File(locators)) = &source.local else {
@@ -126,12 +126,7 @@ impl PreparedTree {
         let Some(TreeEntry::File { blob, .. }) = self.manifest.entries.get(destination) else {
             return false;
         };
-        let Some(PreparedSource::File(locators)) = self
-            .content
-            .0
-            .get(&blob.id)
-            .and_then(|source| source.local.as_ref())
-        else {
+        let Some(PreparedSource::File(locators)) = self.content.local_source(blob.id) else {
             return false;
         };
         let Some(clock) = crate::MetadataClock::capture() else {

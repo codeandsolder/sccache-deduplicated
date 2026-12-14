@@ -66,11 +66,13 @@ case "$tier" in
       compiler::native::link_inputs::closure::tests::thin_archive_references_are_part_of_the_closure
       compiler::native::link_inputs::compile::tests::universal_driver_discovers_both_architecture_headers
       compiler::native::link_inputs::compile::tests::dependency_scan_captures_successful_header_existence_probes
+      compiler::native::link_inputs::compile::tests::compound_projection_captures_all_source_dependencies_in_one_scan
       compiler::probe_memo::tests::mature_compiler_probe_contracts
       compiler::rust::test::native_rust_compiler_files_include_actual_versioned_libraries
       compiler::rust::test::target_facts_reuse_across_crates_and_workspaces
       compiler::rust::test::root_metadata_reuses_content_across_roots_and_stdin
       compiler::rust::outputs::tests::exact_output_contract_retains_names_and_tracks_source_changes
+      compiler::rust::workspace::tests::verifies_metadata_projection_and_rejects_missing_absolute_input
       discovery::cancellation_stops_detached_descendants_after_pipes_close
       discovery::cancelled_discovery_does_not_launch_a_process
       discovery::capture_only_preserves_eof_output_and_status_without_observations

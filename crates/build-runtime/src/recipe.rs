@@ -21,6 +21,17 @@ pub struct TreeLayer {
     pub destination: Option<TreePath>,
 }
 
+impl TreeLayer {
+    /// Whether this layer contributes the complete tree at the root.
+    #[must_use = "identifies a complete immutable base"]
+    pub fn is_complete_base(&self, id: TreeId) -> bool {
+        self.tree == id
+            && self.kind == TreeLayerKind::Immutable
+            && self.source.is_none()
+            && self.destination.is_none()
+    }
+}
+
 /// Provenance of a layer within the action's immutable namespace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TreeLayerKind {
@@ -221,10 +232,32 @@ impl TreeRecipe {
             entries: BTreeMap::new(),
         };
         let mut members = BTreeSet::new();
-        for layer in &self.layers {
-            let package = packages
-                .get(&layer.tree)
-                .context("recipe package unavailable")?;
+        let mut layers = self
+            .layers
+            .iter()
+            .map(|layer| {
+                Ok((
+                    layer,
+                    *packages
+                        .get(&layer.tree)
+                        .context("recipe package unavailable")?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // Immutable layers form a conflict-checked union, so choose the
+        // largest complete tree in the initial immutable prefix as the
+        // linear-copy base. Preserve runtime ordering (especially membership
+        // promotion), and leave the declared recipe/identity unchanged.
+        if let Some((largest, _)) = layers
+            .iter()
+            .enumerate()
+            .take_while(|(_, (layer, _))| layer.kind == TreeLayerKind::Immutable)
+            .filter(|(_, (layer, _))| layer.source.is_none() && layer.destination.is_none())
+            .max_by_key(|(_, (_, package))| package.entries.len())
+        {
+            layers.swap(0, largest);
+        }
+        for (layer, package) in layers {
             self.compose_layer(layer, package, &mut manifest, &mut members)?;
         }
         Ok((manifest, members))
@@ -387,6 +420,22 @@ impl TreeRecipe {
         output: &mut TreeManifest,
         members: &mut BTreeSet<TreePath>,
     ) -> Result<()> {
+        // A complete first immutable layer can be cloned in linear time.
+        // Subsequent layers still use ordinary conflict handling. This is
+        // especially important for an environment containing an entire SDK.
+        if layer.kind == TreeLayerKind::Immutable
+            && layer.source.is_none()
+            && layer.destination.is_none()
+            && output.entries.is_empty()
+        {
+            output.entries.clone_from(&package.entries);
+            for entry in output.entries.values_mut() {
+                if let TreeEntry::Directory(metadata) = entry {
+                    *metadata = output.root;
+                }
+            }
+            return Ok(());
+        }
         if layer.source.is_none() && layer.destination.is_none() {
             for (path, entry) in &package.entries {
                 ensure!(
@@ -561,7 +610,8 @@ impl<'a> PreparedPathLookup<'a> {
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 pub struct PreparedNamespace {
     root: crate::ExecutionRoot,
-    manifest: TreeManifest,
+    manifest: std::sync::Arc<TreeManifest>,
+    hardlinks: BTreeMap<TreePath, Vec<TreePath>>,
     members: BTreeSet<TreePath>,
     unbound: BTreeMap<TreePath, TreeEntry>,
     blobs: BTreeMap<ContentId, u64>,
@@ -577,8 +627,20 @@ impl PreparedNamespace {
 
     /// The final manifest with composed inode equivalences.
     #[must_use = "the verified manifest must be used"]
-    pub const fn manifest(&self) -> &TreeManifest {
+    pub fn manifest(&self) -> &TreeManifest {
         &self.manifest
+    }
+
+    /// Share the finalized root with other consumers of the same namespace.
+    #[must_use = "the immutable manifest is shared by the action"]
+    pub fn shared_manifest(&self) -> std::sync::Arc<TreeManifest> {
+        std::sync::Arc::clone(&self.manifest)
+    }
+
+    /// Hardlink equivalences indexed during finalization.
+    #[must_use = "the index retains all admitted inode aliases"]
+    pub const fn hardlinks(&self) -> &BTreeMap<TreePath, Vec<TreePath>> {
+        &self.hardlinks
     }
 
     /// Directory-only entries that still require materialization.
@@ -644,7 +706,7 @@ impl PreparedNamespace {
     #[must_use = "the reopened composition must be used"]
     pub fn composition(&self) -> PreparedComposition {
         log::trace!(target: "sccache_namespace", "reopen entries={} unbound={}", self.manifest.entries.len(), self.unbound.len());
-        let mut manifest = self.manifest.clone();
+        let mut manifest = self.manifest.as_ref().clone();
         manifest.entries.extend(self.unbound.clone());
         PreparedComposition {
             recipe: self.root.recipe.clone(),
@@ -764,14 +826,18 @@ impl PreparedComposition {
                 unbound.insert(path, std::mem::replace(previous, entry));
             }
         }
-        let (id, blobs) = self.manifest.identity_and_blobs()?;
+        let mut hardlinks = BTreeMap::new();
+        let (id, blobs) = self
+            .manifest
+            .identity_and_blobs_with_links(&mut hardlinks)?;
         log::trace!(target: "sccache_namespace", "verify namespace entries={} blobs={}", self.manifest.entries.len(), blobs.len());
         Ok(PreparedNamespace {
             root: crate::ExecutionRoot {
                 id,
                 recipe: self.recipe,
             },
-            manifest: self.manifest,
+            manifest: std::sync::Arc::new(self.manifest),
+            hardlinks,
             members: self.members,
             unbound,
             blobs,
@@ -1574,6 +1640,77 @@ mod tests {
             &expected,
         )?;
         println!("eight 501-entry additions: full recomposition {old:?}, incremental {new:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn immutable_union_with_large_late_base_preserves_placement_and_runtime_promotion() -> Result<()>
+    {
+        let base = sample()?;
+        let directories = TreeMetadata::COMPILER_DIRECTORY;
+        let new_path = path(b"generated/member")?;
+        let small = TreeManifest {
+            root: directories,
+            entries: BTreeMap::from([(path(b"component")?, TreeEntry::Directory(directories))]),
+        };
+        let member = TreeManifest {
+            root: directories,
+            entries: BTreeMap::from([
+                (path(b"generated")?, TreeEntry::Directory(directories)),
+                (
+                    new_path.clone(),
+                    TreeEntry::File {
+                        blob: BlobRef {
+                            id: ContentId::of(b""),
+                            size: 0,
+                        },
+                        metadata: TreeMetadata::MEMBERSHIP_FILE,
+                    },
+                ),
+            ]),
+        };
+        let mut content = member.clone();
+        let actual = TreeEntry::File {
+            blob: BlobRef {
+                id: ContentId::of(b"new"),
+                size: 3,
+            },
+            metadata: TreeMetadata::compiler_file(0o644),
+        };
+        content.entries.insert(new_path.clone(), actual.clone());
+        let (small_id, base_id, member_id, content_id) =
+            (small.id()?, base.id()?, member.id()?, content.id()?);
+        let packages = BTreeMap::from([
+            (small_id, &small),
+            (base_id, &base),
+            (member_id, &member),
+            (content_id, &content),
+        ]);
+        let mut recipe = TreeRecipe::union(
+            directories,
+            [small_id, base_id, base_id, member_id, content_id],
+        );
+        recipe.layers[1].source = Some(path(b"component")?);
+        recipe.layers[1].destination = Some(path(b"placed")?);
+        recipe.layers[3].kind = TreeLayerKind::RuntimeMembership;
+        recipe.layers[4].kind = TreeLayerKind::RuntimeContent;
+        let actual_manifest = recipe.compose(&packages)?;
+        assert_eq!(actual_manifest.entries.get(&new_path), Some(&actual));
+        assert_eq!(
+            actual_manifest.entries.get(&path(b"placed/b")?),
+            Some(&TreeEntry::Hardlink(path(b"placed/a")?))
+        );
+        assert_eq!(
+            actual_manifest.entries.get(&path(b"component/b")?),
+            Some(&TreeEntry::Hardlink(path(b"original")?))
+        );
+        assert_eq!(
+            actual_manifest.entries.get(&path(b"component")?),
+            Some(&TreeEntry::Directory(directories))
+        );
+        let mut reordered = recipe.clone();
+        reordered.layers.swap(0, 2);
+        assert_eq!(actual_manifest.id()?, reordered.compose(&packages)?.id()?);
         Ok(())
     }
 

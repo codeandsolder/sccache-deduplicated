@@ -2,9 +2,9 @@
 //! once per live installation generation. Link-sensitive entries are
 //! intentionally separate: their topology (or external resolution) belongs
 //! to the actual compiler invocation.
+use crate::build_runtime::{RetainedTreeMetadata, TreeId, TreePath};
 #[cfg(any(feature = "dist-server", test))]
-use crate::build_runtime::{TreeEntry, TreeMetadata};
-use crate::build_runtime::{TreeId, TreeManifest, TreePath};
+use crate::build_runtime::{TreeEntry, TreeManifest, TreeMetadata};
 #[cfg(any(feature = "dist-server", test))]
 use anyhow::ensure;
 use anyhow::{Context, Result};
@@ -19,7 +19,7 @@ pub struct LibraryGroup {
 }
 
 pub(super) struct GroupTree {
-    pub manifest: TreeManifest,
+    pub manifest: RetainedTreeMetadata,
     pub encoded: File,
 }
 
@@ -106,23 +106,7 @@ impl Groups {
             let tree = if group.manifest.entries.is_empty() {
                 None
             } else {
-                let id = group.manifest.id()?;
-                if let Some(previous) = groups.trees.get(&id) {
-                    ensure!(
-                        previous.manifest == group.manifest,
-                        "library group identity collision"
-                    );
-                } else {
-                    let encoded = super::super::probe_artifact::encode(&group.manifest)?;
-                    groups.trees.insert(
-                        id,
-                        GroupTree {
-                            manifest: group.manifest,
-                            encoded,
-                        },
-                    );
-                }
-                Some(id)
+                Some(groups.insert_tree(group.manifest)?)
             };
             groups.selections.insert(
                 root,
@@ -134,6 +118,22 @@ impl Groups {
             );
         }
         Ok(groups)
+    }
+
+    #[cfg(any(feature = "dist-server", test))]
+    pub(super) fn insert_tree(&mut self, tree: TreeManifest) -> Result<TreeId> {
+        let manifest = RetainedTreeMetadata::new(tree)?;
+        let id = manifest.id();
+        if let Some(previous) = self.trees.get(&id) {
+            ensure!(
+                previous.manifest.manifest() == manifest.manifest(),
+                "installation component identity collision"
+            );
+        } else {
+            let encoded = super::super::probe_artifact::encode(&manifest)?;
+            self.trees.insert(id, GroupTree { manifest, encoded });
+        }
+        Ok(id)
     }
 
     pub fn get(&self, id: &TreeId) -> Result<&GroupTree> {
