@@ -1129,7 +1129,7 @@ where
         creator,
         arguments,
         Some(Vec::new()),
-        super::compiler_query::Reuse::Verified,
+        super::compiler_query::Reuse::DriverInformation,
     )
     .await?;
     let mut driver_line = None;
@@ -1685,9 +1685,16 @@ pub(super) fn is_driver_query(kind: CCompilerKind, args: &[OsString]) -> bool {
                 if flag == "-###"
                     || matches!(
                         flag.to_str(),
-                        Some("-dumpmachine" | "-dumpversion" | "-dumpfullversion")
+                        Some(
+                            "-dumpmachine"
+                                | "-dumpversion"
+                                | "-dumpfullversion"
+                                | "--help"
+                                | "--version"
+                        )
                     )
-                    || flag.as_encoded_bytes().starts_with(b"-print-") =>
+                    || flag.as_encoded_bytes().starts_with(b"-print-")
+                    || flag.as_encoded_bytes().starts_with(b"--help=") =>
             {
                 query = true;
             }
@@ -2065,6 +2072,29 @@ where
         } else {
             env_vars
         };
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let env_vars = if native_identity
+            && matches!(
+                self.compiler.kind(),
+                CCompilerKind::Gcc | CCompilerKind::Clang
+            ) {
+            super::c_driver_environment::link_environment(&self.original_arguments, env_vars, false)
+        } else if native_identity && self.compiler.clang_cl_includes_prefix().is_some() {
+            let opaque = [
+                &self.parsed_args.preprocessor_args,
+                &self.parsed_args.common_args,
+                &self.parsed_args.arch_args,
+            ]
+            .iter()
+            .any(|args| super::c_driver_environment::opaque_driver_extension(args));
+            super::c_driver_environment::clang_cl_environment(
+                &self.original_arguments,
+                env_vars,
+                opaque,
+            )
+        } else {
+            env_vars
+        };
         let mut parsed_args = self.parsed_args.clone();
         if native_identity {
             super::c_reproducibility::normalize_metadata_options(
@@ -2372,19 +2402,30 @@ where
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let native_source = false;
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let source_memo =
-            native
-                .as_ref()
-                .zip(known_executables.as_ref())
-                .and_then(|(_, executables)| {
-                    (!super::c_driver_environment::opaque_driver_extension(
-                        &self.original_arguments,
-                    ))
-                    .then(|| super::source_preprocessing::Policy {
-                        executables: executables.clone(),
-                        native_target: native_resolution.as_ref().map(|target| target.fingerprint),
-                    })
-                });
+        let source_executables = if let Some(preparation) = &native {
+            if let Some(environment) = preparation.managed_environment()?
+                && environment.compiler(&self.executable)?.is_some()
+            {
+                Some(super::source_preprocessing::Executables::Installed(
+                    environment,
+                ))
+            } else {
+                known_executables
+                    .clone()
+                    .map(super::source_preprocessing::Executables::Discovered)
+            }
+        } else {
+            None
+        };
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let source_memo = source_executables.as_ref().and_then(|executables| {
+            (!super::c_driver_environment::opaque_driver_extension(&self.original_arguments)).then(
+                || super::source_preprocessing::Policy {
+                    executables: executables.clone(),
+                    native_target: native_resolution.as_ref().map(|target| target.fingerprint),
+                },
+            )
+        });
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let (source_result, source_observation, env_vars, source_query) = if native_source {
             let arguments = parsed_args
@@ -2395,8 +2436,10 @@ where
                 .cloned()
                 .collect::<Vec<_>>();
             let opaque = super::c_driver_environment::opaque_driver_extension(&arguments);
-            let environment =
-                super::c_driver_environment::link_environment(&arguments, env_vars, true);
+            // The effective driver environment was established before any
+            // toolchain or CPU probe. Use that same contract for the source
+            // observation, not the original build-process environment.
+            let environment = env_vars;
             let executable = self.executable.clone();
             let kind = self.compiler.kind();
             let args = parsed_args.clone();
@@ -2420,11 +2463,11 @@ where
                 )
             })
             .await??;
-            let opaque_executable = known_executables.as_ref().is_some_and(|known| {
-                paths.executed_files.iter().any(|path| {
-                    path.canonicalize()
-                        .map_or(true, |path| !known.contains(&path))
-                })
+            let opaque_executable = source_executables.as_ref().is_some_and(|known| {
+                paths
+                    .executed_files
+                    .iter()
+                    .any(|path| !known.contains(path))
             });
             let mut environment = super::c_driver_environment::link_environment(
                 &arguments,
@@ -2576,20 +2619,36 @@ where
             let mut digest = CompilerKeyHasher::audited("clang-cl-source-replay-v1");
             hash_arguments(&mut digest, &parsed_args.preprocessor_args, &[]);
             for (name, value) in &env_vars {
+                if name == "SOURCE_DATE_EPOCH" {
+                    continue;
+                }
                 hash_length_prefixed(&mut digest, name.as_os_str().as_encoded_bytes());
                 hash_length_prefixed(&mut digest, value.as_os_str().as_encoded_bytes());
             }
             extra_hashes.push(digest.finish());
-            let opaque_executable = known_executables.as_ref().is_some_and(|known| {
-                paths.executed_files.iter().any(|path| {
-                    path.canonicalize()
-                        .map_or(true, |path| !known.contains(&path))
-                })
+            let opaque_executable = source_executables.as_ref().is_some_and(|known| {
+                paths
+                    .executed_files
+                    .iter()
+                    .any(|path| !known.contains(path))
             });
+            let mut environment = env_vars;
+            environment.retain(|(name, _)| name != "SOURCE_DATE_EPOCH");
+            environment.extend(
+                original_environment
+                    .as_ref()
+                    .and_then(|env| {
+                        env.iter()
+                            .rev()
+                            .find(|(name, _)| name == "SOURCE_DATE_EPOCH")
+                    })
+                    .cloned(),
+            );
+            environment.sort_unstable_by(|a, b| a.0.cmp(&b.0));
             (
                 Some(output),
                 Some((opaque_executable, paths, true)),
-                env_vars,
+                environment,
                 super::gcc::SourceQuery::Preprocessor,
             )
         } else if native_identity
@@ -4988,6 +5047,42 @@ impl CToolchainPackager {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 impl CToolchainPackager {
+    /// Discover a driver installation only after a source-query cache miss.
+    /// Its selected files are supplied as runtime inputs, not an additional
+    /// prerequisite to replaying an already retained dependency closure.
+    pub(super) fn probe_bootstrap(
+        kind: CCompilerKind,
+        command: &crate::build_runtime::CommandSpec,
+    ) -> Result<pkg::NativeToolchain> {
+        use std::os::unix::ffi::OsStringExt as _;
+        let packager = Self {
+            executable: PathBuf::from(OsString::from_vec(command.executable.as_bytes().to_vec())),
+            kind,
+            cwd: PathBuf::from(OsString::from_vec(command.cwd.as_bytes().to_vec())),
+            env_vars: command
+                .environment
+                .iter()
+                .map(|(name, value)| {
+                    (
+                        OsString::from_vec(name.clone()),
+                        OsString::from_vec(value.clone()),
+                    )
+                })
+                .collect(),
+            driver_args: command
+                .arguments
+                .iter()
+                .cloned()
+                .map(OsString::from_vec)
+                .collect(),
+            known_executables: None,
+        };
+        packager
+            .package_builder(CToolchainScope::Full, None)?
+            .0
+            .into_native_toolchain()
+    }
+
     pub(super) fn supports_stage_planning(&self) -> bool {
         matches!(self.kind, CCompilerKind::Gcc | CCompilerKind::Clang)
             && !self

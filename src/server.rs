@@ -950,11 +950,28 @@ struct CompilerJob<C: CommandCreatorSync> {
 enum PreparedCompile<C: CommandCreatorSync> {
     Ready(Box<SccacheResponse>),
     Job(Box<CompilerJob<C>>),
+    #[cfg(all(
+        feature = "dist-client",
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    Probe(Box<crate::compiler::DriverProbe>),
 }
 
 impl<C: CommandCreatorSync + Clone + Send + Sync + 'static> PreparedCompile<C> {
     fn requires_stdin(&self) -> bool {
-        matches!(self, Self::Job(job) if job.hasher.requires_stdin())
+        match self {
+            Self::Ready(_) => false,
+            Self::Job(job) => job.hasher.requires_stdin(),
+            #[cfg(all(
+                feature = "dist-client",
+                target_os = "linux",
+                target_env = "gnu",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            Self::Probe(probe) => probe.requires_stdin(),
+        }
     }
 
     fn start(self, stdin: Option<Vec<u8>>) -> Result<SccacheResponse> {
@@ -963,6 +980,16 @@ impl<C: CommandCreatorSync + Clone + Send + Sync + 'static> PreparedCompile<C> {
                 anyhow::ensure!(stdin.is_none(), "unexpected stdin for compiler response");
                 Ok(*response)
             }
+            #[cfg(all(
+                feature = "dist-client",
+                target_os = "linux",
+                target_env = "gnu",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            Self::Probe(probe) => Ok(Message::WithBody(
+                Response::Compile(CompileResponse::CompileStarted),
+                async move { Ok(Response::CompileFinished(probe.run(stdin).await?)) }.boxed(),
+            )),
             Self::Job(job) => {
                 let CompilerJob {
                     service,
@@ -1895,6 +1922,28 @@ where
             target_env = "gnu",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
+        if planned.is_none()
+            && let Some(client) = me.native_compiler()
+            && let Some(probe) = client
+                .prepare_driver_probe(
+                    exe.clone(),
+                    cwd.clone(),
+                    &cmd,
+                    &env_vars,
+                    None,
+                    me.cache_control,
+                    &me.rt,
+                )
+                .await?
+        {
+            return Ok(PreparedCompile::Probe(Box::new(probe)));
+        }
+        #[cfg(all(
+            feature = "dist-client",
+            target_os = "linux",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
         if planned.is_none() && me.native_compiler().is_some() {
             let selected = me.lower_launcher(&exe, &cmd, &cwd, &env_vars).await;
             match selected {
@@ -1903,7 +1952,32 @@ where
                 Err(error) => debug!("compiler launcher remains opaque: {error:#}"),
             }
         }
-        let info = me.compiler_info(exe, cwd.clone(), &cmd, &env_vars).await;
+        let info = me
+            .compiler_info(exe.clone(), cwd.clone(), &cmd, &env_vars)
+            .await;
+        #[cfg(all(
+            feature = "dist-client",
+            target_os = "linux",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        if planned.is_none()
+            && let (Some(client), Ok(compiler)) = (me.native_compiler(), &info)
+            && let CompilerKind::C(kind) = compiler.kind()
+            && let Some(probe) = client
+                .prepare_driver_probe(
+                    exe,
+                    cwd.clone(),
+                    &cmd,
+                    &env_vars,
+                    Some(kind),
+                    me.cache_control,
+                    &me.rt,
+                )
+                .await?
+        {
+            return Ok(PreparedCompile::Probe(Box::new(probe)));
+        }
         activity::phase(Phase::ParseArguments);
         Ok(me.check_compiler(info, cmd, cwd, env_vars, planned).await)
     }

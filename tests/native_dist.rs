@@ -3780,6 +3780,8 @@ fn run_environment_audit(
             .current_dir(directory)
             .env("SCCACHE_CONF", config)
             .env("HOSTNAME", unused)
+            .env("UNRELATED_BUILD_VALUE", unused)
+            .env("GITHUB_RUN_ID", unused)
             .env("RUSTC_BOOTSTRAP", unused)
             .env("SCCACHE_LOG", "sccache::native_action=info");
         if let Some(value) = observed {
@@ -3810,6 +3812,11 @@ fn run_environment_audit(
     let ((same, source), bytes) = compile("second", None)?;
     assert_eq!((same, source), (absent, "hit".into()));
     assert_eq!(missing, bytes);
+    fs::write(directory.join("audit.rs"), b"pub const VALUE: u32 = 19;\n")?;
+    let ((key, _), first) = compile("first", Some("1700000000"))?;
+    let ((same, origin), second) = compile("second", Some("1800000000"))?;
+    assert_eq!((same, origin), (key, "hit".into()));
+    assert_eq!(first, second);
     Ok(())
 }
 
@@ -4205,7 +4212,9 @@ fn run_c_driver_environment_audit(
             .env("SCCACHE_LOG", "sccache::native_action=info")
             .env("MACOSX_DEPLOYMENT_TARGET", deployment)
             .env("SDKROOT", sdk)
-            .env("CCC_OVERRIDE_OPTIONS", override_options);
+            .env("CCC_OVERRIDE_OPTIONS", override_options)
+            .env("UNRELATED_BUILD_VALUE", deployment)
+            .env("GITHUB_RUN_ID", deployment);
         if let Some(target) = target {
             command.arg(target);
         }
@@ -4234,6 +4243,147 @@ fn run_c_driver_environment_audit(
     assert_eq!(source, "worker");
     assert_ne!(old, new);
     assert_ne!(first, second);
+    fs::write(
+        directory.join("compound.c"),
+        b"int main(void) { return 0; }\n",
+    )?;
+    let compound = |value: &str| -> Result<((String, String), Vec<u8>)> {
+        let output = service
+            .command(executable::sccache())
+            .args(["/usr/bin/gcc", "compound.c", "-o", "compound"])
+            .current_dir(&directory)
+            .env("SCCACHE_CONF", config)
+            .env("SCCACHE_LOG", "sccache::native_action=info")
+            .env("UNRELATED_BUILD_VALUE", value)
+            .env("GITHUB_RUN_ID", value)
+            .output()?;
+        Ok((
+            action_report(&output)?,
+            fs::read(directory.join("compound"))?,
+        ))
+    };
+    let ((key, _), first) = compound("first")?;
+    let ((same, origin), second) = compound("second")?;
+    assert_eq!((same, origin), (key, "hit".into()));
+    assert_eq!(first, second);
+    Ok(())
+}
+
+/// Exercise actual driver results through the existing fleet: unrelated build
+/// environments, relocated output destinations, and a mutable source dependency.
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC and ldd"]
+fn native_driver_probe_replay() -> Result<()> {
+    let temporary = tempfile::Builder::new()
+        .prefix("native-driver-probe-")
+        .tempdir_in("/tmp")?;
+    let root = temporary.path().canonicalize()?;
+    let fleet = Fleet::start_warm(&root, 120)?;
+    let mut service = LocalService::start(&root, &fleet)?;
+    let config = root.join("direct.toml");
+    fs::write(&config, "client_side_mode = false\n")?;
+    let directory = root.join("driver-probe-replay");
+    let other = root.join("other-driver-probe");
+    fs::create_dir(&directory)?;
+    fs::create_dir(&other)?;
+    let query = |cwd: &Path, job: &str, arguments: &[&str]| -> Result<std::process::Output> {
+        Ok(service
+            .command(executable::sccache())
+            .arg("/usr/bin/gcc")
+            .args(arguments)
+            .current_dir(cwd)
+            .env("SCCACHE_CONF", &config)
+            .env("SCCACHE_LOG", "sccache::native_action=info")
+            .env("GITHUB_RUN_ID", job)
+            .env(
+                "SOURCE_DATE_EPOCH",
+                if matches!(job, "second" | "second.o") {
+                    "1700000000"
+                } else {
+                    "0"
+                },
+            )
+            .output()?)
+    };
+    let first = query(&directory, "first", &["-dumpmachine"])?;
+    let second = query(&other, "second", &["-dumpmachine"])?;
+    let (key, _) = action_report(&first).context("initial driver probe")?;
+    assert_eq!(action_report(&second)?, (key, "hit".into()));
+    assert_eq!(first.stdout, second.stdout);
+    assert_ne!(first.stdout, b"");
+
+    let compile = |cwd: &Path, output: &str| {
+        query(
+            cwd,
+            output,
+            &["-Werror", "-c", "-x", "c", "/dev/null", "-o", output],
+        )
+    };
+    let first = compile(&directory, "first.o")?;
+    let second = compile(&other, "second.o")?;
+    let (key, _) = action_report(&first).context("initial empty-source capability probe")?;
+    assert_eq!(action_report(&second)?, (key, "hit".into()));
+    assert_eq!(
+        fs::read(directory.join("first.o"))?,
+        fs::read(other.join("second.o"))?
+    );
+
+    fs::write(
+        directory.join("feature.c"),
+        b"#include \"feature.h\"\n_Static_assert(VALUE == 1, \"unavailable\");\nconst char *stamp = __DATE__;\n",
+    )?;
+    fs::write(directory.join("feature.h"), b"#define VALUE 1\n")?;
+    let preprocess = |job| query(&directory, job, &["-E", "-P", "feature.c"]);
+    let first = preprocess("first")?;
+    let second = preprocess("second")?;
+    assert_eq!(
+        action_report(&second)?,
+        (action_report(&first)?.0, "hit".into())
+    );
+    assert_eq!(first.stdout, second.stdout);
+    let check = || {
+        query(
+            &directory,
+            "syntax",
+            &["-std=gnu11", "-fwrapv", "-fsyntax-only", "feature.c"],
+        )
+    };
+    let first = check()?;
+    let (key, _) = action_report(&first).context("initial source syntax probe")?;
+    assert_eq!(action_report(&check()?)?, (key, "hit".into()));
+    fs::write(directory.join("feature.h"), b"#define VALUE 2\n")?;
+    let first = check()?;
+    let second = check()?;
+    assert_failed_driver_probe_replay(&first, &second)?;
+    service.stop()?;
+    fleet.finish()?;
+    Ok(())
+}
+
+fn assert_failed_driver_probe_replay(
+    first: &std::process::Output,
+    second: &std::process::Output,
+) -> Result<()> {
+    assert!(!first.status.success());
+    assert_eq!(first.status.code(), second.status.code());
+    let first_reports = parsed_action_reports(first)?;
+    let second_reports = parsed_action_reports(second)?;
+    let terminal = first_reports
+        .last()
+        .context("missing failed probe result")?;
+    assert!(!terminal.successful);
+    assert!(
+        second_reports
+            .iter()
+            .all(|report| report.source == "hit" && !report.successful)
+    );
+    assert_eq!(
+        second_reports
+            .last()
+            .context("missing replayed failure")?
+            .key,
+        terminal.key
+    );
     Ok(())
 }
 
