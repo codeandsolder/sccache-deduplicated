@@ -7661,11 +7661,7 @@ fn native_staged_clippy_workspace() -> Result<()> {
             native_clippy_policy_discovery_contract,
         ),
         (
-            "Clippy workspace metadata",
-            native_clippy_workspace_metadata_contract,
-        ),
-        (
-            "Clippy workspace lease relocation",
+            "Clippy workspace lease relocation without Cargo",
             native_clippy_workspace_lease_relocation_contract,
         ),
     ])
@@ -15529,197 +15525,9 @@ fn native_clippy_policy_discovery_contract(fixture: &DirectCompilerFixture<'_>) 
     Ok(())
 }
 
-/// Metadata lints execute Cargo on the worker, including sibling manifests
-/// and auto-discovered targets that are not dependencies of the current crate.
-fn native_clippy_workspace_metadata_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
-    let root = fixture.cwd.join("first");
-    let relocated_root = fixture.cwd.join("second/deeper");
-    let prepare = |root: &Path| -> Result<()> {
-        let member = root.join("member");
-        let sibling = root.join("nested/sibling");
-        let target = root.join("target");
-        for dir in [member.join("src"), sibling.join("src"), target] {
-            fs::create_dir_all(dir)?;
-        }
-        fs::write(
-            root.join("Cargo.toml"),
-            "[workspace]\nmembers = [\"member\", \"nested/*\"]\nresolver = \"3\"\n",
-        )?;
-        let manifest = |name: &str| {
-            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n")
-        };
-        fs::write(member.join("Cargo.toml"), manifest("member"))?;
-        let sibling_manifest = format!(
-            "{}readme = \"README.md\"\nlicense-file = \"LICENSE.txt\"\n",
-            manifest("sibling")
-        );
-        fs::write(sibling.join("Cargo.toml"), &sibling_manifest)?;
-        fs::write(sibling.join("README.md"), "Initial readme\n")?;
-        fs::write(sibling.join("LICENSE.txt"), "Initial license\n")?;
-        for dir in [&member, &sibling] {
-            fs::write(dir.join("src/lib.rs"), "pub fn value() -> u32 { 42 }\n")?;
-        }
-        Ok(())
-    };
-    prepare(&root)?;
-    prepare(&relocated_root)?;
-    let member = root.join("member");
-    let sibling = root.join("nested/sibling");
-    let target = root.join("target");
-    let clippy = fixture.rustc.with_file_name("clippy-driver");
-    let cargo = fixture.rustc.with_file_name("cargo");
-    let run_at = |root: &Path, refresh: bool| {
-        let member = root.join("member");
-        let target = root.join("target");
-        fixture.run_configured(
-            &clippy,
-            &[
-                fixture.rustc.to_str().context("compiler path")?,
-                "--crate-name",
-                "member",
-                "--crate-type=rlib",
-                "--edition=2024",
-                "--emit=metadata,dep-info",
-                "--out-dir",
-                target.to_str().context("target path")?,
-                "-Wclippy::cargo_common_metadata",
-                "src/lib.rs",
-            ],
-            None,
-            |cmd| {
-                cmd.current_dir(&member)
-                    .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
-                    .env("SCCACHE_CANONICAL_BUILD_ROOT", root)
-                    .env("CARGO_TARGET_DIR", &target)
-                    .env("CARGO_MANIFEST_DIR", &member)
-                    .env("CARGO_MANIFEST_PATH", member.join("Cargo.toml"))
-                    .env("CARGO", &cargo);
-                if refresh {
-                    cmd.env("SCCACHE_RECACHE", "1");
-                }
-            },
-        )
-    };
-    let run = || run_at(&root, false);
-    let warning = "package `sibling` is missing `package.description` metadata";
-    let first = run()?;
-    let diagnostics = String::from_utf8_lossy(&first.stderr);
-    assert!(first.status.success(), "{diagnostics}");
-    assert!(
-        !diagnostics.contains("could not read cargo metadata"),
-        "{diagnostics}"
-    );
-    assert!(diagnostics.contains(warning), "{diagnostics}");
-    let before = fixture.service.stats()?;
-    let warm = run()?;
-    assert!(String::from_utf8_lossy(&warm.stderr).contains(warning));
-    let after = fixture.service.stats()?;
-    assert_eq!(after.cache_hits.all() - before.cache_hits.all(), 1);
-    // Cargo needs the sibling's target to exist, not its Rust contents.
-    fs::write(sibling.join("src/lib.rs"), "pub fn value() -> u32 { 43 }\n")?;
-    let sibling_edit = run()?;
-    // Native action telemetry includes timestamps. Compare the actual
-    // key and diagnostics rather than the incidental logging envelope.
-    let diagnostics_only = |output: &std::process::Output| {
-        String::from_utf8_lossy(&output.stderr)
-            .lines()
-            .filter(|line| !line.contains("] native_action "))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    assert_eq!(action_report(&sibling_edit)?, action_report(&warm)?);
-    assert_eq!(diagnostics_only(&sibling_edit), diagnostics_only(&warm));
-    let sibling_edit_stats = fixture.service.stats()?;
-    assert_eq!(
-        sibling_edit_stats.cache_hits.all() - after.cache_hits.all(),
-        1
-    );
-    // Package documentation paths are metadata, not content inputs.
-    fs::write(sibling.join("README.md"), "Edited readme\n")?;
-    fs::write(sibling.join("LICENSE.txt"), "Edited license\n")?;
-    let docs_edit = run()?;
-    assert_eq!(action_report(&docs_edit)?, action_report(&warm)?);
-    assert_eq!(diagnostics_only(&docs_edit), diagnostics_only(&warm));
-    let docs_edit_stats = fixture.service.stats()?;
-    assert_eq!(
-        docs_edit_stats.cache_hits.all() - sibling_edit_stats.cache_hits.all(),
-        1
-    );
-    // The entire Cargo workspace, not just its output lease, may move.
-    // Confirm both cache reuse and an independently executed result.
-    let original_key = action_report(&warm)?.0;
-    let original_bytes = fs::read(target.join("libmember.rmeta"))?;
-    let relocated = run_at(&relocated_root, false)?;
-    assert_eq!(
-        action_report(&relocated)?,
-        (original_key.clone(), "hit".into())
-    );
-    assert_eq!(diagnostics_only(&relocated), diagnostics_only(&warm));
-    assert_eq!(
-        fs::read(relocated_root.join("target/libmember.rmeta"))?,
-        original_bytes
-    );
-    let independent = run_at(&relocated_root, true)?;
-    assert_eq!(
-        action_report(&independent)?,
-        (original_key, "worker".into())
-    );
-    assert_eq!(diagnostics_only(&independent), diagnostics_only(&warm));
-    assert_eq!(
-        fs::read(relocated_root.join("target/libmember.rmeta"))?,
-        original_bytes
-    );
-    let docs_edit_stats = fixture.service.stats()?;
-    // Adding an auto-discovered target changes Cargo's metadata graph.
-    fs::write(sibling.join("src/main.rs"), "fn main() {}\n")?;
-    assert!(run()?.status.success());
-    let new_target_stats = fixture.service.stats()?;
-    assert_eq!(
-        new_target_stats.cache_misses.all() - docs_edit_stats.cache_misses.all(),
-        1
-    );
-    // The current crate's source is still a full content input.
-    fs::write(
-        member.join("src/lib.rs"),
-        "pub const README: &str = include_str!(\"../../nested/sibling/README.md\");\n",
-    )?;
-    assert!(run()?.status.success());
-    let own_edit_stats = fixture.service.stats()?;
-    assert_eq!(
-        own_edit_stats.cache_misses.all() - new_target_stats.cache_misses.all(),
-        1
-    );
-    // The same presence-only path becomes a content input when rustc
-    // independently observes it through include_str!.
-    let metadata = target.join("libmember.rmeta");
-    let before_readme = fs::read(&metadata)?;
-    fs::write(sibling.join("README.md"), "Consumed readme\n")?;
-    assert!(run()?.status.success());
-    assert_ne!(fs::read(&metadata)?, before_readme);
-    let consumed_edit_stats = fixture.service.stats()?;
-    assert_eq!(
-        consumed_edit_stats.cache_misses.all() - own_edit_stats.cache_misses.all(),
-        1
-    );
-    fs::write(
-        sibling.join("Cargo.toml"),
-        format!(
-            "{}description = \"Sibling library\"\n",
-            fs::read_to_string(sibling.join("Cargo.toml"))?
-        ),
-    )?;
-    let changed = run()?;
-    let diagnostics = String::from_utf8_lossy(&changed.stderr);
-    assert!(changed.status.success(), "{diagnostics}");
-    assert!(
-        !diagnostics.contains("could not read cargo metadata"),
-        "{diagnostics}"
-    );
-    assert!(!diagnostics.contains(warning), "{diagnostics}");
-    assert_eq!(fixture.service.stats()?.dist_errors, 0);
-    Ok(())
-}
-
+/// Direct stock Clippy remains useful for compiler-policy tests; workspace
+/// metadata lint semantics are qualified through the native frontend and
+/// its ABI-matched companion (contrib/codeandsolder/native-clippy/qualify).
 fn compile_clippy_workspace_lease(
     fixture: &DirectCompilerFixture<'_>,
     workspace: &Path,
@@ -15744,7 +15552,7 @@ fn compile_clippy_workspace_lease(
             &identity,
             "-L",
             &search,
-            "-Wclippy::cargo_common_metadata",
+            "-Wclippy::disallowed_names",
             "src/lib.rs",
         ],
         None,
@@ -15756,7 +15564,7 @@ fn compile_clippy_workspace_lease(
                 .env("CARGO_TARGET_DIR", lease)
                 .env("CARGO_MANIFEST_DIR", workspace)
                 .env("CARGO_MANIFEST_PATH", workspace.join("Cargo.toml"))
-                .env("CARGO", fixture.rustc.with_file_name("cargo"))
+                .env("CARGO", fixture.root.join("nonexistent-cargo"))
                 .env("CARGO_PRIMARY_PACKAGE", "1")
                 .env_remove("CLIPPY_ARGS")
                 .env(
@@ -15792,9 +15600,9 @@ fn prepare_clippy_workspace(
             external.to_str().context("external package path")?
         ),
     )?;
-    fs::copy(
-        fixture.cwd.join("consumer.rs"),
+    fs::write(
         workspace.join("src/lib.rs"),
+        "pub fn answer() -> u32 { let foo = identity::identity!(middle::answer()); foo }",
     )?;
     Ok(())
 }
@@ -15816,7 +15624,10 @@ fn native_clippy_workspace_lease_relocation_contract(
     let policy = fixture.cwd.join("policy");
     fs::create_dir_all(policy.join("scripts"))?;
     fs::create_dir_all(policy.join("config"))?;
-    fs::write(policy.join("config/clippy.toml"), "disallowed-names = []")?;
+    fs::write(
+        policy.join("config/clippy.toml"),
+        "disallowed-names = [\"foo\"]",
+    )?;
     build_opaque_lease_dependencies(fixture, &first)?;
     // A proc macro can enumerate this lease: keep the complete directory
     // membership equivalent, including the archive not selected by --extern.
@@ -15836,10 +15647,7 @@ fn native_clippy_workspace_lease_relocation_contract(
         !diagnostic.contains("could not read cargo metadata"),
         "{diagnostic}"
     );
-    assert!(
-        diagnostic.contains("package `consumer` is missing"),
-        "{diagnostic}"
-    );
+    assert!(diagnostic.contains("disallowed_names"), "{diagnostic}");
     let ((second_key, source), repeated, diagnostic) =
         compile_clippy_workspace_lease(fixture, &workspace, &second)?;
     assert_eq!(source, "hit");
@@ -15856,14 +15664,18 @@ fn native_clippy_workspace_lease_relocation_contract(
     assert_eq!(first_key, third_key);
     assert_eq!(metadata, repeated);
     fs::write(external.join("src/main.rs"), "fn main() {}")?;
+    let ((unrelated_key, source), repeated, diagnostic) =
+        compile_clippy_workspace_lease(fixture, &workspace, &second)?;
+    assert_eq!(source, "hit");
+    assert_eq!(first_key, unrelated_key);
+    assert_eq!(metadata, repeated);
+    assert!(diagnostic.contains("disallowed_names"), "{diagnostic}");
+    fs::write(policy.join("config/clippy.toml"), "disallowed-names = []")?;
     let ((changed_key, source), _, diagnostic) =
         compile_clippy_workspace_lease(fixture, &workspace, &second)?;
     assert_eq!(source, "worker");
     assert_ne!(first_key, changed_key);
-    assert!(
-        !diagnostic.contains("could not read cargo metadata"),
-        "{diagnostic}"
-    );
+    assert!(!diagnostic.contains("disallowed_names"), "{diagnostic}");
     Ok(())
 }
 
