@@ -10,7 +10,7 @@ use super::{
 };
 use crate::build_runtime::{CompilerPlanRequest, ContentId};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap},
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
 };
@@ -26,7 +26,10 @@ impl RustHasher {
     )]
     pub(super) fn lower_planned(
         &self,
-        plan: &CompilerPlanRequest,
+        (plan, native): (
+            &CompilerPlanRequest,
+            &super::super::native::NativePreparation,
+        ),
         cwd: PathBuf,
         env_vars: Vec<(OsString, OsString)>,
         target: String,
@@ -97,7 +100,12 @@ impl RustHasher {
                 }
             }
         }
-        let capture = super::planned_source::capture_shared_sources(&mut inputs, &env_vars)?;
+        let capture = super::planned_source::capture_shared_sources(
+            &mut inputs,
+            &env_vars,
+            native,
+            &self.parsed_args.crate_name,
+        )?;
         let generated_files = capture.bytes;
         let env_dep_names = capture
             .environment

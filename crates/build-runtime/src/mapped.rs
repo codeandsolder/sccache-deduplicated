@@ -54,7 +54,7 @@ enum Source {
         metadata: MappedMetadata,
     },
     Bytes {
-        data: Vec<u8>,
+        data: crate::CapturedBytes,
         metadata: TreeMetadata,
     },
     Reference {
@@ -192,7 +192,7 @@ impl MappedTree {
                         blob,
                         metadata: base_metadata,
                     },
-                ) => metadata == base_metadata && ContentId::of(data) == blob.id,
+                ) => metadata == base_metadata && data.blob() == *blob,
                 (
                     Source::Reference { blob, metadata, .. },
                     TreeEntry::File {
@@ -244,6 +244,18 @@ impl MappedTree {
         &mut self,
         destination: TreePath,
         data: Vec<u8>,
+        metadata: TreeMetadata,
+    ) -> Result<()> {
+        self.add_captured_bytes(destination, crate::CapturedBytes::new(data)?, metadata)
+    }
+
+    /// Add bytes already captured and hashed by the frontend.
+    /// # Errors
+    /// Conflicting entry at the requested destination.
+    pub fn add_captured_bytes(
+        &mut self,
+        destination: TreePath,
+        data: crate::CapturedBytes,
         metadata: TreeMetadata,
     ) -> Result<()> {
         self.insert(destination, Source::Bytes { data, metadata })
@@ -447,11 +459,8 @@ impl MappedTree {
                     TreeEntry::Symlink { target, modified }
                 }
                 Source::Bytes { data, metadata } => {
-                    let blob = BlobRef {
-                        id: ContentId::of(&data),
-                        size: u64::try_from(data.len())?,
-                    };
-                    sources.add_bytes(blob, data.into())?;
+                    let blob = data.blob();
+                    sources.add_bytes(blob, data.into_data())?;
                     TreeEntry::File { blob, metadata }
                 }
                 Source::Reference {

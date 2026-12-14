@@ -272,7 +272,7 @@ pub struct RustCompilation {
     /// The compiler inputs.
     inputs: Vec<PathBuf>,
     #[cfg(feature = "dist-client")]
-    generated_files: BTreeMap<PathBuf, Vec<u8>>,
+    generated_files: BTreeMap<PathBuf, crate::build_runtime::CapturedBytes>,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     delivery: RustDelivery,
     /// The compiler outputs.
@@ -4258,7 +4258,7 @@ where
         {
             eligibility.require_ready()?;
             return self.lower_planned(
-                plan,
+                (plan, native),
                 cwd,
                 env_vars,
                 target,
@@ -4812,19 +4812,21 @@ where
             .iter()
             .zip(&mut staticlib_hashes)
             .filter_map(|(path, archive)| {
-                archive
-                    .generated
-                    .take()
-                    .map(|bytes| path.canonicalize().map(|path| (path, bytes)))
+                archive.generated.take().map(|bytes| {
+                    Ok((
+                        path.canonicalize()?,
+                        crate::build_runtime::CapturedBytes::new(bytes)?,
+                    ))
+                })
             })
-            .collect::<std::io::Result<BTreeMap<_, _>>>()?;
+            .collect::<Result<BTreeMap<_, _>>>()?;
         #[cfg(feature = "dist-client")]
         if !generated_files.is_empty() {
             for (path, archive) in abs_staticlibs.iter().zip(&mut staticlib_hashes) {
                 if !archive.external_members.is_empty()
                     && generated_files
                         .get(&path.canonicalize()?)
-                        .is_some_and(|bytes| bytes.starts_with(&object::archive::MAGIC))
+                        .is_some_and(|bytes| bytes.bytes().starts_with(&object::archive::MAGIC))
                 {
                     archive.external_members.clear();
                 }
@@ -6201,7 +6203,7 @@ pub(super) struct RustInputsPackager {
     codegen_only: std::collections::BTreeSet<PathBuf>,
     link_metadata: std::collections::BTreeSet<PathBuf>,
     link_archives: std::collections::BTreeSet<PathBuf>,
-    generated_files: BTreeMap<PathBuf, Vec<u8>>,
+    generated_files: BTreeMap<PathBuf, crate::build_runtime::CapturedBytes>,
     path_transformer: dist::PathTransformer,
 }
 

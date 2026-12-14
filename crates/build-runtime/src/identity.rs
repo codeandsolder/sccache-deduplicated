@@ -142,6 +142,44 @@ impl BlobRef {
     }
 }
 
+/// A locally captured immutable byte sequence. Its digest is calculated once
+/// and reused when the bytes enter a prepared CAS tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapturedBytes {
+    blob: BlobRef,
+    data: std::sync::Arc<[u8]>,
+}
+
+impl CapturedBytes {
+    /// # Errors
+    /// The byte length cannot be represented by the CAS.
+    pub fn new(data: Vec<u8>) -> Result<Self> {
+        let blob = BlobRef {
+            id: ContentId::of(&data),
+            size: u64::try_from(data.len())?,
+        };
+        Ok(Self {
+            blob,
+            data: data.into(),
+        })
+    }
+
+    #[must_use = "the digest identifies the captured contents"]
+    pub const fn blob(&self) -> BlobRef {
+        self.blob
+    }
+
+    #[must_use = "the slice is the captured content"]
+    pub fn bytes(&self) -> &[u8] {
+        &self.data
+    }
+
+    #[cfg(all(target_os = "linux", feature = "mapping"))]
+    pub(crate) fn into_data(self) -> std::sync::Arc<[u8]> {
+        self.data
+    }
+}
+
 /// Validate an exact, duplicate-free request against a declared content closure.
 ///
 /// A request cannot widen authority or charge the same digest twice.
