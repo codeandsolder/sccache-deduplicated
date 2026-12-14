@@ -2,6 +2,7 @@ pub mod admission;
 mod c_type;
 mod expr;
 pub mod header_index;
+pub mod profile_evidence;
 pub use header_index::artifact;
 mod model;
 pub mod namespace;
@@ -86,7 +87,10 @@ impl State {
                 .operators
                 .get(name)
                 .copied()
-                .or(self.missing_macros_known.then_some(false)),
+                .or((self.missing_macros_known && !(self.strict_expansion &&
+                    (name.starts_with("__has_") || matches!(name,"__FILE__" | "__LINE__" | "__BASE_FILE__" |
+                    "__FILE_NAME__" | "__INCLUDE_LEVEL__" | "__COUNTER__" | "__DATE__" | "__TIME__" |
+                    "__TIMESTAMP__" | "_Pragma")))).then_some(false)),
         }
     }
 

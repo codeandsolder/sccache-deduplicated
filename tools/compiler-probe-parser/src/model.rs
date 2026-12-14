@@ -56,6 +56,7 @@ pub struct Profile {
     pub headers: BTreeMap<String, Header>,
     pub include_dirs: Vec<PathBuf>,
     pub quote_dirs: Vec<PathBuf>,
+    pub implicit_headers: Vec<String>,
     pub include_dirs_complete: bool,
     /// Names of supported preprocessor feature operators, e.g. __has_include.
     pub operators: BTreeMap<String, bool>,

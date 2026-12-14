@@ -61,11 +61,19 @@ fn searches_caller(flag: &[u8]) -> bool {
         )
 }
 
+fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
+    query_shape_inner(kind, args, false)
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "one traversal of the parsed driver grammar determines operands and effects"
 )]
-fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
+fn query_shape_inner(
+    kind: CCompilerKind,
+    args: &[OsString],
+    file_object: bool,
+) -> Option<QueryShape> {
     if !matches!(kind, CCompilerKind::Gcc | CCompilerKind::Clang)
         || c_driver_environment::opaque_driver_extension(args)
     {
@@ -287,8 +295,11 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
         // discards its output is a source query irrespective of the name,
         // size, or content of the translation unit. Regular artifact-bearing
         // source compiles keep the ordinary compiler pipeline.
-        let source_query =
-            syntax_only || shape.stdin || discard_output || (shape.closed && null_source);
+        let source_query = syntax_only
+            || shape.stdin
+            || discard_output
+            || (shape.closed && null_source)
+            || file_object;
         if !shape.compile
             || output_count > 1
             || (output_count != 1 && !syntax_only)
@@ -459,6 +470,9 @@ pub struct DriverProbe {
     destination: Option<PathBuf>,
     mode: ActionMode,
     pool: Handle,
+    // Ordinary file compiles are routed here only after successful static
+    // admission. All ordinary unmodelled compiles retain the native planner.
+    admitted: Option<compiler_probe_parser::admission::Admitted>,
 }
 
 impl NativeCompilerClient {
@@ -518,6 +532,7 @@ impl NativeCompilerClient {
             destination: None,
             mode: ActionMode::Reuse,
             pool: Handle::current(),
+            admitted: None,
         };
         let finished = probe.run_sync(stdin.map(<[u8]>::to_vec), false)?;
         let status = std::process::ExitStatus::from_raw(
@@ -548,28 +563,31 @@ impl NativeCompilerClient {
         cache_control: crate::compiler::CacheControl,
         pool: &Handle,
     ) -> Result<Option<DriverProbe>> {
-        if !args.iter().any(|arg| {
-            let flag = arg.as_encoded_bytes();
-            matches!(
-                flag,
-                b"/dev/null"
-                    | b"-E"
-                    | b"-fsyntax-only"
-                    | b"-"
-                    | b"-o/dev/null"
-                    | b"-M"
-                    | b"-MM"
-                    | b"-###"
-                    | b"-v"
-                    | b"-V"
-                    | b"-version"
-                    | b"-qversion"
-                    | b"--version"
-                    | b"--help"
-            ) || [b"-dump".as_slice(), b"-print-", b"--help="]
-                .iter()
-                .any(|prefix| flag.starts_with(prefix))
-        }) {
+        let file_candidate = static_probe::file_candidate(args);
+        if !file_candidate
+            && !args.iter().any(|arg| {
+                let flag = arg.as_encoded_bytes();
+                matches!(
+                    flag,
+                    b"/dev/null"
+                        | b"-E"
+                        | b"-fsyntax-only"
+                        | b"-"
+                        | b"-o/dev/null"
+                        | b"-M"
+                        | b"-MM"
+                        | b"-###"
+                        | b"-v"
+                        | b"-V"
+                        | b"-version"
+                        | b"-qversion"
+                        | b"--version"
+                        | b"--help"
+                ) || [b"-dump".as_slice(), b"-print-", b"--help="]
+                    .iter()
+                    .any(|prefix| flag.starts_with(prefix))
+            })
+        {
             return Ok(None);
         }
         let memo = self.compiler_probes();
@@ -587,8 +605,15 @@ impl NativeCompilerClient {
         let Some(kind) = declared_kind.or(kind) else {
             return Ok(None);
         };
-        let Some(shape) = query_shape(kind, args) else {
-            return Ok(None);
+        let (shape, static_only) = match query_shape(kind, args) {
+            Some(shape) => (shape, false),
+            None if file_candidate && declared_kind == Some(CCompilerKind::Gcc) => {
+                let Some(shape) = query_shape_inner(kind, args, true) else {
+                    return Ok(None);
+                };
+                (shape, true)
+            }
+            None => return Ok(None),
         };
         // Ambient extensions can perform arbitrary effects. Keep their
         // established execution route rather than memoizing an opaque script.
@@ -633,6 +658,34 @@ impl NativeCompilerClient {
         } else {
             None
         };
+        let admitted = if static_only {
+            // Do not move an ordinary compile into the query route unless
+            // the complete source and namespace already admit an artifact.
+            let Some(managed) = managed.clone() else {
+                return Ok(None);
+            };
+            if environment
+                .iter()
+                .any(|(name, value)| caller_override(name, value))
+            {
+                return Ok(None);
+            }
+            let (exe, workdir, invocation) = (executable.clone(), cwd.clone(), args.clone());
+            let result = crate::compiler::preparation::blocking(pool, move || {
+                static_probe::synthesize(&managed, &exe, &workdir, &invocation, None)
+            })
+            .await?;
+            match result {
+                Ok(Some(admitted)) => Some(admitted),
+                Ok(None) => return Ok(None),
+                Err(error) => {
+                    trace!("static C file admission unavailable: {error:#}");
+                    return Ok(None);
+                }
+            }
+        } else {
+            None
+        };
         Ok(Some(DriverProbe {
             client: Arc::clone(self),
             executable,
@@ -645,6 +698,7 @@ impl NativeCompilerClient {
             shape,
             mode: cache_control.native_mode()?,
             pool: pool.clone(),
+            admitted,
         }))
     }
 }
@@ -669,38 +723,42 @@ impl DriverProbe {
         .await?
     }
 
-    fn run_sync(self, stdin: Option<Vec<u8>>, report: bool) -> Result<CompileFinished> {
+    fn run_sync(mut self, stdin: Option<Vec<u8>>, report: bool) -> Result<CompileFinished> {
         let overrides = self.environment.iter().any(|(name, value)| {
             caller_override(name, value) && !(self.shape.scalar && name == "STAGING_DIR")
         });
         if self.shape.compile
-            && self.shape.closed
             && !overrides
             && self.kind == CCompilerKind::Gcc
             && let Some(managed) = &self.managed
-            && let Some(admitted) = static_probe::synthesize(
-                managed,
-                &self.executable,
-                &self.cwd,
-                &self.args,
-                stdin.as_deref(),
-            )
-            .unwrap_or_else(|error| {
-                trace!("static C probe admission unavailable: {error:#}");
-                None
-            })
         {
-            if let Some(destination) = &self.destination {
-                deliver_probe(&admitted.artifact.bytes, destination)?;
+            let admitted = match self.admitted.take() {
+                Some(admitted) if static_probe::validate_file(managed, &admitted) => Some(admitted),
+                _ => static_probe::synthesize(
+                    managed,
+                    &self.executable,
+                    &self.cwd,
+                    &self.args,
+                    stdin.as_deref(),
+                )
+                .unwrap_or_else(|error| {
+                    trace!("static C probe admission unavailable: {error:#}");
+                    None
+                }),
+            };
+            if let Some(admitted) = admitted {
+                if let Some(destination) = &self.destination {
+                    deliver_probe(&admitted.artifact.bytes, destination)?;
+                }
+                trace!(
+                    "static C probe artifact: {}",
+                    blake3::Hash::from_bytes(admitted.receipt.identity()).to_hex()
+                );
+                return Ok(CompileFinished {
+                    retcode: Some(0),
+                    ..CompileFinished::default()
+                });
             }
-            trace!(
-                "static C probe artifact: {}",
-                blake3::Hash::from_bytes(admitted.receipt.identity()).to_hex()
-            );
-            return Ok(CompileFinished {
-                retcode: Some(0),
-                ..CompileFinished::default()
-            });
         }
         let closed = self.shape.closed && stdin.as_ref().is_none_or(Vec::is_empty) && !overrides;
         let global = closed

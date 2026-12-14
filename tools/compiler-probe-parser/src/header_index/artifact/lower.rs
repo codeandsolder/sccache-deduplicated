@@ -156,6 +156,7 @@ pub(super) fn observed_unit(
         namespace,
         source_path.clone(),
     );
+    scan.preinclude();
     let active = scan.preprocess(source, source_path.as_deref());
     if !scan.inventory_complete()
         || !scan.report.preprocessing_errors.is_empty()

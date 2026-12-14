@@ -143,7 +143,7 @@ impl<'a> ObservedNamespace<'a> {
         if let Some(value) = self.cache.borrow().get(path) {
             return value.clone();
         }
-        if self.cache.borrow().len() >= MAX_LOOKUPS {
+        if path.to_str().is_none() || self.cache.borrow().len() >= MAX_LOOKUPS {
             self.incomplete.set(true);
             return Lookup::Unknown;
         }
@@ -154,7 +154,11 @@ impl<'a> ObservedNamespace<'a> {
         } = &result
         {
             let new_size = self.size.get().saturating_add(contents.len());
-            if !canonical.is_absolute() || contents.len() > MAX_HEADER || new_size > MAX_INPUT_BYTES
+            if path.to_str().is_none()
+                || canonical.to_str().is_none()
+                || !canonical.is_absolute()
+                || contents.len() > MAX_HEADER
+                || new_size > MAX_INPUT_BYTES
             {
                 result = Lookup::Unknown;
             } else {

@@ -123,7 +123,7 @@ impl BoundProfile {
             return Err(Decline::Identity);
         }
         let profile: DriverProfile = serde_json::from_slice(bytes).map_err(|_| Decline::Profile)?;
-        if profile.driver != driver || profile.schema != SCHEMA || !profile.catalog.complete {
+        if profile.driver != driver || profile.schema != SCHEMA {
             return Err(Decline::Identity);
         }
         let mut keys = BTreeSet::new();
@@ -197,6 +197,7 @@ impl BoundProfile {
         }
         if request.language != Language::C
             || !request.source_path.is_absolute()
+            || request.source_path.to_str().is_none()
             || request.source.len() > MAX_SOURCE_BYTES
             || request.source.contains('\0')
         {
@@ -370,6 +371,11 @@ impl MacroOperation {
         }
         Ok(())
     }
+}
+
+/// A cheap, source-independent filter before any profile/header I/O.
+pub fn supports_options(options: &[String]) -> bool {
+    split_options(options).is_ok()
 }
 
 fn split_options(options: &[String]) -> Result<Split, Decline> {

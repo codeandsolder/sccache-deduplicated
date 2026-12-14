@@ -48,26 +48,65 @@ witness and output digest; its identity domain is distinct from byte-exact
 compiler actions. The caller must validate mutable observations immediately
 before publication. Input and macro expansion limits bound evaluator work.
 
-The research branch incorporates main df7816c84 and attaches admission to
+The managed driver adapter is in
 `src/compiler/native/driver_probe/static_probe.rs`. An admitted installation
 may contain `/usr/share/sccache/probe-profiles/<driver-blake3-hex>.json`.
 The managed environment resolves this file via the immutable image manifest,
 reads the content through its blob provider, verifies the digest, and caches
-the decoded profile by driver identity. The initial route is explicit closed
-GCC C object compilation from stdin or /dev/null, with one declared output.
-Live header resolution must agree with the managed manifest and is rechecked
-before using existing `deliver_probe` staged publication. No compiler or
-assembler process is needed for an admitted object. A missing or unsuitable
-profile or unmodelled invocation continues through the normal native driver
-route; no profile is installed by this change.
+the decoded profile by driver identity. The route supports explicit GCC C
+object compilation from stdin, /dev/null, and regular source files. Ordinary
+file-based compilation is routed to it **only after** static admission
+succeeds; unmodelled file-based invocations retain the existing compiler
+planner. Mutable source and header bytes are revalidated before staged
+delivery. Caller-owned headers are tracked separately from image-provided
+headers; an image-provided header must match its admitted content.
+No profile is installed merely by building the sccache binary.
 
-Profile JSON shape is `{"schema":1,"driver":[32 digest bytes],"catalog":
-<complete OptionCatalog>,"contexts":[{"options":[...],"profile":<Profile>,
-"object":{"target":"x86_64","common":false,"no_plt":false}}]}`.
-The release producer must obtain authoritative predefines, search paths and
-ABI metadata for each context and certify the supported output semantics.
-The compiler and profile identities are derived from actual installed bytes,
-not the compiler version string. No heuristic corpus profile is authorized.
+## Release profile producer
+
+`compiler-probe-parser --emit-driver-profile DRIVER EVIDENCE_JSON OUTPUT_DIR`
+writes the exact driver BLAKE3-digest-named profile for an image producer.
+The output directory must already exist. The executable never starts GCC.
+The release owns the provenance of the captures and their association with
+the driver/option context.
+
+Evidence JSON contains optional `catalog` (installed option inventory),
+and a `contexts` array with:
+
+- `options`: actual normalized driver option vector (excluding action,
+  source, output, and dynamic -D/-U operands).
+- `predefines`: complete output from the selected GCC -nostdinc -dM -E
+  -x c /dev/null under this context. Suppress the implicit standard header
+  to avoid freezing its post-command-line macro effects.
+- `search`: stderr from -v -E -x c /dev/null under the same options,
+  **without** -nostdinc.
+- `option_state`: effective -Q --help=common --help=target output for the
+  same context. The managed driver route supports obtaining this with
+  -c -x c /dev/null -o /dev/null.
+- `implicit_headers`: ordered preinclude names supplied by the release;
+  for standard hosted GNU/Linux this can be checked against the line
+  markers in the normal empty preprocessing output.
+- Optional `operators`, `builtins`, `attributes`: known feature facts
+  for this release. Unknown special compiler predicates stay unresolved.
+
+The producer derives little-endian Linux LP64 target and scalar sizes from
+the predefines, derives plain char signedness and internal size/intmax/wchar
+types, parses object/function macros and complete ordered search roots,
+and derives common and PLT defaults from the option state. It refuses
+unsupported effective stack-protection, unwind and profiling options.
+C header typedefs such as size_t are not installed as builtin C types.
+The actual implicit headers are processed after applying -D/-U.
+A supplied full option catalog may classify other options; otherwise the
+exact captured vectors supply positive option facts only, without claiming
+that unobserved spellings are unsupported.
+
+Example managed capture (GCC 14.2.0) is retained on Asus at
+`/home/jan/projects/compiler-probe-corpus/20261214/release-profile/`.
+This context explicitly disables stack protection and unwind tables and
+uses -O0 -std=gnu17. The raw captures comprise 393 predefines, 655 Boolean
+option states, four include roots, and one implicit stdc-predef.h.
+Use these captures as the first real producer fixture, not as evidence
+that the default compiler context supports all generated objects.
 
 ## Remaining integration
 
@@ -79,7 +118,7 @@ input to the existing native linker plan, replacing only compiler/assembler
 subactions; preserve flags, startup objects, ordered libraries, relocations,
 and output ownership. A runtime prediction cannot replace an executable.
 
-Before expanding automatic admission, provide real release profiles,
-validate end-to-end managed delivery, and model diagnostic/Werror,
+Before expanding automatic admission, integrate the profile producer into
+image provisioning, validate end-to-end managed delivery, and model diagnostic/Werror,
 instrumentation, unwind/debug, TLS and attributes. Profile contexts must
 not authorize flags or compiler defaults whose output contract is absent.

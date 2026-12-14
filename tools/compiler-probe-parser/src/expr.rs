@@ -231,8 +231,17 @@ impl Evaluator<'_> {
         self.state.types.get(name).copied()?.int_type()
     }
 
+    fn abi_integer(&self, name: &str) -> Option<IntType> {
+        self.integer(&format!("@{name}"))
+            .or_else(|| self.integer(name))
+    }
+
     fn int(&self, pp: bool) -> Option<IntType> {
-        self.integer(if pp { "intmax_t" } else { "int" })
+        if pp {
+            self.abi_integer("intmax_t")
+        } else {
+            self.integer("int")
+        }
     }
 
     fn bool_value(&self, value: bool, pp: bool) -> Option<Value> {
@@ -273,7 +282,11 @@ impl Evaluator<'_> {
             }
             u32::from(ch)
         };
-        let ty = self.integer(character_type)?;
+        let ty = if character_type == "wchar_t" {
+            self.abi_integer(character_type)?
+        } else {
+            self.integer(character_type)?
+        };
         if u128::from(n) > ty.mask() {
             return None;
         }
@@ -337,7 +350,11 @@ impl Evaluator<'_> {
             }
         };
         for candidate in candidates {
-            let ty = self.integer(candidate)?;
+            let ty = if pp {
+                self.abi_integer(candidate)?
+            } else {
+                self.integer(candidate)?
+            };
             let max = if ty.signed {
                 ty.max_signed() as u128
             } else {
@@ -473,7 +490,7 @@ impl Evaluator<'_> {
         } else {
             layout.size
         };
-        Some(Value::new(u128::from(value), self.integer("size_t")?))
+        Some(Value::new(u128::from(value), self.abi_integer("size_t")?))
     }
 
     fn macro_value(&self, name: &str, pp: bool, depth: u8) -> Option<Value> {
@@ -576,6 +593,7 @@ impl Evaluator<'_> {
         };
         let answer = match self.profile.operators.get(function).copied() {
             Some(false) => None,
+            None if self.state.strict_expansion => None,
             _ => answer,
         };
         Some((kind, subject, answer))

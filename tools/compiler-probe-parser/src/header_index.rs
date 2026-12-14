@@ -237,6 +237,12 @@ impl<'a> Scan<'a> {
         }
     }
 
+    fn preinclude(&mut self) {
+        for name in self.profile.implicit_headers.clone() {
+            self.include(&format!("<{name}>"), false, None);
+        }
+    }
+
     fn problem(&mut self, message: impl Into<String>) {
         let message = message.into();
         if self.report.unresolved.len() < 64 && !self.report.unresolved.contains(&message) {
@@ -906,6 +912,7 @@ pub(crate) fn scan_headers(
     if mode == crate::Mode::Preprocess {
         scan.emit = Some(String::new());
     }
+    scan.preinclude();
     let active = scan.preprocess(source, None);
     scan.report.declarations = scan.index.names.len();
     scan.report.types = scan.index.typedefs.len();

@@ -995,3 +995,159 @@ fn macro_expansion_budget_prevents_exponential_work() {
         .is_none()
     );
 }
+
+#[test]
+fn release_profile_derives_abi_search_and_effective_options_from_observations() {
+    use compiler_probe_parser::{
+        admission::{BoundProfile, Request},
+        namespace::{Lookup, Namespace},
+        options::OptionCatalog,
+        profile_evidence::{ContextEvidence, Evidence, produce},
+    };
+    use std::{
+        collections::BTreeMap,
+        path::{Path, PathBuf},
+    };
+    let capture = "\
+#define __GNUC__ 14
+#define __linux__ 1
+#define __ELF__ 1
+#define __LP64__ 1
+#define __aarch64__ 1
+#define __CHAR_UNSIGNED__ 1
+#define __BYTE_ORDER__ __ORDER_LITTLE_ENDIAN__
+#define __ORDER_LITTLE_ENDIAN__ 1234
+#define __STDC_HOSTED__ 1
+#define __STDC_VERSION__ 201710L
+#define __CHAR_BIT__ 8
+#define __SIZEOF_SHORT__ 2
+#define __SIZEOF_INT__ 4
+#define __SIZEOF_LONG__ 8
+#define __SIZEOF_LONG_LONG__ 8
+#define __SIZEOF_POINTER__ 8
+#define __SIZEOF_FLOAT__ 4
+#define __SIZEOF_DOUBLE__ 8
+#define __SIZEOF_LONG_DOUBLE__ 16
+#define __SIZEOF_SIZE_T__ 8
+#define __SIZEOF_PTRDIFF_T__ 8
+#define __SIZEOF_INT128__ 16
+#define __SIZE_TYPE__ long unsigned int
+#define __INTMAX_TYPE__ long int
+#define __UINTMAX_TYPE__ long unsigned int
+#define __WCHAR_TYPE__ unsigned int
+#define __INT64_C(c) c ## L
+";
+    let search = "ignored diagnostic\n#include \"...\" search starts here:\n /quote\n#include <...> search starts here:\n /first\n /second\nEnd of search list.\n";
+    let state = [
+        "-fcommon",
+        "-fplt",
+        "-fstack-protector",
+        "-fstack-protector-all",
+        "-fstack-protector-strong",
+        "-fstack-protector-explicit",
+        "-funwind-tables",
+        "-fasynchronous-unwind-tables",
+        "-fprofile-arcs",
+        "-ftest-coverage",
+        "-finstrument-functions",
+    ]
+    .iter()
+    .map(|name| format!("{name} [disabled]\n"))
+    .collect::<String>();
+    let evidence = |predefines: &str, search: &str, state: &str| Evidence {
+        catalog: OptionCatalog {
+            complete: true,
+            ..Default::default()
+        },
+        contexts: vec![ContextEvidence {
+            options: vec![],
+            predefines: predefines.into(),
+            search: search.into(),
+            option_state: state.into(),
+            implicit_headers: vec!["stdc-predef.h".into()],
+            operators: BTreeMap::new(),
+            builtins: BTreeMap::new(),
+            attributes: BTreeMap::new(),
+        }],
+    };
+    let driver = [8; 32];
+    let release = produce(driver, evidence(capture, search, &state)).unwrap();
+    let context = &release.contexts[0];
+    assert_eq!(
+        context.object.target,
+        compiler_probe_parser::artifact::Target::Aarch64
+    );
+    assert!(context.object.no_plt && !context.object.common);
+    assert_eq!(context.profile.types["char"].signed, Some(false));
+    assert!(!context.profile.types.contains_key("size_t"));
+    assert_eq!(context.profile.quote_dirs, vec![PathBuf::from("/quote")]);
+    assert!(
+        produce(
+            driver,
+            evidence(capture, &search.replace("End of search list.", ""), &state)
+        )
+        .is_err()
+    );
+    assert!(
+        produce(
+            driver,
+            evidence(
+                &capture.replace("__SIZEOF_POINTER__ 8", "__SIZEOF_POINTER__ 4"),
+                search,
+                &state
+            )
+        )
+        .is_err()
+    );
+    assert!(
+        produce(
+            driver,
+            evidence(
+                capture,
+                search,
+                &state.replace(
+                    "-fstack-protector [disabled]",
+                    "-fstack-protector [enabled]"
+                )
+            )
+        )
+        .is_err()
+    );
+    struct Files;
+    impl Namespace for Files {
+        fn lookup(&self, path: &Path) -> Lookup {
+            if path == Path::new("/second/stdc-predef.h") {
+                Lookup::File {
+                    canonical: path.into(),
+                    contents: "#define RELEASE_FEATURE 9\n".into(),
+                }
+            } else {
+                Lookup::Missing
+            }
+        }
+    }
+    let bytes = serde_json::to_vec(&release).unwrap();
+    let bound =
+        BoundProfile::decode(&bytes, *blake3::hash(&bytes).as_bytes(), driver, [5; 32]).unwrap();
+    let req = Request {
+        driver,
+        generation: [5; 32],
+        language: Language::C,
+        source: "#if RELEASE_FEATURE != 9\n#error wrong\n#endif\nint main(void){return sizeof(void*)+1;}",
+        source_path: Path::new("/tmp/probe.c"),
+        options: &[],
+    };
+    let artifact = bound.admit(req.clone(), &Files).unwrap();
+    assert_eq!(artifact.receipt.inputs.lookups.len(), 2);
+    assert!(
+        bound
+            .admit(
+                Request {
+                    source: "size_t x;",
+                    ..req
+                },
+                &Files
+            )
+            .is_err()
+    );
+}

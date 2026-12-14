@@ -29,6 +29,19 @@ struct Input {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args: Vec<_> = std::env::args().skip(1).collect();
+    if let [flag, driver, evidence, output_dir] = args.as_slice()
+        && flag == "--emit-driver-profile"
+    {
+        let bytes = std::fs::read(driver)?;
+        let digest = blake3::hash(&bytes);
+        let evidence = serde_json::from_slice(&std::fs::read(evidence)?)?;
+        let profile =
+            compiler_probe_parser::profile_evidence::produce(*digest.as_bytes(), evidence)?;
+        let output = std::path::Path::new(output_dir).join(format!("{digest}.json"));
+        std::fs::write(&output, serde_json::to_vec_pretty(&profile)?)?;
+        println!("{}", output.display());
+        return Ok(());
+    }
     let catalogs: BTreeMap<String, OptionCatalog> =
         if let Some(i) = args.iter().position(|a| a == "--catalogs") {
             if i + 1 >= args.len() {
