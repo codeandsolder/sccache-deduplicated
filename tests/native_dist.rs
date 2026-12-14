@@ -2662,7 +2662,7 @@ fn request_traces_follow_real_worker_and_cache_hit() -> Result<()> {
         };
         collector.collect(|spans| spans.iter().any(matches_failure))?;
     }
-    trace_rust_closure_pair(root, &service, &collector)?;
+    trace_rust_single_execution_pair(root, &service, &collector)?;
     service.stop()?;
     fleet.finish()?;
     Ok(())
@@ -3244,109 +3244,135 @@ fn assert_c_source_proof_hits(previous: &[(String, String)], replay: &[(String, 
     }
 }
 
-fn trace_rust_closure_pair(
+// A linked crate with an opaque proc macro and literal path used to enter
+// both the discovery-environment loop and the whole-action replan loop.
+// Count actual scheduler allocations as well as client trace intervals.
+fn trace_rust_single_execution_pair(
     root: &Path,
     service: &LocalService,
     collector: &TraceCollector,
 ) -> Result<()> {
     let rustc = compiler()?;
+    let source = root.join("trace-rust-source");
+    let cargo_home = root.join("trace-cargo-home");
+    let target = root.join("trace-rust-target");
+    for directory in [&source, &cargo_home, &target] {
+        fs::create_dir_all(directory)?;
+    }
+    fs::write(target.join("CACHEDIR.TAG"), b"")?;
+    fs::write(source.join("Cargo.toml"), "[workspace]")?;
+    let data = cargo_home.join("literal.txt");
+    fs::write(&data, b"single execution")?;
     fs::write(
-        root.join("closure_probe.rs"),
-        "pub fn closure_probe() -> u32 { 42 }",
+        source.join("identity.rs"),
+        "extern crate proc_macro; #[proc_macro] pub fn identity(x: proc_macro::TokenStream) -> proc_macro::TokenStream { x }",
     )?;
-    // Metadata-only compilation can use a static dependency plan. Exercise an
-    // observed native action so both execution and replay have runtime receipts.
-    let artifact = root.join("closure_probe.o");
-    let mut produced = None;
-    for _ in 0..2 {
-        let output = service
-            .command(executable::sccache())
+    let command = |arguments: &[&str]| {
+        let mut command = service.command(executable::sccache());
+        command
             .arg(&rustc)
-            .args([
-                "--crate-name",
-                "closure_probe",
-                "--crate-type=rlib",
-                "--emit=obj",
-                "closure_probe.rs",
-            ])
-            .current_dir(root)
-            .output()?;
+            .args(arguments)
+            .current_dir(&source)
+            .env("SCCACHE_LOG", "sccache::native_action=info")
+            .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
+            .env("SCCACHE_CANONICAL_BUILD_ROOT", &source)
+            .env("CARGO_HOME", &cargo_home)
+            .env("CARGO_TARGET_DIR", &target);
+        command
+    };
+    let out_dir = target.to_str().context("output directory")?;
+    let mac = command(&[
+        "--edition=2024",
+        "--crate-name=trace_identity",
+        "--crate-type=proc-macro",
+        "--emit=link",
+        "--out-dir",
+        out_dir,
+        "identity.rs",
+    ])
+    .output()?;
+    ensure!(
+        mac.status.success(),
+        "trace proc macro compilation failed: {}",
+        String::from_utf8_lossy(&mac.stderr)
+    );
+    fs::write(
+        source.join("main.rs"),
+        format!(
+            "fn main() {{ println!(\"{{}}\", trace_identity::identity!(include_str!({:?}))); }}",
+            data.to_str().context("literal source path")?
+        ),
+    )?;
+    let extern_arg = format!("trace_identity={}/libtrace_identity.so", target.display());
+    let artifact = target.join("trace_linked");
+    let mut previous = None;
+    for outcome in ["worker", "hit"] {
+        let before = native_worker_assignments(root)?;
+        let result = command(&[
+            "--edition=2024",
+            "--crate-name=trace_linked",
+            "--crate-type=bin",
+            "--emit=link,dep-info",
+            "--out-dir",
+            out_dir,
+            "--extern",
+            &extern_arg,
+            "main.rs",
+        ])
+        .output()?;
         ensure!(
-            output.status.success(),
-            "Rust closure probe failed: {}",
-            String::from_utf8_lossy(&output.stderr)
+            result.status.success(),
+            "linked Rust request failed: {}",
+            String::from_utf8_lossy(&result.stderr)
         );
+        let reports = action_reports(&result)?;
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert_eq!(reports[0].1, outcome);
+        let after = native_worker_assignments(root)?;
+        assert_eq!(
+            after.difference(&before).count(),
+            usize::from(outcome == "worker"),
+            "{outcome}: redundant worker allocation"
+        );
+        let binary = Command::new(&artifact).output()?;
+        assert!(binary.status.success());
+        assert_eq!(binary.stdout, b"single execution\n");
         let bytes = fs::read(&artifact)?;
-        if let Some(previous) = &produced {
-            assert_eq!(previous, &bytes);
+        if let Some((key, prior)) = &previous {
+            assert_eq!(key, &reports[0].0);
+            assert_eq!(prior, &bytes);
         }
-        produced = Some(bytes);
+        previous = Some((reports[0].0.clone(), bytes));
         fs::remove_file(&artifact)?;
     }
+    let linked = |span: &opentelemetry_proto::tonic::trace::v1::Span, outcome: &str| {
+        span.name == "compile"
+            && span.parent_span_id.is_empty()
+            && trace_attribute(span, "sccache.output").as_deref() == Some("trace_linked")
+            && trace_attribute(span, "sccache.outcome").as_deref() == Some(outcome)
+    };
     let spans = collector.collect(|spans| {
-        ["worker", "hit"].into_iter().all(|outcome| {
-            spans.iter().any(|stage| {
-                stage.name == "native_stage"
-                    && trace_attribute(stage, "sccache.compiler").as_deref() == Some("rustc")
-                    && trace_attribute(stage, "sccache.outcome").as_deref() == Some(outcome)
-                    && verified_closure_span(spans, stage).is_some()
-            })
-        })
+        ["worker", "hit"]
+            .into_iter()
+            .all(|outcome| spans.iter().any(|span| linked(span, outcome)))
     })?;
-    let mut pair = Vec::new();
     for outcome in ["worker", "hit"] {
-        let stage = spans
+        let root = spans
             .iter()
-            .find(|stage| {
-                stage.name == "native_stage"
-                    && trace_attribute(stage, "sccache.compiler").as_deref() == Some("rustc")
-                    && trace_attribute(stage, "sccache.outcome").as_deref() == Some(outcome)
-            })
-            .context("missing completed Rust stage")?;
-        let discoveries = spans
-            .iter()
-            .filter(|span| {
-                span.trace_id == stage.trace_id && span.name == "rust_discovery_compiler"
-            })
-            .map(|span| &span.span_id)
-            .collect::<BTreeSet<_>>();
-        assert_eq!(
-            discoveries.len(),
-            1,
-            "direct Rust request must prepare only once"
-        );
-        let closure =
-            verified_closure_span(&spans, stage).context("missing verified closure audit")?;
-        let fields = serde_json::from_str::<Vec<(String, String)>>(
-            &trace_attribute(closure, "sccache.key.components")
-                .context("missing closure fields")?,
-        )?
-        .into_iter()
-        .collect::<BTreeMap<_, _>>();
-        assert!(fields.contains_key("closure/digest"));
-        assert!(fields.contains_key("closure/role/content"));
-        assert!(fields.contains_key("closure/absence"));
-        assert!(fields.contains_key("context/command/arguments"));
-        pair.push((trace_attribute(stage, "sccache.action_key"), fields));
+            .find(|span| linked(span, outcome))
+            .context("missing linked Rust trace")?;
+        let count = |name| {
+            spans
+                .iter()
+                .filter(|span| span.trace_id == root.trace_id && span.name == name)
+                .map(|span| &span.span_id)
+                .collect::<BTreeSet<_>>()
+                .len()
+        };
+        assert_eq!(count("rust_discovery_compiler"), 1, "{outcome}: discovery");
+        assert_eq!(count("native_stage"), 1, "{outcome}: compiler stage");
     }
-    assert_eq!(
-        pair[0], pair[1],
-        "execution and verified cache hit must explain the same closure"
-    );
     Ok(())
-}
-
-fn verified_closure_span<'a>(
-    spans: &'a [opentelemetry_proto::tonic::trace::v1::Span],
-    stage: &opentelemetry_proto::tonic::trace::v1::Span,
-) -> Option<&'a opentelemetry_proto::tonic::trace::v1::Span> {
-    let key = trace_attribute(stage, "sccache.action_key")?;
-    spans.iter().find(|span| {
-        span.trace_id == stage.trace_id
-            && trace_attribute(span, "sccache.key.kind").as_deref()
-                == Some("native-runtime-closure-v1")
-            && trace_attribute(span, "sccache.key.digest").as_deref() == Some(key.as_str())
-    })
 }
 
 fn complete_trace_pair(spans: &[opentelemetry_proto::tonic::trace::v1::Span]) -> bool {
