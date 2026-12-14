@@ -4148,6 +4148,82 @@ fn run_c_driver_environment_audit(
     Ok(())
 }
 
+/// Exercise actual driver results through the existing fleet: unrelated build
+/// environments, relocated output destinations, and a mutable source dependency.
+fn run_driver_probe_replay(service: &LocalService, root: &Path, config: &Path) -> Result<()> {
+    let directory = root.join("driver-probe-replay");
+    let other = root.join("other-driver-probe");
+    fs::create_dir(&directory)?;
+    fs::create_dir(&other)?;
+    let query = |cwd: &Path, job: &str, arguments: &[&str]| -> Result<std::process::Output> {
+        Ok(service
+            .command(executable::sccache())
+            .arg("/usr/bin/gcc")
+            .args(arguments)
+            .current_dir(cwd)
+            .env("SCCACHE_CONF", config)
+            .env("SCCACHE_LOG", "sccache::native_action=info")
+            .env("GITHUB_RUN_ID", job)
+            .output()?)
+    };
+    let first = query(&directory, "first", &["-dumpmachine"])?;
+    let second = query(&other, "second", &["-dumpmachine"])?;
+    let (key, _) = action_report(&first)?;
+    assert_eq!(action_report(&second)?, (key, "hit".into()));
+    assert_eq!(first.stdout, second.stdout);
+    assert!(!first.stdout.is_empty());
+
+    let compile = |output: &str| {
+        query(
+            &directory,
+            output,
+            &["-Werror", "-c", "-x", "c", "/dev/null", "-o", output],
+        )
+    };
+    let first = compile("first.o")?;
+    let second = compile("second.o")?;
+    let (key, _) = action_report(&first)?;
+    assert_eq!(action_report(&second)?, (key, "hit".into()));
+    assert_eq!(
+        fs::read(directory.join("first.o"))?,
+        fs::read(directory.join("second.o"))?
+    );
+
+    fs::write(
+        directory.join("feature.c"),
+        b"#include \"feature.h\"\n_Static_assert(VALUE == 1, \"unavailable\");\n",
+    )?;
+    fs::write(directory.join("feature.h"), b"#define VALUE 1\n")?;
+    let check = || query(&directory, "syntax", &["-fsyntax-only", "feature.c"]);
+    let first = check()?;
+    let (key, _) = action_report(&first)?;
+    assert_eq!(action_report(&check()?)?, (key, "hit".into()));
+    fs::write(directory.join("feature.h"), b"#define VALUE 2\n")?;
+    let first = check()?;
+    let second = check()?;
+    assert!(!first.status.success());
+    assert_eq!(first.status.code(), second.status.code());
+    let first_reports = parsed_action_reports(&first)?;
+    let second_reports = parsed_action_reports(&second)?;
+    let terminal = first_reports
+        .last()
+        .context("missing failed probe result")?;
+    assert!(!terminal.successful);
+    assert!(
+        second_reports
+            .iter()
+            .all(|report| report.source == "hit" && !report.successful)
+    );
+    assert_eq!(
+        second_reports
+            .last()
+            .context("missing replayed failure")?
+            .key,
+        terminal.key
+    );
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires Linux Bubblewrap, GCC and ldd"]
 fn native_compiler_semantic_reuse_across_ephemeral_inputs() -> Result<()> {
@@ -4201,6 +4277,7 @@ fn native_compiler_semantic_reuse_across_ephemeral_inputs() -> Result<()> {
     }
     run_c_epoch_audit(&service, &root, &config)?;
     run_c_driver_environment_audit(&service, &root, &config)?;
+    run_driver_probe_replay(&service, &root, &config)?;
     service.stop()?;
     fleet.finish()?;
     Ok(())
