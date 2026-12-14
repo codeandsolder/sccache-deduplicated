@@ -984,9 +984,8 @@ impl<'a> Planner<'a> {
         self.publication_destination(compiler, 0)
     }
 
-    /// The caller output directory is locked through test execution. Keep
-    /// runtime scratch at a stable caller-owned coordinate rather than
-    /// embedding a new private compiler lease in every integration test.
+    /// A test's scratch and `CARGO_BIN_EXE` paths use the same publication
+    /// root: invocation-owned for execution, durable for compile-only exports.
     fn test_directory(&self) -> PathBuf {
         self.final_root.join("test-tmp")
     }

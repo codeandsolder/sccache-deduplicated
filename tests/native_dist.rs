@@ -6090,15 +6090,11 @@ fn run_native_plan_executable_tests(
         "--no-doc",
     ];
     run(&arguments)?;
-    // A cached test must not embed the former publication coordinate.
-    // Remove that binary so an incorrect warm hit cannot accidentally pass.
+    // An executing test must not reference the old public binary.
+    // Remove it so an incorrect cached literal cannot accidentally pass.
     fs::remove_file(workspace.join("target/debug/native-plan-fixture"))?;
     run(&[arguments.as_slice(), &["--target-dir", "alternate-target"]].concat())?;
-    assert!(
-        workspace
-            .join("alternate-target/debug/native-plan-fixture")
-            .is_file()
-    );
+    assert!(!workspace.join("alternate-target").exists());
     Ok(())
 }
 

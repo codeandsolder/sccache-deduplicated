@@ -201,7 +201,17 @@ fn child_is_ours() {
         Ok(())
     }
 
-    fn race(&self, label: &str, mut command: Command, expected: Option<&Path>) -> Result<()> {
+    fn race(&self, label: &str, command: Command, expected: Option<&Path>) -> Result<()> {
+        self.race_with_publication(label, command, expected, || self.publish_other())
+    }
+
+    fn race_with_publication(
+        &self,
+        label: &str,
+        mut command: Command,
+        expected: Option<&Path>,
+        publish: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         let ready = self.workspace.join("ready");
         let release = self.workspace.join("release");
         for path in [&ready, &release] {
@@ -241,7 +251,7 @@ fn child_is_ours() {
                     "execution used non-private path: {path:?}"
                 );
             }
-            self.publish_other()?;
+            publish()?;
             Ok(path)
         })();
         // Always release the running test even when the publication fails.
@@ -358,6 +368,64 @@ fn retained_cargo_execution_owns_final_target_and_fingerprints() -> Result<()> {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(String::from_utf8_lossy(&output.stderr).contains("archived_test_runs"));
+    assert_eq!(service.stats()?.dist_errors, 0);
+    service.stop()?;
+    fleet.finish()?;
+    Ok(())
+}
+
+/// Execute a native test while a different workspace publishes to the same
+/// caller-selected target. The test must retain its own executable, not block
+/// the publication or observe the new executable through an embedded path.
+#[test]
+#[ignore = "requires Linux FUSE and an isolated distributed test fleet"]
+fn native_execution_owns_private_publications() -> Result<()> {
+    let temp = tempfile::Builder::new()
+        .prefix("native-execution-ownership-")
+        .tempdir_in("/tmp")?;
+    let root = temp.path().canonicalize()?;
+    let fleet = Fleet::start_warm(&root, 120)?;
+    let mut service =
+        cargo_fixture_service(&root, &fleet, None, ConnectionLimits::default(), None)?;
+    fs::write(root.join("direct.toml"), "client_side_mode = false\n")?;
+    let fixture = Fixture::new(&root, &service)?;
+    let command = |workspace: &Path, args: &[&str]| -> Result<Command> {
+        let mut command = super::native_fixture_command(&service, workspace, &root)?;
+        command
+            .args(["--native-rust", "--"])
+            .args(args)
+            .arg("--offline")
+            .arg("--target-dir")
+            .arg(&fixture.public);
+        Ok(command)
+    };
+    let publish = |workspace: &Path, value: &[u8]| -> Result<()> {
+        let result = command(workspace, &["build"])?.output()?;
+        ensure!(
+            result.status.success(),
+            "native publication failed: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let output = Command::new(Fixture::binary(&fixture.public)).output()?;
+        ensure!(
+            output.status.success() && output.stdout == value,
+            "wrong publication"
+        );
+        Ok(())
+    };
+    publish(&fixture.workspace, b"a\n")?;
+    fixture.race_with_publication(
+        "native-private-test",
+        command(
+            &fixture.workspace,
+            &["test", "--test", "witness", "--no-doc"],
+        )?,
+        None,
+        || publish(&root.join("b"), b"b\n"),
+    )?;
+    let output = Command::new(Fixture::binary(&fixture.public)).output()?;
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"b\n");
     assert_eq!(service.stats()?.dist_errors, 0);
     service.stop()?;
     fleet.finish()?;
