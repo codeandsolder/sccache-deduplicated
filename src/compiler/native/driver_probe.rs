@@ -432,11 +432,17 @@ pub fn driver_fact_environment(
     Ok(None)
 }
 
+struct RustPlannerRelease {
+    root: PathBuf,
+    tree: crate::build_runtime::TreeId,
+    compiler: ContentId,
+}
+
 pub struct DriverProbe {
     client: Arc<NativeCompilerClient>,
     executable: PathBuf,
     kind: Option<CCompilerKind>,
-    rust_release: Option<(PathBuf, crate::build_runtime::TreeId)>,
+    rust_release: Option<RustPlannerRelease>,
     cwd: PathBuf,
     args: Vec<OsString>,
     environment: Vec<(OsString, OsString)>,
@@ -529,9 +535,7 @@ impl NativeCompilerClient {
             return Ok(None);
         }
         let memo = self.compiler_probes();
-        let Some(managed) = memo.managed_environment()? else {
-            return Ok(None);
-        };
+        let managed = memo.managed_environment()?;
         let Some(compiler) = compiler_descriptor(&executable, |file| memo.installation(file))?
         else {
             return Ok(None);
@@ -550,12 +554,21 @@ impl NativeCompilerClient {
         if !super::super::rust::closed_planner_query(&args, &root.proof.index.targets) {
             return Ok(None);
         }
+        let implementation = compiler
+            .rust
+            .as_ref()
+            .context("missing admitted Rust implementation identity")?
+            .compiler;
         environment.retain(|(name, _)| name == "RUSTC_BOOTSTRAP");
         Ok(Some(DriverProbe {
             client: Arc::clone(self),
             executable,
             kind: None,
-            rust_release: Some((compiler.root, root.proof.index.tree)),
+            rust_release: Some(RustPlannerRelease {
+                root: compiler.root,
+                tree: root.proof.index.tree,
+                compiler: implementation,
+            }),
             cwd,
             shape: QueryShape {
                 stdin: args.iter().any(|arg| arg == "-"),
@@ -568,7 +581,7 @@ impl NativeCompilerClient {
             },
             args,
             environment,
-            managed: Some(managed),
+            managed,
             mode,
             pool,
         }))
@@ -936,8 +949,10 @@ impl DriverProbe {
         } else {
             closed_environment(&self.environment)
         };
-        let identity = if let Some(managed) = &self.managed {
-            if self.shape.scalar && self.rust_release.is_none() {
+        let identity = if let Some(release) = &self.rust_release {
+            release.compiler
+        } else if let Some(managed) = &self.managed {
+            if self.shape.scalar {
                 managed
                     .compiler_identity(&self.executable)
                     .context("missing admitted driver identity")?
@@ -961,10 +976,10 @@ impl DriverProbe {
                 .file_name()
                 .unwrap_or(self.executable.as_os_str())
         };
-        let key = if let Some((_, release)) = &self.rust_release {
+        let key = if self.rust_release.is_some() {
             sccache_binary_codec::encoding().digest(
-                b"sccache-global-rust-planner-fact-v1",
-                &(identity, release, &self.args, &env, &stdin),
+                b"sccache-global-rust-planner-fact-v2",
+                &(identity, &self.args, &env, &stdin),
             )?
         } else {
             sccache_binary_codec::encoding().digest(
@@ -1039,13 +1054,13 @@ impl DriverProbe {
         let rust = self
             .rust_release
             .as_ref()
-            .map(|(root, id)| {
+            .map(|release| {
                 let memo = self.client.compiler_probes();
                 let tree = crate::server::shared::installations::prepared_installation(
-                    root,
+                    &release.root,
                     |descriptor| memo.installation(descriptor),
                 )?;
-                ensure!(tree.id() == *id, "selected Rust release changed");
+                ensure!(tree.id() == release.tree, "selected Rust release changed");
                 let mut skeleton = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
                 skeleton.add_directory(TreePath::new(b"rust".to_vec())?)?;
                 inputs.push(skeleton.prepare()?);

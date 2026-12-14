@@ -306,7 +306,7 @@ pub struct PlannerQueries {
     memo: ProbeMemo,
     executable: PathBuf,
     targets: BTreeSet<String>,
-    identity: Option<ContentId>,
+    release: crate::build_runtime::TreeId,
 }
 
 impl std::fmt::Debug for PlannerQueries {
@@ -330,22 +330,11 @@ impl PlannerQueries {
         let verified = VerifiedRoot::new(root, file, proof)?;
         let root_id = verified.proof.index.tree;
         let targets = verified.proof.index.targets;
-        // The execution base identifies the loader and immutable system
-        // libraries as well as the selected Rust release. Preflight
-        // outside that base uses the verified query path instead.
-        let identity = memo
-            .managed_environment()?
-            .map(|base| {
-                sccache_binary_codec::encoding()
-                    .digest(b"native-rust-planner-query-v1", &(root_id, base.id()))
-                    .map(ContentId)
-            })
-            .transpose()?;
         Ok(Self {
             memo,
             executable,
             targets,
-            identity,
+            release: root_id,
         })
     }
 }
@@ -385,15 +374,12 @@ impl sccache_rust_build::settings::CompilerQueries for PlannerQueries {
             // affect the accepted language/compiler options.
             environment.retain(|name, _| name == "RUSTC_BOOTSTRAP");
         }
-        if closed
-            && let Some(identity) = self.identity
-            && !super::rust::planner_query_uses_native_cpu(&arguments)
-        {
+        if closed && !super::rust::planner_query_uses_native_cpu(&arguments) {
             // Read-through uses the existing global compiler result cache;
             // the host memo avoids IPC on subsequent planner invocations.
             let key = sccache_binary_codec::encoding().digest(
                 b"rust-planner-global-read-through-v1",
-                &(identity, &arguments, &environment),
+                &(self.release, &arguments, &environment),
             )?;
             let (output, _) = self.memo.host_facts().memo_immutable_value(
                 key,
@@ -422,8 +408,10 @@ impl sccache_rust_build::settings::CompilerQueries for PlannerQueries {
             arguments,
             Some(ProbeInput::Stdin(Vec::new())),
         );
-        if closed && let Some(identity) = self.identity {
-            self.memo.host_facts().run_immutable(&invocation, identity)
+        if closed {
+            self.memo
+                .host_facts()
+                .run_immutable(&invocation, ContentId(self.release.0))
         } else {
             self.memo.run_sync(&invocation)
         }
