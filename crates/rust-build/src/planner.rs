@@ -3117,6 +3117,10 @@ default-run = "shared"
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercise the complete early metadata and transitive final-link lifecycle"
+    )]
     fn library_pipeline_releases_metadata_consumers_but_not_final_links() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path();

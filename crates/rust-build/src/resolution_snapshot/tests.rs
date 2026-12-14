@@ -262,6 +262,10 @@ fn shared_registry_lock() -> Result<(crate::Registries, Lockfile)> {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercise the same retained package through resolution, snapshot restoration and plan lowering"
+)]
 fn registry_aliases_share_archive_projection_without_collapsing_graph_or_snapshot() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path().canonicalize()?;
