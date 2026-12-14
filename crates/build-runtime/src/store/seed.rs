@@ -152,7 +152,7 @@ impl NativeStore {
                     && metadata.uid() == rustix::process::geteuid().as_raw(),
                 "seed blob is not owner-controlled immutable content"
             );
-            if same_filesystem && encoding == Self::physical_encoding() {
+            if same_filesystem && encoding == self.physical_encoding() {
                 linked.insert(
                     id,
                     SeedLink {

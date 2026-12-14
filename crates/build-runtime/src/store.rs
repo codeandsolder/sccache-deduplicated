@@ -73,13 +73,13 @@ const BLOB_DELIVERY: TableDefinition<'static, &[u8; 32], &[u8]> =
 const BLOB_BIRTH: TableDefinition<'static, &[u8; 32], u64> = TableDefinition::new("blob_birth_v1");
 const BLOB_LAYOUTS: TableDefinition<'static, &[u8; 32], u8> =
     TableDefinition::new("blob_layouts_v1");
-// Filesystem detection is used only by cross-filesystem tests.
-#[cfg(all(test, target_os = "linux"))]
+// Local storage policy is independent of wire encoding.
+#[cfg(target_os = "linux")]
 fn is_native_zfs(path: &Path) -> Result<bool> {
     Ok(rustix::fs::statfs(path)?.f_type == 0x2fc1_2fc1)
 }
 
-#[cfg(all(test, not(target_os = "linux")))]
+#[cfg(not(target_os = "linux"))]
 const fn is_native_zfs(_path: &Path) -> Result<bool> {
     Ok(false)
 }
@@ -554,7 +554,7 @@ impl PhysicalStager {
             metadata,
             allocation,
             reference: self.expected,
-            encoding: NativeStore::physical_encoding(),
+            encoding: self.store.physical_encoding(),
             owner: Arc::clone(&self.store.inner),
             reservation: self.reservation,
         };
@@ -866,6 +866,7 @@ struct Inner {
     publications: publications::PublicationWaits,
     space_policy: Option<SpacePolicy>,
     allocation_policy: allocation::AllocationPolicy,
+    physical_encoding: BlobEncoding,
     integrity: integrity::Integrity,
     deferred_allocations: Mutex<allocation::Deferred>,
     space: Mutex<space::SpaceState>,
@@ -1174,6 +1175,11 @@ impl Inner {
             path.set_extension("raw");
         }
         path
+    }
+
+    #[cfg(test)]
+    fn generated_blob_path(&self, id: ContentId) -> PathBuf {
+        self.physical_blob_path(id, self.physical_encoding)
     }
 
     #[cfg(test)]
@@ -2177,6 +2183,11 @@ impl NativeStore {
         let pins = Self::load_usage(&db)?;
         let result_history_limit = history::configured_limit(&db)?;
         let allocation_policy = allocation::AllocationPolicy::new(&root.join("staging"))?;
+        let physical_encoding = if is_native_zfs(&root.join("staging"))? {
+            BlobEncoding::Raw
+        } else {
+            BlobEncoding::ZstdChunks
+        };
         #[cfg(target_os = "linux")]
         let incremental_generation = AtomicU64::new(incremental::generation(&db)?);
         #[cfg(target_os = "linux")]
@@ -2200,6 +2211,7 @@ impl NativeStore {
             publications: publications::PublicationWaits::default(),
             space_policy,
             allocation_policy,
+            physical_encoding,
             integrity: integrity::Integrity::default(),
             deferred_allocations: Mutex::default(),
             space: Mutex::default(),
@@ -2230,12 +2242,12 @@ impl NativeStore {
         })
     }
 
-    /// All newly staged generated and expanded input content uses indexed
-    /// Zstd frames, independent of the backing filesystem. Original package
-    /// archives retain their exact bytes and per-blob indexed encoding.
-    #[must_use = "use the canonical encoding for newly staged blobs"]
-    pub const fn physical_encoding() -> BlobEncoding {
-        BlobEncoding::ZstdChunks
+    /// Prefer ordinary files on ZFS, where compression and shared execution
+    /// backing belong to the filesystem. Other stores retain compressed
+    /// cold content. Wire encoding is selected independently.
+    #[must_use = "use this store's physical encoding for staging"]
+    pub fn physical_encoding(&self) -> BlobEncoding {
+        self.inner.physical_encoding
     }
 
     /// Claim a dedicated worker scratch directory and remove abandoned private
@@ -2270,15 +2282,15 @@ impl NativeStore {
         Ok(lock)
     }
 
-    /// Stage generated content in the canonical compressed format.
+    /// Stage generated content in the store's physical representation.
     /// # Errors
     /// Returns an error if the stream or filesystem fails.
     pub fn stage(&self, reader: impl Read) -> Result<StagedBlob> {
-        space::StageBudget::new(self).stage_compressed(reader, None)
+        space::StageBudget::new(self).stage_content(reader, None)
     }
 
-    /// Verify incoming physical content and retain indexed compressed frames.
-    /// Compressed input is preserved byte-for-byte; raw input is encoded.
+    /// Verify incoming physical content and retain the store's physical representation.
+    /// The incoming wire representation is independent of the local store.
     /// Logical IDs are always checked against decoded bytes.
     ///
     /// # Errors
@@ -2320,7 +2332,7 @@ impl NativeStore {
     ) -> Result<PhysicalStager> {
         let reservation = self
             .reserve_transfer(
-                self.staging_forecast(expected.size, Self::physical_encoding())
+                self.staging_forecast(expected.size, self.physical_encoding())
                     .context(BlobDestinationError)?,
             )
             .context(BlobDestinationError)?;
@@ -2354,7 +2366,7 @@ impl NativeStore {
             },
             expected,
             encoding,
-            Self::physical_encoding(),
+            self.physical_encoding(),
         )?;
         Ok(PhysicalStager {
             store: self.clone(),
@@ -2375,7 +2387,7 @@ impl NativeStore {
     /// # Errors
     /// Returns an error for an invalid stream, digest/length mismatch or I/O failure.
     pub fn stage_expected(&self, expected: BlobRef, reader: impl Read) -> Result<StagedBlob> {
-        self.reserve_staging(self.staging_forecast(expected.size, BlobEncoding::ZstdChunks)?)?
+        self.reserve_staging(self.staging_forecast(expected.size, self.physical_encoding())?)?
             .stage_expected(expected, reader)
     }
 

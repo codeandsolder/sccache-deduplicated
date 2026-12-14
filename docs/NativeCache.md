@@ -688,7 +688,7 @@ input. Update scheduler, worker and client binaries together after protocol chan
 Native blob downloads forward the existing indexed compressed representation
 without recompression. Raw indexed blobs are framed for remote transfer;
 original package archives retain their exact bytes. Ingress validates
-decoded length and BLAKE3 identity while retaining the compressed stream.
+decoded length and BLAKE3 identity while storing the receiver's selected physical representation.
 The current frame size is 256 KiB and encoder level is 1. Filesystem
 compression is independently configured. GPU execution, adaptive compression,
 and decoded-view optimization are separate follow-up work.
@@ -744,13 +744,15 @@ the transport failure while attempts continue; the ordinary build/action
 deadlines still apply. A restarted scheduler rejects old in-memory leases
 with HTTP 410, requiring a new build session.
 
-Every worker uses the same indexed compressed CAS and decoded FUSE views.
-The CAS and execution scratch may reside on separate filesystems; native
-block cloning is no longer required. Provision the FUSE device and mount
-support on each worker. Generated artifacts and expanded inputs use Zstd
+The worker selects its local physical encoding independently of transport.
+On ZFS it stores ordinary files and relies on filesystem-native compression,
+ARC, and block cloning where supported. Other filesystems retain indexed
+compressed blobs. The CAS and execution scratch may reside on separate
+filesystems; provision FUSE support on each worker. Transport uses Zstd
 level 1 with independent 256 KiB frames and raw-frame bypass. Original
-package archives retain exact bytes. Existing indexed raw content is
-readable without a cache reset; new writes use the canonical encoding.
+package archives retain exact bytes. An existing indexed object retains its
+physical encoding; new writes and repairs use the store's selected encoding.
+Logical content IDs and the wire protocol are unchanged.
 
 The application currently bounds sessions, transfer sizes and concurrent
 uploads. Store admission uses allocatable filesystem bytes (statvfs), not
@@ -760,10 +762,7 @@ reclaims pending garbage and evicts unpinned action/tree roots using
 persistent reuse statistics and uniquely reclaimable-content estimates in
 bounded passes, rechecking actual free space rather than assuming deleted
 logical lengths were reclaimed. Active writers reserve a
-per-file canonical physical extent forecast (32-byte header, 8 bytes per
-256 KiB frame, raw payload upper bound, rounded to the filesystem-reported
-allocation quantum) until staged bytes are synced. Original archives use
-raw extent forecasts. Empty files have a nonzero prospective allocation.
+per-file physical extent forecast (the raw payload length, or a 32-byte header and 8 bytes per 256 KiB frame plus the raw payload upper bound for compressed storage, rounded to the filesystem-reported allocation quantum) until staged bytes are synced. Original archives use raw extent forecasts. Empty files have a nonzero prospective allocation.
 Ingress rejects expanding compressed frames; this matches the canonical
 writer's raw bypass contract. Actual resident allocation is measured from st_blocks after sealing and,
 where required, confirmed filesystem transaction completion, not from the

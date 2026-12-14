@@ -1220,7 +1220,7 @@ fn competing_trees_reserve_complete_missing_closures_and_retry() -> Result<()> {
     let b = service
         .offer(Ticket(rand::random()), client, second.clone())?
         .ticket;
-    let member_forecast = store.staging_forecast(6, NativeStore::physical_encoding())?;
+    let member_forecast = store.staging_forecast(6, store.physical_encoding())?;
     assert_eq!(
         store.space_status()?.forecast_bytes,
         Some(4 * member_forecast)
@@ -1327,9 +1327,7 @@ fn transfer_forecast_includes_empty_blob_and_distinct_small_inodes() -> Result<(
     let tree = input_tree(&[("empty", b""), ("a", b"a"), ("b", b"b")])?;
     let offer = service.offer(Ticket(rand::random()), owner, tree.clone())?;
     let forecast = offer.missing.iter().try_fold(0_u64, |sum, blob| {
-        Ok::<_, anyhow::Error>(
-            sum + store.staging_forecast(blob.size, NativeStore::physical_encoding())?,
-        )
+        Ok::<_, anyhow::Error>(sum + store.staging_forecast(blob.size, store.physical_encoding())?)
     })?;
     assert_eq!(offer.missing.len(), 3);
     assert_eq!(store.space_status()?.forecast_bytes, Some(forecast));
@@ -1362,7 +1360,7 @@ fn cancelled_transfer_retains_budget_until_active_upload_is_dropped() -> Result<
     service.release(offer.ticket)?;
     assert_eq!(
         store.space_status()?.forecast_bytes,
-        Some(store.staging_forecast(6, NativeStore::physical_encoding())?)
+        Some(store.staging_forecast(6, store.physical_encoding())?)
     );
     drop(upload);
     assert_eq!(store.space_status()?.forecast_bytes, Some(0));

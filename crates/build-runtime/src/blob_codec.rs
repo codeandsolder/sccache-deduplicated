@@ -463,6 +463,18 @@ pub fn encode_raw(reader: impl Read, target: &mut File, bound: Option<u64>) -> R
     Ok(digest.finish())
 }
 
+pub(crate) fn encode_as(
+    encoding: BlobEncoding,
+    reader: impl Read,
+    file: &mut File,
+    bound: Option<u64>,
+) -> Result<BlobRef> {
+    match encoding {
+        BlobEncoding::Raw => encode_raw(reader, file, bound),
+        BlobEncoding::ZstdChunks => encode(reader, file, bound),
+    }
+}
+
 fn write_physical_frame(
     file: &mut impl Write,
     plain: usize,
