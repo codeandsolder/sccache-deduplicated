@@ -1,5 +1,6 @@
 //! Automatically acquire the immutable filesystem of an admitted runtime image.
 use super::{Generation, InstallationSource, Installations, Mounted, identity};
+mod compiler_identity;
 use crate::build_runtime::{
     CompilerDescriptors, CompilerDriver, NativeStore, TreeEntry, TreeId, TreeLease, TreePath,
 };
@@ -53,6 +54,7 @@ impl Images {
             return Ok(Some(mounted));
         }
         let (lease, compilers) = acquire(store, &directory, &image)?;
+        let compiler_identities = compiler_identity::capture(&image, lease.manifest(), &compilers)?;
         let mounted = Installations::describe(
             InstallationSource::Image {
                 _root: root.try_clone()?,
@@ -61,6 +63,7 @@ impl Images {
             BTreeSet::new(),
             compilers,
             Some(store),
+            &compiler_identities,
         )?;
         self.generations
             .lock()
