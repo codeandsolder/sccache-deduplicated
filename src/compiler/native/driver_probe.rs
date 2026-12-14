@@ -624,7 +624,6 @@ impl DriverProbe {
     }
 
     fn run_sync(self, stdin: Option<Vec<u8>>, report: bool) -> Result<CompileFinished> {
-        let started = Instant::now();
         let overrides = self.environment.iter().any(|(name, value)| {
             caller_override(name, value) && !(self.shape.scalar && name == "STAGING_DIR")
         });
@@ -635,66 +634,7 @@ impl DriverProbe {
             && (self.managed.is_some() || self.shape.scalar);
         let memo = self.client.compiler_probes();
         if global {
-            let env = closed_environment(&self.environment);
-            let identity = if let Some(managed) = &self.managed {
-                ContentId(managed.id().0)
-            } else {
-                self.client
-                    .toolchain_digests
-                    .file_digest(&self.executable)?
-                    .id
-            };
-            // The scalar unmanaged query is a fact of the binary and its
-            // invocation name. Its installation/worktree prefix is incidental.
-            let name = if self.managed.is_some() {
-                self.executable.as_os_str()
-            } else {
-                self.executable
-                    .file_name()
-                    .unwrap_or(self.executable.as_os_str())
-            };
-            let key = sccache_binary_codec::encoding().digest(
-                b"sccache-global-c-driver-probe-v1\0",
-                &(
-                    self.client.policy.platform,
-                    identity,
-                    name.as_encoded_bytes(),
-                    crate::compiler::invocation_argv0(self.executable.as_os_str()),
-                    &self.args,
-                    &env,
-                    &stdin,
-                ),
-            )?;
-            let mode = self.mode;
-            let destination = self.destination.clone();
-            let (answer, local_hit) = memo.memo_immutable_value(
-                key,
-                mode == ActionMode::Refresh,
-                || self.execute_global(env, stdin, ContentId(key), report),
-                |result| result.finished.retcode.is_some() && result.finished.signal.is_none(),
-            )?;
-            let ProbeAnswer {
-                mut finished,
-                artifact,
-            } = answer;
-            if let (Some(bytes), Some(destination)) = (artifact, destination) {
-                deliver_probe(&bytes, &destination)?;
-            }
-            if local_hit {
-                for report in &mut finished.native {
-                    report.source = NativeBuildSource::Hit;
-                    report.duration = started.elapsed();
-                    report.mode = mode;
-                }
-            }
-            if report {
-                finished.native = finished
-                    .native
-                    .into_iter()
-                    .map(activity::native_stage)
-                    .collect();
-            }
-            return Ok(finished);
+            return self.run_global(stdin, report);
         }
         let environment = if closed
             && self.managed.is_some()
@@ -730,6 +670,71 @@ impl DriverProbe {
             stderr: output.stderr,
             ..CompileFinished::default()
         })
+    }
+
+    fn run_global(self, stdin: Option<Vec<u8>>, report: bool) -> Result<CompileFinished> {
+        let started = Instant::now();
+        let memo = self.client.compiler_probes();
+        let env = closed_environment(&self.environment);
+        let identity = if let Some(managed) = &self.managed {
+            ContentId(managed.id().0)
+        } else {
+            self.client
+                .toolchain_digests
+                .file_digest(&self.executable)?
+                .id
+        };
+        // The scalar unmanaged query is a fact of the binary and its
+        // invocation name. Its installation/worktree prefix is incidental.
+        let name = if self.managed.is_some() {
+            self.executable.as_os_str()
+        } else {
+            self.executable
+                .file_name()
+                .unwrap_or(self.executable.as_os_str())
+        };
+        let key = sccache_binary_codec::encoding().digest(
+            b"sccache-global-c-driver-probe-v1\0",
+            &(
+                self.client.policy.platform,
+                identity,
+                name.as_encoded_bytes(),
+                crate::compiler::invocation_argv0(self.executable.as_os_str()),
+                &self.args,
+                &env,
+                &stdin,
+            ),
+        )?;
+        let mode = self.mode;
+        let destination = self.destination.clone();
+        let (answer, local_hit) = memo.memo_immutable_value(
+            key,
+            mode == ActionMode::Refresh,
+            || self.execute_global(env, stdin, ContentId(key), report),
+            |result| result.finished.retcode.is_some() && result.finished.signal.is_none(),
+        )?;
+        let ProbeAnswer {
+            mut finished,
+            artifact,
+        } = answer;
+        if let (Some(bytes), Some(destination)) = (artifact, destination) {
+            deliver_probe(&bytes, &destination)?;
+        }
+        if local_hit {
+            for report in &mut finished.native {
+                report.source = NativeBuildSource::Hit;
+                report.duration = started.elapsed();
+                report.mode = mode;
+            }
+        }
+        if report {
+            finished.native = finished
+                .native
+                .into_iter()
+                .map(activity::native_stage)
+                .collect();
+        }
+        Ok(finished)
     }
 
     #[expect(
