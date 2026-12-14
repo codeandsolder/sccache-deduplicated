@@ -317,6 +317,35 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
 
+    fn fixture_preparation(
+        declaration: CompilerPlanRequest,
+    ) -> Result<super::super::super::native::NativePreparation> {
+        // A compiler spawn here is an error: all compiler information needed
+        // for this host rlib was already supplied by the frontend and hasher.
+        let endpoint = HTTPUrl::from_url(url::Url::parse("http://127.0.0.1:1/")?);
+        let mut config = Config::default();
+        config.dist.scheduler_url = Some(endpoint.clone());
+        let client = super::super::super::native::NativeCompilerClient::new(
+            NativeClientConfig {
+                endpoint,
+                platform_contract: "planned-fixture".into(),
+                request_timeout_secs: 1,
+                build_timeout_secs: 60,
+                renewal_interval_secs: 1,
+                scheduler_recovery_state: None,
+                max_metadata_bytes: 64 * 1024 * 1024,
+                max_result_bytes: 64 * 1024 * 1024,
+            },
+            config.dist.scheduler_url.clone(),
+            &[],
+            config.compiler_aliases,
+        );
+        Ok(
+            super::super::super::native::NativePreparation::new(Arc::new(client))
+                .with_plan(Some(declaration)),
+        )
+    }
+
     #[test]
     fn planned_lowering_uses_declared_artifacts_and_source_namespace() -> Result<()> {
         let temp = tempfile::tempdir()?;
@@ -369,28 +398,7 @@ mod tests {
             outputs: BTreeSet::from([path(&output)?]),
             early_outputs: BTreeSet::new(),
         };
-        // A compiler spawn here is an error: all compiler information needed
-        // for this host rlib was already supplied by the frontend and hasher.
-        let endpoint = HTTPUrl::from_url(url::Url::parse("http://127.0.0.1:1/")?);
-        let mut config = Config::default();
-        config.dist.scheduler_url = Some(endpoint.clone());
-        let client = super::super::super::native::NativeCompilerClient::new(
-            NativeClientConfig {
-                endpoint,
-                platform_contract: "planned-fixture".into(),
-                request_timeout_secs: 1,
-                build_timeout_secs: 60,
-                renewal_interval_secs: 1,
-                scheduler_recovery_state: None,
-                max_metadata_bytes: 64 * 1024 * 1024,
-                max_result_bytes: 64 * 1024 * 1024,
-            },
-            config.dist.scheduler_url.clone(),
-            &[],
-            config.compiler_aliases,
-        );
-        let preparation = super::super::super::native::NativePreparation::new(Arc::new(client))
-            .with_plan(Some(declaration));
+        let preparation = fixture_preparation(declaration)?;
         let creator = <Arc<std::sync::Mutex<MockCommandCreator>> as CommandCreatorSync>::new(
             &Client::new_num(1),
         );
