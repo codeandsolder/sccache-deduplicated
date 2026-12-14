@@ -591,7 +591,8 @@ impl NativeCompilerClient {
     /// unmanaged compiler the caller supplies the detected grammar instead.
     #[expect(
         clippy::too_many_arguments,
-        reason = "explicit compiler invocation and execution policy"
+        clippy::too_many_lines,
+        reason = "explicit compiler invocation and admission policy for both driver families"
     )]
     pub(crate) async fn prepare_driver_probe(
         self: &Arc<Self>,

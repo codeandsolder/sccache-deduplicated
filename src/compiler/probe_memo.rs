@@ -488,6 +488,8 @@ impl ProbeMemo {
     /// The immutable base and the compiler's installed generation identify
     /// the loader and release, without walking or hashing runtime libraries.
     pub(super) fn managed_fact_identity(&self, executable: &Path) -> Result<Option<ContentId>> {
+        use crate::build_runtime::TreeEntry;
+        use crate::server::shared::installations::VerifiedRoot;
         let Some(base) = self.managed_environment()? else {
             return Ok(None);
         };
@@ -497,8 +499,6 @@ impl ProbeMemo {
                 &(base.id(), compiler.digest),
             )?)));
         }
-        use crate::build_runtime::TreeEntry;
-        use crate::server::shared::installations::VerifiedRoot;
         let Some(parent) = executable.parent() else {
             return Ok(None);
         };

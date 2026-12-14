@@ -41,7 +41,7 @@ fn read_declaration(path: &Path, declarations: &mut BTreeSet<String>) -> Result<
 }
 
 /// Locate the worktree containing a package, rather than inheriting an
-/// unrelated GIT_DIR from the process which launched the build. A gitfile
+/// unrelated `GIT_DIR` from the process which launched the build. A gitfile
 /// covers linked worktrees, submodules and separately stored Git directories.
 #[cfg(feature = "dist-client")]
 #[derive(Default)]
@@ -55,7 +55,7 @@ impl RepositoryRoots {
         let mut result = None;
         for ancestor in directory.ancestors() {
             if let Some(root) = self.0.get(ancestor) {
-                result = root.clone();
+                result.clone_from(root);
                 break;
             }
             visited.push(ancestor.to_owned());
