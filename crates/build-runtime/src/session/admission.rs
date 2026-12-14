@@ -34,6 +34,7 @@ pub(super) struct AdmissionState {
     attempt: Option<oneshot::Sender<()>>,
     negotiation: Option<Box<Negotiation>>,
     deadline: Option<Instant>,
+    replay_absences: BTreeMap<ActionKey, crate::store::AbsenceWitness>,
 }
 
 impl AdmissionState {
@@ -198,6 +199,43 @@ impl Claim {
         self.negotiation_deadline
             .and_then(|deadline| deadline.checked_sub(self.negotiation_timeout))
             .map(|started| started.elapsed())
+    }
+
+    fn replay_absence(&self, key: ActionKey) -> Result<Option<crate::store::AbsenceWitness>> {
+        let mut state = NativeSessions::lock(&self.session)?;
+        Self::ensure_active(&state)?;
+        let Phase::Admitting(admission) = &mut state.phase else {
+            unreachable!("active claim requires admission");
+        };
+        let witness = admission.replay_absences.remove(&key);
+        drop(state);
+        Ok(witness)
+    }
+
+    fn retain_replay_absence(
+        &self,
+        key: ActionKey,
+        witness: crate::store::AbsenceWitness,
+    ) -> Result<()> {
+        const MAX_REPLAY_ABSENCES: usize = 256;
+        let mut state = NativeSessions::lock(&self.session)?;
+        Self::ensure_active(&state)?;
+        let Phase::Admitting(admission) = &mut state.phase else {
+            unreachable!("active claim requires admission");
+        };
+        // Reservation-scoped memory, independently bounded from metadata
+        // negotiation. Dropping a witness only causes another real lookup.
+        if admission.replay_absences.len() >= MAX_REPLAY_ABSENCES {
+            admission
+                .replay_absences
+                .retain(|_, witness| witness.current());
+            if admission.replay_absences.len() >= MAX_REPLAY_ABSENCES {
+                admission.replay_absences.pop_first();
+            }
+        }
+        admission.replay_absences.insert(key, witness);
+        drop(state);
+        Ok(())
     }
 
     fn observe(&self, observation: crate::FlightObservation) -> Result<()> {
@@ -457,16 +495,31 @@ impl NativeSessions {
                 !discovers && policy.mode == crate::ActionMode::Reuse && declared.is_empty(),
                 "lookup-only admission requires a resolved reuse request without input declarations"
             );
-            match self.results.probe_exact(key).await? {
+            match self
+                .results
+                .probe_exact(key, claim.replay_absence(key)?)
+                .await?
+            {
                 crate::owner_results::ExactProbe::Available(admission) => admission,
-                crate::owner_results::ExactProbe::Missing(missing) => {
-                    let owner = missing.map(|(previous, evidence)| {
+                crate::owner_results::ExactProbe::Missing {
+                    owner,
+                    absence,
+                    repeated,
+                } => {
+                    if let Some(witness) = absence {
+                        claim.retain_replay_absence(key, witness)?;
+                    }
+                    let owner = owner.map(|(previous, evidence)| {
                         AdmissionOwnerEvidence::Unavailable { previous, evidence }
                     });
                     return Ok(AdmissionDecision {
                         action: key,
                         reply: NativeAdmission::LookupMiss,
-                        reason: AdmissionReason::LookupMiss,
+                        reason: if repeated {
+                            AdmissionReason::RepeatedLookupMiss
+                        } else {
+                            AdmissionReason::LookupMiss
+                        },
                         owner,
                         negotiation_elapsed: None,
                     });

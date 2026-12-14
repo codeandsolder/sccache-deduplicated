@@ -24,8 +24,10 @@ use crate::{
     analytics::{DuplicateMisses, DuplicatePublication, DuplicateReceipt},
 };
 
+mod absence;
 #[cfg(test)]
 mod benchmark;
+pub use absence::AbsenceWitness;
 mod discovery;
 mod incremental;
 mod verified;
@@ -548,6 +550,7 @@ pub struct ResultCatalog {
     limit: u64,
     recent_hits: Mutex<RecentHits>,
     verified: VerifiedReceipts,
+    absence: absence::Index,
 }
 
 enum Publication<'a> {
@@ -611,6 +614,7 @@ impl ResultCatalog {
             limit,
             recent_hits: Mutex::default(),
             verified: VerifiedReceipts::default(),
+            absence: absence::Index::default(),
         })
     }
 
@@ -622,6 +626,19 @@ impl ResultCatalog {
     pub fn lookup(&self, action: ActionKey) -> Result<Option<ResultReceipt>> {
         let read = self.db.begin_read()?;
         self.load_receipt(&read.open_table(MANIFESTS)?, action)
+    }
+
+    /// Reuse an observed absence without opening a new database transaction.
+    /// The caller must still check for actual producers before and after the
+    /// lookup. A hit never receives a negative witness.
+    pub(crate) fn replay_receipt(
+        &self,
+        action: ActionKey,
+    ) -> Result<(Option<ResultReceipt>, Option<AbsenceWitness>)> {
+        let witness = AbsenceWitness::begin(self.absence.epoch(action)?);
+        let receipt = self.lookup(action)?;
+        let absence = (receipt.is_none() && witness.current()).then_some(witness);
+        Ok((receipt, absence))
     }
 
     fn load_receipt(
@@ -843,7 +860,10 @@ impl ResultCatalog {
             );
             return Ok((result, None));
         }
+        let epoch = self.absence.epoch(action)?;
+        let publication = epoch.publishing()?;
         write.commit()?;
+        drop(publication);
         Ok((result, duplicate))
     }
 
@@ -954,6 +974,31 @@ mod tests {
                 mode,
             )
             .map(|(id, _)| id)
+    }
+
+    #[test]
+    fn replay_absence_survives_unrelated_publication_but_not_its_own() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let catalog = ResultCatalog::open(directory.path(), 11, 1 << 20)?;
+        let missing = action("missing");
+        let other = action("other");
+        let key = missing.key()?;
+        let (receipt, witness) = catalog.replay_receipt(key)?;
+        assert!(receipt.is_none());
+        let witness = witness.context("expected stable absence")?;
+        assert!(witness.current());
+        let result = VerifiedOwnerManifest::new(result(b"object"))?;
+        catalog.publish(&other, &result, peer(1), None, ActionMode::Reuse)?;
+        assert!(witness.current());
+        catalog.publish(&missing, &result, peer(1), None, ActionMode::Reuse)?;
+        assert!(!witness.current());
+        let (receipt, absence) = catalog.replay_receipt(key)?;
+        assert_eq!(
+            receipt.context("missing new publication")?.result(),
+            result.id()
+        );
+        assert!(absence.is_none());
+        Ok(())
     }
 
     #[test]

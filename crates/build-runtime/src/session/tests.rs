@@ -8331,7 +8331,13 @@ async fn exact_replay_lookup_never_negotiates_inputs_and_observes_publication() 
     assert_eq!(miss.reason(), AdmissionReason::LookupMiss);
     assert_eq!(negotiation_usage(&service), 0);
     assert_eq!(service.session_slots.available_permits(), available);
-    service.cancel_admission(first, reader)?;
+    let repeated = lookup(first).await?;
+    assert_eq!(repeated.reply(), &NativeAdmission::LookupMiss);
+    assert_eq!(repeated.reason(), AdmissionReason::RepeatedLookupMiss);
+    // A second reservation can miss before compilation, then retry after
+    // publication without ever having observed the intervening flight.
+    let late = service.open_admission(reader)?;
+    assert_eq!(lookup(late).await?.reason(), AdmissionReason::LookupMiss);
     let producer = service.open_admission(owner)?;
     assert_eq!(
         admit_negotiation(
@@ -8346,7 +8352,7 @@ async fn exact_replay_lookup_never_negotiates_inputs_and_observes_publication() 
         .reply(),
         &NativeAdmission::Compile { ticket: producer }
     );
-    let waiting = service.open_admission(reader)?;
+    let waiting = first;
     let NativeAdmission::InFlight { generation, .. } = lookup(waiting).await?.into_reply() else {
         bail!("lookup must observe the actual existing producer");
     };
@@ -8362,6 +8368,11 @@ async fn exact_replay_lookup_never_negotiates_inputs_and_observes_publication() 
         .await?;
     let hit = lookup(waiting).await?;
     assert!(matches!(hit.reply(), NativeAdmission::Hit { manifest, .. } if manifest == &output));
+    let published = lookup(late).await?;
+    assert!(
+        matches!(published.reply(), NativeAdmission::Hit { manifest, .. } if manifest == &output)
+    );
+    service.cancel_admission(late, reader)?;
     assert_eq!(negotiation_usage(&service), 0);
     service.cancel_admission(waiting, reader)?;
     service.cancel_admission(producer, owner)?;
