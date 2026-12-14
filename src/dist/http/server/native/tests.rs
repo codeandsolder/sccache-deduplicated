@@ -931,6 +931,7 @@ fn fixture_native_router(
                         Ok(fixture_allocation(worker, reject))
                     }
                 }),
+                Arc::new(|assignment| Ok(Arc::clone(&assignment.input_blobs))),
                 1024 * 1024,
                 allocation_timeout,
             )
@@ -948,6 +949,7 @@ fn fixture_native_router(
                         cost: Duration::from_secs(2),
                     }))
                 }),
+                Arc::new(|assignment| Ok(Arc::clone(&assignment.input_blobs))),
                 1024 * 1024,
             )
         },

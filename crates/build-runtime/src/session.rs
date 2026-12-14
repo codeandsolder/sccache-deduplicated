@@ -2,7 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    sync::{Arc, Mutex, MutexGuard, Weak},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, Weak},
     time::{Duration, Instant},
 };
 
@@ -191,7 +191,7 @@ struct InputPreparationCounts {
 pub struct PlacementInputs {
     blobs: Arc<BTreeMap<ContentId, u64>>,
     trees: Arc<[TreeBlobClosure]>,
-    query: Arc<PackageCatalogQuery>,
+    query: OnceLock<Arc<PackageCatalogQuery>>,
 }
 
 impl PlacementInputs {
@@ -230,17 +230,27 @@ impl PlacementInputs {
             }
             trees.push(tree.shared_blobs());
         }
-        let query = Arc::new(PackageCatalogQuery::new(
-            blobs
-                .iter()
-                .map(|(&id, &size)| BlobRef { id, size })
-                .collect(),
-        ));
         Ok(Self {
             blobs: Arc::new(blobs),
             trees: trees.into(),
-            query,
+            query: OnceLock::new(),
         })
+    }
+
+    fn package_query(&self, missing: &Arc<BTreeMap<ContentId, u64>>) -> Arc<PackageCatalogQuery> {
+        let prepare = || {
+            Arc::new(PackageCatalogQuery::new(
+                missing
+                    .iter()
+                    .map(|(&id, &size)| BlobRef { id, size })
+                    .collect(),
+            ))
+        };
+        if Arc::ptr_eq(missing, &self.blobs) {
+            Arc::clone(self.query.get_or_init(prepare))
+        } else {
+            prepare()
+        }
     }
 }
 
@@ -2222,12 +2232,20 @@ impl NativeSessions {
 
     /// Advisory package coverage from worker indexes. No body I/O or
     /// storage ownership on the scheduler.
-    pub async fn placement_package_catalog(&self, placement: &PlacementInputs) -> PackageCatalog {
+    pub async fn placement_package_catalog(
+        &self,
+        placement: &PlacementInputs,
+        missing: &Arc<BTreeMap<ContentId, u64>>,
+    ) -> PackageCatalog {
+        if missing.is_empty() {
+            return PackageCatalog::default();
+        }
+        let query = placement.package_query(missing);
         let (mut catalog, _) = self
             .collect_package_catalog(
                 None,
-                &placement.blobs,
-                Arc::clone(&placement.query),
+                missing,
+                query,
                 sccache_timing::timeouts().scheduler_package_placement(),
             )
             .await;

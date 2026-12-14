@@ -302,6 +302,32 @@ fn peer_logical_rate(
         .max(1)
 }
 
+/// Query package coverage only for blobs that could contribute to an
+/// eligible receiver's transfer estimate. Each fresh snapshot can change
+/// this subset; the actual delivery path still discovers its own misses.
+pub(super) fn package_placement_inputs<'a>(
+    candidates: impl Iterator<Item = &'a ServerDetails>,
+    requested: &std::sync::Arc<dist::NativeInputBlobs>,
+) -> std::sync::Arc<dist::NativeInputBlobs> {
+    let mut missing = dist::NativeInputBlobs::new();
+    for details in candidates {
+        let residency = pipeline::WorkerResidency::new(
+            &details.jobs_assigned,
+            &details.capabilities.native_placement,
+            &details.recent_residency,
+        );
+        missing.extend(
+            requested
+                .iter()
+                .filter_map(|(&id, &size)| (!residency.contains(id, size)).then_some((id, size))),
+        );
+        if missing.len() == requested.len() {
+            return std::sync::Arc::clone(requested);
+        }
+    }
+    std::sync::Arc::new(missing)
+}
+
 /// Build the bounded direct-source forecast from the exact input unions,
 /// current receiver measurements and the source's authenticated residency.
 fn direct_input_forecasts(

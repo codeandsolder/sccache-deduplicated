@@ -1149,6 +1149,16 @@ impl WorkerCapabilities {
 #[cfg(feature = "dist-server")]
 #[async_trait]
 pub trait SchedulerIncoming: Send + Sync + 'static {
+    /// Predict the content that may need original-package delivery at any
+    /// eligible worker. This advisory subset never authorizes or limits the
+    /// worker's actual input acquisition.
+    /// # Errors
+    /// Worker registry is unavailable.
+    fn placement_package_inputs(
+        &self,
+        assignment: &NativeAssignment,
+    ) -> ExtResult<std::sync::Arc<NativeInputBlobs>, Error>;
+
     /// Allocate a native action from the shared worker capacity pool.
     ///
     /// # Errors

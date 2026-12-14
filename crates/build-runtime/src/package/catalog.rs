@@ -318,11 +318,18 @@ impl PackageCatalog {
             .collect();
         let mut total = 0_usize;
         for tree in trees {
-            let group: Vec<_> = tree
-                .keys()
-                .filter(|id| covered.contains(id))
-                .copied()
-                .collect();
+            let group: Vec<_> = if covered.len() < tree.len() {
+                covered
+                    .iter()
+                    .filter(|id| tree.contains_key(id))
+                    .copied()
+                    .collect()
+            } else {
+                tree.keys()
+                    .filter(|id| covered.contains(id))
+                    .copied()
+                    .collect()
+            };
             total = total.saturating_add(group.len());
             if total > MAX_CATALOG_COVERAGE {
                 *self = Self::default();
