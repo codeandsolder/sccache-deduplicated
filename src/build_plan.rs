@@ -583,6 +583,7 @@ mod tests {
                 .map_err(|_| anyhow::anyhow!("start counter poisoned"))?;
             *count += 1;
             if *count == READY {
+                drop(count);
                 all_started.notify_all();
             } else {
                 let (count, _) = all_started
@@ -591,6 +592,7 @@ mod tests {
                     })
                     .map_err(|_| anyhow::anyhow!("start counter poisoned"))?;
                 ensure!(*count == READY, "ready work was throttled");
+                drop(count);
             }
             Ok(())
         })
