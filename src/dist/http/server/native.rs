@@ -1517,19 +1517,21 @@ async fn package_pin_response(
             .sessions
             .pin_packages(ticket, publisher, &selected)
             .await?;
-        let mut sources = Vec::new();
-        for selection in confirmed {
-            if let Some(source) = (routes.source_plan)(
-                selection.blob,
-                BlobRecipient::Node(peer),
-                Some(selection.owner),
-            )?
+        let requested = confirmed
+            .iter()
+            .map(|selection| (selection.blob, Some(selection.owner)))
+            .collect::<Vec<_>>();
+        let plans = (routes.source_plan)(&requested, BlobRecipient::Node(peer))?;
+        let sources = confirmed
             .into_iter()
-            .find(|source| source.peer == selection.owner)
-            {
-                sources.push((selection.blob, source));
-            }
-        }
+            .zip(plans)
+            .filter_map(|(selection, plan)| {
+                plan.sources
+                    .into_iter()
+                    .find(|source| source.peer == selection.owner)
+                    .map(|source| (selection.blob, source))
+            })
+            .collect::<Vec<_>>();
         encode(&sources, limit)
     }
     .await;

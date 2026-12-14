@@ -1845,12 +1845,12 @@ mod server {
                 else {
                     return Ok(None);
                 };
-                let requested = leased
+                let blobs = leased
                     .blobs()
                     .iter()
                     .map(|(&id, &size)| (BlobRef { id, size }, Some(producer)))
                     .collect::<Vec<_>>();
-                let plans = source_plan(&requested, BlobRecipient::Node(target))?;
+                let plans = source_plan(&blobs, BlobRecipient::Node(target))?;
                 if Instant::now() >= deadline || !leased.valid() {
                     return Ok(None);
                 }
