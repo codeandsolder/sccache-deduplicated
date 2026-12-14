@@ -969,7 +969,7 @@ mod tests {
             limit,
         )
         .await?;
-        assert_eq!(exchange.read().await?, result);
+        assert_eq!(exchange.read().await?.as_ref(), result.as_slice());
         request(&mut exchange, &ResultRequest::Finish, limit).await?;
         exchange.finish().await?;
         direct_file.rewind()?;

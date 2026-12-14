@@ -29,40 +29,44 @@ pub type TreeIngressFuture<'a> =
 pub type PackageCatalogFuture<'a> =
     Pin<Box<dyn Future<Output = Result<PackageCatalog>> + Send + 'a>>;
 
-/// Share a canonical package query across workers, routes and scheduling
-/// attempts. Only its immutable request bytes are cached, never the replies.
-pub struct PackageCatalogQuery {
-    blobs: Vec<BlobRef>,
+/// Share a canonical immutable control body across workers and routes.
+/// Only request bytes are cached, never worker replies or lease state.
+pub struct SharedControlRequest<T> {
+    value: T,
     encoded: OnceLock<sccache_binary_codec::Result<bytes::Bytes>>,
 }
 
-impl PackageCatalogQuery {
-    pub(crate) const fn new(blobs: Vec<BlobRef>) -> Self {
+impl<T: serde::Serialize> SharedControlRequest<T> {
+    pub(crate) const fn new(value: T) -> Self {
         Self {
-            blobs,
+            value,
             encoded: OnceLock::new(),
         }
     }
 
-    #[must_use = "the query contains the exact requested blobs"]
-    pub fn blobs(&self) -> &[BlobRef] {
-        &self.blobs
+    #[must_use = "the value describes the exact request"]
+    pub const fn value(&self) -> &T {
+        &self.value
     }
 
     /// Return the exact wire body, sharing its allocation across retries.
-    ///
     /// # Errors
-    /// The query exceeds the metadata encoding limit.
+    /// The request exceeds the metadata encoding limit.
     pub fn encoded(&self) -> sccache_binary_codec::Result<bytes::Bytes> {
         self.encoded
             .get_or_init(|| {
                 sccache_binary_codec::encoding()
-                    .encode(self.blobs())
+                    .encode(self.value())
                     .map(bytes::Bytes::from)
             })
             .clone()
     }
 }
+
+/// Immutable package catalog request shared across placement attempts.
+pub type PackageCatalogQuery = SharedControlRequest<Vec<BlobRef>>;
+/// Immutable sender-bound tree offer shared across worker candidates.
+pub type TreeOfferRequest = SharedControlRequest<TreeIngressRequest>;
 
 /// Authenticated scheduler-to-worker control, never a body relay.
 pub trait TreeIngressTransport: Send + Sync {
@@ -70,6 +74,12 @@ pub trait TreeIngressTransport: Send + Sync {
     /// Worker route registry unavailable.
     fn workers(&self) -> Result<BTreeMap<PeerId, RouteSet>>;
     fn ingress(&self, worker: PeerId, request: TreeIngressRequest) -> TreeIngressFuture<'_>;
+    /// In-process transports consume the typed request; network transports
+    /// share its canonical body across every candidate and route.
+    fn offer<'a>(&'a self, worker: PeerId, request: &'a TreeOfferRequest) -> TreeIngressFuture<'a> {
+        self.ingress(worker, request.value().clone())
+    }
+
     fn package_catalog(
         &self,
         worker: PeerId,
@@ -444,7 +454,7 @@ impl RemoteTreeOffers {
         query: Arc<PackageCatalogQuery>,
         budget: Duration,
     ) -> Vec<(PeerId, PackageCatalog)> {
-        if query.blobs().is_empty() {
+        if query.value().is_empty() {
             return Vec::new();
         }
         let Ok(workers) = self.workers() else {
@@ -1066,6 +1076,15 @@ impl RemoteTreeOffers {
         let metadata = Arc::clone(&self.metadata)
             .try_acquire_many_owned(charge)
             .map_err(|_| NativeServiceBusy)?;
+        // A ticket names a reservation on its particular worker. Keep the
+        // same exact offer for each candidate, while each RemoteTicket owns
+        // its own worker-specific release on failure or cancellation.
+        let ticket = reservation.map_or_else(|| Ticket(rand::random()), |(ticket, _)| ticket);
+        let request = TreeOfferRequest::new(TreeIngressRequest::Offer {
+            ticket,
+            sender,
+            manifest: manifest.shared_manifest(),
+        });
         let mut last = None;
         for (worker, routes) in candidates {
             if let Some((ticket, reservation)) = reservation {
@@ -1073,23 +1092,13 @@ impl RemoteTreeOffers {
             }
             let remote = RemoteTicket {
                 worker,
-                ticket: reservation.map_or_else(|| Ticket(rand::random()), |(ticket, _)| ticket),
+                ticket,
                 transport: Arc::clone(&self.transport),
                 runtime: tokio::runtime::Handle::try_current()?,
                 release_on_drop: AtomicBool::new(true),
             };
             let sent = Instant::now();
-            let reply = remote
-                .transport
-                .ingress(
-                    worker,
-                    TreeIngressRequest::Offer {
-                        ticket: remote.ticket,
-                        sender,
-                        manifest: manifest.shared_manifest(),
-                    },
-                )
-                .await;
+            let reply = remote.transport.offer(worker, &request).await;
             let (offer, lease) = match reply {
                 Ok(TreeIngressReply::Offered { offer, lease }) => (offer, lease),
                 Ok(_) => return Err(anyhow!("unexpected worker tree offer reply")),
