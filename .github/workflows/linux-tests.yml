@@ -197,7 +197,11 @@ jobs:
           echo 'deb [signed-by=/usr/share/keyrings/sccache-llvm-fixture.asc] https://apt.llvm.org/resolute/ llvm-toolchain-resolute-23 main' | sudo tee /etc/apt/sources.list.d/sccache-llvm-fixture.list
           policy=.
           if [[ -d .release-policy ]]; then policy=.release-policy; fi
-          bash "$policy/scripts/ci-install-ubuntu-packages.sh" --llvm-fixture 'clang-23=1:23.1.8~++20261201073802+07d1eed783f3-1~exp1~20261201193827.102'
+          # apt.llvm.org rotates snapshot builds within each major series.
+          # Qualify the current Clang 23 writer with the behavioral PCH test
+          # rather than requiring a snapshot that the feed no longer serves.
+          bash "$policy/scripts/ci-install-ubuntu-packages.sh" --llvm-fixture clang-23
+          dpkg-query -W -f='Clang qualification fixture: ${Version}\n' clang-23
           /usr/bin/clang-23 --version
 
       - name: Run selected test tier without coverage collection
