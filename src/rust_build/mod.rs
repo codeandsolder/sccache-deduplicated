@@ -2,8 +2,8 @@
 //! the workspace, holds one artifact lease and submits actual rustc requests.
 //! No external Cargo process, Cargo job queue or Cargo fingerprint database.
 mod destination;
-mod managed_toolchain;
 mod fix;
+mod managed_toolchain;
 mod metadata;
 
 use crate::{build_plan, commands::CompileSession, config::Config};
