@@ -1046,6 +1046,7 @@ mod installation_tests {
         }
         assert_eq!(seen[0].2, ["--print", "cfg"]);
         assert!(seen[1].2.iter().any(|arg| arg == "--print=file-names"));
+        drop(seen);
         Ok(())
     }
 
