@@ -102,7 +102,10 @@ fn publish(artifacts: &[ArtifactPublication]) -> Result<()> {
 
 /// Cargo's compiler templates use structured rustc diagnostics. Render the
 /// diagnostic payload, not the surrounding artifact/unused-extern events.
-fn render_diagnostics(bytes: &[u8]) -> Result<()> {
+fn render_diagnostics(
+    bytes: &[u8],
+    mut observe: impl FnMut(&serde_json::Value) -> Result<()>,
+) -> Result<()> {
     let mut stderr = io::stderr().lock();
     for line in bytes.split_inclusive(|byte| *byte == b'\n') {
         if let Ok(value) = serde_json::from_slice::<serde_json::Value>(line) {
@@ -111,6 +114,7 @@ fn render_diagnostics(bytes: &[u8]) -> Result<()> {
                 .and_then(serde_json::Value::as_str)
             {
                 Some("diagnostic") => {
+                    observe(&value)?;
                     if let Some(rendered) =
                         value.get("rendered").and_then(serde_json::Value::as_str)
                     {
@@ -241,6 +245,7 @@ pub fn execute_node(
     session: &CompileSession<'_>,
     node: &PlanNode,
     artifact_ready: &(dyn Fn(&BuildPath) -> Result<()> + Sync),
+    mut observe: impl FnMut(&CommandSpec, &serde_json::Value) -> Result<()>,
 ) -> Result<PlanCompletion> {
     node.validate()?;
     for directory in &node.directories {
@@ -274,7 +279,7 @@ pub fn execute_node(
             })?;
             io::stdout().lock().write_all(&stdout)?;
             if cargo {
-                render_diagnostics(&stderr)?;
+                render_diagnostics(&stderr, |diagnostic| observe(command, diagnostic))?;
             } else {
                 io::stderr().lock().write_all(&stderr)?;
             }

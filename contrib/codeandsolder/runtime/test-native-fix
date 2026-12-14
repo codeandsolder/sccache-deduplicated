@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Real managed Cargo fix acceptance, using both the Rust and Clippy proxies.
+# Real managed native source fix acceptance for Rust and Clippy.
 set -euo pipefail
 
 [[ $# == 2 && $1 =~ ^sha256:[0-9a-f]{64}$ && ! -e $2 ]] || {
-    echo 'Usage: test-cargo-fix IMAGE_ID ABSENT_OUTPUT_DIRECTORY' >&2
+    echo 'Usage: test-native-fix IMAGE_ID ABSENT_OUTPUT_DIRECTORY' >&2
     exit 64
 }
 image=$1
@@ -51,9 +51,9 @@ run() {
     (
         cd "$workspace"
         "$here/run" --image "$image" --project-dir "$workspace" --host-toolchain \
-            --leased-intermediates --report-actions -- sccache --cargo-primary -- "+$toolchain" "$@"
+            --leased-intermediates --report-actions -- native-rust "+$toolchain" "$@"
     ) > "$root/$label.log" 2>&1 || { cat "$root/$label.log" >&2; return 1; }
-    # The primary fix proxy emits its final compiler diagnostics after it
+    # The native frontend emits its validation compiler diagnostics after it
     # applies suggestions. A dependency-only receipt cannot satisfy this.
     awk '/Fixed app\/src\/lib.rs/ { fixed=1 }
         fixed && /\] native_action / && $(NF-1)=="Compile" && $NF=="success" { compiled=1; print }
@@ -61,10 +61,10 @@ run() {
 }
 source="$workspace/app/src/lib.rs"
 printf 'pub fn example() -> u32 { let mut value = fix_oracle_bridge::bridge(); value }\n' > "$source"
-run rust fix --locked --offline --allow-no-vcs -p fix-oracle-app --lib
+run rust fix --locked --offline -p fix-oracle-app --lib
 rg -q 'let value = fix_oracle_bridge::bridge\(\);' "$source"
 if rg -q 'let mut' "$source"; then exit 1; fi
-run clippy clippy --fix --locked --offline --allow-no-vcs -p fix-oracle-app --lib -- -Wclippy::let_and_return
+run clippy clippy --fix --locked --offline -p fix-oracle-app --lib -- -Wclippy::let_and_return
 if rg -q 'let value' "$source"; then exit 1; fi
 rg -q 'fix_oracle_bridge::bridge\(\)' "$source"
 cp "$source" "$root/fixed.rs"
