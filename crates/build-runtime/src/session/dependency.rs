@@ -1,7 +1,6 @@
 //! Scheduler-side continuation coordination. No artifact bytes traverse this state.
 use super::{
-    Arc, Context, NativeSessions, Phase, Publisher, Result, ResultManifest, Ticket, VerifiedResult,
-    bail, ensure,
+    Context, NativeSessions, Phase, Publisher, Result, ResultManifest, Ticket, bail, ensure,
 };
 use crate::{
     ContentId, TreeId,
@@ -31,7 +30,7 @@ pub(super) struct DependencyState {
     answered_probes: std::collections::BTreeSet<LinkProbe>,
     early_attempt_names: std::collections::BTreeMap<String, usize>,
     early_approvals: std::collections::BTreeMap<String, EarlyArtifactReceipt>,
-    pub(super) discovery: Option<Arc<VerifiedResult>>,
+    pub(super) discovery: Option<Vec<u8>>,
     request_bytes: u64,
     early_request_bytes: u64,
 }
@@ -506,7 +505,7 @@ impl NativeSessions {
         &self,
         ticket: Ticket,
         publisher: Publisher,
-        manifest: ResultManifest,
+        manifest: &ResultManifest,
     ) -> Result<()> {
         ensure!(
             matches!(publisher, Publisher::Worker { .. }),
@@ -521,7 +520,7 @@ impl NativeSessions {
             .context("missing continuation state")?;
         if let Some(previous) = &link.discovery {
             ensure!(
-                previous.manifest() == &manifest,
+                &DependencyDiscovery::manifest_bytes(previous)? == manifest,
                 "discovery declaration changed"
             );
             return Ok(());
@@ -546,20 +545,16 @@ impl NativeSessions {
             action.request.runtime_dependencies.observes() == link.evidence().is_some(),
             "runtime observation has not been approved by the origin"
         );
+        let bytes = link.discovery(&action.request, &action.inputs)?.encode()?;
         ensure!(
-            link.discovery(&action.request, &action.inputs)?
-                .manifest()?
-                == manifest,
+            &DependencyDiscovery::manifest_bytes(&bytes)? == manifest,
             "discovery differs from observed dependency requests"
         );
         ensure!(
-            DependencyDiscovery::reference(&manifest)?.size
-                <= u64::try_from(self.limits.max_manifest_cache_bytes)?,
+            bytes.len() <= self.limits.max_manifest_cache_bytes,
             "final discovery exceeds metadata limit"
         );
-        let verified = VerifiedResult::new(manifest)?;
-        self.validate_result_limits(&verified)?;
-        link.discovery = Some(verified);
+        link.discovery = Some(bytes);
         state.changes.send_replace(());
         drop(state);
         Ok(())

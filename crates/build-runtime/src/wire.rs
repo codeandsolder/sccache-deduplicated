@@ -704,9 +704,6 @@ pub enum NativeAdmission {
     Hit {
         ticket: Ticket,
         manifest: ResultManifest,
-        /// Present only for an unresolved discovery action. The origin may
-        /// reject this generation after checking its current namespace.
-        discovery_generation: Option<u64>,
     },
     InFlight {
         generation: Ticket,
@@ -719,6 +716,11 @@ pub enum NativeAdmission {
         ticket: Ticket,
     },
     LookupMiss,
+    /// Validated scheduler metadata, not a result-body delivery authorization.
+    Discovery {
+        generation: u64,
+        bytes: Vec<u8>,
+    },
 }
 
 /// A short-lived comparison is bound to the exact catalog generation and
