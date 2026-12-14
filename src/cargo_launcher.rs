@@ -1,4 +1,4 @@
-//! Legacy stock Cargo invocation policy. Build ownership lives in build_namespace.
+//! Legacy stock Cargo invocation policy. Build ownership lives in `build_namespace`.
 
 #[cfg(feature = "dist-client")]
 use crate::build_namespace::with_build_namespace;
