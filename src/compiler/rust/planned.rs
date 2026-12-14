@@ -18,8 +18,11 @@ use std::{
 impl RustHasher {
     #[expect(
         clippy::too_many_arguments,
-        clippy::too_many_lines,
         reason = "lower the already resolved compiler invocation and graph declaration together"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "lower one complete typed compiler action"
     )]
     pub(super) fn lower_planned(
         &self,
