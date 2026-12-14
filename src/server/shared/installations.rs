@@ -21,7 +21,7 @@ mod images;
 mod layout;
 mod libraries;
 mod rust_identity;
-pub(crate) use rust_identity::RustIdentity;
+pub use rust_identity::RustIdentity;
 #[cfg(feature = "dist-server")]
 pub(in crate::server) mod rust;
 pub use layout::PreparedEnvironment;

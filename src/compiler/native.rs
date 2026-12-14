@@ -1886,17 +1886,18 @@ fn prepare_toolchain(
         "native toolchain preparation took {:.3}s",
         start.elapsed().as_secs_f64()
     );
-    let incremental_identity = if let Some(implementation) = managed_rust {
-        rust_runtime_identity(implementation, prepared.manifest())
-    } else {
-        let mut implementation = crate::util::CompilerKeyHasher::new();
-        implementation.delimiter(b"native-selected-toolchain-v1");
-        implementation.update(&prepared.id().0);
-        for component in &installed {
-            implementation.update(&component.id().0);
-        }
-        implementation.finish()
-    };
+    let incremental_identity = managed_rust.map_or_else(
+        || {
+            let mut implementation = crate::util::CompilerKeyHasher::new();
+            implementation.delimiter(b"native-selected-toolchain-v1");
+            implementation.update(&prepared.id().0);
+            for component in &installed {
+                implementation.update(&component.id().0);
+            }
+            implementation.finish()
+        },
+        |implementation| rust_runtime_identity(implementation, prepared.manifest()),
+    );
     let additional_identity = if managed_rust.is_some() || environment.is_some() && packager_is_rust
     {
         Some(incremental_identity)

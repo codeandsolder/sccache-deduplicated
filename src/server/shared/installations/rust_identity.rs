@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct RustIdentity {
+pub struct RustIdentity {
     pub(crate) compiler: ContentId,
     targets: BTreeMap<String, ContentId>,
 }
@@ -23,7 +23,7 @@ impl RustIdentity {
 
 #[cfg(any(feature = "dist-server", test))]
 mod capture {
-    use super::*;
+    use super::{BTreeMap, ContentId, RustIdentity};
     use crate::build_runtime::{
         TreeEntry, TreeManifest, TreePath,
         runtime_receipt::{
@@ -127,11 +127,9 @@ mod capture {
             else {
                 continue;
             };
-            let files = if let Some(target) = target {
+            let files = target.map_or(&mut common, |target| {
                 selected.entry(target.to_owned()).or_default()
-            } else {
-                &mut common
-            };
+            });
             files.insert(relative.to_vec(), blob.id);
         }
         ensure!(
