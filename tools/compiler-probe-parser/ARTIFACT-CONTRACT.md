@@ -8,7 +8,7 @@ unresolved external call names. No compiler or assembler executes. The
 backend uses the same object crate version as the production workspace.
 Targets are little-endian x86-64 SysV and AArch64 AAPCS64. The caller
 specifies common versus BSS definitions and PLT versus GOT-indirect
-calls. This is a semantic object-generation contract, not a byte-for-byte
+calls. Optional asynchronous DWARF CFI describes the actual generated frame, including entry, saved registers and the common epilogue on both targets. This is a semantic object-generation contract, not a byte-for-byte
 reproduction of GCC's arbitrary output.
 
 The front end lowers a complete, preprocessed and supported C translation
@@ -94,8 +94,7 @@ and a `contexts` array with:
 The producer derives little-endian Linux LP64 target and scalar sizes from
 the predefines, derives plain char signedness and internal size/intmax/wchar
 types, parses object/function macros and complete ordered search roots,
-and derives common and PLT defaults from the option state. It refuses
-unsupported effective stack-protection, unwind and profiling options.
+and derives common and PLT defaults from the option state. Schema 3 derives unwind-table emission from effective unwind flags and a function policy from the actual stack-protector and instrumentation modes. Ordinary/strong stack protection accepts scalar-only frames; automatic opaque arrays/aggregates decline. All-function canary/instrumentation modes decline functions but permit data-only objects. Unsupported coverage and control-flow properties still reject the context.
 C header typedefs such as size_t are not installed as builtin C types.
 The actual implicit headers are processed after applying -D/-U.
 A supplied full option catalog may classify other options; otherwise the
@@ -120,7 +119,5 @@ input to the existing native linker plan, replacing only compiler/assembler
 subactions; preserve flags, startup objects, ordered libraries, relocations,
 and output ownership. A runtime prediction cannot replace an executable.
 
-Before expanding automatic admission, integrate the profile producer into
-image provisioning, validate end-to-end managed delivery, and model diagnostic/Werror,
-instrumentation, unwind/debug, TLS and attributes. Profile contexts must
+The runtime add-probe-profiles tool provisions the immutable profile layer. The capture uses the runtime system PATH prefix, resolves cc1 and as, and accepts only matching managed requests with absolute trailing project helper paths. Before broadening automatic admission, validate end-to-end managed delivery and model diagnostic/Werror, remaining instrumentation, debug, TLS and attributes. Profile contexts must
 not authorize flags or compiler defaults whose output contract is absent.
