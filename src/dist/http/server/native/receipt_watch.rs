@@ -3,7 +3,7 @@
 //! the open RPC cancels every observer, including on transport loss.
 use anyhow::{Context, Result, ensure};
 use futures::{
-    StreamExt as _,
+    FutureExt as _, StreamExt as _,
     future::{AbortHandle, Abortable, BoxFuture},
     stream::FuturesUnordered,
 };
@@ -99,6 +99,10 @@ impl Subscription {
     }
 
     async fn update(&self, delta: ReceiptWatchDelta) -> Result<()> {
+        ensure!(
+            delta.added.len().saturating_add(delta.removed.len()) <= MAX_RECEIPT_EVENT_BATCH,
+            "receipt update exceeds batch limit"
+        );
         let (ack, result) = oneshot::channel();
         self.updates.send((delta, ack)).await?;
         result
@@ -159,7 +163,7 @@ impl Hub {
 
 struct ClaimWatch {
     abort: Option<AbortHandle>,
-    _budget: SemaphorePermit<'static>,
+    _budget: Arc<SemaphorePermit<'static>>,
 }
 
 #[derive(Default)]
@@ -197,6 +201,13 @@ impl Claims {
                 releases.remove(&claim);
             }
         }
+        // Drain completed/cancelled observations before allocating replacements.
+        for _ in 0..MAX_RECEIPT_EVENT_BATCH {
+            let Some(Some((claim, result))) = self.pending.next().now_or_never() else {
+                break;
+            };
+            self.observe(subscription, claim, result)?;
+        }
         for claim in delta.added {
             if self.members.contains_key(&claim) {
                 continue;
@@ -205,11 +216,14 @@ impl Claims {
                 self.members.len() < MAX_CLAIMS,
                 "receipt subscription exceeds capacity"
             );
-            let budget = WATCH_BUDGET.try_acquire()?;
+            let budget = Arc::new(WATCH_BUDGET.try_acquire()?);
+            let pending_budget = Arc::clone(&budget);
             let (handle, registration) = AbortHandle::new_pair();
             let future = observe(claim);
             self.pending.push(Box::pin(async move {
-                (claim, Abortable::new(future, registration).await.ok())
+                let result = Abortable::new(future, registration).await.ok();
+                drop(pending_budget);
+                (claim, result)
             }));
             self.members.insert(
                 claim,

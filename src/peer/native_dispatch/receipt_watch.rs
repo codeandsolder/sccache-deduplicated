@@ -32,7 +32,7 @@ pub(super) struct Event {
 struct Membership {
     live: HashSet<ReceiptClaim>,
     // None means the incremental baseline has been superseded by churn.
-    pending: Option<BTreeMap<ReceiptClaim, bool>>,
+    pending: Option<BTreeMap<(bool, ReceiptClaim), ()>>,
 }
 
 impl Membership {
@@ -43,13 +43,10 @@ impl Membership {
             _ => return,
         };
         if let Some(pending) = &mut self.pending {
-            match pending.entry(claim) {
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(added);
-                }
-                std::collections::btree_map::Entry::Occupied(entry) => {
-                    entry.remove();
-                }
+            // Retire old claims before admitting new ones, including at the
+            // exact subscription capacity limit.
+            if pending.remove(&(!added, claim)).is_none() {
+                pending.insert((added, claim), ());
             }
             if pending.len() > MAX_JOURNAL {
                 self.pending = None;
@@ -74,7 +71,7 @@ impl Membership {
         }
         let mut delta = ReceiptWatchDelta::default();
         for _ in 0..MAX_RECEIPT_EVENT_BATCH {
-            let Some((claim, added)) = pending.pop_first() else {
+            let Some(((added, claim), ())) = pending.pop_first() else {
                 break;
             };
             if added {
@@ -97,6 +94,7 @@ struct Owner {
     requester: Arc<dyn ServerOutgoing>,
     state: Mutex<Membership>,
     changed: Notify,
+    closed: CancellationToken,
 }
 
 impl Owner {
@@ -156,6 +154,7 @@ impl Journal {
                     requester: owner,
                     state: Mutex::default(),
                     changed: Notify::new(),
+                    closed: CancellationToken::new(),
                 });
                 entry.insert(Arc::clone(&group));
                 owners.pending.insert(key, Arc::clone(&group));
@@ -169,6 +168,7 @@ impl Journal {
         if state.live.is_empty() {
             owners.live.remove(&key);
             owners.pending.remove(&key);
+            group.closed.cancel();
         }
         drop(state);
         drop(owners);
@@ -302,7 +302,13 @@ pub(super) fn spawn(
                 () = stop.cancelled() => break,
                 owner = journal.next() => {
                     let shared = Arc::clone(&shared);
-                    watchers.spawn(async move { watch(&shared, owner).await });
+                    watchers.spawn(async move {
+                        let closed = owner.closed.clone();
+                        tokio::select! {
+                            () = closed.cancelled() => {},
+                            () = watch(&shared, owner) => {},
+                        }
+                    });
                 }
                 result = watchers.join_next(), if !watchers.is_empty() => {
                     if let Some(Err(error)) = result { error!("receipt watcher failed: {error}"); }
