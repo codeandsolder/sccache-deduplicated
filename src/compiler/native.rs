@@ -1571,6 +1571,7 @@ fn opaque_compiler_extension(command: &CommandSpec, inputs: &TreeManifest) -> bo
 }
 
 struct PreparedToolchain {
+    environment: Option<crate::build_runtime::TreeId>,
     tree: PreparedTree,
     installed: Vec<PreparedTree>,
     runtime_bootstrap: BTreeSet<PathBuf>,
@@ -1643,6 +1644,7 @@ fn prepare_managed_toolchain(
             packager.preprocessed_c(opaque),
         );
         return Ok(Some(PreparedToolchain {
+            environment: Some(environment.id()),
             tree,
             installed: Vec::new(),
             runtime_bootstrap: BTreeSet::new(),
@@ -1721,6 +1723,7 @@ fn prepare_toolchain(
         "native toolchain preparation took {:.3}s",
         start.elapsed().as_secs_f64()
     );
+    let environment_id = environment.as_ref().map(|environment| environment.id());
     let additional_identity = if let Some(environment) = environment {
         // The fixed base includes all its compiler stages; supplemental
         // stage code remains bound by the exact prepared root.
@@ -1733,6 +1736,7 @@ fn prepare_toolchain(
         additional_stage_identity(prepared.manifest(), &additional_code)?
     };
     Ok(PreparedToolchain {
+        environment: environment_id,
         tree: prepared,
         installed,
         additional_identity,
@@ -2002,6 +2006,7 @@ struct CachedRuntimeNamespace {
 
 #[derive(Clone)]
 struct CompilerPlan {
+    environment: Option<crate::build_runtime::TreeId>,
     runtime_namespace: Option<CachedRuntimeNamespace>,
     live_link_inputs: Option<Arc<link_inputs::LinkInputs>>,
     live_link_source: Option<link_projection::LiveSource>,
@@ -2246,6 +2251,22 @@ fn internal_rust_artifact_messages_preserve_diagnostic_format() {
 }
 
 impl CompilerPlan {
+    fn environment_tree(&self) -> Option<&PreparedTree> {
+        let id = self.environment?;
+        if self
+            .spec
+            .root
+            .recipe
+            .layers
+            .iter()
+            .any(|layer| layer.is_complete_base(id))
+        {
+            self.inputs.iter().find(|tree| tree.id() == id)
+        } else {
+            None
+        }
+    }
+
     fn current_namespace(&self) -> Option<&CachedRuntimeNamespace> {
         self.runtime_namespace
             .as_ref()
@@ -3289,6 +3310,7 @@ impl CompilerPlan {
         };
         spec.validate()?;
         Ok(Self {
+            environment: toolchain.environment,
             runtime_namespace,
             live_link_inputs: None,
             live_link_source: None,
