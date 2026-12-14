@@ -1212,6 +1212,7 @@ pub struct Scheduler {
     maintenance_drain_file: Option<PathBuf>,
     maintenance_frozen: std::sync::atomic::AtomicBool,
     queue_changed: tokio::sync::Notify,
+    compute_registered: std::sync::atomic::AtomicBool,
     worker_mesh: std::sync::OnceLock<Arc<sccache_cluster_identity::mesh::Mesh>>,
     admission: Mutex<admission::Queue>,
     quote_slots: tokio::sync::Semaphore,
@@ -1237,8 +1238,18 @@ impl Drop for DashboardChange<'_> {
 // Forecasts retain a generation of the registry without copying any queues.
 // A mutation copies only the registry pointers and the affected worker if a
 // concurrent reader still owns the old generation.
-#[derive(Clone, Default)]
-struct ServerRegistry(Arc<HashMap<ServerId, Arc<ServerDetails>>>);
+#[derive(Default)]
+struct ServerRegistry(
+    Arc<HashMap<ServerId, Arc<ServerDetails>>>,
+    HashSet<ServerId>,
+);
+
+impl Clone for ServerRegistry {
+    fn clone(&self) -> Self {
+        // Forecast readers never own the admission mutation journal.
+        Self(Arc::clone(&self.0), HashSet::new())
+    }
+}
 
 impl ServerRegistry {
     fn get(&self, id: &ServerId) -> Option<&ServerDetails> {
@@ -1249,15 +1260,26 @@ impl ServerRegistry {
         if !self.0.contains_key(id) {
             return None;
         }
+        self.1.insert(*id);
         Arc::make_mut(&mut self.0).get_mut(id).map(Arc::make_mut)
     }
 
     fn insert(&mut self, id: ServerId, details: ServerDetails) {
+        self.1.insert(id);
         Arc::make_mut(&mut self.0).insert(id, Arc::new(details));
     }
 
     fn remove(&mut self, id: &ServerId) {
+        self.1.insert(*id);
         Arc::make_mut(&mut self.0).remove(id);
+    }
+
+    fn take_dirty(&mut self) -> HashSet<ServerId> {
+        std::mem::take(&mut self.1)
+    }
+
+    fn topology_changed(&mut self) {
+        self.1.extend(self.0.keys().copied());
     }
 
     fn len(&self) -> usize {
@@ -1538,6 +1560,7 @@ impl Scheduler {
             maintenance_drain_file,
             maintenance_frozen: std::sync::atomic::AtomicBool::new(false),
             queue_changed: tokio::sync::Notify::new(),
+            compute_registered: std::sync::atomic::AtomicBool::new(false),
             worker_mesh: std::sync::OnceLock::new(),
             admission: Mutex::new(admission::Queue::new(width)),
             quote_slots: tokio::sync::Semaphore::new((width / 4).max(1)),
@@ -1610,7 +1633,14 @@ impl Scheduler {
             .filter_map(|server| server.last_seen.checked_add(expiry))
             .filter(|&deadline| deadline > now)
             .max();
+        let changed = self
+            .compute_registered
+            .swap(deadline.is_some(), Ordering::AcqRel)
+            != deadline.is_some();
         drop(servers);
+        if changed {
+            self.queue_changed.notify_waiters();
+        }
         Ok((
             dist::SchedulerIncarnation {
                 epoch: self.job_id_base,
@@ -1618,6 +1648,12 @@ impl Scheduler {
             },
             deadline,
         ))
+    }
+
+    fn publish_incarnation(&self) {
+        if let Err(error) = self.incarnation_observation() {
+            warn!("Could not refresh compute registration: {error:#}");
+        }
     }
 
     fn prune_servers(
@@ -1698,6 +1734,9 @@ struct AssignmentGuard {
 impl Drop for AssignmentGuard {
     fn drop(&mut self) {
         if let Ok(mut servers) = self.scheduler.servers.lock()
+            && servers
+                .get(&self.server_id)
+                .is_some_and(|entry| entry.jobs_assigning.contains_key(&self.job_id))
             && let Some(entry) = servers.get_mut(&self.server_id)
             && entry.jobs_assigning.remove(&self.job_id).is_some()
         {
@@ -2774,13 +2813,20 @@ impl SchedulerIncoming for Scheduler {
         let Some(detail) = jobs.get_mut(&job) else {
             return;
         };
-        let Some(server) = servers.get_mut(&server_id) else {
-            return;
-        };
-        if detail.server_id != server_id || !server.jobs_assigned.contains_key(&job) {
+        if detail.server_id != server_id
+            || !servers
+                .get(&server_id)
+                .is_some_and(|server| server.jobs_assigned.contains_key(&job))
+        {
             return;
         }
         detail.observe_activity(now);
+        if matches!(event, dist::NativeLifecycleEvent::Renewed) {
+            return;
+        }
+        let Some(server) = servers.get_mut(&server_id) else {
+            return;
+        };
         match event {
             dist::NativeLifecycleEvent::Delivered(_) | dist::NativeLifecycleEvent::Renewed => (),
             dist::NativeLifecycleEvent::InputsStaged => {
@@ -3036,6 +3082,7 @@ impl SchedulerIncoming for Scheduler {
                 drop(servers);
                 drop(jobs);
                 self.capacity_changed();
+                self.publish_incarnation();
                 return Ok(result);
             }
             Some(ref mut details) if details.server_nonce != server_nonce => {
@@ -3080,6 +3127,7 @@ impl SchedulerIncoming for Scheduler {
         drop(servers);
         drop(jobs);
         self.capacity_changed();
+        self.publish_incarnation();
         Ok(HeartbeatServerResult {
             is_new: true,
             assigned_job_ids: Vec::new(),
@@ -3166,6 +3214,9 @@ impl SchedulerIncoming for Scheduler {
         drop(servers);
         drop(jobs);
         self.capacity_changed();
+        if !self.compute_registered.load(Ordering::Acquire) {
+            self.publish_incarnation();
+        }
         Ok(Some(forgotten))
     }
 
@@ -3179,7 +3230,12 @@ impl SchedulerIncoming for Scheduler {
     }
 
     fn handle_topology_changed(&self) {
+        self.servers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .topology_changed();
         self.capacity_changed();
+        self.publish_incarnation();
         #[cfg(feature = "scheduler-dashboard")]
         self.dashboard_changed();
     }
@@ -3268,7 +3324,7 @@ impl SchedulerIncoming for Scheduler {
                 bail!("Job id {job_id} is not registered on server {server_id:?}")
             }
 
-            let details = servers.get_mut(&server_id).ok_or_else(|| {
+            let details = servers.get(&server_id).ok_or_else(|| {
                 anyhow::anyhow!("Job state updated, but server is not known to scheduler")
             })?;
             if !details.jobs_assigned.contains_key(&job_id) {
@@ -3285,6 +3341,9 @@ impl SchedulerIncoming for Scheduler {
                     entry.get_mut().transition_to(job_state, now);
                 }
                 (_, JobState::Complete) => {
+                    let details = servers
+                        .get_mut(&server_id)
+                        .context("worker disappeared during completion")?;
                     let mut acks = self
                         .completed_acks
                         .lock()
