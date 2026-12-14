@@ -326,7 +326,7 @@ dependencies = [
 [[package]]
 name = "btls"
 version = "0.5.6"
-source = "git+https://github.com/codeandsolder/btls-fast.git?branch=main#a022827a800f2caf492ced87bca1eafd444d15b9"
+source = "git+https://github.com/codeandsolder/btls-fast.git?branch=main#45c6bfd58c314a1f3f30bd373757120120af1ee3"
 dependencies = [
  "bitflags",
  "btls-sys",
@@ -338,7 +338,7 @@ dependencies = [
 [[package]]
 name = "btls-sys"
 version = "0.5.6"
-source = "git+https://github.com/codeandsolder/btls-fast.git?branch=main#a022827a800f2caf492ced87bca1eafd444d15b9"
+source = "git+https://github.com/codeandsolder/btls-fast.git?branch=main#45c6bfd58c314a1f3f30bd373757120120af1ee3"
 dependencies = [
  "bindgen",
  "cmake",
@@ -1876,7 +1876,7 @@ dependencies = [
 [[package]]
 name = "jsonwebtoken-btls"
 version = "0.5.6"
-source = "git+https://github.com/codeandsolder/btls-fast.git?branch=main#a022827a800f2caf492ced87bca1eafd444d15b9"
+source = "git+https://github.com/codeandsolder/btls-fast.git?branch=main#45c6bfd58c314a1f3f30bd373757120120af1ee3"
 dependencies = [
  "btls",
  "jsonwebtoken",
@@ -2472,12 +2472,11 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 [[package]]
 name = "openssl-macros"
 version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a948666b637a0f465e8564c73e89d4dde00d72d4d473cc972f390fc3dcee7d9c"
+source = "git+https://github.com/codeandsolder/cargo-patches.git?tag=openssl-macros-v0.0.1#73c1c71d526dc5dd11521982285329d37054ede9"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -3947,7 +3946,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -4098,7 +4097,7 @@ dependencies = [
 [[package]]
 name = "tokio-btls"
 version = "0.5.6"
-source = "git+https://github.com/codeandsolder/btls-fast.git?branch=main#a022827a800f2caf492ced87bca1eafd444d15b9"
+source = "git+https://github.com/codeandsolder/btls-fast.git?branch=main#45c6bfd58c314a1f3f30bd373757120120af1ee3"
 dependencies = [
  "btls",
  "btls-sys",
