@@ -5,14 +5,14 @@ This standalone Rust executable parses C and C++ configure probes without invoki
 ## Interface
 
 ```sh
-cargo run --locked --manifest-path tools/compiler-probe-parser/Cargo.toml -- --profile target.json < probes.jsonl > results.jsonl
+cargo run --locked --manifest-path tools/compiler-probe-parser/Cargo.toml -- --profile target.json --catalogs gcc-catalogs.json < probes.jsonl > results.jsonl
 ```
 
-Each input line contains `id`, `source`, `language` (`c` or `c++`), `mode` (`compile`, `preprocess`, `link`, `run`, `inspect_object`), and optionally a complete per-input `profile`. The latter replaces the default profile. `--print-lp64` emits an illustrative profile; `--lp64` uses that profile. Production callers must supply the actual toolchain, ABI, include paths and option context rather than inferring them from the host.
+Each input line contains `id`, `source`, `language` (`c` or `c++`), `mode` (`compile`, `preprocess`, `link`, `run`, `inspect_object`), optional `argv` (compiler arguments without the executable), optional `catalog` (a key in the supplied catalogs JSON object), and optionally a complete per-input `profile`. The latter replaces the default profile. `--print-lp64` emits an illustrative profile; `--lp64` uses that profile. Production callers must supply the actual toolchain, ABI, include paths and option context rather than inferring them from the host.
 
 The output has raw syntax error count and definitely-active syntax error count, conditional and required semantic facts (boolean and/or integer value), and known active failures. A fact's false answer is not necessarily a compilation failure: a false preprocessor condition, for example, selects the other branch. Preprocessor directives are parsed separately from source declarations: the known-active projection removes inactive or unresolved branch bodies, and facts recovered from unresolved arms are marked conditional. Macro snapshots preserve state at the point of use after branch merging. The raw syntax count still reports recovery errors in the original source. Unresolved guards remain conditional. Absence of rejection is not an acceptance result.
 
-The semantic layer supports object-like macro expansion, scalar typedef-aware casts, C integer promotions/conversions, arithmetic, `sizeof`, `alignof`, constant array bounds and static assertions. It queries header presence, compiler feature operators, language features, declarations, function arities and link exports from the supplied model. Unknown builtins, macros, functions and unsupported expressions remain explicit. Syntax recovery is not compiler diagnostics. The parser does not yet implement full header preprocessing, C++ template instantiation, complete typechecking, compiler-option semantics, aggregate/object byte generation or native runtime execution.
+The semantic layer supports object-like macro expansion, scalar typedef-aware casts, C integer promotions/conversions, arithmetic, `sizeof`, `alignof`, constant array bounds and static assertions. It queries header presence, compiler feature operators, language features, declarations, function arities and link exports from the supplied model. Unknown builtins, macros, functions and unsupported expressions remain explicit. Syntax recovery is not compiler diagnostics. The parser does not yet implement full header preprocessing, C++ template instantiation, complete typechecking, complete option interactions, aggregate/object byte generation or native runtime execution.
 
 ## Corpus
 
@@ -23,3 +23,16 @@ Run the behavior tests with the existing managed compiler wrapper:
 ```sh
 cargo test --locked --manifest-path tools/compiler-probe-parser/Cargo.toml
 ```
+
+
+## Toolchain metadata and capability decisions
+
+`build-gcc-catalog.py` extracts the installed GCC option inventory from the generated plugin `options.h`, enriches spellings from the corresponding GCC `.opt` sources and target CPU tables, and extracts builtin/attribute registration candidates. Invoke it with `uv run --no-project build-gcc-catalog.py --help`. The catalog records input SHA-256s. The installed inventory is authoritative for spellings; upstream source rules for a neighboring patch release remain versioned approximations.
+
+`index-link-symbols.py` reads ELF dynamic symbols, relocatable/archive symbols and simple GNU ld INPUT/GROUP scripts using readelf. It selects libraries from caller-supplied search paths and default inputs derived from the driver's specs; unresolved inputs and unsupported link modifiers mark discovery incomplete. It is not a full linker.
+
+Invocation analysis returns option observations and an optional semantic decision for recognized probe forms. A decision answers the capability, not the creation of a compiler's object file or executable. It is not connected to production request interception. The experimental corpus enriches ordinary builtin names using generic registration and frontend literal-name inventories; target-generated builtin families remain unknown. Header existence is captured on the actual host, including OpenWrt's specs-added staging include directory. Library symbol absence is used for direct external calls, not discarded calls or functions defined in the same translation unit.
+
+Latest measured corpus: 481/499 source groups parse cleanly after active preprocessor projection (332/334 Meson). Of 696 non-infrastructure Meson records, 486 semantic decisions matched recorded exit statuses, zero disagreed, 210 remained unresolved. All 16 focused tests passed. Corpus run including all 1277 inputs took about 5 seconds using the unoptimized executable. These numbers measure yes/no semantic answers, not artifact synthesis or production hit rate.
+
+On Asus, `gcc-catalogs.json`, `parser-input-metadata.jsonl`, `parser-output-metadata.jsonl`, `parser-summary-metadata.json`, and `parser-unanswered-metadata.jsonl` are retained in the corpus directory. The corpus-specific enrichment script accepts the checked-out tool directory as its argument.

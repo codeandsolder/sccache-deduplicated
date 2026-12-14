@@ -284,3 +284,209 @@ fn macro_state_after_unresolved_branches_does_not_inherit_stale_definitions() {
             .any(|f| f.kind == "array_bound" && f.answer == Some(true))
     );
 }
+
+#[test]
+fn gcc_options_distinguish_language_diagnostics_unknown_options_and_negation() {
+    use compiler_probe_parser::options::{OptionCatalog, OptionSpec, OptionStatus};
+    use std::collections::{BTreeMap, BTreeSet};
+    let detailed = OptionSpec {
+        detailed: true,
+        ..OptionSpec::default()
+    };
+    let catalog = OptionCatalog {
+        complete: true,
+        options: BTreeMap::from([
+            (
+                "-Wextra-semi".into(),
+                OptionSpec {
+                    languages: BTreeSet::from(["C++".into()]),
+                    warning: true,
+                    ..detailed.clone()
+                },
+            ),
+            (
+                "-Wformat".into(),
+                OptionSpec {
+                    warning: true,
+                    ..detailed.clone()
+                },
+            ),
+            (
+                "-Werror=".into(),
+                OptionSpec {
+                    joined: true,
+                    ..detailed.clone()
+                },
+            ),
+            ("-fplt".into(), detailed.clone()),
+            (
+                "-I".into(),
+                OptionSpec {
+                    joined: true,
+                    separate: true,
+                    ..detailed.clone()
+                },
+            ),
+            (
+                "-mcpu=".into(),
+                OptionSpec {
+                    joined: true,
+                    values: Some(BTreeSet::from(["cortex-a53".into()])),
+                    open_values: true,
+                    ..detailed
+                },
+            ),
+        ]),
+        ..OptionCatalog::default()
+    };
+    let argv = [
+        "-Wextra-semi",
+        "-Wembedded-directive",
+        "-Wno-embedded-directive",
+        "-fno-plt",
+        "-I",
+        "headers",
+        "-mcpu=cortex-a53",
+        "-Werror=bad-warning",
+        "-Werror=format",
+    ]
+    .map(str::to_owned);
+    let status: Vec<_> = catalog
+        .inspect(&argv, Language::C)
+        .into_iter()
+        .map(|o| o.status)
+        .collect();
+    assert_eq!(
+        status,
+        [
+            OptionStatus::OtherLanguage,
+            OptionStatus::UnknownOption,
+            OptionStatus::IgnoredUnknownWarning,
+            OptionStatus::Accepted,
+            OptionStatus::Accepted,
+            OptionStatus::Accepted,
+            OptionStatus::InvalidArgument,
+            OptionStatus::Accepted,
+        ]
+    );
+}
+
+#[test]
+fn header_probe_and_scalar_option_probe_get_complete_semantic_answers() {
+    use compiler_probe_parser::analyze_invocation;
+    use compiler_probe_parser::options::{OptionCatalog, OptionSpec};
+    use std::collections::BTreeMap;
+    let catalog = OptionCatalog {
+        complete: true,
+        options: BTreeMap::from([(
+            "-c".into(),
+            OptionSpec {
+                detailed: true,
+                ..OptionSpec::default()
+            },
+        )]),
+        ..OptionCatalog::default()
+    };
+    let profile = Profile::lp64();
+    let result = analyze_invocation(
+        "extern int value; int value;",
+        Language::C,
+        Mode::Compile,
+        &profile,
+        &["-c".into()],
+        Some(&catalog),
+    );
+    assert!(result.decision.unwrap().answer);
+    let result = analyze_invocation(
+        "extern int value; double value;",
+        Language::C,
+        Mode::Compile,
+        &profile,
+        &["-c".into()],
+        Some(&catalog),
+    );
+    assert!(result.decision.is_none());
+    let result = analyze_invocation(
+        "extern int value; int value;",
+        Language::C,
+        Mode::Compile,
+        &profile,
+        &["-Wnot-a-real-option".into()],
+        Some(&catalog),
+    );
+    assert!(!result.decision.unwrap().answer);
+    let mut profile = Profile::lp64();
+    profile.operators.insert("__has_include".into(), true);
+    profile.headers.insert(
+        "test.h".into(),
+        Header {
+            available: Some(true),
+            ..Header::default()
+        },
+    );
+    let source = "#ifdef __has_include\n#if !__has_include(\"test.h\")\n#error no header\n#endif\n#else\n#include <test.h>\n#endif\n";
+    assert!(
+        analyze_invocation(
+            source,
+            Language::C,
+            Mode::Preprocess,
+            &profile,
+            &[],
+            Some(&catalog)
+        )
+        .decision
+        .unwrap()
+        .answer
+    );
+    profile.headers.get_mut("test.h").unwrap().available = Some(false);
+    assert!(
+        !analyze_invocation(
+            source,
+            Language::C,
+            Mode::Preprocess,
+            &profile,
+            &[],
+            Some(&catalog)
+        )
+        .decision
+        .unwrap()
+        .answer
+    );
+}
+
+#[test]
+fn linker_symbol_probe_distinguishes_external_reference_and_local_definition() {
+    use compiler_probe_parser::analyze_invocation;
+    use compiler_probe_parser::options::OptionCatalog;
+    let mut profile = Profile::lp64();
+    profile.exports.insert("test".into(), false);
+    profile.undefined_macros.insert("test".into());
+    let source = "char test(void); int main(void) { return test(); }";
+    let result = analyze_invocation(
+        source,
+        Language::C,
+        Mode::Link,
+        &profile,
+        &[],
+        Some(&OptionCatalog::default()),
+    );
+    assert!(!result.decision.unwrap().answer);
+    profile.exports.insert("test".into(), true);
+    let result = analyze_invocation(
+        source,
+        Language::C,
+        Mode::Link,
+        &profile,
+        &[],
+        Some(&OptionCatalog::default()),
+    );
+    assert!(result.decision.unwrap().answer);
+    profile.exports.insert("test".into(), false);
+    let result = analyze(
+        "char test(void); int main(void) { return test(); } char test(void) { return 1; }",
+        Language::C,
+        Mode::Link,
+        &profile,
+    );
+    assert!(!result.rejected);
+}

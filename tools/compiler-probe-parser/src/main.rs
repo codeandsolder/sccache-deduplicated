@@ -1,5 +1,7 @@
-use compiler_probe_parser::{Language, Mode, Profile, analyze};
+use compiler_probe_parser::options::OptionCatalog;
+use compiler_probe_parser::{Language, Mode, Profile, analyze_invocation};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 
 #[derive(Deserialize)]
@@ -17,10 +19,25 @@ struct Input {
     mode: Mode,
     #[serde(default)]
     profile: Option<Profile>,
+    #[serde(default)]
+    argv: Vec<String>,
+    #[serde(default)]
+    catalog: Option<String>,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<_> = std::env::args().skip(1).collect();
+    let mut args: Vec<_> = std::env::args().skip(1).collect();
+    let catalogs: BTreeMap<String, OptionCatalog> =
+        if let Some(i) = args.iter().position(|a| a == "--catalogs") {
+            if i + 1 >= args.len() {
+                return Err("--catalogs needs a JSON file".into());
+            }
+            let path = args.remove(i + 1);
+            args.remove(i);
+            serde_json::from_slice(&std::fs::read(path)?)?
+        } else {
+            BTreeMap::new()
+        };
     let profile = match args.as_slice() {
         [] => Profile::default(),
         [flag] if flag == "--lp64" => Profile::lp64(),
@@ -39,11 +56,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
         let input: Input = serde_json::from_str(&line)?;
-        let result = analyze(
+        let result = analyze_invocation(
             &input.source,
             input.language,
             input.mode,
             input.profile.as_ref().unwrap_or(&profile),
+            &input.argv,
+            input.catalog.as_ref().and_then(|name| catalogs.get(name)),
         );
         serde_json::to_writer(
             &mut out,

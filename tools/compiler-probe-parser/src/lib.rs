@@ -1,5 +1,8 @@
 mod expr;
 mod model;
+pub mod options;
+mod probe;
+pub use probe::{InvocationAnalysis, ProbeDecision, analyze_invocation};
 mod syntax;
 
 pub use model::{Analysis, Fact, Header, Language, Mode, Profile, TypeLayout};
@@ -135,6 +138,40 @@ fn declarator_name(node: Node<'_>, source: &str) -> Option<String> {
             }
         }
     }
+}
+
+fn collect_definitions(root: Node<'_>, source: &str, state: &mut State) {
+    for node in named_children(root) {
+        if node.kind() == "function_definition" {
+            if let Some(name) = node
+                .child_by_field_name("declarator")
+                .and_then(|decl| declarator_name(decl, source))
+            {
+                state.definitions.insert(name);
+            }
+        }
+    }
+}
+
+fn direct_main_return(node: Node<'_>, source: &str) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    if parent.kind() != "return_statement" {
+        return false;
+    }
+    let mut ancestor = parent.parent();
+    while let Some(node) = ancestor {
+        if node.kind() == "function_definition" {
+            return node
+                .child_by_field_name("declarator")
+                .and_then(|decl| declarator_name(decl, source))
+                .as_deref()
+                == Some("main");
+        }
+        ancestor = node.parent();
+    }
+    false
 }
 
 impl<'a> Analyzer<'a> {
@@ -465,7 +502,7 @@ impl<'a> Analyzer<'a> {
                 name,
                 self.profile.builtins.get(name).copied(),
                 conditional,
-                true,
+                false,
             );
         } else if matches!(function.kind(), "identifier" | "qualified_identifier")
             && !state.definitions.contains(name)
@@ -492,7 +529,8 @@ impl<'a> Analyzer<'a> {
                     name,
                     self.profile.exports.get(name).copied(),
                     conditional,
-                    true,
+                    direct_main_return(node, self.source)
+                        && state.declarations.get(name) == Some(&true),
                 );
             }
         }
@@ -720,7 +758,9 @@ pub fn analyze(source: &str, language: Language, mode: Mode, profile: &Profile) 
     let directives = syntax::directives(source);
     let (facts, errors, unresolved_conditions) = if directives.is_empty() {
         let mut analyzer = Analyzer::new(profile, source, language, mode);
-        analyzer.visit(tree.root_node(), &mut State::new(profile), false);
+        let mut state = State::new(profile);
+        collect_definitions(tree.root_node(), source, &mut state);
+        analyzer.visit(tree.root_node(), &mut state, false);
         (analyzer.facts, raw_errors, analyzer.unresolved_conditions)
     } else {
         // Preprocessor branches are token streams, not C declarations. Parse
@@ -748,7 +788,9 @@ pub fn analyze(source: &str, language: Language, mode: Mode, profile: &Profile) 
             .expect("no parser cancellation");
         let mut code = Analyzer::new(profile, &projection.source, language, mode);
         code.macro_timeline = &pp.macro_events;
-        code.visit(projected_tree.root_node(), &mut State::new(profile), false);
+        let mut state = State::new(profile);
+        collect_definitions(projected_tree.root_node(), &projection.source, &mut state);
+        code.visit(projected_tree.root_node(), &mut state, false);
         let mut facts = pp.facts;
         facts.extend(
             code.facts

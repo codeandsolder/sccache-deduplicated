@@ -481,3 +481,19 @@ pub(crate) fn project_known(
         directive_lines,
     }
 }
+
+pub(crate) fn only_directives(source: &str, directives: &[Directive]) -> bool {
+    let mut cursor = 0;
+    for d in directives {
+        if tokens(&source[cursor..d.start])
+            .iter()
+            .any(|t| t.kind != Kind::Trivia)
+        {
+            return false;
+        }
+        cursor = d.end;
+    }
+    tokens(&source[cursor..])
+        .iter()
+        .all(|t| t.kind == Kind::Trivia)
+}
