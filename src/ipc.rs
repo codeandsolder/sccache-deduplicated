@@ -38,7 +38,7 @@ pub fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
 }
 
 /// Encode once under the consumer's actual inline byte budget.
-pub(crate) fn encode_bounded<T: Serialize>(value: &T, limit: usize) -> Result<Vec<u8>> {
+pub fn encode_bounded<T: Serialize>(value: &T, limit: usize) -> Result<Vec<u8>> {
     let mut body = FRAME_TAG.to_vec();
     let payload_limit = limit
         .min(MAX_FRAME_BYTES)

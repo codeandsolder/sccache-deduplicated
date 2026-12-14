@@ -10448,12 +10448,11 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
         ];
         assert_eq!(baseline, key("compiler-a", &operational_change)?);
         assert_ne!(baseline, key("compiler-b", &env)?);
-        let mut package_change = env;
-        package_change[0].1 = "other";
-        assert_eq!(baseline, key("compiler-a", &package_change)?);
-        let mut observed_change = env;
-        observed_change[2].1 = "different";
-        assert_ne!(baseline, key("compiler-a", &observed_change)?);
+        for (index, should_match) in [(0, true), (2, false)] {
+            let mut changed = env;
+            changed[index].1 = "other";
+            assert_eq!(baseline == key("compiler-a", &changed)?, should_match);
+        }
         for path in [source, dependency, external] {
             fs::write(&path, b"changed input")?;
             assert_ne!(
