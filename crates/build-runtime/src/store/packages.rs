@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
-    Inner, NativeStore, PACKAGE_ORIGINS, PACKAGES, Pins, StageBudget, StagedBlob, TREES, TreeLease,
-    TreePin, encoding,
+    Inner, NativeStore, PACKAGE_ORIGINS, PACKAGES, Pins, SINGLETON_TREES, StageBudget, StagedBlob,
+    TREES, TreeLease, TreePin, encoding,
 };
 use crate::{
     ArchiveLength, BlobRef, ContentId, NativeServiceBusy, PackageArchive, PackageIdentity,
@@ -195,7 +195,7 @@ impl VerifiedPackage {
     }
 
     #[must_use = "the receipt identifies the verified original and its content tree"]
-    pub const fn receipt(&self) -> PackageReceipt {
+    pub fn receipt(&self) -> PackageReceipt {
         PackageReceipt {
             source: self.source,
             tree: self.tree.id(),
@@ -385,7 +385,7 @@ impl NativeStore {
             let Some(archive) = record.archive else {
                 return Ok(None);
             };
-            if self.inner.open_reference_if_present(archive)?.is_none() {
+            if !self.inner.reference_present(archive)? {
                 return Ok(None);
             }
         }
@@ -424,7 +424,11 @@ impl NativeStore {
         &self,
         key: ContentId,
         accept: impl FnOnce(&PackageRecord) -> Result<bool>,
-        lease: impl FnOnce(TreeId, &[u8], MutexGuard<'_, Pins>) -> Result<Option<T>>,
+        lease: impl FnOnce(
+            TreeId,
+            &super::trees::TreeRecord<'_>,
+            MutexGuard<'_, Pins>,
+        ) -> Result<Option<T>>,
     ) -> Result<Option<(PackageRecord, T)>> {
         // Eviction removes the package mapping and its tree under the pin
         // mutex. Pin that same snapshot's tree before releasing the mutex;
@@ -444,8 +448,10 @@ impl NativeStore {
             return Ok(None);
         }
         let trees = read.open_table(TREES)?;
-        let encoded = trees.get(&id.0)?.context("indexed package tree missing")?;
-        Ok(lease(id, encoded.value(), pins)?.map(|lease| (record, lease)))
+        let singletons = read.open_table(SINGLETON_TREES)?;
+        let tree = super::trees::tree_record(&trees, &singletons, id)?
+            .context("indexed package tree missing")?;
+        Ok(lease(id, &tree, pins)?.map(|lease| (record, lease)))
     }
 
     /// Resolve durable locations for a pinned, verified package.
@@ -710,6 +716,7 @@ impl ArchiveStager {
         budget.grow_for_blob(length.maximum(), crate::BlobEncoding::Raw)?;
         let (file, path) =
             tempfile::NamedTempFile::new_in(store.inner.root.join("staging"))?.into_parts();
+        budget.track_file(&path)?;
         Ok(Self {
             store: store.clone(),
             file: Arc::new(file),

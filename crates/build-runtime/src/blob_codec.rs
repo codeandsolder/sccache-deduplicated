@@ -285,9 +285,9 @@ impl BlobReader {
     }
 
     /// The durable index, not the physical file's header, owns the logical
-    /// size. Only validate the fixed header here. The integrity layer either
-    /// attests this exact physical version or verifies every logical byte.
-    /// Presence checks and physical transfers must not walk its frame layout.
+    /// size. Validate the fixed header without scanning frames. Published
+    /// content already passed ingestion verification; logical reads validate
+    /// framing as they decode.
     #[cfg(all(unix, feature = "store"))]
     pub(crate) fn open_indexed(
         file: File,
@@ -407,8 +407,8 @@ impl BlobReader {
         &self.file
     }
 
-    #[cfg(all(unix, feature = "store"))]
-    pub(crate) fn verify_content(&mut self, expected: BlobRef) -> Result<()> {
+    #[cfg(all(test, unix, feature = "store"))]
+    fn verify_content(&mut self, expected: BlobRef) -> Result<()> {
         self.copy_verified_to(expected, io::sink())?;
         self.current = None;
         self.deferred_error = None;
@@ -416,8 +416,8 @@ impl BlobReader {
         Ok(())
     }
 
-    /// Decode and verify a whole blob without constructing a seek index.
-    /// The caller owns a private destination until this succeeds.
+    /// Verify a whole blob during exclusive legacy namespace migration.
+    /// Ordinary immutable CAS reads never need to hash it again.
     #[cfg(all(unix, feature = "store"))]
     pub(crate) fn copy_verified_to(
         &self,
@@ -438,6 +438,29 @@ impl BlobReader {
             } else {
                 BlobEncoding::Raw
             },
+        )
+    }
+
+    /// Decode already admitted immutable content without hashing it again.
+    /// Keep bounded framing and length checks and preserve the reader cursor.
+    #[cfg(all(unix, feature = "store"))]
+    pub(crate) fn copy_trusted_to(&self, expected: BlobRef, destination: impl Write) -> Result<()> {
+        let encoding = if self.encoded {
+            BlobEncoding::ZstdChunks
+        } else {
+            BlobEncoding::Raw
+        };
+        let mut physical = io::sink();
+        let ingest = BlobIngest::trusted_copy(&mut physical, expected, encoding)?;
+        drive_transfer(
+            PhysicalStream {
+                file: &self.file,
+                len: self.stored_len,
+                offset: 0,
+            },
+            physical,
+            destination,
+            ingest,
         )
     }
 
@@ -940,8 +963,16 @@ pub fn transfer(
     encoding: BlobEncoding,
 ) -> Result<()> {
     let mut physical = physical;
-    let mut plaintext = plaintext;
-    let mut ingest = BlobIngest::new(&mut physical, expected, encoding, encoding)?;
+    let ingest = BlobIngest::new(&mut physical, expected, encoding, encoding)?;
+    drive_transfer(reader, physical, plaintext, ingest)
+}
+
+fn drive_transfer(
+    reader: impl Read,
+    mut physical: impl Write,
+    mut plaintext: impl Write,
+    mut ingest: BlobIngest,
+) -> Result<()> {
     read_blocks(
         reader,
         |bytes| ingest.feed(&mut physical, bytes, &mut plaintext),
@@ -1271,6 +1302,9 @@ mod tests {
                 reader.seek(SeekFrom::Start(offset))?;
                 let mut copy = Vec::new();
                 reader.copy_verified_to(expected, &mut copy)?;
+                assert_eq!(copy, bytes);
+                copy.clear();
+                reader.copy_trusted_to(expected, &mut copy)?;
                 assert_eq!(copy, bytes);
                 assert_eq!(reader.stream_position()?, offset);
                 reader.verify_content(expected)?;

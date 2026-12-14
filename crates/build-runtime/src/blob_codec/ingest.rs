@@ -24,7 +24,8 @@ pub struct BlobIngest {
     pending: Vec<u8>,
     decoder: FrameDecoder,
     encoder: FrameEncoder,
-    digest: BlobDigest,
+    digest: Option<BlobDigest>,
+    seen: u64,
 }
 
 impl BlobIngest {
@@ -33,6 +34,33 @@ impl BlobIngest {
         expected: BlobRef,
         source: BlobEncoding,
         target: BlobEncoding,
+    ) -> Result<Self> {
+        Self::with_digest(
+            file,
+            expected,
+            source,
+            target,
+            Some(BlobDigest::new(Some(expected.size))),
+        )
+    }
+
+    // Only the local immutable CAS reader uses this path. Physical framing
+    // and exact logical length remain mandatory; no redundant payload hash.
+    #[cfg(all(unix, feature = "store"))]
+    pub fn trusted_copy(
+        file: &mut impl Write,
+        expected: BlobRef,
+        source: BlobEncoding,
+    ) -> Result<Self> {
+        Self::with_digest(file, expected, source, source, None)
+    }
+
+    fn with_digest(
+        file: &mut impl Write,
+        expected: BlobRef,
+        source: BlobEncoding,
+        target: BlobEncoding,
+        digest: Option<BlobDigest>,
     ) -> Result<Self> {
         if source == BlobEncoding::Raw && target == BlobEncoding::ZstdChunks {
             // The negotiated size fixes the header before the first frame.
@@ -49,7 +77,8 @@ impl BlobIngest {
             pending: Vec::new(),
             decoder: FrameDecoder::default(),
             encoder: FrameEncoder::default(),
-            digest: BlobDigest::new(Some(expected.size)),
+            digest,
+            seen: 0,
         })
     }
 
@@ -102,7 +131,7 @@ impl BlobIngest {
         mut bytes: &[u8],
         plaintext: &mut impl Write,
     ) -> Result<()> {
-        self.digest.update(bytes)?;
+        Self::account(self.expected, &mut self.seen, &mut self.digest, bytes)?;
         plaintext.write_all(bytes).context(BlobDestinationError)?;
         if self.target == BlobEncoding::Raw {
             file.write_all(bytes).context(BlobDestinationError)?;
@@ -155,7 +184,7 @@ impl BlobIngest {
                 let remaining = self
                     .expected
                     .size
-                    .checked_sub(self.digest.size())
+                    .checked_sub(self.seen)
                     .context("CAS transfer chunk position overflow")?;
                 let widths =
                     parse_widths(part.try_into()?, remaining).map_err(invalid_blob_data)?;
@@ -166,7 +195,7 @@ impl BlobIngest {
             }
             InputState::Frame(widths) => {
                 let bytes = self.decoder.decode(part, widths)?;
-                self.digest.update(bytes)?;
+                Self::account(self.expected, &mut self.seen, &mut self.digest, bytes)?;
                 plaintext.write_all(bytes).context(BlobDestinationError)?;
                 match self.target {
                     BlobEncoding::Raw => file.write_all(bytes).context(BlobDestinationError)?,
@@ -174,7 +203,7 @@ impl BlobIngest {
                         file.write_all(part).context(BlobDestinationError)?;
                     }
                 }
-                if self.digest.size() == self.expected.size {
+                if self.seen == self.expected.size {
                     InputState::Complete
                 } else {
                     InputState::Widths
@@ -182,6 +211,32 @@ impl BlobIngest {
             }
             _ => unreachable!("only complete framed input parts are processed"),
         };
+        Ok(())
+    }
+
+    fn account(
+        expected: BlobRef,
+        seen: &mut u64,
+        digest: &mut Option<BlobDigest>,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let next = if let Some(digest) = digest {
+            digest.update(bytes)?;
+            digest.size()
+        } else {
+            let next = seen
+                .checked_add(bytes.len() as u64)
+                .context("logical blob length overflow")?;
+            ensure!(
+                next <= expected.size,
+                crate::BlobIntegrityError::Length {
+                    expected: expected.size,
+                    actual: next
+                }
+            );
+            next
+        };
+        *seen = next;
         Ok(())
     }
 
@@ -193,7 +248,17 @@ impl BlobIngest {
                 "truncated native CAS content"
             )
         );
-        self.expected.verify(self.digest.finish())?;
+        if let Some(digest) = self.digest {
+            self.expected.verify(digest.finish())?;
+        } else {
+            ensure!(
+                self.seen == self.expected.size,
+                crate::BlobIntegrityError::Length {
+                    expected: self.expected.size,
+                    actual: self.seen
+                }
+            );
+        }
         if matches!(self.state, InputState::Raw)
             && self.target == BlobEncoding::ZstdChunks
             && !self.pending.is_empty()
