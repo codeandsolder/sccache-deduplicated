@@ -2,7 +2,7 @@
 //! Retained content is metered in allocated filesystem blocks. Staging
 //! reservations are prospective capacity, not stored content measurements.
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     io::{self, Read},
     sync::{
         Arc, OnceLock, TryLockError,
@@ -17,11 +17,8 @@ use redb::{ReadableDatabase, ReadableMultimapTable, ReadableTable};
 use serde::{Deserialize, Serialize};
 
 #[cfg(test)]
-use super::Eviction;
-use super::{
-    BLOB_ROOTS, Inner, NativeStore, PACKAGES, RESULT_ACTIONS, RESULTS, TREES, encoding,
-    packages::PackageRecord, persist_usage,
-};
+use super::{Eviction, encoding};
+use super::{Inner, NativeStore, RESULTS, TREES, persist_usage};
 use crate::{ActionKey, BlobRef, ContentId, ResultId, SpacePolicy, TreeId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

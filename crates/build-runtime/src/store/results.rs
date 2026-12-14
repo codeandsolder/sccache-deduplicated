@@ -190,6 +190,9 @@ impl<'a> PreparedResult<'a> {
             };
             actions.insert(&self.action.0, encoding().encode(&record)?.as_slice())?;
             result_actions.insert(&self.result.0, &self.action.0)?;
+            publication
+                .reclamation
+                .root(super::space::EvictionTarget::Result(self.result));
             if let Some(previous) = &plan.previous {
                 let (_, retired) = NativeStore::release_result_reference(
                     write,

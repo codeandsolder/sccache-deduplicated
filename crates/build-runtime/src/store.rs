@@ -3208,6 +3208,7 @@ impl NativeStore {
                         .allocations
                         .push((id, blob.allocation.provisional().then_some(charge)));
                     let encoding = blob.encoding;
+                    publication.reclamation.installed(id, blob.metadata.len());
                     self.inner.install_blob(blob, publication)?;
                     layouts.insert(&id.0, encoding as u8)?;
                     allocations.transition(
@@ -3231,6 +3232,7 @@ impl NativeStore {
                             layouts.get(&id.0)?.is_none() || pending.get(&id.0)?.is_some(),
                             "physical encoding already indexed for new CAS content"
                         );
+                        publication.reclamation.installed(id, blob.metadata.len());
                         self.inner.install_blob(blob, publication)?;
                         layouts.insert(&id.0, encoding as u8)?;
                         Some(charge)
@@ -3534,6 +3536,7 @@ impl NativeStore {
             "missing result reverse reference"
         );
         if aliases.get(&result.0)?.next().transpose()?.is_some() {
+            changes.root(space::EvictionTarget::Result(result));
             return Ok((0, None));
         }
         let manifest = results
