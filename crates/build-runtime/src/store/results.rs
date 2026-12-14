@@ -27,6 +27,7 @@ pub(super) struct PreparedResult<'a> {
 pub(super) struct ResultPlan {
     previous: Option<ActionRecord>,
     pub(super) unchanged: bool,
+    replaced_blobs: Option<BTreeMap<ContentId, u64>>,
 }
 
 impl<'a> PreparedResult<'a> {
@@ -58,6 +59,7 @@ impl<'a> PreparedResult<'a> {
         &self,
         store: &NativeStore,
         read: &ReadTransaction,
+        publication: &mut Publication,
     ) -> Result<ResultPlan> {
         let actions = read.open_table(ACTIONS)?;
         let results = read.open_table(RESULTS)?;
@@ -65,6 +67,7 @@ impl<'a> PreparedResult<'a> {
             .get(&self.action.0)?
             .map(|value| encoding().decode::<ActionRecord>(value.value()))
             .transpose()?;
+        let mut replaced_blobs = None;
         if let Some(stored) = &previous {
             ensure!(
                 stored.fingerprint == *self.fingerprint,
@@ -75,11 +78,17 @@ impl<'a> PreparedResult<'a> {
                     .get(&stored.result.0)?
                     .context("missing indexed result")?;
                 let old: ResultManifest = encoding().decode(old.value())?;
+                let blobs = old.blobs()?;
                 ensure!(
-                    !store.blobs_present(&old.blobs()?)?,
+                    !publication.all_present(
+                        &store.inner,
+                        &read.open_table(BLOB_LAYOUTS)?,
+                        &blobs
+                    )?,
                     "conflicting result for action {:?}",
                     self.action
                 );
+                replaced_blobs = Some(blobs);
             }
         }
         let existing_result = if let Some(stored) = results.get(&self.result.0)? {
@@ -92,7 +101,13 @@ impl<'a> PreparedResult<'a> {
         } else {
             false
         };
-        let complete = store.preflight_blobs(read, &self.blobs, &self.staged, existing_result)?;
+        let complete = store.preflight_blobs(
+            read,
+            &self.blobs,
+            &self.staged,
+            existing_result,
+            publication,
+        )?;
         let unchanged = complete
             && existing_result
             && previous
@@ -101,6 +116,7 @@ impl<'a> PreparedResult<'a> {
         Ok(ResultPlan {
             previous,
             unchanged,
+            replaced_blobs,
         })
     }
 
@@ -119,25 +135,16 @@ impl<'a> PreparedResult<'a> {
         store: &NativeStore,
         write: &WriteTransaction,
         plan: &ResultPlan,
+        publication: &mut Publication,
     ) -> Result<()> {
-        let Some(previous) = &plan.previous else {
-            return Ok(());
-        };
-        if self.mode != ActionMode::Reuse || previous.result == self.result {
-            return Ok(());
+        if let Some(blobs) = &plan.replaced_blobs {
+            ensure!(
+                !publication.all_present(&store.inner, &write.open_table(BLOB_LAYOUTS)?, blobs)?,
+                "conflicting result for action {:?}",
+                self.action
+            );
         }
-        let results = write.open_table(RESULTS)?;
-        let old = results
-            .get(&previous.result.0)?
-            .context("missing indexed result")?;
-        let old: ResultManifest = encoding().decode(old.value())?;
-        let layouts = write.open_table(BLOB_LAYOUTS)?;
-        for (id, size) in old.blobs()? {
-            if !store.inner.blob_present(&layouts, id, size)? {
-                return Ok(());
-            }
-        }
-        anyhow::bail!("conflicting result for action {:?}", self.action)
+        Ok(())
     }
 
     pub(super) fn attach(
