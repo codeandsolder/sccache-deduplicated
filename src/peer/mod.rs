@@ -1130,31 +1130,32 @@ impl JobDetail {
     }
 }
 
-const MAX_COMPLETION_ACKS: usize = 16_384;
-
 // Keep only terminal acknowledgments, not a second copy of active job state.
-// A lost response to Complete can be retried, but an arbitrary unknown job
-// must never be accepted as having completed.
+// Lookup is independent of unrelated completion history. Expire by time,
+// never by an arbitrary count which can truncate the replay contract.
 #[derive(Default)]
 struct CompletedJobAcks {
-    recent: VecDeque<(JobId, ServerId, Instant)>,
+    recent: HashMap<JobId, (ServerId, Instant)>,
+    expiry: VecDeque<(JobId, Instant)>,
 }
 
 impl CompletedJobAcks {
     fn prune(&mut self, now: Instant) {
-        while self.recent.front().is_some_and(|&(_, _, when)| {
-            now.duration_since(when) > sccache_timing::timeouts().scheduler_completion_replay()
+        while self.expiry.front().is_some_and(|&(_, when)| {
+            now.saturating_duration_since(when) > sccache_timing::timeouts().scheduler_completion_replay()
         }) {
-            self.recent.pop_front();
+            if let Some((id, _)) = self.expiry.pop_front() {
+                self.recent.remove(&id);
+            }
         }
     }
 
     fn record(&mut self, job_id: JobId, server_id: ServerId, now: Instant) {
         self.prune(now);
-        if self.recent.len() == MAX_COMPLETION_ACKS {
-            self.recent.pop_front();
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.recent.entry(job_id) {
+            entry.insert((server_id, now));
+            self.expiry.push_back((job_id, now));
         }
-        self.recent.push_back((job_id, server_id, now));
     }
 
     fn reconcile_native_queue(
@@ -1165,22 +1166,20 @@ impl CompletedJobAcks {
     ) {
         use sccache::build_runtime::wire::NativeJobPhase;
         self.prune(now);
-        // A known completed reservation may still have a replayable terminal
-        // response on the worker. Never charge occupancy or CPU
-        // work from a snapshot captured before its completion.
-        for &(id, server, completed) in &self.recent {
-            if server == owner && queue.jobs.contains_key(&id) {
-                placement::Milestone::reached(NativeJobPhase::Terminal, completed)
-                    .apply(queue, id, now);
+        for (id, progress) in &mut queue.jobs {
+            if let Some(&(server, completed)) = self.recent.get(id)
+                && server == owner
+                && placement::Milestone::reached(NativeJobPhase::Terminal, completed)
+                    .apply_progress(progress, now)
+            {
+                queue.compiler_active = queue.compiler_active.saturating_sub(1);
             }
         }
     }
 
     fn contains(&mut self, job_id: JobId, server_id: ServerId, now: Instant) -> bool {
         self.prune(now);
-        self.recent
-            .iter()
-            .any(|&(id, owner, _)| id == job_id && owner == server_id)
+        self.recent.get(&job_id).is_some_and(|&(owner, _)| owner == server_id)
     }
 }
 
@@ -5740,23 +5739,22 @@ mod scheduler_tests {
     }
 
     #[test]
-    fn recent_completion_acknowledgments_expire_and_are_bounded() {
+    fn completion_acknowledgments_retain_full_replay_window_under_burst() {
         let now = Instant::now();
-        let owner: ServerId = ServerId::from_digest([1; 32]);
+        let owner = ServerId::from_digest([1; 32]);
+        let other = ServerId::from_digest([2; 32]);
         let mut acks = CompletedJobAcks::default();
-        for id in 0..MAX_COMPLETION_ACKS as u64 {
+        for id in 0..32_768 {
             acks.record(JobId(id), owner, now);
         }
-        assert_eq!(acks.recent.len(), MAX_COMPLETION_ACKS);
-        acks.record(JobId(MAX_COMPLETION_ACKS as u64), owner, now);
-        assert_eq!(acks.recent.len(), MAX_COMPLETION_ACKS);
-        assert!(!acks.contains(JobId(0), owner, now));
-        assert!(acks.contains(JobId(1), owner, now));
+        assert!(acks.contains(JobId(0), owner, now));
+        assert!(acks.contains(JobId(32_767), owner, now));
+        assert!(!acks.contains(JobId(0), other, now));
 
         let expired =
             now + sccache_timing::timeouts().scheduler_completion_replay() + Duration::from_secs(1);
-        assert!(!acks.contains(JobId(1), owner, expired));
-        assert_eq!(acks.recent, VecDeque::new());
+        assert!(!acks.contains(JobId(0), owner, expired));
+        assert!(!acks.contains(JobId(32_767), owner, expired));
     }
 
     #[tokio::test]

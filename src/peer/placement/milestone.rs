@@ -27,28 +27,35 @@ impl Milestone {
         }
     }
 
+    pub(crate) fn apply_progress(self, progress: &mut NativeJobProgress, now: Instant) -> bool {
+        if progress.phase >= self.phase {
+            return false;
+        }
+        let was_executing = progress.phase == NativeJobPhase::Executing;
+        *progress = self.progress(now);
+        was_executing
+    }
+
+    fn progress(self, now: Instant) -> NativeJobProgress {
+        NativeJobProgress {
+            phase: self.phase,
+            phase_nanoseconds: u64::try_from(
+                now.saturating_duration_since(self.reached).as_nanos(),
+            )
+            .unwrap_or(u64::MAX),
+            remaining_input_bytes: 0,
+            remaining_input_blobs: 0,
+        }
+    }
+
     pub(crate) fn apply(self, queue: &mut NativeQueueSnapshot, id: JobId, now: Instant) {
-        if let Some(progress) = queue.jobs.get(&id) {
-            if progress.phase >= self.phase {
-                return;
-            }
-            if progress.phase == NativeJobPhase::Executing {
-                // The completed execution occupied a slot in this snapshot.
+        if let Some(progress) = queue.jobs.get_mut(&id) {
+            if self.apply_progress(progress, now) {
                 queue.compiler_active = queue.compiler_active.saturating_sub(1);
             }
+        } else {
+            queue.jobs.insert(id, self.progress(now));
         }
-        queue.jobs.insert(
-            id,
-            NativeJobProgress {
-                phase: self.phase,
-                phase_nanoseconds: u64::try_from(
-                    now.saturating_duration_since(self.reached).as_nanos(),
-                )
-                .unwrap_or(u64::MAX),
-                remaining_input_bytes: 0,
-                remaining_input_blobs: 0,
-            },
-        );
     }
 }
 
