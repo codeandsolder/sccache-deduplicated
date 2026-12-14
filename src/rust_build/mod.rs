@@ -1,6 +1,7 @@
 //! The native Rust build frontend is linked into sccache itself. It resolves
 //! the workspace, holds one artifact lease and submits actual rustc requests.
 //! No external Cargo process, Cargo job queue or Cargo fingerprint database.
+mod destination;
 mod metadata;
 
 use crate::{build_plan, commands::CompileSession, config::Config};
@@ -105,6 +106,9 @@ pub struct RustBuildArgs {
     target: Option<OsString>,
     #[arg(long)]
     target_dir: Option<PathBuf>,
+    /// Retain the exact executable and generated-data paths for host execution.
+    #[arg(long, conflicts_with = "target_dir")]
+    destination_artifacts: Option<PathBuf>,
     #[arg(long)]
     rustc: Option<PathBuf>,
     #[arg(long, conflicts_with_all = ["rustc", "toolchain"])]
@@ -127,6 +131,27 @@ pub struct RustBuildArgs {
 }
 
 impl RustBuildArgs {
+    fn configure_destination(&mut self, purpose: Purpose) -> Result<()> {
+        let Some(root) = self.destination_artifacts.as_ref() else {
+            return Ok(());
+        };
+        ensure!(
+            matches!(self.mode, Mode::Build | Mode::Test) && self.trailing.is_empty(),
+            "destination requires build or test without executable arguments"
+        );
+        ensure!(!self.doc, "destination cannot retain documentation tests");
+        if purpose != Purpose::RuntimePackages {
+            ensure!(
+                purpose == Purpose::ExecutePrimary,
+                "destination requires an outer managed runtime"
+            );
+            destination::validate_root(root)?;
+        }
+        self.no_run |= self.mode == Mode::Test;
+        self.target_dir = Some(root.join("target"));
+        Ok(())
+    }
+
     pub fn profile_name(&self) -> &str {
         sccache_rust_build::effective_profile(
             self.profile.as_deref(),
@@ -727,7 +752,13 @@ impl BuildRequest<'_> {
             ..
         } = self;
         let lock_path = workspace.root.join("Cargo.lock");
-        let intermediate = namespace.intermediate();
+        let retained = args
+            .destination_artifacts
+            .as_ref()
+            .map(|root| root.join("build"));
+        let intermediate = retained
+            .as_deref()
+            .unwrap_or_else(|| namespace.intermediate());
         let lease = namespace.lease();
         let sources_root = lease.root().join("sources");
         fs::create_dir_all(&sources_root)?;
@@ -780,7 +811,11 @@ impl BuildRequest<'_> {
         // namespace. A planning-only request has already returned above.
         namespace.content()?;
         let (planner, readiness) = selected_plan.lower()?;
-        execute_plan(&planner, readiness, &graph, args, lease)
+        let status = execute_plan(&planner, readiness, &graph, args, lease)?;
+        if let Some(root) = &args.destination_artifacts {
+            return destination::record(root, &planner, &toolchain.version);
+        }
+        Ok(status)
     }
 }
 
@@ -983,7 +1018,10 @@ fn parse(mut args: Vec<OsString>, purpose: Purpose, handoff: Option<PathBuf>) ->
             output.write_all(b"\n")?;
             Ok(0)
         }
-        Ok(args) => execute(args, purpose, handoff),
+        Ok(mut args) => {
+            args.configure_destination(purpose)?;
+            execute(args, purpose, handoff)
+        }
         Err(error)
             if purpose == Purpose::RuntimePackages
                 && matches!(
@@ -1007,6 +1045,9 @@ fn parse(mut args: Vec<OsString>, purpose: Purpose, handoff: Option<PathBuf>) ->
 }
 
 pub fn run_if_requested() -> Option<Result<i32>> {
+    if let Some(result) = destination::run_if_requested() {
+        return Some(result);
+    }
     let mut args: Vec<_> = std::env::args_os().collect();
     let first = args.get(1)?.to_str()?;
     let purpose = match first {
@@ -1092,6 +1133,56 @@ mod tests {
             "missing.toml",
         ])?;
         assert_eq!(project_directory(&args, &cwd)?, cwd);
+        Ok(())
+    }
+
+    #[test]
+    fn retained_build_preflight_uses_the_execution_selection() -> Result<()> {
+        let mut args = RustBuildArgs::try_parse_from([
+            "sccache",
+            "--destination-artifacts",
+            "/destination",
+            "test",
+            "--test",
+            "integration",
+        ])?;
+        args.configure_destination(Purpose::RuntimePackages)?;
+        assert!(args.no_run);
+        assert!(args.plan_options()?.has(PlanFlag::NoRun));
+        assert_eq!(
+            args.target_dir.as_deref(),
+            Some(Path::new("/destination/target"))
+        );
+        for command in ["run", "metadata", "check", "clean"] {
+            let mut args = RustBuildArgs::try_parse_from([
+                "sccache",
+                "--destination-artifacts",
+                "/destination",
+                command,
+            ])?;
+            assert!(
+                args.configure_destination(Purpose::RuntimePackages)
+                    .is_err()
+            );
+        }
+        let mut args = RustBuildArgs::try_parse_from([
+            "sccache",
+            "--destination-artifacts",
+            "/destination",
+            "build",
+        ])?;
+        assert!(args.configure_destination(Purpose::Execute).is_err());
+        assert!(
+            RustBuildArgs::try_parse_from([
+                "sccache",
+                "--destination-artifacts",
+                "/destination",
+                "build",
+                "--target-dir",
+                "/elsewhere",
+            ])
+            .is_err()
+        );
         Ok(())
     }
 

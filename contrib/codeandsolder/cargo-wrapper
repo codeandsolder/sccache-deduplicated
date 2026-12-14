@@ -42,14 +42,12 @@ cargo_wrapper_main() {
         printf 'Managed compiler runtime is unavailable: %s\n' "$runtime" >&2
         return 69
     fi
-    if [[ -n $destination ]]; then
-        # Destination export still uses the explicitly selected legacy
-        # publication path until native retained output export is available.
-        project=$("$binary" --cargo-project-directory -- "$@") || return
-        exec "$runtime" --project-dir "$project" --host-toolchain --destination-artifacts "$destination" -- cargo "$@"
-    fi
     project=$("$binary" --native-project-directory -- "$@") || return
-    exec "$runtime" --project-dir "$project" --host-toolchain -- native-rust "$@"
+    local -a retention=()
+    if [[ -n $destination ]]; then
+        retention=(--destination-artifacts "$destination")
+    fi
+    exec "$runtime" --project-dir "$project" --host-toolchain "${retention[@]}" -- native-rust "$@"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

@@ -2200,10 +2200,10 @@ including for cleanup and subsequent builds.
 
 Hardware-dependent execution is an explicit separate phase. The managed site
 `cargo --destination-artifacts NEW_DIRECTORY build|test ...` materializes
-the complete Cargo-owned output trees in an invocation-owned destination at
-their original absolute paths, records Cargo's executable outputs and runtime
+the complete native output trees in an invocation-owned destination at
+their original absolute paths, records graph-owned executable outputs and runtime
 file identities, and does not execute them in the image. The
-`sccache --cargo-destination-exec` runner executes an identified artifact
+`sccache --native-destination-exec` runner executes an identified artifact
 natively on the destination host only after explicit host/device admission.
 This preserves integration-test child and generated-output paths without
 exposing destination hardware or system libraries to compilation. See

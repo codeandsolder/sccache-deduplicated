@@ -25,7 +25,6 @@ mod fix;
 mod publication;
 mod retained;
 
-mod destination;
 pub mod runtime_profile;
 
 const PREFIX: &str = "lease-";
@@ -828,14 +827,6 @@ pub fn with_build_namespace<T>(
 pub fn run_if_requested() -> Option<Result<i32>> {
     let mut args = env::args_os().skip(1);
     let flag = args.next()?;
-    if matches!(
-        flag.to_str(),
-        Some(
-            "--cargo-destination-record" | "--cargo-destination-list" | "--cargo-destination-exec"
-        )
-    ) {
-        return destination::dispatch(&flag, &args.collect::<Vec<_>>());
-    }
     if flag == "--cargo-project-directory" {
         if args.next().as_deref() != Some(OsStr::new("--")) {
             return Some(Err(anyhow::anyhow!(
