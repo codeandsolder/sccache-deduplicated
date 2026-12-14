@@ -2,7 +2,7 @@
 //! structured terminal events into the native shadow observer.
 
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs::File,
     io::{self, BufRead, BufReader, BufWriter, Read, Write},
     os::unix::process::ExitStatusExt,
@@ -152,7 +152,7 @@ pub fn run_if_requested() -> Option<Result<i32>> {
 
 /// The observer is a runner, not a second build frontend. Require
 /// complete prebuilt inventories before allowing any Nextest execution.
-fn prebuilt_command(metadata: &OsString, binaries: &OsString, rest: &[OsString]) -> Command {
+fn prebuilt_command(metadata: &OsStr, binaries: &OsStr, rest: &[OsString]) -> Command {
     let mut command = Command::new("cargo-nextest");
     command
         .args(["nextest", "run", "--cargo-metadata"])
