@@ -778,41 +778,25 @@ impl NativeCacheClient {
     async fn prepare_dependency_discovery(
         &self,
         ticket: Ticket,
-        initial: &ActionRequest,
         discovery: Option<&crate::build_runtime::wire::DependencyDiscovery>,
         deadline: Instant,
         check: &LeaseCheck<'_>,
-    ) -> Result<Option<PreparedDiscovery>> {
+    ) -> Result<()> {
         let Some(discovery) = discovery else {
-            return Ok(None);
+            return Ok(());
         };
         let discovery = discovery.clone();
-        let provisional = initial.action_fingerprint()?.key()?;
-        let prepared = tokio::task::spawn_blocking(move || {
-            let bytes = discovery.encode()?;
-            let receipt = discovery.manifest()?;
-            let fingerprint = crate::build_runtime::wire::DependencyDiscovery::fingerprint(
-                provisional,
-                receipt.id()?,
-            );
-            Ok::<_, anyhow::Error>(PreparedDiscovery {
-                fingerprint,
-                receipt,
-                bytes,
-            })
-        })
-        .await??;
+        let receipt = tokio::task::spawn_blocking(move || discovery.manifest()).await??;
         super::retry_publication(deadline, || async {
             check()?;
             self.control_with_timeout_async::<_, ()>(
                 "dependency_begin",
-                &(ticket, &prepared.receipt),
+                &(ticket, &receipt),
                 self.timeout,
             )
             .await
         })
-        .await?;
-        Ok(Some(prepared))
+        .await
     }
 
     #[expect(
@@ -859,15 +843,13 @@ impl NativeCacheClient {
                     .map_or(&prepared.request, |(resolved, _)| resolved)
                     .validate_result(&manifest)?;
                 let mut captured = captured;
-                let discovery = self
-                    .prepare_dependency_discovery(
-                        ticket,
-                        &prepared.request,
-                        link.as_ref().map(|(_, discovery)| discovery),
-                        deadline,
-                        check,
-                    )
-                    .await?;
+                self.prepare_dependency_discovery(
+                    ticket,
+                    link.as_ref().map(|(_, discovery)| discovery),
+                    deadline,
+                    check,
+                )
+                .await?;
                 let fingerprint = link
                     .as_ref()
                     .map_or(&prepared.request, |(request, _)| request)
@@ -882,12 +864,6 @@ impl NativeCacheClient {
                         check,
                     )
                     .await?;
-                let discovery_lease = if let Some(discovery) = discovery {
-                    let store = context.store.clone();
-                    Some(tokio::task::spawn_blocking(move || discovery.publish(&store)).await??)
-                } else {
-                    None
-                };
                 let publication_setup = publication_started.elapsed();
                 let result_bytes = manifest
                     .blobs()?
@@ -935,31 +911,10 @@ impl NativeCacheClient {
                     "native publication manifest mismatch"
                 );
                 drop(retained.lease);
-                drop(discovery_lease);
                 Ok(captured)
             }),
         )
         .await
-    }
-}
-
-/// An origin-approved completed receipt. Until the exact output is locally
-/// resident it owns only temporary metadata, not a durable CAS root.
-struct PreparedDiscovery {
-    fingerprint: crate::build_runtime::ActionFingerprint,
-    receipt: crate::build_runtime::ResultManifest,
-    bytes: Vec<u8>,
-}
-
-impl PreparedDiscovery {
-    fn publish(self, store: &NativeStore) -> Result<crate::build_runtime::ResultLease> {
-        let staged = store.stage(self.bytes.as_slice())?;
-        store.publish_pinned(
-            &self.fingerprint,
-            &self.receipt,
-            vec![staged],
-            crate::build_runtime::ActionMode::Refresh,
-        )
     }
 }
 

@@ -24,6 +24,7 @@ fn mesh() -> Arc<Mesh> {
         PeerId::from_digest([1; 32]),
         Role::Scheduler,
         Policy::default(),
+        [1; 16],
     ))
 }
 

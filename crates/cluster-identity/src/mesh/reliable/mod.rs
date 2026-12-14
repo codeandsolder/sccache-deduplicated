@@ -20,7 +20,7 @@ pub(super) const MAX_CONTROL_PAYLOAD: usize = super::link::MAX_CONTROL_BODY - 12
 
 type Nonce = [u8; 16];
 
-fn nonce() -> Result<Nonce> {
+pub(super) fn nonce() -> Result<Nonce> {
     let mut value = [0; 16];
     btls::rand::rand_bytes(&mut value)?;
     Ok(value)

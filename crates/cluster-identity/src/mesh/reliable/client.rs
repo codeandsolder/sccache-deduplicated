@@ -28,7 +28,23 @@ const MAX_HEDGES: usize = 8;
 const RETRY_MIN: Duration = Duration::from_millis(25);
 const RETRY_MAX: Duration = Duration::from_millis(250);
 type Principal = (PeerId, Role);
+type Receiver = (Principal, Nonce);
 type ConnectivityOwner = Arc<dyn Send + Sync>;
+
+#[derive(Debug)]
+struct ReceiverReplacedBeforeDispatch;
+
+impl std::fmt::Display for ReceiverReplacedBeforeDispatch {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("reliable RPC receiver changed before dispatch")
+    }
+}
+
+impl std::error::Error for ReceiverReplacedBeforeDispatch {}
+
+fn receiver_lost(error: &anyhow::Error) -> bool {
+    error.is::<ReliableSessionLost>() || error.is::<ReceiverReplacedBeforeDispatch>()
+}
 
 struct Disposition {
     accepted: bool,
@@ -199,7 +215,7 @@ impl SenderSession {
         self.changes.send_replace(());
     }
 
-    fn start_retirement(self: &Arc<Self>, mesh: &Arc<Mesh>, peer: Principal, receiver: Session) {
+    fn start_retirement(self: &Arc<Self>, mesh: &Arc<Mesh>, peer: Receiver, receiver: Session) {
         let mut task = self
             .retirement
             .lock()
@@ -255,7 +271,7 @@ impl Drop for SenderSession {
 async fn retire_completed(
     owner: Weak<Mesh>,
     session: Weak<SenderSession>,
-    peer: Principal,
+    peer: Receiver,
     receiver: Session,
     mut changes: watch::Receiver<()>,
 ) {
@@ -299,6 +315,12 @@ async fn retire_completed(
                     }
                     _ => tokio::time::sleep(RETRY_MAX).await,
                 },
+                Ok(Err(error)) if receiver_lost(&error) => {
+                    if let Some(current) = session.upgrade() {
+                        current.invalidate();
+                    }
+                    break;
+                }
                 _ => tokio::time::sleep(RETRY_MAX).await,
             }
         } else if changes.changed().await.is_err() {
@@ -345,11 +367,11 @@ impl Drop for Call {
 
 #[derive(Default)]
 pub(super) struct Client {
-    sessions: Mutex<HashMap<(Principal, Lane), Arc<SenderSession>>>,
+    sessions: Mutex<HashMap<(Receiver, Lane), Arc<SenderSession>>>,
 }
 
 impl Client {
-    fn session(&self, peer: Principal, lane: Lane) -> Result<SessionUse> {
+    fn session(&self, peer: Receiver, lane: Lane) -> Result<SessionUse> {
         // Retiring a sender can release application-owned connectivity.
         // Destroy those owners only after releasing the session-map lock.
         let mut retired = Vec::new();
@@ -386,7 +408,7 @@ impl Client {
         Ok(acquired)
     }
 
-    fn invalidate(&self, peer: Principal, lane: Lane, session: &Arc<SenderSession>) {
+    fn invalidate(&self, peer: Receiver, lane: Lane, session: &Arc<SenderSession>) {
         session.invalidate();
         let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
         if sessions
@@ -457,17 +479,40 @@ impl Mesh {
         body: Vec<u8>,
         connectivity: Option<ConnectivityOwner>,
     ) -> Result<Vec<u8>> {
+        // Select the live receiver before allocating a logical sequence.
+        // A new call after a process restart must not inherit the previous
+        // process's replay window; an already issued call must never migrate.
+        loop {
+            let scope = (peer, self.receiver_incarnation(peer).await?);
+            match self
+                .invoke_fresh(scope, lane, method, &body, connectivity.clone())
+                .await
+            {
+                Err(error) if error.is::<ReceiverReplacedBeforeDispatch>() => {}
+                result => return result,
+            }
+        }
+    }
+
+    async fn invoke_fresh(
+        self: &Arc<Self>,
+        receiver_scope: Receiver,
+        lane: Lane,
+        method: u16,
+        body: &[u8],
+        connectivity: Option<ConnectivityOwner>,
+    ) -> Result<Vec<u8>> {
         let transport_method = match lane {
             Lane::Control => INVOKE_CONTROL,
             Lane::Ordinary => INVOKE,
         };
-        let usage = self.reliable.client.session(peer, lane)?;
+        let usage = self.reliable.client.session(receiver_scope, lane)?;
         let session = &usage.0;
         let receiver = *session
             .receiver
             .get_or_try_init(|| async {
                 let reply = self
-                    .exchange(peer, OPEN, &encode(&(session.client, lane))?)
+                    .exchange(receiver_scope, OPEN, &encode(&(session.client, lane))?)
                     .await?;
                 let receiver: Session = decode(&reply)?;
                 ensure!(
@@ -476,21 +521,53 @@ impl Mesh {
                 );
                 Ok::<_, anyhow::Error>(receiver)
             })
-            .await?;
-        session.start_retirement(self, peer, receiver);
-        let mut call = session.reserve(receiver, connectivity).await?;
-        let request = Invoke {
+            .await
+            .map_err(|error| {
+                if receiver_lost(&error) {
+                    self.reliable
+                        .client
+                        .invalidate(receiver_scope, lane, session);
+                    ReceiverReplacedBeforeDispatch.into()
+                } else {
+                    error
+                }
+            })?;
+        session.start_retirement(self, receiver_scope, receiver);
+        let mut call = session
+            .reserve(receiver, connectivity)
+            .await
+            .map_err(|error| {
+                if receiver_lost(&error) {
+                    ReceiverReplacedBeforeDispatch.into()
+                } else {
+                    error
+                }
+            })?;
+        let request = encode(&Invoke {
             sequence: call.sequence(),
             method,
-            body,
-        };
+            body: body.to_vec(),
+        })?;
         let mut backoff = RETRY_MIN;
+        let mut issued = false;
         loop {
-            let reply: ExchangeReply = decode(
-                &self
-                    .exchange(peer, transport_method, &encode(&request)?)
-                    .await?,
-            )?;
+            let response = self
+                .exchange(receiver_scope, transport_method, &request)
+                .await;
+            let response = match response {
+                Err(error) if receiver_lost(&error) => {
+                    self.reliable
+                        .client
+                        .invalidate(receiver_scope, lane, session);
+                    if !issued && error.is::<ReceiverReplacedBeforeDispatch>() {
+                        return Err(error);
+                    }
+                    return Err(ReliableSessionLost.into());
+                }
+                result => result?,
+            };
+            issued = true;
+            let reply: ExchangeReply = decode(&response)?;
             match reply {
                 ExchangeReply::Capacity => {
                     tokio::time::sleep(backoff).await;
@@ -501,7 +578,9 @@ impl Mesh {
                     return Ok(bytes);
                 }
                 ExchangeReply::SessionLost => {
-                    self.reliable.client.invalidate(peer, lane, session);
+                    self.reliable
+                        .client
+                        .invalidate(receiver_scope, lane, session);
                     return Err(ReliableSessionLost.into());
                 }
                 ExchangeReply::ApplicationBusy => {
@@ -521,7 +600,49 @@ impl Mesh {
         }
     }
 
-    async fn exchange(&self, peer: Principal, method: u16, body: &[u8]) -> Result<Vec<u8>> {
+    async fn receiver_incarnation(&self, peer: Principal) -> Result<Nonce> {
+        let mut revision = self.subscribe();
+        loop {
+            ensure!(
+                self.authorized(peer.0, peer.1),
+                "reliable RPC peer authorization revoked"
+            );
+            if let Some(link) = self.best_link(peer.0, peer.1) {
+                return Ok(link.incarnation);
+            }
+            revision.changed().await?;
+        }
+    }
+
+    fn receiver_links(
+        &self,
+        (peer, incarnation): Receiver,
+        no_pending: bool,
+        dispatched: bool,
+    ) -> Result<Vec<Arc<super::super::Link>>> {
+        let mut links = self.links_to(peer.0, peer.1);
+        let replaced = links.iter().any(|link| link.incarnation != incarnation);
+        links.retain(|link| link.incarnation == incarnation);
+        // Do not discard an already pending reply from the original
+        // receiver, but never transmit its operation to a replacement.
+        if replaced && links.is_empty() && no_pending {
+            return Err(if dispatched {
+                ReliableSessionLost.into()
+            } else {
+                ReceiverReplacedBeforeDispatch.into()
+            });
+        }
+        // Heartbeats update RTT concurrently. Capture each ranking key
+        // once; reevaluating it during a comparison violates total order.
+        links.sort_by_cached_key(|link| {
+            let info = link.info();
+            (info.round_trip.unwrap_or(Duration::MAX), info.connection)
+        });
+        Ok(links)
+    }
+
+    async fn exchange(&self, receiver: Receiver, method: u16, body: &[u8]) -> Result<Vec<u8>> {
+        let (peer, _) = receiver;
         let mut revision = self.subscribe();
         let mut pending = FuturesUnordered::new();
         let mut active: VecDeque<(Nonce, AbortHandle)> = VecDeque::new();
@@ -529,18 +650,13 @@ impl Mesh {
         let mut hedge = Instant::now();
         let mut backoff = RETRY_MIN;
         let mut lost = None;
+        let mut dispatched = false;
         loop {
             ensure!(
                 self.authorized(peer.0, peer.1),
                 "reliable RPC peer authorization revoked"
             );
-            let mut links = self.links_to(peer.0, peer.1);
-            // Heartbeats update RTT concurrently. Capture each ranking key
-            // once; reevaluating it during a comparison violates total order.
-            links.sort_by_cached_key(|link| {
-                let info = link.info();
-                (info.round_trip.unwrap_or(Duration::MAX), info.connection)
-            });
+            let links = self.receiver_links(receiver, pending.is_empty(), dispatched)?;
             attempted.retain(|connection| {
                 links
                     .iter()
@@ -571,6 +687,9 @@ impl Mesh {
                 let payload = body.to_vec();
                 let (abort, registration) = AbortHandle::new_pair();
                 active.push_back((info.connection, abort));
+                // Conservatively treat a queued physical attempt as issued:
+                // the receiver may have accepted it even if the reply is lost.
+                dispatched = true;
                 pending.push(Box::pin(async move {
                     let result = Abortable::new(
                         async move {

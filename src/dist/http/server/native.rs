@@ -2241,7 +2241,7 @@ fn dispatch(
         }
         "dependency_begin" if matches!(publisher, Publisher::Worker { .. }) => {
             let (ticket, manifest) = metadata(request, limit)?;
-            sessions.dependency_begin(ticket, publisher, manifest)?;
+            sessions.dependency_begin(ticket, publisher, &manifest)?;
             encode(&(), limit)
         }
         "status" if publisher == Publisher::Client => {
