@@ -575,16 +575,18 @@ fn compressed_reader_body(
     permit: Arc<OwnedSemaphorePermit>,
 ) -> Body {
     Body::from_stream(stream::try_unfold(
-        (encoder, meter, permit, Some(header)),
-        |(encoder, mut meter, permit, header)| async move {
-            if let Some(header) = header {
+        (
+            encoder,
+            meter,
+            permit,
+            Some(Bytes::copy_from_slice(&header)),
+        ),
+        |(encoder, mut meter, permit, pending)| async move {
+            if let Some(chunk) = pending {
                 if let Some(meter) = &mut meter {
-                    meter.observe(header.len() as u64);
+                    meter.observe(chunk.len() as u64);
                 }
-                return Ok(Some((
-                    Bytes::copy_from_slice(&header),
-                    (encoder, meter, permit, None),
-                )));
+                return Ok(Some((chunk, (encoder, meter, permit, None))));
             }
             let Some((frame, _, encoder)) = encoder.next_frame(Arc::clone(&permit)).await? else {
                 if let Some(meter) = &mut meter {
@@ -592,10 +594,11 @@ fn compressed_reader_body(
                 }
                 return Ok(None);
             };
+            let [header, payload] = frame.into_chunks();
             if let Some(meter) = &mut meter {
-                meter.observe(frame.len() as u64);
+                meter.observe(header.len() as u64);
             }
-            Ok::<_, anyhow::Error>(Some((Bytes::from(frame), (encoder, meter, permit, None))))
+            Ok::<_, anyhow::Error>(Some((header, (encoder, meter, permit, Some(payload)))))
         },
     ))
 }

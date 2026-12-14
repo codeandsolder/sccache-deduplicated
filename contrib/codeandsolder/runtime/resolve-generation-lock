@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Resolve the complete package closure once, on an intentional generation update.
+# Ordinary builds use the checked-in lock and cannot silently select a new closure.
+set -euo pipefail
+[[ $# == 0 ]] || { echo 'Usage: resolve-generation-lock' >&2; exit 64; }
+here=$(dirname -- "$(realpath -- "$0")")
+lock="$here/stable-packages.amd64.lock"
+temporary=$(mktemp -- "$here/.stable-packages.XXXXXXXX")
+tag="local/sccache-runtime-lock:$(basename -- "$temporary" | tr '[:upper:]' '[:lower:]')"
+cleanup() {
+    rm -f -- "$temporary"
+    docker image rm "$tag" >/dev/null 2>&1 || :
+}
+trap cleanup EXIT
+docker build --platform linux/amd64 --pull=false --provenance=false --sbom=false \
+    --target resolved -t "$tag" -f "$here/Dockerfile.base" "$here" >&2
+docker run --rm --pull never --network none --read-only --entrypoint /bin/cat \
+    "$tag" /usr/share/sccache-runtime/packages.txt > "$temporary"
+[[ -s $temporary ]]
+LC_ALL=C sort -cu "$temporary"
+chmod 0644 "$temporary"
+mv -T -- "$temporary" "$lock"

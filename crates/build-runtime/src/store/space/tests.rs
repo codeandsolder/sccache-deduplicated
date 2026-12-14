@@ -86,6 +86,81 @@ fn eviction_roots(store: &NativeStore, count: usize) -> Result<Vec<UsageRoot>> {
 }
 
 #[test]
+fn reclamation_keeps_expensive_results_across_restart_and_new_hits() -> Result<()> {
+    let dir = crate::store::immediate_allocation_tempdir()?;
+    let store = NativeStore::open(dir.path())?;
+    let expensive = publish(&store, "expensive result")?;
+    let cheap = publish(&store, "cheap result")?;
+    let expensive_lease = store
+        .lookup(expensive)?
+        .context("missing expensive result")?;
+    expensive_lease.record_regeneration(Duration::from_secs(30))?;
+    drop(expensive_lease);
+    let cheap_lease = store.lookup(cheap)?.context("missing cheap result")?;
+    cheap_lease.record_regeneration(Duration::from_millis(10))?;
+    drop(cheap_lease);
+    for _ in 0..8 {
+        drop(store.lookup(cheap)?.context("missing cheap result")?);
+    }
+    assert_eq!(
+        eviction_roots(&store, 1)?,
+        vec![result_usage(&store, cheap)?]
+    );
+    store.checkpoint_usage()?;
+    drop(store);
+    let store = NativeStore::open(dir.path())?;
+    assert_eq!(
+        eviction_roots(&store, 1)?,
+        vec![result_usage(&store, cheap)?]
+    );
+    let pin = store.lookup(cheap)?.context("missing cheap result")?;
+    assert_eq!(
+        eviction_roots(&store, 1)?,
+        vec![result_usage(&store, expensive)?]
+    );
+    drop(pin);
+    let plan = store.plan_evictions_for(4, 1)?;
+    assert_eq!(
+        plan.targets
+            .iter()
+            .map(|target| target.root())
+            .collect::<Vec<_>>(),
+        vec![result_usage(&store, cheap)?]
+    );
+    assert!(matches!(store.evict(cheap)?, Eviction::Removed { .. }));
+    assert!(store.lookup(expensive)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn reclamation_prefers_recent_demand_to_stale_popularity() -> Result<()> {
+    let dir = crate::store::immediate_allocation_tempdir()?;
+    let store = NativeStore::open(dir.path())?;
+    let old = publish(&store, "old popular result")?;
+    let recent = publish(&store, "recent result")?;
+    let root = result_usage(&store, old)?;
+    let timestamp = now_ms().saturating_sub(7 * 24 * 60 * 60 * 1000);
+    {
+        let mut pins = store.inner.lock_pins()?;
+        pins.forget_usage(root);
+        for _ in 0..256 {
+            pins.touch_at(root, timestamp);
+        }
+    }
+    assert_eq!(eviction_roots(&store, 1)?, vec![root]);
+    // The existing candidate index must notice real hits, not continue
+    // ranking the old snapshot.
+    for _ in 0..16 {
+        drop(store.lookup(old)?.context("missing old result")?);
+    }
+    assert_eq!(
+        eviction_roots(&store, 1)?,
+        vec![result_usage(&store, recent)?]
+    );
+    Ok(())
+}
+
+#[test]
 fn offline_preview_matches_the_unpinned_production_plan_without_writes() -> Result<()> {
     let directory = crate::store::immediate_allocation_tempdir()?;
     let store = NativeStore::open(directory.path())?;
@@ -2042,6 +2117,80 @@ fn physical_forecast_precedes_empty_and_incompressible_writes() -> Result<()> {
         assert_eq!(store.space_status()?.staged_bytes, Some(0));
         assert_eq!(store.space_status()?.reserved_bytes, Some(0));
     }
+    Ok(())
+}
+
+#[test]
+fn unknown_stream_amortizes_reservation_growth_and_releases_headroom() -> Result<()> {
+    struct SmallReads<'a> {
+        store: &'a NativeStore,
+        remaining: &'a [u8],
+        observed: &'a mut Vec<u64>,
+    }
+
+    impl std::io::Read for SmallReads<'_> {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            let forecast = self
+                .store
+                .space_status()
+                .map_err(std::io::Error::other)?
+                .forecast_bytes
+                .ok_or_else(|| std::io::Error::other("missing managed forecast"))?;
+            if self.observed.last() != Some(&forecast) {
+                self.observed.push(forecast);
+            }
+            let count = out.len().min(self.remaining.len()).min(4096);
+            out[..count].copy_from_slice(&self.remaining[..count]);
+            self.remaining = &self.remaining[count..];
+            Ok(count)
+        }
+    }
+
+    let dir = crate::store::immediate_allocation_tempdir()?;
+    let store = NativeStore::open_managed(1, dir.path(), dir.path(), policy())?;
+    let mut bytes = vec![0_u8; 1 << 20];
+    blake3::Hasher::new().finalize_xof().fill(&mut bytes);
+    let mut observed = Vec::new();
+    let stage = store.stage(SmallReads {
+        store: &store,
+        remaining: &bytes,
+        observed: &mut observed,
+    })?;
+    assert_eq!(
+        stage.reference(),
+        BlobRef {
+            id: ContentId::of(&bytes),
+            size: bytes.len() as u64
+        }
+    );
+    // 256 source reads do not trigger 256 reservations on an idle store.
+    assert!(observed.len() < 32, "reservation growth: {observed:?}");
+    assert_eq!(store.space_status()?.forecast_bytes, Some(0));
+    drop(stage);
+    let status = store.space_status()?;
+    assert_eq!(status.forecast_bytes, Some(0));
+    assert_eq!(status.staged_bytes, Some(0));
+    assert_eq!(status.reserved_bytes, Some(0));
+    Ok(())
+}
+
+#[test]
+fn optional_stream_headroom_does_not_cross_the_target_watermark() -> Result<()> {
+    let dir = crate::store::immediate_allocation_tempdir()?;
+    let store = NativeStore::open_managed(
+        1,
+        dir.path(),
+        dir.path(),
+        SpacePolicy {
+            target_available_bytes: u64::MAX,
+            ..policy()
+        },
+    )?;
+    let mut budget = StageBudget::new(&store);
+    budget.grow_with_slack(4096, u64::MAX)?;
+    assert_eq!(store.space_status()?.forecast_bytes, Some(4096));
+    drop(budget);
+    assert_eq!(store.space_status()?.forecast_bytes, Some(0));
     Ok(())
 }
 

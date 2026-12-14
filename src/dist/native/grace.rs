@@ -188,6 +188,7 @@ impl ArtifactGrace {
             Ok::<_, anyhow::Error>((manifest, existing))
         })
         .await??;
+        let timing = captured.timings();
         let staged = captured.seal_staged(existing.missing()).await?;
         let (existing, staged) = store
             .admit_verified_group_until(existing, staged, publication_deadline, check)
@@ -198,6 +199,11 @@ impl ArtifactGrace {
                 .publish_pinned_async(fingerprint, manifest, staged, ActionMode::Refresh, existing)
                 .await?,
         );
+        if let Err(error) =
+            lease.record_regeneration(timing.preparation + timing.process + timing.capture)
+        {
+            log::warn!("could not observe result regeneration cost: {error:#}");
+        }
         let deadline = if lease.manifest().blobs()?.is_empty() {
             None
         } else {

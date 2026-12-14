@@ -22,6 +22,8 @@ mod c_tokens;
 mod c_toolchain;
 mod canonical_native;
 pub mod canonical_paths;
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+mod static_probe;
 #[macro_use]
 mod cicc;
 mod clang;

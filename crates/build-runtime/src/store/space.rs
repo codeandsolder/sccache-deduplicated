@@ -93,7 +93,7 @@ impl UsageRoot {
 }
 
 /// Identity of a root removed by committed space reclamation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EvictionTarget {
     Result(ResultId),
     Tree(TreeId),
@@ -108,7 +108,6 @@ pub struct EvictionObservation {
 }
 
 impl EvictionTarget {
-    #[cfg(test)]
     const fn root(self) -> UsageRoot {
         match self {
             Self::Result(id) => UsageRoot::Result(id),
@@ -143,6 +142,12 @@ pub(super) fn result_has_pinned_alias(
 pub(super) struct UsageRecord {
     hits: u64,
     pub(super) last_used_ms: u64,
+    // These observations are checkpointed in the advisory retention table,
+    // preserving the existing root/demand record encoding.
+    #[serde(skip)]
+    pub(super) recent_hits_q16: u64,
+    #[serde(skip)]
+    pub(super) regeneration_ms: u64,
     // Root counters retain their existing two-field representation. Blob
     // demand stores the activation generation explicitly in its own table.
     #[serde(skip)]
@@ -306,12 +311,23 @@ pub struct SpaceStatus {
 
 impl NativeStore {
     pub(super) fn staging_limit(&self, policy: SpacePolicy) -> Result<u64> {
+        Ok(self.staging_space(policy)?.0)
+    }
+
+    fn staging_space(&self, policy: SpacePolicy) -> Result<(u64, u64)> {
         let stat = rustix::fs::statvfs(&self.inner.root)?;
         let capacity = stat
             .f_blocks
             .checked_mul(stat.f_frsize)
             .context("filesystem capacity overflow")?;
-        Ok(capacity.saturating_sub(policy.min_available_bytes))
+        let available = stat
+            .f_bavail
+            .checked_mul(stat.f_frsize)
+            .context("available filesystem size overflow")?;
+        Ok((
+            capacity.saturating_sub(policy.min_available_bytes),
+            available,
+        ))
     }
 
     /// Open a store with a managed resident budget and filesystem admission.
@@ -659,9 +675,10 @@ impl NativeStore {
             (free, resident, charges) = observe()?;
             progress |= free > previous_free;
         }
-        if targets.needs_reclaim(self, free, resident, charges)? {
+        let deficit = targets.reclaim_deficit(self, free, resident, charges)?;
+        if deficit != 0 {
             let plan = timed(&mut timing.planning, || {
-                self.plan_evictions(policy.max_evictions_per_pass)
+                self.plan_evictions_for(policy.max_evictions_per_pass, deficit)
             })?;
             reclamation = Some(plan.report);
             let previous_free = free;
@@ -775,48 +792,133 @@ impl ReclaimTargets {
         resident: u64,
         charges: SpaceCharges,
     ) -> Result<bool> {
-        Ok(
-            (charges.forecast <= self.staging_limit.saturating_sub(self.incoming.forecast)
-                && free.saturating_sub(charges.forecast) < self.available)
-                || (charges.admitted
-                    <= self
-                        .policy
-                        .resident_limit()
-                        .saturating_sub(self.incoming.resident)
-                    && store.confirmed_resident(resident)?.saturating_add(
-                        if store.inner.allocation_policy.deferred() {
-                            0
-                        } else {
-                            charges.admitted
-                        },
-                    ) > self.resident),
-        )
+        Ok(self.reclaim_deficit(store, free, resident, charges)? != 0)
+    }
+
+    fn reclaim_deficit(
+        &self,
+        store: &NativeStore,
+        free: u64,
+        resident: u64,
+        charges: SpaceCharges,
+    ) -> Result<u64> {
+        let physical =
+            if charges.forecast <= self.staging_limit.saturating_sub(self.incoming.forecast) {
+                self.available
+                    .saturating_sub(free.saturating_sub(charges.forecast))
+            } else {
+                0
+            };
+        let resident = if charges.admitted
+            <= self
+                .policy
+                .resident_limit()
+                .saturating_sub(self.incoming.resident)
+        {
+            store
+                .confirmed_resident(resident)?
+                .saturating_add(if store.inner.allocation_policy.deferred() {
+                    0
+                } else {
+                    charges.admitted
+                })
+                .saturating_sub(self.resident)
+        } else {
+            0
+        };
+        Ok(physical.max(resident))
     }
 }
 
 mod eviction;
-pub(super) use eviction::preview_reclamation;
+pub(super) use eviction::{
+    ReclamationChanges, ReclamationIndex, ReclamationJournal, preview_reclamation,
+};
 pub use eviction::{ReclamationDemand, ReclamationPlan};
 mod retention;
 pub(super) use retention::RetentionSweep;
 
-/// Higher scores mean more expected reuse benefit. Logarithmic hit and
-/// transport-size weights prevent an old, very popular artifact from becoming
-/// immortal; idle age eventually dominates. Zero-byte roots cannot release
-/// blob space and are evicted only after all useful candidates.
-fn reuse_utility(usage: Option<&UsageRecord>, bytes: u64, now: u64) -> u64 {
-    if bytes == 0 {
-        return u64::MAX;
+// A six-hour half life makes a burst of recent requests matter without
+// preserving yesterday's popularity forever. Linear interpolation between
+// powers of two bounds the approximation error to about six percent.
+const REUSE_HALF_LIFE_MS: u64 = 6 * 60 * 60 * 1000;
+const HIT_UNIT: u64 = 1 << 16;
+// Demand batches normally contain many observations within this window.
+// Quantizing only policy heat (not the observed last-access time) avoids
+// repeated fixed-point truncation and permits an exact count per bucket.
+pub(in crate::store) const HEAT_BUCKET_MS: u64 = 60_000;
+
+fn decay_heat(heat: u64, elapsed: u64) -> u64 {
+    let shifts = elapsed / REUSE_HALF_LIFE_MS;
+    if shifts >= 64 {
+        return 0;
     }
-    let usage = usage.copied().unwrap_or_default();
-    let frequency = u64::from(usage.hits.max(1).ilog2()) + 1;
-    let size_mib = bytes.div_ceil(1 << 20);
-    let transfer_cost = u64::from(size_mib.ilog2()) + 1;
-    let idle_hours = now.saturating_sub(usage.last_used_ms) / 3_600_000;
-    frequency
-        .saturating_mul(transfer_cost)
-        .saturating_mul(1 << 16)
-        / idle_hours.saturating_add(1)
+    let remainder = elapsed % REUSE_HALF_LIFE_MS;
+    let value = u128::from(heat >> shifts) * u128::from(2 * REUSE_HALF_LIFE_MS - remainder)
+        / u128::from(2 * REUSE_HALF_LIFE_MS);
+    u64::try_from(value).unwrap_or(u64::MAX)
+}
+
+impl UsageRecord {
+    pub(super) fn prior_heat(self) -> u64 {
+        if self.hits == 0 {
+            0
+        } else {
+            (u64::from(self.hits.ilog2()) + 1) * HIT_UNIT
+        }
+    }
+
+    fn observe(&mut self, count: u64, observed: u64) {
+        let newest = self.last_used_ms.max(observed);
+        let bucket = newest / HEAT_BUCKET_MS;
+        self.recent_hits_q16 = decay_heat(
+            self.recent_hits_q16,
+            (bucket - self.last_used_ms / HEAT_BUCKET_MS) * HEAT_BUCKET_MS,
+        )
+        .saturating_add(decay_heat(
+            count.saturating_mul(HIT_UNIT),
+            (bucket - observed / HEAT_BUCKET_MS) * HEAT_BUCKET_MS,
+        ));
+        self.hits = self.hits.saturating_add(count);
+        self.last_used_ms = newest;
+    }
+}
+
+/// Estimate saved work in fixed-point milliseconds, relative to a stable
+/// anchor. A result uses measured execution cost; a source/tree uses a
+/// transfer prior (5ms setup plus 100MiB/s). Actual allocated bytes are the
+/// denominator in the planner, independent of logical/transfer size.
+fn retention_value(usage: Option<UsageRecord>, logical: u64, anchor: u64) -> u128 {
+    let Some(usage) = usage else { return 0 };
+    let cost = if usage.regeneration_ms != 0 {
+        usage.regeneration_ms
+    } else {
+        5_u64.saturating_add(logical.div_ceil(100 * 1024))
+    };
+    let value = u128::from(usage.recent_hits_q16) * u128::from(cost);
+    let offset =
+        i128::from(usage.last_used_ms / HEAT_BUCKET_MS * HEAT_BUCKET_MS) - i128::from(anchor);
+    let half = i128::from(REUSE_HALF_LIFE_MS);
+    let exponent = offset.div_euclid(half);
+    if exponent < -120 {
+        return 0;
+    }
+    // Reserve enough headroom to sum even very large ownership graphs.
+    let base = value.saturating_mul(1 << 16).min(1 << 90);
+    let fraction = offset.rem_euclid(half).unsigned_abs();
+    let scale = u128::from(REUSE_HALF_LIFE_MS);
+    let weighted = base * (scale + fraction) / scale;
+    if exponent >= 0 {
+        weighted
+            .saturating_mul(1_u128 << exponent.min(32).unsigned_abs())
+            .min(1 << 90)
+    } else {
+        weighted >> exponent.unsigned_abs()
+    }
+}
+
+fn reuse_utility(usage: Option<&UsageRecord>, bytes: u64, now: u64) -> u64 {
+    u64::try_from(retention_value(usage.copied(), bytes, now) >> 16).unwrap_or(u64::MAX)
 }
 
 impl super::Pins {
@@ -847,6 +949,7 @@ impl super::Pins {
     pub(super) fn forget_usage(&mut self, root: UsageRoot) {
         self.usage.remove(&root);
         self.dirty_usage.remove(&root);
+        self.reclamation_usage_changed(root);
     }
 
     pub(super) fn touch(&mut self, root: UsageRoot) {
@@ -855,9 +958,33 @@ impl super::Pins {
 
     fn touch_at(&mut self, root: UsageRoot, observed: u64) {
         let record = self.usage.entry(root).or_default();
-        record.hits = record.hits.saturating_add(1);
-        record.last_used_ms = observed;
+        record.observe(1, observed);
         self.dirty_usage.insert(root);
+        self.reclamation_usage_changed(root);
+    }
+
+    pub(super) fn record_regeneration(&mut self, root: UsageRoot, elapsed: Duration) {
+        let sample = u64::try_from(elapsed.as_millis())
+            .unwrap_or(u64::MAX)
+            .clamp(1, 7 * 24 * 60 * 60 * 1000);
+        let record = self.usage.entry(root).or_default();
+        // EWMA avoids treating one contended build as a permanent expense.
+        record.regeneration_ms = if record.regeneration_ms == 0 {
+            sample
+        } else {
+            (3 * record.regeneration_ms + sample).div_ceil(4)
+        };
+        self.dirty_usage.insert(root);
+        self.reclamation_usage_changed(root);
+    }
+
+    fn reclamation_usage_changed(&mut self, root: UsageRoot) {
+        if let Some(changes) = &mut self.reclamation_usage {
+            changes.insert(root);
+            if changes.len() > 262_144 {
+                self.reclamation_usage = None;
+            }
+        }
     }
 
     fn touch_indexed(&mut self, root: UsageRoot, generation: u64) {
@@ -886,10 +1013,7 @@ impl super::Pins {
             .usage
             .entry(UsageRoot::Blob(id, DemandKind::Input))
             .or_default();
-        record.hits = record
-            .hits
-            .saturating_add(u64::from(count.saturating_sub(1)));
-        record.last_used_ms = last;
+        record.observe(u64::from(count.saturating_sub(1)), last);
     }
 
     pub(super) fn touch_successful_input(&mut self, id: ContentId, observed: u64, generation: u64) {
@@ -944,8 +1068,16 @@ impl<R: Read> Read for ReservingReader<'_, R> {
             .checked_add(count as u64)
             .ok_or_else(|| io::Error::other("native stage size overflow"))?;
         if !self.bounded {
+            let forecast = self
+                .budget
+                .store
+                .staging_forecast(next, self.budget.store.physical_encoding())
+                .map_err(io::Error::other)?;
+            // Small streams reserve little; larger streams amortize the
+            // capacity query and global lock over progressively larger reads.
+            let slack = forecast.clamp(128 << 10, 4 << 20);
             self.budget
-                .grow_for_blob(next, self.budget.store.physical_encoding())
+                .grow_with_slack(forecast, slack)
                 .map_err(io::Error::other)?;
         }
         self.seen = next;
@@ -1163,21 +1295,17 @@ impl StageBudget {
     }
 
     pub(super) fn grow_to(&mut self, size: u64) -> Result<()> {
-        let Some(policy) = self.store.inner.space_policy else {
-            self.reserved = self.reserved.max(size);
-            return Ok(());
-        };
+        self.grow_with_slack(size, 0)
+    }
+
+    fn grow_with_slack(&mut self, size: u64, slack: u64) -> Result<()> {
         if self.reserved >= size {
             return Ok(());
         }
-        let limit = self.store.staging_limit(policy)?;
-        ensure!(
-            size <= limit,
-            StageSpaceTooLarge {
-                requested: size,
-                limit
-            }
-        );
+        let Some(policy) = self.store.inner.space_policy else {
+            self.reserved = size;
+            return Ok(());
+        };
         let extra = size - self.reserved;
         let mut state = self
             .store
@@ -1186,12 +1314,19 @@ impl StageBudget {
             .lock()
             .map_err(|_| anyhow!("native space lock poisoned"))?;
         self.store.inner.space_released.apply(&mut state.charges)?;
+        let (limit, available) = self.store.staging_space(policy)?;
+        ensure!(
+            size <= limit,
+            StageSpaceTooLarge {
+                requested: size,
+                limit
+            }
+        );
         let need = state
             .charges
             .forecast
             .checked_add(extra)
             .context("native write forecast overflow")?;
-        let available = self.store.available_bytes()?;
         if available.saturating_sub(need) < policy.min_available_bytes {
             state.waiting.forecast = state.waiting.forecast.max(extra);
             let error = StageSpaceExhausted {
@@ -1206,8 +1341,16 @@ impl StageBudget {
             self.store.inner.space_wakeup.notify_one();
             return Err(error.into());
         }
-        state.charges.forecast = need;
-        self.reserved = size;
+        // Speculative headroom must never reject a write that fits, nor
+        // cross the target watermark by itself. Reserve it only from
+        // presently unclaimed capacity and release it at sealing/drop.
+        let slack = slack.min(limit - size).min(
+            available
+                .saturating_sub(need)
+                .saturating_sub(policy.target_available_bytes),
+        );
+        state.charges.forecast = need + slack;
+        self.reserved = size + slack;
         drop(state);
         if available.saturating_sub(need) < policy.target_available_bytes {
             self.store.inner.space_wakeup.notify_one();

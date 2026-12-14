@@ -239,6 +239,9 @@ impl Iterator for BlobMasks<'_> {
 struct Batch<'a> {
     events: &'a [Event],
     foreground: u64,
+    // Events in the same contiguous heat bucket can be counted together,
+    // even when a particular input is present in only some of them.
+    heat_buckets: [u64; BATCH],
 }
 
 impl<'a> Batch<'a> {
@@ -249,7 +252,28 @@ impl<'a> Batch<'a> {
             .fold(0_u64, |mask, (index, event)| {
                 mask | (u64::from(!event.successful) << index)
             });
-        Self { events, foreground }
+        let mut heat_buckets = [0; BATCH];
+        let mut start = 0;
+        while start < events.len() {
+            let bucket = events[start].observed / space::HEAT_BUCKET_MS;
+            // Wall-clock timestamps can regress. Group only adjacent
+            // observations with the same bucket, preserving queue order.
+            let mut end = start + 1;
+            while end < events.len()
+                && events[end].observed / space::HEAT_BUCKET_MS == bucket
+                && events[end].observed >= events[end - 1].observed
+            {
+                end += 1;
+            }
+            let mask = (u64::MAX >> (BATCH - (end - start))) << start;
+            heat_buckets[start..end].fill(mask);
+            start = end;
+        }
+        Self {
+            events,
+            foreground,
+            heat_buckets,
+        }
     }
 
     const fn first(&self, mask: u64) -> u64 {
@@ -264,14 +288,17 @@ impl<'a> Batch<'a> {
         if success_first {
             pins.touch_successful_input(id, self.first(successes), generation);
         }
-        if foreground != 0 {
+        let mut remaining = foreground;
+        while remaining != 0 {
+            let group = remaining & self.heat_buckets[remaining.trailing_zeros() as usize];
             pins.touch_input_count(
                 id,
-                self.first(foreground),
-                self.events[(u64::BITS - 1 - foreground.leading_zeros()) as usize].observed,
-                foreground.count_ones(),
+                self.first(group),
+                self.events[(u64::BITS - 1 - group.leading_zeros()) as usize].observed,
+                group.count_ones(),
                 generation,
             );
+            remaining &= !group;
         }
         if successes != 0 && !success_first {
             pins.touch_successful_input(id, self.first(successes), generation);
@@ -333,17 +360,17 @@ mod tests {
             },
             Event {
                 trees: vec![Arc::clone(&c)],
-                observed: 3,
+                observed: space::HEAT_BUCKET_MS + 3,
                 successful: false,
             },
             Event {
                 trees: vec![Arc::clone(&a), Arc::clone(&b)],
-                observed: 4,
+                observed: space::HEAT_BUCKET_MS + 4,
                 successful: false,
             },
             Event {
                 trees: vec![Arc::clone(&b)],
-                observed: 5,
+                observed: space::HEAT_BUCKET_MS + 5,
                 successful: true,
             },
         ];

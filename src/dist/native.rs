@@ -38,6 +38,8 @@ mod package;
 #[cfg(all(target_os = "linux", feature = "native-store"))]
 mod peer_delivery;
 #[cfg(all(target_os = "linux", feature = "native-store"))]
+mod result_target;
+#[cfg(all(target_os = "linux", feature = "native-store"))]
 pub use peer_delivery::RetainedFile;
 #[cfg(all(target_os = "linux", feature = "native-store", feature = "dist-server"))]
 mod replica;
@@ -1767,7 +1769,7 @@ impl NativeCacheClient {
         ticket: Ticket,
         blob: BlobRef,
     ) -> Result<sccache_build::process_spawn::ProtectedFile> {
-        let file = crate::http_client::io_runtime()?.block_on(self.download_owner_file(
+        let file = crate::http_client::io_runtime()?.block_on(self.download_owner_target(
             peer_delivery::OwnerRead::Result,
             ticket,
             blob,
@@ -1775,7 +1777,7 @@ impl NativeCacheClient {
             Instant::now() + self.timeout,
             None,
         ))?;
-        let mut file = std::sync::Arc::try_unwrap(file)
+        let mut file = std::sync::Arc::try_unwrap(file.into_file()?)
             .map_err(|_| anyhow::anyhow!("owner descriptor remained shared after delivery"))?;
         file.rewind()?;
         Ok(file)
@@ -1803,6 +1805,60 @@ fn reset_file(mut file: &File) -> Result<()> {
     file.set_len(0).context(BlobDestinationError)?;
     file.rewind().context(BlobDestinationError)?;
     Ok(())
+}
+
+#[cfg(all(target_os = "linux", feature = "dist-client"))]
+/// A local candidate is not yet a trusted result. Verify the actual
+/// private COW snapshot, never hash the mutable original and then clone it.
+pub(super) fn stage_local_candidate(
+    source: crate::build_runtime::OpenedBlob,
+    blob: BlobRef,
+    mut destination: &File,
+) -> Result<()> {
+    use crate::build_runtime::{BlobDestinationError, OpenedBlob, transfer_native_blob};
+    reset_file(destination)?;
+    match source {
+        OpenedBlob::File(mut source) => {
+            // A clone error may originate at either descriptor. Use the same
+            // source's checked copy to establish which side actually failed.
+            // A successful clone is verified from the private destination.
+            let cloned = match crate::build_runtime::try_reflink(&source, destination) {
+                Ok(cloned) => cloned,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::StorageFull
+                            | io::ErrorKind::ReadOnlyFilesystem
+                            | io::ErrorKind::QuotaExceeded
+                            | io::ErrorKind::FileTooLarge
+                    ) =>
+                {
+                    return Err(anyhow::Error::from(error).context(BlobDestinationError));
+                }
+                Err(error) => {
+                    debug!("native result clone failed; verifying source by copy: {error}");
+                    false
+                }
+            };
+            if cloned {
+                destination.rewind().context(BlobDestinationError)?;
+                ensure!(
+                    crate::build_runtime::hash_descriptor(destination)
+                        .context(BlobDestinationError)?
+                        == blob,
+                    "cloned native result digest or length mismatch"
+                );
+                return Ok(());
+            }
+            // An unsupported clone may have partially modified the file.
+            reset_file(destination)?;
+            source.rewind()?;
+            transfer_native_blob(source, io::sink(), destination, blob, BlobEncoding::Raw)
+        }
+        OpenedBlob::Reader(source) => {
+            transfer_native_blob(source, io::sink(), destination, blob, BlobEncoding::Raw)
+        }
+    }
 }
 
 pub(super) fn interrupted_http(error: &wreq::Error) -> bool {

@@ -4,6 +4,7 @@
 //! queued before its control-plane request and correlated by a monotonic
 //! token. Receive is nonblocking, so a failed executor cannot strand an
 //! actor waiting for an ancillary descriptor message.
+use super::super::result_target::ResultTarget;
 use std::{
     collections::BTreeSet,
     fs::File,
@@ -43,12 +44,19 @@ impl NativeDescriptors {
     }
 
     /// Enqueue the exact descriptors before sending the corresponding request.
-    pub fn send(&self, files: &[(BlobRef, ProtectedFile)]) -> Result<u64> {
+    pub(super) fn send(&self, files: &[(BlobRef, ResultTarget)]) -> Result<u64> {
         ensure!(
             !files.is_empty() && files.len() <= super::super::client::RESULT_BATCH_WIDTH,
             "invalid result descriptor count"
         );
-        let descriptors = files.iter().map(|(_, file)| &**file).collect::<Vec<_>>();
+        let descriptors = files
+            .iter()
+            .map(|(_, target)| {
+                Ok(&**target
+                    .as_file()
+                    .context("memory result has no descriptor")?)
+            })
+            .collect::<Result<Vec<_>>>()?;
         self.send_files(&descriptors)
     }
 
@@ -115,11 +123,11 @@ impl NativeDescriptors {
 
     /// Accept only the next explicitly requested batch, and only distinct,
     /// empty regular files opened for read/write (not append) by the executor.
-    pub fn receive(
+    pub(super) fn receive(
         &self,
         token: u64,
         blobs: Vec<BlobRef>,
-    ) -> Result<Vec<(BlobRef, ProtectedFile)>> {
+    ) -> Result<Vec<(BlobRef, ResultTarget)>> {
         let files = ProtectedFile::batch(|| self.receive_files(token, blobs.len()))?;
         let mut inodes = BTreeSet::new();
         for file in &files {
@@ -141,7 +149,10 @@ impl NativeDescriptors {
                 "invalid private result staging descriptor"
             );
         }
-        Ok(blobs.into_iter().zip(files).collect())
+        Ok(blobs
+            .into_iter()
+            .zip(files.into_iter().map(ResultTarget::from_file))
+            .collect())
     }
 }
 
@@ -175,14 +186,19 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let a = tempfile::NamedTempFile::new_in(temp.path())?;
         let b = ProtectedFile::open(tempfile::tempfile)?;
-        let mut files = [
-            (blob(b"first"), ProtectedFile::open(|| a.reopen())?),
-            (blob(b"second"), b),
+        let files = [
+            (
+                blob(b"first"),
+                ResultTarget::from_file(ProtectedFile::open(|| a.reopen())?),
+            ),
+            (blob(b"second"), ResultTarget::from_file(b)),
         ];
         let token = sender.send(&files)?;
         let mut received = daemon.receive(token, files.iter().map(|(blob, _)| *blob).collect())?;
         for ((expected, file), (actual, received)) in files.iter().zip(&mut received) {
             assert_eq!(expected, actual);
+            let file = file.as_file().context("missing file")?;
+            let received = received.as_file().context("missing file")?;
             assert_eq!(file.metadata()?.dev(), received.metadata()?.dev());
             assert_eq!(file.metadata()?.ino(), received.metadata()?.ino());
             assert!(rustix::io::fcntl_getfd(received)?.contains(rustix::io::FdFlags::CLOEXEC));
@@ -195,13 +211,10 @@ mod tests {
         }
         drop(received);
         for ((_, file), expected) in files
-            .iter_mut()
+            .into_iter()
             .zip([b"first".as_slice(), b"second".as_slice()])
         {
-            file.rewind()?;
-            let mut actual = Vec::new();
-            file.read_to_end(&mut actual)?;
-            assert_eq!(actual, expected);
+            assert_eq!(file.into_bytes()?, expected);
         }
         assert_eq!(std::fs::read(a.path())?, b"first");
         Ok(())
@@ -222,14 +235,16 @@ mod tests {
         let mut directories = StageDirectories::default();
         let (stage, writer) = directories.create(temp.path())?;
         let payload = b"#!/bin/sh\nexit 0\n";
-        let token = sender.send(&[(blob(payload), writer.try_clone()?)])?;
+        let token =
+            sender.send(&[(blob(payload), ResultTarget::from_file(writer.try_clone()?))])?;
         let received = daemon.receive(token, vec![blob(payload)])?;
-        let mut decoder = received[0].1.try_clone()?;
+        let received_file = received[0].1.as_file().context("missing file")?;
+        let mut decoder = received_file.try_clone()?;
         decoder.write_all(payload)?;
         decoder.set_permissions(std::fs::Permissions::from_mode(0o700))?;
         let descriptors = [
             writer.as_raw_fd(),
-            received[0].1.as_raw_fd(),
+            received_file.as_raw_fd(),
             decoder.as_raw_fd(),
         ];
         let mut command = Command::new("/bin/true");
@@ -290,27 +305,30 @@ mod tests {
         let content = blob(b"content");
         assert!(daemon.receive(1, vec![content]).is_err());
         let file = ProtectedFile::open(tempfile::tempfile)?;
-        let token = sender.send(&[(content, file.try_clone()?)])?;
+        let token = sender.send(&[(content, ResultTarget::from_file(file.try_clone()?))])?;
         assert!(daemon.receive(token + 1, vec![content]).is_err());
-        let token = sender.send(&[(content, file.try_clone()?)])?;
+        let token = sender.send(&[(content, ResultTarget::from_file(file.try_clone()?))])?;
         assert!(daemon.receive(token, vec![content, content]).is_err());
-        let token = sender.send(&[(content, file.try_clone()?), (content, file.try_clone()?)])?;
+        let token = sender.send(&[
+            (content, ResultTarget::from_file(file.try_clone()?)),
+            (content, ResultTarget::from_file(file.try_clone()?)),
+        ])?;
         assert!(daemon.receive(token, vec![content, content]).is_err());
         let temp = tempfile::NamedTempFile::new()?;
         let read_only = ProtectedFile::open(|| File::open(temp.path()))?;
-        let token = sender.send(&[(content, read_only)])?;
+        let token = sender.send(&[(content, ResultTarget::from_file(read_only))])?;
         assert!(daemon.receive(token, vec![content]).is_err());
         let append =
             ProtectedFile::open(|| OpenOptions::new().read(true).append(true).open(temp.path()))?;
-        let token = sender.send(&[(content, append)])?;
+        let token = sender.send(&[(content, ResultTarget::from_file(append))])?;
         assert!(daemon.receive(token, vec![content]).is_err());
         file.set_len(1)?;
-        let token = sender.send(&[(content, file.try_clone()?)])?;
+        let token = sender.send(&[(content, ResultTarget::from_file(file.try_clone()?))])?;
         assert!(daemon.receive(token, vec![content]).is_err());
         let directory = tempfile::tempdir()?;
         let token = sender.send(&[(
             content,
-            ProtectedFile::open(|| File::open(directory.path()))?,
+            ResultTarget::from_file(ProtectedFile::open(|| File::open(directory.path()))?),
         )])?;
         assert!(daemon.receive(token, vec![content]).is_err());
         assert!(sender.send(&[]).is_err());
