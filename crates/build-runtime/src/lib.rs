@@ -80,6 +80,9 @@ pub use descriptor_wire::MAX_DESCRIPTOR_BATCH;
 pub mod process_spawn;
 pub mod runtime_receipt;
 
+mod blob_union;
+pub use blob_union::merge_blob_maps;
+
 pub mod analytics;
 pub use analytics::{
     AdmissionStats, ManifestStatus, ResultCatalogStats, SessionStatus, TicketStatus,
@@ -285,7 +288,7 @@ pub use execution::{
 };
 
 #[cfg(all(target_os = "linux", feature = "store"))]
-pub use store::{InstallationMount, MountedTree, ResidentInputs, mountinfo_path};
+pub use store::{InstallationMount, MountedTree, mountinfo_path};
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 mod tree_fs;
 #[cfg(all(target_os = "linux", feature = "mapping"))]

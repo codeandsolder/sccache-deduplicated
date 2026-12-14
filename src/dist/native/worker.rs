@@ -3,7 +3,7 @@
 //! before transport. There is no legacy archive creation or client-side reupload.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     num::NonZeroUsize,
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
@@ -16,15 +16,16 @@ mod dependency;
 
 use super::{LeaseCheck, NativeCacheClient, PackageDiscoverRequest, PackagePinRequest, ingress};
 use crate::build_runtime::{
-    ArchiveLength, BlobRef, CapturedExecution, ExecutionPhase, ExecutionPolicy, ExecutionSpec,
-    NativeStore, PackageImportLimits, PackageOffer, PackagePreparation, PackageRoute,
-    PackageRouteEstimates, PackageTransferCost, PackageTransportMetadata, ResidentInputs,
+    ArchiveLength, BlobRef, CapturedExecution, ContentId, ExecutionPhase, ExecutionPolicy,
+    ExecutionSpec, NativeStore, PackageImportLimits, PackageOffer, PackagePreparation,
+    PackageRoute, PackageRouteEstimates, PackageTransferCost, PackageTransportMetadata,
     RetainedRouteEstimates, TreeId, TreeLease, VerifiedPackage, execute,
     wire::{
         ActionObservation, ActionRequest, ArchiveSelection, BlobSource, PackageDiscovery, Ticket,
         WorkerTiming,
     },
 };
+use crate::dist::{NativeInputBlobs, NativeInputTotals};
 
 /// Per-worker observed transfer and decoding rates.
 ///
@@ -550,22 +551,27 @@ impl NativeCacheClient {
             };
             // The assignment has been acknowledged and delegated. Only now
             // inspect/pin its CAS closure, under a separate bounded I/O budget.
-            let pins = pin_worker_inputs(
-                store,
+            let residency_started = crate::latency_trace::unix_nanos();
+            let pins = pin_worker_trees(store, &request, delivery.transport, check).await?;
+            let mut warm = pins.len() == request.input_trees.len();
+            let mut resolution = InputResolution::new(
+                preparation.input_totals,
+                warm,
+                pins.values().map(|tree| tree.blobs()).collect(),
+            );
+            trace_input_resolution(
                 &request,
-                preparation.input_blobs,
-                delivery.transport,
-                check,
-            )
-            .await?;
+                preparation.input_totals,
+                resolution.remaining,
+                residency_started,
+            );
             let progress = preparation.on_progress;
-            progress(WorkerInputProgress::Missing(pins.missing()));
-            let mut on_tree = |tree: &TreeLease| progress(WorkerInputProgress::Tree(tree));
-            let mut warm = true;
+            progress(resolution.remaining);
+            let mut on_tree = |tree: &TreeLease| progress(resolution.acquired(tree.blobs()));
             let mut inputs = Vec::new();
             for &id in &request.input_trees {
-                let cached = pins.tree(id);
-                warm &= cached.is_some();
+                let cached = pins.get(&id).cloned();
+                let already_resident = cached.is_some();
                 check()?;
                 let (tree, hit) = self
                     .acquire_worker_input(
@@ -577,13 +583,16 @@ impl NativeCacheClient {
                         &mut on_tree,
                     )
                     .await?;
-                trace_tree_access(id, &tree, hit)?;
-                on_tree(&tree);
+                trace_tree_access(id, &tree, hit);
+                if !already_resident {
+                    on_tree(&tree);
+                }
                 inputs.push(tree);
             }
+            progress(NativeInputTotals::default());
             // Complete tree leases now own the closure. Count foreground
             // demand once per unique blob, not per overlapping input tree.
-            record_worker_input_demand(store, &inputs, delivery.transport).await;
+            record_worker_input_demand(store, &inputs).await;
             drop(pins);
             warm &= self.announce_worker_inputs(ticket, deadline, check).await?;
             let warm_staging = warm.then(|| started.elapsed());
@@ -952,15 +961,13 @@ impl PreparedDiscovery {
 
 /// Bound filesystem admission independently of HTTP control, raw transfers
 /// and compiler slots. The blocking task owns its permit even if cancelled.
-async fn pin_worker_inputs(
+async fn pin_worker_trees(
     store: &NativeStore,
     request: &ActionRequest,
-    blobs: crate::dist::NativeInputBlobs,
     transport: &PackageTransportTracker,
     check: &LeaseCheck<'_>,
-) -> Result<ResidentInputs> {
+) -> Result<BTreeMap<TreeId, Arc<TreeLease>>> {
     check()?;
-    let started = crate::latency_trace::unix_nanos();
     let permit = Arc::clone(&transport.resident_slots)
         .acquire_owned()
         .await?;
@@ -969,39 +976,65 @@ async fn pin_worker_inputs(
     let trees = request.input_trees.clone();
     let pins = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        store.reserve_resident_inputs(trees, blobs)
+        store.reserve_resident_trees(trees)
     })
     .await??;
     check()?;
-    trace_input_residency(request, pins.demand(), started);
     Ok(pins)
 }
 
-async fn record_worker_input_demand(
-    store: &NativeStore,
-    inputs: &[Arc<TreeLease>],
-    transport: &PackageTransportTracker,
-) {
-    let observe = async {
-        let permit = Arc::clone(&transport.resident_slots)
-            .acquire_owned()
-            .await?;
-        let store = store.clone();
-        let inputs = inputs.to_vec();
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            store.record_input_demand(inputs.iter().map(Arc::as_ref))
-        })
-        .await?
-    };
-    if let Err(error) = observe.await {
-        log::warn!("could not observe foreground CAS input demand: {error:#}");
+// Only cold acquisitions need distinct-content progress. Warm jobs know
+// that every required tree is pinned and need not enumerate any blobs.
+struct InputResolution<'a> {
+    remaining: NativeInputTotals,
+    resident: Vec<&'a NativeInputBlobs>,
+    newly_resolved: HashSet<ContentId>,
+}
+
+impl<'a> InputResolution<'a> {
+    fn new(
+        mut remaining: NativeInputTotals,
+        complete: bool,
+        resident: Vec<&'a NativeInputBlobs>,
+    ) -> Self {
+        if complete {
+            remaining = NativeInputTotals::default();
+        } else {
+            for (_, &size) in crate::build_runtime::merge_blob_maps(resident.iter().copied()) {
+                remaining.resolve(size);
+            }
+        }
+        Self {
+            remaining,
+            resident,
+            newly_resolved: HashSet::new(),
+        }
+    }
+
+    fn acquired(&mut self, blobs: &NativeInputBlobs) -> NativeInputTotals {
+        if self.remaining.blobs != 0 {
+            for (&id, &size) in blobs {
+                if !self.resident.iter().any(|tree| tree.contains_key(&id))
+                    && self.newly_resolved.insert(id)
+                {
+                    self.remaining.resolve(size);
+                }
+            }
+        }
+        self.remaining
     }
 }
 
-fn trace_input_residency(
+async fn record_worker_input_demand(store: &NativeStore, inputs: &[Arc<TreeLease>]) {
+    if let Err(error) = store.defer_input_demand(inputs).await {
+        log::warn!("could not queue foreground CAS input demand: {error:#}");
+    }
+}
+
+fn trace_input_resolution(
     request: &ActionRequest,
-    demand: crate::build_runtime::analytics::InputResidency,
+    requested: NativeInputTotals,
+    unresolved: NativeInputTotals,
     started: u64,
 ) {
     use crate::latency_trace::{self, LatencySpan};
@@ -1010,7 +1043,7 @@ fn trace_input_residency(
     }
     let mut span = LatencySpan::standalone(
         "sccache-worker",
-        "native_input_residency",
+        "native_input_resolution",
         started,
         latency_trace::unix_nanos(),
     );
@@ -1019,21 +1052,15 @@ fn trace_input_residency(
             "sccache.result_epoch",
             crate::build_runtime::RESULT_EPOCH.to_string(),
         ),
-        (
-            "sccache.requested_objects",
-            demand.requested_objects.to_string(),
-        ),
+        ("sccache.requested_objects", requested.blobs.to_string()),
         (
             "sccache.requested_logical_bytes",
-            demand.requested_bytes.to_string(),
+            requested.bytes.to_string(),
         ),
+        ("sccache.unresolved_objects", unresolved.blobs.to_string()),
         (
-            "sccache.missing_objects",
-            demand.missing_objects.to_string(),
-        ),
-        (
-            "sccache.missing_logical_bytes",
-            demand.missing_bytes.to_string(),
+            "sccache.unresolved_logical_bytes",
+            unresolved.bytes.to_string(),
         ),
     ]);
     if let Ok(key) = request
@@ -1048,19 +1075,17 @@ fn trace_input_residency(
     latency_trace::submit(vec![span]);
 }
 
-fn trace_tree_access(id: TreeId, tree: &TreeLease, hit: bool) -> Result<()> {
+fn trace_tree_access(id: TreeId, tree: &TreeLease, hit: bool) {
     if log::log_enabled!(target: "native_cas_replay", log::Level::Trace) {
         let blobs = tree
-            .manifest()
-            .blobs()?
-            .into_iter()
-            .map(|(id, size)| BlobRef { id, size })
+            .blobs()
+            .iter()
+            .map(|(&id, &size)| BlobRef { id, size })
             .collect::<Vec<_>>();
         log::trace!(target: "native_cas_replay", "{}", serde_json::json!({
             "kind": "tree_access", "tree": id, "hit": hit, "blobs": blobs,
         }));
     }
-    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -1135,9 +1160,7 @@ fn compile(
     if captured.successful_result().is_some() {
         delivery.transport.observe_execution(duration);
         if link.is_none()
-            && let Err(error) = context
-                .store
-                .record_successful_input_demand(inputs.iter().map(Arc::as_ref))
+            && let Err(error) = context.store.defer_successful_input_demand(inputs)
         {
             log::warn!("could not observe successful CAS execution demand: {error:#}");
         }
@@ -1285,17 +1308,11 @@ impl Drop for WorkerLease {
     }
 }
 
-/// Input progress after local CAS admission and as verified trees arrive.
-pub enum WorkerInputProgress<'a> {
-    Missing(&'a [BlobRef]),
-    Tree(&'a TreeLease),
-}
-
 /// Cancellation and verified-tree progress for worker-side preparation.
 pub struct WorkerPreparation<'a, A> {
     pub cancelled: CancellationToken,
-    pub input_blobs: crate::dist::NativeInputBlobs,
-    pub on_progress: &'a mut (dyn FnMut(WorkerInputProgress<'_>) + Send),
+    pub input_totals: NativeInputTotals,
+    pub on_progress: &'a mut (dyn FnMut(NativeInputTotals) + Send),
     pub on_authorized: A,
 }
 
@@ -1504,6 +1521,40 @@ mod transport_tests {
         assert!(tracker.estimate().raw_request_nanoseconds > initial);
         assert_eq!(tracker.estimate().raw_parallelism, 2);
         Ok(())
+    }
+
+    #[test]
+    fn input_resolution_counts_distinct_content_across_resident_and_cold_trees() {
+        let a = ContentId::of(b"common");
+        let b = ContentId::of(b"resident");
+        let c = ContentId::of(b"cold");
+        let d = ContentId::of(b"other cold");
+        let all = NativeInputBlobs::from([(a, 10), (b, 20), (c, 30), (d, 40)]);
+        let totals = NativeInputTotals::from_blobs(&all);
+        let first = NativeInputBlobs::from([(a, 10), (b, 20)]);
+        let second = NativeInputBlobs::from([(a, 10)]);
+        let mut resolution = InputResolution::new(totals, false, vec![&first, &second]);
+        assert_eq!(
+            resolution.remaining,
+            NativeInputTotals {
+                bytes: 70,
+                blobs: 2
+            }
+        );
+        assert_eq!(
+            resolution.acquired(&NativeInputBlobs::from([(a, 10), (c, 30)])),
+            NativeInputTotals {
+                bytes: 40,
+                blobs: 1
+            },
+        );
+        assert_eq!(
+            resolution.acquired(&NativeInputBlobs::from([(b, 20), (c, 30), (d, 40)])),
+            NativeInputTotals::default(),
+        );
+        assert_eq!(resolution.acquired(&all), NativeInputTotals::default(),);
+        let warm = InputResolution::new(totals, true, vec![&all]);
+        assert_eq!(warm.remaining, NativeInputTotals::default());
     }
 
     #[test]

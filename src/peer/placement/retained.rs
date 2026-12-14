@@ -71,7 +71,7 @@ impl ExpiringBlobs {
 
 // Small, frequently changing input trees are cheaper to record directly.
 // Large shared image maps are indexed once and refresh only their expiry.
-const SHARED_TREE_MIN_BLOBS: usize = 256;
+pub(super) const SHARED_TREE_MIN_BLOBS: usize = 256;
 const MAX_SHARED_TREE_REFERENCES: usize = MAX_INPUT_BLOBS * 4;
 
 #[derive(Clone, Default)]
@@ -166,6 +166,13 @@ impl RecentResidency {
         self.retained.contains(id, bytes, now)
             || self.acquired.contains(id, bytes, now)
             || self.shared.contains(id, bytes, now)
+    }
+
+    pub(super) fn contains_tree(&self, tree: &NativeInputBlobs, now: Instant) -> bool {
+        self.shared
+            .trees
+            .get(&(std::ptr::from_ref(tree) as usize))
+            .is_some_and(|(_, expires)| *expires > now)
     }
 
     pub(crate) fn retained(&self, id: ContentId, bytes: u64, now: Instant) -> bool {

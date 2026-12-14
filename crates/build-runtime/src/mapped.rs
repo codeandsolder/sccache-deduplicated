@@ -998,8 +998,8 @@ enum PreparedContent {
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct RetainedTreeMetadata {
     id: TreeId,
-    manifest: TreeManifest,
-    blobs: BTreeMap<ContentId, u64>,
+    manifest: Arc<TreeManifest>,
+    blobs: Arc<BTreeMap<ContentId, u64>>,
 }
 
 impl RetainedTreeMetadata {
@@ -1011,8 +1011,8 @@ impl RetainedTreeMetadata {
         let (id, blobs) = manifest.identity_and_blobs()?;
         Ok(Self {
             id,
-            manifest,
-            blobs,
+            manifest: Arc::new(manifest),
+            blobs: Arc::new(blobs),
         })
     }
 
@@ -1022,7 +1022,7 @@ impl RetainedTreeMetadata {
     }
 
     #[must_use = "the manifest describes the indexed generation"]
-    pub const fn manifest(&self) -> &TreeManifest {
+    pub fn manifest(&self) -> &TreeManifest {
         &self.manifest
     }
 
@@ -1032,8 +1032,8 @@ impl RetainedTreeMetadata {
     pub fn from_lease(lease: &crate::TreeLease) -> Self {
         Self {
             id: lease.id(),
-            manifest: lease.manifest().clone(),
-            blobs: lease.blobs().clone(),
+            manifest: lease.shared_manifest(),
+            blobs: lease.shared_blobs(),
         }
     }
 
@@ -1049,9 +1049,9 @@ impl RetainedTreeMetadata {
     pub fn prepare(self, provider: &ReferenceBlobProvider) -> PreparedTree {
         PreparedTree {
             id: self.id,
-            manifest: Arc::new(self.manifest),
+            manifest: self.manifest,
             content: PreparedContent::Retained {
-                blobs: Arc::new(self.blobs),
+                blobs: self.blobs,
                 provider: provider.clone(),
             },
             hardlink_sources: Arc::default(),
@@ -1266,8 +1266,8 @@ impl PreparedTree {
             );
             return Ok(RetainedTreeMetadata {
                 id,
-                manifest,
-                blobs,
+                manifest: Arc::new(manifest),
+                blobs: Arc::new(blobs),
             }
             .prepare(provider));
         }
@@ -1885,6 +1885,12 @@ mod tests {
         };
         let indexed = RetainedTreeMetadata::new(manifest)?;
         let bytes = sccache_binary_codec::encoding().encode(&indexed)?;
+        let expected = sccache_binary_codec::encoding().encode(&(
+            indexed.id(),
+            indexed.manifest(),
+            indexed.blobs.as_ref(),
+        ))?;
+        assert_eq!(bytes, expected);
         let decoded: RetainedTreeMetadata = sccache_binary_codec::encoding().decode(&bytes)?;
         let provider = ReferenceBlobProvider::new(move |blob| {
             ensure!(blob == first, "unexpected blob request");

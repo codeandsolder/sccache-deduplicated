@@ -112,10 +112,14 @@ impl OwnerManifest for ResultManifest {
 
 impl OwnerManifest for TreeManifest {
     type Id = TreeId;
-    type Summary = ();
+    type Summary = u64;
 
-    fn summarize(&self, _: &BTreeMap<ContentId, u64>) -> Result<Self::Summary> {
-        Ok(())
+    fn summarize(&self, blobs: &BTreeMap<ContentId, u64>) -> Result<Self::Summary> {
+        blobs
+            .values()
+            .copied()
+            .try_fold(0_u64, u64::checked_add)
+            .context("native tree distinct size overflow")
     }
 
     fn verified_identity(&self) -> Result<(Self::Id, BTreeMap<ContentId, u64>)> {
@@ -200,6 +204,12 @@ impl<M: OwnerManifest> VerifiedOwnerManifest<M> {
 
     pub(crate) fn shared_blobs(&self) -> Arc<BTreeMap<ContentId, u64>> {
         Arc::clone(&self.blobs)
+    }
+}
+
+impl VerifiedOwnerManifest<TreeManifest> {
+    pub(crate) const fn distinct_bytes(&self) -> u64 {
+        self.summary
     }
 }
 
