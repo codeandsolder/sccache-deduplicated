@@ -1,4 +1,5 @@
 //! Terminal receipts and active reservations have independent resource limits.
+use super::receipt_watch::{Change, Event};
 use super::{
     ContentId, HashMap, Instant, JobId, NativeJobPhase, NativeJobProgress, Reservation, Terminal,
 };
@@ -34,10 +35,15 @@ pub(super) struct Reservations {
     bytes: u64,
     budget: u64,
     max_charge: u64,
+    receipt_changes: tokio::sync::mpsc::UnboundedSender<Event>,
 }
 
 impl Reservations {
-    pub fn new(capacity: usize, max_result_bytes: u64) -> Self {
+    pub fn new(
+        capacity: usize,
+        max_result_bytes: u64,
+        receipt_changes: tokio::sync::mpsc::UnboundedSender<Event>,
+    ) -> Self {
         let max_charge = max_result_bytes
             .max(16 * 1024)
             .saturating_add(METADATA_CHARGE);
@@ -50,6 +56,7 @@ impl Reservations {
             budget: max_charge
                 .saturating_mul(u64::try_from(capacity.saturating_add(16)).unwrap_or(u64::MAX)),
             max_charge,
+            receipt_changes,
         }
     }
 
@@ -70,7 +77,13 @@ impl Reservations {
         if entry.ticket != claim.ticket {
             return None;
         }
-        entry.owner_released = true;
+        if !entry.owner_released {
+            entry.owner_released = true;
+            let _ = self.receipt_changes.send(Event {
+                owner: Arc::clone(&entry.owner),
+                change: Change::Remove(claim),
+            });
+        }
         let result = self.acknowledge(id);
         self.remove_reconciled(id);
         result
@@ -85,8 +98,17 @@ impl Reservations {
 
     pub fn retire_incarnations(&mut self, current: u64, cutoff: Instant) -> usize {
         let before = self.receipts.len();
-        self.receipts.retain(|_, entry| {
+        self.receipts.retain(|id, entry| {
             if entry.scheduler_incarnation != current && entry.completed_at < cutoff {
+                if !entry.owner_released {
+                    let _ = self.receipt_changes.send(Event {
+                        owner: Arc::clone(&entry.owner),
+                        change: Change::Remove(ReceiptClaim {
+                            job: id.0,
+                            ticket: entry.ticket,
+                        }),
+                    });
+                }
                 self.bytes = self.bytes.saturating_sub(entry.charge);
                 false
             } else {
@@ -140,6 +162,13 @@ impl Reservations {
         debug_assert!(charge <= self.max_charge);
         self.bytes = self.bytes.saturating_add(charge);
         let now = Instant::now();
+        let _ = self.receipt_changes.send(Event {
+            owner: Arc::clone(&reporter),
+            change: Change::Add(ReceiptClaim {
+                job: id.0,
+                ticket: entry.ticket,
+            }),
+        });
         self.receipts.insert(
             id,
             Receipt {

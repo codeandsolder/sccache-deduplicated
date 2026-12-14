@@ -119,7 +119,9 @@ payloads remain on the existing bounded HTTP data plane; persistent peer
 connectivity does not by itself prove bulk transfer throughput. Execution
 credits are independent of terminal receipt storage and scheduler completion
 reporting. Terminal receipts are retained until acknowledged by the consumer
-or released by the scheduler's exact action-ticket ownership watch. A transport
+or released by the scheduler's exact action-ticket ownership watch. Each owner
+uses one connection-owned subscription with incremental membership and retained
+release events; unrelated changes do not restart existing observers. A transport
 error is not proof of release. Single-flight admission watches the exact
 producer generation through an authenticated reservation; reconnecting or
 canceling a waiter never transfers ownership of its producer. Each link has
@@ -504,10 +506,13 @@ Existing reservations are not cancelled simply because a worker reduces its
 advertised capacity. Available slots need not equal the fleet limit minus
 aggregate in-progress jobs.
 
-Placement takes a bounded snapshot of the worker queues, shared input
-closures, residency hints and learned costs. Transfer and pipeline forecasts
-run without holding the live worker registry or cost history locks.
-Competing allocations retain one asynchronous placement lane; before
+Placement shares immutable generations of worker queues, input closures,
+residency hints and learned costs. Phase ages are derived from observation
+timestamps when read. Transfer and pipeline forecasts run concurrently,
+without holding the live worker registry or cost history locks. Pending
+allocations queue by compatible platform and address-space requirements;
+only available capacity grants bounded forecast work. A separate bounded lane
+handles optional recomputation quotes. Before
 reserving a job, the scheduler rechecks the selected worker's incarnation,
 health, platform and current headroom, as well as maintenance and any
 recomputation deadline. Source and replica ranking likewise use advisory

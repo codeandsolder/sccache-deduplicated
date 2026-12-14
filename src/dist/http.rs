@@ -1433,7 +1433,7 @@ mod server {
                                 .handle_alloc_native_job(
                                     &*requester,
                                     assignment,
-                                    &snapshot,
+                                    snapshot,
                                     packages,
                                 )
                                 .await?
@@ -2399,22 +2399,83 @@ mod server {
         peer: Arc<PeerCredentials>,
     }
 
+    struct MeshReceiptSubscription {
+        link: Arc<sccache_cluster_identity::mesh::Link>,
+        id: crate::build_runtime::wire::Ticket,
+        closed: tokio_util::sync::CancellationToken,
+        _open: tokio_util::task::AbortOnDropHandle<()>,
+    }
+
+    impl MeshReceiptSubscription {
+        async fn call(&self, method: u16, body: Vec<u8>) -> Result<Vec<u8>> {
+            tokio::select! {
+                () = self.closed.cancelled() => anyhow::bail!("receipt subscription closed"),
+                reply = self.link.call(method, body) => reply,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl dist::ReceiptSubscription for MeshReceiptSubscription {
+        async fn update(&self, delta: crate::build_runtime::wire::ReceiptWatchDelta) -> Result<()> {
+            use crate::build_runtime::wire::{MESH_UPDATE_RECEIPTS, ReceiptWatchUpdate};
+            let request = ReceiptWatchUpdate {
+                subscription: self.id,
+                delta,
+            };
+            self.call(
+                MESH_UPDATE_RECEIPTS,
+                sccache_cluster_identity::mesh::encode(&request)?,
+            )
+            .await?;
+            Ok(())
+        }
+
+        async fn released(&self) -> Result<Vec<crate::build_runtime::wire::ReceiptClaim>> {
+            use crate::build_runtime::wire::MESH_RECEIPT_EVENTS;
+            let response = self
+                .call(
+                    MESH_RECEIPT_EVENTS,
+                    sccache_cluster_identity::mesh::encode(&self.id)?,
+                )
+                .await?;
+            sccache_cluster_identity::mesh::decode(&response)
+        }
+    }
+
     #[async_trait::async_trait]
     impl dist::ServerOutgoing for ServerRequester {
-        async fn watch_receipt_release(
+        async fn open_receipt_subscription(
             &self,
             claims: Vec<crate::build_runtime::wire::ReceiptClaim>,
-        ) -> Result<Vec<crate::build_runtime::wire::ReceiptClaim>> {
-            use crate::build_runtime::wire::MESH_WATCH_RECEIPTS;
+        ) -> Result<Box<dyn dist::ReceiptSubscription>> {
+            use crate::build_runtime::wire::{MESH_WATCH_RECEIPTS, ReceiptWatchOpen, Ticket};
             let scheduler = self.peer.scheduler_id();
             let routes = sccache_peer_identity::RouteSet::new(self.peer.scheduler_address(), []);
             let link = self
                 .routes
                 .mesh_link(scheduler, Role::Scheduler, &routes)
                 .await?;
-            let body = sccache_cluster_identity::mesh::encode(&claims)?;
-            let reply = link.call(MESH_WATCH_RECEIPTS, body).await?;
-            sccache_cluster_identity::mesh::decode(&reply)
+            let id = Ticket(rand::random());
+            let request = sccache_cluster_identity::mesh::encode(&ReceiptWatchOpen {
+                subscription: id,
+                claims,
+            })?;
+            let closed = tokio_util::sync::CancellationToken::new();
+            let lifetime = closed.clone().drop_guard();
+            let open_link = Arc::clone(&link);
+            let open = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+                let _lifetime = lifetime;
+                if let Err(error) = open_link.call(MESH_WATCH_RECEIPTS, request).await {
+                    debug!("receipt subscription interrupted: {error:#}");
+                }
+            }));
+            Ok(Box::new(MeshReceiptSubscription {
+                link,
+                id,
+                closed,
+                _open: open,
+            }))
         }
 
         async fn do_update_job_state(

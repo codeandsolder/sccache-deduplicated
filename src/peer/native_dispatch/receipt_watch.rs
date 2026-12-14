@@ -1,122 +1,223 @@
-//! Retain diagnostics until the consumer acknowledges them or the scheduler
-//! confirms that the exact action lease has ended. A connection failure is
-//! not release evidence. Shard watches to bound work when new receipts arrive.
-use super::{JobId, PoisonError, Shared};
-use futures::{StreamExt as _, stream::FuturesUnordered};
-use sccache::{build_runtime::wire::ReceiptClaim, dist::ServerOutgoing};
-use std::{collections::HashSet, sync::Arc, time::Duration};
-use tokio::task::JoinSet;
+//! Receipt membership is published at the mutation that owns it. Each owner
+//! has one independent, connection-owned subscription; lease watches survive
+//! unrelated additions, releases, and cancellation of the event read.
+use super::{PoisonError, Shared};
+use anyhow::{Result, ensure};
+use sccache::{
+    build_runtime::wire::{ReceiptClaim, ReceiptWatchDelta},
+    dist::{ReceiptSubscription, ServerOutgoing},
+};
+use std::{
+    collections::{HashMap, HashSet, hash_map::Entry},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{sync::mpsc, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
-pub(super) const SHARDS: usize = 64;
-
-pub(super) fn shard(id: JobId) -> usize {
-    usize::try_from(id.0 % SHARDS as u64).unwrap_or_default()
+#[derive(Clone, Copy)]
+pub(super) enum Change {
+    Add(ReceiptClaim),
+    Remove(ReceiptClaim),
 }
 
-type Claims = (Arc<dyn ServerOutgoing>, Vec<ReceiptClaim>);
+pub(super) struct Event {
+    pub owner: Arc<dyn ServerOutgoing>,
+    pub change: Change,
+}
 
-fn claims(shared: &Shared, index: usize) -> Vec<Claims> {
-    let reservations = shared
-        .reservations
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    let mut groups: Vec<Claims> = Vec::new();
-    for (&id, receipt) in &reservations.receipts {
-        if shard(id) != index || receipt.owner_released {
-            continue;
-        }
-        let claim = ReceiptClaim {
-            job: id.0,
-            ticket: receipt.ticket,
-        };
-        if let Some((_, claims)) = groups
-            .iter_mut()
-            .find(|(owner, _)| Arc::ptr_eq(owner, &receipt.owner))
-        {
-            claims.push(claim);
-        } else {
-            groups.push((Arc::clone(&receipt.owner), vec![claim]));
+#[derive(Default)]
+struct Delta {
+    added: HashSet<ReceiptClaim>,
+    removed: HashSet<ReceiptClaim>,
+}
+
+impl Delta {
+    fn apply(&mut self, live: &mut HashSet<ReceiptClaim>, change: Change) {
+        match change {
+            Change::Add(claim) if live.insert(claim) => {
+                if !self.removed.remove(&claim) {
+                    self.added.insert(claim);
+                }
+            }
+            Change::Remove(claim) if live.remove(&claim) => {
+                if !self.added.remove(&claim) {
+                    self.removed.insert(claim);
+                }
+            }
+            _ => {}
         }
     }
-    drop(reservations);
-    groups
+
+    fn drain(
+        live: &mut HashSet<ReceiptClaim>,
+        first: Change,
+        changes: &mut mpsc::UnboundedReceiver<Change>,
+    ) -> Self {
+        let mut delta = Self::default();
+        delta.apply(live, first);
+        while let Ok(change) = changes.try_recv() {
+            delta.apply(live, change);
+        }
+        delta
+    }
+
+    async fn send(self, subscription: &dyn ReceiptSubscription) -> Result<()> {
+        if self.added.is_empty() && self.removed.is_empty() {
+            return Ok(());
+        }
+        subscription
+            .update(ReceiptWatchDelta {
+                added: self.added.into_iter().collect(),
+                removed: self.removed.into_iter().collect(),
+            })
+            .await
+    }
 }
 
-async fn observe_group((owner, claims): Claims) -> Vec<ReceiptClaim> {
-    let expected: HashSet<_> = claims.iter().copied().collect();
+async fn observe(
+    shared: &Shared,
+    subscription: &dyn ReceiptSubscription,
+    live: &mut HashSet<ReceiptClaim>,
+    changes: &mut mpsc::UnboundedReceiver<Change>,
+    delay: &mut Duration,
+) -> Result<()> {
+    while !live.is_empty() {
+        tokio::select! {
+            change = changes.recv() => {
+                let Some(change) = change else { return Ok(()) };
+                Delta::drain(live, change, changes).send(subscription).await?;
+            }
+            released = subscription.released() => {
+                let released = released?;
+                ensure!(
+                    !released.is_empty() && released.iter().all(|claim| live.contains(claim)),
+                    "invalid scheduler receipt-release response"
+                );
+                let diagnostics = {
+                    let mut reservations = shared.reservations.lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    released.iter().filter_map(|&claim| reservations.release(claim))
+                        .collect::<Vec<_>>()
+                };
+                drop(diagnostics);
+                shared.queue_changed.send_replace(());
+                let mut delta = Delta::default();
+                for claim in released {
+                    delta.apply(live, Change::Remove(claim));
+                }
+                // New local membership may already be queued while the release
+                // was arriving. Apply it alongside the release acknowledgment.
+                while let Ok(change) = changes.try_recv() {
+                    delta.apply(live, change);
+                }
+                delta.send(subscription).await?;
+            }
+        }
+        *delay = Duration::from_millis(100);
+    }
+    Ok(())
+}
+
+async fn watch(
+    shared: &Shared,
+    owner: Arc<dyn ServerOutgoing>,
+    mut changes: mpsc::UnboundedReceiver<Change>,
+) {
+    let mut live = HashSet::new();
     let mut delay = Duration::from_millis(100);
     loop {
-        match owner.watch_receipt_release(claims.clone()).await {
-            Ok(released)
-                if !released.is_empty()
-                    && released.iter().all(|claim| expected.contains(claim)) =>
-            {
-                return released;
-            }
-            Ok(_) => warn!("invalid scheduler receipt-release response"),
-            Err(error) => debug!("receipt ownership watch interrupted: {error:#}"),
+        while live.is_empty() {
+            let Some(change) = changes.recv().await else {
+                return;
+            };
+            Delta::drain(&mut live, change, &mut changes);
         }
-        tokio::time::sleep(delay).await;
-        delay = (delay * 2).min(Duration::from_secs(5));
+        let result = match owner
+            .open_receipt_subscription(live.iter().copied().collect())
+            .await
+        {
+            Ok(subscription) => {
+                observe(
+                    shared,
+                    subscription.as_ref(),
+                    &mut live,
+                    &mut changes,
+                    &mut delay,
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
+            debug!("receipt ownership subscription interrupted: {error:#}");
+            let retry = tokio::time::sleep(delay);
+            tokio::pin!(retry);
+            while !live.is_empty() {
+                tokio::select! {
+                    () = &mut retry => break,
+                    change = changes.recv() => {
+                        let Some(change) = change else { return };
+                        Delta::drain(&mut live, change, &mut changes);
+                    }
+                }
+            }
+            delay = (delay * 2).min(Duration::from_secs(5));
+        }
     }
 }
 
-async fn watch(shared: &Shared, index: usize, stop: &CancellationToken) {
-    let mut changes = shared.receipt_changes[index].subscribe();
-    loop {
-        changes.borrow_and_update();
-        let mut pending = claims(shared, index)
-            .into_iter()
-            .map(observe_group)
-            .collect::<FuturesUnordered<_>>();
-        if pending.is_empty() {
-            tokio::select! {
-                () = stop.cancelled() => return,
-                _ = changes.changed() => continue,
-            }
-        }
-        let released = tokio::select! {
-            () = stop.cancelled() => return,
-            _ = changes.changed() => continue,
-            released = pending.next() => released,
-        };
-        drop(pending);
-        if let Some(released) = released {
-            let mut reservations = shared
-                .reservations
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let diagnostics: Vec<_> = released
-                .into_iter()
-                .filter_map(|claim| reservations.release(claim))
-                .collect();
-            drop(reservations);
-            drop(diagnostics);
-            shared.queue_changed.send_replace(());
-        }
-    }
+struct Owner {
+    changes: mpsc::UnboundedSender<Change>,
+    count: usize,
 }
 
 pub(super) fn spawn(
     runtime: &tokio::runtime::Handle,
     shared: &Arc<Shared>,
+    mut events: mpsc::UnboundedReceiver<Event>,
     stop: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     let shared = Arc::clone(shared);
     runtime.spawn(async move {
+        let mut owners = HashMap::<usize, Owner>::new();
         let mut watchers = JoinSet::new();
-        for index in 0..SHARDS {
-            let shared = Arc::clone(&shared);
-            let stop = stop.clone();
-            watchers.spawn(async move {
-                watch(&shared, index, &stop).await;
-            });
-        }
-        while let Some(result) = watchers.join_next().await {
-            if let Err(error) = result {
-                error!("receipt watcher failed: {error}");
+        loop {
+            tokio::select! {
+                () = stop.cancelled() => break,
+                event = events.recv() => {
+                    let Some(Event { owner, change }) = event else { break };
+                    let key = Arc::as_ptr(&owner).cast::<()>() as usize;
+                    match change {
+                        Change::Add(_) => {
+                            let group = owners.entry(key).or_insert_with(|| {
+                                let (changes, receiver) = mpsc::unbounded_channel();
+                                let shared = Arc::clone(&shared);
+                                watchers.spawn(async move { watch(&shared, owner, receiver).await });
+                                Owner { changes, count: 0 }
+                            });
+                            group.count += 1;
+                            let _ = group.changes.send(change);
+                        }
+                        Change::Remove(_) => {
+                            if let Entry::Occupied(mut entry) = owners.entry(key) {
+                                let group = entry.get_mut();
+                                let _ = group.changes.send(change);
+                                group.count -= 1;
+                                if group.count == 0 {
+                                    entry.remove();
+                                }
+                            }
+                        }
+                    }
+                }
+                result = watchers.join_next(), if !watchers.is_empty() => {
+                    if let Some(Err(error)) = result {
+                        error!("receipt watcher failed: {error}");
+                    }
+                }
             }
         }
+        watchers.shutdown().await;
     })
 }

@@ -35,13 +35,12 @@ pub enum ScratchLayout {
 
 pub struct ScratchLease {
     process: ProcessLease,
-    pub layout: ScratchLayout,
 }
 
 /// Own the path and its descendant lifetime independently of the storage
-/// policy. Scratch is reclaimed; publication generations remain available.
-pub struct ProcessLease {
-    pub path: PathBuf,
+/// policy. Scratch is reclaimed after the last descendant exits.
+struct ProcessLease {
+    path: PathBuf,
     // The launcher keeps this private lock even while relinquishing its
     // inherited descriptor and waiting for build descendants.
     owner: Option<PrivateLock>,
@@ -94,7 +93,7 @@ impl Drop for PrivateLock {
     }
 }
 
-pub fn scratch_base(layout: ScratchLayout) -> Result<PathBuf> {
+fn scratch_base(layout: ScratchLayout) -> Result<PathBuf> {
     // SAFETY: geteuid is a side-effect-free query of the calling process.
     let uid = unsafe { libc::geteuid() };
     let base = match layout {
@@ -200,7 +199,7 @@ fn reap(path: &Path) -> Result<bool> {
 }
 
 impl ScratchLease {
-    pub fn create(base: &Path, layout: ScratchLayout) -> Result<Self> {
+    fn create(base: &Path, layout: ScratchLayout) -> Result<Self> {
         let root = ScratchRoot::lock(base)?;
         root.reap_all()?;
         let mut builder = tempfile::Builder::new();
@@ -216,13 +215,12 @@ impl ScratchLease {
         descendants.lock()?;
         let result = Self {
             process: ProcessLease::new(directory.keep(), owner, descendants),
-            layout,
         };
         drop(root);
         Ok(result)
     }
 
-    pub fn wait_for_descendants(&mut self) -> Result<()> {
+    fn wait_for_descendants(&mut self) -> Result<()> {
         self.process.wait_for_descendants()
     }
 
@@ -245,34 +243,7 @@ impl ProcessLease {
         }
     }
 
-    /// The publication coordinate is stable. A competing writer must wait
-    /// for the prior owner and any surviving descendants, including after
-    /// an interrupted launcher, before rotating its generation.
-    pub fn open_publication(path: PathBuf) -> Result<Self> {
-        fs::create_dir_all(&path)?;
-        let owner = PrivateLock::acquire(open_directory(&path)?)?;
-        let opened = owner.0.metadata()?;
-        let named = fs::symlink_metadata(&path)?;
-        ensure!(
-            named.is_dir() && (named.dev(), named.ino()) == (opened.dev(), opened.ino()),
-            "publication scope changed while acquiring ownership"
-        );
-        let descendants = match open_descendants(&path, true) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                open_descendants(&path, false)?
-            }
-            Err(error) => return Err(error.into()),
-        };
-        ensure!(
-            descendants.metadata()?.is_file(),
-            "invalid publication descendant lock"
-        );
-        descendants.lock()?;
-        Ok(Self::new(path, owner, descendants))
-    }
-
-    pub fn wait_for_descendants(&mut self) -> Result<()> {
+    fn wait_for_descendants(&mut self) -> Result<()> {
         if !self.inherited.load(Ordering::Relaxed) {
             return Ok(());
         }
@@ -300,7 +271,7 @@ impl ProcessLease {
 
     /// Consume the command while the inherited descriptor is live. A
     /// configured command cannot escape or be reused after this borrow.
-    pub fn spawn(&self, mut command: Command) -> Result<Child> {
+    fn spawn(&self, mut command: Command) -> Result<Child> {
         let fd = self
             .descendants
             .as_ref()
@@ -356,7 +327,6 @@ impl Drop for ScratchLease {
     }
 }
 
-#[cfg(feature = "dist-client")]
 struct MountedIntermediates {
     // Drop the registry before its shared runtime, then the retention connection.
     registry: Option<crate::build_runtime::intermediate_fs::RegistryMount>,
@@ -365,7 +335,6 @@ struct MountedIntermediates {
     content: std::sync::Arc<crate::dist::native::intermediate::Content>,
 }
 
-#[cfg(feature = "dist-client")]
 impl MountedIntermediates {
     fn open(root: &Path, mount: &Path) -> Result<Self> {
         // Each active FUSE inode has a backing descriptor. Match the
@@ -408,7 +377,6 @@ impl MountedIntermediates {
 /// One build-scoped namespace. Logical planning and local/Git source
 /// resolution need only private scratch; the first retained registry tree
 /// or executable build action requires the authenticated FUSE namespace.
-#[cfg(feature = "dist-client")]
 pub struct BuildNamespace {
     // Drop mount and connection before reclaiming the scratch lease.
     mounted: std::sync::Mutex<Option<MountedIntermediates>>,
@@ -416,7 +384,6 @@ pub struct BuildNamespace {
     intermediate: PathBuf,
 }
 
-#[cfg(feature = "dist-client")]
 impl BuildNamespace {
     fn new(scratch: ScratchLease) -> Self {
         let intermediate = scratch.process.path.join("intermediates");
@@ -484,7 +451,6 @@ impl BuildNamespace {
 
 /// Hold scratch and any lazily acquired filesystem/retention lease until
 /// all build descendants have exited.
-#[cfg(feature = "dist-client")]
 pub fn with_build_namespace<T>(
     layout: ScratchLayout,
     execute: impl FnOnce(&BuildNamespace) -> Result<T>,
@@ -657,7 +623,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "dist-client")]
     #[test]
     fn wait_for_descendants_reacquires_exclusive_lock_without_losing_root() -> Result<()> {
         let base = tempfile::tempdir()?;

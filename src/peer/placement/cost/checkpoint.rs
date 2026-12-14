@@ -287,7 +287,7 @@ fn save(path: &Path, snapshot: &Snapshot) -> Result<()> {
     })
 }
 
-pub fn start(book: &Arc<Mutex<CostBook>>, path: PathBuf, listener: SocketAddr) -> Result<()> {
+pub fn start(book: &Arc<Mutex<Arc<CostBook>>>, path: PathBuf, listener: SocketAddr) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -295,7 +295,7 @@ pub fn start(book: &Arc<Mutex<CostBook>>, path: PathBuf, listener: SocketAddr) -
         Ok(restored) => {
             *book
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = restored;
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(restored);
         }
         Err(error) => warn!("Ignoring native action cost checkpoint: {error:#}"),
     }

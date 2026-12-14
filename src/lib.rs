@@ -28,19 +28,17 @@ pub mod errors;
 pub use sccache_build as build_runtime;
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
 mod action_cli;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "dist-client"))]
 mod build_namespace;
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
 mod build_plan;
-#[cfg(target_os = "linux")]
-mod cargo_launcher;
 mod client;
 mod cmdline;
 mod commands;
 mod compiler;
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
 mod output_staging;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "dist-client"))]
 mod runtime_requirements;
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
 mod rust_build;
@@ -162,12 +160,6 @@ pub unsafe fn main() {
     frontend::exit_requested(
         "sccache native Nextest observation",
         dist::native::run_nextest_observation(),
-        2,
-    );
-    #[cfg(target_os = "linux")]
-    frontend::exit_requested(
-        "sccache Cargo launcher",
-        cargo_launcher::run_if_requested(),
         2,
     );
 
