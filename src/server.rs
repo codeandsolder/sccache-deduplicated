@@ -34,7 +34,7 @@ use bytes::{Bytes, BytesMut};
 use fs_err as fs;
 use futures::channel::mpsc;
 use futures::future::FutureExt;
-use futures::{Sink, SinkExt, Stream, StreamExt, TryFutureExt, future};
+use futures::{Sink, SinkExt, StreamExt, TryFutureExt, future};
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -1235,8 +1235,6 @@ where
         }
     }
 }
-
-use futures::TryStreamExt;
 
 impl<C> SccacheService<C>
 where
