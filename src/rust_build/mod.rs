@@ -1238,10 +1238,12 @@ mod tests {
             let args = RustBuildArgs::try_parse_from(
                 ["sccache", "build", "--lib"].into_iter().chain(options),
             )?;
-            assert_eq!(
-                args.plan_options()?.targets,
-                std::collections::BTreeMap::from([(TargetKind::Library, TargetSelection::All)])
-            );
+            let targets = args.plan_options()?.targets;
+            assert_eq!(targets.len(), 1);
+            assert!(matches!(
+                targets.get(&TargetKind::Library),
+                Some(TargetSelection::All)
+            ));
         }
         Ok(())
     }
