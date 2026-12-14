@@ -3261,7 +3261,9 @@ impl NativeStore {
             if !existing_result {
                 blob_roots.insert(&id.0, root)?;
             }
-            if !existing_result || disposition != Attachment::Live {
+            if matches!(disposition, Attachment::Resurrect | Attachment::Insert) {
+                publication.reclamation.membership(id, true);
+            } else if !existing_result || disposition != Attachment::Live {
                 publication.reclamation.blob(id);
             }
         }
@@ -3557,13 +3559,13 @@ impl NativeStore {
         let mut allocations = allocation::Ledger::open(write)?;
         let mut unreferenced_logical_bytes = 0_u64;
         for (id, size) in blobs {
-            changes.blob(id);
             ensure!(
                 blob_roots.remove(&id.0, root)?,
                 "missing blob reverse reference"
             );
             if blob_roots.get(&id.0)?.next().transpose()?.is_none() {
                 let indexed_size = blob_table.remove(&id.0)?.context("missing indexed blob")?;
+                changes.membership(id, false);
                 ensure!(
                     indexed_size.value() == size,
                     "inconsistent indexed blob length"
@@ -3581,6 +3583,8 @@ impl NativeStore {
                 unreferenced_logical_bytes = unreferenced_logical_bytes
                     .checked_add(size)
                     .context("unreferenced size overflow")?;
+            } else {
+                changes.blob(id);
             }
         }
         if unreferenced_logical_bytes != 0 {

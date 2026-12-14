@@ -410,21 +410,13 @@ impl NativeStore {
         Ok(budget)
     }
 
-    /// Build a bounded residency summary from a consistent live-blob index snapshot.
+    /// Return a bounded residency summary of committed live membership.
+    /// Unchanged snapshots are shared; ordinary updates apply only membership
+    /// deltas, with full reconstruction on resize or journal overflow.
     /// # Errors
     /// Returns an error for index failure.
     pub fn blob_residency(&self) -> Result<Option<crate::BlobResidency>> {
-        use redb::ReadableTableMetadata;
-        let read = self.inner.db.begin_read()?;
-        let blobs = read.open_table(super::BLOBS)?;
-        let Some(mut summary) = crate::BlobResidency::for_count(blobs.len()?) else {
-            return Ok(None);
-        };
-        for entry in blobs.iter()? {
-            let (id, _) = entry?;
-            summary.insert(ContentId(*id.value()));
-        }
-        Ok(Some(summary))
+        self.inner.reclamation_changes.residency(&self.inner.db)
     }
 
     /// Credit a proven access only if the corresponding immutable root is

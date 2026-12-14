@@ -8,10 +8,12 @@ use anyhow::Result;
 use redb::{Database, ReadTransaction, ReadableDatabase, WriteTransaction};
 
 use super::{EvictionObservation, EvictionTarget, Root, UsageRecord, UsageRoot, now_ms};
-use crate::{ContentId, store::NativeStore};
+use crate::{BlobResidency, ContentId, store::NativeStore};
 
 mod index;
 use index::Graph;
+mod residency;
+use residency::{MembershipChanges, ResidencyCache};
 
 /// Estimated reclamation from a bounded root batch. Shared content is charged
 /// exactly once, and only if all of its owners are in the batch.
@@ -95,11 +97,17 @@ const MAX_CHANGES: usize = 262_144;
 pub(in crate::store) struct ReclamationChanges {
     blobs: HashSet<ContentId>,
     roots: HashSet<EvictionTarget>,
+    membership: MembershipChanges,
 }
 
 impl ReclamationChanges {
     pub(in crate::store) fn blob(&mut self, id: ContentId) {
         self.blobs.insert(id);
+    }
+
+    pub(in crate::store) fn membership(&mut self, id: ContentId, present: bool) {
+        self.blob(id);
+        self.membership.record(id, present);
     }
 
     pub(in crate::store) fn root(&mut self, root: EvictionTarget) {
@@ -121,7 +129,16 @@ impl ReclamationChanges {
 }
 
 #[derive(Default)]
-pub(in crate::store) struct ReclamationJournal(Mutex<Option<ReclamationChanges>>);
+struct PendingChanges {
+    reclamation: Option<ReclamationChanges>,
+    membership: Option<MembershipChanges>,
+}
+
+#[derive(Default)]
+pub(in crate::store) struct ReclamationJournal {
+    pending: Mutex<PendingChanges>,
+    residency: Mutex<ResidencyCache>,
+}
 
 impl ReclamationJournal {
     /// Couple the index commit to the delta handoff. The journal lock is
@@ -130,21 +147,28 @@ impl ReclamationJournal {
     pub(in crate::store) fn commit(
         &self,
         write: WriteTransaction,
-        changes: ReclamationChanges,
+        mut changes: ReclamationChanges,
     ) -> Result<()> {
         if changes.is_empty() {
             write.commit()?;
             return Ok(());
         }
-        let mut pending = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         if let Err(error) = write.commit() {
-            *pending = None;
+            *pending = PendingChanges::default();
             return Err(error.into());
         }
-        if let Some(batch) = pending.as_mut() {
+        let membership = std::mem::take(&mut changes.membership);
+        if let Some(batch) = pending.membership.as_mut() {
+            batch.merge(membership);
+            if batch.len() > MAX_CHANGES {
+                pending.membership = None;
+            }
+        }
+        if let Some(batch) = pending.reclamation.as_mut() {
             batch.merge(changes);
             if batch.oversized() {
-                *pending = None;
+                pending.reclamation = None;
             }
         }
         drop(pending);
@@ -152,15 +176,49 @@ impl ReclamationJournal {
     }
 
     fn snapshot(&self, db: &Database) -> Result<(ReadTransaction, Option<ReclamationChanges>)> {
-        let mut pending = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         let read = db.begin_read()?;
-        let changes = pending.replace(ReclamationChanges::default());
+        let changes = pending.reclamation.replace(ReclamationChanges::default());
         drop(pending);
         Ok((read, changes))
     }
 
     fn invalidate(&self) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reclamation = None;
+    }
+
+    pub(in crate::store) fn residency(&self, db: &Database) -> Result<Option<BlobResidency>> {
+        let mut cache = self
+            .residency
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (read, changes) = {
+            let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+            if pending
+                .membership
+                .as_ref()
+                .is_some_and(MembershipChanges::is_empty)
+            {
+                drop(pending);
+                return Ok(cache.snapshot());
+            }
+            let read = db.begin_read()?;
+            let changes = pending.membership.replace(MembershipChanges::default());
+            (read, changes)
+        };
+        let result = cache.refresh(&read, changes);
+        if result.is_err() {
+            *cache = ResidencyCache::default();
+            self.pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .membership = None;
+        }
+        drop(cache);
+        result
     }
 }
 
