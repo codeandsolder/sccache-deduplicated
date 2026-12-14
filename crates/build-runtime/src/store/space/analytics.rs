@@ -1,131 +1,11 @@
-//! Read-only distinct-blob accounting. Never hold the mutation lock or invoke
-//! eviction while inspecting the store.
-use super::{
-    ActionKey, BLOB_ROOTS, BTreeMap, ContentId, DemandKind, Duration, NativeStore, PACKAGES,
-    PackageRecord, RESULT_ACTIONS, RESULTS, ReadableDatabase, ReadableMultimapTable, ReadableTable,
-    Result, Root, TREES, TreeId, UsageRecord, UsageRoot, anyhow, encoding, ensure, now_ms,
-    reuse_utility,
-};
-use crate::analytics::{BlobDemandObservation, CacheDistribution, DemandObservation};
+//! Read-only analytics over the shared reclamation index. No independent
+//! reverse-reference walk or repeated inode metadata sampling.
+use super::{Duration, NativeStore, Result, now_ms};
+use crate::analytics::CacheDistribution;
 use anyhow::Context as _;
+use redb::ReadableTable;
 
-#[derive(Default)]
-struct RootSummary {
-    usage: Option<UsageRecord>,
-    bytes: u64,
-    logical: u64,
-    allocated: u64,
-    pinned: bool,
-    unmeasured: bool,
-}
-
-// Resolve each immutable owner just once per index snapshot. A toolchain
-// tree or a shared result can own thousands of blobs; looking up its root
-// and aliases for each of those blobs needlessly rereads the same index pages.
-#[derive(Default)]
-struct OwnerRoots {
-    roots: BTreeMap<ContentId, Vec<(UsageRoot, Root)>>,
-}
-
-impl OwnerRoots {
-    fn extend(
-        &mut self,
-        owner: ContentId,
-        roots: &mut Vec<(UsageRoot, Root)>,
-        resolve: impl FnOnce() -> Result<Vec<(UsageRoot, Root)>>,
-    ) -> Result<()> {
-        use std::collections::btree_map::Entry;
-        let resolved = match self.roots.entry(owner) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(resolve()?),
-        };
-        roots.extend_from_slice(resolved);
-        Ok(())
-    }
-}
-
-fn record_eviction_summary(
-    report: &mut CacheDistribution,
-    root_summaries: &BTreeMap<UsageRoot, RootSummary>,
-    observed: u64,
-) {
-    for summary in root_summaries.values() {
-        if summary.pinned {
-            report.eviction.pinned_roots += 1;
-            continue;
-        }
-        let utility = reuse_utility(summary.usage.as_ref(), summary.bytes, observed);
-        report.eviction.record(
-            utility,
-            summary.logical,
-            (!summary.unmeasured).then_some(summary.allocated),
-        );
-    }
-}
-
-fn observe_roots(
-    pins: &super::super::Pins,
-    roots: &[(UsageRoot, Root)],
-    root_summaries: &mut BTreeMap<UsageRoot, RootSummary>,
-    id: ContentId,
-    logical: u64,
-    physical: Option<(u64, u64)>,
-) -> UsageRecord {
-    let mut usage = UsageRecord::default();
-    let reclaimable = roots
-        .first()
-        .zip(roots.last())
-        .is_some_and(|(first, last)| first.0 == last.0)
-        && !pins.blobs.contains_key(&id);
-    for group in roots.chunk_by(|first, second| first.0 == second.0) {
-        let usage_root = group[0].0;
-        let summary = root_summaries
-            .entry(usage_root)
-            .or_insert_with(|| RootSummary {
-                usage: pins.usage.get(&usage_root).copied(),
-                pinned: group.iter().any(|(_, root)| match root {
-                    Root::Action(action) => pins.actions.contains_key(action),
-                    Root::Tree(tree) => pins.trees.contains_key(tree),
-                    Root::Result(result) => pins
-                        .results
-                        .get(result)
-                        .is_some_and(|weak| weak.strong_count() != 0),
-                }),
-                ..Default::default()
-            });
-        summary.bytes = summary.bytes.saturating_add(logical);
-        if reclaimable {
-            summary.logical = summary.logical.saturating_add(logical);
-            if let Some((_, allocated)) = physical {
-                summary.allocated = summary.allocated.saturating_add(allocated);
-            } else {
-                summary.unmeasured = true;
-            }
-        }
-        if let Some(record) = summary.usage {
-            usage.hits = usage.hits.saturating_add(record.hits);
-            usage.last_used_ms = usage.last_used_ms.max(record.last_used_ms);
-        }
-    }
-    usage
-}
-
-fn content_observations(
-    pins: &crate::store::Pins,
-    id: ContentId,
-) -> [Option<DemandObservation>; 2] {
-    DemandKind::ALL.map(|kind| {
-        pins.usage
-            .get(&UsageRoot::Blob(id, kind))
-            .map(|record| DemandObservation {
-                hits: record.hits,
-                last_used_ms: record.last_used_ms,
-                generation: record.demand_generation,
-            })
-    })
-}
-
-fn start_distribution(
+pub(super) fn start_distribution(
     read: &redb::ReadTransaction,
     demand_generation: u64,
 ) -> Result<CacheDistribution> {
@@ -142,117 +22,20 @@ fn start_distribution(
 }
 
 impl NativeStore {
-    /// Summarize live blobs using one index snapshot and current root touches.
-    ///
-    /// A blob shared by multiple roots occupies storage once. Its observed
-    /// reuse is the sum of distinct immutable owner touches, not network
-    /// traffic. Publications also touch roots; these are not cache-hit counts.
-    /// Filesystem metadata is sampled best-effort because GC can race the read.
+    /// Summarize committed content and distinct immutable owner touches.
+    /// The physical ledger and incremental ownership graph are shared with
+    /// reclamation; observations are advisory rather than compiler hit counts.
     ///
     /// # Errors
     /// Returns an error on inconsistent index metadata or a database failure.
     pub fn cache_distribution(&self) -> Result<CacheDistribution> {
         #[cfg(target_os = "linux")]
         self.flush_input_demand()?;
-        let read = self.inner.db.begin_read()?;
-        let blobs = read.open_table(super::super::BLOBS)?;
-        let layouts = read.open_table(super::super::BLOB_LAYOUTS)?;
-        let birth = read.open_table(super::super::BLOB_BIRTH)?;
-        let allocations = super::super::allocation::allocated(&read)?;
-        let owners = read.open_multimap_table(BLOB_ROOTS)?;
-        let results = read.open_table(RESULTS)?;
-        let aliases = read.open_multimap_table(RESULT_ACTIONS)?;
-        let trees = read.open_table(TREES)?;
-        let packages = read.open_table(PACKAGES)?;
-        let observed = now_ms();
-        let mut report = start_distribution(&read, self.inner.demand_generation)?;
-        let mut root_summaries = BTreeMap::<UsageRoot, RootSummary>::new();
-        let mut owner_roots = OwnerRoots::default();
-        let mut roots = Vec::new();
-        for entry in blobs.iter()? {
-            let (id, size) = entry?;
-            let id = ContentId(*id.value());
-            let logical = size.value();
-            roots.clear();
-            for owner in owners.get(&id.0)? {
-                let owner = ContentId(*owner?.value());
-                owner_roots.extend(owner, &mut roots, || {
-                    if results.get(&owner.0)?.is_some() {
-                        return aliases
-                            .get(&owner.0)?
-                            .map(|action| {
-                                Ok((
-                                    UsageRoot::Result(crate::ResultId(owner.0)),
-                                    Root::Action(ActionKey(*action?.value())),
-                                ))
-                            })
-                            .collect();
-                    }
-                    if trees.get(&owner.0)?.is_some() {
-                        return Ok(vec![(
-                            UsageRoot::Tree(TreeId(owner.0)),
-                            Root::Tree(TreeId(owner.0)),
-                        )]);
-                    }
-                    if let Some(package) = packages.get(&owner.0)? {
-                        let package: PackageRecord = encoding().decode(package.value())?;
-                        return Ok(vec![(
-                            UsageRoot::Tree(package.tree),
-                            Root::Tree(package.tree),
-                        )]);
-                    }
-                    Err(anyhow!("unknown native blob owner"))
-                })?;
-            }
-            // Package records and their expanded tree may refer to the
-            // same root. Count distinct roots, not physical owner records.
-            roots.sort_unstable();
-            roots.dedup();
-            ensure!(!roots.is_empty(), "live blob has no referencing root");
-            let allocated = allocations
-                .get(&id.0)?
-                .context("missing indexed allocation")?
-                .value();
-            let encoding = super::super::Inner::indexed_encoding(&layouts, id)?;
-            let physical = std::fs::symlink_metadata(self.inner.physical_blob_path(id, encoding))
-                .ok()
-                .filter(std::fs::Metadata::is_file)
-                .map(|metadata| (metadata.len(), allocated));
-            let (usage, input, delivery) = {
-                let pins = self.inner.lock_pins()?;
-                let usage =
-                    observe_roots(&pins, &roots, &mut root_summaries, id, logical, physical);
-                let [input, delivery] = content_observations(&pins, id);
-                drop(pins);
-                (usage, input, delivery)
-            };
-            let age = (usage.last_used_ms != 0)
-                .then(|| observed.saturating_sub(usage.last_used_ms) / 1000);
-            let weight = report.record(
-                logical,
-                physical,
-                u64::try_from(roots.len())?,
-                (usage.last_used_ms != 0).then_some(usage.hits),
-                age,
-            );
-            let owner_count = roots.chunk_by(|a, b| a.0 == b.0).count();
-            report.record_demand(
-                weight,
-                u64::try_from(owner_count)?,
-                BlobDemandObservation {
-                    input,
-                    delivery,
-                    birth_generation: birth.get(&id.0)?.map_or(0, |value| value.value()),
-                    observed_ms: observed,
-                },
-            );
-        }
-        record_eviction_summary(&mut report, &root_summaries, observed);
-        Ok(report)
+        self.distribution_from_graph()
     }
 }
 
-/// Keeps an expensive analytics scan off scheduler and worker heartbeat paths.
+/// Keeps aggregation off scheduler and worker heartbeat paths.
 pub struct CacheAnalyticsSampler {
     receiver: std::sync::mpsc::Receiver<crate::analytics::CacheAnalyticsSample>,
     stop: std::sync::mpsc::Sender<()>,
@@ -325,38 +108,9 @@ impl NativeStore {
 mod tests {
     use super::*;
     use crate::{ActionFingerprint, ActionMode, Artifact, ResultManifest};
+    use crate::{ContentId, store::Eviction};
     use anyhow::Context;
-    use std::io::Cursor;
-
-    #[test]
-    fn owner_root_resolution_is_shared_across_blobs_and_deduplicated() -> Result<()> {
-        let owner = ContentId::of(b"result");
-        let alias = ContentId::of(b"another owner");
-        let usage = UsageRoot::Result(crate::ResultId(owner.0));
-        let root = (usage, Root::Action(ActionKey(ContentId::of(b"action").0)));
-        let other = (
-            usage,
-            Root::Action(ActionKey(ContentId::of(b"other action").0)),
-        );
-        let mut cache = OwnerRoots::default();
-        let mut roots = Vec::new();
-        cache.extend(owner, &mut roots, || Ok(vec![root, other]))?;
-        cache.extend(alias, &mut roots, || Ok(vec![root]))?;
-        roots.sort_unstable();
-        roots.dedup();
-        assert_eq!(roots.len(), 2);
-        // All remaining blobs of those immutable owners must reuse the
-        // exact root expansions, including their overlapping aliases.
-        roots.clear();
-        cache.extend(owner, &mut roots, || Err(anyhow!("duplicate owner lookup")))?;
-        cache.extend(alias, &mut roots, || Err(anyhow!("duplicate owner lookup")))?;
-        roots.sort_unstable();
-        roots.dedup();
-        assert_eq!(roots.len(), 2);
-        assert!(roots.contains(&root));
-        assert!(roots.contains(&other));
-        Ok(())
-    }
+    use std::{collections::BTreeMap, io::Cursor};
 
     #[test]
     fn shared_result_is_counted_once_with_all_action_touches() -> Result<()> {
@@ -395,7 +149,7 @@ mod tests {
             vec![stage, second],
             ActionMode::Reuse,
         )?;
-        store.publish(&fingerprint(b"b"), &manifest, vec![], ActionMode::Reuse)?;
+        let second = store.publish(&fingerprint(b"b"), &manifest, vec![], ActionMode::Reuse)?;
         let lease = store.lookup(first.action)?.context("missing result")?;
         let report = store.cache_distribution()?;
         assert_eq!(report.total.objects, 2);
@@ -403,6 +157,22 @@ mod tests {
         assert_eq!(report.referenced_bytes, 22);
         assert_eq!(report.total.touches, 6);
         assert_eq!(report.total.byte_touches, 33);
+        assert_eq!(
+            report
+                .size
+                .iter()
+                .map(|bucket| bucket.weight.touches)
+                .sum::<u128>(),
+            6
+        );
+        assert_eq!(
+            report
+                .size
+                .iter()
+                .map(|bucket| bucket.weight.byte_touches)
+                .sum::<u128>(),
+            33
+        );
         assert_eq!(report.total.measured_objects, 2);
         assert_eq!(report.eviction.pinned_roots, 1);
         assert_eq!(report.eviction.zero_logical_roots, 0);
@@ -423,6 +193,30 @@ mod tests {
                 .sum::<u64>(),
             11
         );
+        assert!(matches!(
+            store.evict(first.action)?,
+            Eviction::Removed { .. }
+        ));
+        let after = store.cache_distribution()?;
+        assert_eq!(after.referenced_bytes, 11);
+        assert_eq!(after.total, report.total);
+        assert_eq!(after.size, report.size);
+        let third = store.publish(&fingerprint(b"c"), &manifest, vec![], ActionMode::Reuse)?;
+        let after = store.cache_distribution()?;
+        assert_eq!(after.referenced_bytes, 22);
+        assert_eq!(after.total.touches, 8);
+        assert!(matches!(
+            store.evict(third.action)?,
+            Eviction::Removed { .. }
+        ));
+        assert!(matches!(
+            store.evict(second.action)?,
+            Eviction::Removed { .. }
+        ));
+        let empty = store.cache_distribution()?;
+        assert_eq!(empty.total.objects, 0);
+        assert!(empty.size.is_empty());
+        assert_eq!(empty.referenced_bytes, 0);
         Ok(())
     }
 }

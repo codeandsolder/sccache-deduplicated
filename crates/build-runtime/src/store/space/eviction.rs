@@ -1,10 +1,10 @@
 //! Maintain reclamation candidates from committed ownership and observation deltas.
 //! Physical allocation is always counted once; the ranking is a heuristic,
 //! not an authorization to retire a leased or changed root.
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use redb::{Database, ReadTransaction, ReadableDatabase, WriteTransaction};
 
 use super::{EvictionObservation, EvictionTarget, Root, UsageRecord, UsageRoot, now_ms};
@@ -95,14 +95,18 @@ const MAX_CHANGES: usize = 262_144;
 
 #[derive(Default)]
 pub(in crate::store) struct ReclamationChanges {
-    blobs: HashSet<ContentId>,
+    blobs: HashMap<ContentId, Option<u64>>,
     roots: HashSet<EvictionTarget>,
     membership: MembershipChanges,
 }
 
 impl ReclamationChanges {
     pub(in crate::store) fn blob(&mut self, id: ContentId) {
-        self.blobs.insert(id);
+        self.blobs.entry(id).or_insert(None);
+    }
+
+    pub(in crate::store) fn installed(&mut self, id: ContentId, stored: u64) {
+        self.blobs.insert(id, Some(stored));
     }
 
     pub(in crate::store) fn membership(&mut self, id: ContentId, present: bool) {
@@ -119,7 +123,13 @@ impl ReclamationChanges {
     }
 
     fn merge(&mut self, other: Self) {
-        self.blobs.extend(other.blobs);
+        for (id, stored) in other.blobs {
+            if let Some(stored) = stored {
+                self.installed(id, stored);
+            } else {
+                self.blob(id);
+            }
+        }
         self.roots.extend(other.roots);
     }
 
@@ -251,6 +261,24 @@ impl NativeStore {
     }
 
     pub(super) fn plan_evictions_for(&self, limit: usize, needed: u64) -> Result<EvictionPlan> {
+        self.with_reclamation_graph(false, |graph, _, now| {
+            graph.rebase(now)?;
+            graph.refresh_ranks()?;
+            Ok(graph.select(limit, needed))
+        })
+    }
+
+    pub(super) fn distribution_from_graph(&self) -> Result<crate::analytics::CacheDistribution> {
+        self.with_reclamation_graph(true, |graph, report, now| {
+            graph.distribution(report.context("missing analytics snapshot")?, now)
+        })
+    }
+
+    fn with_reclamation_graph<T>(
+        &self,
+        analytics: bool,
+        inspect: impl FnOnce(&mut Graph, Option<crate::analytics::CacheDistribution>, u64) -> Result<T>,
+    ) -> Result<T> {
         let mut index = self
             .inner
             .reclamation
@@ -261,7 +289,7 @@ impl NativeStore {
             let now = now_ms();
             let (graph, touched, reset) =
                 if let (Some(graph), Some(changes)) = (index.0.as_mut(), changes) {
-                    let touched = graph.sync(&read, changes)?;
+                    let touched = graph.sync(&read, changes, self)?;
                     (graph, touched, false)
                 } else {
                     (
@@ -270,11 +298,19 @@ impl NativeStore {
                         true,
                     )
                 };
-            drop(read);
-            graph.observe_live(self, touched, reset)?;
-            graph.rebase(now)?;
-            graph.refresh_ranks()?;
-            Ok(graph.select(limit, needed))
+            let report = if analytics {
+                graph.observe_live(self, touched, reset)?;
+                graph.enable_analytics(&read, self)?;
+                let report =
+                    super::analytics::start_distribution(&read, self.inner.demand_generation)?;
+                drop(read);
+                Some(report)
+            } else {
+                drop(read);
+                graph.observe_live(self, touched, reset)?;
+                None
+            };
+            inspect(graph, report, now)
         })();
         if result.is_err() {
             index.0 = None;

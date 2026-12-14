@@ -75,6 +75,18 @@ impl CacheWeight {
         self.touches = self.touches.saturating_add(other.touches);
         self.byte_touches = self.byte_touches.saturating_add(other.byte_touches);
     }
+
+    #[cfg(feature = "store")]
+    pub(crate) const fn subtract(&mut self, other: &Self) {
+        self.objects -= other.objects;
+        self.logical_bytes -= other.logical_bytes;
+        self.stored_bytes -= other.stored_bytes;
+        self.allocated_bytes -= other.allocated_bytes;
+        self.measured_objects -= other.measured_objects;
+        self.measured_logical_bytes -= other.measured_logical_bytes;
+        self.touches -= other.touches;
+        self.byte_touches -= other.byte_touches;
+    }
 }
 
 /// Inclusive upper bound; None is the unknown/unobserved category.
@@ -91,52 +103,6 @@ pub struct DemandCohort {
     pub age_seconds: Vec<CacheBucket>,
     pub in_epoch: CacheWeight,
     pub retained_in_epoch: CacheWeight,
-}
-
-#[cfg(feature = "store")]
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct DemandObservation {
-    pub hits: u64,
-    pub last_used_ms: u64,
-    pub generation: u64,
-}
-
-#[cfg(feature = "store")]
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct BlobDemandObservation {
-    pub input: Option<DemandObservation>,
-    pub delivery: Option<DemandObservation>,
-    pub birth_generation: u64,
-    pub observed_ms: u64,
-}
-
-#[cfg(feature = "store")]
-impl DemandCohort {
-    fn record(
-        &mut self,
-        weight: &CacheWeight,
-        observation: Option<DemandObservation>,
-        retained: bool,
-        generation: u64,
-        observed_ms: u64,
-    ) -> bool {
-        let mut weight = weight.clone();
-        weight.touches = u128::from(observation.map_or(0, |event| event.hits));
-        weight.byte_touches = u128::from(weight.logical_bytes) * weight.touches;
-        record_age_bucket(
-            &mut self.age_seconds,
-            observation.map(|event| observed_ms.saturating_sub(event.last_used_ms) / 1000),
-            &weight,
-        );
-        let current = observation.is_some_and(|event| event.generation == generation);
-        if current {
-            self.in_epoch.add(&weight);
-            if retained {
-                self.retained_in_epoch.add(&weight);
-            }
-        }
-        current
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -234,59 +200,31 @@ impl CacheDistribution {
             touches: u128::from(touches.unwrap_or_default()),
             byte_touches: u128::from(logical) * u128::from(touches.unwrap_or_default()),
         };
-        self.total.add(&weight);
-        self.referenced_bytes = self
-            .referenced_bytes
-            .saturating_add(u128::from(logical) * u128::from(references));
         insert(&mut self.size, Some(log_bucket(logical)), &weight);
-        insert(&mut self.frequency, touches.map(log_bucket), &weight);
-        record_age_bucket(&mut self.age_seconds, age, &weight);
+        self.record_group(&weight, references, touches, age);
         weight
     }
 
-    #[cfg(feature = "store")]
-    pub(crate) fn record_demand(
+    // All members of an ownership group have the same root-use frequency
+    // and last access. Their physical weights can be combined before
+    // recording the distribution, without walking individual content IDs.
+    pub(crate) fn record_group(
         &mut self,
-        mut weight: CacheWeight,
+        weight: &CacheWeight,
         references: u64,
-        observation: BlobDemandObservation,
+        touches: Option<u64>,
+        age: Option<u64>,
     ) {
-        self.owner_references = self.owner_references.saturating_add(references);
-        if references > 1 {
-            self.shared_objects += 1;
-            self.shared_allocated_bytes = self
-                .shared_allocated_bytes
-                .saturating_add(weight.allocated_bytes);
-        }
-        let retained = observation.birth_generation < self.demand_generation;
-        let input_current = self.input_demand.record(
-            &weight,
-            observation.input,
-            retained,
-            self.demand_generation,
-            observation.observed_ms,
-        );
-        let delivery_current = self.delivery_demand.record(
-            &weight,
-            observation.delivery,
-            retained,
-            self.demand_generation,
-            observation.observed_ms,
-        );
-        if retained {
-            // The union reports distinct bytes rather than multiplying
-            // allocation by owner aliases or by demand categories.
-            weight.touches = 0;
-            weight.byte_touches = 0;
-            self.retained_at_epoch.add(&weight);
-            if input_current || delivery_current {
-                self.retained_reused_in_epoch.add(&weight);
-            }
-        }
+        self.total.add(weight);
+        self.referenced_bytes = self
+            .referenced_bytes
+            .saturating_add(u128::from(weight.logical_bytes) * u128::from(references));
+        insert(&mut self.frequency, touches.map(log_bucket), weight);
+        record_age_bucket(&mut self.age_seconds, age, weight);
     }
 }
 
-const fn log_bucket(value: u64) -> u64 {
+pub(crate) const fn log_bucket(value: u64) -> u64 {
     if value == 0 {
         0
     } else {
