@@ -3067,6 +3067,7 @@ LLVM version: 6.0",
         assert!(matches!(alias.driver, D::Gcc { cxx: true, .. }));
         assert_eq!(alias.digest, ContentId::of(b"gcc"));
         assert!(environment.file(Path::new("/bin/missing"))?.is_none());
+        drop(layout);
         drop(environment);
         let discovery = CompilerDiscovery {
             native_digests: Some(Arc::default()),

@@ -665,6 +665,7 @@ fn managed_compound_driver_uses_installed_tools_and_captures_external_ones() -> 
         .environment
         .insert("LD_LIBRARY_PATH".into(), root.as_os_str().to_owned());
     assert!(!covered(&driver, &capture)?);
+    drop(layout);
     drop(managed);
     drop(transport);
     broker.join().expect("installation broker panicked")?;
