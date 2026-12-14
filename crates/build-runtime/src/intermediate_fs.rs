@@ -19,9 +19,8 @@ use std::{
 
 mod operations;
 mod registry;
+use crate::content_spool::{self as spool, ContentLane, Spool};
 pub use registry::{RegistryMount, RegistryPublisher};
-mod spool;
-use spool::Spool;
 
 const TTL: Duration = Duration::ZERO;
 const INTERNAL: &str = "user.sccache.internal-reference";
@@ -336,28 +335,6 @@ impl Namespace {
 const CONTENT_WORKERS: usize = 4;
 const AUTHORIZATION_WORKERS: usize = 1;
 const LOCAL_COMPLETION_WORKERS: usize = 1;
-
-#[derive(Clone)]
-struct ContentLane(Arc<tokio::sync::Semaphore>);
-
-impl ContentLane {
-    fn new(width: usize) -> Self {
-        Self(Arc::new(tokio::sync::Semaphore::new(width)))
-    }
-
-    async fn run<T: Send + 'static>(
-        &self,
-        work: impl FnOnce() -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        let permit = Arc::clone(&self.0).acquire_owned().await?;
-        tokio::task::spawn_blocking(move || {
-            let result = work();
-            drop(permit);
-            result
-        })
-        .await?
-    }
-}
 
 struct IntermediateFs {
     content_runtime: tokio::runtime::Runtime,

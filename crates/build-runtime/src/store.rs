@@ -867,6 +867,8 @@ struct Inner {
     space_policy: Option<SpacePolicy>,
     allocation_policy: allocation::AllocationPolicy,
     physical_encoding: BlobEncoding,
+    #[cfg(target_os = "linux")]
+    decoded_spools: crate::content_spool::Cache,
     integrity: integrity::Integrity,
     deferred_allocations: Mutex<allocation::Deferred>,
     space: Mutex<space::SpaceState>,
@@ -1858,7 +1860,11 @@ impl NativeStore {
 
     #[cfg(target_os = "linux")]
     fn drop_idle_views(&self, only: Option<crate::TreeId>) -> Result<()> {
-        self.resident.drop_idle(only)
+        self.resident.drop_idle(only)?;
+        if only.is_none() {
+            self.inner.decoded_spools.drop_idle()?;
+        }
+        Ok(())
     }
 
     /// Open or initialize an exclusive store and recover unreferenced files.
@@ -2189,6 +2195,13 @@ impl NativeStore {
             BlobEncoding::ZstdChunks
         };
         #[cfg(target_os = "linux")]
+        let decoded_spools = {
+            use crate::content_spool::{Cache, ContentLane, Limits};
+            let scratch = root.join("staging");
+            let limits = Limits::for_store(&scratch, space_policy)?;
+            Cache::new(&scratch, limits, ContentLane::new(1))?
+        };
+        #[cfg(target_os = "linux")]
         let incremental_generation = AtomicU64::new(incremental::generation(&db)?);
         #[cfg(target_os = "linux")]
         let incremental_incarnation = incremental::incarnation(&db)?;
@@ -2212,6 +2225,8 @@ impl NativeStore {
             space_policy,
             allocation_policy,
             physical_encoding,
+            #[cfg(target_os = "linux")]
+            decoded_spools,
             integrity: integrity::Integrity::default(),
             deferred_allocations: Mutex::default(),
             space: Mutex::default(),

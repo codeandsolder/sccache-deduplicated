@@ -754,6 +754,25 @@ package archives retain exact bytes. An existing indexed object retains its
 physical encoding; new writes and repairs use the store's selected encoding.
 Logical content IDs and the wire protocol are unchanged.
 
+Execution views open ordinary CAS files directly. Encoded cold objects are
+decoded once on demand into a shared bounded anonymous backing file per
+logical blob; different virtual trees and open handles reuse this backing.
+The same verified spool implementation serves Cargo intermediates and
+registry projections (those caches remain build-scoped). Worker decoded
+scratch is bounded by available space, the configured resident ceiling
+when present, and descriptor limits. Idle scratch is reclaimed before
+CAS eviction; if all scratch capacity is pinned, encoded range reads
+remain available without reserving more scratch. Immutable FUSE mounts
+negotiate kernel backing-file passthrough when the kernel supports it and
+the daemon already holds CAP_SYS_ADMIN, retaining the registered backing
+ID until the final handle is released. Other mounts serve positional
+reads from the same ordinary backing. Immutable directory entries include
+attributes when READDIRPLUS is negotiated and missing paths are cached
+for the lifetime of the metadata TTL. Indexed presence and physical
+transfer access validate the fixed header and inode attestation without
+building a frame index; logical decode or new verification loads the
+layout when needed.
+
 The application currently bounds sessions, transfer sizes and concurrent
 uploads. Store admission uses allocatable filesystem bytes (statvfs), not
 logical blob lengths, so compressed and block-cloned ZFS content is not

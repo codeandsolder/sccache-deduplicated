@@ -2028,7 +2028,7 @@ fn unknown_stream_reserves_header_before_read_and_releases_on_failure() -> Resul
         fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
             let forecast = self
                 .0
-                .staging_forecast(0, store.physical_encoding())
+                .staging_forecast(0, self.0.physical_encoding())
                 .map_err(std::io::Error::other)?;
             let status = self.0.space_status().map_err(std::io::Error::other)?;
             assert_eq!(status.forecast_bytes, Some(forecast));
