@@ -289,6 +289,7 @@ pub struct CompilerResultIdentity {
 /// #     Ok(ExecutionSpec {
 /// #         unkeyed_environment: BTreeSet::new(),
 /// #         late_link: None,
+/// #         incremental_auxiliary: None,
 /// #         rust_argument_offset: None,
 /// #         incremental_toolchain: None,
 /// #         early_outputs: std::collections::BTreeSet::new(),
@@ -330,6 +331,8 @@ pub struct ExecutionSpec {
     /// Execution-only environment inputs, whose values do not invalidate cached results.
     pub unkeyed_environment: BTreeSet<Vec<u8>>,
     pub late_link: Option<crate::wire::LinkContinuation>,
+    /// Content identity of explicitly admitted auxiliary inputs outside rustc's normal source/extern graph.
+    pub incremental_auxiliary: Option<ContentId>,
     /// Offset of the logical Rust argv in the command (including wrapped compilers).
     pub rust_argument_offset: Option<usize>,
     /// Selected compiler implementation for compatible incremental state.
@@ -786,6 +789,7 @@ mod tests {
         Ok(ExecutionSpec {
             unkeyed_environment: std::collections::BTreeSet::new(),
             late_link: None,
+            incremental_auxiliary: None,
             rust_argument_offset: None,
             incremental_toolchain: Some(ContentId::of(b"test-toolchain")),
             early_outputs: std::collections::BTreeSet::new(),

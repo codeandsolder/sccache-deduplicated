@@ -9,6 +9,11 @@ use super::{
 use anyhow::ensure;
 use std::{collections::BTreeMap, sync::Arc};
 
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+mod declared;
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) use declared::declared;
+
 pub(super) struct Probe {
     pub(super) scratch: Arc<tempfile::TempDir>,
     roots: BTreeMap<PathBuf, PathBuf>,

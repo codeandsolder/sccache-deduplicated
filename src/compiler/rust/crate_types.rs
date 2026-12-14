@@ -21,6 +21,29 @@ impl EffectiveCrateTypes {
         )
     }
 
+    pub(super) fn explicit(arguments: &[Argument<ArgData>]) -> Option<Self> {
+        if arguments
+            .iter()
+            .any(|arg| matches!(arg, Argument::UnknownFlag(flag) if flag == "--test"))
+        {
+            return Some(Self::new(["bin".into()]));
+        }
+        let types = arguments
+            .iter()
+            .filter_map(|arg| match arg.get_data() {
+                Some(ArgData::CrateType(types)) => Some(types.clone().into_canonical_arg()),
+                _ => None,
+            })
+            .flat_map(|types| types.split(',').map(str::to_owned).collect::<Vec<_>>())
+            .collect::<BTreeSet<_>>();
+        (!types.is_empty()).then(|| Self::new(types))
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    pub(super) fn names(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(String::as_str)
+    }
+
     pub(super) fn archives(&self) -> CrateTypes {
         CrateTypes {
             rlib: self.0.contains("rlib"),
@@ -113,14 +136,11 @@ pub(super) async fn discover<T: CommandCreatorSync>(
     {
         return Ok(EffectiveCrateTypes::new(["bin".into()]));
     }
-    let explicit = arguments
-        .iter()
-        .filter_map(|arg| match arg.get_data() {
-            Some(ArgData::CrateType(types)) => Some(types.clone().into_canonical_arg()),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    let mut types = if explicit.is_empty() {
+    let explicit = EffectiveCrateTypes::explicit(arguments);
+    let explicit_types = explicit.is_some();
+    let mut types = if let Some(types) = explicit {
+        types
+    } else {
         // Parse-only, no module expansion, output creation or codegen. The
         // original invocation is unmodified, including its source attributes.
         let mut query = vec![
@@ -134,14 +154,8 @@ pub(super) async fn discover<T: CommandCreatorSync>(
         compiler
             .parsed_fact(creator, &query, stdin, root_identity, root_crate_types)
             .await?
-    } else {
-        EffectiveCrateTypes::new(
-            explicit
-                .iter()
-                .flat_map(|types| types.split(',').map(str::to_owned)),
-        )
     };
-    if !explicit.is_empty()
+    if explicit_types
         && !arguments
             .iter()
             .any(|arg| matches!(arg.get_data(), Some(ArgData::Target(_))))

@@ -243,6 +243,8 @@ pub struct RustCompilation {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     incremental: bool,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    incremental_auxiliary_inputs: BTreeSet<PathBuf>,
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
     result_policy: super::packaging::RustResultPolicy,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     standalone_source_projection: bool,
@@ -1228,18 +1230,36 @@ fn cargo_manifest_input(env_vars: &[(OsString, OsString)], cwd: &Path) -> Option
 }
 
 #[derive(Default)]
-struct DeclaredRustInputs {
-    files: Vec<PathBuf>,
+pub(super) struct DeclaredRustInputs {
+    pub(super) files: Vec<PathBuf>,
     environment: BTreeSet<OsString>,
 }
 
 /// Explicit inputs consumed by compiler extensions through untracked APIs.
 fn cargo_manifest_declared_inputs(manifest: &Path) -> Result<DeclaredRustInputs> {
     let text = fs::read_to_string(manifest)?;
-    let document: toml::Value = toml::from_str(&text).with_context(|| {
+    let directory = manifest.parent().context("Cargo manifest has no parent")?;
+    let result = parse_declared_rust_inputs(&text, directory)?;
+    for file in &result.files {
+        anyhow::ensure!(
+            fs::metadata(file)
+                .with_context(|| format!("declared compiler input {}", file.display()))?
+                .is_file(),
+            "declared sccache input must be a regular file: {}",
+            file.display()
+        );
+    }
+    Ok(result)
+}
+
+pub(super) fn parse_declared_rust_inputs(
+    text: &str,
+    directory: &Path,
+) -> Result<DeclaredRustInputs> {
+    let document: toml::Value = toml::from_str(text).with_context(|| {
         format!(
             "parse compiler input declarations in {}",
-            manifest.display()
+            directory.display()
         )
     })?;
     let Some(metadata) = document
@@ -1249,7 +1269,6 @@ fn cargo_manifest_declared_inputs(manifest: &Path) -> Result<DeclaredRustInputs>
     else {
         return Ok(DeclaredRustInputs::default());
     };
-    let directory = manifest.parent().context("Cargo manifest has no parent")?;
     let mut result = DeclaredRustInputs::default();
     if let Some(inputs) = metadata.get("inputs") {
         for input in inputs
@@ -1265,15 +1284,7 @@ fn cargo_manifest_declared_inputs(manifest: &Path) -> Result<DeclaredRustInputs>
                 !path.as_os_str().is_empty() && path.is_relative(),
                 "sccache input must be relative to the manifest"
             );
-            let file = directory.join(path);
-            anyhow::ensure!(
-                fs::metadata(&file)
-                    .with_context(|| format!("declared compiler input {}", file.display()))?
-                    .is_file(),
-                "declared sccache input must be a regular file: {}",
-                file.display()
-            );
-            result.files.push(file);
+            result.files.push(directory.join(path));
         }
         result.files.sort();
         result.files.dedup();
@@ -2342,6 +2353,12 @@ impl CompilerQuery<'_> {
         creator: &T,
         compiler_identity: ContentId,
     ) -> Result<BTreeMap<String, super::rust_target::LinkTargetSpec>> {
+        // The serialized catalog now also includes output affixes. A different
+        // typed memo identity avoids interpreting an older compact record.
+        let compiler_identity = ContentId(
+            sccache_binary_codec::encoding()
+                .digest(b"rust-target-catalog-output-affixes-v1", &compiler_identity)?,
+        );
         let environment = synthetic_query_environment(self.environment, false);
         let query = CompilerQuery {
             environment: &environment,
@@ -4102,7 +4119,7 @@ where
         }
 
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let external_linkers =
+        let (external_linkers, discovered_crate_types) =
             if native_discovery && self.parsed_args.link_mode != RustLinkMode::None {
                 let unstable = native_unstable_permission(&self.version, &env_vars)
                     .allows(Some(&self.parsed_args.crate_name));
@@ -4128,12 +4145,20 @@ where
                 if !types.requires_split_link() {
                     self.parsed_args.link_mode = RustLinkMode::None;
                 }
-                types.external_linkers()
+                (types.external_linkers(), Some(types))
             } else {
-                0
+                (0, None)
             };
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let builtin_link_target = if external_linkers != 0 && target_spec.is_none() {
+        let builtin_link_target = if target_spec.is_none()
+            && (external_linkers != 0
+                || (native_discovery
+                    && self.parsed_args.emit.contains("link")
+                    && (self.parsed_args.crate_types.staticlib
+                        || self.parsed_args.crate_types.cdylib)
+                    && !native_unstable_permission(&self.version, &env_vars)
+                        .allows(Some(&self.parsed_args.crate_name))))
+        {
             Some(match builtin_target {
                 Some(spec) => spec,
                 None => CompilerQuery {
@@ -4340,6 +4365,26 @@ where
         let unstable_options = native_unstable_permission(&self.version, &env_vars)
             .allows(Some(&self.parsed_args.crate_name));
         let binary_dependencies = native_discovery && unstable_options;
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let declared_outputs = if native_discovery && !binary_dependencies {
+            let custom = target_spec
+                .filter(|_| self.parsed_args.emit.contains("link"))
+                .map(|path| -> Result<super::rust_target::LinkTargetSpec> {
+                    Ok(serde_json::from_slice(&fs::read(path)?)?)
+                })
+                .transpose()?;
+            outputs::declared(
+                &self.parsed_args,
+                &effective_arguments,
+                &cwd,
+                discovered_crate_types.as_ref(),
+                custom.as_ref().or(builtin_link_target.as_ref()),
+            )?
+        } else {
+            None
+        };
+        #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+        let declared_outputs: Option<Vec<String>> = None;
         // rustc's crate locator selects metadata-only inputs for rlib and
         // metadata outputs; link-aware binary dep-info reports all selected
         // library flavors for linked outputs, including forced externs.
@@ -4695,7 +4740,9 @@ where
             target_json_hash,
             outputs
         )?;
-        let outputs = if native_discovery
+        let outputs = if declared_outputs.is_some() {
+            declared_outputs
+        } else if native_discovery
             && linked_outputs.is_none()
             && link_names.is_none()
             && (self.parsed_args.exact_outputs || self.parsed_args.metadata_only_output.is_none())
@@ -5687,6 +5734,14 @@ where
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 incremental: self.parsed_args.incremental == IncrementalMode::WorkerPrivate,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                incremental_auxiliary_inputs: declared_inputs
+                    .iter()
+                    .chain(&abs_staticlibs)
+                    .chain(&archive_lookup_paths)
+                    .chain(&archive_members)
+                    .cloned()
+                    .collect(),
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 standalone_source_projection,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 private_output_directory: relocate_output_directory
@@ -5962,6 +6017,10 @@ impl Compilation for RustCompilation {
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "partition selected compiler, auxiliary and source inputs in one packaging transaction"
+    )]
     fn into_native_packaging(
         self: Box<Self>,
         path_transformer: dist::PathTransformer,
@@ -5971,6 +6030,7 @@ impl Compilation for RustCompilation {
             !is_clippy_driver(&self.executable) && virtual_source_locations(&self.arguments);
         let Self {
             inputs,
+            incremental_auxiliary_inputs,
             generated_files,
             crate_link_paths,
             projected_dependency_dirs,
@@ -6035,6 +6095,10 @@ impl Compilation for RustCompilation {
                 )
             });
         let inputs_packager = RustInputsPackager {
+            incremental_auxiliary_inputs: incremental_auxiliary_inputs
+                .into_iter()
+                .filter(|path| !path.starts_with(&sysroot) && !path.starts_with(&physical_sysroot))
+                .collect(),
             input_dirs,
             projected_dependency_dirs,
 
@@ -6178,6 +6242,7 @@ fn rust_input_directories(
 
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 pub(super) struct RustInputsPackager {
+    incremental_auxiliary_inputs: BTreeSet<PathBuf>,
     input_dirs: Vec<PathBuf>,
     projected_dependency_dirs: BTreeSet<PathBuf>,
 
@@ -6230,6 +6295,7 @@ inputs = ["wayland.xml"]
     assert!(inputs.contains(&protocol));
 
     let packager = RustInputsPackager {
+        incremental_auxiliary_inputs: BTreeSet::new(),
         projected_dependency_dirs: BTreeSet::new(),
         codegen_only: std::collections::BTreeSet::new(),
         link_metadata: std::collections::BTreeSet::new(),
@@ -6283,6 +6349,7 @@ fn test_native_tree_includes_clippy_config_files_and_empty_directory() -> Result
         let mut transformer = dist::PathTransformer::new();
         transformer.add_root_mapping(policy.clone(), "/clippy-config");
         let packager = RustInputsPackager {
+            incremental_auxiliary_inputs: BTreeSet::new(),
             projected_dependency_dirs: BTreeSet::new(),
             codegen_only: std::collections::BTreeSet::new(),
             link_metadata: std::collections::BTreeSet::new(),
@@ -6529,6 +6596,7 @@ fn native_rust_inputs_retain_complete_dependency_artifacts() -> Result<()> {
     let mut transformer = dist::PathTransformer::new();
     transformer.add_root_mapping(source, "/work");
     let packager = RustInputsPackager {
+        incremental_auxiliary_inputs: BTreeSet::new(),
         projected_dependency_dirs: BTreeSet::new(),
         codegen_only: std::collections::BTreeSet::new(),
         link_metadata: std::collections::BTreeSet::new(),
@@ -6597,6 +6665,7 @@ fn canonical_native_generated_inputs_have_stable_metadata_across_leases() -> Res
         transformer.add_root_mapping(source.clone(), "/build");
         transformer.add_root_mapping(generated, "/intermediate");
         let packager = RustInputsPackager {
+            incremental_auxiliary_inputs: BTreeSet::new(),
             projected_dependency_dirs: BTreeSet::new(),
             codegen_only: std::collections::BTreeSet::new(),
             link_metadata: std::collections::BTreeSet::new(),
@@ -6673,6 +6742,7 @@ fn physical_native_generated_inputs_have_stable_delivery_metadata() -> Result<()
     let capture = || -> Result<_> {
         let transformer = dist::PathTransformer::new();
         let packager = RustInputsPackager {
+            incremental_auxiliary_inputs: BTreeSet::new(),
             projected_dependency_dirs: BTreeSet::new(),
             codegen_only: std::collections::BTreeSet::new(),
             link_metadata: std::collections::BTreeSet::new(),
@@ -6719,6 +6789,7 @@ fn selected_rust_dependency_aliases_have_stable_delivery_metadata() -> Result<()
     let inputs = vec![source.clone(), alias, transitive.clone()];
     let capture = || -> Result<_> {
         let packager = RustInputsPackager {
+            incremental_auxiliary_inputs: BTreeSet::new(),
             projected_dependency_dirs: BTreeSet::new(),
             codegen_only: std::collections::BTreeSet::new(),
             link_metadata: std::collections::BTreeSet::new(),
@@ -6757,6 +6828,7 @@ impl RustInputsPackager {
     fn discover(self) -> Result<pkg::CompilerInputs> {
         let Self {
             inputs,
+            incremental_auxiliary_inputs,
             codegen_only,
             link_metadata,
             link_archives,
@@ -6799,11 +6871,14 @@ impl RustInputsPackager {
                     }
                 }
             } else {
-                plan.file_with_role(
+                let placement = plan.record_file(
                     &input_path,
                     |resolved| generated_files.get(resolved).cloned(),
                     role,
                 )?;
+                if incremental_auxiliary_inputs.contains(&input_path) {
+                    plan.incremental_auxiliary_file(&placement)?;
+                }
             }
         }
         for directory in input_dirs {
@@ -10948,6 +11023,8 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 incremental: false,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                incremental_auxiliary_inputs: BTreeSet::new(),
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 standalone_source_projection: false,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 private_output_directory: None,
@@ -11346,6 +11423,8 @@ const _: () = {{
             managed_implementation: None,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             incremental: false,
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            incremental_auxiliary_inputs: BTreeSet::new(),
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             standalone_source_projection: false,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
