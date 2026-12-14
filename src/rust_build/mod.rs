@@ -552,7 +552,7 @@ fn execute_once(
         }
         return Ok(0);
     }
-    let managed = managed_toolchain::select(&args, &cwd, &settings, args.offline)?;
+    let managed = managed_toolchain::select(args, &cwd, &settings, args.offline)?;
     let installation = managed.as_ref().map(managed_toolchain::Installation::root);
     if args.mode == Mode::Fmt {
         return metadata::format_sources(
