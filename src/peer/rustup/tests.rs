@@ -78,3 +78,54 @@ target = "host"
     assert!(Inventory::read(temp.path(), false).is_err());
     Ok(())
 }
+
+#[test]
+fn release_selects_host_and_requested_targets_without_rustup_or_cargo() -> Result<()> {
+    let mut manifest = String::from(
+        "manifest-version = \"2\"\ndate = \"2026-11-22\"\n[renames.rustfmt]\nto = \"rustfmt-preview\"\n",
+    );
+    for (name, targets) in [
+        ("rustc", &["host"][..]),
+        ("rust-std", &["host", "wasm32-unknown-unknown"][..]),
+        ("rust-src", &["*"][..]),
+        ("rustfmt-preview", &["host"][..]),
+        ("cargo", &["host"][..]),
+    ] {
+        use std::fmt::Write as _;
+        writeln!(
+            manifest,
+            "[pkg.{name}]\nversion = \"1.102.0-nightly (abc 2026-11-21)\""
+        )?;
+        for target in targets {
+            writeln!(
+                manifest,
+                "[pkg.{name}.target.\"{target}\"]\navailable = true\nxz_url = \"https://static.rust-lang.org/dist/2026-11-22/{name}.tar.xz\"\nxz_hash = \"{}\"",
+                "11".repeat(32)
+            )?;
+        }
+    }
+    let channel = toml::from_str(&manifest)?;
+    let selection = Inventory::from_release(
+        &channel,
+        "host",
+        &["wasm32-unknown-unknown".into(), "host".into()],
+        &["rust-src".into(), "rustfmt".into()],
+    )?;
+    assert_eq!(
+        selection
+            .selected
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        [
+            "rust-src",
+            "rust-std-host",
+            "rust-std-wasm32-unknown-unknown",
+            "rustc-host",
+            "rustfmt-preview-host"
+        ]
+    );
+    assert!(selection.compilers.contains_key(b"bin/rustc".as_slice()));
+    assert!(Inventory::from_release(&channel, "host", &["unknown-target".into()], &[]).is_err());
+    Ok(())
+}

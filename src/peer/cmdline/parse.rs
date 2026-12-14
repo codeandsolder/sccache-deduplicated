@@ -75,47 +75,7 @@ fn get_clap_command() -> ClapCommand {
                     "Filter stderr logging by level or target (e.g. warn,native_cas_replay=trace)",
                 ),
         );
-    #[cfg(target_os = "linux")]
-    let command = command.subcommand(
-        ClapCommand::new("native-sync-system")
-            .about("Discover original packages owning selected installed system files using pacman metadata")
-            .arg(flag_infer_long("client-config").value_parser(clap::value_parser!(PathBuf)).required(true))
-            .arg(flag_infer_long("path").value_parser(clap::value_parser!(PathBuf))
-                .action(clap::ArgAction::Append).required(true)
-                .help("Installed file whose owning package should be provisioned; repeat for the discovered toolchain closure"))
-            .arg(flag_infer_long("cache-dir").value_parser(clap::value_parser!(PathBuf))
-                .default_value("/var/cache/pacman/pkg"))
-            .arg(flag_infer_long("jobs").value_parser(clap::value_parser!(std::num::NonZeroUsize))
-                .default_value("2")),
-    );
-    #[cfg(target_os = "linux")]
-    let command = command.subcommand(
-        ClapCommand::new("native-compose-installation")
-            .about("Compose a managed toolchain from verified local package identities and declared compiler roles")
-            .arg(flag_infer_long("store").value_parser(clap::value_parser!(PathBuf)).required(true))
-            .arg(flag_infer_long("specification").value_parser(clap::value_parser!(PathBuf)).required(true))
-            .arg(flag_infer_long("output").value_parser(clap::value_parser!(PathBuf)).required(true)),
-    );
-    let command = command.subcommand(
-        ClapCommand::new("native-sync-rust")
-            .about("Acquire original packages for an installed Rustup sysroot and emit its recipe and verified catalog")
-            .arg(flag_infer_long("root").value_parser(clap::value_parser!(PathBuf)).required(true))
-            .arg(flag_infer_long("client-config").value_parser(clap::value_parser!(PathBuf)).required(true))
-            .arg(flag_infer_long("output").value_parser(clap::value_parser!(PathBuf)).required(true))
-            .arg(flag_infer_long("recipe-output").value_parser(clap::value_parser!(PathBuf)).required(true))
-            .arg(flag_infer_long("full").action(clap::ArgAction::SetTrue).help("Include installed non-build components such as documentation"))
-            .arg(flag_infer_long("jobs").value_parser(clap::value_parser!(std::num::NonZeroUsize)).default_value("2").help("Maximum parallel package acquisitions")),
-    ).subcommand(
-        ClapCommand::new("native-attest-installation")
-            .about("Attest verified package files or explicitly trusted local installation files")
-            .arg(flag_infer_long("root").value_parser(clap::value_parser!(PathBuf)).required(true))
-            .arg(flag_infer_long("manifest").value_parser(clap::value_parser!(PathBuf)).action(clap::ArgAction::Append))
-            .arg(flag_infer_long("recipe").value_parser(clap::value_parser!(PathBuf)))
-            .arg(flag_infer_long("local-path").value_parser(clap::value_parser!(PathBuf)).action(clap::ArgAction::Append)
-                .help("Trusted relative file or directory under root; capture actual bytes without package provenance"))
-            .group(ArgGroup::new("installation_input").args(["manifest", "recipe", "local-path"]).required(true))
-            .arg(flag_infer_long("output").value_parser(clap::value_parser!(PathBuf)).required(true)),
-    );
+    let command = installation_commands(command);
     let command = identity_commands(command, &config_with_help_message);
     #[cfg(feature = "scheduler-dashboard")]
     let command = command.subcommand(
@@ -147,6 +107,62 @@ fn get_clap_command() -> ClapCommand {
                     listener_fd(),
                 ]),
         )
+}
+
+fn installation_commands(command: ClapCommand) -> ClapCommand {
+    #[cfg(target_os = "linux")]
+    let command = command.subcommand(
+        ClapCommand::new("native-sync-system")
+            .about("Discover original packages owning selected installed system files using pacman metadata")
+            .arg(flag_infer_long("client-config").value_parser(clap::value_parser!(PathBuf)).required(true))
+            .arg(flag_infer_long("path").value_parser(clap::value_parser!(PathBuf))
+                .action(clap::ArgAction::Append).required(true)
+                .help("Installed file whose owning package should be provisioned; repeat for the discovered toolchain closure"))
+            .arg(flag_infer_long("cache-dir").value_parser(clap::value_parser!(PathBuf))
+                .default_value("/var/cache/pacman/pkg"))
+            .arg(flag_infer_long("jobs").value_parser(clap::value_parser!(std::num::NonZeroUsize))
+                .default_value("2")),
+    );
+    #[cfg(target_os = "linux")]
+    let command = command.subcommand(
+        ClapCommand::new("native-compose-installation")
+            .about("Compose a managed toolchain from verified local package identities and declared compiler roles")
+            .arg(flag_infer_long("store").value_parser(clap::value_parser!(PathBuf)).required(true))
+            .arg(flag_infer_long("specification").value_parser(clap::value_parser!(PathBuf)).required(true))
+            .arg(flag_infer_long("output").value_parser(clap::value_parser!(PathBuf)).required(true)),
+    );
+    #[cfg(target_os = "linux")]
+    let command = command.subcommand(
+        ClapCommand::new("native-resolve-rust")
+            .about("Acquire a selected Rust release and target components through CAS without a local Rustup installation")
+            .arg(flag_infer_long("manifest").value_parser(clap::value_parser!(PathBuf)).required(true))
+            .arg(flag_infer_long("host").value_parser(clap::value_parser!(String)).required(true))
+            .arg(flag_infer_long("target").value_parser(clap::value_parser!(String)).action(clap::ArgAction::Append))
+            .arg(flag_infer_long("component").value_parser(clap::value_parser!(String)).action(clap::ArgAction::Append))
+            .arg(flag_infer_long("client-config").value_parser(clap::value_parser!(PathBuf)).required(true))
+            .arg(flag_infer_long("recipe-output").value_parser(clap::value_parser!(PathBuf)).required(true))
+            .arg(flag_infer_long("jobs").value_parser(clap::value_parser!(std::num::NonZeroUsize)).default_value("2")),
+    );
+    command.subcommand(
+        ClapCommand::new("native-sync-rust")
+            .about("Acquire original packages for an installed Rustup sysroot and emit its recipe and verified catalog")
+            .arg(flag_infer_long("root").value_parser(clap::value_parser!(PathBuf)).required(true))
+            .arg(flag_infer_long("client-config").value_parser(clap::value_parser!(PathBuf)).required(true))
+            .arg(flag_infer_long("output").value_parser(clap::value_parser!(PathBuf)).required(true))
+            .arg(flag_infer_long("recipe-output").value_parser(clap::value_parser!(PathBuf)).required(true))
+            .arg(flag_infer_long("full").action(clap::ArgAction::SetTrue).help("Include installed non-build components such as documentation"))
+            .arg(flag_infer_long("jobs").value_parser(clap::value_parser!(std::num::NonZeroUsize)).default_value("2").help("Maximum parallel package acquisitions")),
+    ).subcommand(
+        ClapCommand::new("native-attest-installation")
+            .about("Attest verified package files or explicitly trusted local installation files")
+            .arg(flag_infer_long("root").value_parser(clap::value_parser!(PathBuf)).required(true))
+            .arg(flag_infer_long("manifest").value_parser(clap::value_parser!(PathBuf)).action(clap::ArgAction::Append))
+            .arg(flag_infer_long("recipe").value_parser(clap::value_parser!(PathBuf)))
+            .arg(flag_infer_long("local-path").value_parser(clap::value_parser!(PathBuf)).action(clap::ArgAction::Append)
+                .help("Trusted relative file or directory under root; capture actual bytes without package provenance"))
+            .group(ArgGroup::new("installation_input").args(["manifest", "recipe", "local-path"]).required(true))
+            .arg(flag_infer_long("output").value_parser(clap::value_parser!(PathBuf)).required(true)),
+    )
 }
 
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
@@ -397,62 +413,19 @@ pub fn parse_command(matches: &clap::ArgMatches) -> anyhow::Result<Command> {
             manifest: matches.get_flag("manifest"),
             source: matches.get_one::<PathBuf>("source").cloned(),
         },
-        Some(("cluster-init", matches)) => Command::ClusterInit {
-            directory: matches
-                .get_one::<PathBuf>("directory")
-                .context("missing cluster directory")?
-                .clone(),
-        },
-        Some(("cluster-id", matches)) => Command::ClusterId {
-            directory: matches
-                .get_one::<PathBuf>("directory")
-                .context("missing member directory")?
-                .clone(),
-        },
-        Some(("enrollment-directory", matches)) => {
-            Command::PrintDirectory(enrollment_directory(matches)?)
-        }
-        Some(("scheduler-catalog-directory", matches)) => Command::PrintDirectory(
-            load_service_config(matches, config::scheduler::from_path)?
-                .native_cache
-                .index_directory,
-        ),
-        Some(("cluster-migrate-registry", matches)) => Command::ClusterMigrateRegistry {
-            directory: matches
-                .get_one::<PathBuf>("directory")
-                .context("missing cluster directory")?
-                .clone(),
-        },
-        Some(("cluster-revoke", matches)) => Command::ClusterRevoke {
-            directory: matches
-                .get_one::<PathBuf>("directory")
-                .context("missing cluster directory")?
-                .clone(),
-            peer: *matches
-                .get_one::<ServerId>("peer")
-                .context("missing peer ID")?,
-        },
-        Some(("cluster-status", matches)) => Command::ClusterStatus {
-            maintenance: matches.get_flag("maintenance"),
-            client_config: matches
-                .get_one::<PathBuf>("client-config")
-                .context("missing client config")?
-                .clone(),
-        },
-        Some((name @ ("migrate-scheduler-config" | "migrate-worker-config"), matches)) => {
-            Command::MigrateConfig {
-                config: matches
-                    .get_one::<PathBuf>("config")
-                    .context("missing peer config")?
-                    .clone(),
-                role: if name == "migrate-scheduler-config" {
-                    PeerConfigRole::Scheduler
-                } else {
-                    PeerConfigRole::Worker
-                },
-            }
-        }
-        Some(("auth", matches)) => Command::Auth(parse_auth(matches)?),
+        Some((
+            name @ ("cluster-init"
+            | "cluster-id"
+            | "enrollment-directory"
+            | "scheduler-catalog-directory"
+            | "cluster-migrate-registry"
+            | "cluster-revoke"
+            | "cluster-status"
+            | "migrate-scheduler-config"
+            | "migrate-worker-config"
+            | "auth"),
+            matches,
+        )) => parse_management(name, matches)?,
         Some((
             name @ ("native-decode-package"
             | "native-provision-package"
@@ -464,6 +437,7 @@ pub fn parse_command(matches: &clap::ArgMatches) -> anyhow::Result<Command> {
         Some((
             name @ ("native-sync-system"
             | "native-sync-rust"
+            | "native-resolve-rust"
             | "native-attest-installation"
             | "native-compose-installation"),
             matches,
@@ -489,6 +463,64 @@ pub fn parse_command(matches: &clap::ArgMatches) -> anyhow::Result<Command> {
             listener_fds(matches),
         ),
         _ => unreachable!("Subcommand is enforced by clap"),
+    })
+}
+
+fn parse_management(name: &str, matches: &clap::ArgMatches) -> anyhow::Result<Command> {
+    Ok(match name {
+        "cluster-init" => Command::ClusterInit {
+            directory: matches
+                .get_one::<PathBuf>("directory")
+                .context("missing cluster directory")?
+                .clone(),
+        },
+        "cluster-id" => Command::ClusterId {
+            directory: matches
+                .get_one::<PathBuf>("directory")
+                .context("missing member directory")?
+                .clone(),
+        },
+        "enrollment-directory" => Command::PrintDirectory(enrollment_directory(matches)?),
+        "scheduler-catalog-directory" => Command::PrintDirectory(
+            load_service_config(matches, config::scheduler::from_path)?
+                .native_cache
+                .index_directory,
+        ),
+        "cluster-migrate-registry" => Command::ClusterMigrateRegistry {
+            directory: matches
+                .get_one::<PathBuf>("directory")
+                .context("missing cluster directory")?
+                .clone(),
+        },
+        "cluster-revoke" => Command::ClusterRevoke {
+            directory: matches
+                .get_one::<PathBuf>("directory")
+                .context("missing cluster directory")?
+                .clone(),
+            peer: *matches
+                .get_one::<ServerId>("peer")
+                .context("missing peer ID")?,
+        },
+        "cluster-status" => Command::ClusterStatus {
+            maintenance: matches.get_flag("maintenance"),
+            client_config: matches
+                .get_one::<PathBuf>("client-config")
+                .context("missing client config")?
+                .clone(),
+        },
+        "migrate-scheduler-config" | "migrate-worker-config" => Command::MigrateConfig {
+            config: matches
+                .get_one::<PathBuf>("config")
+                .context("missing peer config")?
+                .clone(),
+            role: if name == "migrate-scheduler-config" {
+                PeerConfigRole::Scheduler
+            } else {
+                PeerConfigRole::Worker
+            },
+        },
+        "auth" => Command::Auth(parse_auth(matches)?),
+        _ => bail!("Unknown management command {name}"),
     })
 }
 
@@ -817,28 +849,7 @@ fn parse_installation(name: &str, matches: &clap::ArgMatches) -> anyhow::Result<
                 .clone(),
         },
         #[cfg(target_os = "linux")]
-        "native-sync-rust" => Command::NativeSyncRust {
-            root: matches
-                .get_one::<PathBuf>("root")
-                .context("missing installation root")?
-                .clone(),
-            client_config: matches
-                .get_one::<PathBuf>("client-config")
-                .context("missing client configuration")?
-                .clone(),
-            output: matches
-                .get_one::<PathBuf>("output")
-                .context("missing catalog output")?
-                .clone(),
-            recipe_output: matches
-                .get_one::<PathBuf>("recipe-output")
-                .context("missing recipe output")?
-                .clone(),
-            full: matches.get_flag("full"),
-            jobs: *matches
-                .get_one::<std::num::NonZeroUsize>("jobs")
-                .context("missing acquisition concurrency")?,
-        },
+        "native-resolve-rust" | "native-sync-rust" => parse_rust_installation(name, matches)?,
         #[cfg(target_os = "linux")]
         "native-attest-installation" => Command::NativeAttestInstallation {
             root: matches
@@ -879,6 +890,70 @@ fn parse_installation(name: &str, matches: &clap::ArgMatches) -> anyhow::Result<
                 .collect(),
         },
         _ => bail!("Unknown installation command {name}"),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn parse_rust_installation(name: &str, matches: &clap::ArgMatches) -> anyhow::Result<Command> {
+    Ok(match name {
+        #[cfg(target_os = "linux")]
+        "native-resolve-rust" => Command::NativeResolveRust {
+            manifest: matches
+                .get_one::<PathBuf>("manifest")
+                .context("missing release manifest")?
+                .clone(),
+            host: matches
+                .get_one::<String>("host")
+                .context("missing Rust host")?
+                .clone(),
+            targets: matches
+                .get_many::<String>("target")
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect(),
+            components: matches
+                .get_many::<String>("component")
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect(),
+            client_config: matches
+                .get_one::<PathBuf>("client-config")
+                .context("missing client configuration")?
+                .clone(),
+            recipe_output: matches
+                .get_one::<PathBuf>("recipe-output")
+                .context("missing recipe output")?
+                .clone(),
+            jobs: *matches
+                .get_one::<std::num::NonZeroUsize>("jobs")
+                .context("missing acquisition concurrency")?,
+        },
+        #[cfg(target_os = "linux")]
+        "native-sync-rust" => Command::NativeSyncRust {
+            root: matches
+                .get_one::<PathBuf>("root")
+                .context("missing installation root")?
+                .clone(),
+            client_config: matches
+                .get_one::<PathBuf>("client-config")
+                .context("missing client configuration")?
+                .clone(),
+            output: matches
+                .get_one::<PathBuf>("output")
+                .context("missing catalog output")?
+                .clone(),
+            recipe_output: matches
+                .get_one::<PathBuf>("recipe-output")
+                .context("missing recipe output")?
+                .clone(),
+            full: matches.get_flag("full"),
+            jobs: *matches
+                .get_one::<std::num::NonZeroUsize>("jobs")
+                .context("missing acquisition concurrency")?,
+        },
+        _ => bail!("Unknown Rust installation command {name}"),
     })
 }
 
