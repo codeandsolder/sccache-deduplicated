@@ -740,6 +740,7 @@ struct PreparedBuild {
     plan: SandboxPlan,
     stdin: Stdio,
     outputs: BTreeMap<String, OutputLocation>,
+    late_outputs: std::cell::RefCell<(crate::wire::LinkOutputs, BTreeMap<String, OutputLocation>)>,
     views: BTreeMap<BuildPath, MountedTree>,
     root: Arc<TreeLease>,
     writable: BTreeSet<BuildPath>,
@@ -1159,6 +1160,7 @@ impl PreparedBuild {
             plan,
             stdin,
             outputs,
+            late_outputs: std::cell::RefCell::new((BTreeMap::new(), BTreeMap::new())),
             views,
             root,
             writable,
@@ -1574,6 +1576,56 @@ impl LinkExecution<'_> {
             }
         }
         Ok(snapshots)
+    }
+
+    /// Admit linker sidecars into existing writable mounts before the
+    /// linker executes. Capture them with the same compiler invocation.
+    /// # Errors
+    /// Invalid or conflicting output declaration, or missing writable parent.
+    pub fn declare_outputs(
+        &self,
+        outputs: &crate::wire::LinkOutputs,
+        check: &mut Checkpoint<'_>,
+    ) -> Result<()> {
+        crate::wire::validate_link_outputs(outputs)?;
+        let mut late = self.build.late_outputs.borrow_mut();
+        for (name, output) in outputs {
+            if let Some(previous) = late.0.get_mut(name) {
+                ensure!(
+                    previous.path == output.path && previous.kind == output.kind,
+                    "linker output changed during execution"
+                );
+                previous.required |= output.required;
+                continue;
+            }
+            ensure!(
+                !self.build.outputs.contains_key(name),
+                "linker output replaces compiler output"
+            );
+            check()?;
+            let parent = self
+                .build
+                .writable
+                .iter()
+                .filter(|path| output.path.within(path.as_bytes()))
+                .max_by_key(|path| path.as_bytes().len())
+                .context("linker output has no declared writable parent")?;
+            let (point, view) = backing(&self.build.views, parent)?;
+            let mut location = OutputLocation {
+                directory: File::open(view.writable_path(relative(parent, point)?)?)?,
+                relative: relative(&output.path, parent)?.to_owned(),
+                baseline: None,
+                previous_file: None,
+            };
+            let caller_input = view
+                .manifest()
+                .entries
+                .contains_key(relative(&output.path, point)?.as_os_str().as_bytes());
+            location.observe_file(output.kind, caller_input)?;
+            late.0.insert(name.clone(), output.clone());
+            late.1.insert(name.clone(), location);
+        }
+        Ok(())
     }
 
     /// Run a resolved linker in the original prepared namespace. The
@@ -2414,10 +2466,16 @@ fn execute_inner(
         remaining: policy.max_result_bytes,
         scratch: policy.scratch.clone(),
     };
+    let (late_outputs, locations) = std::mem::take(build.late_outputs.get_mut());
+    let completed_spec = if late_outputs.is_empty() {
+        std::borrow::Cow::Borrowed(spec)
+    } else {
+        std::borrow::Cow::Owned(spec.with_link_outputs(&late_outputs)?)
+    };
     let mut result = capture_process_result(
         process_result,
-        spec,
-        &build.outputs,
+        &completed_spec,
+        (&build.outputs, &locations),
         capture,
         early,
         &mut check,
@@ -2454,7 +2512,10 @@ fn record_timings(
 fn capture_process_result(
     process: ProcessResult,
     spec: &ExecutionSpec,
-    locations: &BTreeMap<String, OutputLocation>,
+    locations: (
+        &BTreeMap<String, OutputLocation>,
+        &BTreeMap<String, OutputLocation>,
+    ),
     mut capture: Capture,
     early: Option<EarlyCapture<'_, '_>>,
     check: &mut Checkpoint<'_>,
@@ -2668,7 +2729,10 @@ impl Capture {
 
     fn remaining_outputs(
         &mut self,
-        locations: &BTreeMap<String, OutputLocation>,
+        (locations, late_locations): (
+            &BTreeMap<String, OutputLocation>,
+            &BTreeMap<String, OutputLocation>,
+        ),
         spec: &ExecutionSpec,
         mut outputs: BTreeMap<String, Artifact>,
         check: &mut Checkpoint<'_>,
@@ -2691,6 +2755,7 @@ impl Capture {
             }
             let location = locations
                 .get(name)
+                .or_else(|| late_locations.get(name))
                 .context("declared output location missing")?;
             let file = location
                 .open(output.kind, output.required)

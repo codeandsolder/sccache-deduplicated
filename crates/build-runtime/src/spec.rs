@@ -622,9 +622,8 @@ impl ExecutionSpec {
     pub fn with_link_outputs(&self, outputs: &crate::wire::LinkOutputs) -> Result<Self> {
         crate::wire::validate_link_outputs(outputs)?;
         ensure!(
-            outputs.is_empty()
-                || (self.late_link.is_some() && self.runtime_dependencies.observes()),
-            "dynamic linker outputs require observed execution"
+            outputs.is_empty() || self.late_link.is_some(),
+            "dynamic linker outputs require a linker continuation"
         );
         let mut spec = self.clone();
         for (name, output) in outputs {

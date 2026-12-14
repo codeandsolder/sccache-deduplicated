@@ -356,13 +356,6 @@ fn gcc_link_plugin_selection_reuses_captured_driver_plan() -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone)]
-pub(super) struct DirectDriverReplay {
-    pub inputs: MappedTree,
-    pub arguments: Vec<OsString>,
-    pub environment: BTreeMap<OsString, OsString>,
-}
-
 pub(super) struct DirectDriverPlan {
     pub tools: pkg::NativeToolchain,
     pub inputs: MappedTree,
@@ -371,7 +364,6 @@ pub(super) struct DirectDriverPlan {
     pub links: bool,
     pub relative_root: Option<PathBuf>,
     pub independent_output_arguments: Option<Vec<OsString>>,
-    pub coordinate_replay: Option<DirectDriverReplay>,
     projected_arguments: Option<Vec<OsString>>,
     metadata_projection: bool,
     archive_projection: Option<BTreeSet<TreePath>>,
@@ -1158,7 +1150,7 @@ impl LinkInputs {
             debug!("relative link candidate selected different input closure");
             return Ok(None);
         }
-        let mut plan = self.prepare_mappings(
+        let plan = self.prepare_mappings(
             candidate_driver,
             candidate,
             &BTreeSet::new(),
@@ -1166,9 +1158,6 @@ impl LinkInputs {
             (Some(native), true),
             ProjectionRequest::default(),
         )?;
-        if let Some(replay) = &mut plan.coordinate_replay {
-            replay.arguments.clone_from(&capture.arguments);
-        }
         Ok(plan.relative_root.is_some().then_some(plan))
     }
 
@@ -1845,17 +1834,11 @@ impl LinkInputs {
             .as_ref()
             .map(|sources| inputs.selected_native_files(sources))
             .transpose()?;
-        let (inputs, coordinate_replay, projected_arguments) = finish_driver_mapping(
-            inputs,
-            compound,
-            &mut relative_root,
-            capture,
-            &mut environment,
-        )?;
+        let (inputs, projected_arguments) =
+            finish_driver_mapping(inputs, compound, &mut relative_root, &mut environment)?;
         Ok(DirectDriverPlan {
             tools,
             inputs,
-            coordinate_replay,
             projected_arguments,
             outputs: combined_driver_outputs(
                 driver.compilation.auxiliary,
@@ -1901,6 +1884,7 @@ fn observe_compound_source(
         &capture.cwd,
         environment,
         &driver.compilation.generated,
+        &driver.compilation.assembler_dirs,
     ) {
         Ok((source, paths)) => {
             driver.compilation.inputs.extend(
@@ -1927,18 +1911,15 @@ fn finish_driver_mapping(
     inputs: pkg::ToolchainPackageBuilder,
     compound: Option<compile::ProjectedSource>,
     relative_root: &mut Option<PathBuf>,
-    capture: &super::link_capture::CapturedInvocation,
     environment: &mut BTreeMap<OsString, OsString>,
-) -> Result<(
-    MappedTree,
-    Option<DirectDriverReplay>,
-    Option<Vec<OsString>>,
-)> {
+) -> Result<(MappedTree, Option<Vec<OsString>>)> {
     let Some(root) = relative_root.as_ref() else {
-        return Ok((inputs.into_native_mapping()?, None, None));
+        return Ok((inputs.into_native_mapping()?, None));
     };
-    let physical = inputs.clone().into_native_mapping()?;
+    // Decide the immutable layout before admission, without keeping a second
+    // physical execution contract around for speculative retries.
     let candidate = inputs
+        .clone()
         .with_root_mapping(root.clone(), PathBuf::from(relocation::LOGICAL_ROOT))
         .and_then(pkg::ToolchainPackageBuilder::into_native_mapping)
         .and_then(|mut candidate| {
@@ -1949,25 +1930,16 @@ fn finish_driver_mapping(
         });
     match candidate {
         Ok(candidate) => {
-            let (arguments, original_environment) = if let Some(projected) = compound {
-                (
-                    Some(projected.arguments),
-                    std::mem::replace(environment, projected.environment),
-                )
-            } else {
-                (None, environment.clone())
-            };
-            let replay = DirectDriverReplay {
-                inputs: physical,
-                arguments: capture.arguments.clone(),
-                environment: original_environment,
-            };
-            Ok((candidate, Some(replay), arguments))
+            let arguments = compound.map(|projected| {
+                *environment = projected.environment;
+                projected.arguments
+            });
+            Ok((candidate, arguments))
         }
         Err(error) => {
             debug!("driver coordinate mapping unavailable: {error:#}");
             *relative_root = None;
-            Ok((physical, None, None))
+            Ok((inputs.into_native_mapping()?, None))
         }
     }
 }

@@ -39,25 +39,6 @@ pub(super) enum CPackagingPolicy {
 pub(super) enum RustResultPolicy {
     Semantic,
     Exact,
-    Observed { semantic: bool },
-}
-
-impl RustResultPolicy {
-    pub(super) const fn new(observe: bool, semantic: bool, observed_semantic: bool) -> Self {
-        if observe {
-            Self::Observed {
-                semantic: semantic && observed_semantic,
-            }
-        } else if semantic {
-            Self::Semantic
-        } else {
-            Self::Exact
-        }
-    }
-
-    pub(super) const fn observes_runtime(self) -> bool {
-        matches!(self, Self::Observed { .. })
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -118,14 +99,6 @@ impl NativePackaging {
         matches!(
             self.0,
             CompilerInventory::DirectDriver(_, _, DirectDriverStage::Link)
-        )
-    }
-
-    pub(super) const fn observes_runtime(&self) -> bool {
-        matches!(
-            self.0,
-            CompilerInventory::DirectDriver(..)
-                | CompilerInventory::Rust(_, _, RustResultPolicy::Observed { .. })
         )
     }
 
@@ -241,10 +214,7 @@ impl DeferredToolchain {
                     | CPackagingPolicy::Preprocessed
                     | CPackagingPolicy::ProjectedPreprocessed(_)
                     | CPackagingPolicy::SourceReplay
-            ) | Self::Rust(
-                _,
-                RustResultPolicy::Semantic | RustResultPolicy::Observed { semantic: true }
-            )
+            ) | Self::Rust(_, RustResultPolicy::Semantic)
         )
         .then(|| CompilerResultIdentity { semantic: *key })
     }

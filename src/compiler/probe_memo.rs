@@ -85,14 +85,6 @@ impl Invocation {
         self
     }
 
-    pub(super) const fn interval(
-        mut self,
-        interval: Option<crate::server::activity::IntervalKind>,
-    ) -> Self {
-        self.interval = interval;
-        self
-    }
-
     fn key(&self) -> ProbeKey {
         self.scoped_key(true)
     }

@@ -1,6 +1,6 @@
 //! Lower an explicit native Rust frontend action without executing a local
-//! dependency-discovery compilation. The worker's observed execution is the
-//! authority for additional filesystem dependencies.
+//! dependency-discovery compilation. Source and prerequisite artifacts are
+//! declared before admission.
 
 use super::ArgData::{LinkPath, OutDir, OutputFile};
 use super::{
@@ -12,7 +12,7 @@ use crate::build_runtime::{CompilerPlanRequest, ContentId};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ffi::{OsStr, OsString},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 impl RustHasher {
@@ -38,9 +38,8 @@ impl RustHasher {
         clippy_policy: Option<super::super::clippy_policy::ClippyPolicy>,
         external_linkers: usize,
     ) -> Result<HashResult> {
-        // Registry files are supplied by the retained tree, not opened on
-        // the origin. Mutable roots start with explicit operands; actual
-        // worker lookups extend the input closure.
+        // Registry files are supplied by the retained immutable tree. Mutable
+        // source roots must be captured before the worker executes anything.
         let mut inputs = plan
             .artifacts
             .iter()
@@ -68,9 +67,14 @@ impl RustHasher {
             inputs.extend(policy.files);
             policy.directories
         });
-        if plan.registry.is_some() {
+        let observed_dirs = if plan.registry.is_some() {
             inputs.retain(|p| !p.starts_with(plan.source.as_path()));
-        }
+            Vec::new()
+        } else {
+            let (files, directories) = declared_source_tree(plan, &cwd, &env_vars)?;
+            inputs.extend(files);
+            directories
+        };
         if let Some(paths) = canonical_paths.as_mut() {
             paths.allow_literal_inputs();
             let mut relocated = arguments.clone();
@@ -159,15 +163,13 @@ impl RustHasher {
             }
         });
         Ok(HashResult {
-            // The exact observed result fingerprint is owned by the native
+            // The exact declared result fingerprint is owned by the native
             // execution specification, not a second heuristic Rust key.
             key: ContentId::of(b"native-planned-rust-v1"),
             compilation: Box::new(RustCompilation {
                 planned: true,
                 incremental: self.parsed_args.incremental == IncrementalMode::WorkerPrivate,
-                result_policy: super::super::packaging::RustResultPolicy::Observed {
-                    semantic: false,
-                },
+                result_policy: super::super::packaging::RustResultPolicy::Exact,
                 standalone_source_projection: false,
                 private_output_directory: None,
                 projected_dependency_dirs,
@@ -184,7 +186,7 @@ impl RustHasher {
                 outputs,
                 crate_link_paths: self.parsed_args.crate_link_paths.clone(),
                 clippy_policy_dirs,
-                observed_dirs: Vec::new(),
+                observed_dirs,
                 crate_name: self.parsed_args.crate_name.clone(),
                 cwd,
                 env_vars,
@@ -201,6 +203,61 @@ impl RustHasher {
     }
 }
 
+/// Capture the graph-owned source namespace, including files referenced by
+/// include!, include_bytes!, proc macros and relative paths. Build outputs
+/// are independent graph edges, never an ambient recursive source input.
+fn declared_source_tree(
+    plan: &CompilerPlanRequest,
+    cwd: &Path,
+    environment: &[(OsString, OsString)],
+) -> Result<(BTreeSet<PathBuf>, Vec<PathBuf>)> {
+    let source = plan.source.as_path();
+    let mut excluded = BTreeSet::new();
+    for (name, value) in environment {
+        if matches!(
+            name.to_str(),
+            Some("CARGO_TARGET_DIR" | "CARGO_BUILD_BUILD_DIR" | "SCCACHE_CANONICAL_TARGET_ROOT")
+        ) {
+            let directory = cwd.join(value);
+            if directory != source && directory.starts_with(source) {
+                excluded.insert(directory);
+            }
+        }
+    }
+    for directory in &plan.artifact_directories {
+        let directory = directory.as_path();
+        if directory != source && directory.starts_with(source) {
+            excluded.insert(directory.to_owned());
+        }
+    }
+    let mut files = BTreeSet::new();
+    let mut directories = Vec::new();
+    for entry in walkdir::WalkDir::new(source)
+        .follow_links(true)
+        .into_iter()
+        .filter_entry(|entry| {
+            !excluded.contains(entry.path()) && (entry.depth() == 0 || entry.file_name() != ".git")
+        })
+    {
+        let entry =
+            entry.with_context(|| format!("capture declared Rust source {}", source.display()))?;
+        let path = entry.into_path();
+        if path.is_dir() {
+            directories.push(path);
+        } else if path.is_file() {
+            if !plan
+                .outputs
+                .iter()
+                .chain(plan.dep_info.iter())
+                .any(|output| output.as_path() == path)
+            {
+                files.insert(path);
+            }
+        }
+    }
+    Ok((files, directories))
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{
@@ -215,10 +272,10 @@ mod tests {
         mock_command::{CommandCreatorSync, MockCommandCreator},
         session::CompilationSession,
     };
-    use std::{path::Path, sync::Arc};
+    use std::sync::Arc;
 
     #[test]
-    fn planned_lowering_uses_declared_artifacts_and_worker_dependencies() -> Result<()> {
+    fn planned_lowering_uses_declared_artifacts_and_source_namespace() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
         let source = root.join("source");

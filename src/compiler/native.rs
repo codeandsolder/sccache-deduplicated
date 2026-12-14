@@ -2834,52 +2834,6 @@ impl CompilerPlan {
         self.spec.validate()
     }
 
-    /// Keep compiler-qualified link candidates outside provisional admission.
-    /// Their exact original snapshots stay at the origin until the observed
-    /// linker or independent runtime access establishes a need for them.
-    /// This also lets a receipt be reconsidered when only discarded archive
-    /// metadata has changed, rather than salting admission with unused bytes.
-    fn prepare_live_link_source(&mut self) -> Result<()> {
-        let source = &self.inputs[1];
-        let requested = self
-            .link_metadata
-            .union(&self.link_archives)
-            .cloned()
-            .collect();
-        let others = self
-            .inputs
-            .iter()
-            .enumerate()
-            .filter_map(|(index, tree)| (index != 1).then_some(tree))
-            .collect::<Vec<_>>();
-        let eligible = link_projection::eligible_source_paths(source, &requested, &others);
-        if eligible.is_empty() {
-            return Ok(());
-        }
-        let exact = source.select_paths(eligible.iter().cloned())?;
-        let immutable = source.select_paths(
-            source
-                .manifest()
-                .entries
-                .keys()
-                .filter(|path| !eligible.contains(*path))
-                .cloned(),
-        )?;
-        let metadata = self
-            .link_metadata
-            .intersection(&eligible)
-            .cloned()
-            .collect();
-        let archives = self
-            .link_archives
-            .intersection(&eligible)
-            .cloned()
-            .collect();
-        self.replace_link_source(immutable)?;
-        self.live_link_source = Some(link_projection::LiveSource::new(exact, metadata, archives));
-        self.spec.validate()
-    }
-
     fn project_live_link_source(
         &mut self,
         captured: &mut link_inputs::CapturedInputs,
@@ -3548,7 +3502,6 @@ impl CompilerPlan {
             private_roots,
             mut scratch,
         } = prepare_output_layout(outputs, &scratch_directories, &mut layout, cwd)?;
-        let observes_runtime = packagers.observes_runtime();
         let (inputs, toolchain) = packagers.discover_inputs()?;
         let gnu_driver_arguments = toolchain.gnu_driver_arguments();
         let compiler_result = toolchain.compiler_result(identity.1);
@@ -3558,7 +3511,6 @@ impl CompilerPlan {
             .into_iter()
             .collect();
         let rust_argument_offset = toolchain.is_rust().then_some(0);
-        let normalized_environment = !toolchain.preserves_environment();
         let mut command = command.into_spec()?;
         let pkg::NativeInputPlan {
             mapping: mapped,
@@ -3579,12 +3531,6 @@ impl CompilerPlan {
             &mut command,
             inputs.manifest(),
         )?;
-        runtime_dependencies::configure_temp(
-            &mut command,
-            observes_runtime,
-            normalized_environment,
-            rust_argument_offset.is_some(),
-        );
         let PreparedExecutionLayout {
             inputs,
             root,
@@ -3594,8 +3540,6 @@ impl CompilerPlan {
             layout,
             &mut scratch,
             (&paths, &private_roots),
-            &command,
-            observes_runtime,
             (
                 toolchain.tree,
                 toolchain.installed,
@@ -3609,16 +3553,21 @@ impl CompilerPlan {
             ),
         )?;
         let compiler_result = prepare_compiler_identity(
-            compiler_result,
+            if scratch.is_empty() {
+                compiler_result
+            } else {
+                None
+            },
             source_prefix_maps,
             identity.1,
             inputs[1].manifest(),
             toolchain.additional_identity,
-        )?;
+        )?
+        .filter(|_| scratch.is_empty());
         let spec = ExecutionSpec {
             unkeyed_environment,
             late_link: None,
-            runtime_dependencies: runtime_dependencies::policy(observes_runtime),
+            runtime_dependencies: crate::build_runtime::wire::RuntimeDependencies::Static,
             rust_argument_offset,
 
             early_outputs: std::collections::BTreeSet::new(),
@@ -3709,8 +3658,6 @@ fn prepare_execution_layout(
     layout: pkg::CompilerInputs,
     scratch: &mut BTreeSet<BuildPath>,
     outputs: (&BTreeMap<String, OutputSpec>, &BTreeSet<BuildPath>),
-    command: &crate::build_runtime::CommandSpec,
-    observes_runtime: bool,
     (toolchain, installed, environment): (
         PreparedTree,
         Vec<PreparedTree>,
@@ -3724,21 +3671,7 @@ fn prepare_execution_layout(
     ),
 ) -> Result<PreparedExecutionLayout> {
     let (paths, private_roots) = outputs;
-    let mut layout = layout.into_native_mapping()?;
-    if observes_runtime && runtime_dependencies::private_temp(command) {
-        runtime_dependencies::declare_temp(
-            &mut layout,
-            scratch,
-            &std::iter::once(&toolchain)
-                .chain(&installed)
-                .chain(std::iter::once(&inputs))
-                .map(PreparedTree::manifest)
-                .collect::<Vec<_>>(),
-            environment,
-            paths,
-        )?;
-    }
-    let layout = layout.prepare()?;
+    let layout = layout.into_native_mapping()?.prepare()?;
     let directories = crate::build_runtime::TreeMetadata::COMPILER_DIRECTORY;
     // Keep independently verified installation trees as actual CAS layers.
     // Index 1 remains the source tree used by the link projection.
@@ -3787,19 +3720,12 @@ fn prepare_execution_layout(
         recipe.layers.push(layer);
         inputs.push(tree);
     }
-    if observes_runtime {
-        recipe.capture_hardlinks(&inputs)?;
-    }
-    let prepared_namespace = PreparedComposition::new(recipe, &inputs)?.finish_namespace()?;
-    let root = prepared_namespace.root().clone();
-    let runtime_namespace = if observes_runtime {
-        Some(CachedRuntimeNamespace {
-            namespace: Arc::new(RuntimeNamespace::new(prepared_namespace)?),
-            hardlinks_bound: true,
-        })
-    } else {
-        None
-    };
+    recipe.capture_hardlinks(&inputs)?;
+    let root = PreparedComposition::new(recipe, &inputs)?
+        .finish_namespace()?
+        .root()
+        .clone();
+    let runtime_namespace = None;
     Ok(PreparedExecutionLayout {
         inputs,
         root,
@@ -4017,7 +3943,7 @@ impl NativeLink {
         &self,
         base: &CompilerPlan,
         generated: &ResultManifest,
-        producer: crate::build_runtime::ActionKey,
+        _producer: crate::build_runtime::ActionKey,
         provider: &ReferenceBlobProvider,
     ) -> Result<(CompilerPlan, PathBuf)> {
         base.spec.validate_result(generated, None)?;
@@ -4066,8 +3992,8 @@ impl NativeLink {
         // Linking uses the exact action contract, including all link arguments,
         // external dependencies, and generated codegen content.
         plan.spec.compiler_result = None;
-        plan.spec.working_producer = Some(producer);
-        plan.spec.runtime_dependencies = runtime_dependencies::policy(true);
+        plan.spec.working_producer = None;
+        plan.spec.runtime_dependencies = crate::build_runtime::wire::RuntimeDependencies::Static;
         // Link-only execution can invoke arbitrary external code; the
         // compiler-selected crate search projection applies to codegen only.
         if !plan.graph_owned_search_dirs {
@@ -4361,9 +4287,8 @@ fn prepare_live_link(
         })
     {
         plan.project_link_sources(&BTreeSet::new(), relay.is_none())?;
-        if relay.is_some() {
-            plan.prepare_live_link_source()?;
-        }
+        // The linker continuation is append-only. It cannot replace a
+        // source layer already admitted by the running compiler.
     }
     if let Some((basename, expected)) = relay {
         link_capture::configure_live(plan, &basename, expected, &native.client.toolchain_digests)?;
@@ -4522,20 +4447,6 @@ async fn prepare_whole_link(
     Ok(plan)
 }
 
-fn split_dwarf_replay_key(key: ContentId, cwd: &Path, replay: &dyn Compilation) -> ContentId {
-    let mut digest = crate::util::CompilerKeyHasher::new();
-    digest.delimiter(b"split-dwarf-exact-replay-v1");
-    digest.delimiter(key.as_bytes());
-    digest.delimiter(cwd.as_os_str().as_encoded_bytes());
-    let mut outputs = replay.outputs().collect::<Vec<_>>();
-    outputs.sort_unstable_by(|a, b| a.key.cmp(&b.key));
-    for output in outputs {
-        digest.delimiter(output.key.as_bytes());
-        digest.delimiter(output.path.as_os_str().as_encoded_bytes());
-    }
-    digest.finish()
-}
-
 fn report_source_reuse(invocation: &NativePreparation) {
     let (files, bytes) = invocation.observed.catalog_reuse();
     debug!("native invocation verified installation memo: {files} files, {bytes} bytes");
@@ -4567,7 +4478,7 @@ fn record_compiler_stage(
 
 #[expect(
     clippy::too_many_lines,
-    reason = "Keep native dispatch, physical replay, and delivery in one orchestration scope"
+    reason = "Keep native dispatch and delivery in one orchestration scope"
 )]
 pub(super) async fn compile(
     invocation: NativePreparation,
@@ -4579,7 +4490,6 @@ pub(super) async fn compile(
     reports: &mut Vec<crate::protocol::NativeCompileReport>,
 ) -> Result<process::Output> {
     let client = &invocation.client;
-    let physical_replay = compilation.native_exact_replay();
     let relocate_split_dwarf = compilation.native_relocatable_split_dwarf();
     let gcov_delivery = compilation.native_gcov_delivery();
     let stdin = compilation.native_stdin();
@@ -4673,8 +4583,7 @@ pub(super) async fn compile(
                 pool,
             )
             .await;
-        // Preserve completed stages even when their delivered result needs a
-        // physical replay. The successful compiler work already happened.
+        // Record the terminal execution; there is no second compilation.
         if let Ok((result, executed_key)) = &result {
             reports.push(record_compiler_stage(
                 result,
@@ -4683,34 +4592,6 @@ pub(super) async fn compile(
                 direct_link,
                 stage_start,
             ));
-        }
-        // Compiler streams and their path spellings are result data, not
-        // reasons to execute again. Retry only an actual relocation failure
-        // or a failed speculative argument substitution.
-        if let Some((replay, original_key)) = physical_replay
-            && match &result {
-                Ok((result, _)) => original_key.is_some() && !result.output.status.success(),
-                Err(error) => error.is::<super::artifact_relocation::RelocationFailure>(),
-            }
-        {
-            let key = original_key.unwrap_or_else(|| {
-                if relocate_split_dwarf {
-                    split_dwarf_replay_key(key, &cwd, replay.as_ref())
-                } else {
-                    key
-                }
-            });
-            let admission = client.acquire_preparation().await?;
-            return Box::pin(compile(
-                invocation,
-                admission,
-                cwd,
-                replay,
-                (mode, &key),
-                pool,
-                reports,
-            ))
-            .await;
         }
         let result = result?.0;
         if result.output.status.success()

@@ -1103,6 +1103,7 @@ impl NativeCacheClient {
             }
             DependencyDiscovery::Link(links) => {
                 let attempt_root = spec.root.id;
+                let mut outputs = BTreeMap::new();
                 for (sequence, request) in links.into_iter().enumerate() {
                     let demand = DependencyDemand {
                         sequence: u32::try_from(sequence)?,
@@ -1124,15 +1125,17 @@ impl NativeCacheClient {
                         &demand,
                         &spec.root,
                         attempt_root,
-                        &BTreeMap::new(),
+                        &outputs,
                         &BTreeMap::new(),
                         false,
                     ) {
                         debug!("dependency receipt cannot be replayed: {error:#}");
                         return Ok(false);
                     }
+                    outputs = resolution.outputs;
                     spec.root = resolution.root;
                 }
+                *spec = spec.with_link_outputs(&outputs)?;
                 spec.resolve_dependencies(None)?;
             }
         }

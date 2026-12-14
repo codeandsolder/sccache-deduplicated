@@ -2592,15 +2592,15 @@ where
     /// * We only support `link` and `dep-info` in --emit (and don't support *just* 'dep-info')
     /// * We require `--out-dir`.
     ///
-    /// Native invocations use compiler-derived output discovery. Unstable permission selects only the split-link execution strategy.
+    /// Native invocations use a single compiler execution, including linking.
     fn parse_arguments(
         &self,
         arguments: &[OsString],
         cwd: &Path,
-        env_vars: &[(OsString, OsString)],
+        _env_vars: &[(OsString, OsString)],
     ) -> CompilerArguments<Box<dyn CompilerHasher<T> + 'static>> {
         let native_link_policy = if cfg!(all(target_os = "linux", feature = "dist-client")) {
-            native_unstable_permission(&self.version, env_vars)
+            NativeLinkPolicy::Whole
         } else {
             NativeLinkPolicy::Unsupported
         };
@@ -5831,25 +5831,17 @@ where
                 private_output_directory: relocate_output_directory
                     .then_some(NATIVE_OUTPUT_DIRECTORY),
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
-                result_policy: super::packaging::RustResultPolicy::new(
-                    // Relocated inputs must also be qualified for metadata-only
-                    // actions: an absolute include can retain a caller spelling
-                    // even when the dependency query succeeded physically.
-                    self.parsed_args
-                        .emit
-                        .iter()
-                        .any(|kind| !matches!(kind.as_str(), "metadata" | "dep-info"))
-                        || opaque
-                        || custom_backend
-                        || canonical_paths
-                            .as_ref()
-                            .is_some_and(CanonicalRustPaths::relocates_inputs),
-                    !self.parsed_args.exact_outputs,
-                    !needs_native_libraries
-                        && archive_requests.is_empty()
-                        && !custom_backend
-                        && self.parsed_args.link_mode != RustLinkMode::Whole,
-                ),
+                result_policy: if !self.parsed_args.exact_outputs
+                    && !opaque
+                    && !custom_backend
+                    && !needs_native_libraries
+                    && archive_requests.is_empty()
+                    && self.parsed_args.link_mode == RustLinkMode::None
+                {
+                    super::packaging::RustResultPolicy::Semantic
+                } else {
+                    super::packaging::RustResultPolicy::Exact
+                },
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 projected_dependency_dirs: if binary_dependencies
                     && !opaque

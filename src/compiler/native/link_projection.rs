@@ -163,6 +163,7 @@ pub(super) struct LinkSourceUpdate {
 }
 
 impl LiveSource {
+    #[cfg(test)]
     pub(super) const fn new(
         source: PreparedTree,
         metadata: BTreeSet<TreePath>,

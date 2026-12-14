@@ -27,66 +27,11 @@ use std::{
 /// location is deliberately empty at admission and has no caller counterpart.
 pub(in crate::compiler) const TEMP_DIRECTORY: &str = "/tmp/sccache-runtime-temp";
 
-pub(super) fn configure_temp(
-    command: &mut crate::build_runtime::CommandSpec,
-    observes: bool,
-    normalized_environment: bool,
-    rust: bool,
-) {
-    if observes
-        && (normalized_environment
-            || (!rust
-                && command
-                    .environment
-                    .get(b"TMPDIR".as_slice())
-                    .is_some_and(|value| value == b"/tmp")))
-    {
-        command
-            .environment
-            .insert(b"TMPDIR".to_vec(), TEMP_DIRECTORY.as_bytes().to_vec());
-    }
-}
-
-pub(super) fn private_temp(command: &crate::build_runtime::CommandSpec) -> bool {
+fn private_temp(command: &crate::build_runtime::CommandSpec) -> bool {
     command
         .environment
         .get(b"TMPDIR".as_slice())
         .is_some_and(|value| value == TEMP_DIRECTORY.as_bytes())
-}
-
-pub(super) fn declare_temp(
-    layout: &mut MappedTree,
-    scratch: &mut BTreeSet<BuildPath>,
-    inputs: &[&crate::build_runtime::TreeManifest],
-    environment: Option<&crate::server::shared::installations::PreparedEnvironment>,
-    outputs: &BTreeMap<String, crate::build_runtime::OutputSpec>,
-) -> Result<()> {
-    let temp = BuildPath::new(TEMP_DIRECTORY.as_bytes().to_vec())?;
-    let relative = TreePath::new(temp.as_bytes()[1..].to_vec())?;
-    // This is a new private namespace, not a mount hiding caller files.
-    // Refuse collisions with any admitted input or output.
-    ensure!(
-        inputs
-            .iter()
-            .all(|tree| !tree.contains_path_or_descendant(&relative))
-            && environment.is_none_or(|image| image.entry(relative.as_bytes()).is_none())
-            && outputs
-                .values()
-                .all(|output| !output.path.within(TEMP_DIRECTORY.as_bytes())
-                    && !temp.within(output.path.as_bytes())),
-        "reserved runtime temporary directory overlaps admitted inputs or outputs"
-    );
-    layout.add_directory(relative)?;
-    scratch.insert(temp);
-    Ok(())
-}
-
-pub(super) const fn policy(observe: bool) -> RuntimeDependencies {
-    if observe {
-        RuntimeDependencies::Observe { max_attempts: 16 }
-    } else {
-        RuntimeDependencies::Static
-    }
 }
 
 fn host_path(path: &BuildPath) -> &Path {

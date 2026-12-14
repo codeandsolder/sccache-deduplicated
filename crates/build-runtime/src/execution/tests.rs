@@ -993,7 +993,12 @@ fn rejects_symlink_and_fifo_outputs_without_following_or_blocking() -> Result<()
     )]);
     assert!(
         capture
-            .remaining_outputs(&locations, &spec, BTreeMap::new(), &mut || Ok(()))
+            .remaining_outputs(
+                (&locations, &BTreeMap::new()),
+                &spec,
+                BTreeMap::new(),
+                &mut || Ok(())
+            )
             .is_err()
     );
     fs::remove_file(&output)?;
@@ -1006,7 +1011,12 @@ fn rejects_symlink_and_fifo_outputs_without_following_or_blocking() -> Result<()
     )?;
     assert!(
         capture
-            .remaining_outputs(&locations, &spec, BTreeMap::new(), &mut || Ok(()))
+            .remaining_outputs(
+                (&locations, &BTreeMap::new()),
+                &spec,
+                BTreeMap::new(),
+                &mut || Ok(())
+            )
             .is_err()
     );
     Ok(())
@@ -1133,15 +1143,18 @@ fn main() {{
                 stderr,
             },
             &self.spec,
-            &BTreeMap::from([(
-                "generated".into(),
-                OutputLocation {
-                    directory: File::open(self.root.path().join("out"))?,
-                    relative: PathBuf::new(),
-                    baseline,
-                    previous_file: None,
-                },
-            )]),
+            (
+                &BTreeMap::from([(
+                    "generated".into(),
+                    OutputLocation {
+                        directory: File::open(self.root.path().join("out"))?,
+                        relative: PathBuf::new(),
+                        baseline,
+                        previous_file: None,
+                    },
+                )]),
+                &BTreeMap::new(),
+            ),
             Capture {
                 files: BTreeMap::new(),
                 staged: BTreeMap::new(),
@@ -1365,7 +1378,7 @@ fn generated_output_content_identity_ignores_capture_timestamps_and_modes() -> R
         Ok(ResultManifest {
             exit_code: 0,
             outputs: capture.remaining_outputs(
-                &locations,
+                (&locations, &BTreeMap::new()),
                 spec,
                 BTreeMap::new(),
                 &mut || Ok(()),

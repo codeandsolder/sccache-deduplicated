@@ -598,15 +598,6 @@ pub trait Compilation: Send {
         path_transformer: &mut dist::PathTransformer,
     ) -> Result<crate::compiler::NativeCommand>;
 
-    /// Recover from an actual artifact or execution-coordinate relocation
-    /// failure. A speculative argument substitution supplies the original key
-    /// and may also retry on compiler failure. Diagnostic streams never
-    /// require replay.
-    #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    fn native_exact_replay(&self) -> Option<(Box<dyn Compilation>, Option<ContentId>)> {
-        None
-    }
-
     /// Rebind a location-independent, compiler-produced probe diagnostic
     /// to the current source operand. This is a delivery-only coordinate.
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
