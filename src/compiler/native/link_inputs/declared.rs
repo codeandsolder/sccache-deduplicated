@@ -504,8 +504,12 @@ impl LinkInputs {
             })
             .map(|(name, value)| (name, value))
             .collect::<BTreeMap<_, _>>();
+        // Preserve the existing key encoding for unchanged explicit inputs,
+        // including unmanaged builds. Only the removed SDK inventory and
+        // newly selected managed operands change the key's contents.
+        let files = files.into_iter().collect::<Vec<_>>();
         let identity = ContentId(sccache_binary_codec::encoding().digest(
-            b"declared-rust-link-v2",
+            b"declared-rust-link-v1",
             &(&target.name, &target.flavor, sdk, files, environment),
         )?);
         let mut outputs = AuxiliaryOutputs::default();
