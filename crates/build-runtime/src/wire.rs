@@ -480,7 +480,10 @@ impl ActionRequest {
                     .components
                     .insert(
                         "native/link-discovery".into(),
-                        ContentId(typed_digest(b"native-link-discovery-v4\0", continuation)?),
+                        ContentId(typed_digest(
+                            b"native-link-discovery-v5\0",
+                            &(&continuation.control, &continuation.relay_arguments),
+                        )?),
                     )
                     .is_none(),
                 "reserved linker discovery component"
@@ -587,14 +590,14 @@ impl ActionRequest {
                     .components
                     .insert(
                         "native/runtime-dependencies".into(),
-                        ContentId(typed_digest(
-                            if self.runtime_dependencies.observes() {
-                                b"native-runtime-discovery-v3\0"
-                            } else {
-                                b"native-runtime-dependencies-v2\0"
-                            },
-                            &self.runtime_dependencies
-                        )?)
+                        if self.runtime_dependencies.observes() {
+                            ContentId::of(b"native-runtime-discovery-v4")
+                        } else {
+                            ContentId(typed_digest(
+                                b"native-runtime-dependencies-v2\0",
+                                &self.runtime_dependencies,
+                            )?)
+                        }
                     )
                     .is_none(),
                 "reserved runtime dependency component"
