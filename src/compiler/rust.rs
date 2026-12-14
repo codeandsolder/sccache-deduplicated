@@ -2342,6 +2342,12 @@ impl CompilerQuery<'_> {
         creator: &T,
         compiler_identity: ContentId,
     ) -> Result<BTreeMap<String, super::rust_target::LinkTargetSpec>> {
+        // The serialized catalog now also includes output affixes. A different
+        // typed memo identity avoids interpreting an older compact record.
+        let compiler_identity = ContentId(
+            sccache_binary_codec::encoding()
+                .digest(b"rust-target-catalog-output-affixes-v1", &compiler_identity)?,
+        );
         let environment = synthetic_query_environment(self.environment, false);
         let query = CompilerQuery {
             environment: &environment,
@@ -4102,7 +4108,7 @@ where
         }
 
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let external_linkers =
+        let (external_linkers, discovered_crate_types) =
             if native_discovery && self.parsed_args.link_mode != RustLinkMode::None {
                 let unstable = native_unstable_permission(&self.version, &env_vars)
                     .allows(Some(&self.parsed_args.crate_name));
@@ -4128,12 +4134,20 @@ where
                 if !types.requires_split_link() {
                     self.parsed_args.link_mode = RustLinkMode::None;
                 }
-                types.external_linkers()
+                (types.external_linkers(), Some(types))
             } else {
-                0
+                (0, None)
             };
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let builtin_link_target = if external_linkers != 0 && target_spec.is_none() {
+        let builtin_link_target = if target_spec.is_none()
+            && (external_linkers != 0
+                || (native_discovery
+                    && self.parsed_args.emit.contains("link")
+                    && (self.parsed_args.crate_types.staticlib
+                        || self.parsed_args.crate_types.cdylib)
+                    && !native_unstable_permission(&self.version, &env_vars)
+                        .allows(Some(&self.parsed_args.crate_name))))
+        {
             Some(match builtin_target {
                 Some(spec) => spec,
                 None => CompilerQuery {
@@ -4340,6 +4354,26 @@ where
         let unstable_options = native_unstable_permission(&self.version, &env_vars)
             .allows(Some(&self.parsed_args.crate_name));
         let binary_dependencies = native_discovery && unstable_options;
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let declared_outputs = if native_discovery && !binary_dependencies {
+            let custom = target_spec
+                .filter(|_| self.parsed_args.emit.contains("link"))
+                .map(|path| -> Result<super::rust_target::LinkTargetSpec> {
+                    Ok(serde_json::from_slice(&fs::read(path)?)?)
+                })
+                .transpose()?;
+            outputs::declared(
+                &self.parsed_args,
+                &effective_arguments,
+                &cwd,
+                discovered_crate_types.as_ref(),
+                custom.as_ref().or(builtin_link_target.as_ref()),
+            )?
+        } else {
+            None
+        };
+        #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+        let declared_outputs: Option<Vec<String>> = None;
         // rustc's crate locator selects metadata-only inputs for rlib and
         // metadata outputs; link-aware binary dep-info reports all selected
         // library flavors for linked outputs, including forced externs.
@@ -4695,7 +4729,9 @@ where
             target_json_hash,
             outputs
         )?;
-        let outputs = if native_discovery
+        let outputs = if declared_outputs.is_some() {
+            declared_outputs
+        } else if native_discovery
             && linked_outputs.is_none()
             && link_names.is_none()
             && (self.parsed_args.exact_outputs || self.parsed_args.metadata_only_output.is_none())
