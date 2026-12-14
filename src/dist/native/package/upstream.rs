@@ -110,6 +110,27 @@ impl PackageUpstreams {
         costs
     }
 
+    #[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
+    pub(crate) async fn read_metadata(
+        &self,
+        upstream: &str,
+        path: &str,
+        limit: usize,
+    ) -> Result<Vec<u8>> {
+        let repository = self
+            .repositories
+            .get(upstream)
+            .context("metadata upstream not configured")?;
+        let url = super::resolve_upstream_path(upstream, path, &repository.base)?;
+        let response = repository
+            .client
+            .get(url)
+            .send()
+            .await?
+            .error_for_status()?;
+        crate::http_client::read_bounded_bytes_async(response, limit).await
+    }
+
     /// Resolve an upstream acquisition before reserving any storage.
     /// # Errors
     /// Returns an error for unknown or invalid locators.

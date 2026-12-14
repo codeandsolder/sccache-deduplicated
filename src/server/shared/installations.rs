@@ -20,6 +20,8 @@ use std::{
 mod images;
 mod layout;
 mod libraries;
+#[cfg(feature = "dist-server")]
+pub(crate) mod rust;
 pub use layout::PreparedEnvironment;
 use libraries::Groups;
 pub use libraries::LibraryGroup;
@@ -192,6 +194,11 @@ pub(super) struct Mounted {
 enum InstallationSource {
     Mount(InstallationMount),
     #[cfg(feature = "dist-server")]
+    Rust {
+        mount: InstallationMount,
+        _directory: rust::MountDirectory,
+    },
+    #[cfg(feature = "dist-server")]
     Image {
         _root: File,
         lease: crate::build_runtime::TreeLease,
@@ -202,6 +209,8 @@ impl InstallationSource {
     fn lease(&self) -> &crate::build_runtime::TreeLease {
         match self {
             Self::Mount(mount) => mount.lease(),
+            #[cfg(feature = "dist-server")]
+            Self::Rust { mount, .. } => mount.lease(),
             #[cfg(feature = "dist-server")]
             Self::Image { lease, .. } => lease,
         }
@@ -294,6 +303,8 @@ pub struct Installations {
     fixed: BTreeMap<Generation, Arc<Mounted>>,
     #[cfg(feature = "dist-server")]
     images: images::Images,
+    #[cfg(feature = "dist-server")]
+    pub(crate) rust: rust::RustInstallations,
 }
 
 impl Installations {
@@ -432,7 +443,12 @@ impl Installations {
             return Ok(Some(Arc::clone(mounted)));
         }
         #[cfg(feature = "dist-server")]
-        return self.images.get(generation);
+        {
+            if let Some(mounted) = self.rust.get(generation)? {
+                return Ok(Some(mounted));
+            }
+            return self.images.get(generation);
+        }
         #[cfg(not(feature = "dist-server"))]
         Ok(None)
     }

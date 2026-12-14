@@ -31,7 +31,7 @@ mod native_dispatch;
 #[cfg(target_os = "linux")]
 mod node;
 #[cfg(target_os = "linux")]
-mod rustup;
+use sccache::rust_toolchain as rustup;
 #[cfg(target_os = "linux")]
 mod system_packages;
 mod token_check;
@@ -375,7 +375,7 @@ fn run_provisioning(command: Command) -> Result<i32> {
             &host,
             &targets,
             &components,
-            &client_config,
+            &package_client(&client_config)?,
             &recipe_output,
             jobs,
         )
@@ -388,7 +388,15 @@ fn run_provisioning(command: Command) -> Result<i32> {
             recipe_output,
             full,
             jobs,
-        } => rustup::sync(&root, &client_config, &output, &recipe_output, full, jobs).map(|()| 0),
+        } => rustup::sync(
+            &root,
+            &package_client(&client_config)?,
+            &output,
+            &recipe_output,
+            full,
+            jobs,
+        )
+        .map(|()| 0),
         #[cfg(target_os = "linux")]
         Command::NativeAttestInstallation {
             root,
