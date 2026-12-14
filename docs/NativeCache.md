@@ -374,11 +374,15 @@ checks, not for detecting normal completion. Execution phase diagnostics
 report preparation, child process wall time (including namespace startup),
 and capture separately.
 
-The platform contract is an administrator-supplied compatibility declaration,
-not automatic hardware attestation. Equal contracts must imply compatible
-observable hardware, kernel, sandbox and execution behavior; the compiler
-frontend must only admit cacheable actions. Generic actions retain explicitly
-declared metadata and are not given an automatically deterministic clock.
+The execution platform identifies the host architecture and the versioned
+native sandbox ABI, independent of the selected compiler filesystem and
+target architecture. The compiler frontend makes hardware-dependent code
+generation explicit, and the complete managed environment enters the
+action through its exact CAS tree identities. This is a routing contract,
+not hardware attestation: nodes must support the baseline instruction set
+and kernel interfaces needed by their admitted runtime. Generic actions
+must declare reproducibility and must not depend on unspecified hardware
+or kernel behavior; they are not given an automatically deterministic clock.
 
 Native compiler actions instead use a reproducible compilation contract:
 source, generated and toolchain input snapshots have deterministic timestamps
@@ -509,7 +513,6 @@ execution_cores = 8
 [native_worker.execution]
 scratch = "/var/lib/sccache-native/scratch"
 bubblewrap = "/usr/bin/bwrap"
-platform_contract = "site-defined-linux-execution-contract-v1"
 renewal_interval_secs = 10
 execution_timeout_secs = 2700
 max_result_bytes = 1073741824
@@ -767,8 +770,11 @@ rejected. Run representative cold and warm sequences with their real ordering;
 counterfactual results do not include ZFS block compression, original-package
 decode CPU, cache admission stalls, concurrent pinning or external snapshots.
 
-The worker advertises the BLAKE3 digest of the exact platform contract.
-Clients use the same digest in `ExecutionSpec.platform`. The configured renewal interval is a maximum cadence. Every successful
+The worker and submitting daemon derive the same host execution ABI
+digest from the architecture and sandbox ABI version. The scheduler uses
+it for placement; clients use it in `ExecutionSpec.platform`. The admitted
+runtime generation is independently identified by actual CAS roots and
+mounted component trees, not a configurable label. The configured renewal interval is a maximum cadence. Every successful
 renewal returns the scheduler's actual idle lease lifetime; the client
 renews no later than one third of that lifetime. Each guard owns one lease.
 A delayed request or missed cadence is not a lease expiry: temporary
@@ -889,7 +895,6 @@ scheduler_id = "<64-digit scheduler peer ID>"
 
 [dist.native]
 endpoint = "https://127.0.0.1:10502"
-platform_contract = "site-defined-linux-execution-contract-v1"
 request_timeout_secs = 180
 build_timeout_secs = 3600
 renewal_interval_secs = 10
@@ -897,7 +902,7 @@ max_metadata_bytes = 67108864
 max_result_bytes = 1073741824
 ```
 
-The contract must match an eligible worker. The compiler frontend performs
+An eligible worker must support the same execution ABI. The compiler frontend performs
 cacheability analysis and source discovery. Cacheable supported commands produce an
 exact native execution specification. Dependency files remain locally
 generated; the worker's private Rust dep-info emission is retained where

@@ -344,6 +344,8 @@ pub struct ExecutionSpec {
     pub working_producer: Option<crate::ActionKey>,
     /// Existing directories made privately writable but never captured as results.
     pub scratch: BTreeSet<BuildPath>,
+    /// Host execution ABI for worker placement; the selected environment is
+    /// represented by its exact root recipe and mounted CAS trees.
     pub platform: ContentId,
     pub root: ExecutionRoot,
     pub mounts: BTreeMap<BuildPath, TreeId>,

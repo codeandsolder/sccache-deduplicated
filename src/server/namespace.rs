@@ -385,7 +385,6 @@ mod tests {
             crate::compiler::NativeCompilerClient::new(
                 NativeClientConfig {
                     endpoint,
-                    platform_contract: "transfer-test".into(),
                     request_timeout_secs: 1,
                     build_timeout_secs: 60,
                     renewal_interval_secs: 1,

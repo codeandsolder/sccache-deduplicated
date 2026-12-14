@@ -53,7 +53,6 @@ scheduler_id = "<64-digit scheduler peer ID>"
 
 [dist.native]
 endpoint = "https://1.2.3.4:10502"
-platform_contract = "site-defined-linux-execution-contract-v1"
 request_timeout_secs = 180
 build_timeout_secs = 3600
 renewal_interval_secs = 10

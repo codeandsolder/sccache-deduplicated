@@ -48,7 +48,6 @@ mod seed;
 
 const CLIENT_TOKEN: &str = "native-integration-client";
 const WORKER_TOKEN: &str = "native-integration-worker";
-const PLATFORM: &str = "native-integration-platform-v1";
 
 fn package_limits(retain_original: bool) -> sccache::build_runtime::PackageImportLimits {
     sccache::build_runtime::PackageImportLimits {
@@ -191,7 +190,6 @@ fn native_worker_config(
     worker_address: SocketAddr,
     scheduler_url: url::Url,
     cache_url: url::Url,
-    platform: &str,
     transfer: sccache::build_runtime::PackageTransferCost,
 ) -> server::Config {
     server::Config {
@@ -217,7 +215,6 @@ fn native_worker_config(
             execution: Some(server::NativeExecutionConfig {
                 scratch: root.join("scratch"),
                 bubblewrap: "/usr/bin/bwrap".into(),
-                platform_contract: platform.into(),
                 renewal_interval_secs: 1,
                 execution_timeout_secs: 120,
                 max_result_bytes: 64 * 1024 * 1024,
@@ -268,7 +265,6 @@ fn explicit_forwarded_routes_are_advertised_over_authenticated_control() -> Resu
         worker_address,
         scheduler_url.clone(),
         cache_url,
-        PLATFORM,
         sccache::build_runtime::PackageTransferCost::default(),
     );
     worker_config.advertised_routes = Some(vec![worker_forwarded]);
@@ -412,7 +408,6 @@ impl Fleet {
             worker_address,
             scheduler_url.clone(),
             cache_url.clone(),
-            PLATFORM,
             transfer,
         );
         let mut worker_config =
@@ -529,7 +524,6 @@ impl Fleet {
             address,
             self.scheduler_url.clone(),
             self.cache_url.clone(),
-            PLATFORM,
             sccache::build_runtime::PackageTransferCost::default(),
         );
         let native = &mut config.native_worker;
@@ -631,7 +625,6 @@ fn shared_origin_configuration(root: &Path, fleet: &Fleet) -> Result<(TcpListene
         listener.local_addr()?,
         fleet.scheduler_url.clone(),
         fleet.cache_url.clone(),
-        PLATFORM,
         sccache::build_runtime::PackageTransferCost::default(),
     );
     worker.native_worker.execution_cores = Some(0);
@@ -669,7 +662,6 @@ fn shared_daemon_credential_isolation() -> Result<()> {
         },
         native: Some(NativeClientConfig {
             endpoint: HTTPUrl::from_url(fleet.cache_url.clone()),
-            platform_contract: PLATFORM.into(),
             request_timeout_secs: 60,
             build_timeout_secs: 180,
             renewal_interval_secs: 1,
@@ -831,7 +823,6 @@ fn provisioning_config(root: &Path, fleet: &Fleet) -> Result<PathBuf> {
             },
             native: Some(NativeClientConfig {
                 endpoint: HTTPUrl::from_url(fleet.cache_url.clone()),
-                platform_contract: PLATFORM.into(),
                 request_timeout_secs: 30,
                 build_timeout_secs: 30,
                 renewal_interval_secs: 1,
@@ -2314,7 +2305,6 @@ impl LocalService {
         config.dist.scheduler_url = Some(HTTPUrl::from_url(fleet.scheduler_url.clone()));
         config.dist.native = Some(NativeClientConfig {
             endpoint: HTTPUrl::from_url(fleet.cache_url.clone()),
-            platform_contract: PLATFORM.into(),
             request_timeout_secs: 60,
             build_timeout_secs: fleet.execution_timeout_secs * 3 / 2,
             renewal_interval_secs: 1,
@@ -2458,13 +2448,11 @@ fn service_directories_are_read_from_validated_configuration() -> Result<()> {
         "127.0.0.1:10501".parse()?,
         format!("https://{scheduler_address}/").parse()?,
         format!("https://{cache_address}/").parse()?,
-        PLATFORM,
         sccache::build_runtime::PackageTransferCost::default(),
     );
     let mut client = FileConfig::default();
     client.dist.native = Some(NativeClientConfig {
         endpoint: worker.native_worker.cache_url.clone(),
-        platform_contract: PLATFORM.into(),
         request_timeout_secs: 30,
         build_timeout_secs: 30,
         renewal_interval_secs: 1,
@@ -16338,7 +16326,7 @@ fn assembler_fixture_spec(
         working_inputs: std::collections::BTreeSet::default(),
         working_producer: None,
         scratch: std::collections::BTreeSet::default(),
-        platform: ContentId::of(PLATFORM.as_bytes()),
+        platform: sccache::build_runtime::native_execution_platform(),
         root: ExecutionRoot::resolve(
             TreeRecipe {
                 hardlinks: std::collections::BTreeSet::new(),
@@ -17664,7 +17652,6 @@ fn declared_command_manifest(root: &Path) -> Result<(PathBuf, serde_json::Value)
     mounts.insert("/src".into(), serde_json::json!({"source":source}));
     let manifest = serde_json::json!({
         "reproducible": true,
-        "platform_contract": PLATFORM,
         "executable": "/usr/bin/sh",
         "arguments": ["-c", "set -eu; if test -e optional; then echo failed >&2; exit 7; fi; IFS= read -r data < input; IFS= read -r supplied; printf '%s:%s:%s' \"$PREFIX\" \"$data\" \"$supplied\" > /out/generated; /usr/bin/stat -c %Y input > /out/timestamp; if test -x input; then printf executable > /out/mode; else printf ordinary > /out/mode; fi; /usr/bin/touch -d @12345 /out/generated /out/timestamp /out/mode /out; printf 'stdout\\n'; printf 'stderr\\n' >&2"],
         "cwd": "/src",

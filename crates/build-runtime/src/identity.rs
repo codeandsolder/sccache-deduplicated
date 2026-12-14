@@ -28,6 +28,23 @@ impl ContentId {
     }
 }
 
+/// Host execution compatibility, independent of the selected compiler
+/// filesystem or target ABI. Native code generation is made explicit by
+/// the frontend; the environment's actual CAS identities travel separately
+/// with the action. Do not include host distro, kernel release, hostname,
+/// compiler versions or scheduler settings in this routing coordinate.
+#[must_use = "this identity determines worker placement"]
+pub fn native_execution_platform() -> ContentId {
+    ContentId::of(
+        format!(
+            "sccache-native-execution-abi-v1/{}/{}",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        )
+        .as_bytes(),
+    )
+}
+
 /// Identifies an action's semantic inputs, not its resulting bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]

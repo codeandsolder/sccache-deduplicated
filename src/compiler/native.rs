@@ -591,7 +591,7 @@ fn retained_authorization_batches_ipc_and_rechecks_later_requests() -> Result<()
         )),
         crate::protocol::TRANSFER_CHUNK_BYTES,
         NativeNamespacePolicy {
-            platform: ContentId::of(b"test"),
+            platform: crate::build_runtime::native_execution_platform(),
             build_timeout_secs: 60,
             renewal_interval_secs: 1,
             max_metadata_bytes: 1 << 20,
@@ -631,7 +631,7 @@ impl NativeCompilerClient {
         aliases: crate::config::CompilerAliases,
     ) -> Self {
         let policy = NativeNamespacePolicy {
-            platform: ContentId::of(config.platform_contract.as_bytes()),
+            platform: crate::build_runtime::native_execution_platform(),
             build_timeout_secs: config.build_timeout_secs,
             renewal_interval_secs: config.renewal_interval_secs,
             max_metadata_bytes: config.max_metadata_bytes,
@@ -4745,7 +4745,6 @@ mod tests {
         config.dist.scheduler_url = Some(endpoint.clone());
         config.dist.native = Some(NativeClientConfig {
             endpoint,
-            platform_contract: "test".into(),
             request_timeout_secs: 1,
             build_timeout_secs: 60,
             renewal_interval_secs: 1,
@@ -5410,7 +5409,7 @@ mod tests {
                 .insert(0, crate::build_runtime::RUST_INCREMENTAL_ARGUMENT.into());
         }
         let layout = transformer.fork_layout();
-        let platform = ContentId::of(b"test");
+        let platform = crate::build_runtime::native_execution_platform();
         let caller_outputs = compilation.native_caller_outputs();
         let mut plan = CompilerPlan::prepare(
             remote,
@@ -5887,7 +5886,7 @@ mod tests {
             (outputs, Vec::new()),
             layout,
             packagers,
-            (ContentId::of(b"test"), &hash.key),
+            (crate::build_runtime::native_execution_platform(), &hash.key),
             (digests, None),
         )
     }
@@ -5977,7 +5976,7 @@ mod tests {
             ("LC_ALL".into(), "C".into()),
         ];
         let policy = ExecutionPolicy {
-            platform: ContentId::of(b"test"),
+            platform: crate::build_runtime::native_execution_platform(),
             bubblewrap: "/usr/bin/bwrap".into(),
             scratch: root,
             timeout: Duration::from_secs(60),
@@ -6172,7 +6171,7 @@ mod tests {
                 (outputs, scratch),
                 layout,
                 packagers,
-                (ContentId::of(b"test"), &frontend),
+                (crate::build_runtime::native_execution_platform(), &frontend),
                 (&digests, None),
             )?;
             plan.declare_caller_outputs(&cwd, caller_outputs)?;
@@ -6398,7 +6397,7 @@ mod tests {
                 (outputs, Vec::new()),
                 layout,
                 packagers,
-                (ContentId::of(b"test"), &hash.key),
+                (crate::build_runtime::native_execution_platform(), &hash.key),
                 (&digests, None),
             )
         };

@@ -136,13 +136,37 @@ impl NodeConfig {
     /// # Errors
     /// Invalid node settings, incompatible cluster identity or missing worker.
     pub fn migrate(path: &Path) -> Result<Option<String>> {
-        let mut node: Self = try_read_config_file(path)?.context("missing node configuration")?;
+        let retired = super::migrate_peer_config::<Self>(
+            path,
+            &[
+                &[
+                    "submission",
+                    "config",
+                    "dist",
+                    "native",
+                    "platform_contract",
+                ],
+                &["worker", "native_worker", "execution", "platform_contract"],
+            ],
+            &[],
+            |_| Ok(()),
+            |_, value| {
+                anyhow::ensure!(value.is_string(), "invalid retired platform contract");
+                Ok(())
+            },
+        )?;
+        let json = path.extension().is_some_and(|ext| ext == "json");
+        let mut node: Self = match &retired {
+            Some(replacement) if json => serde_json::from_str(replacement)?,
+            Some(replacement) => toml::from_str(replacement)?,
+            None => try_read_config_file(path)?.context("missing node configuration")?,
+        };
         if node.validate().is_ok() {
-            return Ok(None);
+            return Ok(retired);
         }
         Self::unify_identity(&mut node.submission, &node.worker)?;
         node.validate()?;
-        if path.extension().is_some_and(|ext| ext == "json") {
+        if json {
             Ok(Some(serde_json::to_string_pretty(&node)?))
         } else {
             Ok(Some(toml::to_string_pretty(&node)?))
@@ -202,7 +226,6 @@ mod tests {
 scheduler_url = "https://192.168.1.1"
 [dist.native]
 endpoint = "https://192.168.1.1:10502"
-platform_contract = "test-linux"
 request_timeout_secs = 120
 build_timeout_secs = 600
 renewal_interval_secs = 15
@@ -259,6 +282,44 @@ max_result_bytes = 1073741824
         assert!(current.submission.config.dist.cluster.is_none());
         assert_eq!(current.traces, legacy.traces);
         assert!(NodeConfig::migrate(&path)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn retired_platform_contracts_are_removed_by_offline_migration() -> Result<()> {
+        let (submission, worker) = roles()?;
+        let node = NodeConfig::compose(submission, worker, None)?;
+        let directory = tempfile::tempdir()?;
+        for extension in ["toml", "json"] {
+            let path = directory.path().join(format!("node.{extension}"));
+            let text = if extension == "json" {
+                let mut value = serde_json::to_value(&node)?;
+                value["submission"]["config"]["dist"]["native"]["platform_contract"] =
+                    serde_json::json!("old-client");
+                value["worker"]["native_worker"]["execution"]["platform_contract"] =
+                    serde_json::json!("old-worker");
+                serde_json::to_string(&value)?
+            } else {
+                toml::to_string_pretty(&node)?
+                    .replace(
+                        "[submission.config.dist.native]",
+                        "[submission.config.dist.native]\nplatform_contract = \"old-client\"",
+                    )
+                    .replace(
+                        "[worker.native_worker.execution]",
+                        "[worker.native_worker.execution]\nplatform_contract = \"old-worker\"",
+                    )
+            };
+            std::fs::write(&path, &text)?;
+            assert!(NodeConfig::from_path(&path).is_err());
+            let replacement = NodeConfig::migrate(&path)?.context("missing platform migration")?;
+            assert_eq!(std::fs::read_to_string(&path)?, text);
+            assert!(!replacement.contains("platform_contract"));
+            std::fs::write(&path, replacement)?;
+            let current = NodeConfig::from_path(&path)?.context("missing migrated node")?;
+            assert_eq!(serde_json::to_value(current)?, serde_json::to_value(&node)?);
+            assert!(NodeConfig::migrate(&path)?.is_none());
+        }
         Ok(())
     }
 

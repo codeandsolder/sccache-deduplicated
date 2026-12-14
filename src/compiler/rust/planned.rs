@@ -273,7 +273,6 @@ mod tests {
         let client = super::super::super::native::NativeCompilerClient::new(
             NativeClientConfig {
                 endpoint,
-                platform_contract: "planned-fixture".into(),
                 request_timeout_secs: 1,
                 build_timeout_secs: 60,
                 renewal_interval_secs: 1,

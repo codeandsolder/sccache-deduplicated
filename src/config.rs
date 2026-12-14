@@ -200,7 +200,6 @@ pub struct NativeClientConfig {
     pub endpoint: HTTPUrl,
     #[cfg(not(any(feature = "dist-client", feature = "dist-server")))]
     pub endpoint: String,
-    pub platform_contract: String,
     #[serde(default = "default_native_request_timeout_secs")]
     pub request_timeout_secs: u64,
     #[serde(default = "default_native_build_timeout_secs")]
@@ -226,15 +225,14 @@ impl NativeClientConfig {
             "native compiler mode requires a Linux distributed client"
         );
         anyhow::ensure!(
-            !self.platform_contract.is_empty()
-                && self.request_timeout_secs > 0
+            self.request_timeout_secs > 0
                 && self.build_timeout_secs > 0
                 && self.renewal_interval_secs > 0
                 && self.max_metadata_bytes > 0
                 && self.max_metadata_bytes < u64::MAX
                 && self.max_result_bytes > 0
                 && self.max_result_bytes < u64::MAX,
-            "invalid native compiler client limits or platform contract"
+            "invalid native compiler client limits"
         );
         anyhow::ensure!(
             self.scheduler_recovery_state
@@ -1038,7 +1036,7 @@ fn migrate_peer_config<T: DeserializeOwned>(
     retired: &[&[&str]],
     renamed: &[(&str, &str)],
     validate: impl FnOnce(&T) -> Result<()>,
-    check_retired: impl Fn(serde_json::Value) -> Result<()>,
+    check_retired: impl Fn(&[&str], serde_json::Value) -> Result<()>,
 ) -> Result<Option<String>> {
     let mut changed = false;
     if path.extension().is_some_and(|ext| ext == "json") {
@@ -1065,7 +1063,7 @@ fn migrate_peer_config<T: DeserializeOwned>(
                 .and_then(serde_json::Value::as_object_mut)
                 .and_then(|object| object.remove(*key))
             {
-                check_retired(removed)?;
+                check_retired(fields, removed)?;
                 changed = true;
             }
         }
@@ -1098,7 +1096,7 @@ fn migrate_peer_config<T: DeserializeOwned>(
             })
             .and_then(|table| table.remove(*key))
         {
-            check_retired(serde_json::to_value(removed)?)?;
+            check_retired(fields, serde_json::to_value(removed)?)?;
             changed = true;
         }
     }
@@ -1328,7 +1326,7 @@ pub mod scheduler {
             &[&["job_slack"], &["dashboard", "assets"], &["client_auth"]],
             &[("server_auth", "node_identity_auth")],
             validate,
-            |_| Ok(()),
+            |_, _| Ok(()),
         )
     }
 
@@ -1613,7 +1611,6 @@ pub mod server {
     pub struct NativeExecutionConfig {
         pub scratch: PathBuf,
         pub bubblewrap: PathBuf,
-        pub platform_contract: String,
         #[serde(default = "super::default_native_renewal_interval_secs")]
         pub renewal_interval_secs: u64,
         #[serde(default = "super::default_native_execution_timeout_secs")]
@@ -1676,7 +1673,6 @@ pub mod server {
             if let Some(execution) = &self.execution
                 && (!execution.scratch.is_absolute()
                     || !execution.bubblewrap.is_absolute()
-                    || execution.platform_contract.is_empty()
                     || execution.renewal_interval_secs == 0
                     || execution.execution_timeout_secs == 0
                     || execution.max_result_bytes == 0
@@ -1744,13 +1740,20 @@ pub mod server {
     pub fn migrate(path: &Path) -> Result<Option<String>> {
         super::migrate_peer_config(
             path,
-            &[&["builder"]],
+            &[
+                &["builder"],
+                &["native_worker", "execution", "platform_contract"],
+            ],
             &[],
             Config::validate_native_store,
-            |builder| {
+            |fields, builder| {
                 anyhow::ensure!(
-                    builder == serde_json::json!({"type": "native"}),
-                    "only an existing native builder can be migrated"
+                    if fields == ["builder"] {
+                        builder == serde_json::json!({"type": "native"})
+                    } else {
+                        builder.is_string()
+                    },
+                    "only an existing native builder or retired platform contract can be migrated"
                 );
                 Ok(())
             },
@@ -2184,7 +2187,6 @@ max_metadata_bytes = 67108864
 [native_worker.execution]
 scratch = "/tmp/worker-scratch"
 bubblewrap = "/usr/bin/bwrap"
-platform_contract = "test-linux"
 renewal_interval_secs = 15
 execution_timeout_secs = 600
 max_result_bytes = 1073741824
@@ -2203,15 +2205,6 @@ fn server_toml_parse() {
     const CONFIG: &str = WORKER_CONFIG_FIXTURE;
     let config: server::Config = toml::from_str(CONFIG).unwrap();
     assert_eq!(config.public_addr, "192.168.1.1:10501".parse().unwrap());
-    assert_eq!(
-        config
-            .native_worker
-            .execution
-            .as_ref()
-            .unwrap()
-            .platform_contract,
-        "test-linux"
-    );
     config.validate_native_store().unwrap();
     let mut storage_only: server::Config = toml::from_str(CONFIG).unwrap();
     storage_only.native_worker.execution = None;
@@ -2268,9 +2261,15 @@ fn worker_config_migration_preserves_values_and_rejects_other_builders() -> Resu
             if extension == "json" {
                 let mut value = serde_json::to_value(&expected)?;
                 value["builder"] = builder;
+                value["native_worker"]["execution"]["platform_contract"] =
+                    serde_json::json!("old-platform");
                 Ok(serde_json::to_string(&value)?)
             } else {
-                let mut table: toml::Table = toml::from_str(WORKER_CONFIG_FIXTURE)?;
+                let input = WORKER_CONFIG_FIXTURE.replace(
+                    "[native_worker.execution]",
+                    "[native_worker.execution]\nplatform_contract = \"old-platform\"",
+                );
+                let mut table: toml::Table = toml::from_str(&input)?;
                 assert!(
                     table
                         .insert("builder".into(), toml::Value::try_from(builder)?)
@@ -2288,6 +2287,7 @@ fn worker_config_migration_preserves_values_and_rejects_other_builders() -> Resu
         assert_eq!(server::from_path(&path)?.as_ref(), Some(&expected));
         assert!(server::migrate(&path)?.is_none());
         for builder in [
+            serde_json::json!("native"),
             serde_json::json!({"type":"overlay"}),
             serde_json::json!({"type":"native","unknown":true}),
             serde_json::json!({}),
@@ -2537,7 +2537,6 @@ scheduler_url = "http://127.0.0.1:10500"
 
 [dist.native]
 endpoint = "http://127.0.0.1:10502"
-platform_contract = "test-platform"
 request_timeout_secs = 120
 build_timeout_secs = 600
 renewal_interval_secs = 15
@@ -2547,13 +2546,13 @@ max_result_bytes = 1073741824
     let make = |text: &str| -> Result<Config> {
         Config::from_env_and_file_configs(EnvConfig::default(), toml::from_str(text)?)
     };
-    assert_eq!(
-        make(input)?
-            .dist
-            .native
-            .context("native configuration missing")?
-            .platform_contract,
-        "test-platform"
+    assert!(make(input)?.dist.native.is_some());
+    assert!(
+        make(&input.replace(
+            "[dist.native]",
+            "[dist.native]\nplatform_contract = \"retired\""
+        ))
+        .is_err()
     );
     assert!(
         make(&input.replace("renewal_interval_secs = 15", "renewal_interval_secs = 0")).is_err()

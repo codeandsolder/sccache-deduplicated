@@ -170,7 +170,8 @@ mod tree;
 pub mod wire;
 pub use identity::{
     ActionFingerprint, ActionKey, ActionMode, Artifact, BlobIntegrityError, BlobRef, ContentId,
-    LocalUploadError, OutputKind, ResultId, ResultManifest, validate_blob_subset,
+    LocalUploadError, OutputKind, ResultId, ResultManifest, native_execution_platform,
+    validate_blob_subset,
 };
 pub use tree::{
     TreeEntry, TreeId, TreeManifest, TreeMetadata, TreePartition, TreePath, TreeTimestamp,

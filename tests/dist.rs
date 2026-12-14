@@ -822,9 +822,7 @@ impl ServerIncoming for FailingServer {
 
     fn capabilities(&self) -> sccache::dist::WorkerCapabilities {
         sccache::dist::WorkerCapabilities {
-            native_platform: Some(sccache::build_runtime::ContentId::of(
-                harness::TEST_PLATFORM.as_bytes(),
-            )),
+            native_platform: Some(sccache::build_runtime::native_execution_platform()),
             nonrandomized_address_space: false,
             native_placement: sccache::dist::NativePlacement {
                 queue: sccache::dist::NativeQueueSnapshot {

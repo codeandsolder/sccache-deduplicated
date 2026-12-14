@@ -74,9 +74,6 @@ fn loopback_listener() -> net::TcpListener {
     net::TcpListener::bind("127.0.0.1:0").unwrap()
 }
 
-#[cfg(feature = "dist-server")]
-pub const TEST_PLATFORM: &str = "native-distributed-regression";
-
 #[cfg(all(target_os = "linux", feature = "dist-server", feature = "dist-client"))]
 thread_local! {
     static FIXTURE_ORIGIN: std::cell::RefCell<Option<FixtureOrigin>> = const { std::cell::RefCell::new(None) };
@@ -448,7 +445,6 @@ fn sccache_server_cfg(
             execution: Some(sccache::config::server::NativeExecutionConfig {
                 scratch: storage.join(format!("scratch-{}", server_addr.port())),
                 bubblewrap: which::which("bwrap").expect("installed bubblewrap"),
-                platform_contract: TEST_PLATFORM.into(),
                 renewal_interval_secs: 1,
                 execution_timeout_secs: 180,
                 max_result_bytes: 512 * 1024 * 1024,
@@ -941,7 +937,6 @@ impl DistSystem {
             endpoint: HTTPUrl::from_url(
                 url::Url::parse(&format!("https://{}", self.cache_addr)).unwrap(),
             ),
-            platform_contract: TEST_PLATFORM.into(),
             request_timeout_secs: 60,
             build_timeout_secs: 300,
             renewal_interval_secs: 1,

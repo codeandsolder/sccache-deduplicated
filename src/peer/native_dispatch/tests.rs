@@ -28,7 +28,6 @@ fn worker_config(root: &std::path::Path, url: url::Url) -> NativeWorkerConfig {
         execution: Some(sccache::config::server::NativeExecutionConfig {
             scratch: root.join("scratch"),
             bubblewrap: "/usr/bin/bwrap".into(),
-            platform_contract: "dispatch-test".into(),
             renewal_interval_secs: 1,
             execution_timeout_secs: 5,
             max_result_bytes: 1024,
@@ -77,7 +76,7 @@ fn assignment(marker: u8) -> Result<NativeAssignment> {
             working_inputs: std::collections::BTreeSet::new(),
             working_producer: None,
             scratch: std::collections::BTreeSet::new(),
-            platform: ContentId::of(b"dispatch-test"),
+            platform: sccache::build_runtime::native_execution_platform(),
             root: ExecutionRoot {
                 id: TreeId([0; 32]),
                 recipe: TreeRecipe::union(

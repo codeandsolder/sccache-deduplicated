@@ -3853,7 +3853,6 @@ mod tests {
         let mut config = Config::default();
         config.dist.native = Some(config::NativeClientConfig {
             endpoint,
-            platform_contract: "ownership-test".into(),
             request_timeout_secs: 1,
             build_timeout_secs: 60,
             renewal_interval_secs: 1,

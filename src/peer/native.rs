@@ -70,7 +70,7 @@ fn execution_capability(
         _scratch_lock: scratch_lock,
         nonrandomized_address_space,
         policy: ExecutionPolicy {
-            platform: ContentId::of(execution.platform_contract.as_bytes()),
+            platform: sccache::build_runtime::native_execution_platform(),
             bubblewrap: execution.bubblewrap,
             scratch: execution.scratch,
             timeout: Duration::from_secs(execution.execution_timeout_secs),
@@ -146,12 +146,10 @@ impl NativeWorker {
                 .transpose()?,
         )
         .with_replica_retention(config.replication.max_replica_bytes.is_some());
-        let platform_contract = config
-            .execution
-            .as_ref()
-            .map_or("", |execution| execution.platform_contract.as_str());
-        let scope =
-            ContentId::of(format!("{}\n{platform_contract}", config.cache_url.to_url()).as_bytes());
+        let platform = sccache::build_runtime::native_execution_platform();
+        let scope = ContentId::of(
+            format!("{}\n{}", config.cache_url.to_url(), platform.to_hex()).as_bytes(),
+        );
         let execution = config
             .execution
             .filter(|_| compute)
