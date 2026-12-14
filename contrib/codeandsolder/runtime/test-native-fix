@@ -51,7 +51,7 @@ run() {
     (
         cd "$workspace"
         "$here/run" --image "$image" --project-dir "$workspace" --host-toolchain \
-            --leased-intermediates --report-actions -- sccache native-rust -- "+$toolchain" "$@"
+            --leased-intermediates --report-actions -- native-rust "+$toolchain" "$@"
     ) > "$root/$label.log" 2>&1 || { cat "$root/$label.log" >&2; return 1; }
     # The native frontend emits its validation compiler diagnostics after it
     # applies suggestions. A dependency-only receipt cannot satisfy this.
