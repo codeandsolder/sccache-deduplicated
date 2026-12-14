@@ -1230,18 +1230,36 @@ fn cargo_manifest_input(env_vars: &[(OsString, OsString)], cwd: &Path) -> Option
 }
 
 #[derive(Default)]
-struct DeclaredRustInputs {
-    files: Vec<PathBuf>,
+pub(super) struct DeclaredRustInputs {
+    pub(super) files: Vec<PathBuf>,
     environment: BTreeSet<OsString>,
 }
 
 /// Explicit inputs consumed by compiler extensions through untracked APIs.
 fn cargo_manifest_declared_inputs(manifest: &Path) -> Result<DeclaredRustInputs> {
     let text = fs::read_to_string(manifest)?;
-    let document: toml::Value = toml::from_str(&text).with_context(|| {
+    let directory = manifest.parent().context("Cargo manifest has no parent")?;
+    let result = parse_declared_rust_inputs(&text, directory)?;
+    for file in &result.files {
+        anyhow::ensure!(
+            fs::metadata(file)
+                .with_context(|| format!("declared compiler input {}", file.display()))?
+                .is_file(),
+            "declared sccache input must be a regular file: {}",
+            file.display()
+        );
+    }
+    Ok(result)
+}
+
+pub(super) fn parse_declared_rust_inputs(
+    text: &str,
+    directory: &Path,
+) -> Result<DeclaredRustInputs> {
+    let document: toml::Value = toml::from_str(text).with_context(|| {
         format!(
             "parse compiler input declarations in {}",
-            manifest.display()
+            directory.display()
         )
     })?;
     let Some(metadata) = document
@@ -1251,7 +1269,6 @@ fn cargo_manifest_declared_inputs(manifest: &Path) -> Result<DeclaredRustInputs>
     else {
         return Ok(DeclaredRustInputs::default());
     };
-    let directory = manifest.parent().context("Cargo manifest has no parent")?;
     let mut result = DeclaredRustInputs::default();
     if let Some(inputs) = metadata.get("inputs") {
         for input in inputs
@@ -1267,15 +1284,7 @@ fn cargo_manifest_declared_inputs(manifest: &Path) -> Result<DeclaredRustInputs>
                 !path.as_os_str().is_empty() && path.is_relative(),
                 "sccache input must be relative to the manifest"
             );
-            let file = directory.join(path);
-            anyhow::ensure!(
-                fs::metadata(&file)
-                    .with_context(|| format!("declared compiler input {}", file.display()))?
-                    .is_file(),
-                "declared sccache input must be a regular file: {}",
-                file.display()
-            );
-            result.files.push(file);
+            result.files.push(directory.join(path));
         }
         result.files.sort();
         result.files.dedup();

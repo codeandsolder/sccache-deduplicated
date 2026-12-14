@@ -2569,13 +2569,6 @@ impl CompilerPlan {
             Some(native) => native.prepare_mapping(mapped)?,
             None => mapped.prepare()?,
         };
-        let incremental_auxiliary = if command.arguments.first().is_some_and(|argument| {
-            argument == crate::build_runtime::RUST_INCREMENTAL_ARGUMENT.as_bytes()
-        }) {
-            incremental_inputs::identity(inputs.manifest(), &incremental_auxiliary_inputs)?
-        } else {
-            None
-        };
         let toolchain = prepare_toolchain(
             toolchain,
             toolchain_digests,
@@ -2583,6 +2576,24 @@ impl CompilerPlan {
             &mut command,
             inputs.manifest(),
         )?;
+        let incremental_auxiliary = if command.arguments.first().is_some_and(|argument| {
+            argument == crate::build_runtime::RUST_INCREMENTAL_ARGUMENT.as_bytes()
+        }) {
+            let local = incremental_inputs::identity(
+                inputs.manifest(),
+                &incremental_auxiliary_inputs,
+                toolchain.environment.as_deref(),
+            )?;
+            let retained = match (native, registry.as_ref()) {
+                (Some(native), Some((tree, layer))) => {
+                    incremental_inputs::retained_identity(&native.client, tree, layer)?
+                }
+                _ => None,
+            };
+            incremental_inputs::combine(local, retained)?
+        } else {
+            None
+        };
         let PreparedExecutionLayout {
             inputs,
             root,

@@ -79,7 +79,9 @@ impl RustHasher {
             policy.directories
         });
         let mut incremental_auxiliary_inputs = BTreeSet::new();
-        if let Some(manifest) = super::cargo_manifest_input(&env_vars, &cwd) {
+        if plan.registry.is_none()
+            && let Some(manifest) = super::cargo_manifest_input(&env_vars, &cwd)
+        {
             let declarations = super::cargo_manifest_declared_inputs(&manifest)?;
             incremental_auxiliary_inputs.extend(declarations.files);
             inputs.extend(incremental_auxiliary_inputs.iter().cloned());

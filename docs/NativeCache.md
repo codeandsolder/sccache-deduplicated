@@ -21,6 +21,11 @@ keyed by current compilation inputs, independently of the retained native
 incremental session. Compatible sessions survive ordinary source and extern
 revision changes. The declared input tree and selected toolchain determine action identity before
 execution. A warm incremental session is not an alternate source of dependencies.
+For explicitly declared compiler-extension inputs and native archive inputs
+outside rustc's dependency graph, the incremental seed compatibility key uses
+their existing CAS content IDs. Retained registry declarations are read from
+the immutable package manifest and memoized across private executors; ordinary
+source edits and unrelated files do not affect that component.
 
 ## Content identity and lookup contract
 
