@@ -410,8 +410,8 @@ fn selected_link_identity(
     inputs: &PreparedTree,
     environment: &BTreeMap<OsString, OsString>,
 ) -> Result<ContentId> {
-    records.record_tree(&tools)?;
-    records.record_tree(&inputs)?;
+    records.record_tree(tools)?;
+    records.record_tree(inputs)?;
     // Search variables select files and tools; the selected contents
     // above are their result identity. Other linker variables can
     // directly affect output (e.g. LD_RUN_PATH or emulation).
