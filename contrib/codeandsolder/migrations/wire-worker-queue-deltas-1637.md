@@ -12,3 +12,5 @@ The previous queue patch and reply representations are incompatible. Drain
 and transition the scheduler, workers and clients together; rollback also
 requires a coordinated transition. Persistent CAS and result identity are
 unchanged.
+
+Schema-change: 375d550d67cf73cd42f1087162f94a54efe9a1dac39b090c64ee57a4f4d3f714
