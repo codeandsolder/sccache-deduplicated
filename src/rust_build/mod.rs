@@ -567,7 +567,7 @@ fn selected_compiler(
             .rustc
             .as_deref()
             .context("managed Rust installation required")?;
-        CompilerIdentity::discover(cwd, Some(explicit), None)
+        CompilerIdentity::from_executable(cwd, explicit)
     }
 }
 

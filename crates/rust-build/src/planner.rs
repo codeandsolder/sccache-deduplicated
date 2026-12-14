@@ -2468,6 +2468,18 @@ mod tests {
             ),
         )?;
         fs::set_permissions(&compiler, fs::Permissions::from_mode(0o700))?;
+        sccache_build::write_compiler_descriptors(
+            fs::File::create(installation.join(sccache_build::COMPILER_METADATA_PATH))?,
+            &BTreeMap::from([(
+                sccache_build::TreePath::new(b"bin/rustc".to_vec())?,
+                sccache_build::CompilerDriver::Rust {
+                    verbose_version:
+                        "rustc fixture\nhost: x86_64-unknown-linux-gnu\nrelease: 1.100.0-nightly\n"
+                            .into(),
+                    clippy_metadata: None,
+                },
+            )]),
+        )?;
         fs::create_dir(root.join("src"))?;
         fs::write(root.join("src/lib.rs"), "")?;
         fs::write(
@@ -2563,8 +2575,8 @@ mod tests {
         )?;
         write_manifest(&second, "1.1.0")?;
         let settings = Settings::default();
-        let toolchain = crate::CompilerIdentity::discover(temp.path(), None, None)?
-            .platforms(None, &settings)?;
+        let toolchain =
+            crate::CompilerIdentity::test_toolchain(temp.path())?.platforms(None, &settings)?;
         let options = PlanOptions::default();
         let tag = |root: &Path, version: &str| -> Result<String> {
             let workspace = Workspace::discover(&root.join("Cargo.toml"))?;
@@ -2616,7 +2628,7 @@ crate-type = ["rlib", "staticlib"]
         let workspace = Workspace::discover(&root.join("Cargo.toml"))?;
         let settings = Settings::default();
         let mut toolchain =
-            crate::CompilerIdentity::discover(&root, None, None)?.platforms(None, &settings)?;
+            crate::CompilerIdentity::test_toolchain(&root)?.platforms(None, &settings)?;
         let sources = Sources::new(&workspace, Lockfile::default(), None, root.join("sources"));
         let graph = Graph::resolve(
             &sources,
@@ -2740,7 +2752,7 @@ default-run = "shared"
         let workspace = Workspace::discover(&root.join("Cargo.toml"))?;
         let settings = Settings::default();
         let toolchain =
-            crate::CompilerIdentity::discover(&root, None, None)?.platforms(None, &settings)?;
+            crate::CompilerIdentity::test_toolchain(&root)?.platforms(None, &settings)?;
         let sources = Sources::new(
             &workspace,
             Lockfile::default(),
@@ -3161,8 +3173,8 @@ default-run = "shared"
         fs::write(leaf_manifest, document)?;
         let mut workspace = Workspace::discover(&manifest)?;
         let settings = Settings::default();
-        let toolchain = crate::CompilerIdentity::discover(Path::new("."), None, None)?
-            .platforms(None, &settings)?;
+        let toolchain =
+            crate::CompilerIdentity::test_toolchain(Path::new("."))?.platforms(None, &settings)?;
         let graph = test_support::fixture_graph(root, &workspace, &toolchain)?;
         for (flags, expected) in [
             (
@@ -3242,8 +3254,8 @@ default-run = "shared"
         write_pipeline_workspace(root)?;
         let workspace = Workspace::discover(&root.join("Cargo.toml"))?;
         let settings = Settings::default();
-        let toolchain = crate::CompilerIdentity::discover(Path::new("."), None, None)?
-            .platforms(None, &settings)?;
+        let toolchain =
+            crate::CompilerIdentity::test_toolchain(Path::new("."))?.platforms(None, &settings)?;
         let sources = Sources::new(&workspace, Lockfile::default(), None, root.join("sources"));
         let graph = Graph::resolve(
             &sources,
@@ -3372,7 +3384,7 @@ default-run = "shared"
         let mut settings = Settings::default();
         settings.document = toml::from_str("[profile.dev]\nlto = \"thin\"\n")?;
         let toolchain =
-            crate::CompilerIdentity::discover(&fixture, None, None)?.platforms(None, &settings)?;
+            crate::CompilerIdentity::test_toolchain(&fixture)?.platforms(None, &settings)?;
         let sources = Sources::new(
             &workspace,
             Lockfile::load(&fixture.join("Cargo.lock"))?,

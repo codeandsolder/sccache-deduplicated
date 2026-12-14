@@ -273,7 +273,7 @@ mod tests {
             ("x86_64-unknown-linux-gnu", "bin", true),
             ("x86_64-unknown-linux-gnu", "proc-macro", false),
         ] {
-            let toolchain = crate::CompilerIdentity::discover(cwd.path(), None, None)?
+            let toolchain = crate::CompilerIdentity::test_toolchain(cwd.path())?
                 .platforms(Some(std::ffi::OsStr::new(target)), &settings)?;
             let types = types.split(',').map(str::to_owned).collect::<Vec<_>>();
             let patterns = toolchain.filenames(&types, false, harness, &settings)?;
@@ -295,7 +295,7 @@ mod tests {
     #[test]
     fn target_name_validation_matches_rustc_crate_names() -> Result<()> {
         let cwd = tempfile::tempdir()?;
-        let rustc = crate::settings::tool("rustc", None, None, cwd.path())?;
+        let rustc = crate::test_support::rustc()?;
         for name in [
             "sccache-tag",
             "123hello",

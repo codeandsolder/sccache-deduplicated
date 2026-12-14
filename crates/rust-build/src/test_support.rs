@@ -7,6 +7,26 @@ use std::{
     process::Command,
 };
 
+/// Resolve the test process's installed compiler only for independent oracles.
+pub(crate) fn rustc() -> Result<PathBuf> {
+    static COMPILER: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
+    COMPILER
+        .get_or_init(|| {
+            let resolve = || -> Result<PathBuf> {
+                let output = Command::new("rustc").arg("--print=sysroot").output()?;
+                ensure!(output.status.success(), "locate test compiler");
+                let compiler = PathBuf::from(std::str::from_utf8(&output.stdout)?.trim())
+                    .join("bin")
+                    .join(format!("rustc{}", std::env::consts::EXE_SUFFIX));
+                ensure!(compiler.is_file(), "test compiler installation missing");
+                Ok(compiler)
+            };
+            resolve().map_err(|error| format!("{error:#}"))
+        })
+        .clone()
+        .map_err(anyhow::Error::msg)
+}
+
 pub fn cargo_oracle(workspace: &Path, home: &Path) -> Result<Command> {
     let sysroot = Command::new("rustc")
         .args(["--print", "sysroot"])
