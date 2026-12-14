@@ -2,14 +2,13 @@
 //! exact input identities already reserved by the scheduler.
 
 use sccache::{
-    build_runtime::{
-        ContentId, PackageCatalog, PackageDeliveryLimits, PackageTransferCost, wire::NativeJobPhase,
-    },
+    build_runtime::{ContentId, PackageCatalog, wire::NativeJobPhase},
     dist::{JobId, NativeInputBlobs, NativeJobProgress, NativePlacement},
 };
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashMap, HashSet},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -48,43 +47,40 @@ pub(super) fn queued_input_trees<'a>(
 /// Complete active leases are exact residency evidence. Retain the immutable
 /// tree maps instead of rebuilding a large SDK digest set for each forecast.
 /// Small changing maps share a compact lookup index.
-struct ConfirmedInputs<'a> {
-    trees: HashSet<*const NativeInputBlobs>,
+#[derive(Default)]
+pub(in crate::peer) struct ConfirmedInputs {
+    trees: HashSet<usize>,
     small: HashMap<ContentId, u64>,
-    large: Vec<&'a NativeInputBlobs>,
+    large: Vec<Arc<NativeInputBlobs>>,
 }
 
-impl ConfirmedInputs<'_> {
+impl ConfirmedInputs {
     fn contains(&self, id: ContentId, size: u64) -> bool {
         self.small.get(&id) == Some(&size)
             || self.large.iter().any(|tree| tree.get(&id) == Some(&size))
     }
 
     fn contains_tree(&self, tree: &NativeInputBlobs) -> bool {
-        self.trees.contains(&std::ptr::from_ref(tree))
+        self.trees.contains(&(std::ptr::from_ref(tree) as usize))
     }
 }
 
-fn confirmed_inputs<'a>(
-    assigned: &'a Assignments,
-    placement: &'a NativePlacement,
-) -> ConfirmedInputs<'a> {
-    let closures = active_assignments(assigned, placement)
+fn confirmed_inputs(assigned: &Assignments, placement: &NativePlacement) -> ConfirmedInputs {
+    let mut result = ConfirmedInputs::default();
+    for (job, _) in active_assignments(assigned, placement)
         .filter(|(_, progress)| progress.is_some_and(|job| job.remaining_input_blobs == 0))
-        .map(|(job, _)| &job.inputs);
-    let mut result = ConfirmedInputs {
-        trees: HashSet::new(),
-        small: HashMap::new(),
-        large: Vec::new(),
-    };
-    for tree in sccache::dist::NativeInputClosure::distinct_trees(closures) {
-        result.trees.insert(std::ptr::from_ref(tree));
-        if tree.len() >= super::retained::SHARED_TREE_MIN_BLOBS {
-            result.large.push(tree);
-        } else {
-            result
-                .small
-                .extend(tree.iter().map(|(&id, &size)| (id, size)));
+    {
+        for tree in job.inputs.trees() {
+            if !result.trees.insert(Arc::as_ptr(tree) as usize) {
+                continue;
+            }
+            if tree.len() >= super::retained::SHARED_TREE_MIN_BLOBS {
+                result.large.push(Arc::clone(tree));
+            } else {
+                result
+                    .small
+                    .extend(tree.iter().map(|(&id, &size)| (id, size)));
+            }
         }
     }
     result
@@ -92,7 +88,7 @@ fn confirmed_inputs<'a>(
 
 pub(super) struct WorkerResidency<'a> {
     placement: &'a NativePlacement,
-    confirmed: ConfirmedInputs<'a>,
+    confirmed: Arc<ConfirmedInputs>,
     recent: &'a RecentResidency,
     now: Instant,
 }
@@ -105,9 +101,35 @@ impl<'a> WorkerResidency<'a> {
     ) -> Self {
         Self {
             placement,
-            confirmed: confirmed_inputs(assigned, placement),
+            confirmed: Arc::new(confirmed_inputs(assigned, placement)),
             recent,
             now: Instant::now(),
+        }
+    }
+
+    pub(super) fn for_worker(worker: &'a super::super::ServerDetails) -> Self {
+        let now = Instant::now();
+        let placement = &worker.capabilities.native_placement;
+        let confirmed = Arc::clone(
+            worker
+                .confirmed_inputs
+                .get_or_init(|| Arc::new(confirmed_inputs(&worker.jobs_assigned, placement))),
+        );
+        Self {
+            placement,
+            confirmed,
+            recent: &worker.recent_residency,
+            now,
+        }
+    }
+
+    fn for_forecast(forecast: super::WorkerForecast<'a>) -> Self {
+        if let Some((worker, now)) = forecast.observed {
+            let mut residency = Self::for_worker(worker);
+            residency.now = now;
+            residency
+        } else {
+            Self::new(forecast.assigned, forecast.placement, forecast.recent)
         }
     }
 
@@ -215,122 +237,227 @@ impl Slots {
     }
 }
 
-struct StagingTimeline<'a> {
-    slots: Slots,
-    // Unique logical bytes consume one aggregate worker delivery resource.
-    // Request setup can overlap with the next independent byte transfer.
-    wire_free: Duration,
-    local_free: Duration,
-    rates: DeliveryRates,
-    direct: Option<&'a DirectInputs>,
-    cost: PackageTransferCost,
-    limits: Option<PackageDeliveryLimits>,
-    traffic: InputTraffic,
-    residency: WorkerResidency<'a>,
-    future: HashMap<ContentId, Duration>,
-    // A tree's entire missing-content set has a stable availability time
-    // within this forecast. Later consumers need only that time, not another
-    // walk of the (usually shared SDK) blob map.
-    ready_trees: HashMap<*const NativeInputBlobs, Duration>,
-}
-
+#[derive(Default)]
 struct StageDemand {
-    dependency: Duration,
+    dependencies: Vec<usize>,
     new: NativeInputBlobs,
-    trees: Vec<(*const NativeInputBlobs, Option<Duration>)>,
 }
 
-impl<'a> StagingTimeline<'a> {
-    fn demand(&self, inputs: impl Iterator<Item = &'a NativeInputBlobs>) -> StageDemand {
-        let mut demand = StageDemand {
-            dependency: self.slots.available(),
-            new: NativeInputBlobs::new(),
-            trees: Vec::new(),
-        };
+#[derive(Default)]
+struct InputGraph {
+    blobs: HashMap<ContentId, usize>,
+    trees: HashMap<usize, Arc<[usize]>>,
+}
+
+impl InputGraph {
+    fn demand(
+        &self,
+        residency: &WorkerResidency<'_>,
+        inputs: impl Iterator<Item = Arc<NativeInputBlobs>>,
+        index: usize,
+    ) -> (StageDemand, Vec<(usize, Arc<[usize]>)>) {
+        let mut demand = StageDemand::default();
+        let mut trees = Vec::new();
         for tree in inputs {
-            if self.residency.contains_tree(tree) {
+            if residency.contains_tree(&tree) {
                 continue;
             }
-            // The maps live for the complete forecast, and are immutable.
-            let key = std::ptr::from_ref(tree);
-            if let Some(&ready) = self.ready_trees.get(&key) {
-                demand.dependency = demand.dependency.max(ready);
+            let key = Arc::as_ptr(&tree) as usize;
+            if let Some(dependencies) = self.trees.get(&key) {
+                demand.dependencies.extend_from_slice(dependencies);
                 continue;
             }
-            let mut dependency = Duration::ZERO;
-            let mut needs_transfer = false;
-            for (&id, &size) in tree {
-                if self.residency.contains(id, size) {
+            let mut dependencies = Vec::new();
+            let mut new = false;
+            for (&id, &size) in tree.iter() {
+                if residency.contains(id, size) {
                     continue;
                 }
-                if let Some(&ready) = self.future.get(&id) {
-                    dependency = dependency.max(ready);
+                if let Some(&owner) = self.blobs.get(&id) {
+                    dependencies.push(owner);
                 } else {
                     demand.new.entry(id).or_insert(size);
-                    needs_transfer = true;
+                    new = true;
                 }
             }
-            demand.dependency = demand.dependency.max(dependency);
-            demand
-                .trees
-                .push((key, (!needs_transfer).then_some(dependency)));
+            dependencies.sort_unstable();
+            dependencies.dedup();
+            demand.dependencies.extend_from_slice(&dependencies);
+            if new {
+                dependencies = vec![index];
+            }
+            trees.push((key, Arc::from(dependencies)));
         }
-        demand
+        demand.dependencies.sort_unstable();
+        demand.dependencies.dedup();
+        (demand, trees)
     }
 
-    fn stage(
+    fn append(
         &mut self,
-        inputs: Option<impl Iterator<Item = &'a NativeInputBlobs>>,
+        residency: &WorkerResidency<'_>,
+        inputs: impl Iterator<Item = Arc<NativeInputBlobs>>,
+        index: usize,
+    ) -> StageDemand {
+        let (demand, trees) = self.demand(residency, inputs, index);
+        self.blobs.extend(demand.new.keys().map(|&id| (id, index)));
+        self.trees.extend(trees);
+        demand
+    }
+}
+
+// A revision's exact input dependency graph is reusable across action classes,
+// candidate requests, transfer rates and contention passes. Time-dependent
+// residency evidence bounds its validity, while phase ages are evaluated live.
+pub(in crate::peer) struct WorkerGraph {
+    pending: Vec<JobId>,
+    staging: Vec<(JobId, StageDemand)>,
+    inputs: InputGraph,
+    expires: Option<Instant>,
+    captured: Instant,
+}
+
+impl WorkerGraph {
+    fn build(forecast: super::WorkerForecast<'_>) -> Self {
+        let residency = WorkerResidency::for_forecast(forecast);
+        let mut pending = pending_jobs(forecast.assigned, forecast.placement, forecast.observed);
+        pending.sort_unstable_by_key(|job| job.id);
+        let mut staging = pending
+            .iter()
+            .copied()
+            .filter(|job| job.staging())
+            .collect::<Vec<_>>();
+        staging.sort_unstable_by_key(|job| job.priority());
+        let mut inputs = InputGraph::default();
+        let staging = staging
+            .into_iter()
+            .enumerate()
+            .map(|(index, job)| {
+                let trees = job
+                    .inputs
+                    .into_iter()
+                    .flat_map(|job| job.inputs.trees())
+                    .cloned();
+                (job.id, inputs.append(&residency, trees, index))
+            })
+            .collect();
+        Self {
+            pending: pending
+                .into_iter()
+                .filter(|job| !job.staging())
+                .map(|job| job.id)
+                .collect(),
+            staging,
+            inputs,
+            expires: forecast.recent.next_expiry(residency.now),
+            captured: residency.now,
+        }
+    }
+
+    fn for_forecast(forecast: super::WorkerForecast<'_>) -> Arc<Self> {
+        if let Some((worker, now)) = forecast.observed {
+            let mut cache = worker
+                .forecast_graph
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(graph) = cache.as_ref().filter(|graph| {
+                now >= graph.captured && graph.expires.is_none_or(|expires| now < expires)
+            }) {
+                return Arc::clone(graph);
+            }
+            let graph = Arc::new(Self::build(forecast));
+            *cache = Some(Arc::clone(&graph));
+            drop(cache);
+            graph
+        } else {
+            Arc::new(Self::build(forecast))
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StageService {
+    delivery: Delivery,
+    no_bytes: bool,
+}
+
+impl StageService {
+    fn plan(
+        demand: &StageDemand,
         progress: Option<&NativeJobProgress>,
-        age: u64,
+        declared: bool,
         catalog: Option<&PackageCatalog>,
-        overhead: Duration,
-        local_write_rate: Option<u64>,
-    ) -> Duration {
-        let mut rates = self.rates;
-        rates.local = local_write_rate;
-        if let Some(rate) = local_write_rate {
+        placement: &NativePlacement,
+        mut rates: DeliveryRates,
+        direct: Option<&DirectInputs>,
+    ) -> Self {
+        if let Some(rate) = rates.local {
             rates.raw = rate;
         }
-        let start = self.slots.available();
-        let declared = inputs.is_some();
-        let StageDemand {
-            dependency,
-            new,
-            trees,
-        } = self.demand(inputs.into_iter().flatten());
-        let exact_bytes = new.values().map(|&size| u128::from(size)).sum::<u128>();
-        let exact_requests = u64::try_from(new.len()).unwrap_or(u64::MAX);
-        let mut bytes = exact_bytes;
-        let mut requests = exact_requests;
-        if let Some(progress) = progress {
-            // The last verified remainder can still include blobs supplied by
-            // another reservation since it was measured. Never add a second
-            // transfer for content already confirmed or forecast on this worker.
+        let exact_bytes = demand
+            .new
+            .values()
+            .map(|&size| u128::from(size))
+            .sum::<u128>();
+        let exact_requests = u64::try_from(demand.new.len()).unwrap_or(u64::MAX);
+        let (bytes, requests) = progress.map_or((exact_bytes, exact_requests), |progress| {
+            let bytes = u128::from(progress.remaining_input_bytes);
+            let requests = progress.remaining_input_blobs;
             if declared {
-                bytes = bytes.min(u128::from(progress.remaining_input_bytes));
-                requests = requests.min(progress.remaining_input_blobs);
+                (bytes.min(exact_bytes), requests.min(exact_requests))
             } else {
-                // A cancelled/orphaned local job may still be draining.
-                bytes = u128::from(progress.remaining_input_bytes);
-                requests = progress.remaining_input_blobs;
+                (bytes, requests)
             }
-        }
+        });
+        let cost = placement.timing.transfer;
         let delivery = if bytes == exact_bytes && requests == exact_requests {
-            Delivery::plan(
-                new.clone(),
-                catalog,
-                self.limits,
-                self.cost,
-                rates,
-                self.direct,
-            )
+            if catalog.is_none() && direct.is_none() {
+                Delivery::raw(bytes, requests, cost, rates)
+            } else {
+                Delivery::plan(
+                    demand.new.clone(),
+                    catalog,
+                    placement.package_limits,
+                    cost,
+                    rates,
+                    direct,
+                )
+            }
         } else {
-            // Progress counts cannot identify which digests remain. Do not
-            // invent a smaller package cover for this partial closure.
-            Delivery::raw(bytes, requests, self.cost, rates)
+            Delivery::raw(bytes, requests, cost, rates)
         };
-        self.traffic.extend(delivery.traffic);
+        Self {
+            delivery,
+            no_bytes: bytes == 0,
+        }
+    }
+}
+
+struct StagingTimeline {
+    slots: Slots,
+    wire_free: Duration,
+    local_free: Duration,
+    contention: f64,
+    ready: Vec<Duration>,
+}
+
+impl StagingTimeline {
+    fn stage(
+        &mut self,
+        demand: &StageDemand,
+        service: StageService,
+        progress: Option<&NativeJobProgress>,
+        age: u64,
+        overhead: Duration,
+    ) -> Duration {
+        let start = self.slots.available();
+        let dependency = demand
+            .dependencies
+            .iter()
+            .filter_map(|&index| self.ready.get(index))
+            .copied()
+            .fold(start, Duration::max);
+        let delivery = service.delivery;
         let wire_done = if delivery.traffic.wire_bytes == 0
             && delivery.traffic.direct_bytes == 0
             && delivery.traffic.archive_bytes == 0
@@ -341,7 +468,7 @@ impl<'a> StagingTimeline<'a> {
                 .wire_free
                 .max(start)
                 .saturating_add(duration(
-                    delivery.traffic.wire_time.as_secs_f64() * self.rates.contention,
+                    delivery.traffic.wire_time.as_secs_f64() * self.contention,
                 ))
                 .saturating_add(delivery.traffic.direct_time);
             self.wire_free
@@ -355,7 +482,7 @@ impl<'a> StagingTimeline<'a> {
                 .saturating_add(delivery.traffic.local_time);
             self.local_free
         };
-        let setup = if bytes == 0
+        let setup = if service.no_bytes
             && progress.is_some_and(|progress| progress.phase == NativeJobPhase::Staging)
         {
             remaining(overhead, age)
@@ -369,12 +496,7 @@ impl<'a> StagingTimeline<'a> {
                     .saturating_add(delivery.processing),
             )
             .saturating_add(setup);
-        for id in new.into_keys() {
-            self.future.insert(id, ready);
-        }
-        for (tree, previous) in trees {
-            self.ready_trees.insert(tree, previous.unwrap_or(ready));
-        }
+        self.ready.push(ready);
         self.slots.reserve(ready, Duration::ZERO)
     }
 }
@@ -387,10 +509,34 @@ struct Pending<'a> {
     age: u64,
 }
 
-impl Pending<'_> {
+impl<'a> Pending<'a> {
     fn phase(self) -> NativeJobPhase {
         self.progress
             .map_or(NativeJobPhase::Assigned, |job| job.phase)
+    }
+
+    fn staging(self) -> bool {
+        matches!(
+            self.phase(),
+            NativeJobPhase::Assigned | NativeJobPhase::Queued | NativeJobPhase::Staging
+        )
+    }
+
+    fn from_forecast(id: JobId, forecast: super::WorkerForecast<'a>) -> Self {
+        let progress = forecast.placement.queue.jobs.get(&id);
+        let age = progress.map_or(0, |progress| {
+            forecast
+                .observed
+                .map_or(progress.phase_nanoseconds, |(worker, now)| {
+                    worker.phase_age(id, progress, now)
+                })
+        });
+        Self {
+            id,
+            inputs: forecast.assigned.get(&id),
+            progress,
+            age,
+        }
     }
 
     fn priority(self) -> (u8, Reverse<u64>, JobId) {
@@ -585,6 +731,175 @@ fn pending_jobs<'a>(
     pending
 }
 
+pub(super) struct PreparedPipeline<'a> {
+    forecast: super::WorkerForecast<'a>,
+    graph: Arc<WorkerGraph>,
+    existing: Arc<[StageService]>,
+    candidate: StageDemand,
+    service: StageService,
+    pub traffic: InputTraffic,
+}
+
+pub(super) struct ExistingServices {
+    graph: Arc<WorkerGraph>,
+    services: Arc<[StageService]>,
+    pub traffic: InputTraffic,
+}
+
+impl ExistingServices {
+    pub(super) fn new(
+        forecast: super::WorkerForecast<'_>,
+        rates: DeliveryRates,
+        direct: Option<&DirectInputs>,
+    ) -> Self {
+        let graph = WorkerGraph::for_forecast(forecast);
+        let mut traffic = InputTraffic::default();
+        let services = graph
+            .staging
+            .iter()
+            .map(|(id, demand)| {
+                let job = Pending::from_forecast(*id, forecast);
+                let service = StageService::plan(
+                    demand,
+                    job.progress,
+                    job.inputs.is_some(),
+                    job.inputs.and_then(|job| job.packages.as_deref()),
+                    forecast.placement,
+                    DeliveryRates {
+                        local: job.inputs.and_then(|job| job.local_write_rate),
+                        ..rates
+                    },
+                    direct,
+                );
+                traffic.extend(service.delivery.traffic);
+                service
+            })
+            .collect::<Vec<_>>()
+            .into();
+        Self {
+            graph,
+            services,
+            traffic,
+        }
+    }
+}
+
+impl<'a> PreparedPipeline<'a> {
+    pub(super) fn new(
+        forecast: super::WorkerForecast<'a>,
+        requested: &sccache::dist::NativeInputClosure,
+        catalog: Option<&PackageCatalog>,
+        rates: DeliveryRates,
+        direct: Option<&DirectInputs>,
+        existing: Option<&ExistingServices>,
+    ) -> Self {
+        let graph = WorkerGraph::for_forecast(forecast);
+        let owned;
+        let existing = if let Some(existing) =
+            existing.filter(|existing| Arc::ptr_eq(&existing.graph, &graph))
+        {
+            existing
+        } else {
+            owned = ExistingServices::new(forecast, rates, direct);
+            &owned
+        };
+        let residency = WorkerResidency::for_forecast(forecast);
+        let (candidate, _) = graph.inputs.demand(
+            &residency,
+            requested.trees().iter().cloned(),
+            graph.staging.len(),
+        );
+        let service = StageService::plan(
+            &candidate,
+            None,
+            true,
+            catalog,
+            forecast.placement,
+            rates,
+            direct,
+        );
+        let mut traffic = existing.traffic;
+        traffic.extend(service.delivery.traffic);
+        Self {
+            forecast,
+            graph,
+            existing: Arc::clone(&existing.services),
+            candidate,
+            service,
+            traffic,
+        }
+    }
+
+    pub(super) fn simulate(&self, contention: f64) -> PipelineForecast {
+        let forecast = self.forecast;
+        let placement = forecast.placement;
+        let native_running = self
+            .graph
+            .pending
+            .iter()
+            .filter(|&&id| {
+                Pending::from_forecast(id, forecast).phase() == NativeJobPhase::Executing
+            })
+            .count();
+        let other_running =
+            (placement.queue.compiler_active as usize).saturating_sub(native_running);
+        let jobs = self
+            .graph
+            .pending
+            .len()
+            .saturating_add(self.graph.staging.len())
+            .saturating_add(other_running)
+            .saturating_add(1);
+        let mut pipeline = Pipeline::new(forecast.capacity, placement, jobs);
+        for &id in &self.graph.pending {
+            pipeline.observe(Pending::from_forecast(id, forecast));
+        }
+        for _ in 0..other_running {
+            pipeline
+                .compiler
+                .reserve(Duration::ZERO, pipeline.execution);
+        }
+        let mut timeline = StagingTimeline {
+            slots: Slots::new(placement.queue.staging_slots, jobs),
+            wire_free: Duration::ZERO,
+            local_free: Duration::ZERO,
+            contention,
+            ready: Vec::with_capacity(self.graph.staging.len() + 1),
+        };
+        for ((id, demand), &service) in self.graph.staging.iter().zip(self.existing.iter()) {
+            let job = Pending::from_forecast(*id, forecast);
+            let cost = job.inputs.and_then(|job| job.cost);
+            let ready = timeline.stage(
+                demand,
+                service,
+                job.progress,
+                job.age,
+                cost.unwrap_or_else(|| ActionCost::baseline(placement))
+                    .phase
+                    .staging(),
+            );
+            let (execution, output) = pipeline.service(cost);
+            pipeline
+                .ready
+                .push((QueueArrival::forecast(ready, false, *id), execution, output));
+        }
+        let ready = timeline.stage(
+            &self.candidate,
+            self.service,
+            None,
+            0,
+            forecast.cost.phase.staging(),
+        );
+        let (execution, output) = pipeline.service(Some(forecast.cost));
+        PipelineForecast {
+            inputs_ready_at: ready.as_secs_f64(),
+            ready_at: pipeline.finish(ready, execution, output).as_secs_f64(),
+            traffic: self.traffic,
+        }
+    }
+}
+
+#[cfg(test)]
 pub(super) fn publication_forecast(
     forecast: super::WorkerForecast<'_>,
     requested: &sccache::dist::NativeInputClosure,
@@ -592,96 +907,8 @@ pub(super) fn publication_forecast(
     rates: DeliveryRates,
     direct: Option<&DirectInputs>,
 ) -> PipelineForecast {
-    let super::WorkerForecast {
-        capacity,
-        assigned,
-        placement,
-        recent,
-        cost,
-        observed,
-    } = forecast;
-    let mut pending = pending_jobs(assigned, placement, observed);
-    let native_running = pending
-        .iter()
-        .filter(|job| job.phase() == NativeJobPhase::Executing)
-        .count();
-    let other_running = (placement.queue.compiler_active as usize).saturating_sub(native_running);
-    // The slot heap must also accommodate occupancy visible only in the
-    // aggregate heartbeat. Otherwise a sparse per-job snapshot artificially
-    // serializes running work even when the worker has spare compiler slots.
-    let jobs = pending
-        .len()
-        .saturating_add(other_running)
-        .saturating_add(1);
-    let mut pipeline = Pipeline::new(capacity, placement, jobs);
-    let mut staging = Vec::new();
-    pending.sort_unstable_by_key(|job| job.id);
-    for job in pending {
-        match job.phase() {
-            NativeJobPhase::Assigned | NativeJobPhase::Queued | NativeJobPhase::Staging => {
-                staging.push(job);
-            }
-            _ => pipeline.observe(job),
-        }
-    }
-    // A non-atomic heartbeat may report occupied compiler slots before the
-    // corresponding per-job phase is visible. Account for that excess once.
-    for _ in 0..other_running {
-        pipeline
-            .compiler
-            .reserve(Duration::ZERO, pipeline.execution);
-    }
-    staging.sort_unstable_by_key(|job| job.priority());
-    let mut timeline = StagingTimeline {
-        slots: Slots::new(placement.queue.staging_slots, jobs),
-        wire_free: Duration::ZERO,
-        local_free: Duration::ZERO,
-        rates,
-        direct,
-        cost: placement.timing.transfer,
-        limits: placement.package_limits,
-        traffic: InputTraffic::default(),
-        residency: WorkerResidency::new(assigned, placement, recent),
-        future: HashMap::new(),
-        ready_trees: HashMap::new(),
-    };
-    for job in staging {
-        let ready = timeline.stage(
-            job.inputs
-                .map(|job| sccache::dist::NativeInputClosure::distinct_trees([&job.inputs])),
-            job.progress,
-            job.age,
-            job.inputs.and_then(|job| job.packages.as_deref()),
-            job.inputs
-                .and_then(|job| job.cost)
-                .unwrap_or(cost)
-                .phase
-                .staging(),
-            job.inputs.and_then(|job| job.local_write_rate),
-        );
-        let (execution, output) = pipeline.service(job.inputs.and_then(|job| job.cost));
-        pipeline.ready.push((
-            QueueArrival::forecast(ready, false, job.id),
-            execution,
-            output,
-        ));
-    }
-    let ready = timeline.stage(
-        Some(sccache::dist::NativeInputClosure::distinct_trees([
-            requested,
-        ])),
-        None,
-        0,
-        catalog,
-        cost.phase.staging(),
-        rates.local,
-    );
-    let (execution, output) = pipeline.service(Some(cost));
-    PipelineForecast {
-        inputs_ready_at: ready.as_secs_f64(),
-        ready_at: pipeline.finish(ready, execution, output).as_secs_f64(),
-        traffic: timeline.traffic,
-    }
+    PreparedPipeline::new(forecast, requested, catalog, rates, direct, None)
+        .simulate(rates.contention)
 }
 
 #[cfg(test)]
