@@ -282,6 +282,30 @@ pub(super) fn execution_field(flag: &OsStr, value: Option<&OsStr>) -> bool {
     }
 }
 
+fn delivery_or_bound_operand(flag: &OsStr, value: Option<&OsStr>) -> bool {
+    match flag.to_str() {
+        Some(
+            "--extern"
+            | "-L"
+            | "--out-dir"
+            | "--target"
+            | "--remap-path-prefix"
+            | "--remap-path-scope",
+        ) => true,
+        Some("-Z") => value.and_then(OsStr::to_str).is_some_and(|value| {
+            let name = value.split_once('=').map_or(value, |(name, _)| name);
+            matches!(
+                name,
+                "remap-cwd-prefix"
+                    | "remap_cwd_prefix"
+                    | "translate-remapped-path-to-local-path"
+                    | "simulate-remapped-rust-src-base"
+            )
+        }),
+        _ => false,
+    }
+}
+
 /// The early rustc pass validates the original options. The result key keeps
 /// ordered options, independently parsed codegen fields, and set-valued
 /// emission/cfg requests separate. -O/-g are *not* aliases for -C values:
@@ -295,32 +319,10 @@ pub(super) fn normalize(arguments: &[ArgumentPair], target: Option<&OsStr>) -> V
     let mut emit = BTreeSet::new();
     let mut fields = CodegenFields::default();
     for (flag, value) in arguments {
+        if delivery_or_bound_operand(flag, value.as_deref()) {
+            continue;
+        }
         match flag.to_str() {
-            Some(
-                "--extern"
-                | "-L"
-                | "--out-dir"
-                | "--target"
-                | "--remap-path-prefix"
-                | "--remap-path-scope",
-            ) => continue,
-            Some("-Z")
-                if value
-                    .as_deref()
-                    .and_then(OsStr::to_str)
-                    .is_some_and(|value| {
-                        let name = value.split_once('=').map_or(value, |(name, _)| name);
-                        matches!(
-                            name,
-                            "remap-cwd-prefix"
-                                | "remap_cwd_prefix"
-                                | "translate-remapped-path-to-local-path"
-                                | "simulate-remapped-rust-src-base"
-                        )
-                    }) =>
-            {
-                continue;
-            }
             Some("-O") => {
                 short_opt = true;
                 continue;

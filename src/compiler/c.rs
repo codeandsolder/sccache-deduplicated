@@ -1552,7 +1552,7 @@ where
         ))
     }
 
-    pub(super) fn with_identity(
+    pub(super) const fn with_identity(
         compiler: I,
         executable: PathBuf,
         digest: ContentId,

@@ -44,7 +44,7 @@ for owner do
 done
 "#;
 
-fn package_owned(driver: &CompilerDriver) -> bool {
+const fn package_owned(driver: &CompilerDriver) -> bool {
     !matches!(driver, CompilerDriver::Rust { .. })
 }
 
@@ -197,7 +197,10 @@ pub(super) fn capture(
     tree: &TreeManifest,
     compilers: &CompilerDescriptors,
 ) -> Result<BTreeMap<TreePath, ContentId>> {
-    use crate::build_runtime::runtime_receipt::namespace::ManifestNamespace;
+    use crate::build_runtime::runtime_receipt::{
+        ObservedPath,
+        namespace::{ManifestNamespace, ManifestObject, NamespaceLookup},
+    };
     let owners = package_owners(image, compilers)?;
     let files = package_files(image, &owners)?;
     let namespace = ManifestNamespace::new(tree, BTreeMap::new())?;
@@ -240,10 +243,6 @@ pub(super) fn capture(
         };
         // Include the selected driver bytes separately; two distinct
         // executables owned by the same package need not behave alike.
-        use crate::build_runtime::runtime_receipt::{
-            ObservedPath,
-            namespace::{ManifestObject, NamespaceLookup},
-        };
         let NamespaceLookup::Present {
             object:
                 ManifestObject::Entry(TreeEntry::File {
