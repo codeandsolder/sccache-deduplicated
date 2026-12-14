@@ -832,6 +832,10 @@ pub(super) use retention::RetentionSweep;
 // powers of two bounds the approximation error to about six percent.
 const REUSE_HALF_LIFE_MS: u64 = 6 * 60 * 60 * 1000;
 const HIT_UNIT: u64 = 1 << 16;
+// Demand batches normally contain many observations within this window.
+// Quantizing only policy heat (not the observed last-access time) avoids
+// repeated fixed-point truncation and permits an exact count per bucket.
+pub(in crate::store) const HEAT_BUCKET_MS: u64 = 60_000;
 
 fn decay_heat(heat: u64, elapsed: u64) -> u64 {
     let shifts = elapsed / REUSE_HALF_LIFE_MS;
@@ -855,10 +859,15 @@ impl UsageRecord {
 
     fn observe(&mut self, count: u64, observed: u64) {
         let newest = self.last_used_ms.max(observed);
-        self.recent_hits_q16 =
-            decay_heat(self.recent_hits_q16, newest - self.last_used_ms).saturating_add(
-                decay_heat(count.saturating_mul(HIT_UNIT), newest - observed),
-            );
+        let bucket = newest / HEAT_BUCKET_MS;
+        self.recent_hits_q16 = decay_heat(
+            self.recent_hits_q16,
+            (bucket - self.last_used_ms / HEAT_BUCKET_MS) * HEAT_BUCKET_MS,
+        )
+        .saturating_add(decay_heat(
+            count.saturating_mul(HIT_UNIT),
+            (bucket - observed / HEAT_BUCKET_MS) * HEAT_BUCKET_MS,
+        ));
         self.hits = self.hits.saturating_add(count);
         self.last_used_ms = newest;
     }
@@ -876,7 +885,8 @@ fn retention_value(usage: Option<UsageRecord>, logical: u64, anchor: u64) -> u12
         5_u64.saturating_add(logical.div_ceil(100 * 1024))
     };
     let value = u128::from(usage.recent_hits_q16) * u128::from(cost);
-    let offset = i128::from(usage.last_used_ms) - i128::from(anchor);
+    let offset =
+        i128::from(usage.last_used_ms / HEAT_BUCKET_MS * HEAT_BUCKET_MS) - i128::from(anchor);
     let half = i128::from(REUSE_HALF_LIFE_MS);
     let exponent = offset.div_euclid(half);
     if exponent < -120 {
@@ -884,15 +894,15 @@ fn retention_value(usage: Option<UsageRecord>, logical: u64, anchor: u64) -> u12
     }
     // Reserve enough headroom to sum even very large ownership graphs.
     let base = value.saturating_mul(1 << 16).min(1 << 90);
-    let fraction = u128::try_from(offset.rem_euclid(half)).expect("nonnegative remainder");
+    let fraction = offset.rem_euclid(half).unsigned_abs();
     let scale = u128::from(REUSE_HALF_LIFE_MS);
     let weighted = base * (scale + fraction) / scale;
     if exponent >= 0 {
         weighted
-            .saturating_mul(1_u128 << u32::try_from(exponent.min(32)).expect("bounded exponent"))
+            .saturating_mul(1_u128 << exponent.min(32).unsigned_abs())
             .min(1 << 90)
     } else {
-        weighted >> u32::try_from(-exponent).expect("bounded exponent")
+        weighted >> exponent.unsigned_abs()
     }
 }
 

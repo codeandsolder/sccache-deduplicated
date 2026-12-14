@@ -78,6 +78,14 @@ const BLOB_BIRTH: TableDefinition<'static, &[u8; 32], u64> = TableDefinition::ne
 const BLOB_LAYOUTS: TableDefinition<'static, &[u8; 32], u8> =
     TableDefinition::new("blob_layouts_v1");
 // Local storage policy is independent of wire encoding.
+fn physical_encoding_for(path: &Path) -> Result<BlobEncoding> {
+    Ok(if is_native_zfs(path)? {
+        BlobEncoding::Raw
+    } else {
+        BlobEncoding::ZstdChunks
+    })
+}
+
 #[cfg(target_os = "linux")]
 fn is_native_zfs(path: &Path) -> Result<bool> {
     Ok(rustix::fs::statfs(path)?.f_type == 0x2fc1_2fc1)
@@ -726,7 +734,7 @@ struct Pins {
     dirty_usage: BTreeSet<space::UsageRoot>,
     last_usage_checkpoint: Option<Instant>,
     reclamation_usage: Option<BTreeSet<space::UsageRoot>>,
-    reclamation_pins: Option<space::ReclamationChanges>,
+    pin_changes: Option<space::ReclamationChanges>,
 }
 
 impl Pins {
@@ -787,19 +795,19 @@ impl Pins {
     }
 
     fn reclamation_blob_pin(&mut self, id: ContentId) {
-        if let Some(changes) = &mut self.reclamation_pins {
+        if let Some(changes) = &mut self.pin_changes {
             changes.blob(id);
             if changes.oversized() {
-                self.reclamation_pins = None;
+                self.pin_changes = None;
             }
         }
     }
 
     fn reclamation_root_pin(&mut self, root: space::EvictionTarget) {
-        if let Some(changes) = &mut self.reclamation_pins {
+        if let Some(changes) = &mut self.pin_changes {
             changes.root(root);
             if changes.oversized() {
-                self.reclamation_pins = None;
+                self.pin_changes = None;
             }
         }
     }
@@ -1770,19 +1778,7 @@ impl Inner {
                 prune_blob_observations(&write, &blobs, kind.table())?;
             }
             prune_blob_observations(&write, &blobs, BLOB_BIRTH)?;
-            let mut hints = write.open_table(RETENTION_HINTS)?;
-            let mut stale_hints = Vec::new();
-            for entry in hints.iter()? {
-                let (key, _) = entry?;
-                let key = *key.value();
-                let id: &[u8; 32] = key[1..].try_into().expect("content identity");
-                if key[0] >= 2 && blobs.get(id)?.is_none() {
-                    stale_hints.push(key);
-                }
-            }
-            for key in stale_hints {
-                hints.remove(&key)?;
-            }
+            prune_retention_hints(&write, &blobs)?;
             let mut pending = write.open_table(PENDING_DELETIONS)?;
             pending.retain(|_, _| false)?;
             let mut accounting = write.open_table(ACCOUNTING)?;
@@ -1847,6 +1843,42 @@ fn decode_demand(value: &[u8]) -> Result<space::UsageRecord> {
     let (mut record, generation): (space::UsageRecord, u64) = encoding().decode(value)?;
     record.demand_generation = generation;
     Ok(record)
+}
+
+fn prune_retention_hints(
+    write: &WriteTransaction,
+    live: &impl ReadableTable<&'static [u8; 32], u64>,
+) -> Result<()> {
+    let mut hints = write.open_table(RETENTION_HINTS)?;
+    let mut stale = Vec::new();
+    for entry in hints.iter()? {
+        let (key, _) = entry?;
+        let key = *key.value();
+        let id: &[u8; 32] = key[1..].try_into()?;
+        if key[0] >= 2 && live.get(id)?.is_none() {
+            stale.push(key);
+        }
+    }
+    for key in stale {
+        hints.remove(&key)?;
+    }
+    Ok(())
+}
+
+fn forget_blob_observations(write: &WriteTransaction, completed: &[ContentId]) -> Result<()> {
+    let mut demand = write.open_table(BLOB_DEMAND)?;
+    let mut delivery = write.open_table(BLOB_DELIVERY)?;
+    let mut hints = write.open_table(RETENTION_HINTS)?;
+    let mut birth = write.open_table(BLOB_BIRTH)?;
+    for id in completed {
+        demand.remove(&id.0)?;
+        delivery.remove(&id.0)?;
+        birth.remove(&id.0)?;
+        for kind in space::DemandKind::ALL {
+            hints.remove(&space::UsageRoot::Blob(*id, kind).key())?;
+        }
+    }
+    Ok(())
 }
 
 fn prune_blob_observations<V: redb::Value + 'static>(
@@ -2318,11 +2350,7 @@ impl NativeStore {
         let pins = Self::load_usage(&db)?;
         let result_history_limit = history::configured_limit(&db)?;
         let allocation_policy = allocation::AllocationPolicy::new(&root.join("staging"))?;
-        let physical_encoding = if is_native_zfs(&root.join("staging"))? {
-            BlobEncoding::Raw
-        } else {
-            BlobEncoding::ZstdChunks
-        };
+        let physical_encoding = physical_encoding_for(&root.join("staging"))?;
         #[cfg(target_os = "linux")]
         let decoded_spools = Self::decoded_spools(&root.join("staging"), space_policy)?;
         #[cfg(target_os = "linux")]
@@ -3606,10 +3634,7 @@ impl NativeStore {
                 let mut pending = write.open_table(PENDING_DELETIONS)?;
                 let mut layouts = write.open_table(BLOB_LAYOUTS)?;
                 let mut attestations = write.open_table(integrity::ATTESTATIONS)?;
-                let mut demand = write.open_table(BLOB_DEMAND)?;
-                let mut delivery = write.open_table(BLOB_DELIVERY)?;
-                let mut hints = write.open_table(RETENTION_HINTS)?;
-                let mut birth = write.open_table(BLOB_BIRTH)?;
+                forget_blob_observations(&write, &completed)?;
                 let mut accounting = write.open_table(ACCOUNTING)?;
                 let mut allocations = allocation::Ledger::open(&write)?;
                 let mut regret = regret::Journal::open(&write)?;
@@ -3643,12 +3668,6 @@ impl NativeStore {
                         "missing physical encoding for removed blob"
                     );
                     attestations.remove(&id.0)?;
-                    demand.remove(&id.0)?;
-                    delivery.remove(&id.0)?;
-                    for kind in space::DemandKind::ALL {
-                        hints.remove(&space::UsageRoot::Blob(*id, kind).key())?;
-                    }
-                    birth.remove(&id.0)?;
                 }
                 regret.prune(now, |id| {
                     Ok(self.inner.lock_pins()?.demand_observations(id))
@@ -3878,6 +3897,7 @@ impl ResultLease {
         let root = space::UsageRoot::Result(self.content.id);
         let mut pins = self.content.data.inner.lock_pins()?;
         pins.record_regeneration(root, elapsed);
+        drop(pins);
         Ok(())
     }
 

@@ -123,7 +123,7 @@ struct Group {
 }
 
 impl Group {
-    fn eligible(&self) -> u64 {
+    const fn eligible(&self) -> u64 {
         if self.blocked { 0 } else { self.stats.unpinned }
     }
 }
@@ -313,7 +313,7 @@ impl Graph {
                     .value();
                 self.insert_blob(read, id, size.value(), allocated, roots, &mut touched)?;
             } else {
-                self.remove_blob(id);
+                self.remove_blob(id)?;
             }
             touched.blob(id);
         }
@@ -340,7 +340,10 @@ impl Graph {
             && self.groups[&old.group].owners.as_ref() == roots.as_slice()
         {
             if old.allocated != allocated || old.size != size {
-                let group = self.groups.get_mut(&old.group).expect("known group");
+                let group = self
+                    .groups
+                    .get_mut(&old.group)
+                    .context("missing reclamation state: known group")?;
                 group.stats.remove(*old, self.generation);
                 old.size = size;
                 old.allocated = allocated;
@@ -350,7 +353,7 @@ impl Graph {
             }
             return Ok(());
         }
-        self.remove_blob(id);
+        self.remove_blob(id)?;
         let group = if let Some(&group) = self.owner_groups.get(roots.as_slice()) {
             group
         } else {
@@ -385,7 +388,7 @@ impl Graph {
                 }
                 self.roots
                     .get_mut(&root)
-                    .expect("inserted root")
+                    .context("missing reclamation state: inserted root")?
                     .groups
                     .insert(group);
             }
@@ -413,7 +416,7 @@ impl Graph {
         };
         self.groups
             .get_mut(&group)
-            .expect("known group")
+            .context("missing reclamation state: known group")?
             .stats
             .add(blob, self.generation);
         self.blobs.insert(id, blob);
@@ -421,17 +424,23 @@ impl Graph {
         Ok(())
     }
 
-    fn remove_blob(&mut self, id: ContentId) {
+    fn remove_blob(&mut self, id: ContentId) -> Result<()> {
         let Some(blob) = self.blobs.remove(&id) else {
-            return;
+            return Ok(());
         };
-        let group = self.groups.get_mut(&blob.group).expect("known group");
+        let group = self
+            .groups
+            .get_mut(&blob.group)
+            .context("missing reclamation state: known group")?;
         group.stats.remove(blob, self.generation);
         if group.stats.count != 0 {
             self.dirty_groups.insert(blob.group);
-            return;
+            return Ok(());
         }
-        let group = self.groups.remove(&blob.group).expect("known group");
+        let group = self
+            .groups
+            .remove(&blob.group)
+            .context("missing reclamation state: known group")?;
         self.owner_groups.remove(&group.owners);
         self.remove_rank(blob.group, &group);
         self.update_report(
@@ -443,7 +452,10 @@ impl Graph {
         );
         self.dirty_groups.remove(&blob.group);
         for &root in group.owners.iter() {
-            let state = self.roots.get_mut(&root).expect("known root");
+            let state = self
+                .roots
+                .get_mut(&root)
+                .context("missing reclamation state: known root")?;
             state.groups.remove(&blob.group);
             if state.groups.is_empty() {
                 if let Some(rank) = state.partial {
@@ -455,6 +467,7 @@ impl Graph {
                 self.dirty_roots.insert(root);
             }
         }
+        Ok(())
     }
 
     fn update_report(
@@ -485,33 +498,31 @@ impl Graph {
         }
     }
 
-    fn observe_blob(&mut self, id: ContentId, demand: [Option<UsageRecord>; 2], pinned: bool) {
-        let Some(blob) = self.blobs.get_mut(&id) else {
-            return;
-        };
-        let value = demand_value(demand, blob.size, self.anchor);
-        if blob.demand == demand && blob.pinned == pinned && blob.value == value {
-            return;
+    fn observe_blob(
+        &mut self,
+        id: ContentId,
+        demand: [Option<UsageRecord>; 2],
+        pinned: bool,
+    ) -> Result<()> {
+        if let Some(blob) = self.blobs.get_mut(&id)
+            && update_blob(
+                blob,
+                demand,
+                pinned,
+                self.anchor,
+                self.generation,
+                &mut self.groups,
+            )?
+        {
+            self.dirty_groups.insert(blob.group);
         }
-        let group = self.groups.get_mut(&blob.group).expect("known group");
-        group.stats.remove(*blob, self.generation);
-        blob.demand = demand;
-        blob.pinned = pinned;
-        blob.value = value;
-        group.stats.add(*blob, self.generation);
-        self.dirty_groups.insert(blob.group);
+        Ok(())
     }
 
     fn observe_root(&mut self, root: EvictionTarget, usage: Option<UsageRecord>, pinned: bool) {
-        let Some(state) = self.roots.get_mut(&root) else {
-            return;
-        };
-        if state.pinned != pinned {
-            state.pinned = pinned;
-            self.dirty_groups.extend(state.groups.iter().copied());
-        }
-        if state.usage != usage {
-            state.usage = usage;
+        if let Some(state) = self.roots.get_mut(&root)
+            && update_root(state, usage, pinned, &mut self.dirty_groups)
+        {
             self.dirty_roots.insert(root);
         }
     }
@@ -521,18 +532,31 @@ impl Graph {
         usage: &BTreeMap<UsageRoot, UsageRecord>,
         pinned_blobs: &HashSet<ContentId>,
         pinned_roots: &HashSet<EvictionTarget>,
-    ) {
-        for id in self.blobs.keys().copied().collect::<Vec<_>>() {
+    ) -> Result<()> {
+        for (&id, blob) in &mut self.blobs {
             let demand = DemandKind::ALL.map(|kind| usage.get(&UsageRoot::Blob(id, kind)).copied());
-            self.observe_blob(id, demand, pinned_blobs.contains(&id));
+            if update_blob(
+                blob,
+                demand,
+                pinned_blobs.contains(&id),
+                self.anchor,
+                self.generation,
+                &mut self.groups,
+            )? {
+                self.dirty_groups.insert(blob.group);
+            }
         }
-        for root in self.roots.keys().copied().collect::<Vec<_>>() {
-            self.observe_root(
-                root,
+        for (&root, state) in &mut self.roots {
+            if update_root(
+                state,
                 usage.get(&root.root()).copied(),
                 pinned_roots.contains(&root),
-            );
+                &mut self.dirty_groups,
+            ) {
+                self.dirty_roots.insert(root);
+            }
         }
+        Ok(())
     }
 
     pub(super) fn observe_live(
@@ -543,8 +567,9 @@ impl Graph {
     ) -> Result<()> {
         let mut pins = store.inner.lock_pins()?;
         let usage_changes = pins.reclamation_usage.replace(BTreeSet::new());
-        let pin_changes = pins.reclamation_pins.replace(ReclamationChanges::default());
-        if reset || usage_changes.is_none() || pin_changes.is_none() {
+        let pin_changes = pins.pin_changes.replace(ReclamationChanges::default());
+        let Some((usage_changes, pin_changes)) = usage_changes.zip(pin_changes).filter(|_| !reset)
+        else {
             let usage = pins.usage.clone();
             let pinned_blobs = pins.blobs.keys().copied().collect();
             let pinned_roots = pins
@@ -555,11 +580,10 @@ impl Graph {
                 .chain(pins.results.keys().copied().map(EvictionTarget::Result))
                 .collect();
             drop(pins);
-            self.observe_all(&usage, &pinned_blobs, &pinned_roots);
-            return Ok(());
-        }
-        touched.merge(pin_changes.expect("present pin changes"));
-        for root in usage_changes.expect("present usage changes") {
+            return self.observe_all(&usage, &pinned_blobs, &pinned_roots);
+        };
+        touched.merge(pin_changes);
+        for root in usage_changes {
             match root {
                 UsageRoot::Result(id) => touched.root(EvictionTarget::Result(id)),
                 UsageRoot::Tree(id) => touched.root(EvictionTarget::Tree(id)),
@@ -594,7 +618,7 @@ impl Graph {
             .collect::<Vec<_>>();
         drop(pins);
         for (id, demand, pinned) in blobs {
-            self.observe_blob(id, demand, pinned);
+            self.observe_blob(id, demand, pinned)?;
         }
         for (root, usage, pinned) in roots {
             self.observe_root(root, usage, pinned);
@@ -602,27 +626,40 @@ impl Graph {
         Ok(())
     }
 
-    pub(super) fn rebase(&mut self, now: u64) {
-        // All utility terms have the same exponential time factor. Relative
-        // order does not change just because time passes. Re-anchor rarely to
-        // keep the fixed-point range useful over a long daemon lifetime.
+    pub(super) fn rebase(&mut self, now: u64) -> Result<()> {
+        // Re-anchor rarely to keep the fixed-point range useful over a
+        // long daemon lifetime.
         if self.anchor.abs_diff(now) < 7 * 24 * 60 * 60 * 1000 {
-            return;
+            return Ok(());
         }
         self.anchor = now;
-        for id in self.blobs.keys().copied().collect::<Vec<_>>() {
-            let blob = self.blobs[&id];
-            self.observe_blob(id, blob.demand, blob.pinned);
+        for blob in self.blobs.values_mut() {
+            let demand = blob.demand;
+            let pinned = blob.pinned;
+            if update_blob(
+                blob,
+                demand,
+                pinned,
+                self.anchor,
+                self.generation,
+                &mut self.groups,
+            )? {
+                self.dirty_groups.insert(blob.group);
+            }
         }
         self.dirty_roots.extend(self.roots.keys().copied());
+        Ok(())
     }
 
-    pub(super) fn refresh_ranks(&mut self) {
+    pub(super) fn refresh_ranks(&mut self) -> Result<()> {
         // First update physical availability for changed groups. This can
         // alter the fractional space/demand credit of every incident root.
         let mut rank_groups = std::mem::take(&mut self.dirty_groups);
         for &id in &rank_groups {
-            let group = self.groups.get_mut(&id).expect("dirty group exists");
+            let group = self
+                .groups
+                .get_mut(&id)
+                .context("missing reclamation state: dirty group exists")?;
             self.dirty_roots.extend(group.owners.iter().copied());
             group.blocked = group.owners.iter().any(|root| self.roots[root].pinned);
             let size = group.owners.len();
@@ -635,7 +672,10 @@ impl Graph {
         // Root utility includes the loss of collateral content, apportioned
         // across its owners so shared content is not valued repeatedly.
         for root in self.dirty_roots.drain() {
-            let state = self.roots.get_mut(&root).expect("dirty root exists");
+            let state = self
+                .roots
+                .get_mut(&root)
+                .context("missing reclamation state: dirty root exists")?;
             if let Some(rank) = state.partial.take() {
                 self.partial.remove(&(rank, root));
             }
@@ -674,14 +714,17 @@ impl Graph {
             rank_groups.extend(state.groups.iter().copied());
         }
         for id in rank_groups {
-            let group = self.groups.get_mut(&id).expect("rank group exists");
+            let group = self
+                .groups
+                .get_mut(&id)
+                .context("missing reclamation state: rank group exists")?;
             let size = group.owners.len();
-            if let Some(rank) = group.rank.take() {
-                if let Some(bucket) = self.ranked.get_mut(&size) {
-                    bucket.remove(&(rank, id));
-                    if bucket.is_empty() {
-                        self.ranked.remove(&size);
-                    }
+            if let Some(rank) = group.rank.take()
+                && let Some(bucket) = self.ranked.get_mut(&size)
+            {
+                bucket.remove(&(rank, id));
+                if bucket.is_empty() {
+                    self.ranked.remove(&size);
                 }
             }
             let eligible = group.eligible();
@@ -692,6 +735,7 @@ impl Graph {
             group.rank = Some(rank);
             self.ranked.entry(size).or_default().insert((rank, id));
         }
+        Ok(())
     }
 
     pub(super) fn select(&self, limit: usize, needed_bytes: u64) -> EvictionPlan {
@@ -787,6 +831,46 @@ impl Graph {
             report,
         }
     }
+}
+
+fn update_blob(
+    blob: &mut BlobState,
+    demand: [Option<UsageRecord>; 2],
+    pinned: bool,
+    anchor: u64,
+    generation: Option<u64>,
+    groups: &mut HashMap<GroupId, Group>,
+) -> Result<bool> {
+    let value = demand_value(demand, blob.size, anchor);
+    if blob.demand == demand && blob.pinned == pinned && blob.value == value {
+        return Ok(false);
+    }
+    let group = groups
+        .get_mut(&blob.group)
+        .context("missing observed blob group")?;
+    group.stats.remove(*blob, generation);
+    blob.demand = demand;
+    blob.pinned = pinned;
+    blob.value = value;
+    group.stats.add(*blob, generation);
+    Ok(true)
+}
+
+fn update_root(
+    state: &mut RootState,
+    usage: Option<UsageRecord>,
+    pinned: bool,
+    dirty_groups: &mut HashSet<GroupId>,
+) -> bool {
+    if state.pinned != pinned {
+        state.pinned = pinned;
+        dirty_groups.extend(state.groups.iter().copied());
+    }
+    if state.usage == usage {
+        return false;
+    }
+    state.usage = usage;
+    true
 }
 
 fn group_score(

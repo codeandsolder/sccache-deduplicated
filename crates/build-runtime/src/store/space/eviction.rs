@@ -78,7 +78,7 @@ impl ReclamationDemand {
             .saturating_add(other.current_generation);
     }
 
-    fn subtract(&mut self, other: Self) {
+    const fn subtract(&mut self, other: Self) {
         self.input -= other.input;
         self.delivery -= other.delivery;
         self.either -= other.either;
@@ -147,6 +147,7 @@ impl ReclamationJournal {
                 *pending = None;
             }
         }
+        drop(pending);
         Ok(())
     }
 
@@ -154,6 +155,7 @@ impl ReclamationJournal {
         let mut pending = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let read = db.begin_read()?;
         let changes = pending.replace(ReclamationChanges::default());
+        drop(pending);
         Ok((read, changes))
     }
 
@@ -172,14 +174,14 @@ pub(super) struct EvictionPlan {
 }
 
 pub(in crate::store) fn preview_reclamation(
-    read: ReadTransaction,
-    usage: BTreeMap<UsageRoot, UsageRecord>,
+    read: &ReadTransaction,
+    usage: &BTreeMap<UsageRoot, UsageRecord>,
     limit: usize,
     observed: u64,
 ) -> Result<ReclamationPlan> {
-    let mut graph = Graph::load(&read, observed)?;
-    graph.observe_all(&usage, &HashSet::new(), &HashSet::new());
-    graph.refresh_ranks();
+    let mut graph = Graph::load(read, observed)?;
+    graph.observe_all(usage, &HashSet::new(), &HashSet::new())?;
+    graph.refresh_ranks()?;
     Ok(graph.select(limit, u64::MAX).report)
 }
 
@@ -198,30 +200,28 @@ impl NativeStore {
         let result = (|| {
             let (read, changes) = self.inner.reclamation_changes.snapshot(&self.inner.db)?;
             let now = now_ms();
-            let (graph, touched, reset) = match (index.0.as_mut(), changes) {
-                (Some(graph), Some(changes)) => {
+            let (graph, touched, reset) =
+                if let (Some(graph), Some(changes)) = (index.0.as_mut(), changes) {
                     let touched = graph.sync(&read, changes)?;
                     (graph, touched, false)
-                }
-                _ => {
-                    index.0 = Some(Graph::load(&read, now)?);
+                } else {
                     (
-                        index.0.as_mut().expect("installed reclamation graph"),
+                        index.0.insert(Graph::load(&read, now)?),
                         ReclamationChanges::default(),
                         true,
                     )
-                }
-            };
+                };
             drop(read);
             graph.observe_live(self, touched, reset)?;
-            graph.rebase(now);
-            graph.refresh_ranks();
+            graph.rebase(now)?;
+            graph.refresh_ranks()?;
             Ok(graph.select(limit, needed))
         })();
         if result.is_err() {
             index.0 = None;
             self.inner.reclamation_changes.invalidate();
         }
+        drop(index);
         result
     }
 
