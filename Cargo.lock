@@ -539,9 +539,11 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "gimli",
+ "libc",
  "object",
  "serde",
  "serde_json",
+ "tempfile",
  "tree-sitter",
  "tree-sitter-c",
  "tree-sitter-cpp",

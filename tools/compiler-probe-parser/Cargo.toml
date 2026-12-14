@@ -18,5 +18,8 @@ tree-sitter-cpp = "=0.23.4"
 [dev-dependencies]
 gimli = { version = "0.34", default-features = false, features = ["read", "std"] }
 
+libc = "0.2"
+tempfile = "3"
+
 [lints]
 workspace = true

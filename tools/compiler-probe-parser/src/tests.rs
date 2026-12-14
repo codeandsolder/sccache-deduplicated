@@ -1400,11 +1400,11 @@ fn unwind_tables_describe_generated_frames_across_branch_returns() {
                 );
                 assert_eq!(
                     row.register(Register(ra)),
-                    if target == Target::X86_64 {
+                    Some(if target == Target::X86_64 {
                         RegisterRule::Offset(-8)
                     } else {
                         RegisterRule::SameValue
-                    }
+                    })
                 );
             }
             // The CFA is frame-pointer-relative throughout the body, even
@@ -1420,8 +1420,103 @@ fn unwind_tables_describe_generated_frames_across_branch_returns() {
                     offset: 16
                 }
             );
-            assert_eq!(row.register(Register(fp)), RegisterRule::Offset(-16));
-            assert_eq!(row.register(Register(ra)), RegisterRule::Offset(-8));
+            assert_eq!(row.register(Register(fp)), Some(RegisterRule::Offset(-16)));
+            assert_eq!(row.register(Register(ra)), Some(RegisterRule::Offset(-8)));
+        }
+    }
+}
+
+/// Exercise the platform unwinder through two synthesized functions with
+/// nested calls and early returns. The test only invokes the real linker;
+/// no compiler or assembler is needed for either function.
+#[cfg(all(
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn generated_shared_object_unwinds_into_its_actual_caller() {
+    use crate::artifact::{ObjectConfig, Target, synthesize};
+    use std::{
+        ffi::{CStr, CString, c_void},
+        os::unix::ffi::OsStrExt,
+        process::Command,
+    };
+    let target = if cfg!(target_arch = "x86_64") {
+        Target::X86_64
+    } else {
+        Target::Aarch64
+    };
+    let source = "
+        extern int backtrace(void **, int);
+        void *frames[64];
+        int probe_inner(void) { return backtrace(frames, 64); }
+        int probe_outer(void) {
+            int n = probe_inner();
+            if (n > 0) return n;
+            return 0;
+        }";
+    let generated = synthesize(
+        source,
+        Language::C,
+        &Profile::lp64(),
+        ObjectConfig {
+            target,
+            common: false,
+            no_plt: false,
+            unwind: true,
+        },
+    )
+    .expect("lowering a nested native backtrace");
+    let dir = tempfile::tempdir().unwrap();
+    let object = dir.path().join("probe.o");
+    let library = dir.path().join("probe.so");
+    std::fs::write(&object, generated.bytes).unwrap();
+    let link = Command::new("ld")
+        .args(["-shared", "--eh-frame-hdr", "-o"])
+        .arg(&library)
+        .arg(&object)
+        .output()
+        .unwrap();
+    assert!(
+        link.status.success(),
+        "{}",
+        String::from_utf8_lossy(&link.stderr)
+    );
+    struct Handle(*mut c_void);
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            // SAFETY: this is the unique successful dlopen handle.
+            unsafe {
+                libc::dlclose(self.0);
+            }
+        }
+    }
+    let path = CString::new(library.as_os_str().as_bytes()).unwrap();
+    // SAFETY: the C string outlives the loader call; the library is a
+    // freshly generated native ELF with the declared symbol signatures.
+    let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+    assert!(!handle.is_null(), "dlopen failed");
+    let handle = Handle(handle);
+    // SAFETY: probe_outer and frames were defined above with these exact
+    // C ABI types; the library stays loaded throughout the inspection.
+    unsafe {
+        let outer = libc::dlsym(handle.0, c"probe_outer".as_ptr());
+        let frames = libc::dlsym(handle.0, c"frames".as_ptr());
+        assert!(!outer.is_null() && !frames.is_null());
+        let outer: unsafe extern "C" fn() -> i32 = std::mem::transmute(outer);
+        let count = outer();
+        assert!(
+            (3..=64).contains(&count),
+            "unwind stopped inside generated code: {count}"
+        );
+        let frames = std::slice::from_raw_parts(frames.cast::<*mut c_void>(), count as usize);
+        for (frame, expected) in frames.iter().zip([c"probe_inner", c"probe_outer"]) {
+            let mut info = std::mem::MaybeUninit::<libc::Dl_info>::uninit();
+            assert_ne!(libc::dladdr((*frame).cast_const(), info.as_mut_ptr()), 0);
+            let info = info.assume_init();
+            assert!(!info.dli_sname.is_null());
+            assert_eq!(CStr::from_ptr(info.dli_sname), expected);
         }
     }
 }
