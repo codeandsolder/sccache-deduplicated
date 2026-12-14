@@ -8342,6 +8342,7 @@ async fn exact_replay_lookup_never_negotiates_inputs_and_observes_publication() 
     assert_eq!(negotiation_usage(&service), 0);
     service.cancel_admission(waiting, reader)?;
     service.cancel_admission(producer, owner)?;
+    drop(service);
     Ok(())
 }
 

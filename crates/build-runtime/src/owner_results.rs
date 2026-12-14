@@ -33,7 +33,7 @@ pub enum OwnerAdmission {
 }
 
 /// A lookup-only replay candidate never acquires compiler ownership.
-pub(crate) enum ExactProbe {
+pub enum ExactProbe {
     Available(OwnerAdmission),
     Missing(Option<(ResultId, OwnerMissEvidence)>),
 }

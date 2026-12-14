@@ -854,6 +854,10 @@ fn fixture_result_observer(observations: Arc<Observations>) -> Arc<ResultObserve
     })
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "configure the complete fixture transport and its paired control endpoints"
+)]
 fn fixture_native_router(
     sessions: &Arc<NativeSessions>,
     network: &Arc<NetworkMeter>,
@@ -3910,7 +3914,8 @@ fn native_action_transfers_inputs_executes_and_retains_worker_result() -> Result
             ticket,
             directory.path(),
             &artifact_grace,
-            root.blobs()
+            &root
+                .blobs()
                 .iter()
                 .chain(source.blobs())
                 .map(|(&id, &size)| (id, size))
@@ -4030,7 +4035,7 @@ fn execute_shell_fixture(
     ticket: crate::build_runtime::wire::Ticket,
     directory: &std::path::Path,
     artifact_grace: &crate::dist::native::ArtifactGrace,
-    input_blobs: crate::dist::NativeInputBlobs,
+    input_blobs: &crate::dist::NativeInputBlobs,
 ) -> Result<crate::build_runtime::CapturedExecution> {
     use crate::{
         build_runtime::{ExecutionPhase, ExecutionPolicy},
@@ -4070,7 +4075,7 @@ fn execute_shell_fixture(
         delivery,
         crate::dist::native::WorkerPreparation {
             cancelled: tokio_util::sync::CancellationToken::new(),
-            input_totals: crate::dist::NativeInputTotals::from_blobs(&input_blobs),
+            input_totals: crate::dist::NativeInputTotals::from_blobs(input_blobs),
             on_progress: &mut |_| {},
             on_authorized: || std::future::ready(Ok(())),
         },

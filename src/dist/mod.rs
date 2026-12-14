@@ -973,7 +973,7 @@ impl NativeInputTotals {
     }
 
     #[cfg(all(target_os = "linux", feature = "native-store"))]
-    pub(crate) fn resolve(&mut self, size: u64) {
+    pub(crate) const fn resolve(&mut self, size: u64) {
         self.bytes = self.bytes.saturating_sub(size);
         self.blobs = self.blobs.saturating_sub(1);
     }

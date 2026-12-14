@@ -506,6 +506,10 @@ impl NativeCacheClient {
     /// Acquire and pin an admitted worker action before it enters the compiler queue.
     /// # Errors
     /// Returns an error if the lease, execution contract or staging fails.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one staging transaction owns authorization, retained trees and input delivery"
+    )]
     pub async fn prepare_on_worker<A, F>(
         &self,
         ticket: Ticket,

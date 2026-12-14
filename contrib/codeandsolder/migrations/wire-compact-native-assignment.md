@@ -5,7 +5,9 @@ blob identity and size in the required immutable trees. The execution spec
 continues to identify the exact required trees. Workers pin complete resident
 trees and resolve cold trees through existing manifest and content delivery.
 
-Drain active compilation and dependency sessions, then update scheduler and
+Reconstructed exact replay candidates also use explicit lookup-only admission. A miss returns without input negotiation or a compiler reservation.
+
+Drain active compilation and dependency sessions, then update scheduler, clients and
 workers together to distributed protocol 48. Rollback requires the same
 coordinated drain. Clients should be updated with the fleet bundle. No change
 to execution identity, persistent CAS layout or result keys.

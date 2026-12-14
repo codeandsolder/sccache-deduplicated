@@ -31,7 +31,7 @@ impl NativeInputClosure {
 
     /// Share the tree reference array with the admitted placement.
     #[must_use = "the shared array retains all immutable input maps"]
-    pub fn shared_trees(&self) -> &Arc<[Arc<NativeInputBlobs>]> {
+    pub const fn shared_trees(&self) -> &Arc<[Arc<NativeInputBlobs>]> {
         &self.trees
     }
 

@@ -425,6 +425,10 @@ impl NativeSessions {
             .await
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one admission transaction owns result lookup, lease publication and compiler negotiation"
+    )]
     async fn admit_inner(
         self: &Arc<Self>,
         claim: &Claim,
