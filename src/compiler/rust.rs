@@ -5245,19 +5245,21 @@ where
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let _ = artifacts;
 
-        // Scheduling controls for qualified ordinary rustc invocations are
-        // worker policy, not result inputs. The dependency pass validated the
-        // original arguments; lower them before both hashing and execution so
-        // runtime receipts bind the same actual declaration. Keep the original
-        // controls for opaque compiler code and native linker invocations.
-        let normalize_jobs = native_discovery
+        // The dependency pass validated the original invocation. Lower its
+        // independent semantic fields before both hashing and execution,
+        // including linked actions, so the exact runtime context cannot undo
+        // the frontend's canonical argument identity.
+        let normalize_execution = native_discovery
             && !opaque
             && !is_clippy_driver(&self.executable)
             && !self.parsed_args.exact_outputs
-            && self.parsed_args.link_mode == RustLinkMode::None
             && super::rust_key_arguments::parallel_frontend_qualified(&self.version);
-        if normalize_jobs {
-            effective_arguments.retain(|argument| !execution_parallelism_argument(argument));
+        if normalize_execution {
+            // Scheduling controls for ordinary non-linking rustc invocations
+            // are worker policy. Keep them for native linker invocations.
+            if self.parsed_args.link_mode == RustLinkMode::None {
+                effective_arguments.retain(|argument| !execution_parallelism_argument(argument));
+            }
             normalize_native_execution_arguments(&mut effective_arguments)?;
         }
         let hash_os_string_arguments = effective_arguments
