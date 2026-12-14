@@ -11233,10 +11233,16 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
 
     #[test]
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    fn planned_rust_preserves_caller_runtime_paths_in_command_identity() -> Result<()> {
+    fn planned_rust_preserves_observed_runtime_paths_in_command_identity() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let (mut compilation, _) = cached_clippy_fixture(temp.path())?;
         compilation.planned = true;
+        // The test executable actually consumes these caller-side paths.
+        // Unobserved publication coordinates are not compiler inputs.
+        compilation.env_dep_names.extend([
+            OsString::from("CARGO_BIN_EXE_fixture"),
+            OsString::from("CARGO_TARGET_TMPDIR"),
+        ]);
         let intermediate = compilation.cwd.join("target");
         compilation
             .env_vars
