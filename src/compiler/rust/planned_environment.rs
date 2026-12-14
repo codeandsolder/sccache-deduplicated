@@ -156,7 +156,7 @@ impl Scan<'_> {
             return;
         }
         match source.parse::<TokenStream>() {
-            Ok(tokens) => self.tokens(tokens, path.parent().unwrap_or(Path::new("/"))),
+            Ok(tokens) => self.tokens(tokens, path.parent().unwrap_or_else(|| Path::new("/"))),
             Err(_) => self.all_paths(),
         }
     }

@@ -10,7 +10,7 @@ use super::{
 };
 use crate::build_runtime::{CompilerPlanRequest, ContentId};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap},
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
 };
@@ -78,7 +78,15 @@ impl RustHasher {
             inputs.extend(policy.files);
             policy.directories
         });
-        let (source_files, directories) = declared_source_tree(plan, &cwd, &env_vars)?;
+        let mut incremental_auxiliary_inputs = BTreeSet::new();
+        // An immutable registry package may be available only in the retained
+        // CAS. Do not require its source tree to be materialized on the caller.
+        let (source_files, directories) =
+            if plan.registry.is_some() && !plan.source.as_path().is_dir() {
+                (BTreeSet::new(), Vec::new())
+            } else {
+                declared_source_tree(plan, &cwd, &env_vars)?
+            };
         let mut scan_files = source_files.clone();
         if plan.registry.is_some() {
             inputs.retain(|p| !p.starts_with(plan.source.as_path()));
@@ -109,7 +117,14 @@ impl RustHasher {
         if let Some(manifest) = super::cargo_manifest_input(&env_vars, &cwd) {
             let declarations = super::cargo_manifest_declared_inputs(&manifest)?;
             env_dep_names.extend(declarations.environment);
-            inputs.extend(declarations.files);
+            // Retained registry inputs get their seed identity from the
+            // admitted package manifest, not caller-side path placement.
+            for path in declarations.files {
+                if plan.registry.is_none() || !path.starts_with(plan.source.as_path()) {
+                    incremental_auxiliary_inputs.insert(path.clone());
+                    inputs.insert(path);
+                }
+            }
         }
         let generated_files = captured
             .bytes
@@ -155,6 +170,7 @@ impl RustHasher {
                         || name.ends_with(".dylib")
                         || name.ends_with(".dll"))
                 {
+                    incremental_auxiliary_inputs.insert(path.clone());
                     inputs.insert(path);
                 }
             }
@@ -239,6 +255,7 @@ impl RustHasher {
                     .as_ref()
                     .map(|identity| identity.selected(&target)),
                 incremental: self.parsed_args.incremental == IncrementalMode::WorkerPrivate,
+                incremental_auxiliary_inputs,
                 result_policy: super::super::packaging::RustResultPolicy::Exact,
                 standalone_source_projection: false,
                 private_output_directory: None,

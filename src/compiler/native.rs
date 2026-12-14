@@ -57,6 +57,7 @@ pub use driver_probe::DriverProbe;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub(super) use driver_probe::{driver_fact_environment, native_target_environment};
+mod incremental_inputs;
 mod link_outputs;
 mod provenance_capture;
 
@@ -2555,6 +2556,7 @@ impl CompilerPlan {
         let mut command = command.into_spec()?;
         let pkg::NativeInputPlan {
             mapping: mapped,
+            incremental_auxiliary_inputs,
             codegen_only,
             link_metadata,
             link_archives: _,
@@ -2571,6 +2573,24 @@ impl CompilerPlan {
             &mut command,
             inputs.manifest(),
         )?;
+        let incremental_auxiliary = if command.arguments.first().is_some_and(|argument| {
+            argument == crate::build_runtime::RUST_INCREMENTAL_ARGUMENT.as_bytes()
+        }) {
+            let local = incremental_inputs::identity(
+                inputs.manifest(),
+                &incremental_auxiliary_inputs,
+                toolchain.environment.as_deref(),
+            )?;
+            let retained = match (native, registry.as_ref()) {
+                (Some(native), Some((tree, layer))) => {
+                    incremental_inputs::retained_identity(&native.client, tree, layer)?
+                }
+                _ => None,
+            };
+            incremental_inputs::combine(local, retained)?
+        } else {
+            None
+        };
         let PreparedExecutionLayout {
             inputs,
             root,
@@ -2608,6 +2628,7 @@ impl CompilerPlan {
             late_link: None,
             rust_argument_offset,
             incremental_toolchain: rust_argument_offset.map(|_| toolchain.incremental_identity),
+            incremental_auxiliary,
             early_outputs: std::collections::BTreeSet::new(),
             compiler_result,
             working_inputs: BTreeSet::new(),
@@ -2986,6 +3007,7 @@ impl NativeLink {
         // Linking uses the exact action contract, including all link arguments,
         // external dependencies, and generated codegen content.
         plan.spec.compiler_result = None;
+        plan.spec.incremental_auxiliary = None;
         plan.spec.command.arguments = self
             .workspace
             .link_arguments(&artifact)
@@ -5324,7 +5346,7 @@ void payload(void) {
 
     #[test]
     #[ignore = "requires nightly Rust and Linux Bubblewrap"]
-    fn native_rust_incremental_reuses_only_validated_work_products() -> Result<()> {
+    fn native_rust_incremental_reuses_work_products() -> Result<()> {
         verify_native_incremental(false)
     }
 
@@ -5365,6 +5387,91 @@ pub fn value() -> u32 { 42 }
             "declared Rust loader/toolchain closure failed"
         );
         Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires nightly Rust and Linux Bubblewrap"]
+    fn native_incremental_declared_assembly_payload_changes() -> Result<()> {
+        let rustc = fixture_rustc()?;
+        let fixture = CompilerPlanFixture::new()?;
+        let cwd = tempfile::tempdir_in(fixture.root.path())?;
+        let cwd = cwd.path().canonicalize()?;
+        std::fs::create_dir(cwd.join("build"))?;
+        std::fs::write(
+            cwd.join("Cargo.toml"),
+            r#"[package]
+name = "input"
+version = "0.1.0"
+[package.metadata.sccache]
+inputs = ["payload.bin"]
+"#,
+        )?;
+        let args = incremental_fixture_arguments(false);
+        let environment = vec![
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("CARGO_MANIFEST_DIR".into(), cwd.as_os_str().to_owned()),
+        ];
+        let source = r#"core::arch::global_asm!(".pushsection .sccache_payload,\"a\"\n.incbin \"payload.bin\"\n.popsection");
+pub fn value() -> u32 { 42 }
+"#;
+        let plan = |source: &str| {
+            incremental_fixture_plan(&fixture, &cwd, &rustc, &args, &environment, source, false)
+        };
+        std::fs::write(cwd.join("payload.bin"), b"original")?;
+        let (first, _) = plan(source)?;
+        let mut baseline = execute_fixture_plan(&first, &fixture.store, &cwd)?;
+        check_incremental_assembly_payload(&baseline, b"original")?;
+        fixture
+            .rt
+            .block_on(baseline.retain_incremental(
+                &fixture.store,
+                Duration::from_secs(60),
+                Vec::new(),
+            ))?
+            .context("missing retained incremental successor")?;
+        let (edited, _) = plan(&source.replace("42", "43"))?;
+        let warm = execute_fixture_plan(&edited, &fixture.store, &cwd)?;
+        assert!(warm.incremental_seed_used());
+        check_incremental_assembly_payload(&warm, b"original")?;
+        std::fs::write(cwd.join("payload.bin"), b"changed")?;
+        let (changed, _) = plan(source)?;
+        let result = execute_fixture_plan(&changed, &fixture.store, &cwd)?;
+        assert!(!result.incremental_seed_used());
+        check_incremental_assembly_payload(&result, b"changed")?;
+        Ok(())
+    }
+
+    fn check_incremental_assembly_payload(
+        result: &crate::build_runtime::CapturedExecution,
+        expected: &[u8],
+    ) -> Result<()> {
+        use object::{Object, ObjectSection};
+        let manifest = result
+            .successful_result()
+            .context("missing incremental archive")?;
+        for output in manifest.outputs.values() {
+            if let Artifact::File { blob, .. } = output {
+                let mut bytes = Vec::new();
+                result.open_blob(blob.id)?.read_to_end(&mut bytes)?;
+                // Inspect the assembler-produced section, not the Rust
+                // include_bytes! copy of the same payload.
+                let Ok(archive) = object::read::archive::ArchiveFile::parse(bytes.as_slice())
+                else {
+                    continue;
+                };
+                for member in archive.members() {
+                    let member = member?;
+                    let Ok(object) = object::File::parse(member.data(bytes.as_slice())?) else {
+                        continue;
+                    };
+                    if let Some(section) = object.section_by_name(".sccache_payload") {
+                        assert_eq!(section.data()?, expected, "stale assembler work product");
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        anyhow::bail!("incremental output omitted the actual assembly payload")
     }
 
     fn incremental_fixture_arguments(split_link: bool) -> [OsString; 8] {
