@@ -106,6 +106,21 @@ pub fn synthesize(
     Backend::new(config).finish(unit).ok()
 }
 
+pub(crate) fn synthesize_observed(
+    source: &str,
+    profile: &Profile,
+    config: ObjectConfig,
+    namespace: &dyn crate::namespace::Namespace,
+    source_path: Option<std::path::PathBuf>,
+) -> Option<(Artifact, crate::namespace::Witness)> {
+    if !abi_supported(profile, config.target) {
+        return None;
+    }
+    let (unit, witness) =
+        lower::observed_unit(source, profile, config.target, namespace, source_path)?;
+    Some((Backend::new(config).finish(unit).ok()?, witness))
+}
+
 fn abi_supported(profile: &Profile, target: Target) -> bool {
     let Some(pointer) = profile.pointer else {
         return false;

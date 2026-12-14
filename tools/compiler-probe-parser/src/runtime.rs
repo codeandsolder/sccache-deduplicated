@@ -140,6 +140,7 @@ pub(crate) fn evaluate_main(
         profile,
         state,
         language,
+        header_lookup: None,
     };
     let top = named_children(root);
     let functions: Vec<_> = top

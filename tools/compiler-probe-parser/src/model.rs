@@ -50,6 +50,8 @@ pub struct Profile {
     pub pointer: Option<TypeLayout>,
     pub macros: BTreeMap<String, String>,
     pub undefined_macros: BTreeSet<String>,
+    /// Function-like predefined macro replacement, starting with its parameter list.
+    pub function_macros: BTreeMap<String, String>,
     pub macros_complete: bool,
     pub headers: BTreeMap<String, Header>,
     pub include_dirs: Vec<PathBuf>,

@@ -1,8 +1,10 @@
+pub mod admission;
 mod c_type;
 mod expr;
 pub mod header_index;
 pub use header_index::artifact;
 mod model;
+pub mod namespace;
 pub mod options;
 mod probe;
 mod runtime;
@@ -45,6 +47,9 @@ pub(crate) struct State {
     variables: BTreeMap<String, TypeLayout>,
     declarations: BTreeMap<String, bool>,
     definitions: BTreeSet<String>,
+    expansion_fuel: std::cell::Cell<usize>,
+    expansion_failed: std::cell::Cell<bool>,
+    strict_expansion: bool,
 }
 
 impl State {
@@ -52,6 +57,9 @@ impl State {
         let mut macros = BTreeMap::new();
         for (name, value) in &profile.macros {
             macros.insert(name.clone(), Macro::Object(value.clone()));
+        }
+        for (name, value) in &profile.function_macros {
+            macros.insert(name.clone(), Macro::Function(syntax::function_macro(value)));
         }
         for name in &profile.undefined_macros {
             macros.insert(name.clone(), Macro::Undefined);
@@ -63,6 +71,9 @@ impl State {
             variables: BTreeMap::new(),
             declarations: profile.declarations.clone(),
             definitions: BTreeSet::new(),
+            expansion_fuel: std::cell::Cell::new(8_000_000),
+            expansion_failed: std::cell::Cell::new(false),
+            strict_expansion: false,
         }
     }
 
@@ -93,6 +104,10 @@ impl State {
             }
         }
         left.missing_macros_known &= right.missing_macros_known;
+        left.expansion_failed
+            .set(left.expansion_failed.get() || right.expansion_failed.get());
+        left.expansion_fuel
+            .set(left.expansion_fuel.get().min(right.expansion_fuel.get()));
         left.types
             .retain(|key, value| right.types.get(key) == Some(value));
         left.variables
@@ -227,6 +242,7 @@ impl<'a> Analyzer<'a> {
             profile: self.profile,
             state,
             language: self.language,
+            header_lookup: None,
         }
     }
 

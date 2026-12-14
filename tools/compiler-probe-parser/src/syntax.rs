@@ -331,6 +331,11 @@ fn substitute(
     if function.variadic {
         raw.push(args[fixed..].join(","));
     }
+    if raw.iter().map(String::len).sum::<usize>() > MAX_EXPANSION
+        || !spend(state, function.body.len())
+    {
+        return None;
+    }
     let expanded = raw
         .iter()
         .map(|a| expand_objects(a, state, pp, stack, depth + 1))
@@ -343,6 +348,9 @@ fn substitute(
     let mut paste = false;
     let mut previous_end = 0;
     while i < significant.len() {
+        if out.len() > MAX_EXPANSION || state.expansion_failed.get() {
+            return None;
+        }
         let t = significant[i];
         if function.variadic
             && t.value == ","
@@ -390,10 +398,25 @@ fn substitute(
         previous_end = significant[i - 1].start + significant[i - 1].value.len();
         paste = false;
     }
-    if paste {
+    if paste || out.len() > MAX_EXPANSION {
         return None;
     }
     Some(out)
+}
+
+const MAX_EXPANSION: usize = 4 * 1024 * 1024;
+
+fn spend(state: &State, amount: usize) -> bool {
+    if state.expansion_failed.get() {
+        return false;
+    }
+    if let Some(remaining) = state.expansion_fuel.get().checked_sub(amount) {
+        state.expansion_fuel.set(remaining);
+        true
+    } else {
+        state.expansion_failed.set(true);
+        false
+    }
 }
 
 fn expand_objects(
@@ -403,14 +426,19 @@ fn expand_objects(
     stack: &mut BTreeSet<String>,
     depth: u8,
 ) -> String {
-    if depth >= 64 {
-        return source.into();
+    if depth >= 64 || source.len() > MAX_EXPANSION || !spend(state, source.len().max(1)) {
+        state.expansion_failed.set(true);
+        return String::new();
     }
     let tokens = tokens(source);
     let mut out = String::new();
     let mut protect = false;
     let mut i = 0;
     while i < tokens.len() {
+        if out.len() > MAX_EXPANSION || state.expansion_failed.get() {
+            state.expansion_failed.set(true);
+            return String::new();
+        }
         let token = tokens[i];
         i += 1;
         if token.kind != Kind::Identifier {
@@ -418,6 +446,40 @@ fn expand_objects(
             continue;
         }
         let name = token.value;
+        if state.strict_expansion
+            && matches!(
+                name,
+                "__FILE__"
+                    | "__LINE__"
+                    | "__BASE_FILE__"
+                    | "__FILE_NAME__"
+                    | "__INCLUDE_LEVEL__"
+                    | "__COUNTER__"
+                    | "__DATE__"
+                    | "__TIME__"
+                    | "__TIMESTAMP__"
+                    | "_Pragma"
+                    | "__has_embed"
+            )
+        {
+            state.expansion_failed.set(true);
+            return String::new();
+        }
+        // Literal header names are preprocessing tokens, not arbitrary
+        // identifiers to be macro-expanded within angle brackets.
+        if pp && matches!(name, "__has_include" | "__has_include_next") {
+            if let Some(open) = significant_after(&tokens, i)
+                && tokens[open].value == "("
+                && let Some((args, end)) = macro_arguments(&tokens, open, source)
+                && args.len() == 1
+                && (args[0].trim().starts_with('<') || args[0].trim().starts_with('"'))
+            {
+                let end_byte = tokens[end - 1].start + tokens[end - 1].value.len();
+                out.push_str(&source[token.start..end_byte]);
+                i = end;
+                continue;
+            }
+        }
         if pp && name == "defined" {
             protect = true;
             out.push_str(name);
@@ -452,13 +514,35 @@ fn expand_objects(
                     stack.remove(name);
                     i = end;
                 } else {
+                    if state.strict_expansion
+                        && significant_after(&tokens, i).is_some_and(|j| tokens[j].value == "(")
+                    {
+                        state.expansion_failed.set(true);
+                        return String::new();
+                    }
                     out.push_str(name);
                 }
+            }
+            Some(Macro::Function(None))
+                if state.strict_expansion
+                    && significant_after(&tokens, i).is_some_and(|j| tokens[j].value == "(") =>
+            {
+                state.expansion_failed.set(true);
+                return String::new();
+            }
+            Some(Macro::Object(_)) if state.strict_expansion => {
+                state.expansion_failed.set(true);
+                return String::new();
             }
             _ => out.push_str(name),
         }
     }
-    out
+    if out.len() > MAX_EXPANSION {
+        state.expansion_failed.set(true);
+        String::new()
+    } else {
+        out
+    }
 }
 
 pub(crate) fn expand_code(source: &str, state: &State) -> String {

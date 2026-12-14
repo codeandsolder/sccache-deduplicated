@@ -2,6 +2,8 @@
 //! explicitly supplied by the caller; an unresolved directive never certifies
 //! a complete header inventory.
 use crate::c_type::CType;
+use crate::namespace::{HostNamespace, Lookup, Namespace, ObservedNamespace};
+use std::sync::Arc;
 pub mod artifact;
 use crate::{
     Language, Macro, Profile, State, TypeLayout,
@@ -20,6 +22,8 @@ pub struct HeaderConfig {
     pub initially_undefined: BTreeSet<String>,
     /// Complete initial macro environment, not merely a list of common macros.
     pub complete_predefines: bool,
+    #[serde(default)]
+    pub strict: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -60,12 +64,31 @@ struct Index {
     header_emission_unknown: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SearchSlot {
+    Current,
+    Quote(usize),
+    Include(usize),
+    Absolute,
+}
+
+#[derive(Clone)]
+struct ResolvedHeader {
+    spelling: PathBuf,
+    canonical: PathBuf,
+    contents: Arc<str>,
+    slot: SearchSlot,
+}
+
 struct Scan<'a> {
     profile: &'a Profile,
     state: State,
     language: Language,
     report: HeaderReport,
-    stack: Vec<PathBuf>,
+    stack: Vec<ResolvedHeader>,
+    namespace: ObservedNamespace<'a>,
+    root_source: Option<PathBuf>,
+    processed_bytes: usize,
     once: BTreeSet<PathBuf>,
     index: Index,
     emit: Option<String>,
@@ -183,17 +206,31 @@ impl Index {
 
 impl<'a> Scan<'a> {
     fn new(profile: &'a Profile, config: &HeaderConfig, language: Language) -> Self {
+        Self::with_namespace(profile, config, language, &HostNamespace, None)
+    }
+
+    fn with_namespace(
+        profile: &'a Profile,
+        config: &HeaderConfig,
+        language: Language,
+        namespace: &'a dyn Namespace,
+        root_source: Option<PathBuf>,
+    ) -> Self {
         let mut state = State::new(profile);
         for name in &config.initially_undefined {
             state.macros.entry(name.clone()).or_insert(Macro::Undefined);
         }
         state.missing_macros_known = config.complete_predefines;
+        state.strict_expansion = config.strict;
         Self {
             profile,
             state,
             language,
             report: HeaderReport::default(),
             stack: Vec::new(),
+            namespace: ObservedNamespace::new(namespace),
+            root_source,
+            processed_bytes: 0,
             once: BTreeSet::new(),
             index: Index::default(),
             emit: None,
@@ -221,10 +258,20 @@ impl<'a> Scan<'a> {
                 }
             });
         }
+        let current = self
+            .stack
+            .last()
+            .map(|h| h.spelling.as_path())
+            .or(self.root_source.as_deref());
+        let lookup = |name: &str, quoted, next| {
+            self.resolve(name, quoted, next, current)
+                .map(|h| h.is_some())
+        };
         let evaluator = Evaluator {
             profile: self.profile,
             state: &self.state,
             language: self.language,
+            header_lookup: Some(&lookup),
         };
         let wrapper = format!("#if {arg}\n#endif\n");
         let input = syntax::parser_input(&wrapper);
@@ -250,53 +297,66 @@ impl<'a> Scan<'a> {
         quoted: bool,
         next: bool,
         current: Option<&Path>,
-    ) -> Option<PathBuf> {
+    ) -> Option<Option<ResolvedHeader>> {
         let path = Path::new(name);
-        if path.is_absolute() {
-            return path.is_file().then(|| path.to_owned());
-        }
         let mut roots = Vec::new();
-        if quoted && !next {
-            if let Some(dir) = current.and_then(Path::parent) {
-                roots.push(dir.to_owned());
+        if path.is_absolute() {
+            if next {
+                return None;
             }
-            roots.extend(self.profile.quote_dirs.iter().cloned());
-        }
-        roots.extend(self.profile.include_dirs.iter().cloned());
-        let mut passed = !next;
-        let canonical_current = current.and_then(|p| p.canonicalize().ok());
-        let current_root = current
-            .and_then(|current| roots.iter().position(|root| current.starts_with(root)))
-            .or_else(|| {
-                canonical_current.as_ref().and_then(|current| {
-                    roots.iter().position(|root| {
-                        root.canonicalize()
-                            .ok()
-                            .is_some_and(|root| current.starts_with(root))
-                    })
-                })
-            });
-        for (i, root) in roots.into_iter().enumerate() {
-            if !passed {
-                if Some(i) == current_root {
-                    passed = true;
+            roots.push((SearchSlot::Absolute, path.to_owned()));
+        } else {
+            if quoted && !next {
+                if let Some(dir) = current.and_then(Path::parent) {
+                    roots.push((SearchSlot::Current, dir.join(path)));
                 }
-                continue;
             }
-            let path = root.join(name);
-            if path.is_file() {
-                if next
-                    && path
-                        .canonicalize()
-                        .ok()
-                        .is_some_and(|p| Some(p) == canonical_current)
-                {
-                    continue;
+            // include_next continues after the exact root that supplied the
+            // enclosing file, not after a heuristic prefix match.
+            if quoted || next {
+                roots.extend(
+                    self.profile
+                        .quote_dirs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, root)| (SearchSlot::Quote(i), root.join(path))),
+                );
+            }
+            roots.extend(
+                self.profile
+                    .include_dirs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, root)| (SearchSlot::Include(i), root.join(path))),
+            );
+        }
+        let start = if next {
+            let frame = self.stack.last()?;
+            if !matches!(frame.slot, SearchSlot::Quote(_) | SearchSlot::Include(_)) {
+                return None;
+            }
+            roots.iter().position(|(slot, _)| *slot == frame.slot)? + 1
+        } else {
+            0
+        };
+        for (slot, spelling) in roots.into_iter().skip(start) {
+            match self.namespace.lookup(&spelling) {
+                Lookup::Missing => {}
+                Lookup::Unknown => return None,
+                Lookup::File {
+                    canonical,
+                    contents,
+                } => {
+                    return Some(Some(ResolvedHeader {
+                        spelling,
+                        canonical,
+                        contents,
+                        slot,
+                    }));
                 }
-                return Some(path);
             }
         }
-        None
+        self.profile.include_dirs_complete.then_some(None)
     }
 
     fn define(&mut self, arg: &str, uncertain: bool) {
@@ -319,6 +379,15 @@ impl<'a> Scan<'a> {
         } else {
             Macro::Object(rest.trim().into())
         };
+        if self.state.strict_expansion
+            && self
+                .state
+                .macros
+                .get(name)
+                .is_some_and(|old| !matches!(old, Macro::Undefined) && old != &value)
+        {
+            self.problem(format!("macro redefinition: {name}"));
+        }
         self.state.macros.insert(name.into(), value);
     }
 
@@ -338,12 +407,11 @@ impl<'a> Scan<'a> {
                 self.problem(format!("unresolved include operand: {arg}"));
                 return;
             };
-        let Some(path) = self.resolve(name, quoted, next, current) else {
+        let Some(Some(header)) = self.resolve(name, quoted, next, current) else {
             self.problem(format!("unresolved header: {name}"));
             return;
         };
-        let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
-        if self.once.contains(&canonical) {
+        if self.once.contains(&header.canonical) {
             return;
         }
         if self.stack.len() >= 64 {
@@ -351,24 +419,33 @@ impl<'a> Scan<'a> {
             return;
         }
         // A guarded recursive inclusion is legal; let its guard suppress it.
-        if self.stack.iter().filter(|p| **p == canonical).count() >= 2 {
+        if self
+            .stack
+            .iter()
+            .filter(|h| h.canonical == header.canonical)
+            .count()
+            >= 2
+        {
             self.problem(format!("include cycle: {name}"));
             return;
         }
-        let Ok(source) = std::fs::read_to_string(&path) else {
-            self.problem(format!("unreadable header: {name}"));
-            return;
-        };
-        self.stack.push(canonical.clone());
-        if !self.report.files.contains(&canonical) {
-            self.report.files.push(canonical);
+        if !self.report.files.contains(&header.canonical) {
+            self.report.files.push(header.canonical.clone());
         }
-        let code = self.preprocess(&source, Some(&path));
+        let source = Arc::clone(&header.contents);
+        let spelling = header.spelling.clone();
+        self.stack.push(header);
+        let code = self.preprocess(&source, Some(&spelling));
         self.index_code(&code);
         self.stack.pop();
     }
 
     fn preprocess(&mut self, source: &str, current: Option<&Path>) -> String {
+        self.processed_bytes = self.processed_bytes.saturating_add(source.len());
+        if self.processed_bytes > 16 * 1024 * 1024 {
+            self.problem("preprocessing input budget exceeded");
+            return String::new();
+        }
         let source = syntax::preprocessing_text(source);
         let source = source.as_str();
         let mut out = String::new();
@@ -440,6 +517,13 @@ impl<'a> Scan<'a> {
                 "define" => self.define(&arg, activity.is_none()),
                 "undef" => {
                     let name = identifier_prefix(&arg);
+                    if self.state.strict_expansion
+                        && (name.is_empty()
+                            || arg[name.len()..].trim().len() != 0
+                            || matches!(name, "__STDC__" | "__STDC_VERSION__" | "__STDC_HOSTED__"))
+                    {
+                        self.problem(format!("unmodelled undef: {arg}"));
+                    }
                     self.state.macros.insert(
                         name.into(),
                         if activity.is_none() {
@@ -450,18 +534,28 @@ impl<'a> Scan<'a> {
                     );
                 }
                 "include" | "include_next" if activity == Some(true) => {
-                    self.include(&arg, d.name == "include_next", current)
+                    if self.state.strict_expansion
+                        && self.stack.is_empty()
+                        && !out.trim().is_empty()
+                    {
+                        self.problem("include after active source tokens");
+                    } else {
+                        self.include(&arg, d.name == "include_next", current);
+                    }
                 }
                 "include" | "include_next" => self.problem(format!("conditional include: {arg}")),
                 "error" if activity == Some(true) => self.report.preprocessing_errors.push(arg),
                 "error" => self.problem(format!("conditional preprocessor error: {arg}")),
                 "pragma" if activity == Some(true) && arg == "once" => {
-                    if let Some(path) = current.and_then(|p| p.canonicalize().ok()) {
-                        self.once.insert(path);
+                    if let Some(header) = self.stack.last() {
+                        self.once.insert(header.canonical.clone());
                     }
                 }
                 "pragma" if arg.starts_with("pack") => {
                     self.problem(format!("packing directive: {arg}"))
+                }
+                "pragma" | "line" | "warning" if self.state.strict_expansion => {
+                    self.problem(format!("unmodelled directive {}: {arg}", d.name))
                 }
                 "pragma" | "line" | "warning" | "" => {}
                 _ => self.problem(format!("directive {}: {arg}", d.name)),
@@ -555,6 +649,7 @@ impl<'a> Scan<'a> {
                                 profile: self.profile,
                                 state: &self.state,
                                 language: self.language,
+                                header_lookup: None,
                             }
                             .eval(n, source, false)
                         })
@@ -779,7 +874,7 @@ impl<'a> Scan<'a> {
                         "{}: {}: {}",
                         self.stack
                             .last()
-                            .map_or_else(String::new, |p| p.display().to_string()),
+                            .map_or_else(String::new, |p| p.canonical.display().to_string()),
                         node.kind(),
                         snippet
                     ));
@@ -857,7 +952,10 @@ struct Local {
 
 impl Scan<'_> {
     fn inventory_complete(&self) -> bool {
-        self.report.unresolved.is_empty() && self.report.syntax_errors == 0
+        self.report.unresolved.is_empty()
+            && self.report.syntax_errors == 0
+            && self.namespace.complete()
+            && !self.state.expansion_failed.get()
     }
 
     fn unknown_or_absent(&self) -> Option<bool> {
@@ -1060,6 +1158,7 @@ impl Scan<'_> {
                         profile: self.profile,
                         state: &self.state,
                         language: self.language,
+                        header_lookup: None,
                     }
                     .eval(node, source, false)
                     .map(|_| true)
@@ -1105,6 +1204,7 @@ impl Scan<'_> {
                     profile: self.profile,
                     state: &self.state,
                     language: self.language,
+                    header_lookup: None,
                 }
                 .eval(node.child_by_field_name("index")?, source, false)?
                 .nonnegative()?;
@@ -1132,6 +1232,7 @@ impl Scan<'_> {
                 profile: self.profile,
                 state: &self.state,
                 language: self.language,
+                header_lookup: None,
             }
             .eval(node, source, false)
             .map(|_| true),
@@ -1198,6 +1299,7 @@ impl Scan<'_> {
                         profile: self.profile,
                         state: &self.state,
                         language: self.language,
+                        header_lookup: None,
                     }
                     .eval(decl.child_by_field_name("size")?, source, false);
                     let bound = value.and_then(Value::nonnegative);
@@ -1323,6 +1425,7 @@ impl Scan<'_> {
             profile: self.profile,
             state: &self.state,
             language: self.language,
+            header_lookup: None,
         }
         .eval(value, source, false)
     }
@@ -1352,6 +1455,7 @@ impl Scan<'_> {
                 profile: self.profile,
                 state: &self.state,
                 language: self.language,
+                header_lookup: None,
             }
             .eval(condition, source, false)
         }?;

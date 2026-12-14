@@ -774,3 +774,224 @@ fn synthesized_elf_preserves_data_and_external_link_requirements() {
         assert!(synthesize("extern int a[2]; int a[3];", Language::C, &profile, config).is_none());
     }
 }
+
+#[test]
+fn bound_admission_checks_driver_options_and_namespace_witness() {
+    use compiler_probe_parser::{
+        admission::{BoundProfile, Context, Decline, DriverProfile, Request},
+        artifact::{ObjectConfig, Target},
+        namespace::{Lookup, Namespace, Observation},
+        options::{OptionCatalog, OptionSpec},
+    };
+    use std::{
+        collections::BTreeMap,
+        path::{Path, PathBuf},
+        sync::Arc,
+    };
+    struct Files(BTreeMap<PathBuf, (PathBuf, Arc<str>)>);
+    impl Namespace for Files {
+        fn lookup(&self, path: &Path) -> Lookup {
+            self.0
+                .get(path)
+                .map_or(Lookup::Missing, |(canonical, contents)| Lookup::File {
+                    canonical: canonical.clone(),
+                    contents: contents.clone(),
+                })
+        }
+    }
+    let driver = [17; 32];
+    let generation = [42; 32];
+    let mut profile = Profile::lp64();
+    profile.macros_complete = true;
+    profile.include_dirs_complete = true;
+    profile.include_dirs = vec!["/virtual/first".into(), "/virtual/second".into()];
+    profile.operators.insert("__has_include".into(), true);
+    profile.operators.insert("__has_include_next".into(), true);
+    profile
+        .macros
+        .insert("__STDC_VERSION__".into(), "201710L".into());
+    let mut catalog = OptionCatalog {
+        complete: true,
+        ..Default::default()
+    };
+    for name in ["-O0", "-O2", "-std=c17", "-fno-common", "-fno-plt"] {
+        catalog.options.insert(
+            name.into(),
+            OptionSpec {
+                detailed: true,
+                ..Default::default()
+            },
+        );
+    }
+    for name in ["-D", "-U"] {
+        catalog.options.insert(
+            name.into(),
+            OptionSpec {
+                detailed: true,
+                joined: true,
+                separate: true,
+                ..Default::default()
+            },
+        );
+    }
+    let release = DriverProfile {
+        schema: 1,
+        driver,
+        catalog,
+        contexts: vec![Context {
+            options: vec![
+                "-std=c17".into(),
+                "-O0".into(),
+                "-fno-common".into(),
+                "-fno-plt".into(),
+            ],
+            profile,
+            object: ObjectConfig {
+                target: Target::X86_64,
+                common: false,
+                no_plt: true,
+            },
+        }],
+    };
+    let bytes = serde_json::to_vec(&release).unwrap();
+    let hash = *blake3::hash(&bytes).as_bytes();
+    assert!(matches!(
+        BoundProfile::decode(&bytes, [0; 32], driver, generation),
+        Err(Decline::Identity)
+    ));
+    let bound = BoundProfile::decode(&bytes, hash, driver, generation).unwrap();
+    let mut files = Files(BTreeMap::from([
+        (
+            PathBuf::from("/virtual/first/api.h"),
+            (
+                PathBuf::from("/virtual/first/api.h"),
+                Arc::from("#pragma once\n#include_next <api.h>\n"),
+            ),
+        ),
+        (
+            PathBuf::from("/virtual/second/api.h"),
+            (
+                PathBuf::from("/virtual/second/api.h"),
+                Arc::from("#define FROM_HEADER 4\n"),
+            ),
+        ),
+        (
+            PathBuf::from("/work/local.h"),
+            (
+                PathBuf::from("/work/local.h"),
+                Arc::from("#define LOCAL 3\n"),
+            ),
+        ),
+    ]));
+    let source = "#include \"local.h\"\n#if __has_include(<absent.h>)\n#error unexpected\n#endif\n#include <api.h>\nint main(void){return FEATURE+LOCAL+FROM_HEADER;}";
+    let args: Vec<String> = [
+        "-O2",
+        "-std=c17",
+        "-O0",
+        "-fno-common",
+        "-D",
+        "FEATURE=5",
+        "-UFEATURE",
+        "-DFEATURE=9",
+        "-fno-plt",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let request = Request {
+        driver,
+        generation,
+        language: Language::C,
+        source,
+        source_path: Path::new("/work/probe.c"),
+        options: &args,
+    };
+    let out = bound.admit(request.clone(), &files).unwrap();
+    assert_eq!(out.receipt.inputs.lookups.len(), 5);
+    assert_eq!(
+        out.receipt.inputs.lookups[Path::new("/virtual/first/absent.h")],
+        Observation::Missing
+    );
+    assert!(out.receipt.validates(source, &files));
+    let again = bound.admit(request.clone(), &files).unwrap();
+    assert_eq!(out.receipt.identity(), again.receipt.identity());
+    assert_eq!(out.artifact.bytes, again.artifact.bytes);
+    files.0.insert(
+        "/virtual/first/absent.h".into(),
+        ("/virtual/first/absent.h".into(), Arc::from("")),
+    );
+    assert!(!out.receipt.validates(source, &files));
+    assert!(bound.admit(request.clone(), &files).is_err());
+    files.0.remove(Path::new("/virtual/first/absent.h"));
+    assert!(matches!(
+        bound.admit(
+            Request {
+                generation: [0; 32],
+                ..request.clone()
+            },
+            &files
+        ),
+        Err(Decline::Identity)
+    ));
+    let mut wrong = args.clone();
+    wrong.push("-fsanitize=address".into());
+    assert!(
+        bound
+            .admit(
+                Request {
+                    options: &wrong,
+                    ..request.clone()
+                },
+                &files
+            )
+            .is_err()
+    );
+    assert!(
+        bound
+            .admit(
+                Request {
+                    source: "int main(void){return __LINE__;}",
+                    ..request.clone()
+                },
+                &files
+            )
+            .is_err()
+    );
+    assert!(
+        bound
+            .admit(
+                Request {
+                    source: "int main(void){return FEATURE;}\n#define FEATURE 10\n",
+                    ..request
+                },
+                &files
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn macro_expansion_budget_prevents_exponential_work() {
+    use compiler_probe_parser::artifact::{ObjectConfig, Target, synthesize};
+    let mut profile = Profile::lp64();
+    profile.macros_complete = true;
+    let mut source = String::from("#define M0 1\n");
+    for i in 1..36 {
+        use std::fmt::Write as _;
+        writeln!(&mut source, "#define M{i} M{}+M{}", i - 1, i - 1).unwrap();
+    }
+    source.push_str("int main(void){return M35;}\n");
+    assert!(
+        synthesize(
+            &source,
+            Language::C,
+            &profile,
+            ObjectConfig {
+                target: Target::X86_64,
+                common: false,
+                no_plt: false
+            }
+        )
+        .is_none()
+    );
+}

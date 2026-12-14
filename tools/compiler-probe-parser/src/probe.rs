@@ -102,6 +102,7 @@ fn trivial_function(node: Node<'_>, source: &str, profile: &Profile, language: L
             profile,
             state: &State::new(profile),
             language,
+            header_lookup: None,
         }
         .literal(text(expr, source), false)
         .is_some()

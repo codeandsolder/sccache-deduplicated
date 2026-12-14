@@ -223,6 +223,7 @@ pub(crate) struct Evaluator<'a> {
     pub profile: &'a Profile,
     pub state: &'a State,
     pub language: Language,
+    pub header_lookup: Option<&'a dyn Fn(&str, bool, bool) -> Option<bool>>,
 }
 
 impl Evaluator<'_> {
@@ -524,12 +525,21 @@ impl Evaluator<'_> {
         let (kind, subject, answer) = match function {
             "__has_include" | "__has_include_next" => {
                 let subject = argument.trim_matches(['"', '<', '>']).to_owned();
-                let answer = if function == "__has_include_next" {
-                    None
-                } else if argument.starts_with('"') || argument.starts_with('<') {
-                    self.profile
-                        .header_available(&subject, argument.starts_with('"'))
+                let answer = if argument.starts_with('"') || argument.starts_with('<') {
+                    if let Some(lookup) = self.header_lookup {
+                        lookup(
+                            &subject,
+                            argument.starts_with('"'),
+                            function == "__has_include_next",
+                        )
                         .map(i64::from)
+                    } else if function == "__has_include_next" || self.state.strict_expansion {
+                        None
+                    } else {
+                        self.profile
+                            .header_available(&subject, argument.starts_with('"'))
+                            .map(i64::from)
+                    }
                 } else {
                     None
                 };

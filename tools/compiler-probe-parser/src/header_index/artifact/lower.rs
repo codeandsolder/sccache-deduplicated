@@ -128,12 +128,35 @@ struct Lower<'a> {
 }
 
 pub(super) fn unit(source: &str, profile: &Profile, target: Target) -> Option<Unit> {
+    let (unit, _) = observed_unit(
+        source,
+        profile,
+        target,
+        &crate::namespace::HostNamespace,
+        None,
+    )?;
+    Some(unit)
+}
+
+pub(super) fn observed_unit(
+    source: &str,
+    profile: &Profile,
+    target: Target,
+    namespace: &dyn crate::namespace::Namespace,
+    source_path: Option<std::path::PathBuf>,
+) -> Option<(Unit, crate::namespace::Witness)> {
     let config = profile.header_index.clone().unwrap_or(HeaderConfig {
         complete_predefines: profile.macros_complete,
         ..HeaderConfig::default()
     });
-    let mut scan = Scan::new(profile, &config, Language::C);
-    let active = scan.preprocess(source, None);
+    let mut scan = Scan::with_namespace(
+        profile,
+        &config,
+        Language::C,
+        namespace,
+        source_path.clone(),
+    );
+    let active = scan.preprocess(source, source_path.as_deref());
     if !scan.inventory_complete()
         || !scan.report.preprocessing_errors.is_empty()
         || scan.index.header_emission_unknown
@@ -181,7 +204,10 @@ pub(super) fn unit(source: &str, profile: &Profile, target: Target) -> Option<Un
             lower.unit.data.push(data);
         }
     }
-    Some(lower.unit)
+    if lower.scan.state.expansion_failed.get() {
+        return None;
+    }
+    Some((lower.unit, lower.scan.namespace.witness()))
 }
 
 impl Lower<'_> {
@@ -190,6 +216,7 @@ impl Lower<'_> {
             profile: self.scan.profile,
             state: &self.scan.state,
             language: Language::C,
+            header_lookup: None,
         }
     }
     fn constant(&self, node: Node<'_>, source: &str) -> Option<crate::Value> {
