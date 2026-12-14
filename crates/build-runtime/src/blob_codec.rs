@@ -658,7 +658,7 @@ impl WireFrame {
     }
 
     /// Transfer the header and payload without copying the latter.
-    #[must_use]
+    #[must_use = "the returned chunks contain the encoded frame"]
     pub fn into_chunks(self) -> [bytes::Bytes; 2] {
         [bytes::Bytes::copy_from_slice(&self.header), self.payload]
     }

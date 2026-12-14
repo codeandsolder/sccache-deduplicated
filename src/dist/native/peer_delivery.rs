@@ -1537,7 +1537,7 @@ impl NativeCacheClient {
                         let peer_stats = stats.as_deref_mut().map(|stats| &mut stats.peer);
                         let read = self
                             .retained_reads
-                            .retrieve(blob, deadline, move || async {
+                            .retrieve(blob, deadline, move || async move {
                                 self.try_result_target(plan, deadline, None, peer_stats)
                                     .await?
                                     .map(|(timing, target)| Ok((timing, target.into_file()?)))

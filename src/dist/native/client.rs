@@ -517,8 +517,8 @@ pub(super) enum Outcome<'a> {
     },
 }
 
-/// Reset an exclusively owned private staging descriptor after a failed transfer.
-pub(super) use super::reset_file;
+#[cfg(test)]
+use super::reset_file;
 
 pub(super) type BlobDownload<'a> =
     dyn FnMut(&mut [(BlobRef, super::result_target::ResultTarget)]) -> Result<()> + 'a;
