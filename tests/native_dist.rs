@@ -5521,6 +5521,10 @@ fn native_local_preflight_needs_no_retention_session() -> Result<()> {
 
 #[test]
 #[ignore = "requires Linux FUSE, gzip and the existing isolated native worker fixture"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercise cold and concurrent warm registry builds under the same retained lease and trace collector"
+)]
 fn native_frontend_builds_with_both_cargo_package_locks_exclusively_held() -> Result<()> {
     use sha2::{Digest, Sha256};
     let temp = tempfile::Builder::new()
