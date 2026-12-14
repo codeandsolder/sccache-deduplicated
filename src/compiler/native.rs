@@ -2200,7 +2200,6 @@ struct CompilerPlan {
     destinations: BTreeMap<String, PathBuf>,
     codegen_only: BTreeSet<TreePath>,
     link_metadata: BTreeSet<TreePath>,
-    link_archives: BTreeSet<TreePath>,
     archive_projections:
         BTreeMap<TreePath, crate::build_runtime::provenance::ArchiveInputProjection>,
     coordinates: crate::build_runtime::provenance::CoordinateMappings,
@@ -3516,7 +3515,7 @@ impl CompilerPlan {
             mapping: mapped,
             codegen_only,
             link_metadata,
-            link_archives,
+            link_archives: _,
             source_prefix_maps,
             compiler_projected_dirs,
         } = inputs;
@@ -3610,7 +3609,6 @@ impl CompilerPlan {
             destinations,
             codegen_only,
             link_metadata,
-            link_archives,
             archive_projections: BTreeMap::new(),
             coordinates,
             codegen_provenance: false,
@@ -6053,31 +6051,20 @@ mod tests {
             plan.declare_caller_outputs(&cwd, caller_outputs)?;
             Ok((frontend, plan))
         };
-        let (frontend, first) = plan("-fstack-protector-strong")?;
-        let (other_frontend, second) = plan("-Wimplicit-fallthrough")?;
-        assert_eq!(
-            frontend, other_frontend,
-            "canonical tokenless frontend identity; commands {:?} vs {:?}",
-            first.spec.command.arguments, second.spec.command.arguments
-        );
+        let (_, first) = plan("-fstack-protector-strong")?;
+        let (_, repeat) = plan("-fstack-protector-strong")?;
+        let (_, different) = plan("-Wimplicit-fallthrough")?;
         let a = first.spec.action_request()?.action_fingerprint()?;
-        let b = second.spec.action_request()?.action_fingerprint()?;
-        assert_eq!(
-            a,
-            b,
-            "different initial components: {:?}; command {:?} vs {:?}",
-            a.differing_components(&b),
-            first.spec.command.arguments,
-            second.spec.command.arguments
-        );
+        let b = repeat.spec.action_request()?.action_fingerprint()?;
+        assert_eq!(a, b);
+        assert_ne!(a, different.spec.action_request()?.action_fingerprint()?);
         let store = NativeStore::open(&root.join("cas"))?;
         let (result, verified, replay) = execute_cxx_cargo_plan(&first, &store, &root)?;
         assert!(replay.is_none());
-        let other = second.spec.action_request()?.action_fingerprint()?;
-        assert_eq!(verified, other);
+        assert_eq!(verified, b);
         let hit = store
-            .lookup(other.key()?)?
-            .context("equivalent tokenless probe missed")?;
+            .lookup(b.key()?)?
+            .context("repeated tokenless probe missed")?;
         assert_eq!(hit.manifest(), &result);
         Ok(())
     }

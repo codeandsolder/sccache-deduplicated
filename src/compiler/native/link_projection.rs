@@ -19,6 +19,7 @@ pub(super) struct ArchiveRoles {
 }
 
 impl ArchiveRoles {
+    #[cfg(test)]
     pub(super) const fn new(enabled: bool) -> Self {
         Self {
             enabled,

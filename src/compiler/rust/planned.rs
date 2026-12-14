@@ -67,7 +67,7 @@ impl RustHasher {
             inputs.extend(policy.files);
             policy.directories
         });
-        let observed_dirs = if plan.registry.is_some() {
+        let mut observed_dirs = if plan.registry.is_some() {
             inputs.retain(|p| !p.starts_with(plan.source.as_path()));
             Vec::new()
         } else {
@@ -93,6 +93,28 @@ impl RustHasher {
             .iter()
             .filter_map(|path| cwd.join(path).canonicalize().ok())
             .collect::<BTreeSet<_>>();
+        // A declared native search directory is distinct from a graph-owned
+        // Rust dependency directory. Capture its candidate libraries now,
+        // including names that a source-level #[link] attribute can select.
+        for directory in &native_search {
+            observed_dirs.push(directory.clone());
+            for entry in std::fs::read_dir(directory)? {
+                let entry = entry?;
+                let path = entry.path();
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if path.is_file()
+                    && (name.ends_with(".a")
+                        || name.ends_with(".lib")
+                        || name.ends_with(".so")
+                        || name.contains(".so.")
+                        || name.ends_with(".dylib")
+                        || name.ends_with(".dll"))
+                {
+                    inputs.insert(path);
+                }
+            }
+        }
         let graph_directories = plan
             .artifact_directories
             .iter()
@@ -204,7 +226,7 @@ impl RustHasher {
 }
 
 /// Capture the graph-owned source namespace, including files referenced by
-/// include!, include_bytes!, proc macros and relative paths. Build outputs
+/// `include!`, `include_bytes!`, proc macros and relative paths. Build outputs
 /// are independent graph edges, never an ambient recursive source input.
 fn declared_source_tree(
     plan: &CompilerPlanRequest,
@@ -244,15 +266,14 @@ fn declared_source_tree(
         let path = entry.into_path();
         if path.is_dir() {
             directories.push(path);
-        } else if path.is_file() {
-            if !plan
+        } else if path.is_file()
+            && !plan
                 .outputs
                 .iter()
                 .chain(plan.dep_info.iter())
                 .any(|output| output.as_path() == path)
-            {
-                files.insert(path);
-            }
+        {
+            files.insert(path);
         }
     }
     Ok((files, directories))
@@ -372,6 +393,40 @@ mod tests {
                 .env_vars
                 .contains(&("USER_VALUE".into(), "literal".into()))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn declared_source_tree_contains_auxiliary_inputs_not_build_outputs() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().canonicalize()?;
+        let target = source.join("target");
+        std::fs::create_dir_all(&target)?;
+        std::fs::create_dir_all(source.join("assets/empty"))?;
+        std::fs::write(
+            source.join("lib.rs"),
+            b"const DATA: &[u8] = include_bytes!(\"assets/data\");",
+        )?;
+        std::fs::write(source.join("assets/data"), b"payload")?;
+        std::fs::write(target.join("old.rlib"), b"old output")?;
+        let path = |p: &Path| BuildPath::new(p.as_os_str().as_encoded_bytes().to_vec());
+        let declaration = CompilerPlanRequest {
+            source: path(&source)?,
+            registry: None,
+            artifacts: BTreeSet::new(),
+            artifact_directories: BTreeSet::from([path(&target)?]),
+            generated: None,
+            dep_info: None,
+            outputs: BTreeSet::from([path(&target.join("lib.rlib"))?]),
+            early_outputs: BTreeSet::new(),
+        };
+        let (files, directories) = declared_source_tree(&declaration, &source, &[])?;
+        assert_eq!(
+            files,
+            BTreeSet::from([source.join("lib.rs"), source.join("assets/data")])
+        );
+        assert!(directories.contains(&source.join("assets/empty")));
+        assert!(!directories.contains(&target));
         Ok(())
     }
 

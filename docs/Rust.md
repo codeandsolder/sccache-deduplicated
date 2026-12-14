@@ -5,9 +5,9 @@ and C++. There is no local compiler-result or link fallback. The client
 performs compiler queries and dependency-information discovery; the actual
 artifact-producing compiler invocation runs on a worker.
 
-The native path supports Rust library and metadata outputs and, with unstable compiler
-options enabled (nightly or caller-authorized bootstrap), split linking for executables, tests, procedural macros,
-static libraries and dynamic libraries. The native worker supports an advisory
+The native path supports Rust library and metadata outputs, executables, tests,
+procedural macros, static libraries and dynamic libraries. Production compilation
+and linking use one rustc invocation on both stable and nightly toolchains. The native worker supports an advisory
 rustc incremental session, independent of exact output caching. The native
 planner enables it for mutable development/test/check/Clippy packages and
 honors profile/configuration overrides; immutable package sources and
@@ -40,7 +40,7 @@ distinguish different compiler implementations and dependencies.
 For qualified modern rustc library/metadata invocations without opaque compiler
 code or native linking, caller job limits are validated during dependency
 discovery but worker execution uses its own default scheduling. Both the
-semantic key and runtime receipt therefore describe the same invocation.
+semantic key and declared execution therefore describe the same invocation.
 Codegen partitioning and opaque or linker scheduling options remain inputs.
 
 Ordinary Rust library codegen uses a private, fixed worker output directory.
@@ -252,16 +252,12 @@ When no crate type is passed, rustc's root parser supplies the effective
 crate attributes (including injected attributes), and its target query
 filters unsupported crate types. The linker invocation count is carried
 with the compilation plan rather than reconstructed from argv.
-With caller-authorized unstable options, rustc codegen produces a leased
-and independently reusable generated tree. Its final `-Zlink-only` action
-uses the same live linker continuation as a complete source action on stable
-rustc: the compiler waits at a relay while the origin resolves the actual
-native dependency closure. No separate linker planning action is admitted.
-When an observed continuation changes the immutable root or output contract,
-the worker restarts that action against the newly verified namespace before
-approving its receipt. A split-link restart retains the generated codegen
-lease; it does not rerun code generation. Whole-source execution needs no
-unstable flags or bootstrap override.
+The complete source action uses a live linker continuation when the target
+requires an external linker. The compiler waits at the relay while the origin
+resolves native linker operands; the worker invokes the linker in the same
+execution and captures its named sidecars. It does not restart the compiler to
+qualify the linker closure. Whole-source execution needs no unstable flags or
+bootstrap override.
 
 Internal compiler introspection may use unstable print-only options to
 discover crate types, target properties and output names. Source dependency
@@ -278,24 +274,16 @@ and response-file quoting, not GNU ld path heuristics. Explicit search paths,
 input files, and output operands are classified separately; original linker
 arguments are retained.
 
-Compiler-qualified split-link metadata and archive candidates need not be
-admitted provisionally. Actual linker selection and runtime observations
-establish required caller inputs. Rust archives may use a qualified
-native-link representation only when their current compiler and linker roles
-permit it; opaque and independently used inputs retain exact bytes. The
-receipt records final caller input ownership and archive representation, and
-replay requalifies them against current caller inputs. Both split and whole
-linking deliver the actual verified output contract, including linker
-companions.
+Planned mutable packages declare their source namespace and graph-owned
+artifacts before execution. Immutable registry packages retain their selected
+source tree. Native link candidates and the selected toolchain are inputs to
+the action; generated build output directories are separate graph edges.
 
-A live continuation publishes its approved linker invocation snapshots,
-runtime observations and final admitted input seed as a discovery receipt.
-The final result is keyed by the fully resolved evidence. A warm discovery
-is revalidated against the current origin before the result is reused. An
-ordinary cold split compile has two independently reported actions (codegen
-and link); whole-source linking has one. Completed action reports survive
-namespace replanning, physical replay and later failures. Statistics count
-completed actions, not just compiler invocations.
+A live continuation publishes its approved linker invocation snapshots for
+cache lookup. The final result is keyed by the resolved link inputs. A warm
+link receipt is revalidated against current origin inputs. One cold
+whole-source compilation has one compiler execution, regardless of the
+number of linker operands. Statistics count completed actions.
 
 See [native compilation architecture](Architecture.md) and
 [native cache](NativeCache.md).
