@@ -184,6 +184,13 @@ impl PreparedEnvironment {
     /// Resolve literal symlinks across the complete image without assembling
     /// or validating another manifest. Hardlinks remain component-local.
     pub fn file(&self, path: &std::path::Path) -> Result<Option<crate::build_runtime::BlobRef>> {
+        Ok(self.resolved_file(path)?.map(|(_, blob)| blob))
+    }
+
+    pub(crate) fn resolved_file(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<Option<(std::path::PathBuf, crate::build_runtime::BlobRef)>> {
         use crate::build_runtime::runtime_receipt::{
             ObservedPath,
             namespace::{ManifestObject, NamespaceLookup, ResolutionPolicy, resolve_path},
@@ -218,9 +225,12 @@ impl PreparedEnvironment {
         )?;
         Ok(match resolved {
             NamespaceLookup::Present {
+                path,
                 object: ManifestObject::Entry(TreeEntry::File { blob, .. }),
-                ..
-            } => Some(*blob),
+            } => Some((
+                std::path::PathBuf::from(std::ffi::OsStr::from_bytes(path.as_bytes())),
+                *blob,
+            )),
             _ => None,
         })
     }

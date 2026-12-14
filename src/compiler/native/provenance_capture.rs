@@ -58,6 +58,9 @@ impl Capture {
             .context("missing successful native result for provenance")?;
         let origin = match result.source {
             NativeBuildSource::Hit => Origin::CacheHit,
+            NativeBuildSource::Static => {
+                anyhow::bail!("static results carry their own admission receipts")
+            }
             NativeBuildSource::Worker(_) => Origin::Executed,
         };
         let journal = ProvenanceJournal::open(self.directory, self.limit)?;

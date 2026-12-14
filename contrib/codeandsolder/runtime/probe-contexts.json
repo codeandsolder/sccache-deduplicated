@@ -1,0 +1,4 @@
+[
+  ["-w"],
+  ["-w", "-O0", "-std=gnu17", "-fno-stack-protector", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables"]
+]

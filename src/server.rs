@@ -2556,6 +2556,8 @@ pub struct ServerStats {
     pub cache_hits: PerLanguageCount,
     /// The count of cache misses for handled compile requests (per language).
     pub cache_misses: PerLanguageCount,
+    /// Object compilations completed by the static evaluator, not cache hits.
+    pub static_probes: PerLanguageCount,
     /// The count of cache misses because the cache took too long to respond.
     pub cache_timeouts: u64,
     /// The count of errors reading cache entries.
@@ -2621,6 +2623,7 @@ impl Default for ServerStats {
             cache_errors: PerLanguageCount::new(),
             cache_hits: PerLanguageCount::new(),
             cache_misses: PerLanguageCount::new(),
+            static_probes: PerLanguageCount::new(),
             cache_timeouts: u64::default(),
             cache_read_errors: u64::default(),
             non_cacheable_compilations: u64::default(),
@@ -2730,6 +2733,7 @@ impl ServerStats {
                 report.successful,
             );
             match report.source {
+                NativeBuildSource::Static => self.static_probes.increment(kind, lang),
                 NativeBuildSource::Hit => {
                     self.cache_hits.increment(kind, lang);
                     self.cache_read_hit_duration =
@@ -2784,6 +2788,7 @@ impl ServerStats {
         );
         push_language_stat(&mut rows, &self.cache_hits, "Cache hits", advanced);
         push_language_stat(&mut rows, &self.cache_misses, "Cache misses", advanced);
+        push_language_stat(&mut rows, &self.static_probes, "Static probes", advanced);
         self.set_percentage_stats(&mut rows, advanced);
         push_stat(&mut rows, self.cache_timeouts, "Cache timeouts");
         push_stat(&mut rows, self.cache_read_errors, "Cache read errors");

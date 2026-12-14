@@ -575,6 +575,7 @@ fn handle_compile_finished(
         use crate::protocol::NativeBuildSource;
         let source = match report.source {
             NativeBuildSource::Hit => "hit",
+            NativeBuildSource::Static => "static",
             NativeBuildSource::Worker(_) => "worker",
         };
         let mode = match report.mode {

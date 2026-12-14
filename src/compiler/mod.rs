@@ -24,6 +24,13 @@ mod canonical_native;
 pub mod canonical_paths;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 mod static_probe;
+#[cfg(all(
+    feature = "dist-client",
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod static_probe_artifact;
 #[macro_use]
 mod cicc;
 mod clang;

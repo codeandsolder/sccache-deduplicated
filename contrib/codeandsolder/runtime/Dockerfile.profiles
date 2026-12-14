@@ -1,0 +1,4 @@
+# Add the release-owned static probe profiles to the exact runtime generation.
+ARG BASE=local/sccache-runtime:profile-required
+FROM ${BASE}
+COPY --link . /usr/share/sccache/probe-profiles/

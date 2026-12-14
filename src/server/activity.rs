@@ -397,6 +397,7 @@ impl StageEvidence {
         };
         let outcome = match report.source {
             NativeBuildSource::Hit => "hit",
+            NativeBuildSource::Static => "static",
             NativeBuildSource::Worker(peer) => {
                 span.attributes
                     .push(("sccache.worker_id", peer.to_string()));

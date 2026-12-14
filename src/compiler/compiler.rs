@@ -445,6 +445,16 @@ where
         context: GenerateHashKeyContext<'_, T>,
     ) -> Result<HashResult>;
 
+    /// Optional profile-authorized compiler-free object generation.
+    /// Returning None keeps the ordinary native compiler result contract.
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    async fn try_static_probe(
+        &mut self,
+        _context: &GenerateHashKeyContext<'_, T>,
+    ) -> Result<Option<(ContentId, process::Output)>> {
+        Ok(None)
+    }
+
     /// Only typed C object actions can replace an opaque launcher invocation.
     #[cfg(all(
         feature = "dist-client",
@@ -525,16 +535,32 @@ where
                 let preparation = native.acquire_preparation().await?;
                 let start = Instant::now();
                 activity::phase(Phase::HashInputs);
-                let result = preparation
-                    .scope(self.generate_hash_key(GenerateHashKeyContext {
-                        intent: DiscoveryIntent::Native(invocation.clone()),
-                        creator: &creator,
-                        cwd: cwd.clone(),
-                        env_vars: env_vars.clone(),
-                        pool: &pool,
-                        session: Arc::clone(&session),
-                    }))
-                    .await;
+                let context = GenerateHashKeyContext {
+                    intent: DiscoveryIntent::Native(invocation.clone()),
+                    creator: &creator,
+                    cwd: cwd.clone(),
+                    env_vars: env_vars.clone(),
+                    pool: &pool,
+                    session: Arc::clone(&session),
+                };
+                if mode == crate::build_runtime::ActionMode::Reuse
+                    && invocation.planned().is_none()
+                    && let Some((key, output)) =
+                        preparation.scope(self.try_static_probe(&context)).await?
+                {
+                    reports.push(activity::native_stage(
+                        crate::protocol::NativeCompileReport {
+                            key: crate::build_runtime::ActionKey(key.0),
+                            mode,
+                            source: crate::protocol::NativeBuildSource::Static,
+                            stage: crate::protocol::NativeStage::Compile,
+                            successful: true,
+                            duration: start.elapsed(),
+                        },
+                    ));
+                    return Ok((CompileResult::Native(start.elapsed()), output));
+                }
+                let result = preparation.scope(self.generate_hash_key(context)).await;
                 debug!(
                     "[{out_pretty}]: generate_hash_key took {}",
                     fmt_duration_as_secs(&start.elapsed())

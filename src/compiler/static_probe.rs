@@ -242,7 +242,7 @@ fn ordinary_options(args: &ParsedArguments) -> bool {
         })
 }
 
-fn ordinary_environment(env: &[(OsString, OsString)]) -> bool {
+pub(super) fn ordinary_environment(env: &[(OsString, OsString)]) -> bool {
     env.iter().all(|(name, value)| {
         if value.is_empty() {
             return true;
