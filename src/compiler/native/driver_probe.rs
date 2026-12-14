@@ -433,8 +433,7 @@ pub fn driver_fact_environment(
 }
 
 struct RustPlannerRelease {
-    root: PathBuf,
-    tree: crate::build_runtime::TreeId,
+    installation: crate::server::shared::installations::VerifiedRoot,
     compiler: ContentId,
 }
 
@@ -565,8 +564,7 @@ impl NativeCompilerClient {
             executable,
             kind: None,
             rust_release: Some(RustPlannerRelease {
-                root: compiler.root,
-                tree: root.proof.index.tree,
+                installation: root,
                 compiler: implementation,
             }),
             cwd,
@@ -1042,12 +1040,7 @@ impl DriverProbe {
             .rust_release
             .as_ref()
             .map(|release| {
-                let memo = self.client.compiler_probes();
-                let tree = crate::server::shared::installations::prepared_installation(
-                    &release.root,
-                    |descriptor| memo.installation(descriptor),
-                )?;
-                ensure!(tree.id() == release.tree, "selected Rust release changed");
+                let tree = release.installation.prepare_tree()?;
                 let mut skeleton = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
                 skeleton.add_directory(TreePath::new(b"rust".to_vec())?)?;
                 inputs.push(skeleton.prepare()?);
