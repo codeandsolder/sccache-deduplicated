@@ -90,3 +90,63 @@ pub fn add_gitlink(root: &Path, name: &str, path: &str, url: &str, commit: &str)
     fs::create_dir_all(root.join(path))?;
     Ok(())
 }
+
+/// Build a deterministic fixture receipt from the actual source tree. No
+/// archive or daemon lease is fabricated by production source acquisition.
+pub fn registry_projection(
+    root: &Path,
+    request: &crate::RegistryRequest,
+) -> Result<sccache_build::RegistryProjection> {
+    use sccache_build::{
+        BlobRef, ContentId, PackageReceipt, PackageSource, RegistryProjection, RetainedPackage,
+        TreeEntry, TreeManifest, TreeMetadata, TreePath, wire::Ticket,
+    };
+    use std::collections::BTreeMap;
+    let root = root.canonicalize()?;
+    let parent = root
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("fixture root has no parent"))?;
+    let mut entries = BTreeMap::new();
+    let mut pending = vec![root.clone()];
+    while let Some(path) = pending.pop() {
+        let relative = TreePath::new(
+            path.strip_prefix(parent)?
+                .as_os_str()
+                .as_encoded_bytes()
+                .to_vec(),
+        )?;
+        let entry = if path.is_dir() {
+            for entry in fs::read_dir(&path)? {
+                pending.push(entry?.path());
+            }
+            TreeEntry::Directory(TreeMetadata::COMPILER_DIRECTORY)
+        } else {
+            let bytes = fs::read(&path)?;
+            TreeEntry::File {
+                blob: BlobRef {
+                    id: ContentId::of(&bytes),
+                    size: bytes.len() as u64,
+                },
+                metadata: TreeMetadata::compiler_file(0o644),
+            }
+        };
+        entries.insert(relative, entry);
+    }
+    let manifest = TreeManifest {
+        root: TreeMetadata::COMPILER_DIRECTORY,
+        entries,
+    };
+    let identity = request.archive().identity();
+    let receipt = PackageReceipt {
+        source: PackageSource { identity, size: 1 },
+        tree: manifest.id()?,
+    };
+    let session = Ticket(ContentId::of(parent.as_os_str().as_encoded_bytes()).0);
+    RegistryProjection::new(
+        root,
+        session,
+        RetainedPackage { receipt, manifest },
+        identity,
+        request.archive().stem(),
+    )
+}

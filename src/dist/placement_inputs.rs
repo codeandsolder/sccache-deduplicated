@@ -1,11 +1,7 @@
 //! Scheduler-owned references to immutable verified input-tree closures.
-//! Only worker transport needs an independently materialized full union.
+//! Placement consumes these layers directly and materializes only misses.
 
-use std::{
-    cmp::Reverse,
-    collections::{BinaryHeap, HashSet, btree_map},
-    sync::Arc,
-};
+use std::{collections::HashSet, sync::Arc};
 
 use crate::build_runtime::ContentId;
 
@@ -19,10 +15,24 @@ pub struct NativeInputClosure {
 }
 
 impl NativeInputClosure {
-    pub(super) fn from_trees(trees: impl Into<Arc<[Arc<NativeInputBlobs>]>>) -> Self {
+    /// Retain the verified immutable tree maps, without materializing a union.
+    #[must_use = "the closure shares the supplied immutable tree maps"]
+    pub fn from_trees(trees: impl Into<Arc<[Arc<NativeInputBlobs>]>>) -> Self {
         Self {
             trees: trees.into(),
         }
+    }
+
+    /// Borrow the immutable tree maps retained by this action.
+    #[must_use = "tree maps are shared across scheduler snapshots"]
+    pub fn trees(&self) -> &[Arc<NativeInputBlobs>] {
+        &self.trees
+    }
+
+    /// Share the tree reference array with the admitted placement.
+    #[must_use = "the shared array retains all immutable input maps"]
+    pub const fn shared_trees(&self) -> &Arc<[Arc<NativeInputBlobs>]> {
+        &self.trees
     }
 
     /// Find a declared blob in the shared closure without allocating a union.
@@ -33,14 +43,7 @@ impl NativeInputClosure {
 
     /// Merge sorted immutable trees, visiting each digest exactly once.
     pub fn iter(&self) -> impl Iterator<Item = (&ContentId, &u64)> {
-        let mut iter = ClosureIter {
-            sources: self.trees.iter().map(|tree| tree.iter()).collect(),
-            heads: BinaryHeap::with_capacity(self.trees.len()),
-        };
-        for source in 0..iter.sources.len() {
-            iter.advance(source);
-        }
-        iter
+        crate::build_runtime::merge_blob_maps(self.trees.iter().map(AsRef::as_ref))
     }
 
     /// Traverse each shared tree map once across a set of assignments.
@@ -60,33 +63,6 @@ impl NativeInputClosure {
 impl From<NativeInputBlobs> for NativeInputClosure {
     fn from(blobs: NativeInputBlobs) -> Self {
         Self::from_trees(vec![Arc::new(blobs)])
-    }
-}
-
-struct ClosureIter<'a> {
-    sources: Vec<btree_map::Iter<'a, ContentId, u64>>,
-    heads: BinaryHeap<Reverse<(&'a ContentId, usize, &'a u64)>>,
-}
-
-impl ClosureIter<'_> {
-    fn advance(&mut self, source: usize) {
-        if let Some((id, size)) = self.sources[source].next() {
-            self.heads.push(Reverse((id, source, size)));
-        }
-    }
-}
-
-impl<'a> Iterator for ClosureIter<'a> {
-    type Item = (&'a ContentId, &'a u64);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let Reverse((id, source, size)) = self.heads.pop()?;
-        self.advance(source);
-        while self.heads.peek().is_some_and(|head| head.0.0 == id) {
-            let Reverse((_, source, _)) = self.heads.pop()?;
-            self.advance(source);
-        }
-        Some((id, size))
     }
 }
 

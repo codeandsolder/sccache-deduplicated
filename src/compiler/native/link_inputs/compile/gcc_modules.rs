@@ -98,7 +98,8 @@ pub(super) fn source_probe(
         return Ok(None);
     }
     Ok(Some(super::SourceProbe::for_modules(metadata_arguments(
-        query, true,
+        query,
+        MetadataPhase::Preprocess,
     )?)))
 }
 
@@ -162,6 +163,17 @@ impl<'a> ModuleAction<'a> {
         }))
     }
 
+    /// Syntax-only cannot manufacture an earlier frontend's CMI for a
+    /// subsequent frontend. Plan destinations without reading an old CMI,
+    /// then let the actual observed worker execution establish the closure.
+    pub(super) const fn metadata_phase(&self) -> MetadataPhase {
+        if self.writes_cmi && self.mappers.len() > 1 {
+            MetadataPhase::Plan
+        } else {
+            MetadataPhase::Reader
+        }
+    }
+
     pub(super) fn record(
         &self,
         dependencies: &[u8],
@@ -180,19 +192,19 @@ impl<'a> ModuleAction<'a> {
             for path in cmi_outputs(dependencies)? {
                 coordinates.insert(path.clone());
                 let path = cwd.join(path);
-                // An action may not substitute a previously built CMI for
-                // a module that this very action is supposed to produce.
-                ensure!(
-                    !opened_files.contains(&path)
-                        && path.canonicalize().ok().is_none_or(|resolved| {
-                            !opened_files.iter().any(|input| {
-                                input.canonicalize().is_ok_and(|input| input == resolved)
-                            })
-                        }),
-                    "GCC module action reads its own CMI output"
-                );
+                let prior_read = opened_files.contains(&path)
+                    || path.canonicalize().is_ok_and(|resolved| {
+                        opened_files
+                            .iter()
+                            .any(|input| input.canonicalize().is_ok_and(|input| input == resolved))
+                    });
                 graph.auxiliary.create_parent_files.insert(path.clone());
-                graph.generated.insert(path.clone());
+                if prior_read {
+                    graph.inputs.insert(path.clone());
+                    graph.source_probe = None;
+                } else {
+                    graph.generated.insert(path.clone());
+                }
                 graph.outputs.insert(path);
             }
         }
@@ -252,22 +264,39 @@ fn dependency_coordinates(bytes: &[u8]) -> Result<BTreeSet<PathBuf>> {
     Ok(coordinates)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MetadataPhase {
+    Reader,
+    Plan,
+    Preprocess,
+}
+
 /// Keep typed driver operands intact (a filename or macro value may
 /// itself resemble a phase switch). Only remove dependency-writer
 /// options and terminal phases from the metadata invocation.
-pub(super) fn metadata_arguments(query: &[OsString], preprocess: bool) -> Result<Vec<OsString>> {
+pub(super) fn metadata_arguments(
+    query: &[OsString],
+    phase: MetadataPhase,
+) -> Result<Vec<OsString>> {
     use crate::compiler::{
         args::{ArgsIter, Argument},
         clang, gcc,
     };
-    let mut result = if preprocess {
-        vec!["-E".into(), "-fpch-preprocess".into()]
-    } else {
-        AST_DEP_PREFIX
-            .into_iter()
-            .map(OsString::from)
-            .chain(std::iter::once("-Mmodules".into()))
-            .collect()
+    let mut result = match phase {
+        MetadataPhase::Preprocess => vec!["-E".into(), "-fpch-preprocess".into()],
+        MetadataPhase::Reader | MetadataPhase::Plan => {
+            let prefix: &[&str] = if phase == MetadataPhase::Reader {
+                &AST_DEP_PREFIX
+            } else {
+                &DEP_PREFIX
+            };
+            prefix
+                .iter()
+                .copied()
+                .map(OsString::from)
+                .chain(std::iter::once("-Mmodules".into()))
+                .collect()
+        }
     };
     for arg in ArgsIter::new(
         query[DEP_PREFIX.len()..].iter().cloned(),
@@ -280,7 +309,7 @@ pub(super) fn metadata_arguments(query: &[OsString], preprocess: bool) -> Result
             let bytes = arg.flag_or_raw().as_encoded_bytes();
             if matches!(bytes, b"-c" | b"-S" | b"-E" | b"-fsyntax-only")
                 || gcc::module_dependency_writer_option(bytes)
-                || (preprocess && bytes == b"-fmodule-only")
+                || (phase != MetadataPhase::Reader && bytes == b"-fmodule-only")
             {
                 continue;
             }

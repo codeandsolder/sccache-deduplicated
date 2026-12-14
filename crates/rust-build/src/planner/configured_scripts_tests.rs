@@ -174,7 +174,7 @@ fn assert_override_execution(
                         .clone(),
                 );
             }
-            PlanAction::Compile { command } => {
+            PlanAction::Compile { command, .. } => {
                 let Action::Compile { unit, script, .. } = planner.nodes[index].action else {
                     bail!("invalid fixture");
                 };

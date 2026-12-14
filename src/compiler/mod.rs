@@ -69,6 +69,13 @@ mod native;
 pub mod preparation;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 mod source_preprocessing;
+#[cfg(all(
+    feature = "dist-client",
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub use native::DriverProbe;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 pub use native::NativeCompilerClient;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]

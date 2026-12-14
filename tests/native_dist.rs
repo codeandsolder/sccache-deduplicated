@@ -3718,7 +3718,9 @@ fn parsed_action_reports(output: &std::process::Output) -> Result<Vec<ActionRepo
     Ok(reports)
 }
 
-fn action_reports(output: &std::process::Output) -> Result<Vec<(String, String)>> {
+type ActionReports = Vec<(String, String)>;
+
+fn action_reports(output: &std::process::Output) -> Result<ActionReports> {
     Ok(parsed_action_reports(output)?
         .into_iter()
         .map(|report| (report.key, report.source))
@@ -3778,6 +3780,8 @@ fn run_environment_audit(
             .current_dir(directory)
             .env("SCCACHE_CONF", config)
             .env("HOSTNAME", unused)
+            .env("UNRELATED_BUILD_VALUE", unused)
+            .env("GITHUB_RUN_ID", unused)
             .env("RUSTC_BOOTSTRAP", unused)
             .env("SCCACHE_LOG", "sccache::native_action=info");
         if let Some(value) = observed {
@@ -3808,7 +3812,40 @@ fn run_environment_audit(
     let ((same, source), bytes) = compile("second", None)?;
     assert_eq!((same, source), (absent, "hit".into()));
     assert_eq!(missing, bytes);
+    fs::write(directory.join("audit.rs"), b"pub const VALUE: u32 = 19;\n")?;
+    let ((key, _), first) = compile("first", Some("1700000000"))?;
+    let ((same, origin), second) = compile("second", Some("1800000000"))?;
+    assert_eq!((same, origin), (key, "hit".into()));
+    assert_eq!(first, second);
     Ok(())
+}
+
+fn compile_rust_argument_audit(
+    service: &LocalService,
+    directory: &Path,
+    rustc: &Path,
+    config: &Path,
+    (name, kind): (&str, &str),
+    flags: &[&str],
+) -> Result<std::process::Output> {
+    Ok(service
+        .command(executable::sccache())
+        .arg(rustc)
+        .args([
+            "--crate-name",
+            name,
+            "--crate-type",
+            kind,
+            "--edition=2024",
+            "--out-dir",
+            "build",
+        ])
+        .arg(format!("{name}.rs"))
+        .args(flags)
+        .current_dir(directory)
+        .env("SCCACHE_CONF", config)
+        .env("SCCACHE_LOG", "sccache::native_action=info")
+        .output()?)
 }
 
 fn run_rust_argument_audit(
@@ -3822,24 +3859,14 @@ fn run_rust_argument_audit(
         b"#[cfg(feature=\"a\")] pub fn answer(x: u32) -> u32 { x + 1 }\n",
     )?;
     let compile = |flags: &[&str]| -> Result<((String, String), Vec<u8>)> {
-        let output = service
-            .command(executable::sccache())
-            .arg(rustc)
-            .args([
-                "--crate-name",
-                "arg_audit",
-                "--crate-type",
-                "rlib",
-                "--edition=2024",
-                "--out-dir",
-                "build",
-                "arg_audit.rs",
-            ])
-            .args(flags)
-            .current_dir(directory)
-            .env("SCCACHE_CONF", config)
-            .env("SCCACHE_LOG", "sccache::native_action=info")
-            .output()?;
+        let output = compile_rust_argument_audit(
+            service,
+            directory,
+            rustc,
+            config,
+            ("arg_audit", "rlib"),
+            flags,
+        )?;
         Ok((
             action_report(&output)?,
             fs::read(directory.join("build/libarg_audit.rlib"))?,
@@ -3896,6 +3923,73 @@ fn run_rust_argument_audit(
     Ok(())
 }
 
+fn run_rust_link_argument_audit(
+    service: &LocalService,
+    directory: &Path,
+    rustc: &Path,
+    config: &Path,
+) -> Result<()> {
+    fs::write(
+        directory.join("link_arg_audit.rs"),
+        b"fn main() { if cfg!(feature = \"a\") { println!(\"a\"); } }\n",
+    )?;
+    let compile = |flags: &[&str]| -> Result<(ActionReports, Vec<u8>)> {
+        let output = compile_rust_argument_audit(
+            service,
+            directory,
+            rustc,
+            config,
+            ("link_arg_audit", "bin"),
+            flags,
+        )?;
+        ensure!(
+            output.status.success(),
+            "linked compiler failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok((
+            action_reports(&output)?,
+            fs::read(directory.join("build/link_arg_audit"))?,
+        ))
+    };
+    let ((first, bytes), (second, reused)) = (
+        compile(&[
+            "-Copt-level=2",
+            "--cfg=feature=\"a\"",
+            "--cfg=other",
+            "--check-cfg=cfg(feature,values(\"a\",\"b\"))",
+        ])?,
+        compile(&[
+            "--cfg=other",
+            "--check-cfg=cfg(feature,values(\"b\"))",
+            "-Copt-level=1",
+            "--cfg=feature=\"a\"",
+            "--check-cfg=cfg(feature,values(\"a\"))",
+            "-Copt-level=2",
+        ])?,
+    );
+    assert_eq!(first.len(), 2, "expected split codegen and link: {first:?}");
+    assert!(first.iter().all(|(_, source)| source == "worker"));
+    assert_eq!(
+        second,
+        first
+            .into_iter()
+            .map(|(key, _)| (key, "hit".into()))
+            .collect::<Vec<_>>(),
+        "both stages must reuse the canonical result"
+    );
+    assert_eq!(bytes, reused);
+    let (changed, changed_bytes) = compile(&[
+        "-Copt-level=2",
+        "--cfg=feature=\"b\"",
+        "--cfg=other",
+        "--check-cfg=cfg(feature,values(\"a\",\"b\"))",
+    ])?;
+    assert!(changed.iter().any(|(_, source)| source == "worker"));
+    assert_ne!(bytes, changed_bytes);
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires Linux Bubblewrap and Rust toolchain"]
 fn native_rust_argument_contract() -> Result<()> {
@@ -3909,7 +4003,9 @@ fn native_rust_argument_contract() -> Result<()> {
     fs::create_dir_all(directory.join("build"))?;
     let config = root.join("direct.toml");
     fs::write(&config, "client_side_mode = false\n")?;
-    run_rust_argument_audit(&service, &directory, &compiler()?, &config)?;
+    let rustc = compiler()?;
+    run_rust_argument_audit(&service, &directory, &rustc, &config)?;
+    run_rust_link_argument_audit(&service, &directory, &rustc, &config)?;
     service.stop()?;
     fleet.finish()?;
     Ok(())
@@ -4116,7 +4212,9 @@ fn run_c_driver_environment_audit(
             .env("SCCACHE_LOG", "sccache::native_action=info")
             .env("MACOSX_DEPLOYMENT_TARGET", deployment)
             .env("SDKROOT", sdk)
-            .env("CCC_OVERRIDE_OPTIONS", override_options);
+            .env("CCC_OVERRIDE_OPTIONS", override_options)
+            .env("UNRELATED_BUILD_VALUE", deployment)
+            .env("GITHUB_RUN_ID", deployment);
         if let Some(target) = target {
             command.arg(target);
         }
@@ -4145,6 +4243,147 @@ fn run_c_driver_environment_audit(
     assert_eq!(source, "worker");
     assert_ne!(old, new);
     assert_ne!(first, second);
+    fs::write(
+        directory.join("compound.c"),
+        b"int main(void) { return 0; }\n",
+    )?;
+    let compound = |value: &str| -> Result<((String, String), Vec<u8>)> {
+        let output = service
+            .command(executable::sccache())
+            .args(["/usr/bin/gcc", "compound.c", "-o", "compound"])
+            .current_dir(&directory)
+            .env("SCCACHE_CONF", config)
+            .env("SCCACHE_LOG", "sccache::native_action=info")
+            .env("UNRELATED_BUILD_VALUE", value)
+            .env("GITHUB_RUN_ID", value)
+            .output()?;
+        Ok((
+            action_report(&output)?,
+            fs::read(directory.join("compound"))?,
+        ))
+    };
+    let ((key, _), first) = compound("first")?;
+    let ((same, origin), second) = compound("second")?;
+    assert_eq!((same, origin), (key, "hit".into()));
+    assert_eq!(first, second);
+    Ok(())
+}
+
+/// Exercise actual driver results through the existing fleet: unrelated build
+/// environments, relocated output destinations, and a mutable source dependency.
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC and ldd"]
+fn native_driver_probe_replay() -> Result<()> {
+    let temporary = tempfile::Builder::new()
+        .prefix("native-driver-probe-")
+        .tempdir_in("/tmp")?;
+    let root = temporary.path().canonicalize()?;
+    let fleet = Fleet::start_warm(&root, 120)?;
+    let mut service = LocalService::start(&root, &fleet)?;
+    let config = root.join("direct.toml");
+    fs::write(&config, "client_side_mode = false\n")?;
+    let directory = root.join("driver-probe-replay");
+    let other = root.join("other-driver-probe");
+    fs::create_dir(&directory)?;
+    fs::create_dir(&other)?;
+    let query = |cwd: &Path, job: &str, arguments: &[&str]| -> Result<std::process::Output> {
+        Ok(service
+            .command(executable::sccache())
+            .arg("/usr/bin/gcc")
+            .args(arguments)
+            .current_dir(cwd)
+            .env("SCCACHE_CONF", &config)
+            .env("SCCACHE_LOG", "sccache::native_action=info")
+            .env("GITHUB_RUN_ID", job)
+            .env(
+                "SOURCE_DATE_EPOCH",
+                if matches!(job, "second" | "second.o") {
+                    "1700000000"
+                } else {
+                    "0"
+                },
+            )
+            .output()?)
+    };
+    let first = query(&directory, "first", &["-dumpmachine"])?;
+    let second = query(&other, "second", &["-dumpmachine"])?;
+    let (key, _) = action_report(&first).context("initial driver probe")?;
+    assert_eq!(action_report(&second)?, (key, "hit".into()));
+    assert_eq!(first.stdout, second.stdout);
+    assert_ne!(first.stdout, b"");
+
+    let compile = |cwd: &Path, output: &str| {
+        query(
+            cwd,
+            output,
+            &["-Werror", "-c", "-x", "c", "/dev/null", "-o", output],
+        )
+    };
+    let first = compile(&directory, "first.o")?;
+    let second = compile(&other, "second.o")?;
+    let (key, _) = action_report(&first).context("initial empty-source capability probe")?;
+    assert_eq!(action_report(&second)?, (key, "hit".into()));
+    assert_eq!(
+        fs::read(directory.join("first.o"))?,
+        fs::read(other.join("second.o"))?
+    );
+
+    fs::write(
+        directory.join("feature.c"),
+        b"#include \"feature.h\"\n_Static_assert(VALUE == 1, \"unavailable\");\nconst char *stamp = __DATE__;\n",
+    )?;
+    fs::write(directory.join("feature.h"), b"#define VALUE 1\n")?;
+    let preprocess = |job| query(&directory, job, &["-E", "-P", "feature.c"]);
+    let first = preprocess("first")?;
+    let second = preprocess("second")?;
+    assert_eq!(
+        action_report(&second)?,
+        (action_report(&first)?.0, "hit".into())
+    );
+    assert_eq!(first.stdout, second.stdout);
+    let check = || {
+        query(
+            &directory,
+            "syntax",
+            &["-std=gnu11", "-fwrapv", "-fsyntax-only", "feature.c"],
+        )
+    };
+    let first = check()?;
+    let (key, _) = action_report(&first).context("initial source syntax probe")?;
+    assert_eq!(action_report(&check()?)?, (key, "hit".into()));
+    fs::write(directory.join("feature.h"), b"#define VALUE 2\n")?;
+    let first = check()?;
+    let second = check()?;
+    assert_failed_driver_probe_replay(&first, &second)?;
+    service.stop()?;
+    fleet.finish()?;
+    Ok(())
+}
+
+fn assert_failed_driver_probe_replay(
+    first: &std::process::Output,
+    second: &std::process::Output,
+) -> Result<()> {
+    assert!(!first.status.success());
+    assert_eq!(first.status.code(), second.status.code());
+    let first_reports = parsed_action_reports(first)?;
+    let second_reports = parsed_action_reports(second)?;
+    let terminal = first_reports
+        .last()
+        .context("missing failed probe result")?;
+    assert!(!terminal.successful);
+    assert!(
+        second_reports
+            .iter()
+            .all(|report| report.source == "hit" && !report.successful)
+    );
+    assert_eq!(
+        second_reports
+            .last()
+            .context("missing replayed failure")?
+            .key,
+        terminal.key
+    );
     Ok(())
 }
 
@@ -5239,7 +5478,9 @@ fn registry_source_fixture(root: &Path) -> Result<Vec<u8>> {
     let mut archive = tar::Builder::new(File::create_new(&path)?);
     for (name, bytes) in [
         ("Cargo.toml", b"[package]\nname = \"leased-source\"\nversion = \"1.0.0\"\nedition = \"2024\"\n[package.metadata.sccache-runtime]\npackages = [\"pkg-config\"]\n".as_slice()),
-        ("src/lib.rs", b"pub fn answer() -> u32 { 42 }\n".as_slice()),
+        ("src/lib.rs", b"mod nested; pub fn answer() -> u32 { nested::answer() }\n".as_slice()),
+        ("src/nested.rs", b"pub fn answer() -> u32 { include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/answer.txt\")) }\n".as_slice()),
+        ("answer.txt", b"42\n".as_slice()),
     ] {
         let mut header = tar::Header::new_gnu();
         header.set_mode(0o644);
@@ -5520,6 +5761,10 @@ fn native_local_preflight_needs_no_retention_session() -> Result<()> {
 
 #[test]
 #[ignore = "requires Linux FUSE, gzip and the existing isolated native worker fixture"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercise cold and concurrent warm registry builds under the same retained lease and trace collector"
+)]
 fn native_frontend_builds_with_both_cargo_package_locks_exclusively_held() -> Result<()> {
     use sha2::{Digest, Sha256};
     let temp = tempfile::Builder::new()
@@ -5550,8 +5795,14 @@ fn native_frontend_builds_with_both_cargo_package_locks_exclusively_held() -> Re
         120,
         Some(seed::fixture_storage()?),
     )?;
-    let mut service =
-        cargo_fixture_service(&root, &fleet, None, ConnectionLimits::default(), None)?;
+    let collector = TraceCollector::start()?;
+    let mut service = cargo_fixture_service(
+        &root,
+        &fleet,
+        None,
+        ConnectionLimits::default(),
+        Some(trace_config(&root, &collector.endpoint, "planned-client")),
+    )?;
     let workspace = root.join("workspace");
     let (git_upstreams, git_url, commit) = frontend_git_source(&root)?;
     write_registry_frontend_workspace(&workspace, &checksum, &git_url, &commit)?;
@@ -5619,6 +5870,55 @@ fn native_frontend_builds_with_both_cargo_package_locks_exclusively_held() -> Re
     assert!(warm.cache_hits.all() > cold.cache_hits.all());
     cargo_home.verify()?;
     service.stop()?;
+    // The node flushes complete request traces on shutdown. The immutable
+    // package must have one cold execution and two warm cache-hit requests,
+    // none of which spawned the origin dependency compiler.
+    let registry_roots = |spans: &[opentelemetry_proto::tonic::trace::v1::Span]| {
+        spans
+            .iter()
+            .filter(|span| {
+                span.name == "compile"
+                    && span.parent_span_id.is_empty()
+                    && trace_attribute(span, "sccache.output").as_deref() == Some("leased_source")
+            })
+            .map(|span| span.trace_id.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let mut spans = collector.collect(|spans| registry_roots(spans).len() == 3)?;
+    spans.extend(collector.receiver.try_iter().flatten());
+    let roots = registry_roots(&spans);
+    assert_eq!(roots.len(), 3);
+    let mut outcomes = BTreeMap::<String, std::collections::BTreeSet<Vec<u8>>>::new();
+    for span in &spans {
+        if roots.contains(&span.trace_id) {
+            assert_ne!(
+                span.name, "rust_discovery_compiler",
+                "registry action spawned local discovery"
+            );
+            assert_ne!(
+                span.name, "rust_dependency_discovery",
+                "registry action entered generic discovery"
+            );
+            if span.name == "compile" && span.parent_span_id.is_empty() {
+                assert!(trace_attribute(span, "sccache.omitted_intervals").is_none());
+                outcomes
+                    .entry(
+                        trace_attribute(span, "sccache.outcome")
+                            .context("missing registry outcome")?,
+                    )
+                    .or_default()
+                    .insert(span.trace_id.clone());
+            }
+        }
+    }
+    assert_eq!(
+        outcomes.get("worker").map(std::collections::BTreeSet::len),
+        Some(1)
+    );
+    assert_eq!(
+        outcomes.get("hit").map(std::collections::BTreeSet::len),
+        Some(2)
+    );
     fleet.finish()?;
     Ok(())
 }
@@ -5970,6 +6270,46 @@ fn run_parallel_warm_cargo(service: &LocalService, workspace: &Path, root: &Path
     })
 }
 
+fn run_cold_mixed_cargo(
+    service: &LocalService,
+    workspace: &Path,
+    root: &Path,
+    cold_target: &Path,
+    provenance: &Path,
+) -> Result<cargo_traffic::Traffic> {
+    run_mixed_cargo(
+        service,
+        workspace,
+        root,
+        cold_target,
+        "--cargo-final",
+        None,
+        &["build"],
+    )?;
+    let cold_build_traffic = cargo_traffic::Traffic::read(root)?;
+    cold_build_traffic.report("cold build", &cargo_traffic::Traffic::default());
+    cargo_traffic::verify_retained_dependency(
+        provenance.to_path_buf(),
+        &cold_target.join("debug/leased-mixed-app"),
+        &cold_build_traffic,
+    )?;
+    run_mixed_cargo(
+        service,
+        workspace,
+        root,
+        cold_target,
+        "--cargo-final",
+        None,
+        // The parallel warm session exercises Nextest against this graph;
+        // the full-export session exercises it again. A third execution
+        // here cannot establish a distinct reuse or lease contract.
+        &["test"],
+    )?;
+    let cold_traffic = cargo_traffic::Traffic::read(root)?;
+    cold_traffic.report("cold test", &cold_build_traffic);
+    Ok(cold_traffic)
+}
+
 #[test]
 #[ignore = "requires Linux FUSE, stock Cargo, GCC, ar and an isolated distributed test fleet"]
 fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
@@ -5990,38 +6330,10 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
     write_mixed_cargo_graph(&workspace)?;
     fs::write(root.join("direct.toml"), "client_side_mode = false\n")?;
     let cold_target = root.join("cold");
-    run_mixed_cargo(
-        &service,
-        &workspace,
-        &root,
-        &cold_target,
-        "--cargo-final",
-        None,
-        &["build"],
-    )?;
-    let cold_build_traffic = cargo_traffic::Traffic::read(&root)?;
-    cold_build_traffic.report("cold build", &cargo_traffic::Traffic::default());
-    cargo_traffic::verify_retained_dependency(
-        provenance.clone(),
-        &cold_target.join("debug/leased-mixed-app"),
-        &cold_build_traffic,
-    )?;
-    run_mixed_cargo(
-        &service,
-        &workspace,
-        &root,
-        &cold_target,
-        "--cargo-final",
-        None,
-        // The parallel warm session exercises Nextest against this graph;
-        // the full-export session exercises it again. A third execution
-        // here cannot establish a distinct reuse or lease contract.
-        &["test"],
-    )?;
+    let cold_traffic =
+        run_cold_mixed_cargo(&service, &workspace, &root, &cold_target, &provenance)?;
     let cold = service.stats()?;
     let cold_evidence = cargo_traffic::ExecutionEvidence::read(&provenance)?;
-    let cold_traffic = cargo_traffic::Traffic::read(&root)?;
-    cold_traffic.report("cold test", &cold_build_traffic);
     assert_eq!(cold.dist_errors, 0);
     assert!(cold.dist_compiles.values().sum::<usize>() >= 3);
     run_parallel_warm_cargo(&service, &workspace, &root)?;
@@ -6033,7 +6345,11 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
     let warm_evidence = cargo_traffic::ExecutionEvidence::read(&provenance)?;
     let executions =
         |stats: &sccache::server::ServerStats| stats.dist_compiles.values().sum::<usize>();
-    warm_evidence.verify_reuse(&cold_evidence, executions(&warm) - executions(&cold))?;
+    warm_evidence.verify_reuse(
+        &cold_evidence,
+        executions(&warm) - executions(&cold),
+        &root.join("node.log"),
+    )?;
     verify_expired_cargo_leases(&root)?;
     // The full-export mode uses ordinary persistent Cargo build directories
     // and must consume the same compiler graph without a FUSE session.
@@ -6057,8 +6373,11 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
     cargo_traffic::Traffic::read(&root)?.report("full export", &warm_traffic);
     assert_eq!(all.dist_errors, 0);
     assert!(all.cache_hits.all() > warm.cache_hits.all());
-    cargo_traffic::ExecutionEvidence::read(&provenance)?
-        .verify_reuse(&warm_evidence, executions(&all) - executions(&warm))?;
+    cargo_traffic::ExecutionEvidence::read(&provenance)?.verify_reuse(
+        &warm_evidence,
+        executions(&all) - executions(&warm),
+        &root.join("node.log"),
+    )?;
 
     verify_explicit_cargo_build_directory(
         &service,
@@ -7425,6 +7744,161 @@ fn verify_gcc_header_unit_program(
         Command::new(root.join("program")).status()?.code(),
         Some(expected)
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, GCC C++20 modules and native distributed test fleet"]
+fn native_gcc_compound_module_actions() -> Result<()> {
+    direct_compiler_stages_with_inputs(
+        FixtureInputs::DiscoveredOnDemand,
+        &[
+            (
+                "GCC compound generated module closure",
+                verify_gcc_compound_module_actions,
+            ),
+            (
+                "GCC compound prior module state",
+                verify_gcc_compound_module_replacement,
+            ),
+        ],
+    )
+}
+
+fn gcc_module_command(
+    fixture: &DirectCompilerFixture<'_>,
+    root: &Path,
+    arguments: &[&str],
+    refresh: bool,
+) -> Result<std::process::Output> {
+    let args = ["-std=c++20", "-fmodules-ts", "-O2"]
+        .into_iter()
+        .chain(arguments.iter().copied())
+        .collect::<Vec<_>>();
+    fixture.run_configured(Path::new("/usr/bin/g++"), &args, None, |command| {
+        command.current_dir(root);
+        if refresh {
+            command.env("SCCACHE_RECACHE", "1");
+        }
+    })
+}
+
+fn verify_gcc_compound_module_actions(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let root = fixture.cwd.join("compound-forward");
+    fs::create_dir_all(&root)?;
+    let base = root.join("base.cpp");
+    fs::write(
+        &base,
+        "export module base;\nexport constexpr int basevalue(){return 42;}\n",
+    )?;
+    fs::write(
+        root.join("facade.cpp"),
+        "export module facade;\nimport base;\nexport constexpr int value(){return basevalue();}\n",
+    )?;
+    fs::write(
+        root.join("main.cpp"),
+        "import facade;\nint main(){return value();}\n",
+    )?;
+    gcc_module_command(fixture, &root, &["-c", "base.cpp"], false)?;
+    let args = ["-c", "-MD", "facade.cpp", "main.cpp"];
+    let result = gcc_module_command(fixture, &root, &args, false)?;
+    let (key, source) = action_report(&result)?;
+    assert_eq!(source, "worker");
+    let outputs = [
+        "gcm.cache/facade.gcm",
+        "facade.o",
+        "main.o",
+        "facade.d",
+        "main.d",
+    ];
+    let artifacts = outputs
+        .iter()
+        .map(|name| fs::read(root.join(name)))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    for refresh in [false, true] {
+        fixture.verify_action(
+            &gcc_module_command(fixture, &root, &args, refresh)?,
+            (&key, if refresh { "worker" } else { "hit" }),
+        )?;
+        for (name, bytes) in outputs.iter().zip(&artifacts) {
+            assert_eq!(fs::read(root.join(name))?, *bytes, "{name}");
+        }
+    }
+    let link = ["base.o", "facade.o", "main.o", "-o", "program"];
+    gcc_module_command(fixture, &root, &link, false)?;
+    assert_eq!(
+        Command::new(root.join("program")).status()?.code(),
+        Some(42)
+    );
+    fs::write(
+        &base,
+        "export module base;\nexport constexpr int basevalue(){return 43;}\n",
+    )?;
+    gcc_module_command(fixture, &root, &["-c", "base.cpp"], false)?;
+    assert_ne!(
+        action_report(&gcc_module_command(fixture, &root, &args, false)?)?.0,
+        key
+    );
+    gcc_module_command(fixture, &root, &link, false)?;
+    assert_eq!(
+        Command::new(root.join("program")).status()?.code(),
+        Some(43)
+    );
+    // A driver-owned object/CMI chain can also end in its own linker stage.
+    gcc_module_command(
+        fixture,
+        &root,
+        &["base.cpp", "facade.cpp", "main.cpp", "-o", "whole"],
+        false,
+    )?;
+    assert_eq!(Command::new(root.join("whole")).status()?.code(), Some(43));
+    Ok(())
+}
+
+fn verify_gcc_compound_module_replacement(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
+    let root = fixture.cwd.join("compound-replacement");
+    fs::create_dir_all(&root)?;
+    let module = root.join("previous.cpp");
+    fs::write(
+        &module,
+        "export module previous;\nexport constexpr int value(){return 11;}\n",
+    )?;
+    gcc_module_command(fixture, &root, &["-c", "previous.cpp"], false)?;
+    fs::write(
+        &module,
+        "export module previous;\nexport constexpr int value(){return 22;}\n",
+    )?;
+    fs::write(
+        root.join("main.cpp"),
+        "import previous;\nstatic_assert(value()==11);\nint main(){return value();}\n",
+    )?;
+    let args = [
+        "-std=c++20",
+        "-fmodules-ts",
+        "-O2",
+        "-c",
+        "main.cpp",
+        "previous.cpp",
+    ];
+    let first = fixture.run_configured(Path::new("/usr/bin/g++"), &args, None, |command| {
+        command.current_dir(&root);
+    })?;
+    assert_eq!(action_report(&first)?.1, "worker");
+    gcc_module_command(
+        fixture,
+        &root,
+        &["previous.o", "main.o", "-o", "program"],
+        false,
+    )?;
+    assert_eq!(
+        Command::new(root.join("program")).status()?.code(),
+        Some(11)
+    );
+    let failure = fixture.run_raw(Path::new("/usr/bin/g++"), &args, None, |command| {
+        command.current_dir(&root);
+    })?;
+    assert!(!failure.status.success());
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("static assertion"));
     Ok(())
 }
 

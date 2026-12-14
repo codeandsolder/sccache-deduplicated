@@ -80,6 +80,9 @@ pub use descriptor_wire::MAX_DESCRIPTOR_BATCH;
 pub mod process_spawn;
 pub mod runtime_receipt;
 
+mod blob_union;
+pub use blob_union::merge_blob_maps;
+
 pub mod analytics;
 pub use analytics::{
     AdmissionStats, ManifestStatus, ResultCatalogStats, SessionStatus, TicketStatus,
@@ -90,8 +93,8 @@ mod graph;
 pub use graph::{BuildDependency, BuildGraph};
 mod plan;
 pub use plan::{
-    ArtifactPublication, JOBSERVER_ENV, PlanAction, PlanCompletion, PlanNode, ScriptCompletion,
-    ScriptOutputs,
+    ArtifactPublication, CompilerInputs, CompilerPlanRequest, CompilerSource, JOBSERVER_ENV,
+    PlanAction, PlanCompletion, PlanNode, RegistrySourceRef, ScriptCompletion, ScriptOutputs,
 };
 mod blob_digest;
 mod identity;
@@ -146,8 +149,8 @@ pub use package::{
     ArchiveLength, OriginRouteCosts, PackageArchive, PackageCatalog, PackageCompression,
     PackageDeliveryLimits, PackageIdentity, PackageOffer, PackageOrigin, PackageReceipt,
     PackageRoute, PackageRouteCost, PackageRouteEstimates, PackageSource, PackageTransferCost,
-    PackageTransportMetadata, RetainedPackage, RetainedRouteEstimates, VerifiedRegistryPackage,
-    sha256_hex, validate_upstream_name,
+    PackageTransportMetadata, RegistryProjection, RetainedPackage, RetainedRouteEstimates,
+    VerifiedRegistryPackage, sha256_hex, validate_upstream_name,
 };
 mod recipe;
 mod residency;
@@ -169,7 +172,9 @@ pub use identity::{
     ActionFingerprint, ActionKey, ActionMode, Artifact, BlobIntegrityError, BlobRef, ContentId,
     LocalUploadError, OutputKind, ResultId, ResultManifest, validate_blob_subset,
 };
-pub use tree::{TreeEntry, TreeId, TreeManifest, TreeMetadata, TreePath, TreeTimestamp};
+pub use tree::{
+    TreeEntry, TreeId, TreeManifest, TreeMetadata, TreePartition, TreePath, TreeTimestamp,
+};
 
 #[cfg(feature = "store")]
 mod blob_codec;
@@ -283,7 +288,7 @@ pub use execution::{
 };
 
 #[cfg(all(target_os = "linux", feature = "store"))]
-pub use store::{InstallationMount, MountedTree, ResidentInputs, mountinfo_path};
+pub use store::{InstallationMount, MountedTree, mountinfo_path};
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 mod tree_fs;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
@@ -321,10 +326,10 @@ mod source;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 pub use mapped::{
     DescriptorDigestProvider, DescriptorMemo, DescriptorMiss, DiscoveryFileIdentity,
-    InstallationCatalog, InstallationReport, InstalledTreeRecord, InvocationDigests,
-    MappedMetadata, MappedTree, OpenedBlob, PinnedInput, PreparedScriptResult, PreparedTree,
-    ReferenceBlobProvider, ReferenceReplacement, ReferenceResolver, RetainedTreeMetadata,
-    SourceDigestCache, hash_descriptor,
+    IndexedRegistryPackage, InstallationCatalog, InstallationReport, InstalledTreeRecord,
+    InvocationDigests, MappedMetadata, MappedTree, OpenedBlob, PinnedInput, PreparedScriptResult,
+    PreparedTree, ReferenceBlobProvider, ReferenceReplacement, ReferenceResolver,
+    RetainedTreeMetadata, SourceDigestCache, hash_descriptor,
 };
 
 #[cfg(all(target_os = "linux", feature = "mapping"))]

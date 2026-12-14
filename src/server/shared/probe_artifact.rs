@@ -180,7 +180,9 @@ pub fn publish(store: &NativeStore, file: &File) -> Result<Update> {
     ensure!(blob.size == size, "truncated compiler observation");
     let manifest = NativeStore::blob_retention_manifest(blob)?;
     let lease = store.publish_tree_pinned(&manifest, vec![staged])?;
-    let update = Update::Publish(crate::ipc::encode(&blob)?);
+    // The reference names immutable CAS bytes. Any mutable filesystem
+    // witness inside those bytes is validated by its consumer.
+    let update = Update::PublishImmutable(crate::ipc::encode(&blob)?);
     drop(lease);
     Ok(update)
 }
@@ -220,7 +222,7 @@ mod tests {
         let store = NativeStore::open(temp.path())?;
         let bytes = serde_bytes::ByteBuf::from(vec![37; 9 * 1024 * 1024]);
         let file = encode(&bytes)?;
-        let Update::Publish(candidate) = publish(&store, &file)? else {
+        let Update::PublishImmutable(candidate) = publish(&store, &file)? else {
             anyhow::bail!("missing publication");
         };
         let artifact =

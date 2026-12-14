@@ -464,6 +464,8 @@ impl NativeStore {
             pins: Vec::new(),
             constituents: leases.into_values().collect(),
             #[cfg(target_os = "linux")]
+            successful_input: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(target_os = "linux")]
             hardlinks: std::sync::OnceLock::from(links),
         })
     }
@@ -491,6 +493,8 @@ impl NativeStore {
                 id,
             }],
             constituents: Vec::new(),
+            #[cfg(target_os = "linux")]
+            successful_input: std::sync::atomic::AtomicBool::new(false),
             #[cfg(target_os = "linux")]
             hardlinks: std::sync::OnceLock::new(),
         })
@@ -542,6 +546,8 @@ impl NativeStore {
             manifest: tree.shared_manifest(),
             pins: vec![pin],
             constituents: Vec::new(),
+            #[cfg(target_os = "linux")]
+            successful_input: std::sync::atomic::AtomicBool::new(false),
             #[cfg(target_os = "linux")]
             hardlinks: std::sync::OnceLock::new(),
         }))
@@ -612,6 +618,8 @@ impl NativeStore {
                 manifest: Arc::new(record.manifest),
                 pins: vec![record.pin],
                 constituents: Vec::new(),
+                #[cfg(target_os = "linux")]
+                successful_input: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(target_os = "linux")]
                 hardlinks: std::sync::OnceLock::new(),
             }))
@@ -783,21 +791,30 @@ pub struct TreeLease {
     pins: Vec<TreePin>,
     constituents: Vec<Arc<Self>>,
     #[cfg(target_os = "linux")]
+    successful_input: std::sync::atomic::AtomicBool,
+    #[cfg(target_os = "linux")]
     hardlinks: std::sync::OnceLock<BTreeMap<crate::TreePath, Vec<crate::TreePath>>>,
 }
 
 impl TreeLease {
+    // Successful demand is idempotent while this lease pins the entire
+    // immutable closure. A new residency lifetime gets a new lease.
+    #[cfg(target_os = "linux")]
+    pub(super) fn successful_input_observed(&self) -> bool {
+        self.successful_input
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn mark_successful_input(&self) {
+        self.successful_input
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     #[cfg(target_os = "linux")]
     fn hardlinks(&self) -> &BTreeMap<crate::TreePath, Vec<crate::TreePath>> {
-        self.hardlinks.get_or_init(|| {
-            let mut links = BTreeMap::<_, Vec<_>>::new();
-            for (path, entry) in &self.manifest.entries {
-                if let crate::TreeEntry::Hardlink(target) = entry {
-                    links.entry(target.clone()).or_default().push(path.clone());
-                }
-            }
-            links
-        })
+        self.hardlinks
+            .get_or_init(|| self.manifest.hardlink_index())
     }
 
     pub(crate) fn belongs_to(&self, store: &NativeStore) -> bool {
@@ -825,6 +842,11 @@ impl TreeLease {
     #[must_use = "the manifest describes the leased tree"]
     pub fn manifest(&self) -> &TreeManifest {
         &self.manifest
+    }
+
+    #[cfg(all(target_os = "linux", feature = "mapping"))]
+    pub(crate) fn shared_manifest(&self) -> Arc<TreeManifest> {
+        Arc::clone(&self.manifest)
     }
 }
 

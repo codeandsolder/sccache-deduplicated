@@ -17,6 +17,8 @@ use crate::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Reuse {
     Verified,
+    /// Synthetic C driver facts, with native target state kept on the client.
+    DriverInformation,
     /// A synthetic query of an already identified compiler on this host.
     Immutable(crate::build_runtime::ContentId),
     /// A synthetic information query of an installed immutable tool.
@@ -130,11 +132,33 @@ pub(super) fn run_sync(
     ))]
     {
         if let Some(memo) = super::preparation::probe_memo() {
-            let mut environment = environment.into_iter().collect();
-            let reuse = if reuse == Reuse::InstalledInformation {
-                installed_information_reuse(&memo, executable, &mut environment)?
-            } else {
-                reuse
+            let mut environment: std::collections::BTreeMap<OsString, OsString> =
+                environment.into_iter().collect();
+            let reuse = match reuse {
+                Reuse::InstalledInformation => {
+                    installed_information_reuse(&memo, executable, &mut environment)?
+                }
+                Reuse::DriverInformation => {
+                    if let Some(client) = super::preparation::native_client()
+                        && let Some(output) = client.installed_driver_fact(
+                            executable,
+                            cwd,
+                            &arguments,
+                            &environment,
+                            stdin.as_deref(),
+                        )?
+                    {
+                        return Ok(output);
+                    }
+                    let identity = super::native::driver_fact_environment(
+                        &memo,
+                        executable,
+                        &arguments,
+                        &mut environment,
+                    )?;
+                    identity.map_or(Reuse::Verified, Reuse::Immutable)
+                }
+                _ => reuse,
             };
             let invocation = super::probe_memo::Invocation::from_environment(
                 executable,

@@ -242,7 +242,7 @@ fn assert_execution(planner: &Planner<'_>, mut ready: BuildGraph, cross: bool) -
         let node = planner.prepare(index)?;
         node.validate()?;
         match &node.action {
-            PlanAction::Compile { command } => {
+            PlanAction::Compile { command, .. } => {
                 assert_compiler(command, cross)?;
                 root_compiled |= command
                     .arguments
@@ -454,7 +454,7 @@ rustc-link-arg-cdylib = ["--dependency-cdylib"]
     while let Some(index) = ready.take_ready() {
         let node = planner.prepare(index)?;
         match &node.action {
-            PlanAction::Compile { command } => {
+            PlanAction::Compile { command, .. } => {
                 if assert_scoped_link_command(&planner, index, command)? {
                     observed += 1;
                 }

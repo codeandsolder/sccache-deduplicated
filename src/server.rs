@@ -944,16 +944,34 @@ struct CompilerJob<C: CommandCreatorSync> {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     selected_driver: Option<crate::compiler::wrapper::SelectedDriver>,
+    planned: Option<crate::build_runtime::CompilerPlanRequest>,
 }
 
 enum PreparedCompile<C: CommandCreatorSync> {
     Ready(Box<SccacheResponse>),
     Job(Box<CompilerJob<C>>),
+    #[cfg(all(
+        feature = "dist-client",
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    Probe(Box<crate::compiler::DriverProbe>),
 }
 
 impl<C: CommandCreatorSync + Clone + Send + Sync + 'static> PreparedCompile<C> {
     fn requires_stdin(&self) -> bool {
-        matches!(self, Self::Job(job) if job.hasher.requires_stdin())
+        match self {
+            Self::Ready(_) => false,
+            Self::Job(job) => job.hasher.requires_stdin(),
+            #[cfg(all(
+                feature = "dist-client",
+                target_os = "linux",
+                target_env = "gnu",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            Self::Probe(probe) => probe.requires_stdin(),
+        }
     }
 
     fn start(self, stdin: Option<Vec<u8>>) -> Result<SccacheResponse> {
@@ -962,6 +980,16 @@ impl<C: CommandCreatorSync + Clone + Send + Sync + 'static> PreparedCompile<C> {
                 anyhow::ensure!(stdin.is_none(), "unexpected stdin for compiler response");
                 Ok(*response)
             }
+            #[cfg(all(
+                feature = "dist-client",
+                target_os = "linux",
+                target_env = "gnu",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            Self::Probe(probe) => Ok(Message::WithBody(
+                Response::Compile(CompileResponse::CompileStarted),
+                async move { Ok(Response::CompileFinished(probe.run(stdin).await?)) }.boxed(),
+            )),
             Self::Job(job) => {
                 let CompilerJob {
                     service,
@@ -978,6 +1006,7 @@ impl<C: CommandCreatorSync + Clone + Send + Sync + 'static> PreparedCompile<C> {
                         any(target_arch = "x86_64", target_arch = "aarch64")
                     ))]
                     selected_driver,
+                    planned,
                 } = *job;
                 anyhow::ensure!(
                     stdin.is_some() == hasher.requires_stdin(),
@@ -991,6 +1020,7 @@ impl<C: CommandCreatorSync + Clone + Send + Sync + 'static> PreparedCompile<C> {
                         command,
                         cwd,
                         environment,
+                        planned,
                         #[cfg(all(
                             feature = "dist-client",
                             target_os = "linux",
@@ -1877,6 +1907,12 @@ where
         let cmd = compile.args;
         let cwd: PathBuf = compile.cwd.into();
         let mut env_vars = compile.env_vars;
+        let planned = compile.planned.map(|plan| *plan);
+        if let Some(plan) = &planned {
+            plan.validate(&crate::build_runtime::BuildPath::new(
+                cwd.as_os_str().as_encoded_bytes().to_vec(),
+            )?)?;
+        }
         let mut me = self.clone();
         me.cache_control = consume_cache_control(&mut env_vars);
 
@@ -1886,7 +1922,29 @@ where
             target_env = "gnu",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        if me.native_compiler().is_some() {
+        if planned.is_none()
+            && let Some(client) = me.native_compiler()
+            && let Some(probe) = client
+                .prepare_driver_probe(
+                    exe.clone(),
+                    cwd.clone(),
+                    &cmd,
+                    &env_vars,
+                    None,
+                    me.cache_control,
+                    &me.rt,
+                )
+                .await?
+        {
+            return Ok(PreparedCompile::Probe(Box::new(probe)));
+        }
+        #[cfg(all(
+            feature = "dist-client",
+            target_os = "linux",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        if planned.is_none() && me.native_compiler().is_some() {
             let selected = me.lower_launcher(&exe, &cmd, &cwd, &env_vars).await;
             match selected {
                 Ok(Some(job)) => return Ok(PreparedCompile::Job(Box::new(job))),
@@ -1894,9 +1952,34 @@ where
                 Err(error) => debug!("compiler launcher remains opaque: {error:#}"),
             }
         }
-        let info = me.compiler_info(exe, cwd.clone(), &cmd, &env_vars).await;
+        let info = me
+            .compiler_info(exe.clone(), cwd.clone(), &cmd, &env_vars)
+            .await;
+        #[cfg(all(
+            feature = "dist-client",
+            target_os = "linux",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        if planned.is_none()
+            && let (Some(client), Ok(compiler)) = (me.native_compiler(), &info)
+            && let CompilerKind::C(kind) = compiler.kind()
+            && let Some(probe) = client
+                .prepare_driver_probe(
+                    exe,
+                    cwd.clone(),
+                    &cmd,
+                    &env_vars,
+                    Some(kind),
+                    me.cache_control,
+                    &me.rt,
+                )
+                .await?
+        {
+            return Ok(PreparedCompile::Probe(Box::new(probe)));
+        }
         activity::phase(Phase::ParseArguments);
-        Ok(me.check_compiler(info, cmd, cwd, env_vars).await)
+        Ok(me.check_compiler(info, cmd, cwd, env_vars, planned).await)
     }
 
     #[cfg(all(
@@ -1968,6 +2051,7 @@ where
             cwd,
             environment,
             launcher_output: output,
+            planned: None,
             selected_driver: Some(driver),
         }))
     }
@@ -2088,6 +2172,7 @@ where
         cmd: Vec<OsString>,
         cwd: PathBuf,
         env_vars: Vec<(OsString, OsString)>,
+        planned: Option<crate::build_runtime::CompilerPlanRequest>,
     ) -> PreparedCompile<C> {
         match compiler {
             Err(e) => {
@@ -2107,6 +2192,14 @@ where
                 // the provided commandline.
                 match c.parse_arguments(&cmd, &cwd, &env_vars) {
                     CompilerArguments::Ok(hasher) => {
+                        if planned.is_some() && hasher.language() != crate::compiler::Language::Rust
+                        {
+                            return PreparedCompile::immediate(
+                                CompileResponse::RejectedCompilation(
+                                    "planned action requires Rust compiler".into(),
+                                ),
+                            );
+                        }
                         debug!("parse_arguments: Ok ({} arguments)", cmd.len());
                         activity::output(hasher.output_pretty().into_owned());
 
@@ -2125,6 +2218,7 @@ where
                                 any(target_arch = "x86_64", target_arch = "aarch64")
                             ))]
                             selected_driver: None,
+                            planned,
                         }));
                     }
                     CompilerArguments::CannotCache(why, extra_info) => {
@@ -2142,6 +2236,13 @@ where
                         ));
                     }
                     CompilerArguments::NotCompilation => {
+                        if planned.is_some() {
+                            return PreparedCompile::immediate(
+                                CompileResponse::RejectedCompilation(
+                                    "planned compiler action cannot be a compiler query".into(),
+                                ),
+                            );
+                        }
                         if !crate::compiler::is_compiler_query(&c.kind(), &cmd, &cwd) {
                             return PreparedCompile::immediate(
                                 CompileResponse::RejectedCompilation(
@@ -2175,6 +2276,18 @@ where
         clippy::too_many_lines,
         reason = "compile lifecycle handling keeps result mapping, statistics lock scope, cache errors, and dist status in one ordered state machine"
     )]
+    #[cfg_attr(
+        all(
+            feature = "dist-client",
+            target_os = "linux",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        expect(
+            clippy::too_many_arguments,
+            reason = "transfer the compiler job and selected launcher state into its execution lifecycle"
+        )
+    )]
     async fn start_compile_task(
         self,
         compiler: Box<dyn Compiler<C>>,
@@ -2182,6 +2295,7 @@ where
         arguments: Vec<OsString>,
         cwd: PathBuf,
         env_vars: Vec<(OsString, OsString)>,
+        planned: Option<crate::build_runtime::CompilerPlanRequest>,
         #[cfg(all(
             feature = "dist-client",
             target_os = "linux",
@@ -2231,6 +2345,7 @@ where
                     arguments,
                     cwd,
                     env_vars,
+                    planned,
                     cache_control,
                     pool: me.rt.clone(),
                     reports: &mut reports,
@@ -2606,6 +2721,14 @@ impl ServerStats {
     ) {
         use crate::protocol::NativeBuildSource;
         for report in reports {
+            debug!(
+                "native stage completed: {} {:?} {:?} {:?} successful={}",
+                blake3::Hash::from_bytes(report.key.0).to_hex(),
+                report.source,
+                report.mode,
+                report.stage,
+                report.successful,
+            );
             match report.source {
                 NativeBuildSource::Hit => {
                     self.cache_hits.increment(kind, lang);
@@ -3297,6 +3420,7 @@ mod tests {
             tokio::runtime::Handle::current(),
         );
         let request = Compile {
+            planned: None,
             client_pid: 123,
             exe: "rustc".into(),
             cwd: "/build".into(),
@@ -3351,6 +3475,7 @@ mod tests {
             execution_timeout_secs: 120,
         };
         let request = Compile {
+            planned: None,
             client_pid: std::process::id(),
             exe: "rustc".into(),
             cwd: "/build".into(),

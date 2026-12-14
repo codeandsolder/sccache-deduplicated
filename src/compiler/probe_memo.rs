@@ -17,13 +17,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Output},
     sync::Arc,
-    time::{Duration, SystemTime},
 };
-
-// A successful probe whose observations cannot be reconstructed still
-// teaches us that witnessing the same query may be wasted work. Revisit
-// the decision after the installed-file timestamp race window.
-const CAPTURE_HINT_AGE: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct ProbeKey([u8; 32]);
@@ -249,12 +243,9 @@ struct Entry {
     witness: ProbeWitness,
 }
 
-/// A capture hint is an execution-policy decision, not a cached failure or
-/// a compiler result. Every use performs the original bounded query anew.
 #[derive(Serialize, Deserialize)]
 enum Record {
     Observed(Box<Entry>),
-    CaptureSince(SystemTime),
     Immutable(CapturedOutput),
     External([u8; 32]),
 }
@@ -286,10 +277,6 @@ impl Record {
                 output: CapturedOutput::new(output),
                 witness,
             })),
-            // A transient mutable input may become a retained producer
-            // attachment before the next request. Do not suppress observation.
-            Some(witness) if witness.unsettled() => return Ok(RecordUpdate::Discard),
-            _ if output.status.success() => Self::CaptureSince(SystemTime::now()),
             _ => return Ok(RecordUpdate::Discard),
         };
         Ok(RecordUpdate::Publish(Box::new(record)))
@@ -536,27 +523,26 @@ impl ProbeMemo {
                     } else {
                         Update::Publish
                     };
-                    match crate::ipc::encode(&record) {
-                        Ok(bytes) if bytes.len() <= MAX_ENTRY_BYTES => publish(bytes),
-                        _ => {
-                            let external = rand::random();
-                            let retained = self.artifact(external, |offer| {
-                                if matches!(offer, Offer::Unavailable) {
-                                    return Ok((false, ArtifactUpdate::Discard));
-                                }
-                                match probe_artifact::encode(&record) {
-                                    Ok(file) => Ok((true, ArtifactUpdate::Publish(file))),
-                                    Err(error) => {
-                                        debug!("could not encode compiler query: {error:#}");
-                                        Ok((false, ArtifactUpdate::Discard))
-                                    }
-                                }
-                            })?;
-                            if retained {
-                                publish(crate::ipc::encode(&Record::External(external))?)
-                            } else {
-                                Update::Discard
+                    if let Ok(bytes) = crate::ipc::encode_bounded(&record, MAX_ENTRY_BYTES) {
+                        publish(bytes)
+                    } else {
+                        let external = rand::random();
+                        let retained = self.artifact(external, |offer| {
+                            if matches!(offer, Offer::Unavailable) {
+                                return Ok((false, ArtifactUpdate::Discard));
                             }
+                            match probe_artifact::encode(&record) {
+                                Ok(file) => Ok((true, ArtifactUpdate::Publish(file))),
+                                Err(error) => {
+                                    debug!("could not encode compiler query: {error:#}");
+                                    Ok((false, ArtifactUpdate::Discard))
+                                }
+                            }
+                        })?;
+                        if retained {
+                            publish(crate::ipc::encode(&Record::External(external))?)
+                        } else {
+                            Update::Discard
                         }
                     }
                 }
@@ -574,50 +560,73 @@ impl ProbeMemo {
         key: [u8; 32],
         compute: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
+        self.memo_immutable_value(key, false, compute, |_| true)
+            .map(|(value, _)| value)
+    }
+
+    /// Read through the client-local memo to an immutable fact producer.
+    /// A returned boolean distinguishes a local hit from the producer's result.
+    /// A refresh replaces the retained answer; interrupted executions are not
+    /// facts. Neither an immutable answer nor its CAS reference ages with the
+    /// mutable filesystem metadata clock.
+    pub(super) fn memo_immutable_value<T: Serialize + serde::de::DeserializeOwned>(
+        &self,
+        key: [u8; 32],
+        refresh: bool,
+        compute: impl FnOnce() -> Result<T>,
+        retain: impl FnOnce(&T) -> bool,
+    ) -> Result<(T, bool)> {
         self.transact(ProbeKey(key), |previous| {
-            match previous.and_then(|bytes| crate::ipc::decode::<Option<T>>(bytes).ok()) {
-                Some(Some(value)) => {
-                    #[cfg(test)]
-                    self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    return Ok((value, Update::Keep));
+            if !refresh {
+                match previous.and_then(|bytes| crate::ipc::decode::<Option<T>>(bytes).ok()) {
+                    Some(Some(value)) => {
+                        #[cfg(test)]
+                        self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return Ok(((value, true), Update::Keep));
+                    }
+                    Some(None) => {
+                        return self.artifact(key, |offer| {
+                            let available = matches!(&offer, Offer::Retained(_));
+                            if let Offer::Retained(Some(artifact)) = offer
+                                && let Ok(value) =
+                                    artifact.decode::<T>(&mut super::preparation::checkpoint)
+                            {
+                                #[cfg(test)]
+                                self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                return Ok((((value, true), Update::Keep), ArtifactUpdate::Keep));
+                            }
+                            let value = compute()?;
+                            // A missing artifact must not pin a stale marker or
+                            // force a newly small result back into the CAS.
+                            let (inline, publication) = if !retain(&value) {
+                                (Update::Discard, ArtifactUpdate::Discard)
+                            } else if let Ok(bytes) =
+                                crate::ipc::encode_bounded(&Some(&value), MAX_ENTRY_BYTES)
+                            {
+                                (Update::PublishImmutable(bytes), ArtifactUpdate::Discard)
+                            } else if available && let Ok(file) = probe_artifact::encode(&value) {
+                                (Update::Keep, ArtifactUpdate::Publish(file))
+                            } else {
+                                (Update::Discard, ArtifactUpdate::Discard)
+                            };
+                            Ok((((value, false), inline), publication))
+                        });
+                    }
+                    None => {}
                 }
-                Some(None) => {
-                    return self.artifact(key, |offer| {
-                        let available = matches!(&offer, Offer::Retained(_));
-                        if let Offer::Retained(Some(artifact)) = offer
-                            && let Ok(value) =
-                                artifact.decode::<T>(&mut super::preparation::checkpoint)
-                        {
-                            #[cfg(test)]
-                            self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            return Ok(((value, Update::Keep), ArtifactUpdate::Keep));
-                        }
-                        let value = compute()?;
-                        let publication = if available {
-                            probe_artifact::encode(&value)
-                                .map_or(ArtifactUpdate::Discard, ArtifactUpdate::Publish)
-                        } else {
-                            ArtifactUpdate::Discard
-                        };
-                        Ok(((value, Update::Keep), publication))
-                    });
-                }
-                None => {}
             }
             let value = compute()?;
-            let inline = sccache_binary_codec::encoding()
-                .with_limit(MAX_ENTRY_BYTES as u64)
-                .encoded_size(&Some(&value))
-                .ok()
-                .and_then(|_| crate::ipc::encode(&Some(&value)).ok());
-            let update = match inline {
-                Some(bytes) if bytes.len() <= MAX_ENTRY_BYTES => Update::Publish(bytes),
+            if !retain(&value) {
+                return Ok(((value, false), Update::Discard));
+            }
+            let update = match crate::ipc::encode_bounded(&Some(&value), MAX_ENTRY_BYTES) {
+                Ok(bytes) => Update::PublishImmutable(bytes),
                 _ => self.artifact(key, |offer| {
                     let update = if matches!(offer, Offer::Unavailable) {
                         (Update::Discard, ArtifactUpdate::Discard)
                     } else if let Ok(file) = probe_artifact::encode(&value) {
                         (
-                            Update::Publish(crate::ipc::encode(&None::<T>)?),
+                            Update::PublishImmutable(crate::ipc::encode(&None::<T>)?),
                             ArtifactUpdate::Publish(file),
                         )
                     } else {
@@ -626,7 +635,7 @@ impl ProbeMemo {
                     Ok(update)
                 })?,
             };
-            Ok((value, update))
+            Ok(((value, false), update))
         })
     }
 
@@ -672,18 +681,6 @@ impl ProbeMemo {
                 trace!("verified compiler probe memo hit");
                 return Ok((previous.output.output(), RecordUpdate::Keep));
             }
-            Some(Record::CaptureSince(created))
-                if created.elapsed().is_ok_and(|age| age < CAPTURE_HINT_AGE) =>
-            {
-                let (output, _) = invocation.execute(DiscoveryMode::CaptureOnly, control)?;
-                control.check()?;
-                let update = if output.status.success() {
-                    RecordUpdate::Keep
-                } else {
-                    RecordUpdate::Discard
-                };
-                return Ok((output, update));
-            }
             _ => {}
         }
         let (output, witness) = invocation.execute(DiscoveryMode::Witness, control)?;
@@ -697,6 +694,7 @@ impl ProbeMemo {
 mod tests {
     use super::*;
     use anyhow::Result;
+    use std::time::Duration;
 
     #[test]
     #[ignore = "requires Linux ptrace, GCC and its ELF loader"]
@@ -822,13 +820,7 @@ int main(int argc, char **argv) {
         )?;
         assert!(inherited.status.success());
         assert!(inherited.stdout.starts_with(b"pipe:["));
-        let Update::Publish(bytes) = update else {
-            anyhow::bail!("missing inherited descriptor capture policy");
-        };
-        assert!(matches!(
-            Record::decode(&bytes),
-            Some(Record::CaptureSince(_))
-        ));
+        assert!(matches!(update, Update::Discard));
         Ok(())
     }
 
@@ -970,45 +962,18 @@ int main(int argc, char **argv) {
     }
 
     #[test]
-    #[ignore = "requires Linux ptrace and coreutils"]
-    fn capture_hint_runs_the_query_again_without_retaining_its_output() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let source = directory.path().join("input");
-        let invocation = || {
-            Invocation::new(
-                Path::new("/usr/bin/cat"),
-                directory.path(),
-                &[],
-                vec![source.clone().into_os_string()],
-                None,
-            )
-        };
-        let bytes = crate::ipc::encode(&Record::CaptureSince(SystemTime::now()))?;
-        for content in [b"first".as_slice(), b"second".as_slice()] {
-            fs_err::write(&source, content)?;
-            let (output, update) = ProbeMemo::query(&invocation(), Some(&bytes))?;
-            assert!(output.status.success());
-            assert_eq!(output.stdout, content);
-            assert!(matches!(update, Update::Keep));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn successful_nonreusable_probe_publishes_policy_only() -> Result<()> {
+    fn nonreusable_probe_does_not_publish_an_execution_policy() -> Result<()> {
         let output = Output {
             status: std::process::ExitStatus::from_raw(0),
             stdout: b"not a reusable result".to_vec(),
             stderr: Vec::new(),
         };
-        let RecordUpdate::Publish(record) =
-            super::super::preparation::with_discovery_control(|control| {
-                Record::publication(&output, None, control)
-            })?
-        else {
-            anyhow::bail!("missing capture policy");
-        };
-        assert!(matches!(*record, Record::CaptureSince(_)));
+        assert!(matches!(
+            super::super::preparation::with_discovery_control(|control| Record::publication(
+                &output, None, control
+            ))?,
+            RecordUpdate::Discard
+        ));
         let failed = Output {
             status: std::process::ExitStatus::from_raw(1 << 8),
             ..output
@@ -1279,6 +1244,48 @@ int main(int argc, char **argv) {
             }
             eprintln!("{} {args:?}: {timings:?}", executable.display());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn evicted_large_probe_can_be_replaced_by_an_inline_answer() -> Result<()> {
+        use anyhow::Context as _;
+        use std::io::Read as _;
+        let directory = tempfile::tempdir()?;
+        let store = crate::build_runtime::NativeStore::open(directory.path())?;
+        let probes = Arc::new(ProbeStore::with_store(Some(store)));
+        let memo = ProbeMemo {
+            backend: Backend::Local(Arc::clone(&probes)),
+            ..ProbeMemo::default()
+        };
+        let key = [42; 32];
+        let large = serde_bytes::ByteBuf::from(vec![37; 2 * MAX_ENTRY_BYTES]);
+        let (first, hit) = memo.memo_immutable_value(key, false, || Ok(large.clone()), |_| true)?;
+        assert_eq!(first, large);
+        assert!(!hit);
+        let mut bytes = Vec::new();
+        probe_artifact::encode(&large)?.read_to_end(&mut bytes)?;
+        let blob = crate::build_runtime::BlobRef {
+            id: ContentId::of(&bytes),
+            size: bytes.len() as u64,
+        };
+        probes
+            .artifact_store()
+            .context("missing probe artifact store")?
+            .evict_tree(crate::build_runtime::NativeStore::blob_retention_manifest(blob)?.id()?)?;
+        let small = serde_bytes::ByteBuf::from(b"replacement".to_vec());
+        let (second, hit) =
+            memo.memo_immutable_value(key, false, || Ok(small.clone()), |_| true)?;
+        assert_eq!(second, small);
+        assert!(!hit);
+        let (third, hit) = memo.memo_immutable_value::<serde_bytes::ByteBuf>(
+            key,
+            false,
+            || anyhow::bail!("inline replacement was not retained"),
+            |_| true,
+        )?;
+        assert_eq!(third, small);
+        assert!(hit);
         Ok(())
     }
 

@@ -45,30 +45,61 @@ pub(super) fn queued_input_trees<'a>(
     )
 }
 
-/// A completed input closure is exact evidence, independently of the
-/// periodic Bloom inventory. The prediction never authorizes content.
-pub(super) fn confirmed_inputs(
-    assigned: &Assignments,
-    placement: &NativePlacement,
-) -> HashSet<ContentId> {
+/// Complete active leases are exact residency evidence. Retain the immutable
+/// tree maps instead of rebuilding a large SDK digest set for each forecast.
+/// Small changing maps share a compact lookup index.
+struct ConfirmedInputs<'a> {
+    trees: HashSet<*const NativeInputBlobs>,
+    small: HashMap<ContentId, u64>,
+    large: Vec<&'a NativeInputBlobs>,
+}
+
+impl ConfirmedInputs<'_> {
+    fn contains(&self, id: ContentId, size: u64) -> bool {
+        self.small.get(&id) == Some(&size)
+            || self.large.iter().any(|tree| tree.get(&id) == Some(&size))
+    }
+
+    fn contains_tree(&self, tree: &NativeInputBlobs) -> bool {
+        self.trees.contains(&std::ptr::from_ref(tree))
+    }
+}
+
+fn confirmed_inputs<'a>(
+    assigned: &'a Assignments,
+    placement: &'a NativePlacement,
+) -> ConfirmedInputs<'a> {
     let closures = active_assignments(assigned, placement)
         .filter(|(_, progress)| progress.is_some_and(|job| job.remaining_input_blobs == 0))
         .map(|(job, _)| &job.inputs);
-    sccache::dist::NativeInputClosure::distinct_trees(closures)
-        .flat_map(|tree| tree.keys().copied())
-        .collect()
+    let mut result = ConfirmedInputs {
+        trees: HashSet::new(),
+        small: HashMap::new(),
+        large: Vec::new(),
+    };
+    for tree in sccache::dist::NativeInputClosure::distinct_trees(closures) {
+        result.trees.insert(std::ptr::from_ref(tree));
+        if tree.len() >= super::retained::SHARED_TREE_MIN_BLOBS {
+            result.large.push(tree);
+        } else {
+            result
+                .small
+                .extend(tree.iter().map(|(&id, &size)| (id, size)));
+        }
+    }
+    result
 }
 
 pub(super) struct WorkerResidency<'a> {
     placement: &'a NativePlacement,
-    confirmed: HashSet<ContentId>,
+    confirmed: ConfirmedInputs<'a>,
     recent: &'a RecentResidency,
     now: Instant,
 }
 
 impl<'a> WorkerResidency<'a> {
     pub(super) fn new(
-        assigned: &Assignments,
+        assigned: &'a Assignments,
         placement: &'a NativePlacement,
         recent: &'a RecentResidency,
     ) -> Self {
@@ -81,21 +112,39 @@ impl<'a> WorkerResidency<'a> {
     }
 
     pub(super) fn contains(&self, id: ContentId, size: u64) -> bool {
-        self.confirmed.contains(&id)
+        self.placement
+            .residency
+            .as_ref()
+            .is_some_and(|filter| filter.may_contain(id))
             || self.recent.contains(id, size, self.now)
-            || self
-                .placement
-                .residency
-                .as_ref()
-                .is_some_and(|filter| filter.may_contain(id))
+            || self.confirmed.contains(id, size)
     }
 
-    fn missing(&self, requested: &NativeInputBlobs) -> NativeInputBlobs {
-        requested
-            .iter()
-            .filter(|(id, size)| !self.contains(**id, **size))
-            .map(|(&id, &size)| (id, size))
-            .collect()
+    pub(super) fn contains_tree(&self, tree: &NativeInputBlobs) -> bool {
+        self.confirmed.contains_tree(tree) || self.recent.contains_tree(tree, self.now)
+    }
+
+    pub(super) fn extend_missing<'tree>(
+        &self,
+        trees: impl Iterator<Item = &'tree NativeInputBlobs>,
+        missing: &mut NativeInputBlobs,
+    ) {
+        let mut seen = HashSet::new();
+        for tree in trees {
+            if self.contains_tree(tree) || !seen.insert(std::ptr::from_ref(tree)) {
+                continue;
+            }
+            missing.extend(
+                tree.iter()
+                    .filter_map(|(&id, &size)| (!self.contains(id, size)).then_some((id, size))),
+            );
+        }
+    }
+
+    fn missing(&self, requested: &sccache::dist::NativeInputClosure) -> NativeInputBlobs {
+        let mut missing = NativeInputBlobs::new();
+        self.extend_missing(requested.trees().iter().map(AsRef::as_ref), &mut missing);
+        missing
     }
 }
 
@@ -105,16 +154,12 @@ pub(super) fn missing_input_bytes(
     assigned: &Assignments,
     placement: &NativePlacement,
     recent: &RecentResidency,
-    requested: &NativeInputBlobs,
+    requested: &sccache::dist::NativeInputClosure,
 ) -> u128 {
     let residency = WorkerResidency::new(assigned, placement, recent);
     let mut missing = residency.missing(requested);
     if !missing.is_empty() {
-        for (&id, &size) in queued_input_trees(assigned, placement).flatten() {
-            if !residency.contains(id, size) {
-                missing.entry(id).or_insert(size);
-            }
-        }
+        residency.extend_missing(queued_input_trees(assigned, placement), &mut missing);
     }
     missing.values().map(|&size| u128::from(size)).sum()
 }
@@ -125,13 +170,19 @@ pub(super) fn additional_inputs(
     assigned: &Assignments,
     placement: &NativePlacement,
     recent: &RecentResidency,
-    requested: &NativeInputBlobs,
+    requested: &sccache::dist::NativeInputClosure,
 ) -> NativeInputBlobs {
     let residency = WorkerResidency::new(assigned, placement, recent);
     let mut missing = residency.missing(requested);
     if !missing.is_empty() {
-        for id in queued_input_trees(assigned, placement).flat_map(NativeInputBlobs::keys) {
-            missing.remove(id);
+        for tree in queued_input_trees(assigned, placement) {
+            if missing.len() < tree.len() {
+                missing.retain(|id, _| !tree.contains_key(id));
+            } else {
+                for id in tree.keys() {
+                    missing.remove(id);
+                }
+            }
             if missing.is_empty() {
                 break;
             }
@@ -177,12 +228,59 @@ struct StagingTimeline<'a> {
     traffic: InputTraffic,
     residency: WorkerResidency<'a>,
     future: HashMap<ContentId, Duration>,
+    // A tree's entire missing-content set has a stable availability time
+    // within this forecast. Later consumers need only that time, not another
+    // walk of the (usually shared SDK) blob map.
+    ready_trees: HashMap<*const NativeInputBlobs, Duration>,
 }
 
-impl StagingTimeline<'_> {
-    fn stage<'a>(
+struct StageDemand {
+    dependency: Duration,
+    new: NativeInputBlobs,
+    trees: Vec<(*const NativeInputBlobs, Option<Duration>)>,
+}
+
+impl<'a> StagingTimeline<'a> {
+    fn demand(&self, inputs: impl Iterator<Item = &'a NativeInputBlobs>) -> StageDemand {
+        let mut demand = StageDemand {
+            dependency: self.slots.available(),
+            new: NativeInputBlobs::new(),
+            trees: Vec::new(),
+        };
+        for tree in inputs {
+            if self.residency.contains_tree(tree) {
+                continue;
+            }
+            // The maps live for the complete forecast, and are immutable.
+            let key = std::ptr::from_ref(tree);
+            if let Some(&ready) = self.ready_trees.get(&key) {
+                demand.dependency = demand.dependency.max(ready);
+                continue;
+            }
+            let mut dependency = Duration::ZERO;
+            let mut needs_transfer = false;
+            for (&id, &size) in tree {
+                if self.residency.contains(id, size) {
+                    continue;
+                }
+                if let Some(&ready) = self.future.get(&id) {
+                    dependency = dependency.max(ready);
+                } else {
+                    demand.new.entry(id).or_insert(size);
+                    needs_transfer = true;
+                }
+            }
+            demand.dependency = demand.dependency.max(dependency);
+            demand
+                .trees
+                .push((key, (!needs_transfer).then_some(dependency)));
+        }
+        demand
+    }
+
+    fn stage(
         &mut self,
-        inputs: Option<impl Iterator<Item = (&'a ContentId, &'a u64)>>,
+        inputs: Option<impl Iterator<Item = &'a NativeInputBlobs>>,
         progress: Option<&NativeJobProgress>,
         catalog: Option<&PackageCatalog>,
         overhead: Duration,
@@ -194,25 +292,16 @@ impl StagingTimeline<'_> {
             rates.raw = rate;
         }
         let start = self.slots.available();
-        let mut dependency = start;
-        let mut bytes = 0_u128;
-        let mut requests = 0_u64;
-        let mut new = NativeInputBlobs::new();
         let declared = inputs.is_some();
-        for (&id, &size) in inputs.into_iter().flatten() {
-            if self.residency.contains(id, size) {
-                continue;
-            }
-            if let Some(&ready) = self.future.get(&id) {
-                dependency = dependency.max(ready);
-            } else {
-                new.insert(id, size);
-                bytes += u128::from(size);
-                requests = requests.saturating_add(1);
-            }
-        }
-        let exact_bytes = bytes;
-        let exact_requests = requests;
+        let StageDemand {
+            dependency,
+            new,
+            trees,
+        } = self.demand(inputs.into_iter().flatten());
+        let exact_bytes = new.values().map(|&size| u128::from(size)).sum::<u128>();
+        let exact_requests = u64::try_from(new.len()).unwrap_or(u64::MAX);
+        let mut bytes = exact_bytes;
+        let mut requests = exact_requests;
         if let Some(progress) = progress {
             // The last verified remainder can still include blobs supplied by
             // another reservation since it was measured. Never add a second
@@ -281,6 +370,9 @@ impl StagingTimeline<'_> {
             .saturating_add(setup);
         for id in new.into_keys() {
             self.future.insert(id, ready);
+        }
+        for (tree, previous) in trees {
+            self.ready_trees.insert(tree, previous.unwrap_or(ready));
         }
         self.slots.reserve(ready, Duration::ZERO)
     }
@@ -494,7 +586,7 @@ fn pending_jobs<'a>(assigned: &'a Assignments, placement: &'a NativePlacement) -
 
 pub(super) fn publication_forecast(
     forecast: super::WorkerForecast<'_>,
-    requested: &NativeInputBlobs,
+    requested: &sccache::dist::NativeInputClosure,
     catalog: Option<&PackageCatalog>,
     rates: DeliveryRates,
     direct: Option<&DirectInputs>,
@@ -549,10 +641,12 @@ pub(super) fn publication_forecast(
         traffic: InputTraffic::default(),
         residency: WorkerResidency::new(assigned, placement, recent),
         future: HashMap::new(),
+        ready_trees: HashMap::new(),
     };
     for job in staging {
         let ready = timeline.stage(
-            job.inputs.map(|job| job.inputs.iter()),
+            job.inputs
+                .map(|job| sccache::dist::NativeInputClosure::distinct_trees([&job.inputs])),
             job.progress,
             job.inputs.and_then(|job| job.packages.as_deref()),
             job.inputs
@@ -570,7 +664,9 @@ pub(super) fn publication_forecast(
         ));
     }
     let ready = timeline.stage(
-        Some(requested.iter()),
+        Some(sccache::dist::NativeInputClosure::distinct_trees([
+            requested,
+        ])),
         None,
         catalog,
         cost.phase.staging(),

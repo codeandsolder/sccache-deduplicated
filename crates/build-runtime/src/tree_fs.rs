@@ -268,8 +268,8 @@ pub fn materialize_tree(
 
 /// The borrowed proof guarantees the exact tree was validated before
 /// authorization, so this path need not revalidate the same manifest.
-#[cfg(feature = "store")]
-pub fn materialize_registry_tree(
+#[cfg(all(test, feature = "store"))]
+fn materialize_registry_tree(
     package: &crate::VerifiedRegistryPackage<'_>,
     parent: &Path,
     check: &mut crate::Checkpoint<'_>,

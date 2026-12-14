@@ -62,6 +62,8 @@ mod crate_types;
 mod input_evidence;
 mod input_roles;
 mod operands;
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+mod planned;
 use input_roles::{
     RustInputRoles, extern_bindings, extern_operands, hash_rust_extern_bindings,
     split_link_coordinate_identity,
@@ -248,7 +250,16 @@ struct RustDelivery {
 
 /// A struct on which to hang a `Compilation` impl.
 #[derive(Debug, Clone)]
+#[cfg_attr(
+    all(feature = "dist-client", target_os = "linux"),
+    expect(
+        clippy::struct_excessive_bools,
+        reason = "independent input, incremental, output and delivery policies"
+    )
+)]
 pub struct RustCompilation {
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    planned: bool,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     incremental: bool,
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -741,6 +752,80 @@ fn dep_info_rules(dep_info: &str) -> Result<DepInfoRules<'_>> {
     })
 }
 
+/// Deliver the dependency records emitted by the actual worker. Only
+/// filesystem coordinates change; observed environment values are data.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) fn relocate_planned_dep_info(
+    text: &str,
+    plan: &crate::build_runtime::CompilerPlanRequest,
+    transformer: &dist::PathTransformer,
+    omit_dep_target: bool,
+) -> Result<String> {
+    let rules = dep_info_rules(text)?;
+    let relocate = |spelling: &str| -> Result<String> {
+        let path = decode_make_prerequisite(spelling);
+        if Path::new(&path).is_absolute() {
+            Ok(transformer
+                .to_local(&path)?
+                .to_str()
+                .context("non-UTF8 dep-info path")?
+                .replace(' ', "\\ "))
+        } else {
+            Ok(spelling.to_owned())
+        }
+    };
+    let prerequisites = rules
+        .prerequisites
+        .iter()
+        .map(|name| relocate(name))
+        .collect::<Result<Vec<_>>>()?;
+    let joined = prerequisites.join(" ");
+    let mut result = String::new();
+    for target in plan
+        .dep_info
+        .iter()
+        .filter(|_| !omit_dep_target)
+        .chain(plan.outputs.iter())
+    {
+        result.push_str(
+            target
+                .as_path()
+                .to_str()
+                .context("non-UTF8 dep-info output")?,
+        );
+        result.push_str(": ");
+        result.push_str(&joined);
+        result.push_str("\n\n");
+    }
+    for path in prerequisites {
+        result.push_str(&path);
+        result.push_str(":\n");
+    }
+    for line in rules.records.lines() {
+        if line.starts_with("# env-dep:") {
+            result.push_str(line);
+            result.push('\n');
+        } else if let Some(record) = line.strip_prefix("# checksum:") {
+            // rustc's checksum records contain the algorithm/digest and
+            // length followed by a potentially space-containing filename.
+            let (digest, rest) = record
+                .split_once(' ')
+                .context("invalid dep-info checksum")?;
+            let (length, filename) = rest
+                .split_once(' ')
+                .context("invalid dep-info checksum length")?;
+            result.push_str("# checksum:");
+            result.push_str(digest);
+            result.push(' ');
+            result.push_str(length);
+            result.push(' ');
+            result.push_str(&relocate(filename)?);
+            result.push('\n');
+        }
+    }
+    Ok(result)
+}
+
 fn decode_make_prerequisite(spelling: &str) -> String {
     let mut path = String::new();
     let mut iter = spelling.chars().peekable();
@@ -1134,96 +1219,6 @@ fn cargo_manifest_declared_inputs(manifest: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-fn rust_cache_hashes_cargo_env(name: &std::ffi::OsStr) -> bool {
-    name.starts_with("CARGO_") && !compiler_control_environment(name)
-}
-
-fn rust_cargo_env_for_hash(
-    env: &[(OsString, OsString)],
-    canonical: Option<&CanonicalRustPaths>,
-) -> Vec<(OsString, OsString)> {
-    let mut hashed = env
-        .iter()
-        .filter(|(name, _)| rust_cache_hashes_cargo_env(name))
-        .filter(|(name, _)| {
-            canonical.is_none() || !matches!(name.to_str(), Some("CARGO_HOME" | "CARGO_TARGET_DIR"))
-        })
-        .map(|(name, value)| {
-            let value = canonical.map_or_else(
-                || value.clone(),
-                |canonical| canonical.env_value_to_canonical(name, value),
-            );
-            (name.clone(), value)
-        })
-        .collect::<Vec<_>>();
-
-    if let Some(canonical) = canonical {
-        if let Some(cargo_home) = canonical.cargo_home.as_ref() {
-            hashed.push((
-                OsString::from("CARGO_HOME"),
-                canonical.env_value_to_canonical(
-                    std::ffi::OsStr::new("CARGO_HOME"),
-                    cargo_home.as_os_str(),
-                ),
-            ));
-        }
-        hashed.push((
-            OsString::from("CARGO_TARGET_DIR"),
-            canonical.env_value_to_canonical(
-                std::ffi::OsStr::new("CARGO_TARGET_DIR"),
-                canonical.target_root.as_os_str(),
-            ),
-        ));
-    }
-
-    if let Some(value) = canonical.and_then(|paths| paths.implicit_build_directory(env)) {
-        hashed.push((OsString::from("CARGO_BUILD_BUILD_DIR"), value));
-    }
-
-    hashed.sort();
-    hashed
-}
-
-/// Environment consumed by the orchestrator, not the compiler's input API.
-/// A direct source observation takes precedence over this policy.
-fn compiler_control_environment(name: &OsStr) -> bool {
-    sccache_build::JOBSERVER_ENV.iter().any(|key| name == *key)
-        || name.starts_with("SCCACHE_")
-        || name.starts_with("CODEANDSOLDER_")
-        || name.starts_with("RUST_SKILLS2_")
-        || name.starts_with("CARGO_TERM_")
-        || name.starts_with("CARGO_PROFILE_")
-        || (name.starts_with("CARGO_BUILD_") && name != "CARGO_BUILD_BUILD_DIR")
-        || name.starts_with("CARGO_REGISTRIES_")
-        || name.starts_with("CARGO_HTTP_")
-        || name.starts_with("CARGO_NET_")
-        || name.starts_with("GITHUB_")
-        || name.starts_with("RUNNER_")
-        || name.starts_with("ACTIONS_")
-        || name.starts_with("RUSTUP_")
-        || matches!(
-            name.to_str(),
-            Some(
-                "RUSTC_WRAPPER"
-                    | "RUSTC_WORKSPACE_WRAPPER"
-                    | "RUSTC_ICE"
-                    | "CARGO_BUILD_JOBS"
-                    | "CARGO_ENCODED_RUSTFLAGS"
-                    | "RUST_RECURSION_COUNT"
-                    | "INVOCATION_ID"
-                    | "JOURNAL_STREAM"
-                    | "SYSTEMD_EXEC_PID"
-                    | "MEMORY_PRESSURE_WATCH"
-                    | "TERM"
-                    | "COLORTERM"
-                    | "SHLVL"
-                    | "PWD"
-                    | "OLDPWD"
-                    | "_"
-            )
-        )
-}
-
 /// Environment needed by the compiler or ordinary Cargo procedural macros.
 /// Project-provided values are otherwise passed only when rustc reports an
 /// observation. System search paths are execution inputs resolved by packaging,
@@ -1383,25 +1378,9 @@ fn root_metadata_identity(
 /// Keep compiler and loader inputs, not per-crate Cargo metadata or
 /// orchestration, in the identity of synthetic host CPU queries.
 fn cpu_query_environment(env: &[(OsString, OsString)]) -> Vec<(OsString, OsString)> {
-    env.iter()
-        .filter(|(name, _)| {
-            !compiler_control_environment(name)
-                && !name.starts_with("CARGO_")
-                && !matches!(
-                    name.to_str(),
-                    Some(
-                        "OUT_DIR"
-                            | "NUM_JOBS"
-                            | "OPT_LEVEL"
-                            | "PROFILE"
-                            | "DEBUG"
-                            | "HOST"
-                            | "TARGET"
-                    )
-                )
-        })
-        .cloned()
-        .collect()
+    let mut result = fact_environment(env, false);
+    result.retain(|(name, _)| name != "RUSTC_BOOTSTRAP");
+    result
 }
 
 /// Target facts use only the last effective target and sysroot, with path
@@ -1425,27 +1404,41 @@ fn target_fact_arguments(arguments: &[Argument<ArgData>], cwd: &Path) -> Vec<OsS
 
 /// Target facts do not observe Cargo metadata, caller source or arbitrary
 /// project-defined environment. Preserve the loader and custom-target context.
-fn synthetic_query_environment(
+pub(super) fn fact_environment(
     env: &[(OsString, OsString)],
-    custom: bool,
+    custom_target: bool,
 ) -> Vec<(OsString, OsString)> {
-    let mut result = env
-        .iter()
+    // These are compiler/loader inputs, not arbitrary build metadata. The
+    // root parser, version, target and CPU queries never run caller macros.
+    env.iter()
         .filter(|(name, _)| {
             name.starts_with("LD_")
                 || matches!(
                     name.to_str(),
                     Some(
-                        "PATH" | "DYLD_LIBRARY_PATH" | "DYLD_FALLBACK_LIBRARY_PATH" | "CLIPPY_ARGS"
+                        "PATH"
+                            | "GLIBC_TUNABLES"
+                            | "DYLD_LIBRARY_PATH"
+                            | "DYLD_FALLBACK_LIBRARY_PATH"
+                            | "CLIPPY_ARGS"
+                            | "RUSTC_BOOTSTRAP"
                     )
                 )
-                || (custom && name == "RUST_TARGET_PATH")
+                || (custom_target && name == "RUST_TARGET_PATH")
         })
         .cloned()
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+fn synthetic_query_environment(
+    env: &[(OsString, OsString)],
+    custom: bool,
+) -> Vec<(OsString, OsString)> {
+    let mut result = fact_environment(env, custom);
     // This is private compiler introspection, not the caller's compilation.
+    result.retain(|(name, _)| name != "RUSTC_BOOTSTRAP");
     result.push(("RUSTC_BOOTSTRAP".into(), "1".into()));
-    result
+    effective_environment(result)
 }
 
 /// Internal compiler introspection may use unstable print-only options.
@@ -1502,17 +1495,12 @@ fn compiler_execution_environment(
     if cfg!(target_os = "linux") && !observed.contains(OsStr::new("LLVM_PROFILE_FILE")) {
         result.push(("LLVM_PROFILE_FILE".into(), "/dev/null".into()));
     }
-    // Explicit Rust env!/option_env! observations are source inputs.
-    // For the unobserved compiler clock use the same normalized epoch as C.
+    // Explicit source observations retain the real clock. Otherwise the
+    // compiler runs in its stable private environment: an inherited build
+    // timestamp does not change a Rust frontend or its output-name queries.
     if !observed.contains(OsStr::new("SOURCE_DATE_EPOCH")) {
-        let epoch = super::c_driver_environment::normalize_epoch(
-            env.iter()
-                .rev()
-                .find(|(name, _)| name == "SOURCE_DATE_EPOCH")
-                .map(|(_, value)| value.as_os_str()),
-        );
         result.retain(|(name, _)| name != "SOURCE_DATE_EPOCH");
-        result.push(("SOURCE_DATE_EPOCH".into(), epoch));
+        result.push(("SOURCE_DATE_EPOCH".into(), "0".into()));
     }
     effective_environment(result)
 }
@@ -3771,42 +3759,50 @@ where
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        let compiler_shlibs_digests: Cow<'_, [ContentId]> =
-            if let Some(generation) = managed_generation {
-                let environment = native
-                    .context("managed Rust environment")?
-                    .managed_environment()?
-                    .context("managed Rust environment")?;
-                let compiler = environment
-                    .compiler(&self.executable)?
-                    .context("managed Rust compiler")?;
-                Cow::Owned(vec![generation, compiler.digest])
-            } else if let Some(native) = &native {
-                let executable = self.executable.clone();
-                let sysroot = self.sysroot.clone();
-                let directory = cwd.clone();
-                let environment = compiler_execution_environment(
-                    &env_vars,
-                    &HashSet::new(),
-                    &self.parsed_args.crate_name,
-                    is_clippy_driver(&executable),
-                );
-                let files = {
-                    use crate::server::activity::{IntervalKind, TraceInterval};
-                    let _interval = TraceInterval::new(IntervalKind::RustCompilerClosure);
-                    super::preparation::blocking(pool, move || {
-                        native_rust_compiler_files(&executable, &sysroot, &directory, &environment)
-                    })
-                    .await??
-                };
-                let digests = native
-                    .hash_compiler_inputs(&files, &self.sysroot, pool)
-                    .await?;
-                crate::server::activity::compiler_libraries(&files, &digests);
-                Cow::Owned(digests)
-            } else {
-                Cow::Borrowed(self.compiler_shlibs_digests.as_slice())
+        let compiler_shlibs_digests: Cow<'_, [ContentId]> = if let Some(generation) =
+            managed_generation
+        {
+            let environment = native
+                .context("managed Rust environment")?
+                .managed_environment()?
+                .context("managed Rust environment")?;
+            let compiler = environment
+                .compiler(&self.executable)?
+                .context("managed Rust compiler")?;
+            Cow::Owned(vec![generation, compiler.digest])
+        } else if let Some(native) = &native
+            && (native.planned().is_none()
+                || self.parsed_args.crate_name.is_empty()
+                || self.parsed_args.link_mode != RustLinkMode::None
+                || compilation_target(&self.parsed_args.arguments, &self.host, &cwd)? != self.host
+                || NativeCpuField::Target.requested(&self.parsed_args.arguments)
+                || NativeCpuField::Tune.requested(&self.parsed_args.arguments))
+        {
+            let executable = self.executable.clone();
+            let sysroot = self.sysroot.clone();
+            let directory = cwd.clone();
+            let environment = compiler_execution_environment(
+                &env_vars,
+                &HashSet::new(),
+                &self.parsed_args.crate_name,
+                is_clippy_driver(&executable),
+            );
+            let files = {
+                use crate::server::activity::{IntervalKind, TraceInterval};
+                let _interval = TraceInterval::new(IntervalKind::RustCompilerClosure);
+                super::preparation::blocking(pool, move || {
+                    native_rust_compiler_files(&executable, &sysroot, &directory, &environment)
+                })
+                .await??
             };
+            let digests = native
+                .hash_compiler_inputs(&files, &self.sysroot, pool)
+                .await?;
+            crate::server::activity::compiler_libraries(&files, &digests);
+            Cow::Owned(digests)
+        } else {
+            Cow::Borrowed(self.compiler_shlibs_digests.as_slice())
+        };
         #[cfg(not(all(
             feature = "dist-client",
             target_os = "linux",
@@ -3906,10 +3902,15 @@ where
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let root_identity = None;
         if self.parsed_args.crate_name.is_empty() {
+            let fact_env = if root_identity.is_some() {
+                fact_environment(&env_vars, target_spec.is_some())
+            } else {
+                env_vars.clone()
+            };
             self.parsed_args.crate_name = CompilerQuery {
                 executable: &self.executable,
                 cwd: &cwd,
-                environment: &env_vars,
+                environment: &fact_env,
                 pool,
             }
             .crate_name(
@@ -4101,7 +4102,10 @@ where
             if native_discovery && self.parsed_args.link_mode != RustLinkMode::None {
                 let unstable = native_unstable_permission(&self.version, &env_vars)
                     .allows(Some(&self.parsed_args.crate_name));
-                let query_env = compiler_query_environment(&env_vars, unstable);
+                let query_env = compiler_query_environment(
+                    &fact_environment(&env_vars, target_spec.is_some()),
+                    unstable,
+                );
                 let types = crate_types::discover(
                     &effective_arguments,
                     self.stdin.as_deref(),
@@ -4219,6 +4223,33 @@ where
             // worker execution, not just in the result identity.
             normalize_virtual_source_locations(&mut effective_arguments, &self.version);
         }
+
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        if let Some(native) = native
+            && let Some(plan) = native.planned()
+        {
+            eligibility.require_ready()?;
+            if let Some(paths) = canonical_paths.as_mut()
+                && !paths.preserve_literal_namespaces(
+                    native.literal_paths().iter().map(PathBuf::as_path),
+                )
+            {
+                canonical_paths = None;
+            }
+            return self.lower_planned(
+                plan,
+                cwd,
+                env_vars,
+                target,
+                effective_arguments,
+                canonical_paths,
+                target_spec.cloned(),
+                dlltool_plan,
+                clippy_policy,
+                external_linkers,
+            );
+        }
+
         // Validate the original argument set during discovery before removing
         // caller-specific dependency emission and artifact notifications from
         // the actual native compiler action.
@@ -4380,11 +4411,7 @@ where
                     })
                     .await
                 };
-            let declared_environment = if native_discovery {
-                declared_rust_environment(&env_vars)
-            } else {
-                Vec::new()
-            };
+            let declared_environment = declared_rust_environment(&env_vars);
             let mut observed = declared_environment
                 .iter()
                 .map(|(name, _)| name.clone())
@@ -4679,46 +4706,46 @@ where
         // Reuse the initial link-aware dep-info targets when available. Other
         // output contracts still require their own compiler query in the original
         // namespace, before selecting a canonical input layout.
-        let discover_outputs = |identity: Option<[u8; 32]>| {
-            let parsed = &self.parsed_args;
-            let stdin = self.stdin.as_deref();
-            let executable = &self.executable;
-            let cwd = &cwd;
-            let env_vars = &env_vars;
-            let arguments = &prepass_os_string_arguments;
-            async move {
-                if link_names.is_some() {
-                    return Ok(None);
-                }
-                if parsed.exact_outputs {
-                    let query_env = compiler_query_environment(env_vars, unstable_options);
-                    return outputs::discover(
-                        parsed, stdin, creator, executable, cwd, &query_env, identity,
+        let discover_outputs =
+            |identity: Option<[u8; 32]>, environment: Vec<(OsString, OsString)>| {
+                let parsed = &self.parsed_args;
+                let stdin = self.stdin.as_deref();
+                let executable = &self.executable;
+                let cwd = &cwd;
+                let arguments = &prepass_os_string_arguments;
+                async move {
+                    if link_names.is_some() {
+                        return Ok(None);
+                    }
+                    if parsed.exact_outputs {
+                        let query_env = compiler_query_environment(&environment, unstable_options);
+                        return outputs::discover(
+                            parsed, stdin, creator, executable, cwd, &query_env, identity,
+                        )
+                        .await
+                        .map(Some);
+                    }
+                    if let Some(metadata) = &parsed.metadata_only_output {
+                        return Ok(Some(vec![metadata.clone()]));
+                    }
+                    let arguments = arguments
+                        .iter()
+                        .flat_map(|(arg, val)| iter::once(arg).chain(val.as_ref()))
+                        .cloned()
+                        .collect();
+                    get_compiler_outputs(
+                        stdin,
+                        creator,
+                        executable,
+                        arguments,
+                        cwd,
+                        &environment,
+                        identity.map(ContentId),
                     )
                     .await
-                    .map(Some);
+                    .map(Some)
                 }
-                if let Some(metadata) = &parsed.metadata_only_output {
-                    return Ok(Some(vec![metadata.clone()]));
-                }
-                let arguments = arguments
-                    .iter()
-                    .flat_map(|(arg, val)| iter::once(arg).chain(val.as_ref()))
-                    .cloned()
-                    .collect();
-                get_compiler_outputs(
-                    stdin,
-                    creator,
-                    executable,
-                    arguments,
-                    cwd,
-                    env_vars,
-                    identity.map(ContentId),
-                )
-                .await
-                .map(Some)
-            }
-        };
+            };
 
         // Foreign actions already have a source dependency pass. Reuse its
         // actual content identities instead of independently witnessing a
@@ -4727,7 +4754,7 @@ where
             if native_discovery {
                 Ok(None)
             } else {
-                discover_outputs(None).await
+                discover_outputs(None, env_vars.clone()).await
             }
         };
 
@@ -4764,8 +4791,20 @@ where
             // Include the complete discovered source/extern/target closure
             // and the original effective invocation. Output paths are the
             // caller's real destinations, never the temporary query roots.
+            let mut query_environment = compiler_link_environment(
+                &env_vars,
+                &env_dep_names,
+                &self.parsed_args.crate_name,
+                is_clippy_driver(&self.executable),
+                self.parsed_args.link_mode == RustLinkMode::Whole,
+            );
+            super::rust_target::normalize_search_environment(
+                &mut query_environment,
+                &env_dep_names,
+                named_target.as_ref(),
+            );
             let identity = sccache_binary_codec::encoding().digest(
-                b"sccache rust output contract v1",
+                b"sccache rust output contract v2",
                 &(
                     compiler_identity,
                     &cwd,
@@ -4775,16 +4814,16 @@ where
                         .iter()
                         .flat_map(Argument::iter_os_strings)
                         .collect::<Vec<_>>(),
-                    &env_vars,
+                    &query_environment,
                     self.stdin.as_deref().map(ContentId::of),
                     (&source_files, &source_hashes),
                     (&abs_externs, &extern_hashes),
                     (&target_json_files, &target_json_hash),
                 ),
             )?;
-            discover_outputs(Some(identity)).await?
+            discover_outputs(Some(identity), query_environment).await?
         } else if native_discovery && linked_outputs.is_none() {
-            discover_outputs(None).await?
+            discover_outputs(None, env_vars.clone()).await?
         } else {
             outputs
         };
@@ -5245,19 +5284,21 @@ where
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let _ = artifacts;
 
-        // Scheduling controls for qualified ordinary rustc invocations are
-        // worker policy, not result inputs. The dependency pass validated the
-        // original arguments; lower them before both hashing and execution so
-        // runtime receipts bind the same actual declaration. Keep the original
-        // controls for opaque compiler code and native linker invocations.
-        let normalize_jobs = native_discovery
+        // The dependency pass validated the original invocation. Lower its
+        // independent semantic fields before both hashing and execution,
+        // including linked actions, so the exact runtime context cannot undo
+        // the frontend's canonical argument identity.
+        let normalize_execution = native_discovery
             && !opaque
             && !is_clippy_driver(&self.executable)
             && !self.parsed_args.exact_outputs
-            && self.parsed_args.link_mode == RustLinkMode::None
             && super::rust_key_arguments::parallel_frontend_qualified(&self.version);
-        if normalize_jobs {
-            effective_arguments.retain(|argument| !execution_parallelism_argument(argument));
+        if normalize_execution {
+            // Scheduling controls for ordinary non-linking rustc invocations
+            // are worker policy. Keep them for native linker invocations.
+            if self.parsed_args.link_mode == RustLinkMode::None {
+                effective_arguments.retain(|argument| !execution_parallelism_argument(argument));
+            }
             normalize_native_execution_arguments(&mut effective_arguments)?;
         }
         let hash_os_string_arguments = effective_arguments
@@ -5495,21 +5536,19 @@ where
         }
         m.audit_field("sccache.key.target_json");
         hash_rust_input_group(&mut m, b"rust-target-json-v2", &target_json_hash);
-        // 8. Environment variables: Hash all environment variables listed in the rustc dep-info
-        //    output. Additionally also has all environment variables starting with `CARGO_`,
-        //    since those are not listed in dep-info but affect cacheability.
+        // 8. Source observations and effective compiler controls are inputs.
+        // Cargo is an orchestrator; the spelling of an environment variable
+        // is not evidence that the compiler consumed its value.
         m.audit_field("sccache.key.observed_environment");
         env_deps.sort();
         env_deps.dedup();
-        let native_execution = native_discovery.then(|| {
-            compiler_link_environment(
-                &env_vars,
-                &env_dep_names,
-                &self.parsed_args.crate_name,
-                is_clippy_driver(&self.executable),
-                self.parsed_args.link_mode == RustLinkMode::Whole,
-            )
-        });
+        let execution = compiler_link_environment(
+            &env_vars,
+            &env_dep_names,
+            &self.parsed_args.crate_name,
+            is_clippy_driver(&self.executable),
+            self.parsed_args.link_mode == RustLinkMode::Whole,
+        );
         // Empty sets add no identity. rustc reports unset and empty distinctly;
         // neither the caller environment nor an old-layout salt is necessary.
         if !env_deps.is_empty() {
@@ -5523,52 +5562,38 @@ where
             .cloned()
             .collect();
         env_vars.sort();
-        // In canonical mode, hash Cargo's semantic defaults rather than whether
-        // CARGO_HOME/CARGO_TARGET_DIR happened to be explicitly exported by the
-        // invoking Cargo wrapper. Their physical roots are already represented by
-        // CanonicalRustPaths, and direct env!/option_env! observations remain in
-        // env_deps above and are therefore still hashed exactly as observed.
-        m.audit_field("sccache.key.cargo_environment");
-        if !native_discovery {
-            for (var, val) in rust_cargo_env_for_hash(&env_vars, canonical_paths.as_ref()) {
-                var.hash(&mut HashToDigest { digest: &mut m });
-                m.update(b"=");
-                val.hash(&mut HashToDigest { digest: &mut m });
-            }
+        m.audit_field("sccache.key.compiler_environment");
+        m.delimiter(b"native-compiler-environment-contract-v3");
+        // The pinned rustc/LLVM compiler does not consume an epoch
+        // for ordinary Rust codegen. Keep it when opaque macros or
+        // unsplit native linking can actually consume it.
+        let epoch_needed =
+            opaque || (!metadata_inputs_only && self.parsed_args.link_mode != RustLinkMode::Split);
+        if opaque {
+            // Older opaque compiler results could have observed physical
+            // source mtimes or permissions. Do not reuse those results
+            // across the new deterministic input metadata contract.
+            m.delimiter(b"native-opaque-input-metadata-v1");
         }
-        if let Some(execution) = &native_execution {
-            m.delimiter(b"native-compiler-environment-contract-v3");
-            // The pinned rustc/LLVM compiler does not consume an epoch
-            // for ordinary Rust codegen. Keep it when opaque macros or
-            // unsplit native linking can actually consume it.
-            let epoch_needed = opaque
-                || (!metadata_inputs_only && self.parsed_args.link_mode != RustLinkMode::Split);
-            if opaque {
-                // Older opaque compiler results could have observed physical
-                // source mtimes or permissions. Do not reuse those results
-                // across the new deterministic input metadata contract.
-                m.delimiter(b"native-opaque-input-metadata-v1");
+        for (name, value) in &execution {
+            if env_deps.iter().any(|(observed, _)| observed == name) {
+                continue;
             }
-            for (name, value) in execution {
-                if env_deps.iter().any(|(observed, _)| observed == name) {
-                    continue;
-                }
-                if name == "RUSTC_BOOTSTRAP"
-                    || (epoch_needed && name == "SOURCE_DATE_EPOCH")
-                    || (opaque
-                        && matches!(
-                            name.to_str(),
-                            Some(
-                                "CARGO_PKG_NAME"
-                                    | "CARGO_PKG_VERSION"
-                                    | "CARGO_CRATE_NAME"
-                                    | "CARGO_BIN_NAME"
-                            )
-                        ))
-                {
-                    name.hash(&mut HashToDigest { digest: &mut m });
-                    value.hash(&mut HashToDigest { digest: &mut m });
-                }
+            if name == "RUSTC_BOOTSTRAP"
+                || (epoch_needed && name == "SOURCE_DATE_EPOCH")
+                || (opaque
+                    && matches!(
+                        name.to_str(),
+                        Some(
+                            "CARGO_PKG_NAME"
+                                | "CARGO_PKG_VERSION"
+                                | "CARGO_CRATE_NAME"
+                                | "CARGO_BIN_NAME"
+                        )
+                    ))
+            {
+                name.hash(&mut HashToDigest { digest: &mut m });
+                value.hash(&mut HashToDigest { digest: &mut m });
             }
         }
         m.audit_field("sccache.key.clippy_environment");
@@ -5919,6 +5944,8 @@ where
             key,
             compilation: Box::new(RustCompilation {
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                planned: false,
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 incremental: self.parsed_args.incremental == IncrementalMode::WorkerPrivate,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 standalone_source_projection,
@@ -6165,6 +6192,11 @@ impl Compilation for RustCompilation {
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn native_omit_dep_info_target(&self) -> bool {
+        omit_dep_info_target(&self.arguments)
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_delivery_messages(&self) -> (Vec<u8>, Vec<u8>) {
         (
             self.delivery.discovery.clone(),
@@ -6219,6 +6251,7 @@ impl Compilation for RustCompilation {
             executable,
             cwd,
             native_link,
+            planned,
             ..
         } = *self;
         let physical_sysroot = sysroot.canonicalize()?;
@@ -6247,7 +6280,7 @@ impl Compilation for RustCompilation {
             executable,
             cwd,
             environment: env_vars,
-            preserve_libraries: env_dep_names.contains(OsStr::new("LD_LIBRARY_PATH")),
+            preserve_libraries: planned || env_dep_names.contains(OsStr::new("LD_LIBRARY_PATH")),
         };
         let (codegen_only, link_metadata, link_archives) =
             native_link.map_or_else(Default::default, |layout| {
@@ -7384,15 +7417,12 @@ impl RustToolchainPackager {
         environment: &crate::server::shared::installations::ManagedEnvironment,
     ) -> Result<bool> {
         use std::os::unix::ffi::OsStrExt;
-        let tree = environment.tree()?;
+        let layout = environment.layout()?;
         for dependency in self.dlltool_files.iter().chain(&self.declared_inputs) {
             let Ok(path) = dependency.strip_prefix("/") else {
                 return Ok(false);
             };
-            if !tree
-                .manifest()
-                .entries
-                .contains_key(path.as_os_str().as_bytes())
+            if layout.entry(path.as_os_str().as_bytes()).is_none()
                 && environment.file(dependency)?.is_none()
             {
                 return Ok(false);
@@ -7764,6 +7794,9 @@ mod test {
                 ("OUT_DIR".into(), path.into()),
                 ("LD_LIBRARY_PATH".into(), "/compiler/lib".into()),
                 ("CLIPPY_ARGS".into(), "--cap-lints=allow".into()),
+                ("ARBITRARY_BUILD_INPUT".into(), name.into()),
+                ("HOME".into(), path.into()),
+                ("SOURCE_DATE_EPOCH".into(), name.into()),
             ]
         };
         let first = cpu_query_environment(&environment("first", "/first"));
@@ -10465,29 +10498,29 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
 
     #[test]
     fn rust_cache_key_tracks_semantic_inputs_and_ignores_operational_environment() -> Result<()> {
-        use ar::{Builder, Header};
         let f = TestFixture::new();
         let source = f.touch("foo.rs")?;
         let dependency = f.touch("bar.rs")?;
         let external = f.touch("bar.rlib")?;
-        let write_archive = |byte: u8| -> Result<()> {
-            create_file(f.tempdir.path(), "libbaz.a", |file| {
-                let mut builder = Builder::new(file);
-                builder.append(
-                    &Header::new(b"baz.o".to_vec(), 1024),
-                    io::repeat(byte).take(1024),
-                )?;
-                Ok(())
-            })?;
-            Ok(())
-        };
+        let write_archive = |byte| write_hash_key_archive(f.tempdir.path(), byte);
         write_archive(0)?;
         let runtime = single_threaded_runtime();
         let pool = runtime.handle().clone();
         let key = |compiler_digest: &str, env_vars: &[(&str, &str)]| -> Result<ContentId> {
             let mut hasher = hash_key_fixture(&f, compiler_digest);
             let creator = new_creator();
-            mock_dep_info(&creator, &["foo.rs", "bar.rs"]);
+            let observed = env_vars
+                .iter()
+                .find(|(name, _)| *name == "SOURCE_OBSERVED")
+                .map(|(_, value)| (*value).to_owned());
+            next_command_calls(&creator, move |args| {
+                let mut file = File::create(mock_dep_info_destination(args)?)?;
+                writeln!(file, "blah: foo.rs bar.rs\nfoo.rs:\nbar.rs:")?;
+                if let Some(value) = &observed {
+                    writeln!(file, "# env-dep:SOURCE_OBSERVED={value}")?;
+                }
+                Ok(MockChild::new(exit_status(0), "", ""))
+            });
             mock_file_names(&creator, &["foo.rlib", "foo.a"]);
             mock_file_names(
                 &creator,
@@ -10517,6 +10550,8 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
         };
         let env = [
             ("CARGO_PKG_NAME", "foo"),
+            ("CARGO_UNRELATED_VARIABLE", "first"),
+            ("SOURCE_OBSERVED", "value"),
             ("FOO", "bar"),
             ("CARGO_REGISTRIES_A_TOKEN", "original"),
             ("CARGO_BUILD_JOBS", "1"),
@@ -10526,13 +10561,17 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             ("CARGO_BUILD_JOBS", "16"),
             ("CARGO_REGISTRIES_A_TOKEN", "renewed"),
             ("FOO", "changed"),
-            ("CARGO_PKG_NAME", "foo"),
+            ("CARGO_PKG_NAME", "other"),
+            ("CARGO_UNRELATED_VARIABLE", "second"),
+            ("SOURCE_OBSERVED", "value"),
         ];
         assert_eq!(baseline, key("compiler-a", &operational_change)?);
         assert_ne!(baseline, key("compiler-b", &env)?);
-        let mut package_change = env;
-        package_change[0].1 = "other";
-        assert_ne!(baseline, key("compiler-a", &package_change)?);
+        for (index, should_match) in [(0, true), (2, false)] {
+            let mut changed = env;
+            changed[index].1 = "other";
+            assert_eq!(baseline == key("compiler-a", &changed)?, should_match);
+        }
         for path in [source, dependency, external] {
             fs::write(&path, b"changed input")?;
             assert_ne!(
@@ -10548,6 +10587,19 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
         assert_ne!(baseline, key("compiler-a", &env)?);
         write_archive(0)?;
         assert_eq!(baseline, key("compiler-a", &env)?);
+        Ok(())
+    }
+
+    fn write_hash_key_archive(directory: &Path, byte: u8) -> Result<()> {
+        use ar::{Builder, Header};
+        create_file(directory, "libbaz.a", |file| {
+            let mut builder = Builder::new(file);
+            builder.append(
+                &Header::new(b"baz.o".to_vec(), 1024),
+                io::repeat(byte).take(1024),
+            )?;
+            Ok(())
+        })?;
         Ok(())
     }
 
@@ -11141,6 +11193,8 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
             assert!(!normalize_native_delivery_arguments(&mut arguments));
             let compilation = RustCompilation {
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                planned: false,
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 incremental: false,
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 standalone_source_projection: false,
@@ -11483,6 +11537,8 @@ const _: () = {{
             .context("canonical Rust paths are unavailable")?;
         let compilation = RustCompilation {
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            planned: false,
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
             incremental: false,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             standalone_source_projection: false,
@@ -11778,6 +11834,8 @@ const _: () = {{
 
         let compilation = RustCompilation {
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            planned: false,
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
             incremental: false,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             standalone_source_projection: false,
@@ -11873,6 +11931,8 @@ const _: () = {{
         };
 
         let compilation = RustCompilation {
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            planned: false,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             incremental: false,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -12181,8 +12241,6 @@ const _: () = {{
         ));
         let mut concrete = base.clone();
         concrete.push((name.clone(), intermediate.clone().into_os_string()));
-        let mut unrelated = base.clone();
-        unrelated.push((name.clone(), temp.path().join("other").into_os_string()));
         let paths = CanonicalRustPaths::from_env_with_output_dir(
             &base,
             &root,
@@ -12194,14 +12252,6 @@ const _: () = {{
         assert_eq!(
             paths.intermediate_root.as_deref(),
             Some(intermediate.as_path())
-        );
-        let hash_env = rust_cargo_env_for_hash(&base, Some(&paths));
-        assert_eq!(hash_env, rust_cargo_env_for_hash(&template, Some(&paths)));
-        assert_eq!(hash_env, rust_cargo_env_for_hash(&concrete, Some(&paths)));
-        assert_ne!(hash_env, rust_cargo_env_for_hash(&unrelated, Some(&paths)));
-        assert_ne!(
-            rust_cargo_env_for_hash(&base, None),
-            rust_cargo_env_for_hash(&template, None)
         );
         for env in [&base, &template, &concrete] {
             let rewritten = paths.env_to_canonical(env);
@@ -12898,7 +12948,7 @@ version='2.0.0'
         };
         assert_eq!(execution(&[]), execution(&explicit));
         assert_eq!(execution(&explicit), execution(&canonical));
-        assert_ne!(execution(&canonical), execution(&other));
+        assert_eq!(execution(&canonical), execution(&other));
         let observed = HashSet::from(["SOURCE_DATE_EPOCH".into()]);
         assert_ne!(
             compiler_execution_environment(&[], &observed, "foo", false),

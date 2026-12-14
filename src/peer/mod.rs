@@ -1669,7 +1669,7 @@ fn collect_candidates(
         };
         let estimate = native_estimate(
             forecast,
-            &native.input_blobs,
+            &native.input_closure,
             Peer::Node(server_id),
             transfer_plan,
         );
@@ -1760,7 +1760,7 @@ impl Scheduler {
     }
 
     fn select_candidate(
-        native_inputs: &dist::NativeInputBlobs,
+        native_inputs: &dist::NativeInputClosure,
         transfer_plan: &NativeTransferPlan<'_>,
         servers: &HashMap<ServerId, ServerDetails>,
         candidates: &CandidateSet,
@@ -1790,7 +1790,7 @@ impl Scheduler {
         assigned_at: Instant,
     ) -> Result<std::result::Result<PreparedPlacement, NoCapacity>> {
         let platform = assignment.spec.platform;
-        let inputs = &assignment.input_blobs;
+        let inputs = &assignment.input_closure;
         let class = placement::ActionClass::from_spec(&assignment.spec)?;
         let snapshot = {
             let servers = self
@@ -2199,9 +2199,7 @@ impl Scheduler {
             let Some(assigned) = server.jobs_assigned.get(&job) else {
                 return;
             };
-            server
-                .recent_residency
-                .record_inputs(assigned.inputs.iter(), now);
+            server.recent_residency.record_inputs(&assigned.inputs, now);
             let Ok(blobs) = manifest.blobs() else {
                 return;
             };
@@ -2435,6 +2433,38 @@ impl Scheduler {
 
 #[async_trait::async_trait]
 impl SchedulerIncoming for Scheduler {
+    fn placement_package_inputs(
+        &self,
+        assignment: &NativeAssignment,
+    ) -> Result<Arc<dist::NativeInputBlobs>> {
+        let eligible = {
+            let servers = self
+                .servers
+                .lock()
+                .map_err(|_| anyhow::anyhow!("servers mutex poisoned"))?;
+            servers
+                .values()
+                .filter(|details| {
+                    details.capabilities.supports_command(
+                        assignment.spec.platform,
+                        assignment.spec.command.address_space,
+                    ) && details.native_headroom() != 0
+                        && details
+                            .capabilities
+                            .native_placement
+                            .package_limits
+                            .is_some()
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        Ok(placement::package_placement_inputs(
+            eligible.iter(),
+            &assignment.input_closure,
+            assignment.input_totals.blobs,
+        ))
+    }
+
     async fn handle_alloc_native_job(
         self: Arc<Self>,
         requester: &dyn SchedulerOutgoing,
@@ -2497,7 +2527,7 @@ impl SchedulerIncoming for Scheduler {
             network,
             &snapshot,
             Some(packages),
-            Some(&assignment.input_blobs),
+            Some(&assignment.input_closure),
             assignment.receiver.as_ref(),
         )
         .with_remote_fraction(remote_fraction);
@@ -2590,9 +2620,7 @@ impl SchedulerIncoming for Scheduler {
                 if detail.publication_began_at.is_none() {
                     detail.publication_began_at = Some(now);
                     if let Some(assigned) = server.jobs_assigned.get(&job) {
-                        server
-                            .recent_residency
-                            .record_inputs(assigned.inputs.iter(), now);
+                        server.recent_residency.record_inputs(&assigned.inputs, now);
                     }
                 }
             }
@@ -3049,7 +3077,7 @@ impl SchedulerIncoming for Scheduler {
                     {
                         details
                             .recent_residency
-                            .record_inputs(assigned.inputs.iter(), now);
+                            .record_inputs(&assigned.inputs, now);
                     }
                     details.native_milestone(
                         job_id,
@@ -3565,7 +3593,7 @@ mod scheduler_tests {
                     recent: &placement::RecentResidency::default(),
                     cost: placement::ActionCost::baseline(placement),
                 },
-                &inputs,
+                &inputs.clone().into(),
                 peer,
                 &plan,
             )
@@ -3900,8 +3928,8 @@ mod scheduler_tests {
             scheduler_incarnation: 0,
             trace: None,
             ticket: Ticket([42; 32]),
-            input_closure: input_blobs.clone().into(),
-            input_blobs: Arc::new(input_blobs),
+            input_totals: dist::NativeInputTotals::from_blobs(&input_blobs),
+            input_closure: input_blobs.into(),
             estimated_result_bytes: None,
             receiver: None,
             delivery_profile: None,
@@ -3944,6 +3972,62 @@ mod scheduler_tests {
                 outputs: BTreeMap::new(),
             },
         })
+    }
+
+    #[test]
+    fn package_placement_queries_only_missing_content_on_eligible_receivers() -> Result<()> {
+        use sccache::build_runtime::{BlobResidency, ContentId, PackageDeliveryLimits};
+        let scheduler = Scheduler::new();
+        let hot = ContentId::of(b"resident environment");
+        let cold = ContentId::of(b"missing source");
+        let assignment =
+            native_test_assignment(test_platform(), BTreeMap::from([(hot, 100), (cold, 1)]))?;
+        let limits = PackageDeliveryLimits {
+            max_archive_bytes: 1 << 20,
+            max_expanded_bytes: 1 << 24,
+            max_entries: 1000,
+            parallelism: 4,
+        };
+        let register = |id, nonce, capabilities| {
+            scheduler.handle_heartbeat_server(
+                ServerId::from_digest([id; 32]),
+                nonce,
+                4.0,
+                &[],
+                Box::new(TestJobAuthorizer),
+                capabilities,
+            )
+        };
+        let mut warm = test_capabilities();
+        warm.native_placement.package_limits = Some(limits);
+        let mut filter = BlobResidency::for_count(128).context("residency filter")?;
+        filter.insert(hot);
+        assert!(!filter.may_contain(cold));
+        warm.native_placement.residency = Some(filter.clone());
+        let nonce = ServerNonce::new();
+        register(1, nonce.clone(), warm.clone())?;
+        // A cold worker without package support cannot benefit from the query.
+        register(2, ServerNonce::new(), test_capabilities())?;
+        let mut incompatible = test_capabilities();
+        incompatible.native_platform = Some(ContentId::of(b"other platform"));
+        incompatible.native_placement.package_limits = Some(limits);
+        register(3, ServerNonce::new(), incompatible)?;
+        assert_eq!(
+            scheduler.placement_package_inputs(&assignment)?.as_ref(),
+            &BTreeMap::from([(cold, 1)])
+        );
+        filter.insert(cold);
+        warm.native_placement.residency = Some(filter);
+        register(1, nonce, warm)?;
+        assert!(scheduler.placement_package_inputs(&assignment)?.is_empty());
+        let mut missing = test_capabilities();
+        missing.native_placement.package_limits = Some(limits);
+        register(4, ServerNonce::new(), missing)?;
+        assert_eq!(
+            scheduler.placement_package_inputs(&assignment)?.as_ref(),
+            &BTreeMap::from([(hot, 100), (cold, 1)])
+        );
+        Ok(())
     }
 
     fn fixture_blob_sources(

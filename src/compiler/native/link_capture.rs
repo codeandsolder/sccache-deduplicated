@@ -94,14 +94,18 @@ pub(super) struct LiveLinkSnapshots {
 /// toolchain and caller files are still planned against the origin.
 pub(super) struct LinkProbeScope {
     observed: bool,
-    root: TreeManifest,
+    root: Arc<TreeManifest>,
     mounts: BTreeMap<BuildPath, PreparedTree>,
     writable: BTreeSet<BuildPath>,
 }
 
 impl LinkProbeScope {
     pub(super) fn new(plan: &CompilerPlan) -> Result<Self> {
-        let root = plan.spec.root.recipe.compose_prepared(&plan.inputs)?;
+        let root = if let Some(cached) = plan.current_namespace() {
+            cached.namespace.prepared.shared_manifest()
+        } else {
+            Arc::new(plan.spec.root.recipe.compose_prepared(&plan.inputs)?)
+        };
         let mounts = plan
             .spec
             .mounts
@@ -506,7 +510,7 @@ mod tests {
         let absent = BuildPath::new(b"/out/mounted/missing.o".to_vec())?;
         let mut scope = LinkProbeScope {
             observed: true,
-            root,
+            root: Arc::new(root),
             mounts: BTreeMap::from([(mount.clone(), mounted.prepare()?)]),
             writable: BTreeSet::from([BuildPath::new(b"/out".to_vec())?]),
         };
@@ -558,7 +562,7 @@ mod tests {
         root.validate()?;
         let scope = LinkProbeScope {
             observed: true,
-            root,
+            root: Arc::new(root),
             mounts: BTreeMap::new(),
             writable: BTreeSet::from([BuildPath::new(b"/tmp".to_vec())?]),
         };
@@ -605,7 +609,7 @@ mod tests {
         root.validate()?;
         let scope = Arc::new(LinkProbeScope {
             observed: true,
-            root,
+            root: Arc::new(root),
             mounts: BTreeMap::new(),
             writable: BTreeSet::from([BuildPath::new(b"/tmp".to_vec())?]),
         });

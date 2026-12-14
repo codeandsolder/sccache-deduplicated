@@ -18,7 +18,9 @@ use std::{
 
 #[cfg(feature = "dist-server")]
 mod images;
+mod layout;
 mod libraries;
+pub use layout::PreparedEnvironment;
 use libraries::Groups;
 pub use libraries::LibraryGroup;
 
@@ -30,9 +32,9 @@ pub(super) fn identity(file: &File) -> Result<Generation> {
     Ok((metadata.dev(), metadata.ino()))
 }
 
-// Root admission transfers only the complete first three levels (including
-// lib/rustlib's direct children), group summaries and hardlink provenance.
-// Deeper paths are looked up exactly in the same live generation.
+// The image admission index contains compiler roles and component identities.
+// Standalone installations additionally carry their shallow lookup index and
+// selectable Rust library groups.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Index {
     pub tree: TreeId,
@@ -41,6 +43,7 @@ pub struct Index {
     pub targets: BTreeSet<String>,
     compilers: BTreeMap<TreePath, IndexedCompiler>,
     pub libraries: BTreeMap<TreePath, LibraryGroup>,
+    layout: Option<layout::ImageLayout>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -82,6 +85,7 @@ impl Index {
         targets: BTreeSet<String>,
         compilers: BTreeMap<TreePath, crate::build_runtime::CompilerDriver>,
         libraries: BTreeMap<TreePath, LibraryGroup>,
+        layout: Option<layout::ImageLayout>,
     ) -> Result<Self> {
         let compilers = compilers
             .into_iter()
@@ -93,12 +97,15 @@ impl Index {
             .collect::<Result<_>>()?;
         Ok(Self {
             tree: id,
-            entries: tree
-                .entries
-                .iter()
-                .filter(|(path, _)| shallow(path.as_bytes()))
-                .map(|(path, entry)| (path.clone(), entry.clone()))
-                .collect(),
+            entries: if layout.is_some() {
+                BTreeMap::new()
+            } else {
+                tree.entries
+                    .iter()
+                    .filter(|(path, _)| shallow(path.as_bytes()))
+                    .map(|(path, entry)| (path.clone(), entry.clone()))
+                    .collect()
+            },
             linked: tree
                 .entries
                 .values()
@@ -110,7 +117,12 @@ impl Index {
             targets,
             compilers,
             libraries,
+            layout,
         })
+    }
+
+    fn caches_shallow(&self, path: &[u8]) -> bool {
+        self.layout.is_none() && shallow(path)
     }
 }
 
@@ -172,8 +184,9 @@ pub(super) struct Mounted {
     index: Index,
     encoded: File,
     root: RetainedTreeMetadata,
-    root_manifest: File,
+    root_manifest: std::sync::OnceLock<File>,
     groups: Groups,
+    _component_leases: Vec<Arc<crate::build_runtime::TreeLease>>,
 }
 
 enum InstallationSource {
@@ -208,12 +221,20 @@ impl Mounted {
         self.source.lease().open_physical(blob.id)
     }
 
+    fn root_manifest(&self) -> Result<&File> {
+        if let Some(file) = self.root_manifest.get() {
+            return Ok(file);
+        }
+        let file = super::probe_artifact::encode(&self.root)?;
+        Ok(self.root_manifest.get_or_init(|| file))
+    }
+
     pub(super) fn library_files(&self, trees: &[TreeId]) -> Result<Vec<&File>> {
         trees
             .iter()
             .map(|id| {
                 if *id == self.index.tree {
-                    Ok(&self.root_manifest)
+                    self.root_manifest()
                 } else {
                     Ok(&self.groups.get(id)?.encoded)
                 }
@@ -337,7 +358,7 @@ impl Installations {
         compilers: BTreeMap<TreePath, crate::build_runtime::CompilerDriver>,
     ) -> Result<()> {
         let generation = identity(mount.root())?;
-        let mounted = Self::describe(InstallationSource::Mount(mount), targets, compilers)?;
+        let mounted = Self::describe(InstallationSource::Mount(mount), targets, compilers, None)?;
         ensure!(
             generations.insert(generation, mounted).is_none(),
             "duplicate installation generation"
@@ -350,26 +371,40 @@ impl Installations {
         source: InstallationSource,
         targets: BTreeSet<String>,
         compilers: crate::build_runtime::CompilerDescriptors,
+        image_store: Option<&crate::build_runtime::NativeStore>,
     ) -> Result<Arc<Mounted>> {
         let tree = source.lease().manifest();
-        let mut groups = Groups::new(tree)?;
+        let mut groups = if image_store.is_some() {
+            Groups::default()
+        } else {
+            Groups::new(tree)?
+        };
+        let mut component_leases = Vec::new();
+        let layout = image_store
+            .map(|store| -> Result<_> {
+                let layout = layout::ImageLayout::publish(tree, &mut groups)?;
+                component_leases = layout.retain(store, &groups)?;
+                Ok(layout)
+            })
+            .transpose()?;
         let index = Index::new(
             source.lease().id(),
             tree,
             targets,
             compilers,
             std::mem::take(&mut groups.selections),
+            layout,
         )?;
         let encoded = super::probe_artifact::encode(&index)?;
         let root = RetainedTreeMetadata::from_lease(source.lease());
-        let root_manifest = super::probe_artifact::encode(&root)?;
         Ok(Arc::new(Mounted {
             source,
             index,
             encoded,
             root,
-            root_manifest,
+            root_manifest: std::sync::OnceLock::new(),
             groups,
+            _component_leases: component_leases,
         }))
     }
 
@@ -530,7 +565,7 @@ pub const ENVIRONMENT_ROOT: &str = "/run/sccache-environment";
 /// A complete immutable build environment, not a mutable compiler inventory.
 pub struct ManagedEnvironment {
     proof: Proof,
-    tree: std::sync::OnceLock<crate::build_runtime::PreparedTree>,
+    layout: std::sync::OnceLock<Arc<PreparedEnvironment>>,
 }
 
 impl ManagedEnvironment {
@@ -546,7 +581,7 @@ impl ManagedEnvironment {
         let proof = admit(&descriptor)?.context("selected build environment is not admitted")?;
         Ok(Some(Self {
             proof,
-            tree: std::sync::OnceLock::new(),
+            layout: std::sync::OnceLock::new(),
         }))
     }
 
@@ -554,13 +589,31 @@ impl ManagedEnvironment {
         self.proof.index.tree
     }
 
-    pub fn tree(&self) -> Result<crate::build_runtime::PreparedTree> {
-        if let Some(tree) = self.tree.get() {
-            return Ok(tree.clone());
+    /// All consumers share one decoded component index per executor.
+    /// Whole-tree metadata is needed only for a nonpartitioned installation.
+    pub fn layout(&self) -> Result<Arc<PreparedEnvironment>> {
+        if let Some(layout) = self.layout.get() {
+            return Ok(Arc::clone(layout));
         }
-        let tree = prepare_generation(&self.proof)?;
-        // A concurrent consumer can only publish the same generation.
-        Ok(self.tree.get_or_init(|| tree).clone())
+        let layout = match &self.proof.index.layout {
+            Some(layout) => layout.prepare(&self.proof)?,
+            None => PreparedEnvironment::whole(prepare_generation(&self.proof)?),
+        };
+        Ok(Arc::clone(self.layout.get_or_init(|| Arc::new(layout))))
+    }
+
+    /// Compiler grammar is indexed at installation time. The fast query
+    /// path need not construct the full tree just to recognize a driver.
+    pub(crate) fn driver(
+        &self,
+        executable: &Path,
+    ) -> Option<&crate::build_runtime::CompilerDriver> {
+        let relative = executable.strip_prefix("/").ok()?;
+        self.proof
+            .index
+            .compilers
+            .get(relative.as_os_str().as_encoded_bytes())
+            .map(|compiler| &compiler.driver)
     }
 
     /// The invocation name, not the symlink's target basename, selects
@@ -590,12 +643,10 @@ impl ManagedEnvironment {
     /// Resolve regular files using the immutable namespace, including its
     /// symlink/hardlink topology. No installed file is opened or hashed.
     pub fn file(&self, path: &Path) -> Result<Option<BlobRef>> {
-        use std::os::unix::ffi::OsStrExt;
         if !path.is_absolute() {
             return Ok(None);
         }
-        let tree = self.tree()?;
-        regular_file(tree.manifest(), path.as_os_str().as_bytes())
+        self.layout()?.file(path)
     }
 }
 
@@ -660,7 +711,7 @@ impl VerifiedRoot {
     }
 
     pub(crate) fn entry(&self, path: &[u8]) -> Result<Option<TreeEntry>> {
-        if shallow(path) {
+        if self.proof.index.caches_shallow(path) {
             return Ok(self.proof.index.entries.get(path).cloned());
         }
         if let Some(entry) = self.entries.borrow().get(path) {
@@ -694,7 +745,7 @@ impl VerifiedRoot {
         let paths = paths
             .filter_map(|path| path.strip_prefix(&self.root).ok())
             .map(|path| path.as_os_str().as_bytes())
-            .filter(|path| !shallow(path) && !cached.contains_key(*path))
+            .filter(|path| !self.proof.index.caches_shallow(path) && !cached.contains_key(*path))
             .map(|path| TreePath::new(path.to_vec()))
             .collect::<Result<BTreeSet<_>>>()?;
         drop(cached);
@@ -702,7 +753,7 @@ impl VerifiedRoot {
     }
 
     pub(crate) fn children(&self, path: &[u8]) -> Result<Entries> {
-        if within_levels(path, 2) {
+        if self.proof.index.layout.is_none() && within_levels(path, 2) {
             return Ok(subtree(&self.proof.index.entries, path, true));
         }
         self.fetch_subtree(path, true)
@@ -717,7 +768,7 @@ impl VerifiedRoot {
         self.entries.borrow_mut().extend(
             entries
                 .iter()
-                .filter(|(path, _)| !shallow(path.as_bytes()))
+                .filter(|(path, _)| !self.proof.index.caches_shallow(path.as_bytes()))
                 .map(|(path, entry)| (path.clone(), Some(entry.clone()))),
         );
         Ok(entries)

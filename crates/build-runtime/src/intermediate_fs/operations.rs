@@ -31,7 +31,7 @@ fn reply_created(reply: ReplyCreate, result: Result<(FileAttr, FileHandle)>) {
         Err(error) => reply.error(fs_error(&error)),
     }
 }
-fn xattr_reply(reply: ReplyXattr, size: u32, result: Result<Vec<u8>>) {
+pub(super) fn xattr_reply(reply: ReplyXattr, size: u32, result: Result<Vec<u8>>) {
     match result {
         Ok(bytes) if size == 0 => match u32::try_from(bytes.len()) {
             Ok(n) => reply.size(n),

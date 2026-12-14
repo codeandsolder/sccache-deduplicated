@@ -302,11 +302,37 @@ fn peer_logical_rate(
         .max(1)
 }
 
+/// Query package coverage only for blobs that could contribute to an
+/// eligible receiver's transfer estimate. Each fresh snapshot can change
+/// this subset; the actual delivery path still discovers its own misses.
+pub(super) fn package_placement_inputs<'a>(
+    candidates: impl Iterator<Item = &'a ServerDetails>,
+    requested: &dist::NativeInputClosure,
+    requested_count: u64,
+) -> std::sync::Arc<dist::NativeInputBlobs> {
+    let mut missing = dist::NativeInputBlobs::new();
+    for details in candidates {
+        let residency = pipeline::WorkerResidency::new(
+            &details.jobs_assigned,
+            &details.capabilities.native_placement,
+            &details.recent_residency,
+        );
+        residency.extend_missing(
+            dist::NativeInputClosure::distinct_trees([requested]),
+            &mut missing,
+        );
+        if u64::try_from(missing.len()).ok() == Some(requested_count) {
+            break;
+        }
+    }
+    std::sync::Arc::new(missing)
+}
+
 /// Build the bounded direct-source forecast from the exact input unions,
 /// current receiver measurements and the source's authenticated residency.
 fn direct_input_forecasts(
     servers: &HashMap<ServerId, ServerDetails>,
-    requested: Option<&dist::NativeInputBlobs>,
+    requested: Option<&dist::NativeInputClosure>,
 ) -> BTreeMap<Peer, DirectInputs> {
     let mut forecasts = BTreeMap::new();
     let now = std::time::Instant::now();
@@ -318,15 +344,20 @@ fn direct_input_forecasts(
         {
             continue;
         }
-        let mut inputs = dist::NativeInputBlobs::new();
-        inputs.extend(
-            requested
-                .into_iter()
-                .flat_map(|inputs| inputs.iter())
-                .map(|(&id, &size)| (id, size)),
+        let receiver_residency = pipeline::WorkerResidency::new(
+            &details.jobs_assigned,
+            placement,
+            &details.recent_residency,
         );
-        for tree in pipeline::queued_input_trees(&details.jobs_assigned, placement) {
-            inputs.extend(tree.iter().map(|(&id, &size)| (id, size)));
+        let mut inputs = dist::NativeInputBlobs::new();
+        receiver_residency.extend_missing(
+            dist::NativeInputClosure::distinct_trees(requested).chain(
+                pipeline::queued_input_trees(&details.jobs_assigned, placement),
+            ),
+            &mut inputs,
+        );
+        if inputs.is_empty() {
+            continue;
         }
         let mut direct = DirectInputs::new();
         for rate in &placement.peer_download_rates {
@@ -590,7 +621,7 @@ impl<'a> NativeTransferPlan<'a> {
         network: &'a NetworkSnapshot,
         servers: &HashMap<ServerId, ServerDetails>,
         packages: Option<&'a PackageCatalog>,
-        requested: Option<&dist::NativeInputBlobs>,
+        requested: Option<&dist::NativeInputClosure>,
         receiver: Option<&'a (ServerId, ClientDeliveryRates)>,
     ) -> Self {
         let worker_interfaces = worker_interfaces(servers);
@@ -635,7 +666,7 @@ impl<'a> NativeTransferPlan<'a> {
                 );
                 let traffic = pipeline::publication_forecast(
                     forecast,
-                    &dist::NativeInputBlobs::new(),
+                    &dist::NativeInputClosure::default(),
                     None,
                     rates,
                     direct_inputs.get(&Peer::Node(id)),
@@ -830,7 +861,7 @@ impl<'a> WorkerForecast<'a> {
 
 pub fn native_estimate(
     forecast: WorkerForecast<'_>,
-    requested: &dist::NativeInputBlobs,
+    requested: &dist::NativeInputClosure,
     peer: Peer,
     plan: &NativeTransferPlan<'_>,
 ) -> PlacementEstimate {

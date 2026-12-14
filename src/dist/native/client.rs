@@ -1075,7 +1075,6 @@ impl NativeCacheClient {
         use crate::build_runtime::wire::{
             DependencyDecision, DependencyDemand, DependencyDiscovery,
         };
-        let limits = spec.dependency_limits()?;
         let blob = DependencyDiscovery::reference(manifest)?;
         ensure!(
             blob.size <= self.metadata_limit,
@@ -1103,7 +1102,11 @@ impl NativeCacheClient {
         file.rewind()?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
-        let discovery = DependencyDiscovery::decode(&bytes, limits)?;
+        let discovery = DependencyDiscovery::decode(
+            &bytes,
+            spec.runtime_dependencies,
+            spec.late_link.is_some(),
+        )?;
         drop(delivery);
         match discovery {
             discovery @ (DependencyDiscovery::Runtime(_)
@@ -1203,6 +1206,7 @@ impl NativeCacheClient {
             let replaying = initial.discovers_dependencies() && !discovers;
             let query = AdmissionPolicy {
                 mode,
+                lookup_only: replaying,
                 rejected_discoveries: if discovers {
                     rejected_discoveries.clone()
                 } else {
@@ -1212,11 +1216,7 @@ impl NativeCacheClient {
             let admission = reservation.admit(trace, &spec, &query, &declared)?;
             accepted_inputs.extend(declared.keys().copied());
             declared.clear();
-            let exact_miss = replaying
-                && matches!(
-                    admission,
-                    NativeAdmission::MissingInputs { .. } | NativeAdmission::Compile { .. }
-                );
+            let exact_miss = replaying && matches!(admission, NativeAdmission::LookupMiss);
             let resumed = !matches!(admission, NativeAdmission::InFlight { .. })
                 && std::mem::replace(&mut waiting, ProducerWait::Idle) != ProducerWait::Idle;
             match admission {
@@ -1302,32 +1302,32 @@ impl NativeCacheClient {
                     )?;
                     continue;
                 }
+                NativeAdmission::LookupMiss => {
+                    ensure!(replaying, "unexpected lookup-only miss");
+                    spec = initial.clone();
+                }
                 NativeAdmission::MissingInputs { trees } => {
-                    if replaying {
-                        // This candidate has no live exact result. Do not
-                        // prepare inputs for a compilation we cannot authorize.
-                        spec = initial.clone();
-                    } else {
-                        self.check_action()?;
-                        if resumed {
-                            inputs.progress(NativeProgress::Phase(Phase::CacheLookup))?;
-                        }
-                        ensure!(
-                            accepted_inputs.is_disjoint(&trees),
-                            "scheduler requested an already accepted input"
-                        );
-                        self.declare_missing_inputs(
-                            &mut declared,
-                            &input_trees,
-                            trees,
-                            inputs,
-                            start,
-                            policy.timeout,
-                        )?;
-                        continue;
+                    ensure!(!replaying, "lookup-only admission requested input trees");
+                    self.check_action()?;
+                    if resumed {
+                        inputs.progress(NativeProgress::Phase(Phase::CacheLookup))?;
                     }
+                    ensure!(
+                        accepted_inputs.is_disjoint(&trees),
+                        "scheduler requested an already accepted input"
+                    );
+                    self.declare_missing_inputs(
+                        &mut declared,
+                        &input_trees,
+                        trees,
+                        inputs,
+                        start,
+                        policy.timeout,
+                    )?;
+                    continue;
                 }
                 NativeAdmission::Compile { ticket } => {
+                    ensure!(!replaying, "lookup-only admission reserved a compiler");
                     let pin = self.admission_pin(
                         &mut reservation,
                         ticket,
@@ -1336,14 +1336,7 @@ impl NativeCacheClient {
                         resumed,
                         inputs,
                     )?;
-                    if replaying {
-                        // Discovery only predicts the closure. An exact-result
-                        // miss must try remaining receipts before reserving
-                        // the original continuation, never compile directly
-                        // using an old receipt's inputs.
-                        drop(pin);
-                        spec = initial.clone();
-                    } else if selection.expected.is_some() && mode == ActionMode::Reuse {
+                    if selection.expected.is_some() && mode == ActionMode::Reuse {
                         // The expected receipt has no live owner. Release the
                         // ordinary reuse reservation before mandatory refresh.
                         drop(pin);
