@@ -53,6 +53,8 @@ pub struct CargoMetadataInputs {
 pub struct CompilerInputs {
     pub source: CompilerSource,
     pub cargo_metadata: Option<CargoMetadataInputs>,
+    /// Program environment supplied by build configuration and build scripts.
+    pub environment_inputs: BTreeSet<Vec<u8>>,
     /// Rust library outputs reachable through this action's crate graph.
     /// Metadata-only consumers may receive early metadata instead of an
     /// unfinished library. Paths describe outputs, not content identities.
@@ -78,6 +80,8 @@ pub struct CompilerPlanRequest {
     pub source: BuildPath,
     pub registry: Option<RegistrySourceRef>,
     pub cargo_metadata: Option<CargoMetadataInputs>,
+    /// Program environment supplied by build configuration and build scripts.
+    pub environment_inputs: BTreeSet<Vec<u8>>,
     pub artifacts: BTreeSet<BuildPath>,
     /// Graph-owned Rust search directories, including empty ones.
     pub artifact_directories: BTreeSet<BuildPath>,
@@ -94,6 +98,9 @@ impl CompilerPlanRequest {
     /// Invalid or conflicting input/output paths and undeclared early outputs.
     pub fn validate(&self, cwd: &BuildPath) -> Result<()> {
         self.source.validate()?;
+        for name in &self.environment_inputs {
+            crate::spec::validate_environment_entry(name, b"")?;
+        }
         cwd.validate()?;
         ensure!(!self.outputs.is_empty(), "compiler plan has no outputs");
         ensure!(
@@ -195,6 +202,7 @@ impl CompilerInputs {
                 receipt: projection.receipt(),
             }),
             cargo_metadata: self.cargo_metadata.clone(),
+            environment_inputs: self.environment_inputs.clone(),
             artifacts: self.artifacts.clone(),
             artifact_directories: self.artifact_directories.clone(),
             generated: self.generated.clone(),
@@ -707,6 +715,7 @@ mod tests {
             action: PlanAction::Compile {
                 inputs: CompilerInputs {
                     cargo_metadata: None,
+                    environment_inputs: BTreeSet::new(),
                     source: CompilerSource::Filesystem(PathBuf::from("/source")),
                     artifacts: BTreeSet::new(),
                     artifact_directories: BTreeSet::new(),

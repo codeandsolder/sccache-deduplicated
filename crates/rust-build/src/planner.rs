@@ -1646,7 +1646,35 @@ impl<'a> Planner<'a> {
         if !host {
             artifact_directories.insert(path(&self.output_dir(true))?);
         }
+        let mut environment_inputs = self
+            .settings
+            .document
+            .get("env")
+            .and_then(toml::Value::as_table)
+            .into_iter()
+            .flat_map(|table| table.keys())
+            .map(|name| name.as_bytes().to_vec())
+            .collect::<BTreeSet<_>>();
+        if !script && let Some(output) = self.script_result(unit)? {
+            environment_inputs.extend(output.env.keys().map(|name| name.as_bytes().to_vec()));
+        }
+        if let Some(names) = self
+            .unit_manifest(unit)
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get("sccache"))
+            .and_then(|metadata| metadata.get("environment"))
+            .and_then(toml::Value::as_array)
+        {
+            environment_inputs.extend(
+                names
+                    .iter()
+                    .filter_map(toml::Value::as_str)
+                    .map(|name| name.as_bytes().to_vec()),
+            );
+        }
         Ok(CompilerInputs {
+            environment_inputs,
             cargo_metadata: if self.uses_clippy(unit, script) {
                 self.cargo_metadata.clone()
             } else {

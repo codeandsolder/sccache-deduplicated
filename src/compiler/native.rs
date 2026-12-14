@@ -2548,7 +2548,7 @@ impl CompilerPlan {
         } = prepare_output_layout(outputs, &scratch_directories, &mut layout, cwd)?;
         let (inputs, toolchain) = packagers.discover_inputs()?;
         let gnu_driver_arguments = toolchain.gnu_driver_arguments();
-        let compiler_result = toolchain.compiler_result(identity.1);
+        let mut compiler_result = toolchain.compiler_result(identity.1);
         let unkeyed_environment = toolchain
             .source_clock_is_unkeyed()
             .then(|| b"SOURCE_DATE_EPOCH".to_vec())
@@ -2567,6 +2567,20 @@ impl CompilerPlan {
             Some(native) => native.prepare_mapping(mapped)?,
             None => mapped.prepare()?,
         };
+        if rust_argument_offset.is_some()
+            && let Some(native) = native
+            && let Some(plan) = native.planned()
+        {
+            let semantic = super::rust::planned_semantic_key(
+                plan,
+                &command,
+                &source_coordinates,
+                &inputs,
+                registry.as_ref(),
+                native,
+            )?;
+            compiler_result = Some(CompilerResultIdentity { semantic });
+        }
         let toolchain = prepare_toolchain(
             toolchain,
             toolchain_digests,
@@ -2574,6 +2588,13 @@ impl CompilerPlan {
             &mut command,
             inputs.manifest(),
         )?;
+        let additional_identity = if rust_argument_offset.is_some()
+            && native.is_some_and(|native| native.planned().is_some())
+        {
+            Some(toolchain.incremental_identity)
+        } else {
+            toolchain.additional_identity
+        };
         let PreparedExecutionLayout {
             inputs,
             root,
@@ -2595,17 +2616,12 @@ impl CompilerPlan {
             ),
         )?;
         let compiler_result = prepare_compiler_identity(
-            if scratch.is_empty() {
-                compiler_result
-            } else {
-                None
-            },
+            compiler_result,
             source_prefix_maps,
             identity.1,
             inputs[1].manifest(),
-            toolchain.additional_identity,
-        )?
-        .filter(|_| scratch.is_empty());
+            additional_identity,
+        )?;
         let spec = ExecutionSpec {
             unkeyed_environment,
             late_link: None,

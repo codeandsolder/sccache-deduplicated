@@ -47,6 +47,9 @@ impl RustHasher {
             .collect::<BTreeSet<_>>();
         inputs.extend(plan.generated.iter().map(|p| p.as_path().to_owned()));
         inputs.extend(target_spec);
+        if let Some(manifest) = super::cargo_manifest_input(&env_vars, &cwd) {
+            inputs.extend(super::cargo_manifest_declared_inputs(&manifest)?.files);
+        }
         let mut observed_dirs = Vec::new();
         if let Some(metadata) = &plan.cargo_metadata {
             anyhow::ensure!(
@@ -195,9 +198,8 @@ impl RustHasher {
             }
         });
         Ok(HashResult {
-            // The exact declared result fingerprint is owned by the native
-            // execution specification, not a second heuristic Rust key.
-            key: ContentId::of(b"native-planned-rust-v1"),
+            // The native preparation binds the actual declared input contents.
+            key: ContentId::of(b"native-planned-rust-v2"),
             compilation: Box::new(RustCompilation {
                 planned: true,
                 managed_implementation: self
@@ -352,6 +354,7 @@ mod tests {
             source: path(&source)?,
             registry: None,
             cargo_metadata: None,
+            environment_inputs: BTreeSet::new(),
             artifacts: BTreeSet::from([path(&artifact)?]),
             artifact_directories: BTreeSet::from([path(&target)?]),
             generated: None,
@@ -429,6 +432,7 @@ mod tests {
             source: path(&source)?,
             registry: None,
             cargo_metadata: None,
+            environment_inputs: BTreeSet::new(),
             artifacts: BTreeSet::new(),
             artifact_directories: BTreeSet::from([path(&target)?]),
             generated: None,
@@ -453,6 +457,7 @@ mod tests {
             source: path(b"/origin/source")?,
             registry: None,
             cargo_metadata: None,
+            environment_inputs: BTreeSet::new(),
             artifacts: BTreeSet::new(),
             artifact_directories: BTreeSet::new(),
             generated: None,

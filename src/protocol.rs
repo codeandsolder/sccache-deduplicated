@@ -576,6 +576,7 @@ mod tests {
         let plan = CompilerPlanRequest {
             source: path(b"/source")?,
             registry: None,
+            environment_inputs: BTreeSet::new(),
             cargo_metadata: Some(CargoMetadataInputs {
                 cargo_home: path(b"/cargo")?,
                 files: BTreeSet::from([path(b"/source/Cargo.toml")?]),

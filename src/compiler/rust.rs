@@ -60,7 +60,11 @@ mod input_roles;
 mod operands;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 mod planned;
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+mod planned_identity;
 use input_roles::{RustInputRoles, extern_bindings, extern_operands, hash_rust_extern_bindings};
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) use planned_identity::key as planned_semantic_key;
 #[cfg(all(
     feature = "dist-client",
     target_os = "linux",
