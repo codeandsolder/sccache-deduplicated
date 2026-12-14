@@ -552,7 +552,7 @@ where
 
 fn spawn_native_listener(
     server: Listener,
-    watch_registrations: [sccache_cluster_identity::mesh::ServiceRegistration; 11],
+    watch_registrations: [sccache_cluster_identity::mesh::ServiceRegistration; 10],
 ) -> Result<()> {
     thread::Builder::new()
         .name("native-cache-http".into())
@@ -570,7 +570,7 @@ fn register_native_watches(
     sessions: &Arc<NativeSessions>,
     observe: &Arc<ResultObserver<'static>>,
     gate: &Arc<MaintenanceGate>,
-) -> Result<[sccache_cluster_identity::mesh::ServiceRegistration; 11]> {
+) -> Result<[sccache_cluster_identity::mesh::ServiceRegistration; 10]> {
     let [receipt_open, receipt_update, receipt_events] = receipt_watch::register(tls, sessions)?;
     Ok([
         register_publication_watch(tls, sessions)?,

@@ -862,7 +862,7 @@ impl NativeCacheClient {
                     })
                     .await?;
                 ensure!(
-                    link.is_some() || committed == manifest,
+                    committed == manifest,
                     "native publication manifest mismatch"
                 );
                 drop(retained.lease);

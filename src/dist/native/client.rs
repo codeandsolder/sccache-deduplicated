@@ -1362,7 +1362,7 @@ impl NativeCacheClient {
         let runtime = crate::http_client::io_runtime()?;
         let mut recovery = InputRecovery::default();
         let mut early_done = false;
-        let mut watch = crate::build_runtime::wire::InputWatch::new(ticket);
+        let watch = crate::build_runtime::wire::InputWatch::new(ticket);
         while !finished.is_cancelled() {
             self.check_action()?;
             let deadline = super::transport::RequestDeadline::new(
