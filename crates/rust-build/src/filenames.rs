@@ -294,7 +294,6 @@ mod tests {
 
     #[test]
     fn target_name_validation_matches_rustc_crate_names() -> Result<()> {
-        let cwd = tempfile::tempdir()?;
         let rustc = crate::test_support::rustc()?;
         for name in [
             "sccache-tag",

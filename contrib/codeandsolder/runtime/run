@@ -2,6 +2,7 @@
 # Execute one build session in an already resident, immutable runtime image.
 set -euo pipefail
 script=$(realpath -- "$0")
+profile_tool=${script%/*}/sccache-runtime-profile
 original_args=("$@")
 attempt_root=
 if [[ ${1:-} == --attempt ]]; then
@@ -238,7 +239,7 @@ attempt_generation=$(<"$update_state")
 # Hold one daemon-owned CAS installation lease for the complete attempt.
 # The resumed attempt, rather than the supervisor, owns the generation.
 if [[ $host_toolchain == true && ( $1 == cargo || $1 == native-rust ) && $managed_rust_selected == false ]]; then
-    exec /usr/local/bin/sccache --native-toolchain-run "$script" "$attempt_root" -- "${original_args[@]:2}"
+    exec "$profile_tool" run-native /usr/local/bin/sccache "$script" "$attempt_root" -- "${original_args[@]:2}"
 fi
 session=$(mktemp -d -- "$attempt_root/attempt.XXXXXXXX")
 session_label="${attempt_root##*/}-${session##*/}"
@@ -279,7 +280,6 @@ engine_probe_pid=$!
 # Worktrees and subdirectories of one repository share the same package
 # declaration. A missing immutable profile is resolved by the fleet broker
 # before execution; the running container never modifies its packages.
-profile_tool=$(dirname -- "$(realpath -- "$0")")/sccache-runtime-profile
 manifest=$("$profile_tool" manifest "$project_dir")
 bind_dir "$(dirname -- "$manifest")"
 managed_rust=false

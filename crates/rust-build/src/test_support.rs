@@ -8,7 +8,7 @@ use std::{
 };
 
 /// Resolve the test process's installed compiler only for independent oracles.
-pub(crate) fn rustc() -> Result<PathBuf> {
+pub fn rustc() -> Result<PathBuf> {
     static COMPILER: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
     COMPILER
         .get_or_init(|| {
