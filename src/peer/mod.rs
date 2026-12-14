@@ -2968,6 +2968,14 @@ impl SchedulerIncoming for Scheduler {
         drop(workers);
         drop(snapshot);
         drop(current);
+        self.revalidate_blob_sources(blobs, signed)
+    }
+
+    fn revalidate_blob_sources(
+        &self,
+        blobs: &[(sccache::build_runtime::BlobRef, Option<ServerId>)],
+        signed: SignedSources,
+    ) -> Result<Vec<Vec<dist::NativeBlobSource>>> {
         let servers = self
             .servers
             .lock()
