@@ -511,7 +511,7 @@ fn execute_once(
     let import = import_root(args, &cwd, &environment);
     let WorkspaceSnapshot {
         workspace,
-        settings,
+        mut settings,
         inputs,
     } = WorkspaceSnapshot::discover(
         args.manifest_path.as_deref(),
@@ -572,6 +572,9 @@ fn execute_once(
             registries,
             import,
         );
+    }
+    if let Some(root) = installation {
+        managed_toolchain::configure_queries(&mut settings, root)?;
     }
     let target = args
         .target

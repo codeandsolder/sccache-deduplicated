@@ -131,6 +131,27 @@ impl Installation {
     }
 }
 
+pub(super) fn configure_queries(settings: &mut Settings, installation: &Path) -> Result<()> {
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        use crate::compiler::probe_memo::{PlannerQueries, ProbeMemo};
+        let transport =
+            crate::server::shared::digests::MemoTransport::connect(&crate::commands::get_addr())?
+                .context("managed compiler query broker unavailable")?;
+        let queries = PlannerQueries::new(ProbeMemo::shared(transport), installation)?;
+        settings.set_compiler_queries(std::sync::Arc::new(queries));
+    }
+    #[cfg(not(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    let _ = (settings, installation);
+    Ok(())
+}
+
 fn acquire(request: ReleaseRequest, offline: bool) -> Result<Installation> {
     let mut connection = connect_to_server(&crate::commands::get_addr())
         .context("connect to managed Rust toolchain daemon")?;
