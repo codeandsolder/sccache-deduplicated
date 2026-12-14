@@ -502,13 +502,11 @@ fn managed_driver_environment(
     closure: &closure::LinkClosure,
     capture: &super::link_capture::CapturedInvocation,
     environment: Option<&crate::server::shared::installations::ManagedEnvironment>,
-    preserve_search: bool,
 ) -> Result<bool> {
     let Some(environment) = environment else {
         return Ok(false);
     };
-    if preserve_search
-        || driver.opaque_driver
+    if driver.opaque_driver
         || !LinkInputs::relocatable_plugin_selection(driver, closure)
         || capture.environment.iter().any(|(name, value)| {
             !value.is_empty()
@@ -520,7 +518,11 @@ fn managed_driver_environment(
     {
         return Ok(false);
     }
-    for tool in std::iter::once(&driver.executable).chain(&driver.tools) {
+    for tool in std::iter::once(&driver.executable)
+        .chain(&driver.tools)
+        .chain(&driver.discovery.executed_files)
+        .chain(&driver.discovery.interpreter_files)
+    {
         if environment.file(tool)?.is_none() {
             return Ok(false);
         }
@@ -620,7 +622,7 @@ fn managed_compound_driver_uses_installed_tools_and_captures_external_ones() -> 
     let closure = closure::LinkClosure::default();
     let covered = |driver: &driver::DriverPlan,
                    capture: &super::link_capture::CapturedInvocation| {
-        managed_driver_environment(&input, driver, &closure, capture, Some(&managed), false)
+        managed_driver_environment(&input, driver, &closure, capture, Some(&managed))
     };
     assert!(covered(&driver, &capture)?);
     let custom = root.join("custom-assembler");
@@ -1696,14 +1698,8 @@ impl LinkInputs {
             .map(super::NativePreparation::managed_environment)
             .transpose()?
             .flatten();
-        let mut managed = managed_driver_environment(
-            self,
-            &driver,
-            &closure,
-            capture,
-            environment.as_deref(),
-            preserve_search,
-        )?;
+        let mut managed =
+            managed_driver_environment(self, &driver, &closure, capture, environment.as_deref())?;
         let needs_lto_discovery = if managed
             && let Some(environment) = &environment
             && let Some(lto) = &driver.gcc_lto
@@ -1732,7 +1728,6 @@ impl LinkInputs {
                     &closure,
                     capture,
                     environment.as_deref(),
-                    preserve_search,
                 )?;
             }
         }
