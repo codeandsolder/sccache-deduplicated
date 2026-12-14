@@ -93,7 +93,6 @@ pub(super) struct LiveLinkSnapshots {
 /// Only possible writable paths need identity queries; ordinary immutable
 /// toolchain and caller files are still planned against the origin.
 pub(super) struct LinkProbeScope {
-    observed: bool,
     root: Arc<TreeManifest>,
     mounts: BTreeMap<BuildPath, PreparedTree>,
     writable: BTreeSet<BuildPath>,
@@ -101,11 +100,7 @@ pub(super) struct LinkProbeScope {
 
 impl LinkProbeScope {
     pub(super) fn new(plan: &CompilerPlan) -> Result<Self> {
-        let root = if let Some(cached) = plan.current_namespace() {
-            cached.namespace.prepared.shared_manifest()
-        } else {
-            Arc::new(plan.spec.root.recipe.compose_prepared(&plan.inputs)?)
-        };
+        let root = Arc::new(plan.spec.root.recipe.compose_prepared(&plan.inputs)?);
         let mounts = plan
             .spec
             .mounts
@@ -128,7 +123,6 @@ impl LinkProbeScope {
         )?;
         let writable = namespace.writable_locations(&plan.spec)?;
         Ok(Self {
-            observed: plan.spec.runtime_dependencies.observes(),
             root,
             mounts,
             writable,
@@ -435,13 +429,6 @@ impl CapturedInvocation {
         }
     }
 
-    pub(super) fn observes_runtime(&self) -> bool {
-        self.live
-            .as_ref()
-            .and_then(|live| live.scope.as_ref())
-            .is_some_and(|scope| scope.observed)
-    }
-
     pub(super) fn shadowed(&self, path: &Path) -> bool {
         self.live
             .as_ref()
@@ -509,7 +496,6 @@ mod tests {
         let input = BuildPath::new(b"/out/mounted/input.o".to_vec())?;
         let absent = BuildPath::new(b"/out/mounted/missing.o".to_vec())?;
         let mut scope = LinkProbeScope {
-            observed: true,
             root: Arc::new(root),
             mounts: BTreeMap::from([(mount.clone(), mounted.prepare()?)]),
             writable: BTreeSet::from([BuildPath::new(b"/out".to_vec())?]),
@@ -561,7 +547,6 @@ mod tests {
         };
         root.validate()?;
         let scope = LinkProbeScope {
-            observed: true,
             root: Arc::new(root),
             mounts: BTreeMap::new(),
             writable: BTreeSet::from([BuildPath::new(b"/tmp".to_vec())?]),
@@ -608,7 +593,6 @@ mod tests {
         };
         root.validate()?;
         let scope = Arc::new(LinkProbeScope {
-            observed: true,
             root: Arc::new(root),
             mounts: BTreeMap::new(),
             writable: BTreeSet::from([BuildPath::new(b"/tmp".to_vec())?]),

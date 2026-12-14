@@ -643,7 +643,7 @@ impl DriverProbe {
         }
         if !self.shape.caller_query && !self.shape.native_cpu {
             let closed = closed && self.shape.compiler_fact;
-            return self.run_observed(stdin.as_deref(), closed);
+            return self.run_declared(stdin.as_deref(), closed);
         }
         let environment = if closed
             && self.managed.is_some()
@@ -690,7 +690,7 @@ impl DriverProbe {
         clippy::too_many_lines,
         reason = "source query preparation and native execution use the ordinary compiler plan in one transaction"
     )]
-    fn run_observed(mut self, stdin: Option<&[u8]>, closed: bool) -> Result<CompileFinished> {
+    fn run_declared(mut self, stdin: Option<&[u8]>, closed: bool) -> Result<CompileFinished> {
         use anyhow::Context as _;
         let started = Instant::now();
         // Closed source actions cannot read a relative operand. Preserve
@@ -720,33 +720,6 @@ impl DriverProbe {
                 }
             }
         }
-        // A provisioned base already supplies its compiler. For an unmanaged
-        // installation bootstrap only the actual driver and its startup ELF
-        // dependencies. Existing runtime dependency replay owns all frontend,
-        // assembler, header and additional library selections. There is no
-        // reason to query every possible GCC helper before looking up a probe.
-        let toolchain = if self.managed.is_some() {
-            crate::dist::pkg::NativeToolchain {
-                mapping: MappedTree::new(TreeMetadata::COMPILER_DIRECTORY),
-                search: None,
-                coordinates: crate::dist::PathLayout::default(),
-                runtime_bootstrap: BTreeSet::new(),
-            }
-        } else {
-            let mut builder = crate::dist::pkg::ToolchainPackageBuilder::new();
-            builder.add_common()?;
-            builder.add_executable_and_deps(
-                self.executable.clone(),
-                &self.environment,
-                &self.cwd,
-            )?;
-            builder.into_native_toolchain()?
-        };
-        let packaging = crate::compiler::NativePackaging::direct_driver(
-            sources.into_native_mapping()?,
-            toolchain,
-            crate::compiler::packaging::DirectDriverStage::Compile,
-        );
         let text = |value: OsString| {
             value
                 .into_string()
@@ -772,6 +745,23 @@ impl DriverProbe {
                 .context("non-UTF8 compiler working directory")?
                 .to_owned(),
         };
+        let toolchain = if self.managed.is_some() {
+            crate::dist::pkg::NativeToolchain {
+                mapping: MappedTree::new(TreeMetadata::COMPILER_DIRECTORY),
+                search: None,
+                coordinates: crate::dist::PathLayout::default(),
+            }
+        } else {
+            crate::compiler::c::CToolchainPackager::probe_toolchain(
+                self.kind,
+                &command.clone().into_spec()?,
+            )?
+        };
+        let packaging = crate::compiler::NativePackaging::direct_driver(
+            sources.into_native_mapping()?,
+            toolchain,
+            crate::compiler::packaging::DirectDriverStage::Compile,
+        );
         let native = super::NativePreparation::new(Arc::clone(&self.client));
         let mut plan = super::CompilerPlan::prepare(
             command,
@@ -785,12 +775,6 @@ impl DriverProbe {
             ),
             (&self.client.toolchain_digests, Some(&native)),
         )?;
-        // A missing retained closure is bootstrapped by the ordinary
-        // package inventory at preflight, after global lookup. A warm
-        // replay supplies only the paths it actually consumed.
-        if self.managed.is_none() {
-            plan.probe_bootstrap = Some(self.kind);
-        }
         plan.spec
             .unkeyed_environment
             .insert(b"SOURCE_DATE_EPOCH".to_vec());

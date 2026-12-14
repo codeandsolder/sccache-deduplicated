@@ -5175,10 +5175,8 @@ impl CToolchainPackager {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 impl CToolchainPackager {
-    /// Discover a driver installation only after a source-query cache miss.
-    /// Its selected files are supplied as runtime inputs, not an additional
-    /// prerequisite to replaying an already retained dependency closure.
-    pub(super) fn probe_bootstrap(
+    /// Declare the selected driver installation before executing a source query.
+    pub(super) fn probe_toolchain(
         kind: CCompilerKind,
         command: &crate::build_runtime::CommandSpec,
     ) -> Result<pkg::NativeToolchain> {

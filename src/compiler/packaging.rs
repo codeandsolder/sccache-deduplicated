@@ -119,7 +119,6 @@ impl NativePackaging {
                     link_metadata: std::collections::BTreeSet::new(),
                     link_archives: std::collections::BTreeSet::new(),
                     source_prefix_maps: None,
-                    compiler_projected_dirs: std::collections::BTreeSet::new(),
                 },
                 DeferredToolchain::DirectDriver(toolchain),
             ),
@@ -248,8 +247,7 @@ impl DeferredToolchain {
                     _ => command,
                 };
                 let selected = (!opaque && toolchain.supports_stage_planning()).then_some(physical);
-                let (mut builder, additional_code) = toolchain.package_builder(scope, selected)?;
-                builder.admit_loader_configuration()?;
+                let (builder, additional_code) = toolchain.package_builder(scope, selected)?;
                 let mut package = builder.into_native_toolchain()?;
                 // A driver can resolve a non-default argv[0] through PATH
                 // to find its installation and helper executables. Its
@@ -302,7 +300,6 @@ mod tests {
                     mapping: MappedTree::new(metadata),
                     search: None,
                     coordinates: crate::dist::PathLayout::default(),
-                    runtime_bootstrap: std::collections::BTreeSet::new(),
                 },
                 stage,
             );
@@ -337,7 +334,6 @@ mod tests {
             NativeToolchain {
                 mapping: tools,
                 coordinates: crate::dist::PathLayout::default(),
-                runtime_bootstrap: std::collections::BTreeSet::new(),
                 search: Some(NativeSearchEnvironment {
                     path: Some(b"/tools".to_vec()),
                     libraries: Some(b"/lib".to_vec()),
