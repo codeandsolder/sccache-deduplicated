@@ -43,13 +43,28 @@ impl CompilerFlags {
 
 fn output(command: &mut Command) -> Result<String> {
     let result = command.output()?;
+    query_output(command.get_program(), result)
+}
+
+fn query_output(program: &OsStr, result: std::process::Output) -> Result<String> {
     ensure!(
         result.status.success(),
         "{}: {}",
-        command.get_program().to_string_lossy(),
+        program.to_string_lossy(),
         String::from_utf8_lossy(&result.stderr)
     );
     Ok(String::from_utf8(result.stdout)?.trim_end().to_owned())
+}
+
+/// The executor owns the lifetime and memo policy of synthetic compiler
+/// queries. The planner supplies the exact effective command and never
+/// needs to know how its answer was obtained.
+pub trait CompilerQueries: std::fmt::Debug + Send + Sync {
+    /// Run a source-free target or output naming query with empty stdin.
+    ///
+    /// # Errors
+    /// The selected compiler or query service failed.
+    fn query(&self, command: &mut Command) -> Result<std::process::Output>;
 }
 
 /// Select a companion executable from the actual compiler installation.
@@ -353,6 +368,7 @@ impl Toolchain {
     ) -> Result<Vec<FilenamePattern>> {
         let mut command = Command::new(&self.rustc);
         command
+            .current_dir(&self.probe_cwd)
             .env_clear()
             .envs(&settings.environment)
             .args(self.rustflags(host))
@@ -373,7 +389,8 @@ impl Toolchain {
             command.arg("--target").arg(target);
         }
         command.arg("-").stdin(std::process::Stdio::null());
-        output(&mut command)?
+        settings
+            .compiler_query(&mut command)?
             .lines()
             .map(FilenamePattern::parse)
             .collect()
@@ -427,7 +444,7 @@ fn resolve_platform(
         if let Some(target) = target {
             command.arg("--target").arg(target);
         }
-        let cfg = output(&mut command)?;
+        let cfg = settings.compiler_query(&mut command)?;
         let platform = Platform::parse(triple.to_owned(), &cfg)?;
         let next = settings.rustflags(&platform, host, explicit_target)?;
         if selected == next {
@@ -442,6 +459,7 @@ pub struct Settings {
     pub environment: BTreeMap<OsString, OsString>,
     invocation_environment: BTreeMap<OsString, OsString>,
     pub document: Table,
+    compiler_queries: Option<Arc<dyn CompilerQueries>>,
 }
 
 fn merge(parent: &mut Table, child: Table) -> Result<()> {
@@ -608,6 +626,20 @@ fn configured_flags(
 }
 
 impl Settings {
+    /// Use the executor's compiler query service for native planning.
+    pub fn set_compiler_queries(&mut self, queries: Arc<dyn CompilerQueries>) {
+        self.compiler_queries = Some(queries);
+    }
+
+    fn compiler_query(&self, command: &mut Command) -> Result<String> {
+        let result = if let Some(queries) = &self.compiler_queries {
+            queries.query(command)?
+        } else {
+            command.output()?
+        };
+        query_output(command.get_program(), result)
+    }
+
     /// Merge configuration layers and the invocation environment.
     ///
     /// # Errors
@@ -631,6 +663,7 @@ impl Settings {
             environment: invocation_environment.clone(),
             invocation_environment,
             document: Table::new(),
+            compiler_queries: None,
         };
         let paths = import_root.into_iter().map(Path::to_path_buf).chain(
             cwd.ancestors()
@@ -937,6 +970,87 @@ mod installation_tests {
     use std::os::unix::fs::symlink;
 
     #[test]
+    fn managed_planner_routes_cfg_and_filename_queries_through_selected_service() -> Result<()> {
+        use std::{
+            os::unix::process::ExitStatusExt as _,
+            process::{ExitStatus, Output},
+            sync::Mutex,
+        };
+
+        #[derive(Debug, Default)]
+        struct Queries {
+            seen: Mutex<Vec<(PathBuf, PathBuf, Vec<OsString>)>>,
+        }
+
+        impl CompilerQueries for Queries {
+            fn query(&self, command: &mut Command) -> Result<Output> {
+                let arguments = command.get_args().map(OsString::from).collect::<Vec<_>>();
+                let stdout = if arguments.iter().any(|arg| arg == "--print=file-names") {
+                    b"libsccache_probe-sccache_tag.rlib\n".to_vec()
+                } else {
+                    b"unix\n".to_vec()
+                };
+                self.seen
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("query log poisoned"))?
+                    .push((
+                        PathBuf::from(command.get_program()),
+                        command
+                            .get_current_dir()
+                            .context("missing query cwd")?
+                            .to_owned(),
+                        arguments,
+                    ));
+                Ok(Output {
+                    status: ExitStatus::from_raw(0),
+                    stdout,
+                    stderr: Vec::new(),
+                })
+            }
+        }
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        fs::create_dir(root.join("bin"))?;
+        let rustc = root.join("bin/rustc");
+        fs::write(
+            &rustc,
+            b"not an executable; the service supplies compiler facts",
+        )?;
+        sccache_build::write_compiler_descriptors(
+            fs::File::create(root.join(sccache_build::COMPILER_METADATA_PATH))?,
+            &BTreeMap::from([(
+                sccache_build::TreePath::new(b"bin/rustc".to_vec())?,
+                sccache_build::CompilerDriver::Rust {
+                    verbose_version:
+                        "rustc 1.99.0\nrelease: 1.99.0\nhost: x86_64-unknown-linux-gnu\n".into(),
+                    clippy_metadata: None,
+                },
+            )]),
+        )?;
+        let mut settings = Settings::default();
+        let queries = Arc::new(Queries::default());
+        settings.set_compiler_queries(queries.clone());
+        let toolchain = CompilerIdentity::from_root(&root, &root)?.platforms(None, &settings)?;
+        assert!(toolchain.host.matches("cfg(unix)")?);
+        let patterns = toolchain.filenames(&["rlib".into()], true, false, &settings)?;
+        assert_eq!(patterns[0].render("demo", Some("tag")), "libdemo-tag.rlib");
+        let seen = queries
+            .seen
+            .lock()
+            .map_err(|_| anyhow::anyhow!("query log poisoned"))?;
+        assert_eq!(seen.len(), 2);
+        for (program, cwd, _) in seen.iter() {
+            assert_eq!(program, &rustc);
+            assert_eq!(cwd, &root);
+        }
+        assert_eq!(seen[0].2, ["--print", "cfg"]);
+        assert!(seen[1].2.iter().any(|arg| arg == "--print=file-names"));
+        drop(seen);
+        Ok(())
+    }
+
+    #[test]
     fn native_clippy_requires_the_selected_compiler_and_contract() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir()?;
@@ -1122,6 +1236,7 @@ FORCED = { value = "child", force = true }
         let mut settings = Settings {
             document: parent,
             invocation_environment: BTreeMap::new(),
+            compiler_queries: None,
             environment: BTreeMap::from([
                 ("PRESERVE".into(), "process".into()),
                 ("FORCED".into(), "process".into()),
@@ -1232,6 +1347,7 @@ rustflags = ["--cfg", "predicate"]
                 "--cfg env".into(),
             )]),
             environment: BTreeMap::from([("RUSTFLAGS".into(), "--cfg child".into())]),
+            ..Settings::default()
         };
         let platform = Platform::parse("test".into(), "unix")?;
         assert_eq!(

@@ -31,7 +31,7 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = ["h
 tokio-util = { version = "0.7", features = ["rt"] }
 url = "2"
 http = "1"
-futures = "0.3"
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 tokio = { version = "1", features = ["rt", "macros", "net", "time", "sync"] }
 
 [dev-dependencies]

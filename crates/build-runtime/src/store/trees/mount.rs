@@ -116,7 +116,7 @@ impl FileBacking {
         const EAGER_DECODE_LIMIT: u64 = 64 * 1024 * 1024;
         // A completed spool owns admitted immutable bytes independently
         // of the physical representation in the durable store.
-        let cache = &lease.data.inner.decoded_spools;
+        let cache = &lease.state.data.inner.decoded_spools;
         if let Some(spool) = cache.ready(blob)? {
             return Ok(Self::Decoded(spool));
         }

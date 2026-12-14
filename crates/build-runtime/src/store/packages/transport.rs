@@ -143,7 +143,7 @@ impl NativeStore {
             else {
                 continue;
             };
-            if self.inner.open_reference_if_present(blob)?.is_none() {
+            if !self.inner.reference_present(blob)? {
                 continue;
             }
             self.record_indexed_usage(crate::store::space::UsageRoot::Tree(record.tree))?;

@@ -5,7 +5,6 @@ use super::absolute_env_path;
 use super::{
     ArgData, ArgDisposition, Argument, BINS_DIR, NATIVE_REMAPPED_CWD, RustCompilation,
     compiler_link_environment, is_clippy_driver, native_coverage_enabled, native_normalizes_cwd,
-    rust_dist_cargo_executable,
 };
 use crate::{
     dist::PathTransformer,
@@ -231,15 +230,6 @@ impl RustCompilation {
                     *value = mapped;
                 }
                 "TMPDIR" => value.clear(),
-                "CARGO" => {
-                    // A site wrapper or rustup proxy may not exist on the
-                    // worker. Select the actual packaged executable.
-                    if let Some(cargo) = rust_dist_cargo_executable(&self.sysroot) {
-                        *value = transformer
-                            .as_dist(&cargo)
-                            .context("Cargo executable has no worker mapping")?;
-                    }
-                }
                 "CARGO_MANIFEST_DIR" | "CARGO_MANIFEST_PATH" => {
                     *value = transformer
                         .as_dist(Path::new(value))

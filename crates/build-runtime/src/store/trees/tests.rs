@@ -963,11 +963,10 @@ async fn concurrent_tree_acquisition_shares_transfer_and_resident_lease() -> Res
     let resident = store
         .lookup_shared_tree(id)?
         .context("missing resident lease")?;
-    assert!(
-        leases
-            .iter()
-            .all(|(lease, _)| Arc::ptr_eq(lease, &resident))
-    );
+    assert!(leases.iter().all(
+        |(lease, _)| std::ptr::eq(lease.manifest(), resident.manifest())
+            && std::ptr::eq(lease.blobs(), resident.blobs())
+    ));
     drop(leases);
     assert_eq!(store.evict_tree(id)?, Eviction::Pinned);
     drop(resident);
@@ -1160,6 +1159,16 @@ async fn failed_tree_acquisition_releases_waiters_and_rejects_foreign_leases() -
             .await
             .is_err()
     );
+    let wrong = store.stage(&b"different tree"[..])?;
+    let wrong_tree = sample_tree(wrong.reference())?;
+    let wrong = store.publish_tree_pinned(&wrong_tree, vec![wrong])?;
+    assert!(
+        store
+            .acquire_tree(id, deadline, pending(), || async { Ok(wrong) })
+            .await
+            .is_err()
+    );
+    assert!(store.lookup_tree(id)?.is_none());
     let (started, running) = tokio::sync::oneshot::channel();
     let (release, released) = tokio::sync::oneshot::channel::<()>();
     let leader_store = store.clone();
@@ -1386,5 +1395,49 @@ fn result_tree_and_input_tree_share_and_retain_leaf_blobs() -> Result<()> {
         }
     );
     assert_eq!(store.collect_garbage(100)?.blobs, 1);
+    Ok(())
+}
+
+#[test]
+fn compact_retention_records_migrate_and_preserve_shared_ownership() -> Result<()> {
+    use redb::{ReadableDatabase, ReadableTable};
+    use std::io::Read;
+    let dir = tempfile::tempdir()?;
+    let store = NativeStore::open(dir.path())?;
+    let stage = store.stage(&b"retained bytes"[..])?;
+    let blob = stage.reference();
+    let singleton = NativeStore::blob_retention_manifest(blob)?;
+    let id = store.publish_tree(&singleton, vec![stage])?;
+    let ordinary = sample_tree(blob)?;
+    let ordinary_id = store.publish_tree(&ordinary, vec![])?;
+    {
+        let read = store.inner.db.begin_read()?;
+        let compact = read.open_table(super::SINGLETON_TREES)?;
+        assert_eq!(
+            compact.get(&id.0)?.context("missing compact root")?.value(),
+            (&blob.id.0, blob.size)
+        );
+        let trees = read.open_table(super::TREES)?;
+        assert!(trees.get(&id.0)?.is_none());
+        assert!(trees.get(&ordinary_id.0)?.is_some());
+    }
+    let write = store.inner.db.begin_write()?;
+    write
+        .open_table(super::TREES)?
+        .insert(&id.0, super::encoding().encode(&singleton)?.as_slice())?;
+    write.delete_table(super::SINGLETON_TREES)?;
+    write.commit()?;
+    drop(store);
+    let store = NativeStore::open(dir.path())?;
+    let lease = store
+        .lookup_tree(id)?
+        .context("missing migrated retention root")?;
+    assert_eq!(lease.manifest(), &singleton);
+    let mut bytes = Vec::new();
+    lease.open_blob(blob.id)?.read_to_end(&mut bytes)?;
+    assert_eq!(bytes, b"retained bytes");
+    drop(lease);
+    assert!(matches!(store.evict_tree(id)?, Eviction::Removed { .. }));
+    assert!(store.lookup_tree(ordinary_id)?.is_some());
     Ok(())
 }

@@ -1,3 +1,4 @@
+use crate::build_runtime::wire::BlobSource;
 use crate::build_runtime::wire::ReservationControl;
 use sccache_cluster_identity::{
     ClusterCa, EnrollmentAuthority, Identity, PeerConfig, PeerCredentials, Registry, Role,
@@ -802,22 +803,32 @@ fn fixture_source_plan(
     let worker_route = Arc::clone(&worker_state.route);
     let worker_store = worker_state.store.clone();
     let authorizer = Arc::clone(&worker_state.authorizer);
-    Arc::new(move |blob, recipient, producer| {
-        let known = sources.lock().unwrap().get(&blob.id).cloned();
-        if let Some(sources) = known {
-            return Ok(sources);
-        }
-        if producer != Some(worker) && worker_store.open_available_physical(blob)?.is_none() {
-            return Ok(Vec::new());
-        }
-        let Some(routes) = worker_route.lock().unwrap().clone() else {
-            return Ok(Vec::new());
-        };
-        Ok(vec![BlobSource {
-            peer: worker,
-            routes,
-            token: authorizer.generate_blob_token(blob, recipient)?,
-        }])
+    Arc::new(move |requested, recipient| {
+        requested
+            .iter()
+            .map(|&(blob, producer)| {
+                let known = sources.lock().unwrap().get(&blob.id).cloned();
+                let sources = if let Some(sources) = known {
+                    sources
+                } else if producer != Some(worker)
+                    && worker_store.open_available_physical(blob)?.is_none()
+                {
+                    Vec::new()
+                } else {
+                    let routes = worker_route.lock().unwrap().clone();
+                    if let Some(routes) = routes {
+                        vec![BlobSource {
+                            peer: worker,
+                            routes,
+                            token: authorizer.generate_blob_token(blob, recipient)?,
+                        }]
+                    } else {
+                        Vec::new()
+                    }
+                };
+                Ok(BlobSourcePlan { blob, sources })
+            })
+            .collect()
     })
 }
 

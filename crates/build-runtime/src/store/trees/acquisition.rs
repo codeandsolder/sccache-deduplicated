@@ -9,6 +9,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, ensure};
 use tokio::sync::OnceCell;
 
+use super::TreeState;
 use crate::store::{
     memo::{Slots, weak_live},
     space::UsageRoot,
@@ -22,7 +23,7 @@ type Flight = OnceCell<Arc<TreeLease>>;
 
 #[derive(Default)]
 pub(in crate::store) struct TreeSlot {
-    lease: Mutex<Weak<TreeLease>>,
+    lease: Mutex<Weak<TreeState>>,
     flight: Mutex<Weak<Flight>>,
 }
 
@@ -47,8 +48,13 @@ impl TreeSlot {
         Ok(flight)
     }
 
-    fn lookup(&self, store: &NativeStore, id: TreeId) -> Result<Option<Arc<TreeLease>>> {
-        self.lookup_with(store, id, || store.lookup_tree(id))
+    fn live(&self) -> Result<Option<TreeLease>> {
+        Ok(self
+            .lease
+            .lock()
+            .map_err(|_| anyhow!("tree lease lock poisoned"))?
+            .upgrade()
+            .map(|state| TreeLease { state }))
     }
 
     fn lookup_with(
@@ -56,30 +62,28 @@ impl TreeSlot {
         store: &NativeStore,
         id: TreeId,
         load: impl FnOnce() -> Result<Option<TreeLease>>,
-    ) -> Result<Option<Arc<TreeLease>>> {
+    ) -> Result<Option<TreeLease>> {
         let mut slot = self
             .lease
             .lock()
             .map_err(|_| anyhow!("tree lease lock poisoned"))?;
-        if let Some(lease) = slot.upgrade() {
-            drop(slot);
-            store.inner.lock_pins()?.touch(UsageRoot::Tree(id));
-            return Ok(Some(lease));
-        }
-        let lease = load()?.map(Arc::new);
-        if let Some(lease) = &lease {
-            *slot = Arc::downgrade(lease);
-        }
+        let lease = if let Some(state) = slot.upgrade() {
+            Some(TreeLease { state })
+        } else {
+            let lease = load()?;
+            if let Some(lease) = &lease {
+                *slot = Arc::downgrade(&lease.state);
+            }
+            lease
+        };
         drop(slot);
+        if lease.is_some() {
+            store.inner.lock_pins()?.touch(UsageRoot::Tree(id));
+        }
         Ok(lease)
     }
 
-    fn remember(
-        &self,
-        store: &NativeStore,
-        id: TreeId,
-        lease: TreeLease,
-    ) -> Result<Arc<TreeLease>> {
+    fn remember(&self, store: &NativeStore, id: TreeId, lease: TreeLease) -> Result<TreeLease> {
         ensure!(
             lease.id() == id && lease.belongs_to(store) && lease.is_indexed(),
             "tree acquisition returned unrelated or unindexed content"
@@ -88,16 +92,15 @@ impl TreeSlot {
             .lease
             .lock()
             .map_err(|_| anyhow!("tree lease lock poisoned"))?;
-        if let Some(existing) = slot.upgrade() {
+        if let Some(state) = slot.upgrade() {
             ensure!(
-                std::ptr::eq(existing.manifest(), lease.manifest())
-                    || existing.manifest() == lease.manifest(),
+                Arc::ptr_eq(&state.manifest, &lease.state.manifest)
+                    || state.manifest == lease.state.manifest,
                 "conflicting native tree"
             );
-            return Ok(existing);
+            return Ok(TreeLease { state });
         }
-        let lease = Arc::new(lease);
-        *slot = Arc::downgrade(&lease);
+        *slot = Arc::downgrade(&lease.state);
         drop(slot);
         Ok(lease)
     }
@@ -126,33 +129,32 @@ impl NativeStore {
     /// # Errors
     /// Returns an error for invalid content or failed store access.
     pub fn lookup_shared_tree(&self, id: TreeId) -> Result<Option<Arc<TreeLease>>> {
-        self.inner
-            .tree_slots
-            .slot(id, TreeSlot::is_live)?
-            .lookup(self, id)
+        Ok(self.lookup_tree(id)?.map(Arc::new))
     }
 
     pub(crate) fn lookup_shared_verified_tree(
         &self,
         tree: &VerifiedOwnerManifest<TreeManifest>,
     ) -> Result<Option<Arc<TreeLease>>> {
-        let id = tree.id();
-        let lease = self
-            .inner
-            .tree_slots
-            .slot(id, TreeSlot::is_live)?
-            .lookup_with(self, id, || self.lookup_verified_tree(tree))?;
-        if let Some(lease) = &lease {
-            ensure!(
-                std::ptr::eq(lease.manifest(), tree.manifest())
-                    || lease.manifest() == tree.manifest(),
-                "conflicting native tree"
-            );
-        }
-        Ok(lease)
+        Ok(self.lookup_verified_tree(tree)?.map(Arc::new))
     }
 
-    pub(crate) fn remember_shared_tree(&self, lease: TreeLease) -> Result<Arc<TreeLease>> {
+    pub(super) fn live_tree_value(&self, id: TreeId) -> Result<Option<TreeLease>> {
+        self.inner.tree_slots.slot(id, TreeSlot::is_live)?.live()
+    }
+
+    pub(super) fn shared_tree_value(
+        &self,
+        id: TreeId,
+        load: impl FnOnce() -> Result<Option<TreeLease>>,
+    ) -> Result<Option<TreeLease>> {
+        self.inner
+            .tree_slots
+            .slot(id, TreeSlot::is_live)?
+            .lookup_with(self, id, load)
+    }
+
+    pub(super) fn remember_tree_value(&self, lease: TreeLease) -> Result<TreeLease> {
         let id = lease.id();
         self.inner
             .tree_slots
@@ -248,16 +250,20 @@ impl NativeStore {
             let lease = flight
                 .get_or_try_init(|| async {
                     let store = self.clone();
-                    let lookup = Arc::clone(&slot);
                     if let Some(lease) =
-                        tokio::task::spawn_blocking(move || lookup.lookup(&store, id)).await??
+                        tokio::task::spawn_blocking(move || store.lookup_shared_tree(id)).await??
                     {
                         return Ok::<_, anyhow::Error>(lease);
                     }
                     let lease = fetch().await?;
+                    ensure!(
+                        lease.id() == id && lease.belongs_to(self) && lease.is_indexed(),
+                        "tree acquisition returned unrelated or unindexed content"
+                    );
                     reused = false;
-                    let store = self.clone();
-                    tokio::task::spawn_blocking(move || slot.remember(&store, id, lease)).await?
+                    // Every complete indexed lease already registered its
+                    // shared state during lookup or durable publication.
+                    Ok(Arc::new(lease))
                 })
                 .await?;
             Ok((Arc::clone(lease), reused))

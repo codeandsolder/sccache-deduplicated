@@ -10,7 +10,11 @@ pub const SESSION: &str = "/run/sccache-runtime-session";
 #[derive(Debug, PartialEq, Eq)]
 enum PackageSource {
     Repository,
-    Archive { digest: String, url: String },
+    Archive {
+        digest: String,
+        url: String,
+        cross: Option<String>,
+    },
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -53,6 +57,26 @@ impl ProfileRequest {
             ensure!(valid_name(name), "invalid Debian package name: {name:?}");
             let source = if let Some(digest) = fields.next() {
                 let url = fields.next().context("missing pinned Debian archive URL")?;
+                let cross = fields
+                    .next()
+                    .map(|conversion| {
+                        let arch = conversion
+                            .strip_prefix("cross:")
+                            .context("invalid Debian archive conversion")?;
+                        ensure!(
+                            arch.split('-').all(|part| {
+                                !part.is_empty()
+                                    && part.bytes().all(|byte| {
+                                        byte.is_ascii_lowercase() || byte.is_ascii_digit()
+                                    })
+                            }) && name
+                                .strip_suffix(&format!("-{arch}-cross"))
+                                .is_some_and(valid_name),
+                            "invalid cross archive package or architecture: {line:?}"
+                        );
+                        Ok::<_, anyhow::Error>(arch.to_owned())
+                    })
+                    .transpose()?;
                 ensure!(
                     digest.strip_prefix("sha256:").is_some_and(sha256)
                         && valid_url(url)
@@ -62,6 +86,7 @@ impl ProfileRequest {
                 PackageSource::Archive {
                     digest: digest.to_owned(),
                     url: url.to_owned(),
+                    cross,
                 }
             } else {
                 PackageSource::Repository
@@ -82,7 +107,14 @@ impl ProfileRequest {
     pub fn declarations(&self) -> impl Iterator<Item = String> + '_ {
         self.0.iter().map(|(name, source)| match source {
             PackageSource::Repository => name.clone(),
-            PackageSource::Archive { digest, url } => format!("{name} {digest} {url}"),
+            PackageSource::Archive { digest, url, cross } => {
+                let mut declaration = format!("{name} {digest} {url}");
+                if let Some(arch) = cross {
+                    declaration.push_str(" cross:");
+                    declaration.push_str(arch);
+                }
+                declaration
+            }
         })
     }
 
@@ -152,7 +184,7 @@ mod tests {
         let file = temp.path().join("request");
         let digest = "a".repeat(64);
         let text = format!(
-            "  pkg-config # comment\nlibz-dev\nlibz-dev\narchive\tsha256:{digest}\thttps://example.invalid/a.deb\n"
+            "  pkg-config # comment\nlibz-dev\nlibz-dev\narchive\tsha256:{digest}\thttps://example.invalid/a.deb\nlibc6-arm64-cross sha256:{digest} https://example.invalid/libc6.deb cross:arm64\n"
         );
         fs::write(&file, &text)?;
         let request = ProfileRequest::parse(text.lines())?;
@@ -184,6 +216,7 @@ mod tests {
             "archive",
             "libfontconfig-dev",
             "archive sha256:bad https://example.invalid/a.deb",
+            "libc6-arm64-cross sha256:bad https://example.invalid/a.deb cross:arm64",
         ] {
             assert!(
                 ProfileRequest::parse([line])
@@ -192,6 +225,27 @@ mod tests {
             );
         }
         assert!(ProfileRequest::parse([archive.as_str(), "archive"]).is_err());
+        let converted =
+            format!("libc6-arm64-cross sha256:{digest} https://example.invalid/a.deb cross:arm64");
+        let profile = ProfileRequest::parse([converted.as_str()])?;
+        profile.require(&ProfileRequest::parse([converted.as_str()])?)?;
+        let ordinary = converted
+            .strip_suffix(" cross:arm64")
+            .context("fixture suffix")?;
+        assert!(
+            profile
+                .require(&ProfileRequest::parse([ordinary])?)
+                .is_err()
+        );
+        for malformed in [
+            format!("{ordinary} cross:armhf"),
+            format!("{ordinary} cross:../arm64"),
+            format!("{ordinary} cross:arm64 extra"),
+            format!("{ordinary} convert:arm64"),
+        ] {
+            assert!(ProfileRequest::parse([malformed.as_str()]).is_err());
+        }
+
         Ok(())
     }
 

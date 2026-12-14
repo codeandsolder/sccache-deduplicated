@@ -1,0 +1,8 @@
+# GCC 16.2.0 and glibc 2.44-1; signed Debian snapshot 20261213T120000Z.
+gcc-riscv64-linux-gnu
+g++-riscv64-linux-gnu
+linux-libc-dev-riscv64-cross
+libc6-riscv64-cross sha256:6284b11951341e3e8496d7dfb4bcaa982b8f505b156317269ad8c423211a2ee5 https://snapshot.debian.org/archive/debian/20261213T120000Z/pool/main/g/glibc/libc6_2.44-1_riscv64.deb cross:riscv64
+libc6-dev-riscv64-cross sha256:8d6e355cd5469380617166064c5d74cedced8cbe03052dd5202602d3eab57fda https://snapshot.debian.org/archive/debian/20261213T120000Z/pool/main/g/glibc/libc6-dev_2.44-1_riscv64.deb cross:riscv64
+libc-dev-bin-riscv64-cross sha256:4995690f6a091abb741b561ed23c282d647cccd049aebb7a21479a94341e3adf https://snapshot.debian.org/archive/debian/20261213T120000Z/pool/main/g/glibc/libc-dev-bin_2.44-1_riscv64.deb cross:riscv64
+libc-gconv-modules-extra-riscv64-cross sha256:b3b039a18e266957f23fe3680b7defba4e81bd5e3a7d2c5f83be7b5f02b86cb2 https://snapshot.debian.org/archive/debian/20261213T120000Z/pool/main/g/glibc/libc-gconv-modules-extra_2.44-1_riscv64.deb cross:riscv64
