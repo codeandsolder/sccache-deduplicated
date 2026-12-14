@@ -47,10 +47,19 @@ case $(<"$TEST_ROOT/engine-mode") in
 esac
 MOCK
 chmod +x "$root/bin/docker"
+mkdir "$root/runner"
+cp "$here/run" "$root/runner/run"
+cp "$here/../sccache-resume" "$root/sccache-resume"
+cat > "$root/runner/sccache-runtime-profile" <<'MOCK'
+#!/usr/bin/env bash
+[[ $1 == roots && $2 == /usr/local/bin/sccache && $# == 4 ]] || exit 99
+printf '%s\0' "$3" "$4"
+MOCK
+chmod +x "$root/runner/sccache-runtime-profile"
 reject_engine() {
     local expected=$1 status=0
     : > "$root/docker-calls"
-    "$here/run" --image "$digest" --update-state "$root/update-state/state" --scheduler-state "$root/update-state/state" -- true > "$root/log" 2>&1 || status=$?
+    "$root/runner/run" --image "$digest" --update-state "$root/update-state/state" --scheduler-state "$root/update-state/state" -- true > "$root/log" 2>&1 || status=$?
     [[ $status == "$expected" ]] || { cat "$root/log" >&2; exit 1; }
     [[ $(<"$root/docker-calls") == info ]]
     [[ -z $(find "$root/scratch" -mindepth 1 -print -quit) ]]
@@ -64,9 +73,6 @@ reject_engine 42
 # Ensure a planning failure cannot leave a blocked engine probe or scratch
 # behind. The mock profile discovery synchronizes on the started probe,
 # rather than relying on a delay or a particular scheduling order.
-mkdir "$root/runner"
-cp "$here/run" "$root/runner/run"
-cp "$here/../sccache-resume" "$root/sccache-resume"
 cat > "$root/runner/sccache-runtime-profile" <<'MOCK'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -76,7 +82,7 @@ if [[ $1 == run-native ]]; then
     # actual runtime attempt. The test stops at profile discovery.
     exec "$3" --attempt "$4" --managed-rust-root '' "${@:6}"
 fi
-[[ $1 == manifest ]]
+[[ $1 == roots && $2 == /usr/local/bin/sccache && $# == 4 ]]
 for _ in {1..100}; do
     if [[ -s $TEST_ROOT/probe-pid ]]; then exit 43; fi
     sleep 0.02

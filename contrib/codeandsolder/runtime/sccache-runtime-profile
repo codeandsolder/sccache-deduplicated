@@ -5,7 +5,7 @@ set -euo pipefail
 
 usage() {
     cat >&2 <<'EOF'
-Usage: sccache-runtime-profile manifest PROJECT_DIRECTORY
+Usage: sccache-runtime-profile roots BINARY WORKING_DIRECTORY PROJECT_DIRECTORY
        sccache-runtime-profile native-request BINARY MANIFEST SNAPSHOT [RUST_ARGS...]
        sccache-runtime-profile run-native BINARY RUNTIME ATTEMPT -- RUNTIME_ARGS...
        sccache-runtime-profile canonical MANIFEST
@@ -319,12 +319,7 @@ build_request() (
 case ${1:-} in
     run-native) (($# >= 6)) || usage; exec "$2" --native-toolchain-run "${@:3}" ;;
     native-request) (($# >= 4)) || usage; build_request "${@:2}" ;;
-    manifest)
-        [[ $# == 2 ]] || usage
-        directory=$(realpath -e -- "$2")
-        [[ -d $directory ]] || fail "Not a project directory: $directory"
-        root=$(git -C "$directory" rev-parse --show-toplevel 2>/dev/null || printf '%s\n' "$directory")
-        printf '%s/.sccache-runtime-packages\n' "$root" ;;
+    roots) [[ $# == 4 ]] || usage; exec "$2" --native-repository-roots "$3" "$4" ;;
     canonical) [[ $# == 2 ]] || usage; normalize "$2" ;;
     key) [[ $# == 2 ]] || usage; request=$(normalize "$2"); request_key "$request" ;;
     ensure) [[ $# == 5 ]] || usage; ensure_image "$2" "$3" "$4" "$5" ;;
