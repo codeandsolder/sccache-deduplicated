@@ -147,6 +147,7 @@ impl sccache::dist::ReceiptSubscription for RecordingSubscription {
             claims.remove(&claim);
         }
         claims.extend(delta.added);
+        drop(claims);
         Ok(())
     }
 
