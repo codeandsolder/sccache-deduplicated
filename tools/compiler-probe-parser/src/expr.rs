@@ -89,6 +89,17 @@ impl Value {
         }
     }
 
+    pub(crate) fn cast_bits(self, layout: TypeLayout) -> Option<u64> {
+        self.convert(layout.int_type()?).integer_bits()
+    }
+
+    pub(crate) fn integer_bits(self) -> Option<u64> {
+        if self.ty.bits > 64 {
+            return None;
+        }
+        Some(self.raw as u64)
+    }
+
     pub(crate) fn promoted(self, int: TypeLayout) -> Option<Self> {
         Some(self.promote(int.int_type()?))
     }

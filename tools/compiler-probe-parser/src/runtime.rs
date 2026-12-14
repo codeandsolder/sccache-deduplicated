@@ -9,7 +9,7 @@ pub struct RuntimeOutput {
     pub exit_code: u8,
 }
 
-fn literal_string(node: Node<'_>, source: &str) -> Option<String> {
+pub(crate) fn literal_string(node: Node<'_>, source: &str) -> Option<String> {
     if node.kind() == "concatenated_string" {
         return named_children(node)
             .into_iter()

@@ -690,3 +690,87 @@ fn runtime_probe_formats_constant_integer_results_and_exit_status() {
     assert!(result.header_report.unwrap().runtime.is_none());
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn synthesized_elf_preserves_data_and_external_link_requirements() {
+    use compiler_probe_parser::artifact::{ObjectConfig, Target, synthesize};
+    use object::{Object, ObjectSection, ObjectSymbol, RelocationTarget};
+    let profile = Profile::lp64();
+    let source = "extern signed char external(void); int value = -42; int zero[3]; long probe(void) { return external(); }";
+    for target in [Target::X86_64, Target::Aarch64] {
+        let config = ObjectConfig {
+            target,
+            common: false,
+            no_plt: false,
+        };
+        let artifact = synthesize(source, Language::C, &profile, config).unwrap();
+        let file = object::File::parse(artifact.bytes.as_slice()).unwrap();
+        let global = file
+            .symbols()
+            .find(|s| s.name().ok() == Some("probe"))
+            .unwrap();
+        assert_eq!(global.scope(), object::SymbolScope::Dynamic);
+        assert!(
+            synthesize(
+                "int probe(void){return sizeof(size_t);}",
+                Language::C,
+                &profile,
+                config
+            )
+            .is_none()
+        );
+        assert!(
+            synthesize(
+                "int value = LATE;\n#define LATE 3\n",
+                Language::C,
+                &profile,
+                config
+            )
+            .is_none()
+        );
+        assert_eq!(file.kind(), object::ObjectKind::Relocatable);
+        let value = file
+            .symbols()
+            .find(|s| s.name().ok() == Some("value"))
+            .unwrap();
+        let data = file
+            .section_by_index(value.section_index().unwrap())
+            .unwrap();
+        let start = usize::try_from(value.address()).unwrap();
+        assert_eq!(
+            data.data().unwrap()[start..start + 4],
+            (-42i32).to_le_bytes()
+        );
+        let zero = file
+            .symbols()
+            .find(|s| s.name().ok() == Some("zero"))
+            .unwrap();
+        assert_eq!(zero.size(), 12);
+        assert_eq!(
+            file.section_by_index(zero.section_index().unwrap())
+                .unwrap()
+                .kind(),
+            object::SectionKind::UninitializedData
+        );
+        let text = file.section_by_name(".text").unwrap();
+        assert!(text.relocations().any(|(_, relocation)| {
+            if let RelocationTarget::Symbol(id) = relocation.target() {
+                let sym = file.symbol_by_index(id).unwrap();
+                sym.is_undefined() && sym.name().ok() == Some("external")
+            } else {
+                false
+            }
+        }));
+        assert!(synthesize("unknown_t *invalid;", Language::C, &profile, config).is_none());
+        assert!(
+            synthesize(
+                "int probe(void){return undeclared();}",
+                Language::C,
+                &profile,
+                config
+            )
+            .is_none()
+        );
+        assert!(synthesize("extern int a[2]; int a[3];", Language::C, &profile, config).is_none());
+    }
+}

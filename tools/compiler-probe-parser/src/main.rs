@@ -23,6 +23,8 @@ struct Input {
     argv: Vec<String>,
     #[serde(default)]
     catalog: Option<String>,
+    #[serde(default)]
+    object: Option<compiler_probe_parser::artifact::ObjectConfig>,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -64,11 +66,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &input.argv,
             input.catalog.as_ref().and_then(|name| catalogs.get(name)),
         );
+        let object = input.object.and_then(|config| {
+            compiler_probe_parser::artifact::synthesize(&input.source, input.language, input.profile.as_ref().unwrap_or(&profile), config)
+        }).map(|artifact| {
+            use std::fmt::Write as _;
+            let mut hex = String::with_capacity(artifact.bytes.len()*2);
+            for b in artifact.bytes { write!(&mut hex, "{b:02x}").expect("writing to String"); }
+            serde_json::json!({"elf_hex":hex,"defined":artifact.defined,"undefined":artifact.undefined})
+        });
         serde_json::to_writer(
             &mut out,
             &serde_json::json!({
                 "id": input.id.or(input.source_id).or(input.name),
                 "analysis": result,
+                "object": object,
             }),
         )?;
         writeln!(out)?;

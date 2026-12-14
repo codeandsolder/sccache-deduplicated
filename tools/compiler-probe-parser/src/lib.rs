@@ -1,6 +1,7 @@
 mod c_type;
 mod expr;
 pub mod header_index;
+pub use header_index::artifact;
 mod model;
 pub mod options;
 mod probe;

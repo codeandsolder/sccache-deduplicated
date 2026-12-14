@@ -2,6 +2,7 @@
 //! explicitly supplied by the caller; an unresolved directive never certifies
 //! a complete header inventory.
 use crate::c_type::CType;
+pub mod artifact;
 use crate::{
     Language, Macro, Profile, State, TypeLayout,
     expr::{Evaluator, Value},
@@ -55,6 +56,8 @@ struct Index {
     variables: BTreeMap<String, String>,
     signatures: BTreeMap<String, CType>,
     type_aliases: BTreeMap<String, CType>,
+    callable: BTreeMap<String, bool>,
+    header_emission_unknown: bool,
 }
 
 struct Scan<'a> {
@@ -702,6 +705,38 @@ impl<'a> Scan<'a> {
                         }
                     } else {
                         self.index.names.insert(name.clone());
+                        let is_function = signature
+                            .as_ref()
+                            .is_some_and(|ty| matches!(ty, CType::Function { .. }));
+                        let is_static = children(node).any(|n| {
+                            n.kind() == "storage_class_specifier" && text(n, source) == "static"
+                        });
+                        let is_extern = children(node).any(|n| {
+                            n.kind() == "storage_class_specifier" && text(n, source) == "extern"
+                        });
+                        if !self.stack.is_empty()
+                            && if node.kind() == "function_definition" {
+                                !is_static
+                            } else {
+                                !is_function
+                                    && !is_extern
+                                    && !(decl.kind() == "function_declarator"
+                                        && decl
+                                            .child_by_field_name("declarator")
+                                            .is_some_and(|d| d.kind() == "identifier"))
+                            }
+                        {
+                            self.index.header_emission_unknown = true;
+                        }
+                        let callable = is_function
+                            && node.kind() != "function_definition"
+                            && !is_static
+                            && artifact::ordinary_call(node, source);
+                        self.index
+                            .callable
+                            .entry(name.clone())
+                            .and_modify(|previous| *previous &= callable)
+                            .or_insert(callable);
                         if let Some(signature) = signature {
                             self.index.signatures.insert(name.clone(), signature);
                         }
