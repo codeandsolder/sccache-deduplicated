@@ -112,7 +112,7 @@ fn sealed_directory(path: &TreePath) -> bool {
     if path.starts_with(local) || local.starts_with(path) {
         return false;
     }
-    ["usr", "bin", "sbin", "lib", "lib64", "opt/sccache-rustup"]
+    ["usr", "bin", "sbin", "lib", "lib64"]
         .iter()
         .any(|root| path.starts_with(root))
 }

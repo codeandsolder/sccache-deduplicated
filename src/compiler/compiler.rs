@@ -30,7 +30,7 @@ use crate::compiler::nvcc::Nvcc;
 use crate::compiler::nvcc::NvccHostCompiler;
 use crate::compiler::nvhpc::Nvhpc;
 use crate::compiler::ptxas::Ptxas;
-use crate::compiler::rust::{Rust, RustupProxy, is_clippy_driver};
+use crate::compiler::rust::{Rust, is_clippy_driver};
 use crate::dist;
 #[cfg(test)]
 use crate::mock_command::exit_status;
@@ -1223,27 +1223,31 @@ where
     }
 }
 
-/// A compiler whose invoked file is the actual compiler member of its
-/// reported installation is already resolved. Rustup's proxy lives outside
-/// the selected sysroot. Compare filesystem resolution, not path spelling:
-/// toolchain aliases and symlinked installations are common.
-fn direct_rust_toolchain_member(executable: &Path, sysroot: &Path) -> bool {
-    if !executable.is_absolute() || !sysroot.is_absolute() || !is_rustc_like(executable) {
-        return false;
-    }
-    let Some(name) = executable.file_name() else {
+/// Rustup proxies are links to its multi-call executable. Never execute
+/// that executable to discover a compiler; bare names select managed releases.
+fn is_rustup_proxy(executable: &Path) -> bool {
+    let Some(parent) = executable.parent() else {
         return false;
     };
-    sysroot.canonicalize().is_ok_and(|root| {
-        executable.canonicalize().is_ok_and(|actual| {
-            actual.starts_with(&root)
-                && root
-                    .join("bin")
-                    .join(name)
-                    .canonicalize()
-                    .is_ok_and(|installed| installed == actual)
-        })
-    })
+    let proxy = parent.join(format!("rustup{}", std::env::consts::EXE_SUFFIX));
+    if executable
+        .canonicalize()
+        .ok()
+        .zip(proxy.canonicalize().ok())
+        .is_some_and(|(a, b)| a == b)
+    {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        fs::metadata(executable)
+            .ok()
+            .zip(fs::metadata(proxy).ok())
+            .is_some_and(|(a, b)| a.dev() == b.dev() && a.ino() == b.ino())
+    }
+    #[cfg(not(unix))]
+    false
 }
 
 /// Tries to verify that provided executable is really rust compiler
@@ -1260,6 +1264,10 @@ async fn resolve_rust_compiler<T>(
 where
     T: CommandCreatorSync,
 {
+    anyhow::ensure!(
+        !is_rustup_proxy(&rustc_executable),
+        "Rustup proxies are not compiler installations; select a managed Rust release"
+    );
     // A wrapper operand belongs to the actual query; other compilation
     // arguments do not participate in compiler version discovery.
     let mut probe_arguments = Vec::new();
@@ -1298,72 +1306,21 @@ where
     // rustc -vV verification status
     match rustc_vv {
         Ok(rustc_verbose_version) => {
-            // The sysroot is required for compiler construction anyway.
-            // A direct installed member needs no behavioral +stable probe
-            // (which a real compiler interprets as a source filename).
-            let reported = discovery
-                .probe_sysroot(creator.clone(), &rustc_executable, &cwd, env, &pool)
-                .await;
-            let direct = reported
-                .as_ref()
-                .is_ok_and(|root| direct_rust_toolchain_member(&rustc_executable, root));
-            let (proxy, resolved_rustc) = if direct {
-                (None, rustc_executable.clone())
-            } else {
-                resolve_rustup_proxy(creator.clone(), &rustc_executable, &cwd, env).await
-            };
-            let sysroot = if resolved_rustc == rustc_executable {
-                reported?
-            } else {
-                discovery
-                    .probe_sysroot(creator, &resolved_rustc, &cwd, env, &pool)
-                    .await?
-            };
-            debug!(
-                "Using rustc at path: {}",
-                crate::util::debug_display(&resolved_rustc)
-            );
+            let sysroot = discovery
+                .probe_sysroot(creator, &rustc_executable, &cwd, env, &pool)
+                .await?;
             let compiler = Rust::new(
-                resolved_rustc,
+                rustc_executable,
                 sysroot,
                 &rustc_verbose_version,
                 discovery,
                 pool,
             )
             .await?;
-            Ok((Box::new(compiler), proxy))
+            Ok((Box::new(compiler), None))
         }
         Err(e) => Err(e).context("Failed to launch subprocess for compiler determination"),
     }
-}
-
-async fn resolve_rustup_proxy<T: CommandCreatorSync>(
-    creator: T,
-    executable: &Path,
-    cwd: &Path,
-    env: &[(OsString, OsString)],
-) -> (Option<Box<dyn CompilerProxy<T>>>, PathBuf) {
-    match RustupProxy::find_proxy_executable(executable, "rustup", creator.clone(), cwd, env).await
-    {
-        Ok(Ok(Some(proxy))) => match proxy
-            .resolve_proxied_executable(creator, cwd.to_owned(), env)
-            .await
-        {
-            Ok((resolved, _)) => {
-                trace!(
-                    "Resolved path with rustup proxy {}",
-                    crate::util::debug_display(&resolved)
-                );
-                return (Some(Box::new(proxy)), resolved);
-            }
-            Err(error) => trace!("Could not resolve compiler with rustup proxy: {error}"),
-        },
-        Ok(Ok(None)) => trace!("Did not find rustup"),
-        Ok(Err(error)) | Err(error) => {
-            trace!("Did not find rustup due to {error}, compiling without proxy");
-        }
-    }
-    (None, executable.to_owned())
 }
 
 ArgData! {
@@ -2356,51 +2313,22 @@ mod test {
     }
 
     #[test]
-    fn external_rustup_proxy_still_resolves_the_selected_compiler() -> Result<()> {
+    fn rustup_proxy_is_rejected_without_executing_it() -> Result<()> {
         let f = TestFixture::new();
-        let sysroot = f.tempdir.path().join("toolchain");
-        fs::create_dir_all(sysroot.join("bin"))?;
-        fs::create_dir_all(sysroot.join("lib"))?;
-        let rustc = f.mk_bin("toolchain/bin/rustc.exe")?;
-        let proxy = f.mk_bin("rustc.exe")?;
-        f.mk_bin("rustup")?;
-        let creator = new_creator();
-        let root = sysroot
-            .to_str()
-            .context("sysroot path is not UTF-8")?
-            .to_owned();
-        let resolved = rustc
-            .to_str()
-            .context("compiler path is not UTF-8")?
-            .to_owned();
-        for (args, stdout) in [
-            (
-                vec!["-vV"],
-                "rustc 1.99.0\nhost: x86_64-unknown-linux-gnu\n".to_owned(),
-            ),
-            (vec!["--print=sysroot"], root.clone()),
-            (vec!["+stable"], String::new()),
-            (vec!["--version"], "rustup 1.99.0".to_owned()),
-            (vec!["which", "rustc"], resolved),
-            (vec!["--print=sysroot"], root),
-        ] {
-            next_command_calls(&creator, move |actual| {
-                assert_eq!(actual, args);
-                Ok(MockChild::new(exit_status(0), &stdout, ""))
-            });
-        }
+        let proxy = f.mk_bin(&format!("rustup{}", std::env::consts::EXE_SUFFIX))?;
+        let rustc = f.tempdir.path().join("rustc.exe");
+        fs::hard_link(proxy, &rustc)?;
         let runtime = single_threaded_runtime();
-        let (compiler, proxy) = runtime.block_on(detect_compiler(
-            creator,
-            &proxy,
+        let result = runtime.block_on(detect_compiler(
+            new_creator(),
+            &rustc,
             f.tempdir.path(),
             &[],
             &[],
             runtime.handle(),
             CompilerDiscovery::default(),
-        ))?;
-        assert_eq!(compiler.kind(), CompilerKind::Rust);
-        assert!(proxy.is_some());
+        ));
+        assert!(result.is_err());
         Ok(())
     }
 
@@ -2451,10 +2379,6 @@ LLVM version: 6.0",
         next_command_calls(creator, move |args| {
             assert_eq!(args, ["--print=sysroot"]);
             Ok(MockChild::new(exit_status(0), &sysroot, ""))
-        });
-        next_command_calls(creator, |args| {
-            assert_eq!(args, ["+stable"]);
-            Ok(MockChild::new(exit_status(1), "", "not a proxy"))
         });
         Ok(())
     }

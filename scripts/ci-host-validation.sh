@@ -49,7 +49,7 @@ case "${1:?expected dependencies, prepare, managed or runtime}" in
         # Label the disposable base as a runtime only for the profile
         # provisioner regression; the release image additionally carries Rust.
         docker build --pull=false --provenance=false --sbom=false \
-            --label org.codeandsolder.sccache-runtime.version=1 \
+            --label org.codeandsolder.sccache-runtime.version=2 \
             -t local/sccache-runtime-ci -f "$runtime/Dockerfile.base" "$runtime"
         base=$(docker image inspect --format '{{.Id}}' local/sccache-runtime-ci)
         "$runtime/verify-image" "$base"

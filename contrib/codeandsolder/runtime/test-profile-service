@@ -56,13 +56,13 @@ case "$1" in
             '{{.Id}}') printf '%s\n' "$image" ;;
             *'json .Id'*profile-request*)
                 if [[ $image == "$TEST_BASE" ]]; then
-                    printf '"%s"\n"1"\nnull\nnull\n' "$image"
+                    printf '"%s"\n"2"\nnull\nnull\n' "$image"
                 else
-                    printf '"%s"\n"1"\n"%s"\n"%s"\n' "$image" "$(cat "$state/images/${image#sha256:}")" "$TEST_BASE"
+                    printf '"%s"\n"2"\n"%s"\n"%s"\n' "$image" "$(cat "$state/images/${image#sha256:}")" "$TEST_BASE"
                 fi ;;
             *profile-request*) cat "$state/images/${image#sha256:}" ;;
             *profile-base*) printf '%s\n' "$TEST_BASE" ;;
-            *version*) printf '1\n' ;;
+            *version*) printf '2\n' ;;
             *RootFS.Layers*) printf 'base-layer\n'; [[ $image == "$TEST_BASE" ]] || printf 'profile-layer\n' ;;
             *) exit 1 ;;
         esac ;;

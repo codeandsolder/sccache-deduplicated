@@ -97,7 +97,7 @@ host-specific endpoint settings. For combined-node conversion, also install
 `/usr/local/libexec/fleet/`, and `native-action-report.awk` in
 `/usr/local/libexec/`. These helpers must match the reviewed updater.
 The wrapper configuration accepts
-`rustup=/absolute/path/to/rustup` for the host toolchain selector.
+Rust compiler names select the project’s managed release directly.
 The immutable container bind-mounts the generation **directory**, not the
 state file or its old inode.
 

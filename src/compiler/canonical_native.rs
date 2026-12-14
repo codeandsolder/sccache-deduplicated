@@ -63,29 +63,6 @@ fn prefix_map_operands(kind: CCompilerKind, value: &[u8]) -> Option<(&[u8], &[u8
     PrefixMapDialect::compiler(kind)?.operands(value)
 }
 
-pub(super) fn debug_prefix_map_operands<'a>(
-    kind: CCompilerKind,
-    version: Option<&str>,
-    language: Language,
-    value: &'a [u8],
-) -> Option<(&'a [u8], &'a [u8])> {
-    let dialect = PrefixMapDialect::debug(kind, language)?;
-    if dialect == PrefixMapDialect::LastEquals {
-        // GCC's unified file-prefix-map implementation was introduced in
-        // GCC 8. Older debug-only maps used the first delimiter. If the
-        // frontend version is unknown, do not interpret an ambiguous map.
-        match compiler_major(version) {
-            Some(0..=7) => return PrefixMapDialect::FirstEquals.operands(value),
-            Some(_) => {}
-            None => {
-                let (from, to) = PrefixMapDialect::FirstEquals.operands(value)?;
-                return (!to.contains(&b'=')).then_some((from, to));
-            }
-        }
-    }
-    dialect.operands(value)
-}
-
 fn prefix_map_text(kind: CCompilerKind, value: &str) -> Option<(&str, &str)> {
     let (from, _) = prefix_map_operands(kind, value.as_bytes())?;
     // The separator is ASCII, so both resulting ranges retain UTF-8 boundaries.

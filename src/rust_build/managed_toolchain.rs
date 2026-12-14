@@ -212,6 +212,67 @@ pub(super) fn select(
     .map(Some)
 }
 
+/// Select the release for an explicit compiler invocation without asking
+/// Rustup or executing a compiler to discover its installation.
+pub(super) fn run_tool(channel: Option<&str>, tool: &str, arguments: &[OsString]) -> Result<i32> {
+    use std::os::unix::process::ExitStatusExt as _;
+    let config = crate::config::Config::load()?;
+    crate::config::configure_timeouts(config.timeouts.as_ref())?;
+    let cwd = std::env::current_dir()?;
+    let Pin {
+        channel: pinned,
+        mut components,
+        mut targets,
+        ..
+    } = project_pin(&cwd)?;
+    let host = host();
+    let mut args = arguments.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            break;
+        }
+        let target = if arg == "--target" {
+            Some(args.next().context("missing Rust target")?.as_os_str())
+        } else {
+            arg.to_str()
+                .and_then(|s| s.strip_prefix("--target="))
+                .map(OsStr::new)
+        };
+        if let Some(target) = target
+            && Path::new(target).extension() != Some(OsStr::new("json"))
+        {
+            targets.insert(
+                target
+                    .to_str()
+                    .context("Rust target must be UTF-8")?
+                    .to_owned(),
+            );
+        }
+    }
+    targets.remove(&host);
+    if tool == "clippy-driver" {
+        components.extend(["clippy".into(), "cargo".into()]);
+    }
+    let request = ReleaseRequest {
+        channel: channel
+            .map(str::to_owned)
+            .or(pinned)
+            .unwrap_or_else(|| "stable".into()),
+        host,
+        targets,
+        components,
+    };
+    request.manifest_path()?;
+    let installation = acquire(request, false)?;
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .arg(installation.root().join("bin").join(tool))
+        .args(arguments)
+        .status()?;
+    Ok(status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)))
+}
+
 /// Keep the daemon connection open until the complete runtime attempt exits.
 /// The child receives the same immutable root for both planning and execution.
 pub(super) fn run_runtime(arguments: &[OsString]) -> Result<i32> {
