@@ -3305,7 +3305,7 @@ fn trace_rust_single_execution_pair(
     )?;
     let extern_arg = format!("trace_identity={}/libtrace_identity.so", target.display());
     for (name, stable) in [("trace_linked", false), ("trace_stable_linked", true)] {
-        trace_rust_linked_result_pair(root, &target, &extern_arg, name, stable, &command)?;
+        trace_rust_linked_result_pair(root, &target, &extern_arg, name, stable, command)?;
         verify_rust_single_execution_traces(collector, name)?;
     }
     Ok(())
