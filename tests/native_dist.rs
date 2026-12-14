@@ -6119,7 +6119,8 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
     write_mixed_cargo_graph(&workspace)?;
     fs::write(root.join("direct.toml"), "client_side_mode = false\n")?;
     let cold_target = root.join("cold");
-    let cold_traffic = run_cold_mixed_cargo(&service, &workspace, &root, &cold_target, &provenance)?;
+    let cold_traffic =
+        run_cold_mixed_cargo(&service, &workspace, &root, &cold_target, &provenance)?;
     let cold = service.stats()?;
     let cold_evidence = cargo_traffic::ExecutionEvidence::read(&provenance)?;
     assert_eq!(cold.dist_errors, 0);
