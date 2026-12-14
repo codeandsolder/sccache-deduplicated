@@ -628,10 +628,60 @@ impl<'txn> Ledger<'txn> {
         })
     }
 
-    pub fn reset(&mut self) -> Result<()> {
-        self.objects.retain(|_, _| false)?;
-        self.totals.insert(Class::Live as u8, 0)?;
-        self.totals.insert(Class::Pending as u8, 0)?;
+    // Exclusive startup recovery has measured the live inventory in digest
+    // order and removed every unreferenced inode. Merge rather than rewrite
+    // the whole ledger. Old indexes may lack charges; obsolete and changed
+    // charges are repaired, and aggregate counters are derived just once.
+    pub fn recover_live(&mut self, live: impl Iterator<Item = (ContentId, u64)>) -> Result<()> {
+        let mut changes = Vec::new();
+        let mut total = 0_u64;
+        {
+            let mut entries = self.objects.iter()?;
+            let mut next = || -> Result<Option<(ContentId, u64)>> {
+                Ok(entries
+                    .next()
+                    .transpose()?
+                    .map(|(id, value)| (ContentId(*id.value()), value.value())))
+            };
+            let mut current = next()?;
+            for (id, actual) in live {
+                total = total
+                    .checked_add(actual)
+                    .context("CAS allocation overflow")?;
+                while let Some((old, _)) = current
+                    && old < id
+                {
+                    changes.push((old, None));
+                    current = next()?;
+                }
+                if let Some((old, previous)) = current
+                    && old == id
+                {
+                    if previous != actual {
+                        changes.push((id, Some(actual)));
+                    }
+                    current = next()?;
+                } else {
+                    changes.push((id, Some(actual)));
+                }
+            }
+            while let Some((old, _)) = current {
+                changes.push((old, None));
+                current = next()?;
+            }
+        }
+        for (id, allocation) in changes {
+            if let Some(allocation) = allocation {
+                self.objects.insert(&id.0, allocation)?;
+            } else {
+                self.objects.remove(&id.0)?;
+            }
+        }
+        for (class, allocation) in [(Class::Live, total), (Class::Pending, 0)] {
+            if self.totals.get(class as u8)?.map(|value| value.value()) != Some(allocation) {
+                self.totals.insert(class as u8, allocation)?;
+            }
+        }
         Ok(())
     }
 
@@ -1348,7 +1398,7 @@ mod tests {
             started.elapsed()
         );
         // Also restart before the second blob's natural completion. Recovery
-        // performs one barrier before rebuilding the entire allocation ledger.
+        // performs one barrier before reconciling the allocation ledger.
         payload.push(1);
         let (_, second) = publish_payload(&store, &payload)?;
         drop(store);
