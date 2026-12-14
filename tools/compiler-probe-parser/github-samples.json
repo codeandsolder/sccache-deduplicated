@@ -1,0 +1,261 @@
+[
+  {
+    "name": "boost_has_int128",
+    "language": "c++",
+    "path": "samples/boost_has_int128.cpp",
+    "upstream": "https://github.com/boostorg/config/blob/a1f70acebd9e2b45cdcd44533b48ef32b28e5746/test/boost_has_int128.ipp",
+    "sha256": "87c51a540310d789a12f94f32f90fe26dbae597ce7b501330a2f424447e602c8",
+    "kind": "feature-test-fragment",
+    "expected": null
+  },
+  {
+    "name": "boost_has_float128",
+    "language": "c++",
+    "path": "samples/boost_has_float128.cpp",
+    "upstream": "https://github.com/boostorg/config/blob/a1f70acebd9e2b45cdcd44533b48ef32b28e5746/test/boost_has_float128.ipp",
+    "sha256": "0ce511dd16270fd6ac8c8a0b842752d6d574583068706fbbaa634e59b91a9e47",
+    "kind": "feature-test-fragment",
+    "expected": null
+  },
+  {
+    "name": "boost_has_builtin_launder",
+    "language": "c++",
+    "path": "samples/boost_has_builtin_launder.cpp",
+    "upstream": "https://github.com/boostorg/config/blob/a1f70acebd9e2b45cdcd44533b48ef32b28e5746/test/boost_has_builtin_launder.ipp",
+    "sha256": "606c5df0080b3c981c8da32eef22b164138efc7acfa3b5cd1096a61a91098d21",
+    "kind": "feature-test-fragment",
+    "expected": null
+  },
+  {
+    "name": "boost_no_constexpr",
+    "language": "c++",
+    "path": "samples/boost_no_constexpr.cpp",
+    "upstream": "https://github.com/boostorg/config/blob/a1f70acebd9e2b45cdcd44533b48ef32b28e5746/test/boost_no_constexpr.ipp",
+    "sha256": "352bac48bf3d53fb2eb5225042967a06193a7714305601e0359eb0cda6ce85e1",
+    "kind": "feature-test-fragment",
+    "expected": null
+  },
+  {
+    "name": "boost_no_cxx14_constexpr",
+    "language": "c++",
+    "path": "samples/boost_no_cxx14_constexpr.cpp",
+    "upstream": "https://github.com/boostorg/config/blob/a1f70acebd9e2b45cdcd44533b48ef32b28e5746/test/boost_no_cxx14_constexpr.ipp",
+    "sha256": "0106f884df6b1577e4d9b65386ad19eba6d0ee1c0e677a9c2160a4c99a9f78d2",
+    "kind": "feature-test-fragment",
+    "expected": null
+  },
+  {
+    "name": "boost_no_cxx17_if_constexpr",
+    "language": "c++",
+    "path": "samples/boost_no_cxx17_if_constexpr.cpp",
+    "upstream": "https://github.com/boostorg/config/blob/a1f70acebd9e2b45cdcd44533b48ef32b28e5746/test/boost_no_cxx17_if_constexpr.ipp",
+    "sha256": "a2c869af5b54a7e4c02aba02236d3b5c23c63eda7cd30d5a236fc9dd798d5437",
+    "kind": "feature-test-fragment",
+    "expected": null
+  },
+  {
+    "name": "boost_no_cxx20_char8_t",
+    "language": "c++",
+    "path": "samples/boost_no_cxx20_char8_t.cpp",
+    "upstream": "https://github.com/boostorg/config/blob/a1f70acebd9e2b45cdcd44533b48ef32b28e5746/test/boost_no_cxx20_char8_t.ipp",
+    "sha256": "b902007a4a4b8f657bbf7e7938977ced5759977d197b3a71eb0b7984690b26da",
+    "kind": "feature-test-fragment",
+    "expected": null
+  },
+  {
+    "name": "boost_no_cxx20_hdr_concepts",
+    "language": "c++",
+    "path": "samples/boost_no_cxx20_hdr_concepts.cpp",
+    "upstream": "https://github.com/boostorg/config/blob/a1f70acebd9e2b45cdcd44533b48ef32b28e5746/test/boost_no_cxx20_hdr_concepts.ipp",
+    "sha256": "ffa3665fe95881a45da48fae3a24d10da982b71293ede6ba0ca0a9eb0ebd80e4",
+    "kind": "feature-test-fragment",
+    "expected": null
+  },
+  {
+    "name": "boost_no_cxx20_hdr_coroutine",
+    "language": "c++",
+    "path": "samples/boost_no_cxx20_hdr_coroutine.cpp",
+    "upstream": "https://github.com/boostorg/config/blob/a1f70acebd9e2b45cdcd44533b48ef32b28e5746/test/boost_no_cxx20_hdr_coroutine.ipp",
+    "sha256": "4258e79969cf7d4e43f1e5b7f6e6b5c1de168d943b03ea06e634f02523424d15",
+    "kind": "feature-test-fragment",
+    "expected": null
+  },
+  {
+    "name": "boost_no_cxx23_hdr_expected",
+    "language": "c++",
+    "path": "samples/boost_no_cxx23_hdr_expected.cpp",
+    "upstream": "https://github.com/boostorg/config/blob/a1f70acebd9e2b45cdcd44533b48ef32b28e5746/test/boost_no_cxx23_hdr_expected.ipp",
+    "sha256": "a7dd57f1b40cc83377e6b27efafc944f3251264182e04076be13fbf10ab6d3f8",
+    "kind": "feature-test-fragment",
+    "expected": null
+  },
+  {
+    "name": "boost_no_cxx23_hdr_stdfloat",
+    "language": "c++",
+    "path": "samples/boost_no_cxx23_hdr_stdfloat.cpp",
+    "upstream": "https://github.com/boostorg/config/blob/a1f70acebd9e2b45cdcd44533b48ef32b28e5746/test/boost_no_cxx23_hdr_stdfloat.ipp",
+    "sha256": "7ef19b654df5ba7c312719921ba5a91735b2567c8f46a9508b5e203eaf244eb5",
+    "kind": "feature-test-fragment",
+    "expected": null
+  },
+  {
+    "name": "boost_no_cxx26_hdr_simd",
+    "language": "c++",
+    "path": "samples/boost_no_cxx26_hdr_simd.cpp",
+    "upstream": "https://github.com/boostorg/config/blob/a1f70acebd9e2b45cdcd44533b48ef32b28e5746/test/boost_no_cxx26_hdr_simd.ipp",
+    "sha256": "f3fadd7b888357d6cb08e1e469cfc154811d0bd3596f8d2f366dcabdedb0cf58",
+    "kind": "feature-test-fragment",
+    "expected": null
+  },
+  {
+    "name": "curl_have_fcntl_o_nonblock",
+    "language": "c",
+    "path": "samples/curl_have_fcntl_o_nonblock.c",
+    "upstream": "https://github.com/curl/curl/blob/b7510ab5051a901ee2797db102a230d8955ba19b/CMake/CurlTests.c",
+    "sha256": "2d13dbaf7fe94acf426606932e1ba278a2074b1ce147e6b3ad063b84d34e50df",
+    "kind": "conditional-test-body",
+    "defines": [
+      "HAVE_FCNTL_O_NONBLOCK"
+    ],
+    "line_start": 26,
+    "line_end": 54,
+    "expected": null
+  },
+  {
+    "name": "curl_have_file_offset_bits",
+    "language": "c",
+    "path": "samples/curl_have_file_offset_bits.c",
+    "upstream": "https://github.com/curl/curl/blob/b7510ab5051a901ee2797db102a230d8955ba19b/CMake/CurlTests.c",
+    "sha256": "116814a17142e9e1fb6efd32c9091d050904f283ab679fd6179028daff9b4f22",
+    "kind": "conditional-test-body",
+    "defines": [
+      "HAVE_FILE_OFFSET_BITS"
+    ],
+    "line_start": 118,
+    "line_end": 131,
+    "expected": null
+  },
+  {
+    "name": "curl_have_glibc_strerror_r",
+    "language": "c",
+    "path": "samples/curl_have_glibc_strerror_r.c",
+    "upstream": "https://github.com/curl/curl/blob/b7510ab5051a901ee2797db102a230d8955ba19b/CMake/CurlTests.c",
+    "sha256": "5b487627fe56a52c38f6e79a24dfa4350fe9bf87670073c8bca96836d4c68e4f",
+    "kind": "conditional-test-body",
+    "defines": [
+      "HAVE_GLIBC_STRERROR_R"
+    ],
+    "line_start": 264,
+    "line_end": 279,
+    "expected": null
+  },
+  {
+    "name": "curl_have_posix_strerror_r",
+    "language": "c",
+    "path": "samples/curl_have_posix_strerror_r.c",
+    "upstream": "https://github.com/curl/curl/blob/b7510ab5051a901ee2797db102a230d8955ba19b/CMake/CurlTests.c",
+    "sha256": "62e2c8f64bca646071aa7e0747485c963dac58f9cd2b8b646e6fc4f72cb36b91",
+    "kind": "conditional-test-body",
+    "defines": [
+      "HAVE_POSIX_STRERROR_R"
+    ],
+    "line_start": 283,
+    "line_end": 299,
+    "expected": null
+  },
+  {
+    "name": "curl_have_fsetxattr_6",
+    "language": "c",
+    "path": "samples/curl_have_fsetxattr_6.c",
+    "upstream": "https://github.com/curl/curl/blob/b7510ab5051a901ee2797db102a230d8955ba19b/CMake/CurlTests.c",
+    "sha256": "56def80cfc047216abdcc89a4ec06ff089b88bc4cd38e87837a78ac8d8673143",
+    "kind": "conditional-test-body",
+    "defines": [
+      "HAVE_FSETXATTR_6"
+    ],
+    "line_start": 303,
+    "line_end": 308,
+    "expected": null
+  },
+  {
+    "name": "curl_have_builtin_available",
+    "language": "c",
+    "path": "samples/curl_have_builtin_available.c",
+    "upstream": "https://github.com/curl/curl/blob/b7510ab5051a901ee2797db102a230d8955ba19b/CMake/CurlTests.c",
+    "sha256": "f03be804ee88b347daf1e080ced65d86a765df4fcd4191f5347d7520a7868226",
+    "kind": "conditional-test-body",
+    "defines": [
+      "HAVE_BUILTIN_AVAILABLE"
+    ],
+    "line_start": 332,
+    "line_end": 336,
+    "expected": null
+  },
+  {
+    "name": "curl_have_atomic",
+    "language": "c",
+    "path": "samples/curl_have_atomic.c",
+    "upstream": "https://github.com/curl/curl/blob/b7510ab5051a901ee2797db102a230d8955ba19b/CMake/CurlTests.c",
+    "sha256": "9b901da4c6e946f5bc7e78f0b7a5b978a43429e42a45b960a57d7b5e5c09e1e8",
+    "kind": "conditional-test-body",
+    "defines": [
+      "HAVE_ATOMIC"
+    ],
+    "line_start": 340,
+    "line_end": 354,
+    "expected": null
+  },
+  {
+    "name": "curl_have_time_t_unsigned",
+    "language": "c",
+    "path": "samples/curl_have_time_t_unsigned.c",
+    "upstream": "https://github.com/curl/curl/blob/b7510ab5051a901ee2797db102a230d8955ba19b/CMake/CurlTests.c",
+    "sha256": "28506ceca745aaf3f751467d1d3c118634d01a54a75a52f6ba4a2314b91c2581",
+    "kind": "conditional-test-body",
+    "defines": [
+      "HAVE_TIME_T_UNSIGNED"
+    ],
+    "line_start": 393,
+    "line_end": 399,
+    "expected": null
+  },
+  {
+    "name": "numpy_check_longdouble",
+    "language": "c",
+    "path": "samples/numpy_check_longdouble.c",
+    "upstream": "https://github.com/numpy/numpy/blob/e3e07bf9b50447059585f368fc4ad9ead52d2a49/numpy/_core/check_longdouble.c",
+    "sha256": "401e1971df50cc4ddaf145dc7169836b665e37b1c33abbe502e2a5bbcd35fc2c",
+    "kind": "object-inspection",
+    "expected": null
+  },
+  {
+    "name": "llvm_have_builtin_thread_pointer",
+    "language": "c",
+    "path": "samples/llvm_have_builtin_thread_pointer.c",
+    "upstream": "https://github.com/llvm/llvm-project/blob/706c3e97a809725c4d0930bbd2417f1281bb4dac/llvm/cmake/config-ix.cmake",
+    "sha256": "2b6225b72b5a20ffb534078c2d1ff5a6e989bb4456bfd6ec9a4dab4ffd379320",
+    "kind": "compile-test",
+    "line_start": 101,
+    "expected": null
+  },
+  {
+    "name": "llvm_have_crashreporter_info",
+    "language": "c",
+    "path": "samples/llvm_have_crashreporter_info.c",
+    "upstream": "https://github.com/llvm/llvm-project/blob/706c3e97a809725c4d0930bbd2417f1281bb4dac/llvm/cmake/config-ix.cmake",
+    "sha256": "38dd7421a08774852a78123b34dfcf660e1da197ed42a69c9a2afd33d42f51c6",
+    "kind": "compile-test",
+    "line_start": 114,
+    "expected": null
+  },
+  {
+    "name": "llvm_llvm_libstdcxx_min",
+    "language": "c++",
+    "path": "samples/llvm_llvm_libstdcxx_min.cpp",
+    "upstream": "https://github.com/llvm/llvm-project/blob/706c3e97a809725c4d0930bbd2417f1281bb4dac/llvm/cmake/modules/CheckCompilerVersion.cmake",
+    "sha256": "7aba74b845edeb0ee84b9311b8b96c44423743bf472c48fd41a06c2e0eb490c0",
+    "kind": "template",
+    "line_start": 77,
+    "expected": null
+  }
+]
