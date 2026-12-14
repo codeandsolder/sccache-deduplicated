@@ -1,7 +1,9 @@
 //! Namespace entries supplied by Bubblewrap after mounting the CAS root.
 //! Never resolve these names against the caller's filesystem.
+#[cfg(target_os = "linux")]
 use crate::BuildPath;
 
+#[cfg(target_os = "linux")]
 pub fn mounted(path: &BuildPath) -> bool {
     path.within(b"/proc") || path.within(b"/dev")
 }

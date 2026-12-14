@@ -37,7 +37,7 @@ impl LiveTopology {
         Ok((path, object))
     }
 
-    fn absent_destination(&mut self, path: &ObservedPath) -> Result<BuildPath> {
+    fn absent_destination(&self, path: &ObservedPath) -> Result<BuildPath> {
         let NamespaceLookup::Failed {
             path: missing,
             reason: LookupFailure::Absent,
@@ -322,7 +322,7 @@ impl LiveTopology {
     }
 }
 
-pub(crate) fn mutation_follows(kind: &MutationKind) -> bool {
+pub fn mutation_follows(kind: &MutationKind) -> bool {
     matches!(
         kind,
         MutationKind::Truncate | MutationKind::Metadata { follow_final: true }
@@ -349,7 +349,7 @@ fn creation_parent(path: &ObservedPath) -> Result<(ObservedPath, &[u8])> {
     Ok((ObservedPath::new(prefix[..split.max(1)].to_vec())?, name))
 }
 
-pub(crate) fn lookup_policy(kind: &LookupKind) -> Result<ResolutionPolicy<'_>> {
+pub fn lookup_policy(kind: &LookupKind) -> Result<ResolutionPolicy<'_>> {
     let follow = match kind {
         LookupKind::Open { flags, .. } => {
             flags & libc::O_NOFOLLOW as u64 == 0
@@ -468,32 +468,32 @@ fn validate_success(
 }
 
 /// Maintain logical inode identities for one running compiler.
-pub(crate) struct LiveReplay(LiveTopology);
+pub struct LiveReplay(LiveTopology);
 
 impl LiveReplay {
-    pub(crate) fn new(
+    pub fn new(
         namespace: &ManifestNamespace<'_>,
-        private_mounts: &BTreeMap<BuildPath, crate::TreeManifest>,
+        private_mounts: BTreeMap<BuildPath, crate::TreeManifest>,
     ) -> Result<Self> {
         Ok(Self(LiveTopology {
-            overlay: RuntimeOverlay::owned(namespace.clone().into_owned(), private_mounts.clone())?,
+            overlay: RuntimeOverlay::owned(namespace.clone().into_owned(), private_mounts)?,
             mount_points: namespace.mount_points().clone(),
             executed_images: Vec::new(),
         }))
     }
 
-    pub(crate) fn shadowed_link_operands(
+    pub fn shadowed_link_operands(
         &self,
         missing: &BTreeSet<ObservedPath>,
     ) -> Result<BTreeSet<ObservedPath>> {
         shadowed_operands(&self.0.overlay, missing)
     }
 
-    pub(crate) fn extend_root(&mut self, next: &crate::TreeManifest) -> Result<()> {
+    pub fn extend_root(&mut self, next: &crate::TreeManifest) -> Result<()> {
         self.0.overlay.extend_root(next)
     }
 
-    pub(crate) fn record(&mut self, observation: &RuntimeObservation) -> Result<()> {
+    pub fn record(&mut self, observation: &RuntimeObservation) -> Result<()> {
         // Read-only operations cannot affect inode topology. Reserved
         // blocking opens are handled by the observer before reaching here.
         if matches!(
@@ -518,7 +518,7 @@ impl LiveReplay {
     /// Mount IDs describe namespace boundaries, rather than backing inode
     /// groups. Use an ordinal of the declared topology, never a worker
     /// kernel mount ID. Late per-file bindings are implementation details.
-    pub(crate) fn mount_number(&self, path: Option<&BuildPath>, unique: bool) -> Result<u64> {
+    pub fn mount_number(&self, path: Option<&BuildPath>, unique: bool) -> Result<u64> {
         let points = &self.0.mount_points;
         let ordinal = path.map_or_else(
             || points.len() + 2,
@@ -540,7 +540,7 @@ impl LiveReplay {
         Ok(if unique { (1 << 32) + number } else { number })
     }
 
-    pub(crate) fn descriptor_identity(
+    pub fn descriptor_identity(
         &self,
         opened: u64,
     ) -> Result<Option<super::overlay::LogicalIdentity>> {
@@ -549,7 +549,7 @@ impl LiveReplay {
             .logical_identity(self.0.overlay.descriptor(opened)?)
     }
 
-    pub(crate) fn lookup_identity(
+    pub fn lookup_identity(
         &mut self,
         operand: &ObservedPath,
         kind: &LookupKind,
@@ -568,7 +568,7 @@ impl LiveReplay {
         result
     }
 
-    pub(crate) fn directory_identities(
+    pub fn directory_identities(
         &mut self,
         operand: &ObservedPath,
         names: &[DirectoryEntry],
@@ -750,7 +750,7 @@ mod tests {
         .into_iter()
         .map(operand)
         .collect::<Result<BTreeSet<_>>>()?;
-        let mut live = LiveReplay::new(&ns, &receipt.private_mounts)?;
+        let mut live = LiveReplay::new(&ns, receipt.private_mounts.clone())?;
         for observation in &receipt.observations {
             live.record(observation)?;
         }
@@ -787,7 +787,7 @@ mod tests {
             open(b"/src/target", libc::O_RDONLY, opened(b"/src/target")?)?,
         ])?;
         let verify = |receipt: &RuntimeReceipt| -> Result<()> {
-            let mut live = LiveReplay::new(&ns, &receipt.private_mounts)?;
+            let mut live = LiveReplay::new(&ns, receipt.private_mounts.clone())?;
             for event in &receipt.observations {
                 live.record(event)?;
             }

@@ -251,7 +251,7 @@ impl DirectoryCall {
                 kernel_entries,
             }
         };
-        receipt.record(observation)
+        receipt.record(&observation)
     }
 }
 
@@ -1212,7 +1212,7 @@ impl ObservationSession {
         namespace: &ManifestNamespace<'_>,
     ) -> Result<Self> {
         physical_directories.extend(private_mounts.keys().cloned());
-        let live = LiveReplay::new(namespace, &private_mounts)?;
+        let live = LiveReplay::new(namespace, private_mounts)?;
         Ok(Self {
             gate: Arc::default(),
             shared: Arc::new(Mutex::new(ReceiptData {
@@ -1269,7 +1269,7 @@ impl ObservationSession {
     /// Record a successful worker-owned creation before releasing the
     /// waiting compiler. Such mutations are outside the traced process tree.
     pub(crate) fn created_node(&self, path: &BuildPath, mode: u32) -> Result<()> {
-        Receipt::new(self).record(RuntimeObservation::Mutation {
+        Receipt::new(self).record(&RuntimeObservation::Mutation {
             path: ObservedPath::new(path.as_bytes().to_vec())?,
             target: None,
             kind: MutationKind::CreateNode { mode },
@@ -1355,33 +1355,33 @@ impl Receipt {
         }
     }
 
-    fn record(&self, observation: RuntimeObservation) -> Result<()> {
+    fn record(&self, observation: &RuntimeObservation) -> Result<()> {
         self.record_at(None, observation)
     }
 
-    fn record_at(&self, slot: Option<usize>, observation: RuntimeObservation) -> Result<()> {
+    fn record_at(&self, slot: Option<usize>, observation: &RuntimeObservation) -> Result<()> {
         let mut data = self
             .shared
             .lock()
             .map_err(|_| anyhow::anyhow!("runtime receipt lock poisoned"))?;
         if matches!(
-            &observation,
+            observation,
             RuntimeObservation::Mutation {
                 outcome: LookupOutcome::Success { .. },
                 ..
             }
-        ) || matches!(&observation, RuntimeObservation::Lookup { kind: LookupKind::Open { flags, .. }, outcome: LookupOutcome::Success { .. }, .. } if flags & u64::from(libc::O_CREAT.cast_unsigned()) != 0)
+        ) || matches!(observation, RuntimeObservation::Lookup { kind: LookupKind::Open { flags, .. }, outcome: LookupOutcome::Success { .. }, .. } if flags & u64::from(libc::O_CREAT.cast_unsigned()) != 0)
         {
             data.directory_snapshot.invalidate();
         }
         if slot.is_none()
             && let Some(live) = &mut data.live
         {
-            live.record(&observation)?;
+            live.record(observation)?;
         }
         #[cfg(test)]
         if data.live.is_none() {
-            let size = sccache_binary_codec::encoding().encoded_size(&observation)?;
+            let size = sccache_binary_codec::encoding().encoded_size(observation)?;
             data.remaining = data
                 .remaining
                 .checked_sub(size)
@@ -1392,9 +1392,9 @@ impl Receipt {
                     .get_mut(slot)
                     .context("missing reserved observation")?;
                 ensure!(entry.is_none(), "observation slot already filled");
-                *entry = Some(observation);
+                *entry = Some(observation.clone());
             } else {
-                data.observations.push(Some(observation));
+                data.observations.push(Some(observation.clone()));
             }
         }
         drop(data);
@@ -1614,7 +1614,7 @@ impl Receipt {
 
     fn anonymous_file(&self, pid: Pid, result: i64, failed: bool) -> Result<()> {
         if !failed && let Some(opened) = self.register_descriptor(pid, result)? {
-            self.record(RuntimeObservation::AnonymousFile { opened })?;
+            self.record(&RuntimeObservation::AnonymousFile { opened })?;
         }
         Ok(())
     }
@@ -1804,7 +1804,7 @@ impl Receipt {
             }
             CallKind::DirectorySeek(Some(seek)) => {
                 let extent = seek.complete(pid, result)?;
-                return self.record(RuntimeObservation::DirectoryExtent {
+                return self.record(&RuntimeObservation::DirectoryExtent {
                     path,
                     extent,
                     kernel_entries: call.kernel_entries?,
@@ -1834,7 +1834,7 @@ impl Receipt {
                 }
                 self.record_at(
                     slot,
-                    RuntimeObservation::Lookup {
+                    &RuntimeObservation::Lookup {
                         path,
                         kind,
                         outcome,
@@ -1844,7 +1844,7 @@ impl Receipt {
             }
             CallKind::Mutation { kind, target } => {
                 let target = target?.as_deref().map(path_bytes).transpose()?;
-                self.record(RuntimeObservation::Mutation {
+                self.record(&RuntimeObservation::Mutation {
                     path,
                     target,
                     kind,
@@ -1858,7 +1858,7 @@ impl Receipt {
                     Err(_) if failed && result == -i64::from(libc::EFAULT) => return Ok(()),
                     Err(error) => return Err(error),
                 };
-                self.record(RuntimeObservation::Mutation {
+                self.record(&RuntimeObservation::Mutation {
                     path,
                     target: None,
                     kind: MutationKind::Symlink { target },
@@ -1889,7 +1889,7 @@ impl Receipt {
             .context("missing runtime exec entry")?
             .exec
             .context("missing executable entry capture")??;
-        self.record(selection.installed(self, pid)?)
+        self.record(&selection.installed(self, pid)?)
     }
 }
 
