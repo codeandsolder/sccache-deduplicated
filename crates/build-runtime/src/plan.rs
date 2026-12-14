@@ -19,6 +19,7 @@ pub enum CompilerSource {
 }
 
 impl CompilerSource {
+    #[must_use = "identifies the source root"]
     pub fn path(&self) -> &std::path::Path {
         match self {
             Self::Filesystem(root) => root,
@@ -26,6 +27,7 @@ impl CompilerSource {
         }
     }
 
+    #[must_use = "identifies the retained package projection"]
     pub fn registry(&self) -> Option<&RegistryProjection> {
         match self {
             Self::Filesystem(_) => None,
@@ -35,6 +37,7 @@ impl CompilerSource {
 }
 
 /// Source and prerequisite artifacts selected by a native compiler frontend.
+///
 /// The artifact inventory is a candidate closure, not a claim that rustc
 /// will read every entry. Additional effects and native library inputs still
 /// require execution-time observation.

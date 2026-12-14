@@ -34,7 +34,7 @@ enum EntryData {
 }
 
 impl Entry {
-    fn directory(parent: INodeNo, metadata: TreeMetadata) -> Self {
+    const fn directory(parent: INodeNo, metadata: TreeMetadata) -> Self {
         Self {
             parent,
             metadata,
@@ -587,7 +587,7 @@ mod tests {
         assert_eq!(ns.attr(cargo)?.size, blob.size);
         assert_eq!(ns.attr(cargo)?.perm, 0o644);
         assert_eq!(ns.attr(lib)?.perm, 0o755);
-        assert!(cargo != lib);
+        assert_ne!(cargo, lib);
         assert!(matches!(ns.node(cargo)?.data, EntryData::File(actual) if actual == blob));
         assert_eq!(ns.directory(package)?.len(), 4);
         assert_eq!(ns.node(src)?.parent, package);

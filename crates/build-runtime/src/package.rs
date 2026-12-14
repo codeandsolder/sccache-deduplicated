@@ -287,6 +287,7 @@ impl RetainedPackage {
 }
 
 /// Verified registry source projected into one retained build namespace.
+///
 /// The lease is routing provenance, not part of the portable tree identity.
 /// Consumers must keep the namespace alive and authorize retained content.
 /// The physical projection is a mutable view, not evidence that the files
@@ -327,15 +328,19 @@ impl RegistryProjection {
         })
     }
 
+    #[must_use = "identifies the projected source root"]
     pub fn root(&self) -> &Path {
         &self.root
     }
+    #[must_use = "identifies the content lease"]
     pub const fn session(&self) -> crate::wire::Ticket {
         self.session
     }
+    #[must_use = "identifies the retained package"]
     pub const fn receipt(&self) -> PackageReceipt {
         self.receipt
     }
+    #[must_use = "identifies the projected source tree"]
     pub fn manifest(&self) -> &crate::TreeManifest {
         &self.manifest
     }
@@ -345,6 +350,7 @@ impl RegistryProjection {
         Arc::clone(&self.manifest)
     }
 
+    #[must_use = "returns the verified source metadata"]
     pub fn verified(&self) -> VerifiedRegistryPackage<'_> {
         VerifiedRegistryPackage {
             manifest: self.manifest(),
