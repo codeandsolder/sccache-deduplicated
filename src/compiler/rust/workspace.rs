@@ -786,14 +786,13 @@ mod tests {
                 fs::write(second.join("src/lib.rs"), "pub fn changed() {}")?;
                 assert_eq!(project_second()?, expected);
                 assert_eq!(memo.hits(), first + 3);
-                fs::write(
-                    second.join("dependency/Cargo.toml"),
-                    DEPENDENCY.replace("0.1.0", "0.2.0"),
-                )?;
-                // The dependency manifest is observed even if --no-deps reports
-                // only the workspace package. Assert a new projection, not a
-                // particular JSON difference.
-                project_second()?;
+                // --no-deps need not read the nonmember dependency's
+                // manifest at all. Change a field in the observed workspace
+                // package instead, and require the new graph.
+                let manifest = second.join("Cargo.toml");
+                let previous = fs::read_to_string(&manifest)?;
+                fs::write(&manifest, previous.replace("0.1.0", "0.2.0"))?;
+                assert_ne!(project_second()?, expected);
                 assert_eq!(memo.hits(), first + 3);
 
                 let lease = root.join("lease");
