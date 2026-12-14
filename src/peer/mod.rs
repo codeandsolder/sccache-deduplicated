@@ -271,6 +271,12 @@ unsafe fn run(command: Command) -> Result<i32> {
             source,
             manifest,
         } => verify_dashboard(assets.as_deref(), source.as_deref(), manifest),
+        #[cfg(target_os = "linux")]
+        provisioning @ (Command::NativeSyncSystem { .. }
+        | Command::NativeComposeInstallation { .. }
+        | Command::NativeResolveRust { .. }
+        | Command::NativeSyncRust { .. }
+        | Command::NativeAttestInstallation { .. }) => run_provisioning(provisioning),
         Command::NativeDecodePackage {
             compression,
             max_tar_bytes,
@@ -315,35 +321,6 @@ unsafe fn run(command: Command) -> Result<i32> {
             Duration::from_secs(decoder_timeout_secs),
             manifest_output.as_deref(),
         ),
-        #[cfg(target_os = "linux")]
-        Command::NativeSyncSystem {
-            client_config,
-            paths,
-            cache_dir,
-            jobs,
-        } => sync_system_packages(&client_config, &paths, &cache_dir, jobs),
-        #[cfg(target_os = "linux")]
-        Command::NativeComposeInstallation {
-            store,
-            specification,
-            output,
-        } => toolchain_installation::compose(&store, &specification, &output).map(|()| 0),
-        Command::NativeSyncRust {
-            root,
-            client_config,
-            output,
-            recipe_output,
-            full,
-            jobs,
-        } => rustup::sync(&root, &client_config, &output, &recipe_output, full, jobs).map(|()| 0),
-        #[cfg(target_os = "linux")]
-        Command::NativeAttestInstallation {
-            root,
-            manifests,
-            recipe,
-            local_paths,
-            output,
-        } => attest_installation(&root, &manifests, recipe, &local_paths, &output),
         management @ (Command::NativeAudit { .. }
         | Command::ClusterInit { .. }
         | Command::ClusterId { .. }
@@ -365,6 +342,62 @@ unsafe fn run(command: Command) -> Result<i32> {
         #[cfg(all(target_os = "linux", feature = "dist-client"))]
         // SAFETY: fresh executable startup transfers the inherited descriptors.
         Command::Node(command) => unsafe { node::run(command) },
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_provisioning(command: Command) -> Result<i32> {
+    match command {
+        #[cfg(target_os = "linux")]
+        Command::NativeSyncSystem {
+            client_config,
+            paths,
+            cache_dir,
+            jobs,
+        } => sync_system_packages(&client_config, &paths, &cache_dir, jobs),
+        #[cfg(target_os = "linux")]
+        Command::NativeComposeInstallation {
+            store,
+            specification,
+            output,
+        } => toolchain_installation::compose(&store, &specification, &output).map(|()| 0),
+        #[cfg(target_os = "linux")]
+        Command::NativeResolveRust {
+            manifest,
+            host,
+            targets,
+            components,
+            client_config,
+            recipe_output,
+            jobs,
+        } => rustup::resolve_release(
+            &manifest,
+            &host,
+            &targets,
+            &components,
+            &client_config,
+            &recipe_output,
+            jobs,
+        )
+        .map(|()| 0),
+        #[cfg(target_os = "linux")]
+        Command::NativeSyncRust {
+            root,
+            client_config,
+            output,
+            recipe_output,
+            full,
+            jobs,
+        } => rustup::sync(&root, &client_config, &output, &recipe_output, full, jobs).map(|()| 0),
+        #[cfg(target_os = "linux")]
+        Command::NativeAttestInstallation {
+            root,
+            manifests,
+            recipe,
+            local_paths,
+            output,
+        } => attest_installation(&root, &manifests, recipe, &local_paths, &output),
+        _ => bail!("Not an installation provisioning command"),
     }
 }
 

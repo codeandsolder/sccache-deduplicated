@@ -820,7 +820,60 @@ async fn mixed_result_and_tree_publications_share_one_durable_transaction() -> R
     assert_eq!(store.stats()?.blobs, 1);
     assert_eq!(store.stats()?.actions, 2);
     assert_eq!(store.stats()?.results, 1);
+    // The duplicate action forces the conflicting request into a subsequent
+    // batch. It must observe the old result once; the initial batch installs
+    // its fresh content without any availability lookup.
+    assert_eq!(store.take_reservation_work().probes, 1);
     assert_eq!(store.evict(action("a").key()?)?, Eviction::Pinned);
+    Ok(())
+}
+
+#[tokio::test]
+async fn publication_reuses_resident_checks_only_for_the_current_batch() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = NativeStore::open(dir.path())?;
+    let stage = store.stage(&b"shared resident content"[..])?;
+    let blob = stage.reference();
+    let manifest = result(blob);
+    store.publish(
+        &action("initial"),
+        &manifest,
+        vec![stage],
+        ActionMode::Reuse,
+    )?;
+    store.take_reservation_work();
+    let tree = NativeStore::blob_retention_manifest(blob)?;
+    let (a, b, retained) = tokio::join!(
+        store.publish_pinned_async(
+            action("alias-a"),
+            manifest.clone(),
+            vec![],
+            ActionMode::Reuse,
+            ()
+        ),
+        store.publish_pinned_async(
+            action("alias-b"),
+            manifest.clone(),
+            vec![],
+            ActionMode::Reuse,
+            ()
+        ),
+        store.publish_tree_pinned_async(tree, vec![], ()),
+    );
+    let (a, b, retained) = (a?, b?, retained?);
+    assert_eq!(store.take_reservation_work().probes, 1);
+    for lease in [&a, &b] {
+        let mut bytes = Vec::new();
+        lease.open_blob(blob.id)?.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, b"shared resident content");
+    }
+    drop((a, b, retained));
+    fs::remove_file(store.inner.generated_blob_path(blob.id))?;
+    assert!(
+        store
+            .publish(&action("next"), &manifest, vec![], ActionMode::Reuse)
+            .is_err()
+    );
     Ok(())
 }
 
@@ -1264,9 +1317,9 @@ fn cross_encoding_repair_is_atomic_for_old_and_new_index_snapshots() -> Result<(
                 vec![replacement],
                 ActionMode::Reuse,
             )?;
-            let plan = prepared.preflight(&store, &before)?;
-            let write = store.inner.db.begin_write()?;
             let mut publication = Publication::default();
+            let plan = prepared.preflight(&store, &before, &mut publication)?;
+            let write = store.inner.db.begin_write()?;
             prepared.attach(&store, &write, &mut publication, &plan)?;
             assert!(new_path.is_file());
             assert!(!old_path.exists());
@@ -1337,10 +1390,10 @@ fn aborted_cross_encoding_repair_never_adopts_an_uncommitted_representation() ->
                 vec![staged],
                 ActionMode::Reuse,
             )?;
-            let plan = prepared.preflight(&store, &read)?;
+            let mut publication = Publication::default();
+            let plan = prepared.preflight(&store, &read, &mut publication)?;
             drop(read);
             let write = store.inner.db.begin_write()?;
-            let mut publication = Publication::default();
             prepared.attach(&store, &write, &mut publication, &plan)?;
             assert!(encoded_path.exists());
             if interrupted {
@@ -1427,6 +1480,67 @@ fn startup_keeps_only_indexed_representations_and_clears_abandoned_seed_staging(
     }
     assert_eq!(store.stats()?.blobs, 2);
     assert_eq!(store.stats()?.pending_gc_blobs, 0);
+    Ok(())
+}
+
+#[test]
+fn startup_reconciles_changed_and_missing_live_allocations() -> Result<()> {
+    let directory = crate::store::immediate_allocation_tempdir()?;
+    let store = NativeStore::open(directory.path())?;
+    let payloads = [b"unchanged".as_slice(), b"removed", b"expanded", b"retired"];
+    let mut refs = Vec::new();
+    for (index, bytes) in payloads.iter().enumerate() {
+        let stage = stage_raw(&store, bytes)?;
+        let blob = stage.reference();
+        let published = store.publish(
+            &action(&format!("allocation-recovery-{index}")),
+            &result(blob),
+            vec![stage],
+            ActionMode::Reuse,
+        )?;
+        if index == 3 {
+            store.evict(published.action)?;
+        }
+        refs.push(blob);
+    }
+    let paths = refs
+        .iter()
+        .map(|blob| store.inner.physical_blob_path(blob.id, BlobEncoding::Raw))
+        .collect::<Vec<_>>();
+    drop(store);
+    fs::remove_file(&paths[1])?;
+    fs::set_permissions(&paths[2], fs::Permissions::from_mode(0o600))?;
+    fs::write(&paths[2], vec![0x42; 256 * 1024])?;
+    fs::set_permissions(&paths[2], fs::Permissions::from_mode(0o400))?;
+    let expected = allocation::measure(&paths[0])? + allocation::measure(&paths[2])?;
+    let store = NativeStore::open(directory.path())?;
+    assert_eq!(store.stats()?.allocated_bytes, expected);
+    assert_eq!(store.stats()?.blobs, 3);
+    assert_eq!(store.stats()?.pending_gc_blobs, 0);
+    assert_eq!(store.stats()?.pending_gc_allocated_bytes, 0);
+    assert!(!paths[3].exists());
+    assert!(
+        store
+            .lookup(action("allocation-recovery-0").key()?)?
+            .is_some()
+    );
+    for (index, blob) in refs.iter().copied().enumerate().take(3).skip(1) {
+        let fingerprint = action(&format!("allocation-recovery-{index}"));
+        assert!(store.lookup(fingerprint.key()?)?.is_none());
+        let stage = stage_raw(&store, payloads[index])?;
+        let lease =
+            store.publish_pinned(&fingerprint, &result(blob), vec![stage], ActionMode::Reuse)?;
+        let mut bytes = Vec::new();
+        lease.open_blob(blob.id)?.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, payloads[index]);
+    }
+    let expected = paths[..3]
+        .iter()
+        .map(|path| allocation::measure(path))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .sum::<u64>();
+    assert_eq!(store.stats()?.allocated_bytes, expected);
     Ok(())
 }
 

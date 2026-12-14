@@ -101,10 +101,16 @@ impl<'a> PreparedTree<'a> {
     // Reject malformed/incomplete requests before mutating the shared
     // transaction. A valid request must independently supply missing bytes;
     // another queued request is not its implicit source of content.
-    pub(super) fn preflight(&self, store: &NativeStore, read: &ReadTransaction) -> Result<bool> {
+    pub(super) fn preflight(
+        &self,
+        store: &NativeStore,
+        read: &ReadTransaction,
+        publication: &mut Publication,
+    ) -> Result<bool> {
         let trees = read.open_table(TREES)?;
         let exists = tree_exists(store, &trees, self.id, self.manifest.as_ref())?;
-        let complete = store.preflight_blobs(read, &self.blobs, &self.staged, exists)?;
+        let complete =
+            store.preflight_blobs(read, &self.blobs, &self.staged, exists, publication)?;
         Ok(exists && complete)
     }
 
@@ -320,8 +326,9 @@ impl NativeStore {
     /// # Errors
     /// Returns an error for an invalid manifest, missing content or storage failure.
     pub fn publish_tree(&self, manifest: &TreeManifest, staged: Vec<StagedBlob>) -> Result<TreeId> {
+        let prepared = PreparedTree::new(self, manifest, staged)?;
         let _mutation = self.inner.lock_mutations()?;
-        Ok(self.publish_tree_locked(manifest, staged, None)?.id)
+        Ok(self.publish_tree_locked(prepared, None)?.id)
     }
 
     /// Publish a tree and acquire its delivery lease atomically with respect
@@ -343,33 +350,31 @@ impl NativeStore {
         staged: Vec<StagedBlob>,
         package: Option<PackagePublication>,
     ) -> Result<TreeLease> {
+        let prepared = PreparedTree::new(self, manifest, staged)?;
         let _mutation = self.inner.lock_mutations()?;
-        self.publish_tree_locked(manifest, staged, package)?
-            .lease(self)
+        self.publish_tree_locked(prepared, package)?.lease(self)
     }
 
     fn publish_tree_locked<'a>(
         &self,
-        manifest: &'a TreeManifest,
-        staged: Vec<StagedBlob>,
+        mut prepared: PreparedTree<'a>,
         package: Option<PackagePublication>,
     ) -> Result<PreparedTree<'a>> {
-        let mut prepared = PreparedTree::new(self, manifest, staged)?;
         let id = prepared.id;
-        let complete = prepared.preflight(self, &self.inner.db.begin_read()?)?;
+        let mut publication = Publication::default();
+        let complete = prepared.preflight(self, &self.inner.db.begin_read()?, &mut publication)?;
         if package.is_none() && complete {
             self.inner.lock_pins()?.touch(UsageRoot::Tree(id));
             return Ok(prepared);
         }
         let write = self.inner.db.begin_write()?;
-        let mut publication = Publication::default();
         prepared.attach(self, &write, &mut publication)?;
         if let Some(package) = package {
             self.attach_package(
                 &write,
                 package,
                 id,
-                manifest,
+                prepared.manifest.as_ref(),
                 &prepared.blobs,
                 &mut publication,
             )?;

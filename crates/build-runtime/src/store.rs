@@ -1,6 +1,6 @@
 use sccache_binary_codec::encoding;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom, Write},
     os::unix::{
@@ -977,12 +977,13 @@ where
         blob: BlobRef,
         existing_root: bool,
         staged: Option<&StagedBlob>,
+        publication: &mut Publication,
     ) -> Result<Attachment> {
         let BlobRef { id, size } = blob;
         let live = self.live.get(&id.0)?.map(|entry| entry.value());
         if let Some(existing_size) = live {
             ensure!(existing_size == size, "content length mismatch for {id:?}");
-            if inner.blob_present(self.layouts, id, size)? {
+            if publication.present(inner, self.layouts, blob)? {
                 return Ok(Attachment::Live);
             }
             Self::require_stage(blob, staged)?;
@@ -995,7 +996,7 @@ where
                 old_size == size,
                 "pending content length mismatch for {id:?}"
             );
-            if inner.blob_present(self.layouts, id, size)? {
+            if publication.present(inner, self.layouts, blob)? {
                 return Ok(Attachment::Resurrect);
             }
         }
@@ -1024,6 +1025,10 @@ struct Publication {
     changed: Vec<ContentId>,
     allocations: Vec<(ContentId, Option<u64>)>,
     retired_results: BTreeSet<ResultId>,
+    // One physical observation per exact content reference while the mutation
+    // lock excludes reclamation and replacement. A successful installation
+    // updates the observation; no proof survives the publication.
+    checked: HashMap<(ContentId, u64), bool>,
 }
 
 // An installed path was either unindexed or replaced unavailable content.
@@ -1048,6 +1053,37 @@ impl Drop for UncommittedFiles {
 }
 
 impl Publication {
+    fn present(
+        &mut self,
+        inner: &Inner,
+        layouts: &impl ReadableTable<&'static [u8; 32], LayoutRecord>,
+        blob: BlobRef,
+    ) -> Result<bool> {
+        use std::collections::hash_map::Entry;
+        match self.checked.entry((blob.id, blob.size)) {
+            Entry::Occupied(entry) => Ok(*entry.get()),
+            Entry::Vacant(entry) => {
+                let present = inner.blob_present(layouts, blob.id, blob.size)?;
+                entry.insert(present);
+                Ok(present)
+            }
+        }
+    }
+
+    fn all_present(
+        &mut self,
+        inner: &Inner,
+        layouts: &impl ReadableTable<&'static [u8; 32], LayoutRecord>,
+        blobs: &BTreeMap<ContentId, u64>,
+    ) -> Result<bool> {
+        for (&id, &size) in blobs {
+            if !self.present(inner, layouts, BlobRef { id, size })? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn commit(mut self, inner: &Inner, write: WriteTransaction) -> Result<()> {
         // A batch can retire and reattach the same result under another
         // alias. Discard its history only if the final committed view has
@@ -1400,10 +1436,14 @@ impl Inner {
         let StagedBlob {
             path: staged_path,
             reservation,
+            reference,
             ..
         } = blob;
         staged_path.persist(&path)?;
         publication.uncommitted.0.push(path);
+        publication
+            .checked
+            .insert((reference.id, reference.size), true);
         // Keep this reservation until the durable index accounts for the inode.
         publication.reservations.push(reservation);
         Ok(())
@@ -1662,27 +1702,11 @@ impl Inner {
         Ok(())
     }
 
-    fn recover_orphans(&self) -> Result<()> {
-        // Only run at open, while the exclusive database lock prevents a
-        // second live store from staging or publishing files.
-        for entry in fs::read_dir(self.root.join("staging"))? {
-            remove_transient_tree(&entry?.path())?;
-        }
-        let read = self.db.begin_read()?;
-        let blobs = read.open_table(BLOBS)?;
-        let layouts = read.open_table(BLOB_LAYOUTS)?;
-        if !blobs.is_empty()? {
-            self.allocation_policy.settle_recovery()?;
-        }
-        let mut stale_layouts = Vec::new();
-        let mut stale_shards = [false; 256];
-        for entry in layouts.iter()? {
-            let (id, _) = entry?;
-            if blobs.get(id.value())?.is_none() {
-                stale_shards[usize::from(id.value()[0])] = true;
-                stale_layouts.push(*id.value());
-            }
-        }
+    fn recover_blob_files(
+        &self,
+        resident: &mut BTreeMap<ContentId, (BlobEncoding, u64)>,
+        stale_shards: &[bool; 256],
+    ) -> Result<()> {
         for shard in fs::read_dir(self.root.join("blobs"))? {
             let shard = shard?;
             ensure!(shard.file_type()?.is_dir(), "invalid blob shard");
@@ -1707,10 +1731,14 @@ impl Inner {
                         && entry.path() == self.physical_blob_path(id, encoding),
                     "invalid blob file"
                 );
-                if blobs.get(&id.0)?.is_none() || Self::indexed_encoding(&layouts, id)? != encoding
-                {
-                    fs::remove_file(entry.path())?;
-                    removed = true;
+                match resident.get_mut(&id) {
+                    Some((selected, allocated)) if *selected == encoding => {
+                        *allocated = allocation::measure(&entry.path())?;
+                    }
+                    _ => {
+                        fs::remove_file(entry.path())?;
+                        removed = true;
+                    }
                 }
             }
             // A previous process may have unlinked a pending blob without
@@ -1720,6 +1748,56 @@ impl Inner {
                 File::open(shard.path())?.sync_all()?;
             }
         }
+        Ok(())
+    }
+
+    fn recover_orphans(&self) -> Result<()> {
+        // Only run at open, while the exclusive database lock prevents a
+        // second live store from staging or publishing files.
+        for entry in fs::read_dir(self.root.join("staging"))? {
+            remove_transient_tree(&entry?.path())?;
+        }
+        let read = self.db.begin_read()?;
+        let blobs = read.open_table(BLOBS)?;
+        let layouts = read.open_table(BLOB_LAYOUTS)?;
+        if !blobs.is_empty()? {
+            self.allocation_policy.settle_recovery()?;
+        }
+        // Merge both digest-ordered indexes once. The inventory owns the
+        // selected encoding and measured allocation; missing live inodes
+        // intentionally retain their logical index entry with zero blocks.
+        let mut resident = BTreeMap::new();
+        let mut stale_layouts = Vec::new();
+        let mut stale_shards = [false; 256];
+        let mut live = blobs.iter()?;
+        let mut next = || -> Result<Option<ContentId>> {
+            Ok(live
+                .next()
+                .transpose()?
+                .map(|(id, _)| ContentId(*id.value())))
+        };
+        let mut current = next()?;
+        for entry in layouts.iter()? {
+            let (id, layout) = entry?;
+            let id = ContentId(*id.value());
+            ensure!(
+                current.is_none_or(|live| live >= id),
+                "missing indexed physical encoding for {current:?}"
+            );
+            if current == Some(id) {
+                resident.insert(id, (BlobLayout::from_record(layout.value())?.encoding, 0));
+                current = next()?;
+            } else {
+                stale_shards[usize::from(id.0[0])] = true;
+                stale_layouts.push(id.0);
+            }
+        }
+        ensure!(
+            current.is_none(),
+            "missing indexed physical encoding for {current:?}"
+        );
+        drop(live);
+        self.recover_blob_files(&mut resident, &stale_shards)?;
         // A stale layout can refer to an entirely absent shard. Persist
         // that namespace observation before retiring its pending deletion.
         if !stale_layouts.is_empty() {
@@ -1733,24 +1811,13 @@ impl Inner {
         let write = self.db.begin_write()?;
         {
             let read = self.db.begin_read()?;
-            let blobs = read.open_table(BLOBS)?;
-            let layouts = read.open_table(BLOB_LAYOUTS)?;
             let mut allocations = allocation::Ledger::open(&write)?;
             regret::recover_pending(&read, &write, &allocations, self.demand_generation)?;
-            allocations.reset()?;
-            for entry in blobs.iter()? {
-                let (id, _) = entry?;
-                let id = ContentId(*id.value());
-                allocations.transition(
-                    id,
-                    None,
-                    Some(allocation::Class::Live),
-                    Some(allocation::measure(&self.physical_blob_path(
-                        id,
-                        Self::indexed_encoding(&layouts, id)?,
-                    ))?),
-                )?;
-            }
+            allocations.recover_live(
+                resident
+                    .iter()
+                    .map(|(&id, &(_, allocated))| (id, allocated)),
+            )?;
             let mut layouts = write.open_table(BLOB_LAYOUTS)?;
             for id in stale_layouts {
                 layouts.remove(&id)?;
@@ -1758,9 +1825,9 @@ impl Inner {
             // Pending GC and interrupted older recovery have no surviving
             // leases. Retire demand and admission history with the content.
             for kind in space::DemandKind::ALL {
-                prune_blob_observations(&write, &blobs, kind.table())?;
+                prune_blob_observations(&write, &resident, kind.table())?;
             }
-            prune_blob_observations(&write, &blobs, BLOB_BIRTH)?;
+            prune_blob_observations(&write, &resident, BLOB_BIRTH)?;
             let mut pending = write.open_table(PENDING_DELETIONS)?;
             pending.retain(|_, _| false)?;
             let mut accounting = write.open_table(ACCOUNTING)?;
@@ -1808,20 +1875,12 @@ fn decode_demand(value: &[u8]) -> Result<space::UsageRecord> {
 
 fn prune_blob_observations<V: redb::Value + 'static>(
     write: &redb::WriteTransaction,
-    live: &impl ReadableTable<&'static [u8; 32], u64>,
+    live: &BTreeMap<ContentId, (BlobEncoding, u64)>,
     table: TableDefinition<'static, &'static [u8; 32], V>,
 ) -> Result<()> {
-    let mut table = write.open_table(table)?;
-    let mut stale = Vec::new();
-    for entry in table.iter()? {
-        let (id, _) = entry?;
-        if live.get(id.value())?.is_none() {
-            stale.push(*id.value());
-        }
-    }
-    for id in stale {
-        table.remove(&id)?;
-    }
+    write
+        .open_table(table)?
+        .retain(|id, _| live.contains_key(&ContentId(*id)))?;
     Ok(())
 }
 
@@ -2739,8 +2798,9 @@ impl NativeStore {
         staged: Vec<StagedBlob>,
         mode: ActionMode,
     ) -> Result<Published> {
-        let _mutation = self.inner.lock_mutations()?;
-        Ok(self.publish_locked(fingerprint, manifest, staged, mode)?.0)
+        self.publish_result(fingerprint, manifest, staged, mode, |published, _| {
+            Ok(published)
+        })
     }
 
     /// Publish and pin the resulting action before eviction can remove it.
@@ -2754,18 +2814,19 @@ impl NativeStore {
         staged: Vec<StagedBlob>,
         mode: ActionMode,
     ) -> Result<ResultLease> {
-        let _mutation = self.inner.lock_mutations()?;
-        let (_, prepared) = self.publish_locked(fingerprint, manifest, staged, mode)?;
-        prepared.lease(self)
+        self.publish_result(fingerprint, manifest, staged, mode, |_, prepared| {
+            prepared.lease(self)
+        })
     }
 
-    fn publish_locked<'a>(
+    fn publish_result<'a, T>(
         &self,
         fingerprint: &'a ActionFingerprint,
         manifest: &'a ResultManifest,
         staged: Vec<StagedBlob>,
         mode: ActionMode,
-    ) -> Result<(Published, results::PreparedResult<'a>)> {
+        finish: impl FnOnce(Published, results::PreparedResult<'a>) -> Result<T>,
+    ) -> Result<T> {
         use std::borrow::Cow;
         let mut prepared = results::PreparedResult::new(
             self,
@@ -2774,18 +2835,21 @@ impl NativeStore {
             staged,
             mode,
         )?;
-        let plan = prepared.preflight(self, &self.inner.db.begin_read()?)?;
+        // Manifest hashing, closure validation and private stage inspection
+        // do not need to exclude any other store mutation.
+        let _mutation = self.inner.lock_mutations()?;
+        let mut publication = Publication::default();
+        let plan = prepared.preflight(self, &self.inner.db.begin_read()?, &mut publication)?;
         let published = prepared.published(&plan);
         if !plan.unchanged {
             let write = self.inner.db.begin_write()?;
-            let mut publication = Publication::default();
             prepared.attach(self, &write, &mut publication, &plan)?;
             publication.commit(&self.inner, write)?;
         }
         self.inner
             .lock_pins()?
             .touch(space::UsageRoot::Result(published.result));
-        Ok((published, prepared))
+        finish(published, prepared)
     }
 
     fn blobs_present(&self, blobs: &BTreeMap<ContentId, u64>) -> Result<bool> {
@@ -2995,6 +3059,7 @@ impl NativeStore {
         blobs: &BTreeMap<ContentId, u64>,
         staged: &BTreeMap<ContentId, StagedBlob>,
         existing_root: bool,
+        publication: &mut Publication,
     ) -> Result<bool> {
         let live = read.open_table(BLOBS)?;
         let pending = read.open_table(PENDING_DELETIONS)?;
@@ -3011,6 +3076,7 @@ impl NativeStore {
                 BlobRef { id, size },
                 existing_root,
                 staged.get(&id),
+                publication,
             )? == Attachment::Live;
         }
         Ok(complete)
@@ -3046,6 +3112,7 @@ impl NativeStore {
                         BlobRef { id, size },
                         existing_result,
                         staged.get(&id),
+                        publication,
                     )?;
                     Ok((id, size, disposition))
                 })

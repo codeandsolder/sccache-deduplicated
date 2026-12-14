@@ -641,7 +641,16 @@ fn verify_target_state(expected: &[OsString], actual: &[OsString]) -> Result<()>
     Ok(())
 }
 
+#[cfg(all(
+    feature = "dist-client",
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod managed_target;
+
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
+#[derive(Clone)]
 struct DirectTargetArguments {
     original: Vec<OsString>,
     retained: Vec<OsString>,
@@ -721,6 +730,33 @@ pub(super) fn lower_direct_native_target(
     if parsed.native.is_empty() {
         return Ok(parsed.original);
     }
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    if let Some(flags) = managed_target::lower(executable, &parsed.original, environment, kind)? {
+        return Ok(parsed.lower(flags));
+    }
+    let flags = resolve_direct_target_flags(
+        &parsed,
+        executable,
+        cwd,
+        environment,
+        kind,
+        super::compiler_query::Reuse::Verified,
+    )?;
+    Ok(parsed.lower(flags))
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+fn resolve_direct_target_flags(
+    parsed: &DirectTargetArguments,
+    executable: &Path,
+    cwd: &Path,
+    environment: &[(OsString, OsString)],
+    kind: CCompilerKind,
+    reuse: super::compiler_query::Reuse,
+) -> Result<Vec<OsString>> {
     let dry_run = |args: &[OsString]| {
         let arguments = std::iter::once(OsString::from("-###"))
             .chain(args.iter().cloned())
@@ -731,7 +767,7 @@ pub(super) fn lower_direct_native_target(
             environment.iter().cloned(),
             arguments,
             None,
-            super::compiler_query::Reuse::Verified,
+            reuse,
         )
     };
     let output = crate::util::successful_output(dry_run(&parsed.original)?)?;
@@ -769,7 +805,7 @@ pub(super) fn lower_direct_native_target(
         flags
     };
     let native = parsed.native.clone();
-    let lowered = parsed.lower(flags);
+    let lowered = parsed.clone().lower(flags.clone());
     let verified = dry_run(&lowered)?;
     ensure!(
         verified.status.success(),
@@ -794,7 +830,7 @@ pub(super) fn lower_direct_native_target(
             )
         })?;
     }
-    Ok(lowered)
+    Ok(flags)
 }
 
 #[cfg(all(
@@ -1119,6 +1155,27 @@ where
     .chain(parsed_args.common_args.iter().cloned())
     .chain(parsed_args.arch_args.iter().cloned())
     .collect::<Vec<_>>();
+    #[cfg(all(
+        feature = "dist-client",
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        let executable = executable.to_owned();
+        let environment = env_vars.to_vec();
+        // The shared lowering routine supplies -### itself. Keep exactly
+        // the synthetic frontend mode and the ordered caller target flags.
+        let query = arguments[1..].to_vec();
+        if let Some(flags) =
+            super::preparation::blocking(&tokio::runtime::Handle::current(), move || {
+                managed_target::lower(&executable, &query, &environment, kind)
+            })
+            .await??
+        {
+            return Ok(Some(native_codegen_fact(flags)));
+        }
+    }
     let output = super::compiler_query::CompilerQuery {
         executable,
         cwd,
@@ -1153,6 +1210,10 @@ where
     let driver_line =
         driver_line.context("compiler did not expose a native CPU frontend expansion")?;
     let flags = native_driver_replacement(driver_line, kind, &native_args)?;
+    Ok(Some(native_codegen_fact(flags)))
+}
+
+fn native_codegen_fact(flags: Vec<OsString>) -> NativeCodegenResolution {
     // The resolved effective CPU switches are the input. Driver transcript
     // paths, including -fdebug-compilation-dir, are not CPU information.
     let mut digest = CompilerKeyHasher::new();
@@ -1160,10 +1221,10 @@ where
     for flag in &flags {
         digest.delimiter(flag.as_encoded_bytes());
     }
-    Ok(Some(NativeCodegenResolution {
+    NativeCodegenResolution {
         fingerprint: digest.finish(),
         explicit_args: flags,
-    }))
+    }
 }
 
 impl ParsedArguments {
