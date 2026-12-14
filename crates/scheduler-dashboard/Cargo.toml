@@ -20,7 +20,7 @@ hydrate = ["dep:serde_json", "ui", "leptos/hydrate", "dep:wasm-bindgen", "dep:gl
 sccache-bounded-io = { path = "../bounded-io", features = ["async"], optional = true }
 sccache-timing = { path = "../timing" }
 object = { version = "0.41", default-features = false, features = ["read", "std"], optional = true }
-tar = { version = "0.4.40", optional = true }
+tar = { version = "0.4.40", default-features = false, optional = true }
 sha2 = { version = "0.11", optional = true }
 leptos = { version = "0.8", optional = true }
 leptos_meta = { version = "0.8", optional = true }
@@ -35,9 +35,9 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 leptos_axum = { version = "0.8", default-features = false, optional = true }
 tokio = { version = "1", features = ["rt", "net", "time", "macros", "sync", "fs"], optional = true }
 tower-http = { version = "0.7", features = ["set-header"], optional = true }
-wreq = { workspace = true, optional = true }
+wreq = { workspace = true, optional = true, features = ["form"] }
 url = { version = "2", optional = true }
-futures = { version = "0.3", optional = true }
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"], optional = true }
 stylance = { version = "0.8", optional = true }
 jiff = { version = "1", default-features = false, features = ["std"], optional = true }
 

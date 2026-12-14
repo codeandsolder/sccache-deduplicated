@@ -949,7 +949,9 @@ unsafe fn start_scheduler(
         }
     };
 
-    sccache::config::configure_cas_codec(cas_codec.as_deref())?;
+    if let Some(path) = cas_codec.as_deref() {
+        sccache::config::configure_cas_codec(Some(path), sccache::http_client::io_runtime()?)?;
+    }
     sccache::latency_trace::configure(traces.as_ref())?;
     let scheduler = Scheduler::with_drain(maintenance_drain_file);
     placement::start_checkpoint(

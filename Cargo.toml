@@ -54,10 +54,10 @@ env_logger = "0.11"
 fs-err = "3"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"], optional = true }
 gimli = { version = "0.34", default-features = false, features = ["read", "std"], optional = true }
-zstd = "0.14"
-futures = "0.3"
+zstd = { version = "0.14", default-features = false, optional = true }
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 hostname = { version = "0.4", optional = true }
-http = "1.0"
+http = { version = "1.0", optional = true }
 itertools = "0.15"
 jobserver = "0.1"
 jwt = { package = "jsonwebtoken", version = "12", optional = true, default-features = false }
@@ -67,7 +67,7 @@ lru = "0.19"
 log = "0.4"
 lurkmoar = { workspace = true, optional = true }
 memchr = "2"
-mime = "0.3"
+mime = { version = "0.3", optional = true }
 opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["trace-messages"], optional = true }
 prost = { version = "0.14", optional = true }
 object = { version = "0.41", default-features = false, features = ["read", "std", "wasm"] }
@@ -75,8 +75,7 @@ wreq = { workspace = true, optional = true }
 proc-macro2 = "1"
 rand = "0.10.0"
 rayon-core = { version = "1.13", optional = true }
-regex = "1.10.3"
-percent-encoding = "2.3"
+percent-encoding = { version = "2.3", optional = true }
 semver = "1.0"
 sccache-peer-identity = { path = "crates/peer-identity" }
 sccache-timing = { path = "crates/timing" }
@@ -91,7 +90,6 @@ sha2 = { version = "0.11.0", optional = true }
 shlex = "2.0.1"
 strip-ansi-escapes = "0.2"
 syn = { version = "3", default-features = false, features = ["parsing"] }
-tar = "0.4.40"
 tempfile = "3"
 tokio = { version = "1", features = [
   "rt-multi-thread",
@@ -102,12 +100,11 @@ tokio = { version = "1", features = [
   "signal",
   "macros",
 ] }
-tokio-serde = "0.9"
 tokio-util = { version = "0.7.18", features = ["codec", "io", "rt"] }
 toml = "1.0"
 typed-path = "0.13.0"
 url = { version = "2", optional = true }
-uuid = { version = "1.9", features = ["v4"] }
+uuid = { version = "1.9", features = ["v4"], optional = true }
 walkdir = "3"
 # by default which pulls in an outdated failure version
 which = { version = "8", default-features = false, features = ["real-sys"] }
@@ -115,10 +112,12 @@ zlib-rs-fast = { package = "zlib-rs", version = "0.6.8", optional = true, defaul
 
 socket2 = "0.6"
 
-[build-dependencies]
-sha2 = "0.11"
-
 [dev-dependencies]
+regex = "1.10.3"
+tar = { version = "0.4.40", default-features = false }
+zstd = { version = "0.14", default-features = false }
+url = "2"
+uuid = { version = "1.9", features = ["v4"] }
 sha2 = "0.11"
 ar = "0.9"
 tower = { version = "0.5", features = ["util"] }
@@ -140,8 +139,6 @@ jsonwebtoken-btls = { workspace = true, optional = true, features = ["static-cxx
 [target.'cfg(target_os = "linux")'.dependencies]
 sccache-build = { path = "crates/build-runtime", default-features = false, features = ["normalized-discovery"] }
 sccache-rust-build = { path = "crates/rust-build", optional = true }
-# Cargo runtime discovery resolves workspace package URL selectors.
-url = "2"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["net", "process", "event", "fs"], optional = true }
@@ -156,6 +153,9 @@ nix = { version = "0.32.0", optional = true, features = [
 ] }
 daemonix = "0.1"
 
+[target.'cfg(windows)'.dependencies]
+uuid = { version = "1.9", features = ["v4"] }
+
 [target.'cfg(windows)'.dependencies.windows-sys]
 features = [
   "Win32_Foundation",
@@ -168,16 +168,19 @@ features = [
 version = "0.101"
 
 [features]
-default = ["dist-client"]
+default = ["dist-client", "trace-export"]
 direct-metrics = ["dep:hostname", "dep:lurkmoar"]
 native-store = ["sccache-build/async-io", "dep:rayon-core", "tokio-util/io-util"]
 # Explicitly configured native CAS encode acceleration; no GPU SDK at build time.
 gpu-cas = ["native-store", "sccache-build/gpu-cas"]
-http-client = ["dep:wreq", "dep:url", "dep:opentelemetry-proto", "dep:prost"]
+http-client = ["dep:wreq", "dep:url", "dep:http"]
+trace-export = ["http-client", "dep:opentelemetry-proto", "dep:prost"]
 # Enables distributed support in the sccache client
 dist-client = [
   "dep:flate2",
   "dep:gimli",
+  "dep:zstd",
+  "dep:uuid",
   "dep:sccache-rust-build",
   "dep:nix",
   "dep:sccache-cluster-identity",
@@ -192,6 +195,8 @@ dist-client = [
 ]
 # Enables peer service and administration commands in sccache
 dist-server = [
+  "dep:mime",
+  "dep:percent-encoding",
   "dep:rustix",
   "dep:sccache-cluster-identity",
   "native-store",
@@ -207,7 +212,7 @@ dist-server = [
 # Opt-in local status UI; worker-only builds do not need the web stack.
 scheduler-dashboard = ["dist-server", "dep:sccache-dashboard"]
 # Enables dist tests with external requirements
-dist-tests = ["dist-client", "dist-server"]
+dist-tests = ["dist-client", "dist-server", "trace-export"]
 
 [workspace]
 exclude = ["tests/test-crate"]
@@ -226,7 +231,7 @@ lurkmoar = { git = "https://github.com/codeandsolder/lurkmoar-rs", rev = "91c445
 jsonwebtoken-btls = { git = "https://github.com/codeandsolder/btls-fast.git", branch = "main" }
 btls = { git = "https://github.com/codeandsolder/btls-fast.git", branch = "main" }
 tokio-btls = { git = "https://github.com/codeandsolder/btls-fast.git", branch = "main" }
-wreq = { git = "https://github.com/codeandsolder/wreq-exp.git", branch = "main", default-features = false, features = ["tokio-rt", "native-roots", "webpki-roots", "stream", "json", "form", "query", "system-proxy", "http2"] }
+wreq = { git = "https://github.com/codeandsolder/wreq-exp.git", branch = "main", default-features = false, features = ["tokio-rt", "native-roots", "webpki-roots", "stream", "json", "system-proxy", "http2"] }
 
 
 [lints]
