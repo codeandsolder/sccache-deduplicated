@@ -479,7 +479,7 @@ mod tests {
         }];
         let files = runtime_files(&root, &BTreeSet::from([out]), &artifacts)?;
         let bundle = Bundle {
-            root: root.clone(),
+            root,
             runtime: "fixture".into(),
             toolchain: "fixture".into(),
             artifacts,
