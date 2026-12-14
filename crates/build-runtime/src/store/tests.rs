@@ -2911,7 +2911,7 @@ fn refresh_retains_shared_aliases_and_old_result_leases() -> Result<()> {
 }
 
 #[test]
-fn shared_result_snapshot_still_detects_missing_physical_content() -> Result<()> {
+fn shared_result_snapshot_detects_missing_content_at_open_and_repairs() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = NativeStore::open(dir.path())?;
     let staged = store.stage(&b"content"[..])?;
@@ -2926,7 +2926,10 @@ fn shared_result_snapshot_still_detects_missing_physical_content() -> Result<()>
     )?;
     let key = fingerprint.key()?;
     fs::remove_file(store.inner.generated_blob_path(blob.id))?;
-    assert!(store.lookup(key)?.is_none());
+    assert!(lease.open_blob(blob.id).is_err());
+    let shared = store.lookup(key)?.context("active snapshot missing")?;
+    assert!(shared.open_blob(blob.id).is_err());
+    drop(shared);
     let repaired = store.stage(&b"content"[..])?;
     let replacement = store.publish_pinned(
         &fingerprint,

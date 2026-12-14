@@ -6,57 +6,63 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result};
 use redb::{ReadTransaction, ReadableTable};
 
-use super::{BlobState, Graph};
+use super::{BlobState, Graph, Observation};
 use crate::{
     ContentId,
     analytics::{
         CacheBucket, CacheDistribution, CacheWeight, DemandCohort, log_bucket, record_age_bucket,
     },
-    store::{
-        BLOB_BIRTH, BLOB_LAYOUTS, Inner, LayoutRecord,
-        space::{UsageRecord, reuse_utility},
-    },
+    store::{BLOB_BIRTH, BLOB_LAYOUTS, Inner, LayoutRecord},
 };
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Measurement {
-    pub(super) stored: Option<u64>,
-    birth: u64,
+    stored_bytes: u64,
+    measured: bool,
+    retained: bool,
+}
+
+impl Measurement {
+    pub(super) const fn stored(self) -> Option<u64> {
+        if self.measured {
+            Some(self.stored_bytes)
+        } else {
+            None
+        }
+    }
 }
 
 pub(super) struct Measurements {
     birth: redb::ReadOnlyTable<&'static [u8; 32], u64>,
     layouts: redb::ReadOnlyTable<&'static [u8; 32], LayoutRecord>,
+    generation: u64,
 }
 
 impl Measurements {
-    pub(super) fn new(read: &ReadTransaction) -> Result<Self> {
+    pub(super) fn new(read: &ReadTransaction, generation: Option<u64>) -> Result<Self> {
         Ok(Self {
             birth: read.open_table(BLOB_BIRTH)?,
             layouts: read.open_table(BLOB_LAYOUTS)?,
+            generation: generation.unwrap_or_default(),
         })
     }
 
     pub(super) fn measure(&self, id: ContentId, installed: Option<u64>) -> Result<Measurement> {
-        // Committed physical lengths already belong to the immutable index.
-        // Reopening every inode on analytics initialization cannot add a
-        // useful size measurement; repairs update the same layout transaction.
         let length = match installed {
             Some(length) => length,
             None => Inner::indexed_layout(&self.layouts, id)?.physical_len,
         };
-        // Missing files encountered during layout migration have no measured
-        // physical length. Do not turn the invalid-record sentinel into bytes.
         let stored = (length != u64::MAX).then_some(length);
         Ok(Measurement {
-            stored,
-            birth: self.birth.get(&id.0)?.map_or(0, |value| value.value()),
+            stored_bytes: stored.unwrap_or_default(),
+            measured: stored.is_some(),
+            retained: self.birth.get(&id.0)?.map_or(0, |value| value.value()) < self.generation,
         })
     }
 }
 
 pub(super) fn weight(blob: BlobState) -> CacheWeight {
-    let stored = blob.measurement.and_then(|measurement| measurement.stored);
+    let stored = blob.measurement.and_then(Measurement::stored);
     CacheWeight {
         objects: 1,
         logical_bytes: blob.size,
@@ -194,9 +200,8 @@ impl DemandTotals {
     fn update(
         &mut self,
         weight: &CacheWeight,
-        observation: Option<UsageRecord>,
+        observation: Option<Observation>,
         retained: bool,
-        generation: u64,
         change: Change,
     ) -> bool {
         let mut weight = weight.clone();
@@ -207,7 +212,7 @@ impl DemandTotals {
             observation.map(|event| event.last_used_ms),
             &weight,
         );
-        let current = observation.is_some_and(|event| event.demand_generation == generation);
+        let current = observation.is_some_and(|event| event.current);
         if current {
             change.apply(&mut self.in_epoch, &weight);
             if retained {
@@ -234,8 +239,8 @@ impl DemandTotals {
     }
 }
 
-const fn demand_key(entry: UsageRecord) -> (u64, u64, u64) {
-    (entry.hits, entry.last_used_ms, entry.demand_generation)
+const fn demand_key(entry: Observation) -> (u64, u64, bool) {
+    (entry.hits, entry.last_used_ms, entry.current)
 }
 
 #[derive(Default)]
@@ -248,18 +253,14 @@ pub(super) struct Totals {
 }
 
 impl Totals {
-    fn update(&mut self, blob: BlobState, generation: u64, change: Change) {
+    fn update(&mut self, blob: BlobState, change: Change) {
         let weight = weight(blob);
         change.bucket(&mut self.size, log_bucket(blob.size), &weight);
-        let retained = blob
-            .measurement
-            .is_some_and(|entry| entry.birth < generation);
-        let input = self
-            .input
-            .update(&weight, blob.demand[0], retained, generation, change);
+        let retained = blob.measurement.is_some_and(|entry| entry.retained);
+        let input = self.input.update(&weight, blob.demand[0], retained, change);
         let delivery = self
             .delivery
-            .update(&weight, blob.demand[1], retained, generation, change);
+            .update(&weight, blob.demand[1], retained, change);
         if retained {
             change.apply(&mut self.retained, &weight);
             if input || delivery {
@@ -268,27 +269,24 @@ impl Totals {
         }
     }
 
-    pub(super) fn add(&mut self, blob: BlobState, generation: Option<u64>) {
-        self.update(blob, generation.unwrap_or_default(), Change::Add);
+    pub(super) fn add(&mut self, blob: BlobState) {
+        self.update(blob, Change::Add);
     }
 
-    pub(super) fn remove(&mut self, blob: BlobState, generation: Option<u64>) {
-        self.update(blob, generation.unwrap_or_default(), Change::Remove);
+    pub(super) fn remove(&mut self, blob: BlobState) {
+        self.update(blob, Change::Remove);
     }
 
-    pub(super) fn replace(&mut self, old: BlobState, new: BlobState, generation: Option<u64>) {
+    pub(super) fn replace(&mut self, old: BlobState, new: BlobState) {
         if old.size != new.size
             || old.allocated != new.allocated
             || old.measurement != new.measurement
         {
-            self.remove(old, generation);
-            self.add(new, generation);
+            self.remove(old);
+            self.add(new);
             return;
         }
-        let generation = generation.unwrap_or_default();
-        let retained = old
-            .measurement
-            .is_some_and(|entry| entry.birth < generation);
+        let retained = old.measurement.is_some_and(|entry| entry.retained);
         let weight = weight(old);
         // A demand touch does not change size, allocation, or the other
         // population. Update only the changed cohort and union membership.
@@ -297,29 +295,12 @@ impl Totals {
             .enumerate()
         {
             if old.demand[index].map(demand_key) != new.demand[index].map(demand_key) {
-                population.update(
-                    &weight,
-                    old.demand[index],
-                    retained,
-                    generation,
-                    Change::Remove,
-                );
-                population.update(
-                    &weight,
-                    new.demand[index],
-                    retained,
-                    generation,
-                    Change::Add,
-                );
+                population.update(&weight, old.demand[index], retained, Change::Remove);
+                population.update(&weight, new.demand[index], retained, Change::Add);
             }
         }
         if retained {
-            let current = |blob: BlobState| {
-                blob.demand
-                    .iter()
-                    .flatten()
-                    .any(|entry| entry.demand_generation == generation)
-            };
+            let current = |blob: BlobState| blob.demand.iter().flatten().any(|entry| entry.current);
             match (current(old), current(new)) {
                 (false, true) => self.reused.add(&weight),
                 (true, false) => self.reused.subtract(&weight),
@@ -353,7 +334,7 @@ impl Graph {
             return Ok(());
         }
         let mut totals = Totals::default();
-        let measurements = Measurements::new(read)?;
+        let measurements = Measurements::new(read, self.generation)?;
         for (&id, blob) in &mut self.blobs {
             let group = self
                 .groups
@@ -362,7 +343,7 @@ impl Graph {
             group.stats.remove(*blob, self.generation);
             blob.measurement = Some(measurements.measure(id, None)?);
             group.stats.add(*blob, self.generation);
-            totals.add(*blob, self.generation);
+            totals.add(*blob);
         }
         self.analytics = Some(totals);
         Ok(())
@@ -419,7 +400,7 @@ impl Graph {
             let mut logical = 0_u64;
             let mut allocated = 0_u64;
             let mut unmeasured = false;
-            for group in &state.groups {
+            for group in state.groups.iter() {
                 let group = self.groups.get(group).context("missing analytics group")?;
                 bytes = bytes.saturating_add(group.stats.logical);
                 if group.owners.len() == 1 {
@@ -429,7 +410,9 @@ impl Graph {
                 }
             }
             report.eviction.record(
-                reuse_utility(state.usage.as_ref(), bytes, observed),
+                state.usage.map_or(0, |usage| {
+                    u64::try_from(usage.value(bytes, observed) >> 16).unwrap_or(u64::MAX)
+                }),
                 logical,
                 (!unmeasured).then_some(allocated),
             );

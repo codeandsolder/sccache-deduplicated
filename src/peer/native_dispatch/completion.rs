@@ -1,14 +1,17 @@
 //! Completion acknowledgement is independent of compiler and publication slots.
 use super::{Instant, JobId, JobState, PoisonError, Shared, UpdateJobStateResult};
 use sccache::dist::ServerOutgoing;
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 use tokio::{task::JoinSet, time::Instant as AsyncInstant};
 use tokio_util::sync::CancellationToken;
 
+// Completion acknowledgments share the reliable control lane with lease
+// renewal and other lifecycle traffic. Keep at least three quarters of its
+// 64 transport credits available to those operations.
 const CONCURRENCY: usize = 16;
 
 type Report = (JobId, Instant, anyhow::Result<UpdateJobStateResult>);
-type Request = (JobId, Instant, Arc<dyn ServerOutgoing>);
+pub(super) type Request = (JobId, Instant, Arc<dyn ServerOutgoing>);
 
 fn due(shared: &Shared, slots: usize) -> (Vec<Request>, Option<Instant>) {
     let now = Instant::now();
@@ -16,20 +19,9 @@ fn due(shared: &Shared, slots: usize) -> (Vec<Request>, Option<Instant>) {
         .reservations
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let mut ready = Vec::new();
-    let mut next = None;
-    for (&id, receipt) in &mut state.receipts {
-        if let (Some(at), Some(reporter)) = (receipt.next_report, &receipt.reporter) {
-            if at <= now && ready.len() < slots {
-                receipt.next_report = None;
-                ready.push((id, receipt.completed_at, Arc::clone(reporter)));
-            } else if slots > ready.len() {
-                next = Some(next.map_or(at, |previous: Instant| previous.min(at)));
-            }
-        }
-    }
+    let reports = state.due_reports(now, slots);
     drop(state);
-    (ready, next)
+    reports
 }
 
 fn acknowledge(shared: &Shared, (id, generation, result): Report) {
@@ -37,18 +29,17 @@ fn acknowledge(shared: &Shared, (id, generation, result): Report) {
         .reservations
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let Some(receipt) = state
+    if !state
         .receipts
-        .get_mut(&id)
-        .filter(|receipt| receipt.completed_at == generation)
-    else {
+        .get(&id)
+        .is_some_and(|receipt| receipt.completed_at == generation && receipt.reporter.is_some())
+    {
         return;
-    };
+    }
     if matches!(result, Ok(UpdateJobStateResult::Success)) {
         state.reconcile_reporter(id);
     } else {
-        receipt.next_report = Some(Instant::now() + receipt.retry_delay);
-        receipt.retry_delay = (receipt.retry_delay * 2).min(Duration::from_secs(2));
+        state.retry_report(id, generation, Instant::now());
     }
     drop(state);
     if matches!(result, Ok(UpdateJobStateResult::Success)) {

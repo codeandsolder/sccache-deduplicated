@@ -554,7 +554,17 @@ and retired incremental heads, and result roots do not qualify. Unchanged
 inventory requires no repeated blob scan, and the next maintenance pass can
 process new coverage or a released pin without a periodic sweep delay.
 Candidates are bounded and rotated across passes; direct ownership and pins
-are revalidated under the mutation claim before the zero-byte retirement. The
+are revalidated under the mutation claim before the zero-byte retirement.
+
+The shared graph projects authoritative usage onto access count, last-use
+time, heat, regeneration cost and current-generation membership. It does
+not duplicate successful-execution/first-observation witnesses or full
+generation identities. Per-blob physical measurement stores the encoded
+length and two state flags, not another generation number. Cold usage
+snapshots use packed projected records instead of cloning the authoritative
+B-tree. A root with one ownership group stores its group inline; heavily
+shared roots retain an ordered tree. The 64-bit per-blob graph-value budget
+is 144 bytes, excluding hash-table keys/capacity and group/root aggregates. The
 optional resident watermarks count allocated blocks (st_blocks × 512) of distinct
 live and pending-GC inodes, not logical content lengths. For a quota-managed dataset,
 filesystem free-space watermarks additionally account for metadata, temporary files,

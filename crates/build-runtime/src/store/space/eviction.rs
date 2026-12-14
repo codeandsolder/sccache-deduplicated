@@ -52,22 +52,25 @@ impl ReclamationDemand {
         observations: &[Option<UsageRecord>; 2],
         generation: Option<u64>,
     ) {
-        if observations[0].is_some() {
-            self.input = self.input.saturating_add(allocated);
-        }
-        if observations[1].is_some() {
-            self.delivery = self.delivery.saturating_add(allocated);
-        }
-        if observations.iter().any(Option::is_some) {
-            self.either = self.either.saturating_add(allocated);
-        }
-        if generation.is_some_and(|generation| {
-            observations
-                .iter()
-                .flatten()
-                .any(|record| record.demand_generation == generation)
-        }) {
-            self.current_generation = self.current_generation.saturating_add(allocated);
+        self.merge(Self::observed(
+            allocated,
+            observations[0].is_some(),
+            observations[1].is_some(),
+            generation.is_some_and(|generation| {
+                observations
+                    .iter()
+                    .flatten()
+                    .any(|record| record.demand_generation == generation)
+            }),
+        ));
+    }
+
+    const fn observed(allocated: u64, input: bool, delivery: bool, current: bool) -> Self {
+        Self {
+            input: if input { allocated } else { 0 },
+            delivery: if delivery { allocated } else { 0 },
+            either: if input || delivery { allocated } else { 0 },
+            current_generation: if current { allocated } else { 0 },
         }
     }
 
