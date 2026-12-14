@@ -2389,9 +2389,9 @@ the selected channel/package metadata. The daemon obtains the declared role
 and executable CAS identity from the admitted mount, not from compiler
 version, sysroot, vendor preprocessing or proxy queries. The mount also
 exposes the small immutable `.sccache-compilers` table to the native Rust
-planner. Native Clippy companions must declare the matching Rust release and
-metadata capability explicitly; a stock Clippy driver is not a native
-companion.
+planner. Clippy uses the official driver and Cargo from the selected Rust
+release; Cargo is required for Clippy metadata lints, not ordinary native
+Rust build execution.
 
 For other managed toolchains, acquire the exact original package archives
 into the local worker store, then compose an installation from a release

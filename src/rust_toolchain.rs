@@ -430,10 +430,7 @@ impl Inventory {
             self.compilers
                 .insert(
                     TreePath::new(b"bin/rustc".to_vec())?,
-                    CompilerDriver::Rust {
-                        verbose_version,
-                        clippy_metadata: None
-                    },
+                    CompilerDriver::Rust { verbose_version },
                 )
                 .is_none(),
             "multiple rustc host installations"

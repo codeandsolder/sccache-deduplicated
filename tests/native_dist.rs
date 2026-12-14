@@ -15427,8 +15427,7 @@ fn native_clippy_policy_discovery_contract(fixture: &DirectCompilerFixture<'_>) 
 }
 
 /// Direct stock Clippy remains useful for compiler-policy tests; workspace
-/// metadata lint semantics are qualified through the native frontend and
-/// its ABI-matched companion (contrib/codeandsolder/native-clippy/qualify).
+/// metadata lints are exercised by the stock Clippy native frontend workload.
 fn compile_clippy_workspace_lease(
     fixture: &DirectCompilerFixture<'_>,
     workspace: &Path,

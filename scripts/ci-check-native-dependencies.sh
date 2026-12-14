@@ -25,7 +25,7 @@ cargo metadata --locked --no-deps --format-version 1 | jq -e --arg compiler "$co
 '
 packages="$(env -u RUSTC -u RUSTDOC cargo tree --color never --locked --no-default-features \
   --features dist-client,dist-server,direct-metrics,scheduler-dashboard,trace-export \
-  --edges normal --prefix none --format '{p}')"
+  --edges normal,build --prefix none --format '{p}')"
 # These alternate application stacks were deliberately removed.
 # Native scheduler HTTP must not require the browser rendering stack.
 if rg -q '^(leptos|leptos_axum|leptos_meta|leptos_router|stylance) v' <<<"$packages"; then
@@ -51,6 +51,14 @@ features="$(env -u RUSTC -u RUSTDOC cargo tree --color never --locked --target x
   --no-default-features --features dist-client,dist-server,direct-metrics,scheduler-dashboard,trace-export \
   --edges features -i btls-sys)"
 rg -q 'btls-sys feature "static-cxx-runtime"' <<<"$features"
+if rg -q 'btls-sys feature "source-build"' <<<"$features"; then
+  printf '%s\n' 'Unexpected BTLS source-build capability in native package consumer' >&2
+  exit 1
+fi
+if rg -q '^(bindgen|clang-sys|cmake) v' <<<"$packages"; then
+  printf '%s\n' 'Unexpected native binding/build tools in release dependency graph' >&2
+  exit 1
+fi
 
 # Lean builds must not pull the unrelated transport, archive and export stacks.
 profile_packages() {

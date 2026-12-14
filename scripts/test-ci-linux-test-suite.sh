@@ -59,6 +59,7 @@ export CARGO_TARGET_DIR="$scratch/target" TEST_SCRATCH="$scratch"
 export CARGO_BUILD_WARNINGS=deny
 bash scripts/ci-linux-test-suite.sh routine
 rg -qx -- '--lib' "$scratch/compile"
+rg -qx -- 'sccache/btls-source-build' "$scratch/compile"
 rg -qx -- '--bins' "$scratch/compile"
 rg -qx -- '--test' "$scratch/compile"
 rg -qx -- 'native_dist' "$scratch/compile"
@@ -99,6 +100,7 @@ rm "$scratch/compile" "$scratch/run" "$scratch/pr-smoke"
 bash scripts/ci-linux-test-suite.sh focused system 'test(=test_sccache_command)'
 rg -qx -- '--test' "$scratch/compile"
 rg -qx -- 'system' "$scratch/compile"
+rg -qx -- 'dist-tests,btls-source-build' "$scratch/compile"
 rg -qx -- 'ci' "$scratch/compile"
 if rg -qx -- '--workspace|--lib|--bins|--tests' "$scratch/compile"; then exit 1; fi
 rg -Fqx -- 'test(=test_sccache_command)' "$scratch/run"
@@ -118,6 +120,7 @@ for invalid in '../system' dashboard_browser; do
   [[ ! -e "$scratch/compile" && ! -e "$scratch/run" ]]
 done
 bash scripts/ci-linux-test-suite.sh archive "$scratch/release.tar.zst"
+if rg -q -- btls-source-build "$scratch/compile"; then exit 1; fi
 rg -qx -- '--tests' "$scratch/compile"
 rg -qx -- 'release-shared' "$scratch/compile"
 rm "$scratch/compile"

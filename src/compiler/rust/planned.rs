@@ -47,6 +47,17 @@ impl RustHasher {
             .collect::<BTreeSet<_>>();
         inputs.extend(plan.generated.iter().map(|p| p.as_path().to_owned()));
         inputs.extend(target_spec);
+        let mut observed_dirs = Vec::new();
+        if let Some(metadata) = &plan.cargo_metadata {
+            anyhow::ensure!(
+                super::is_clippy_driver(&self.executable),
+                "Cargo metadata supplied to non-Clippy action"
+            );
+            inputs.extend(metadata.files.iter().map(|p| p.as_path().to_owned()));
+            observed_dirs.extend(metadata.directories.iter().map(|p| p.as_path().to_owned()));
+            observed_dirs.push(metadata.cargo_home.as_path().to_owned());
+        }
+
         for argument in &arguments {
             if matches!(
                 argument.get_data(),
@@ -336,6 +347,7 @@ mod tests {
         let declaration = CompilerPlanRequest {
             source: path(&source)?,
             registry: None,
+            cargo_metadata: None,
             artifacts: BTreeSet::from([path(&artifact)?]),
             artifact_directories: BTreeSet::from([path(&target)?]),
             generated: None,
@@ -436,6 +448,7 @@ mod tests {
         let declaration = CompilerPlanRequest {
             source: path(b"/origin/source")?,
             registry: None,
+            cargo_metadata: None,
             artifacts: BTreeSet::new(),
             artifact_directories: BTreeSet::new(),
             generated: None,

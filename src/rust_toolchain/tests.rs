@@ -56,10 +56,8 @@ target = "host"
     fs::write(rustlib.join("multirust-channel-manifest.toml"), &channel)?;
     let plan = Inventory::read(temp.path(), false)?;
     assert_eq!(plan.selected.len(), 3);
-    let Some(CompilerDriver::Rust {
-        verbose_version,
-        clippy_metadata,
-    }) = plan.compilers.get(b"bin/rustc".as_slice())
+    let Some(CompilerDriver::Rust { verbose_version }) =
+        plan.compilers.get(b"bin/rustc".as_slice())
     else {
         anyhow::bail!("missing provisioned Rust compiler role")
     };
@@ -67,7 +65,6 @@ target = "host"
         verbose_version,
         "rustc 1.102.0-nightly (abc 2026-11-21)\nbinary: rustc\nhost: host\nrelease: 1.102.0-nightly\n"
     );
-    assert!(clippy_metadata.is_none());
     assert_eq!(plan.skipped, BTreeSet::from(["rust-docs-host".into()]));
     assert_eq!(
         plan.selected["rust-src"].locator.identity.compression,
