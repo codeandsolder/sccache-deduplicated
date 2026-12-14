@@ -239,7 +239,7 @@ mod tests {
         let delivery = store.plan_package_downloads(&[blob], 8, u64::MAX, slow_link())?;
         assert_eq!(delivery.len(), 1);
         let mut delivered = Vec::new();
-        delivery[0].open_file()?.read_to_end(&mut delivered)?;
+        delivery[0].open()?.read_to_end(&mut delivered)?;
         assert_eq!(delivered, original);
         drop(delivery);
         Ok(())
@@ -524,7 +524,7 @@ mod tests {
         assert_eq!(offers.len(), 1);
         assert_eq!(offers[0].archive().blob, reference);
         let mut restored = Vec::new();
-        offers[0].open_file()?.read_to_end(&mut restored)?;
+        offers[0].open()?.read_to_end(&mut restored)?;
         assert_eq!(restored, original);
         let before = store.stats()?;
 
@@ -551,7 +551,7 @@ mod tests {
         lease.open_blob(reference.id)?.read_to_end(&mut restored)?;
         assert_eq!(restored, original);
         restored.clear();
-        offers[0].open_file()?.read_to_end(&mut restored)?;
+        offers[0].open()?.read_to_end(&mut restored)?;
         assert_eq!(restored, original);
 
         // Repair in the other direction while the archive lease is live.
@@ -561,7 +561,7 @@ mod tests {
         assert!(encoded_path.is_file());
         assert!(!raw_path.exists());
         restored.clear();
-        offers[0].open_file()?.read_to_end(&mut restored)?;
+        offers[0].open()?.read_to_end(&mut restored)?;
         assert_eq!(restored, original);
         let after = store.stats()?;
         assert_eq!(after.blobs, before.blobs);
@@ -623,7 +623,7 @@ mod tests {
             source(&small, PackageCompression::Gzip)?
         );
         let mut original = Vec::new();
-        selected[0].open_file()?.read_to_end(&mut original)?;
+        selected[0].open()?.read_to_end(&mut original)?;
         assert_eq!(original, small);
         assert_eq!(store.evict_tree(id)?, crate::Eviction::Pinned);
 
@@ -662,7 +662,7 @@ mod tests {
         let offer = offers.pop().context("missing archive offer")?;
         assert_eq!(offer.archive().source, source);
         let mut delivered = Vec::new();
-        offer.open_file()?.read_to_end(&mut delivered)?;
+        offer.open()?.read_to_end(&mut delivered)?;
         assert_eq!(delivered, original);
         Ok(offer)
     }
@@ -764,7 +764,7 @@ mod tests {
         fs::remove_file(&path)?;
         fs::write(&path, vec![0; small.len()])?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o400))?;
-        assert!(offer.open_file().is_err());
+        assert!(offer.open().is_err());
         drop(offer);
         let catalog = store.package_catalog(&[blob])?;
         assert_eq!(catalog.candidates.len(), 1);

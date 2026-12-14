@@ -95,58 +95,61 @@ fn nested_outputs_are_native_and_at_their_compiled_paths() {
     assert_eq!(generated.stdout, b"generated child: with spaces\n");
 }
 RUST
-# Ordinary hermetic execution still works with a leased Cargo build directory.
-"$here/run" --image "$image" --host-toolchain --leased-intermediates --offline --report-actions --     cargo "+$toolchain" test --locked --test integration > "$root/managed.log" 2>&1
+# Ordinary hermetic execution still works with leased native intermediates.
+"$here/run" --image "$image" --host-toolchain --leased-intermediates --offline --report-actions --     native-rust "+$toolchain" test --locked --test integration > "$root/managed.log" 2>&1
 rg -q 'test result: ok' "$root/managed.log"
 bundle="$scratch/native test bundle"
-"$here/run" --image "$image" --host-toolchain --destination-artifacts "$bundle" --offline --report-actions --     cargo "+$toolchain" test --locked --test integration --no-run > "$root/materialize.log" 2>&1
-sccache --cargo-destination-list "$bundle" > "$root/manifest.json"
+"$here/run" --image "$image" --host-toolchain --destination-artifacts "$bundle" --offline --report-actions --     native-rust "+$toolchain" test --locked --test integration --no-run > "$root/materialize.log" 2>&1
+sccache --native-destination-list "$bundle" > "$root/manifest.json"
 test_index=$(jq -er '.artifacts | to_entries | map(select(.value.name == "integration" and .value.test)) | if length == 1 then .[0].key else error("missing integration test") end' "$root/manifest.json")
 bin_index=$(jq -er '.artifacts | to_entries | map(select(.value.name == "destination-probe" and (.value.test | not))) | if length == 1 then .[0].key else error("missing child executable") end' "$root/manifest.json")
-sccache --cargo-destination-exec "$bundle" "$test_index" "${mode[@]}" -- --exact nested_outputs_are_native_and_at_their_compiled_paths > "$root/native-test.log" 2>&1
+sccache --native-destination-exec "$bundle" "$test_index" "${mode[@]}" -- --exact nested_outputs_are_native_and_at_their_compiled_paths > "$root/native-test.log" 2>&1
 rg -q 'test result: ok' "$root/native-test.log"
 if [[ $# == 4 ]]; then
-    sccache --cargo-destination-exec "$bundle" "$bin_index" "${mode[@]}" -- gpu "$4" > "$root/hardware.log" 2>&1
+    sccache --native-destination-exec "$bundle" "$bin_index" "${mode[@]}" -- gpu "$4" > "$root/hardware.log" 2>&1
     rg -Fq "$4" "$root/hardware.log"
     rg -Fq "destination device $3" "$root/hardware.log"
 else
-    sccache --cargo-destination-exec "$bundle" "$bin_index" --host -- software-only > "$root/hardware.log" 2>&1
+    sccache --native-destination-exec "$bundle" "$bin_index" --host -- software-only > "$root/hardware.log" 2>&1
     rg -q 'software-only host' "$root/hardware.log"
 fi
 rc=0
-sccache --cargo-destination-exec "$bundle" "$bin_index" "${mode[@]}" --cwd "$root" -- exit "stdout with spaces" "stderr with spaces" > "$root/stdout.log" 2> "$root/stderr.log" || rc=$?
+sccache --native-destination-exec "$bundle" "$bin_index" "${mode[@]}" --cwd "$root" -- exit "stdout with spaces" "stderr with spaces" > "$root/stdout.log" 2> "$root/stderr.log" || rc=$?
 [[ $rc == 37 ]]
 rg -Fxq 'stdout: stdout with spaces' "$root/stdout.log"
 rg -Fxq "cwd: $root" "$root/stdout.log"
 rg -Fxq 'stderr: stderr with spaces' "$root/stderr.log"
 # No accidental execution on a missing device, and a changed child is
 # rejected even when the selected harness itself has not changed.
-if sccache --cargo-destination-exec "$bundle" "$test_index" --require-device "$scratch/missing-device" -- > "$root/missing-device.log" 2>&1; then
+if sccache --native-destination-exec "$bundle" "$test_index" --require-device "$scratch/missing-device" -- > "$root/missing-device.log" 2>&1; then
     exit 1
 fi
 child=$(jq -er --argjson index "$bin_index" '.artifacts[$index].path' "$root/manifest.json")
 printf 'changed' >> "$bundle/$child"
-if sccache --cargo-destination-exec "$bundle" "$test_index" "${mode[@]}" -- > "$root/changed-child.log" 2>&1; then
+if sccache --native-destination-exec "$bundle" "$test_index" "${mode[@]}" -- > "$root/changed-child.log" 2>&1; then
     exit 1
 fi
 rg -q 'destination output changed' "$root/changed-child.log"
 # An ordinary run/example is a separate build artifact, not a harness.
+mkdir -p "$project/.cargo"
+cat > "$project/.cargo/config.toml" <<'TOML'
+[build]
+rustflags = ["--cfg=destination_explicit_flag", "--check-cfg=cfg(destination_explicit_flag)"]
+TOML
 run_bundle="$scratch/native run bundle"
 (
-    cd "$scratch"
+    cd "$project"
     "$here/run" --image "$image" --project-dir "$project" --host-toolchain \
         --destination-artifacts "$run_bundle" --offline --report-actions -- \
-        cargo "+$toolchain" -Zunstable-options -C "$project" --color never \
-        --config 'build.rustflags=["--cfg=destination_explicit_flag","--check-cfg=cfg(destination_explicit_flag)"]' \
-        b --locked --bin destination-probe
+        native-rust "+$toolchain" build --manifest-path "$project/Cargo.toml" --locked --bin destination-probe
 ) > "$root/materialize-run.log" 2>&1
-run_index=$(sccache --cargo-destination-list "$run_bundle" | jq -er '.artifacts | to_entries | map(select(.value.name == "destination-probe" and (.value.test | not))) | if length == 1 then .[0].key else error("missing run executable") end')
-sccache --cargo-destination-exec "$run_bundle" "$run_index" "${mode[@]}" -- "run argument" > "$root/native-run.log" 2>&1
+run_index=$(sccache --native-destination-list "$run_bundle" | jq -er '.artifacts | to_entries | map(select(.value.name == "destination-probe" and (.value.test | not))) | if length == 1 then .[0].key else error("missing run executable") end')
+sccache --native-destination-exec "$run_bundle" "$run_index" "${mode[@]}" -- "run argument" > "$root/native-run.log" 2>&1
 rg -Fxq 'child: run argument' "$root/native-run.log"
-sccache --cargo-destination-exec "$run_bundle" "$run_index" "${mode[@]}" -- flags > "$root/native-flags.log" 2>&1
+sccache --native-destination-exec "$run_bundle" "$run_index" "${mode[@]}" -- flags > "$root/native-flags.log" 2>&1
 rg -Fxq 'explicit flag: true' "$root/native-flags.log"
 rc=0
-sccache --cargo-destination-exec "$run_bundle" "$run_index" "${mode[@]}" -- exit "stdout" "stderr" > "$root/default-cwd.log" 2>&1 || rc=$?
+sccache --native-destination-exec "$run_bundle" "$run_index" "${mode[@]}" -- exit "stdout" "stderr" > "$root/default-cwd.log" 2>&1 || rc=$?
 [[ $rc == 37 ]]
 rg -Fxq "cwd: $project" "$root/default-cwd.log"
 

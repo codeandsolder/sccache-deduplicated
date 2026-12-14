@@ -12,7 +12,7 @@ use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use std::{
     fs::File,
-    io::{self, Cursor, Read, Seek},
+    io::{self, Read, Seek},
     sync::mpsc,
     time::Instant,
 };
@@ -54,56 +54,71 @@ impl<R: Read> Read for LocalReader<R> {
     }
 }
 
-/// A caller-owned reader stays on its IPC thread. The encoded frame is
-/// generated only when HTTP asks for it; at most one frame is retained.
-struct WireReader<R> {
+/// A caller-owned reader stays on its IPC thread. The body receives
+/// owned frame segments directly, rather than copying through Read adapters.
+struct CallerFrames<R> {
     reader: R,
     encoder: BlobWireEncoder,
-    pending: Cursor<Vec<u8>>,
-    eof: bool,
+    input: Vec<u8>,
+    pending: Option<Bytes>,
 }
 
-impl<R: Read> WireReader<R> {
+impl<R: Read> CallerFrames<R> {
     fn new(reader: R, size: u64) -> Result<Self> {
         let (encoder, header) = BlobWireEncoder::new(size)?;
         Ok(Self {
             reader,
             encoder,
-            pending: Cursor::new(header.to_vec()),
-            eof: false,
+            input: Vec::new(),
+            pending: Some(Bytes::copy_from_slice(&header)),
         })
     }
-}
 
-impl<R: Read> Read for WireReader<R> {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        if out.is_empty() || self.eof {
-            return Ok(0);
-        }
-        let count = self.pending.read(out)?;
-        if count != 0 {
-            return Ok(count);
+    fn next_chunk(&mut self) -> io::Result<Option<Bytes>> {
+        if let Some(chunk) = self.pending.take() {
+            return Ok(Some(chunk));
         }
         let size = self.encoder.next_frame_size();
         if size == 0 {
-            // The producer must supply exactly the declared logical bytes.
             let mut extra = [0];
             loop {
                 match self.reader.read(&mut extra) {
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                    Ok(0) => {
-                        self.eof = true;
-                        return Ok(0);
-                    }
+                    Ok(0) => return Ok(None),
                     Ok(_) => return Err(io::Error::other("native upload exceeds declared size")),
                     Err(error) => return Err(error),
                 }
             }
         }
-        let mut bytes = vec![0; size];
-        self.reader.read_exact(&mut bytes)?;
-        self.pending = Cursor::new(self.encoder.frame(&bytes).map_err(io::Error::other)?);
-        self.pending.read(out)
+        self.input.resize(size, 0);
+        self.reader.read_exact(&mut self.input)?;
+        let [header, payload] = self
+            .encoder
+            .frame(&mut self.input)
+            .map_err(io::Error::other)?
+            .into_chunks();
+        self.pending = Some(payload);
+        Ok(Some(header))
+    }
+}
+
+enum CallerBody<R> {
+    Raw(R),
+    Framed(CallerFrames<R>),
+}
+
+fn read_chunk(reader: &mut impl Read, width: usize) -> io::Result<Option<Bytes>> {
+    let mut buffer = vec![0; width];
+    loop {
+        match reader.read(&mut buffer) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Ok(0) => return Ok(None),
+            Ok(count) => {
+                buffer.truncate(count);
+                return Ok(Some(Bytes::from(buffer)));
+            }
+            Err(error) => return Err(error),
+        }
     }
 }
 
@@ -223,8 +238,9 @@ fn send(
     request: wreq::RequestBuilder,
     length: BodyLength,
     limit: u64,
-    mut source: impl Read,
+    mut source: impl FnMut(usize) -> io::Result<Option<Bytes>>,
     action: Option<super::action::ActionControl>,
+    mut activity: Option<crate::dist::cluster_routes::interface::Activity>,
 ) -> Result<Attempt> {
     let runtime = crate::http_client::io_runtime()?;
     let (events, receive) = mpsc::channel();
@@ -265,27 +281,26 @@ fn send(
                     continue;
                 }
                 let width = remaining.map_or(CHUNK as u64, |n| n.min(CHUNK as u64));
-                let mut buffer = vec![0; usize::try_from(width)?];
-                let read = loop {
-                    match source.read(&mut buffer) {
-                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                        result => break result,
-                    }
-                };
-                let result = match read {
-                    Ok(0) if remaining.is_none() => {
+                let result = match source(usize::try_from(width)?) {
+                    Ok(None) if remaining.is_none() => {
                         complete = true;
                         Ok(None)
                     }
-                    Ok(0) => Err(io::Error::new(
+                    Ok(None) => Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "truncated native upload",
                     )),
-                    Ok(count) => {
-                        consumed += count as u64;
-                        complete = length.exact == Some(consumed);
-                        buffer.truncate(count);
-                        Ok(Some(Bytes::from(buffer)))
+                    Ok(Some(bytes)) => {
+                        if remaining.is_some_and(|remaining| bytes.len() as u64 > remaining) {
+                            Err(io::Error::other("native upload exceeds declared size"))
+                        } else {
+                            consumed += bytes.len() as u64;
+                            complete = length.exact == Some(consumed);
+                            if let Some(activity) = &mut activity {
+                                activity.bytes(bytes.len() as u64);
+                            }
+                            Ok(Some(bytes))
+                        }
                     }
                     Err(error) => Err(error),
                 };
@@ -310,6 +325,28 @@ fn send(
     }
 }
 
+#[cfg(all(unix, feature = "native-store"))]
+fn file_upload_header(
+    header: Bytes,
+    file: &std::sync::Arc<std::fs::File>,
+    size: u64,
+    framed_deadline: Option<RequestDeadline>,
+) -> Result<(Bytes, Option<super::ingress::WireFrames>)> {
+    Ok(if let Some(deadline) = framed_deadline {
+        let (encoder, wire_header) = super::ingress::WireFrames::new(
+            super::ingress::WireSource::File(std::sync::Arc::clone(file)),
+            size,
+            Some(deadline.std_deadline()),
+        )?;
+        let mut combined = Vec::with_capacity(header.len() + wire_header.len());
+        combined.extend_from_slice(&header);
+        combined.extend_from_slice(&wire_header);
+        (Bytes::from(combined), Some(encoder))
+    } else {
+        (header, None)
+    })
+}
+
 /// Demand-driven immutable file upload. There is no synchronous producer,
 /// no temporary copy, and at most one completion read per body poll.
 #[cfg(all(unix, feature = "native-store"))]
@@ -330,19 +367,7 @@ async fn send_file(
         .checked_add(header.len() as u64)
         .context("native upload length overflow")?;
     let length = BodyLength::new(estimate, framed_deadline.is_some());
-    let (header, encoder) = if let Some(deadline) = framed_deadline {
-        let (encoder, wire_header) = super::ingress::WireFrames::new(
-            super::ingress::WireSource::File(Arc::clone(&file)),
-            size,
-            Some(deadline.std_deadline()),
-        )?;
-        let mut combined = Vec::with_capacity(header.len() + wire_header.len());
-        combined.extend_from_slice(&header);
-        combined.extend_from_slice(&wire_header);
-        (Bytes::from(combined), Some(encoder))
-    } else {
-        (header, None)
-    };
+    let (header, encoder) = file_upload_header(header, &file, size, framed_deadline)?;
     let consumed = Arc::new(AtomicU64::new(0));
     let complete = Arc::new(AtomicBool::new(false));
     let local_error = Arc::new(Mutex::new(None));
@@ -350,13 +375,22 @@ async fn send_file(
     let finished = Arc::clone(&complete);
     let errors = Arc::clone(&local_error);
     let stream = futures::stream::try_unfold(
-        (Some(header), file, 0_u64, activity, encoder),
-        move |(header, file, offset, mut activity, mut encoder)| {
+        (
+            Some(header),
+            file,
+            0_u64,
+            activity,
+            encoder,
+            None::<(Bytes, usize)>,
+        ),
+        move |(header, file, offset, mut activity, mut encoder, mut pending)| {
             let count = Arc::clone(&count);
             let finished = Arc::clone(&finished);
             let errors = Arc::clone(&errors);
             async move {
-                let (bytes, next) = if let Some(header) = header {
+                let (bytes, next) = if let Some((payload, width)) = pending.take() {
+                    (payload, offset + width as u64)
+                } else if let Some(header) = header {
                     (header, offset)
                 } else if offset < size {
                     let frame_result = async {
@@ -366,7 +400,9 @@ async fn send_file(
                                 .await?
                                 .context("truncated framed CAS source")?;
                             encoder = Some(wire);
-                            Ok((Bytes::from(frame), width))
+                            let [header, payload] = frame.into_chunks();
+                            pending = Some((payload, width));
+                            Ok((header, 0))
                         } else {
                             let width = usize::try_from((size - offset).min(CHUNK as u64))?;
                             let (bytes, ()) = crate::build_runtime::read_file_at(
@@ -401,7 +437,10 @@ async fn send_file(
                 if let Some(activity) = &mut activity {
                     activity.bytes(bytes.len() as u64);
                 }
-                Ok(Some((bytes, (None, file, next, activity, encoder))))
+                Ok(Some((
+                    bytes,
+                    (None, file, next, activity, encoder, pending),
+                )))
             }
         },
     );
@@ -610,31 +649,37 @@ impl NativeCacheClient {
             let length = BodyLength::new(estimated, framed);
             let request = target.request(self, address)?.timeout(remaining);
             let started = Instant::now();
-            let activity = |reader| {
-                crate::dist::cluster_routes::interface::InterfaceTransfer::reader(
-                    reader,
-                    local,
-                    Transfer::UploadWire(length.estimate),
-                    address.source.map(|local| {
-                        sccache_peer_identity::NetworkPath::new(local, address.address.ip())
-                    }),
-                )
-            };
-            let mut wire_reader;
-            let source: &mut dyn Read = if framed {
-                wire_reader = WireReader::new(&mut reader, size)?;
-                &mut wire_reader
+            let activity = crate::dist::cluster_routes::interface::activity(
+                local,
+                Transfer::UploadWire(length.estimate),
+                address.source.map(|local| {
+                    sccache_peer_identity::NetworkPath::new(local, address.address.ip())
+                }),
+            );
+            let evidence = activity
+                .as_ref()
+                .map(crate::dist::cluster_routes::interface::Activity::evidence);
+            let mut metadata = Some(Bytes::copy_from_slice(header));
+            let mut body = if framed {
+                CallerBody::Framed(CallerFrames::new(&mut reader, size)?)
             } else {
-                &mut reader
+                CallerBody::Raw(&mut reader)
             };
-            let tracked = activity(Cursor::new(header).chain(source));
-            let evidence = tracked.observer().evidence();
             let attempt = send(
                 request,
                 length,
                 self.metadata_limit,
-                tracked,
+                |width| {
+                    if let Some(header) = metadata.take() {
+                        return Ok(Some(header));
+                    }
+                    match &mut body {
+                        CallerBody::Framed(encoder) => encoder.next_chunk(),
+                        CallerBody::Raw(reader) => read_chunk(reader, width),
+                    }
+                },
                 self.action.clone(),
+                activity,
             )?;
             match self.record_upload_attempt(
                 UploadObservation {
@@ -965,15 +1010,10 @@ mod tests {
             bytes.push(state.to_le_bytes()[0]);
         }
         for source in [&[][..], &bytes[..1], bytes.as_slice()] {
-            let mut reader = WireReader::new(source, source.len() as u64)?;
+            let mut reader = CallerFrames::new(source, source.len() as u64)?;
             let mut wire = Vec::new();
-            let mut tiny = [0; 31];
-            loop {
-                let read = reader.read(&mut tiny)?;
-                if read == 0 {
-                    break;
-                }
-                wire.extend_from_slice(&tiny[..read]);
+            while let Some(chunk) = reader.next_chunk()? {
+                wire.extend_from_slice(&chunk);
             }
             assert!(wire.starts_with(b"SC-CAS-ZSTD-0002"));
             let mut file = tempfile::tempfile()?;
@@ -984,17 +1024,14 @@ mod tests {
                 .read_to_end(&mut decoded)?;
             assert_eq!(decoded, source);
         }
-        let mut wire = Vec::new();
-        assert!(
-            WireReader::new(&b"short"[..], 6)?
-                .read_to_end(&mut wire)
-                .is_err()
-        );
-        assert!(
-            WireReader::new(&b"longer"[..], 5)?
-                .read_to_end(&mut wire)
-                .is_err()
-        );
+        for (source, size) in [(b"short".as_slice(), 6), (b"longer".as_slice(), 5)] {
+            let mut frames = CallerFrames::new(source, size)?;
+            let result = (|| -> io::Result<()> {
+                while frames.next_chunk()?.is_some() {}
+                Ok(())
+            })();
+            assert!(result.is_err());
+        }
         Ok(())
     }
 
@@ -1461,9 +1498,16 @@ mod tests {
             .post(format!("http://{address}/upload"))
             .timeout(std::time::Duration::from_secs(2));
         let mut source = BrokenSource(0);
-        let error = send(request, BodyLength::new(1, false), 1024, &mut source, None)
-            .and_then(|attempt| attempt.result.map(|_| ()))
-            .expect_err("broken source must fail upload");
+        let error = send(
+            request,
+            BodyLength::new(1, false),
+            1024,
+            |width| read_chunk(&mut source, width),
+            None,
+            None,
+        )
+        .and_then(|attempt| attempt.result.map(|_| ()))
+        .expect_err("broken source must fail upload");
         server.join().expect("upload listener panicked")?;
         assert_eq!(source.0, 1);
         assert!(error.is::<LocalUploadError>());
@@ -1492,7 +1536,8 @@ mod tests {
             request,
             BodyLength::new(bytes.len() as u64, false),
             1024,
-            &mut bytes,
+            |width| read_chunk(&mut bytes, width),
+            None,
             None,
         )?;
         assert!(attempt.result.is_err());

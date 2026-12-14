@@ -517,11 +517,11 @@ pub(super) enum Outcome<'a> {
     },
 }
 
-/// Reset an exclusively owned private staging descriptor after a failed transfer.
-pub(super) use super::reset_file;
+#[cfg(test)]
+use super::reset_file;
 
 pub(super) type BlobDownload<'a> =
-    dyn FnMut(&mut [(BlobRef, sccache_build::process_spawn::ProtectedFile)]) -> Result<()> + 'a;
+    dyn FnMut(&mut [(BlobRef, super::result_target::ResultTarget)]) -> Result<()> + 'a;
 
 type ResultPlans = (Instant, BTreeMap<ContentId, BlobSourcePlan>);
 
@@ -2229,10 +2229,7 @@ mod result_tests {
         inputs: &LocalInputs<'_>,
         max_result_bytes: u64,
         delivery_umask: Option<u32>,
-        mut download: impl FnMut(
-            BlobRef,
-            &mut sccache_build::process_spawn::ProtectedFile,
-        ) -> Result<()>,
+        mut download: impl FnMut(BlobRef, &mut super::super::result_target::ResultTarget) -> Result<()>,
     ) -> Result<StagedResult> {
         super::fetch_result(
             spec,

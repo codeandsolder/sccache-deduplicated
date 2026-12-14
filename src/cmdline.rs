@@ -97,13 +97,13 @@ const ENABLED_FEATURES_HELP: &str = concat!(
     "Native command action: --native-action MANIFEST.json\n",
     "Native Rust frontend: --native-rust -- [Rust build arguments]\n",
     "                      --native-rust-primary -- [Rust build arguments] (exclusive managed runtime)\n",
-    "Nextest observation: --native-nextest-observe LISTING REPORT MAX_METADATA_BYTES -- [Nextest run arguments]\n",
+    "Nextest observation: --native-nextest-observe LISTING REPORT MAX_METADATA_BYTES CARGO_METADATA BINARIES_METADATA -- [Nextest run arguments]\n",
     "Linux Cargo launcher: --cargo-final -- [Cargo arguments] (temporary intermediates)\n",
     "                      --cargo-primary -- [Cargo arguments] (exclusive managed runtime)\n",
     "                      --cargo-all -- [Cargo arguments] (normal Cargo retention)\n",
     "  Destination artifacts: cargo --destination-artifacts NEW_DIRECTORY build|test ...\n",
-    "  --cargo-destination-list DIRECTORY\n",
-    "  --cargo-destination-exec DIRECTORY INDEX (--host|--require-device PATH...) [--cwd DIR] -- [arguments]\n\n",
+    "  --native-destination-list DIRECTORY\n",
+    "  --native-destination-exec DIRECTORY INDEX (--host|--require-device PATH...) [--cwd DIR] -- [arguments]\n\n",
     "Peer services and administration: --peer --help (requires dist-server)\n",
     "Execution storage: native CAS"
 );

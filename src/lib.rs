@@ -28,6 +28,8 @@ pub mod errors;
 pub use sccache_build as build_runtime;
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
 mod action_cli;
+#[cfg(target_os = "linux")]
+mod build_namespace;
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
 mod build_plan;
 #[cfg(target_os = "linux")]

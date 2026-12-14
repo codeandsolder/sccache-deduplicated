@@ -6,7 +6,7 @@ mod options;
 mod planner;
 pub mod settings;
 pub use options::{BuildMode, PlanFlag, PlanOptions, TargetSelection, effective_profile};
-pub use planner::{Planner, SelectedPlan};
+pub use planner::{Planner, RetainedExecutable, SelectedPlan};
 pub use settings::{CompilerIdentity, Settings, Toolchain};
 mod manifest;
 mod snapshot;

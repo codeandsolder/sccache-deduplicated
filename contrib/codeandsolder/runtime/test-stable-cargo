@@ -112,7 +112,7 @@ run() {
     local label=$1 workspace=$2
     (
         cd "$workspace/primary"
-        RUNNER_WITNESS='caller supplied value' "$here/run" --image "$image" --project-dir "$workspace" --host-toolchain --leased-intermediates --report-actions -- cargo "+$toolchain" \
+        RUNNER_WITNESS='caller supplied value' "$here/run" --image "$image" --project-dir "$workspace" --host-toolchain --leased-intermediates --report-actions -- sccache --cargo-primary -- "+$toolchain" \
             --config 'target."cfg(unix)".runner=["/bin/bash","runner script.sh","runner argument"]' \
             test --locked --offline --lib -- --exact generated_and_literal_path
     ) > "$root/$label.log" 2>&1 || { tail -60 "$root/$label.log"; return 1; }
@@ -133,7 +133,7 @@ prepare "$third" 706
 # build-script output namespace in an independently owned runtime.
 (
     cd "$first/primary"
-    "$here/run" --image "$image" --project-dir "$first" --host-toolchain --leased-intermediates --report-actions -- cargo "+$toolchain" \
+    "$here/run" --image "$image" --project-dir "$first" --host-toolchain --leased-intermediates --report-actions -- sccache --cargo-primary -- "+$toolchain" \
         build --locked --offline --lib
 ) > "$root/build-only.log" 2>&1 || { tail -60 "$root/build-only.log"; exit 1; }
 cp "$first/primary/observed-out-dir" "$root/build-only.out-dir"
@@ -190,7 +190,7 @@ RUST
 (
     cd "$explicit/primary"
     CARGO_BUILD_BUILD_DIR="$explicit/retained" "$here/run" --image "$image" --project-dir "$explicit" \
-        --host-toolchain --leased-intermediates --report-actions -- cargo "+$toolchain" test --no-run --locked --offline --lib --message-format=json
+        --host-toolchain --leased-intermediates --report-actions -- sccache --cargo-primary -- "+$toolchain" test --no-run --locked --offline --lib --message-format=json
 ) > "$root/explicit.log" 2>&1 || { tail -60 "$root/explicit.log"; exit 1; }
 jq -Rser 'split("\n")[] | fromjson? | select(.reason=="compiler-artifact" and .profile.test) | .executable' "$root/explicit.log" > "$root/explicit-executable.path"
 executable=$(cat "$root/explicit-executable.path")
@@ -205,7 +205,7 @@ test -f "$observed/generated.rs"
 (
     cd "$explicit/primary"
     CARGO_BUILD_BUILD_DIR="$explicit/retained" "$here/run" --image "$image" --project-dir "$explicit" \
-        --host-toolchain --leased-intermediates --report-actions -- cargo "+$toolchain" test --locked --offline --lib
+        --host-toolchain --leased-intermediates --report-actions -- sccache --cargo-primary -- "+$toolchain" test --locked --offline --lib
 ) > "$root/explicit-private.log" 2>&1 || { tail -60 "$root/explicit-private.log"; exit 1; }
 rg -Fq 'test result: ok. 1 passed' "$root/explicit-private.log"
 private=$(cat "$explicit/primary/observed-out-dir")
@@ -267,7 +267,7 @@ retained() {
         else
             CARGO_TARGET_DIR="$shared/target" CARGO_BUILD_BUILD_DIR="$build_root" \
                 "$here/run" --image "$image" --project-dir "$shared" --host-toolchain --leased-intermediates --report-actions -- \
-                cargo "+$toolchain" "$action" --locked --offline --all-targets "${config[@]}" "${extra[@]}"
+                sccache --cargo-primary -- "+$toolchain" "$action" --locked --offline --all-targets "${config[@]}" "${extra[@]}"
         fi
     ) > "$root/retained-$tree-$action.log" 2>&1 || { tail -60 "$root/retained-$tree-$action.log"; return 1; }
 }
@@ -295,7 +295,7 @@ retained_key() {
         cd "$reuse/$tree"
         CARGO_TARGET_DIR="$reuse/target" CARGO_BUILD_BUILD_DIR="$build_root" \
             "$here/run" --image "$image" --project-dir "$reuse" --host-toolchain \
-                --leased-intermediates --report-actions -- cargo "+$toolchain" check --locked --offline --lib
+                --leased-intermediates --report-actions -- sccache --cargo-primary -- "+$toolchain" check --locked --offline --lib
     ) > "$log" 2>&1 || { tail -60 "$log" >&2; return 1; }
     awk '/\] native_action / && $(NF-1)=="Compile" && $NF=="success" {
         key=$(NF-4); source=$(NF-3); count++
@@ -366,7 +366,7 @@ execution_cargo() {
         cd "$execution/$tree"
         CARGO_TARGET_DIR="$execution/target" CARGO_BUILD_BUILD_DIR="$execution/build" \
             "$here/run" --image "$image" --project-dir "$execution" --host-toolchain \
-                --leased-intermediates --report-actions -- cargo "+$toolchain" "$@"
+                --leased-intermediates --report-actions -- sccache --cargo-primary -- "+$toolchain" "$@"
     )
 }
 # Retained compilation remains usable, but its final aliases are not

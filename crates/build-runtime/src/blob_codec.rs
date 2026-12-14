@@ -93,6 +93,17 @@ struct FrameCache {
     decoder: FrameDecoder,
 }
 
+fn frame_read_error(error: anyhow::Error) -> io::Error {
+    if error
+        .downcast_ref::<io::Error>()
+        .is_some_and(is_invalid_blob_payload)
+    {
+        invalid_blob_data(error)
+    } else {
+        io::Error::other(error)
+    }
+}
+
 impl FrameCache {
     fn load(&mut self, file: &File, index: usize, part: Part) -> io::Result<&[u8]> {
         if self.index != Some(index) {
@@ -103,19 +114,34 @@ impl FrameCache {
             read_at(file, &mut self.physical, part.offset)?;
             self.decoder
                 .decode(&self.physical, part.widths)
-                .map_err(|error| {
-                    if error
-                        .downcast_ref::<io::Error>()
-                        .is_some_and(is_invalid_blob_payload)
-                    {
-                        invalid_blob_data(error)
-                    } else {
-                        io::Error::other(error)
-                    }
-                })?;
+                .map_err(frame_read_error)?;
             self.index = Some(index);
         }
         Ok(self.decoder.decoded(&self.physical, part.widths))
+    }
+
+    fn read_full(
+        &mut self,
+        file: &File,
+        index: usize,
+        part: Part,
+        out: &mut [u8],
+    ) -> io::Result<()> {
+        if self.index == Some(index) {
+            out.copy_from_slice(self.decoder.decoded(&self.physical, part.widths));
+        } else if part.widths.raw {
+            read_at(file, out, part.offset)?;
+        } else {
+            // The caller already owns a complete frame-sized destination.
+            // Reuse only the compressed scratch and decoder, not a second
+            // plaintext buffer that would have to be copied into out.
+            self.index = None;
+            self.physical.resize(part.widths.stored, 0);
+            read_at(file, &mut self.physical, part.offset)?;
+            FrameDecoder::decompress(&mut self.decoder.context, &self.physical, out)
+                .map_err(frame_read_error)?;
+        }
+        Ok(())
     }
 }
 
@@ -458,28 +484,27 @@ impl BlobReader {
         self.encoded
     }
 
-    fn chunk(&mut self, idx: usize) -> io::Result<&[u8]> {
+    // Do not advance the logical cursor until this part was successfully
+    // decoded. Every failed part leaves its offset retryable.
+    fn read_decoded_part(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.load_layout()?;
+        let idx = usize::try_from(self.position / CHUNK as u64).map_err(io::Error::other)?;
+        let offset = usize::try_from(self.position % CHUNK as u64).map_err(io::Error::other)?;
         let part = *self
             .parts
             .get(idx)
             .ok_or_else(|| io::Error::other("invalid chunk index"))?;
-        self.current
-            .get_or_insert_with(Box::default)
-            .load(&self.file, idx, part)
-    }
-
-    // Do not advance the logical cursor until this part was successfully
-    // decoded and copied. Every failed part leaves its offset retryable.
-    fn read_decoded_part(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let idx = usize::try_from(self.position / CHUNK as u64).map_err(io::Error::other)?;
-        let offset = usize::try_from(self.position % CHUNK as u64).map_err(io::Error::other)?;
-        let chunk = self.chunk(idx)?;
-        let count = buf.len().min(chunk.len().saturating_sub(offset));
+        let cache = self.current.get_or_insert_with(Box::default);
+        let count = buf.len().min(part.widths.plain.saturating_sub(offset));
         if count == 0 {
             return Err(io::Error::other("invalid CAS chunk seek"));
         }
-        buf[..count].copy_from_slice(&chunk[offset..offset + count]);
+        if offset == 0 && count == part.widths.plain {
+            cache.read_full(&self.file, idx, part, &mut buf[..count])?;
+        } else {
+            let chunk = cache.load(&self.file, idx, part)?;
+            buf[..count].copy_from_slice(&chunk[offset..offset + count]);
+        }
         self.position += count as u64;
         Ok(count)
     }
@@ -566,21 +591,26 @@ pub fn encode_as(
     }
 }
 
+fn frame_header(plain: usize, stored: usize, raw: bool) -> Result<[u8; 8]> {
+    ensure!(
+        valid_widths(stored, plain, raw),
+        "invalid encoded CAS frame"
+    );
+    let stored = u32::try_from(stored)? | if raw { RAW_CHUNK } else { 0 };
+    let mut header = [0; 8];
+    header[..4].copy_from_slice(&stored.to_le_bytes());
+    header[4..].copy_from_slice(&u32::try_from(plain)?.to_le_bytes());
+    Ok(header)
+}
+
 fn write_physical_frame(
     file: &mut impl Write,
     plain: usize,
     physical: &[u8],
     raw: bool,
 ) -> Result<()> {
-    ensure!(
-        valid_widths(physical.len(), plain, raw),
-        "invalid encoded CAS frame"
-    );
-    let stored = u32::try_from(physical.len())?;
-    let mut widths = [0; 8];
-    widths[..4].copy_from_slice(&(stored | if raw { RAW_CHUNK } else { 0 }).to_le_bytes());
-    widths[4..].copy_from_slice(&u32::try_from(plain)?.to_le_bytes());
-    file.write_all(&widths).context(BlobDestinationError)?;
+    file.write_all(&frame_header(plain, physical.len(), raw)?)
+        .context(BlobDestinationError)?;
     file.write_all(physical).context(BlobDestinationError)?;
     Ok(())
 }
@@ -594,7 +624,7 @@ struct FrameEncoder {
 }
 
 impl FrameEncoder {
-    fn write(&mut self, file: &mut impl Write, bytes: &[u8]) -> Result<()> {
+    fn compress(&mut self, bytes: &[u8]) -> Result<bool> {
         let context = match &mut self.context {
             Some(context) => context,
             slot @ None => {
@@ -608,8 +638,12 @@ impl FrameEncoder {
         let count = context
             .compress_to_buffer(bytes, &mut self.encoded)
             .context(BlobDestinationError)?;
-        if count < bytes.len() {
-            write_physical_frame(file, bytes.len(), &self.encoded[..count], false)
+        Ok(count < bytes.len())
+    }
+
+    fn write(&mut self, file: &mut impl Write, bytes: &[u8]) -> Result<()> {
+        if self.compress(bytes)? {
+            write_physical_frame(file, bytes.len(), &self.encoded, false)
         } else {
             write_physical_frame(file, bytes.len(), bytes, true)
         }
@@ -631,6 +665,26 @@ fn transport_header(size: u64) -> Result<[u8; 32]> {
     header[24..28].copy_from_slice(&u32::try_from(CHUNK)?.to_le_bytes());
     header[28..].copy_from_slice(&u32::try_from(size.div_ceil(CHUNK as u64))?.to_le_bytes());
     Ok(header)
+}
+
+/// A canonical wire frame owns its payload independently of the small header.
+pub struct WireFrame {
+    header: [u8; 8],
+    payload: bytes::Bytes,
+}
+
+impl WireFrame {
+    fn new(plain: usize, payload: impl Into<bytes::Bytes>, raw: bool) -> Result<Self> {
+        let payload = payload.into();
+        let header = frame_header(plain, payload.len(), raw)?;
+        Ok(Self { header, payload })
+    }
+
+    /// Transfer the header and payload without copying the latter.
+    #[must_use = "the returned chunks contain the encoded frame"]
+    pub fn into_chunks(self) -> [bytes::Bytes; 2] {
+        [bytes::Bytes::copy_from_slice(&self.header), self.payload]
+    }
 }
 
 /// Demand-driven canonical wire compression of an already verified raw file.
@@ -664,19 +718,24 @@ impl BlobWireEncoder {
             .min(CHUNK)
     }
 
-    /// Encode a single independent frame, with no filesystem or network I/O.
+    /// Encode one independent frame, moving the original allocation on raw
+    /// bypass and otherwise leaving it available for the next input read.
     ///
     /// # Errors
     /// Returns an error for a noncanonical input length or codec failure.
-    pub fn frame(&mut self, bytes: &[u8]) -> Result<Vec<u8>> {
+    pub fn frame(&mut self, bytes: &mut Vec<u8>) -> Result<WireFrame> {
+        let width = bytes.len();
         ensure!(
-            !bytes.is_empty() && bytes.len() == self.next_frame_size(),
+            width != 0 && width == self.next_frame_size(),
             "noncanonical CAS frame length"
         );
-        let mut encoded = Vec::with_capacity(bytes.len().saturating_add(8));
-        self.encoder.write(&mut encoded, bytes)?;
-        self.remaining -= u64::try_from(bytes.len())?;
-        Ok(encoded)
+        let frame = if self.encoder.compress(bytes)? {
+            WireFrame::new(width, std::mem::take(&mut self.encoder.encoded), false)?
+        } else {
+            WireFrame::new(width, std::mem::take(bytes), true)?
+        };
+        self.remaining -= u64::try_from(width)?;
+        Ok(frame)
     }
 }
 
@@ -783,12 +842,6 @@ impl FrameDecoder {
             );
             return Ok(data);
         }
-        let context = match &mut self.context {
-            Some(context) => context,
-            slot @ None => {
-                slot.insert(zstd::bulk::Decompressor::new().context(BlobDestinationError)?)
-            }
-        };
         // Reuse initialized space, including after a short final frame.
         // Limiting the slice, not merely the allocation, enforces the
         // advertised plaintext bound on every independent frame.
@@ -796,14 +849,29 @@ impl FrameDecoder {
             self.plaintext.resize(widths.plain, 0);
         }
         let output = &mut self.plaintext[..widths.plain];
+        Self::decompress(&mut self.context, data, output)?;
+        Ok(output)
+    }
+
+    fn decompress(
+        context: &mut Option<zstd::bulk::Decompressor<'static>>,
+        data: &[u8],
+        output: &mut [u8],
+    ) -> Result<()> {
+        let context = match context {
+            Some(context) => context,
+            slot @ None => {
+                slot.insert(zstd::bulk::Decompressor::new().context(BlobDestinationError)?)
+            }
+        };
         let count = context
             .decompress_to_buffer(data, output)
             .map_err(classify_frame_error)?;
         ensure!(
-            count == widths.plain,
+            count == output.len(),
             invalid_blob_data("invalid native decoded chunk")
         );
-        Ok(output)
+        Ok(())
     }
 }
 
@@ -1404,6 +1472,31 @@ mod tests {
             reference,
             BlobEncoding::ZstdChunks,
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn aligned_and_partial_reads_cross_raw_and_compressed_frames() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("mixed");
+        let mut bytes = vec![0x31; 2 * CHUNK + 97];
+        blake3::Hasher::new()
+            .finalize_xof()
+            .fill(&mut bytes[CHUNK..2 * CHUNK]);
+        encode(bytes.as_slice(), &mut File::create(&path)?, None)?;
+        let mut reader = BlobReader::open(File::open(&path)?, BlobEncoding::ZstdChunks)?;
+        let mut output = vec![0; bytes.len()];
+        reader.read_exact(&mut output)?;
+        assert_eq!(output, bytes);
+        reader.seek(SeekFrom::Start(CHUNK as u64 - 17))?;
+        let mut crossing = [0; 40];
+        reader.read_exact(&mut crossing)?;
+        assert_eq!(crossing, bytes[CHUNK - 17..CHUNK + 23]);
+        reader.seek(SeekFrom::Start(CHUNK as u64))?;
+        reader.read_exact(&mut output[..CHUNK])?;
+        assert_eq!(output[..CHUNK], bytes[CHUNK..2 * CHUNK]);
+        reader.read_exact(&mut output[..97])?;
+        assert_eq!(output[..97], bytes[2 * CHUNK..]);
         Ok(())
     }
 

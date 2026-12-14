@@ -180,6 +180,18 @@ struct FilenameSignature {
     crate_types: Vec<String>,
 }
 
+/// A runnable publication and its exact native runtime search paths.
+#[derive(Debug)]
+pub struct RetainedExecutable {
+    pub package: String,
+    pub name: String,
+    pub kind: Vec<String>,
+    pub test: bool,
+    pub path: PathBuf,
+    pub cwd: PathBuf,
+    pub library_dirs: Vec<PathBuf>,
+}
+
 pub struct Planner<'a> {
     graph: &'a Graph,
     workspace: &'a Workspace,
@@ -972,9 +984,8 @@ impl<'a> Planner<'a> {
         self.publication_destination(compiler, 0)
     }
 
-    /// The caller output directory is locked through test execution. Keep
-    /// runtime scratch at a stable caller-owned coordinate rather than
-    /// embedding a new private compiler lease in every integration test.
+    /// A test's scratch and `CARGO_BIN_EXE` paths use the same publication
+    /// root: invocation-owned for execution, durable for compile-only exports.
     fn test_directory(&self) -> PathBuf {
         self.final_root.join("test-tmp")
     }
@@ -1971,13 +1982,12 @@ impl<'a> Planner<'a> {
         })
     }
 
-    fn runtime_libraries(
+    fn runtime_library_dirs(
         &self,
         unit: usize,
         host: bool,
         dependencies: DependencySet,
-        env: &mut BTreeMap<OsString, OsString>,
-    ) -> Result<()> {
+    ) -> Result<Vec<PathBuf>> {
         let mut directories = vec![self.output_dir(host)];
         let mut add_search = |search: &str| {
             let path = PathBuf::from(search.split_once('=').map_or(search, |(_, p)| p));
@@ -2003,6 +2013,17 @@ impl<'a> Planner<'a> {
                     .join("lib"),
             );
         }
+        Ok(directories)
+    }
+
+    fn runtime_libraries(
+        &self,
+        unit: usize,
+        host: bool,
+        dependencies: DependencySet,
+        env: &mut BTreeMap<OsString, OsString>,
+    ) -> Result<()> {
+        let mut directories = self.runtime_library_dirs(unit, host, dependencies)?;
         let variable = if cfg!(target_os = "macos") {
             "DYLD_FALLBACK_LIBRARY_PATH"
         } else if cfg!(windows) {
@@ -2182,6 +2203,65 @@ impl<'a> Planner<'a> {
             command: self.command(&executable, cwd, arguments, env)?,
             inherit_stdin: self.options.mode == Mode::Run,
         })
+    }
+
+    /// Enumerate runnable final publications after execution, using the
+    /// resolved target identities rather than scanning filenames or logs.
+    ///
+    /// # Errors
+    /// Missing publication, package identity, or build-script output.
+    pub fn retained_executables(&self) -> Result<Vec<RetainedExecutable>> {
+        let mut artifacts = Vec::new();
+        for node in &self.nodes {
+            let Action::Publish { compiler } = node.action else {
+                continue;
+            };
+            let Some(path) = node.outputs.first() else {
+                continue;
+            };
+            let Action::Compile {
+                unit, target, test, ..
+            } = self.nodes[compiler].action
+            else {
+                bail!("publication must have a compiler action");
+            };
+            let target = self.target(unit, target);
+            if !test && !target.crate_types.iter().any(|kind| kind == "bin") {
+                continue;
+            }
+            let manifest = self.unit_manifest(unit);
+            let package = crate::metadata::package_id(
+                &manifest.package.name,
+                &manifest.package.version,
+                self.graph.sources[self.graph.units[unit].package].as_deref(),
+                &manifest.root,
+            )?;
+            let kind = crate::metadata::target_kind(target);
+            let library_dirs = self.runtime_library_dirs(
+                unit,
+                self.host(unit, false),
+                dependency_set(target, false, test),
+            )?;
+            artifacts.push(RetainedExecutable {
+                package,
+                name: target.name.clone(),
+                kind,
+                test,
+                path: path.clone(),
+                cwd: manifest.root.clone(),
+                library_dirs,
+            });
+        }
+        Ok(artifacts)
+    }
+
+    /// The completed plan owns the generated runtime data directories.
+    #[must_use = "use the generated runtime data directories"]
+    pub fn retained_generated_directories(&self) -> BTreeSet<PathBuf> {
+        self.script_states
+            .values()
+            .map(|state| state.out.clone())
+            .collect()
     }
 
     /// Materialize a ready action using its completed prerequisite outputs.
@@ -2606,6 +2686,32 @@ crate-type = ["rlib", "staticlib"]
         Ok(())
     }
 
+    fn assert_retained_shared(planner: &Planner<'_>, final_root: &Path) -> Result<()> {
+        let inventory = planner.retained_executables()?;
+        let shared = inventory
+            .iter()
+            .filter(|artifact| artifact.name == "shared" && !artifact.test);
+        let published: BTreeSet<_> = shared
+            .map(|artifact| (artifact.kind.clone(), artifact.path.clone()))
+            .collect();
+        assert_eq!(
+            published,
+            BTreeSet::from([
+                (
+                    vec!["bin".to_owned()],
+                    final_root.join(format!("shared{}", std::env::consts::EXE_SUFFIX))
+                ),
+                (
+                    vec!["example".to_owned()],
+                    final_root
+                        .join("examples")
+                        .join(format!("shared{}", std::env::consts::EXE_SUFFIX))
+                ),
+            ])
+        );
+        Ok(())
+    }
+
     #[test]
     fn same_named_binary_and_example_have_distinct_actions_and_default_run() -> Result<()> {
         let temp = tempfile::tempdir()?;
@@ -2683,6 +2789,7 @@ default-run = "shared"
             })
             .collect::<BTreeSet<_>>();
         assert_eq!(outputs.len(), 2);
+        assert_retained_shared(&planner, &final_root)?;
         let run = PlanOptions {
             mode: Mode::Run,
             ..PlanOptions::default()

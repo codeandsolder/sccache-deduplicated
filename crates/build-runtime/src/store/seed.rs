@@ -12,7 +12,7 @@ use super::{
     ACCOUNTING, BLOB_LAYOUTS, BLOBS, BlobLayout, Inner, LIVE_BYTES, NativeStore, Publication,
     StagedBlob, allocation,
 };
-use crate::{BlobEncoding, BlobRef, ContentId, TreeId};
+use crate::{BlobRef, ContentId, TreeId};
 
 struct SeedLink {
     size: u64,

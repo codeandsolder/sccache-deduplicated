@@ -388,12 +388,12 @@ impl Cache {
     fn fetch_file(
         &self,
         blob: BlobRef,
-        fill: impl FnOnce(&mut File) -> Result<()>,
+        populate: impl FnOnce(&mut File) -> Result<()>,
     ) -> Result<Arc<Spool>> {
         let slot = self.reserve(blob)?;
         let result = (|| {
             let mut file = tempfile::tempfile_in(&self.scratch)?;
-            fill(&mut file)?;
+            populate(&mut file)?;
             // Keep only a read-only descriptor, including for kernel FUSE
             // passthrough. No writable handle survives publication.
             file.set_permissions(std::fs::Permissions::from_mode(0o400))?;
