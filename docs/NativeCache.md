@@ -782,6 +782,14 @@ transfer access validate the fixed header and inode attestation without
 building a frame index; logical decode or new verification loads the
 layout when needed.
 
+Unknown-length staging grows its reservation in bounded batches (128 KiB to
+4 MiB of optional headroom), capped by the current unclaimed space above the
+target watermark. Each growth obtains both capacity and free space from one
+filesystem observation; fixed-length reservations stay exact. Decoded scratch
+eviction selects oldest idle victims in one ordered pass, checks the real
+filesystem after a batch, and never evicts pinned readers. Retrieval-flight
+registry cleanup is amortized across new keys. Existing open FUSE backing descriptors and completed decoded spools are reused before opening the durable CAS pathname.
+
 The application currently bounds sessions, transfer sizes and concurrent
 uploads. Store admission uses allocatable filesystem bytes (statvfs), not
 logical blob lengths, so compressed and block-cloned ZFS content is not
