@@ -388,15 +388,13 @@ impl ExecutionSpec {
         };
         let disambiguator = ContentId(typed_digest(
             if self.runtime_dependencies == crate::wire::RuntimeDependencies::Static {
-                b"sccache-rust-incremental-disambiguator-v4\0"
+                b"sccache-rust-incremental-disambiguator-v6\0"
             } else {
-                b"sccache-rust-incremental-disambiguator-v5\0"
+                b"sccache-rust-incremental-disambiguator-v7\0"
             },
             &(
                 toolchain.tree,
                 stable.metadata,
-                // Preserve existing stock Rust/Clippy incremental identities.
-                Option::<Vec<u8>>::None,
                 self.runtime_dependencies != crate::wire::RuntimeDependencies::Static,
             ),
         )?);

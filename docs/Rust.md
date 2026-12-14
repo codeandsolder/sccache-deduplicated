@@ -104,17 +104,13 @@ and path-sensitive coverage retain their execution layout.
   observes dynamic loader inputs; their contents and paths remain inputs
   without forcing an unrelated Cargo intermediate lease into the result
   identity. Unmapped Unix inputs retain their symlink topology.
-- Managed Clippy consumes the native planner's explicit, location-independent
-  lint facts. Workspace publication metadata, feature names, wildcard
-  dependencies and duplicate versions are projected from the selected graph;
-  the worker does not need workspace source trees for metadata linting.
-  The native companion consumes the input directly. Raw stock Clippy remains
-  an independent compiler for non-workspace linting; it cannot resolve Cargo
-  metadata in the managed compiler namespace. Use the native Rust frontend
-  for workspace lints. Compiler packaging does not include Cargo, even for
-  opaque procedural-macro actions. Explicit Rust source observations of
-  `CARGO` remain literal environment data, not a request to ship or execute
-  a build orchestrator.
+- Managed Clippy uses the stock driver and Cargo from the selected Rust
+  distribution. The frontend prepares the workspace-level Cargo metadata
+  inputs before dispatching lint actions. Only these actions receive Cargo,
+  the necessary workspace/cache inputs, and a private writable Cargo home.
+  Cargo resolves metadata offline on the worker; the native planner still
+  schedules compiler actions. Ordinary Rust compilation does not depend on
+  Cargo, including opaque procedural-macro actions.
 - Dep-info and artifact notifications are delivery metadata constructed at
   the caller for normalized Cargo invocations. A link-aware dependency query
   also supplies the compiler-selected linked output basenames, avoiding a

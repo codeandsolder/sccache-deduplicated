@@ -359,7 +359,6 @@ fn parse_compilers(bytes: &[u8]) -> Result<CompilerDescriptors> {
             "ptxas" => CompilerDriver::CudaAssembler { version },
             "rust" => CompilerDriver::Rust {
                 verbose_version: version,
-                clippy_metadata: None,
             },
             _ => anyhow::bail!("unknown runtime compiler role"),
         };

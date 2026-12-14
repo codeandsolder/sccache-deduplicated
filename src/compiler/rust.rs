@@ -6143,14 +6143,24 @@ impl Compilation for RustCompilation {
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_scratch_directories(&self) -> Vec<PathBuf> {
-        if !self.exact_outputs {
-            return Vec::new();
+        let mut directories = if self.exact_outputs {
+            exact_rust_scratch_directories(
+                &self.arguments,
+                &self.cwd,
+                self.outputs.values().map(|output| output.path.as_path()),
+            )
+        } else {
+            Vec::new()
+        };
+        if self.planned
+            && is_clippy_driver(&self.executable)
+            && let Some((_, home)) = self.env_vars.iter().find(|(name, _)| name == "CARGO_HOME")
+        {
+            directories.push(PathBuf::from(home));
         }
-        exact_rust_scratch_directories(
-            &self.arguments,
-            &self.cwd,
-            self.outputs.values().map(|output| output.path.as_path()),
-        )
+        directories.sort();
+        directories.dedup();
+        directories
     }
 
     fn generate_native_command(
@@ -6282,6 +6292,14 @@ impl Compilation for RustCompilation {
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         let runtime = RustRuntimeSearch {
+            cargo: if planned && is_clippy_driver(&executable) {
+                env_vars
+                    .iter()
+                    .find(|(name, _)| name == "CARGO")
+                    .map(|(_, path)| PathBuf::from(path))
+            } else {
+                None
+            },
             executable,
             cwd,
             environment: env_vars,
@@ -7098,6 +7116,7 @@ pub(super) struct RustToolchainPackager {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 struct RustRuntimeSearch {
+    cargo: Option<PathBuf>,
     executable: PathBuf,
     cwd: PathBuf,
     environment: Vec<(OsString, OsString)>,
@@ -7120,9 +7139,14 @@ impl RustRuntimeSearch {
         use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
         let rustc = sysroot.join(BINS_DIR).join("rustc");
-        let executables = std::iter::once(rustc)
-            .chain(std::iter::once(self.executable.clone()))
-            .collect::<Vec<_>>();
+        let mut executables = vec![rustc, self.executable.clone()];
+        if let Some(cargo) = &self.cargo {
+            anyhow::ensure!(
+                cargo == &sysroot.join(BINS_DIR).join("cargo"),
+                "Clippy Cargo must belong to the selected Rust release"
+            );
+            executables.push(cargo.clone());
+        }
         if opaque || self.preserve_libraries {
             for executable in executables {
                 builder.add_executable_and_deps(executable, &self.environment, &self.cwd)?;
@@ -7310,6 +7334,7 @@ fn fixture_rust_toolchain(
 ) -> RustToolchainPackager {
     RustToolchainPackager {
         runtime: RustRuntimeSearch {
+            cargo: None,
             executable,
             cwd: sysroot.to_owned(),
             environment: Vec::new(),
@@ -7356,8 +7381,11 @@ fn test_native_toolchain_contains_only_required_installed_targets() -> Result<()
     fs::write(lib.join("other_runtime"), b"needed")?;
     fs::copy("/bin/true", bin.join("rustc"))?;
     fs::copy("/bin/true", bin.join("clippy-driver"))?;
+    fs::copy("/bin/true", bin.join("cargo"))?;
     fs::copy("/bin/true", bin.join("unrelated-tool"))?;
-    let tree = fixture_rust_toolchain(&sysroot, host, target, bin.join("clippy-driver"))
+    let mut packager = fixture_rust_toolchain(&sysroot, host, target, bin.join("clippy-driver"));
+    packager.runtime.cargo = Some(bin.join("cargo"));
+    let tree = packager
         .package_builder(RustToolchainScope::Compiler)?
         .into_native_toolchain()?
         .mapping
@@ -7374,6 +7402,7 @@ fn test_native_toolchain_contains_only_required_installed_targets() -> Result<()
             .any(|path| path.to_string_lossy().ends_with(fragment))
     };
     assert!(includes("rust/bin/clippy-driver"));
+    assert!(includes("rust/bin/cargo"));
     assert!(!includes("rust/bin/unrelated-tool"));
     assert!(includes("rust/lib/other_runtime"));
     assert!(includes(&format!(
@@ -7404,7 +7433,12 @@ impl RustToolchainPackager {
     ) -> Result<bool> {
         use std::os::unix::ffi::OsStrExt;
         let layout = environment.layout()?;
-        for dependency in self.dlltool_files.iter().chain(&self.declared_inputs) {
+        for dependency in self
+            .dlltool_files
+            .iter()
+            .chain(&self.declared_inputs)
+            .chain(self.runtime.cargo.iter())
+        {
             let Ok(path) = dependency.strip_prefix("/") else {
                 return Ok(false);
             };

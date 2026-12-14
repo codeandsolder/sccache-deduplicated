@@ -1873,9 +1873,9 @@ fn compiler_from_installation<T: CommandCreatorSync>(
         };
     }
     let compiler: Box<dyn Compiler<T>> = match driver {
-        D::Rust {
-            verbose_version, ..
-        } => Box::new(Rust::from_installation(executable, root, verbose_version)?),
+        D::Rust { verbose_version } => {
+            Box::new(Rust::from_installation(executable, root, verbose_version)?)
+        }
         D::Gcc { version, cxx } => c!(Gcc {
             gplusplus: cxx,
             version: Some(version),
@@ -2952,7 +2952,6 @@ LLVM version: 6.0",
                 "rustc",
                 D::Rust {
                     verbose_version: rust_version.into(),
-                    clippy_metadata: None,
                 },
                 CompilerKind::Rust,
             ),

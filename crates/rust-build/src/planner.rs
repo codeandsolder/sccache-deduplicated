@@ -217,6 +217,7 @@ pub struct Planner<'a> {
     binary_publications: Vec<Vec<usize>>,
     file_names: BTreeMap<FilenameSignature, Vec<FilenamePattern>>,
     clippy: Option<(PathBuf, PathBuf)>,
+    cargo_metadata: Option<sccache_build::CargoMetadataInputs>,
     rustdoc: Option<PathBuf>,
 }
 
@@ -230,6 +231,11 @@ impl<'a> SelectedPlan<'a> {
     /// Units selected by the actual dependency closure, without compiler output probes.
     pub fn active_units(&self) -> impl Iterator<Item = usize> + '_ {
         self.planner.active_units.iter().copied()
+    }
+
+    /// Supply the workspace-level Cargo metadata inputs for all Clippy actions.
+    pub fn set_cargo_metadata(&mut self, metadata: sccache_build::CargoMetadataInputs) {
+        self.planner.cargo_metadata = Some(metadata);
     }
 
     /// Lower selected actions to concrete compiler and publication outputs.
@@ -352,6 +358,7 @@ impl<'a> Planner<'a> {
             binary_publications: vec![Vec::new(); graph.units.len()],
             file_names: BTreeMap::new(),
             clippy: None,
+            cargo_metadata: None,
             rustdoc: None,
         };
         planner.allocate()?;
@@ -1640,6 +1647,11 @@ impl<'a> Planner<'a> {
             artifact_directories.insert(path(&self.output_dir(true))?);
         }
         Ok(CompilerInputs {
+            cargo_metadata: if self.uses_clippy(unit, script) {
+                self.cargo_metadata.clone()
+            } else {
+                None
+            },
             artifact_directories,
             source: self.graph.source_roots[self.graph.units[unit].package].clone(),
             artifacts,
@@ -1733,6 +1745,17 @@ impl<'a> Planner<'a> {
             let (driver, cargo) = self.clippy.as_ref().context("Clippy tools unavailable")?;
             // Stock Clippy owns the metadata query and lint semantics.
             env.insert("CARGO".into(), cargo.as_os_str().to_owned());
+            let metadata = self
+                .cargo_metadata
+                .as_ref()
+                .context("missing Cargo metadata inputs for Clippy")?;
+            env.insert(
+                "CARGO_HOME".into(),
+                metadata.cargo_home.as_path().as_os_str().to_owned(),
+            );
+            // Metadata resolution already happened on the caller. The worker
+            // only consumes the admitted cache files; it must not fetch again.
+            env.insert("CARGO_NET_OFFLINE".into(), "true".into());
             driver
         } else {
             &self.toolchain.rustc
@@ -2437,7 +2460,6 @@ mod tests {
                     verbose_version:
                         "rustc fixture\nhost: x86_64-unknown-linux-gnu\nrelease: 1.100.0-nightly\n"
                             .into(),
-                    clippy_metadata: None,
                 },
             )]),
         )?;

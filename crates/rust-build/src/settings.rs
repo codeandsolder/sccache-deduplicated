@@ -128,9 +128,8 @@ fn clippy_tools(root: &Path, version: &str) -> Result<(PathBuf, PathBuf)> {
     let cargo = installation_tool(root, "cargo")?;
     if let Some(compilers) = installation_compilers(root)? {
         let key = format!("bin/clippy-driver{}", std::env::consts::EXE_SUFFIX);
-        let Some(sccache_build::CompilerDriver::Rust {
-            verbose_version, ..
-        }) = compilers.get(key.as_bytes())
+        let Some(sccache_build::CompilerDriver::Rust { verbose_version }) =
+            compilers.get(key.as_bytes())
         else {
             bail!("Clippy not declared in installation metadata");
         };
@@ -182,9 +181,8 @@ impl CompilerIdentity {
         let compilers =
             installation_compilers(&root)?.context("missing managed compiler descriptors")?;
         let key = format!("bin/rustc{}", std::env::consts::EXE_SUFFIX);
-        let Some(sccache_build::CompilerDriver::Rust {
-            verbose_version, ..
-        }) = compilers.get(key.as_bytes())
+        let Some(sccache_build::CompilerDriver::Rust { verbose_version }) =
+            compilers.get(key.as_bytes())
         else {
             bail!("rustc not declared in installation metadata");
         };
@@ -198,9 +196,8 @@ impl CompilerIdentity {
             && let Some(compilers) = installation_compilers(root)?
         {
             let key = format!("bin/rustc{}", std::env::consts::EXE_SUFFIX);
-            let Some(sccache_build::CompilerDriver::Rust {
-                verbose_version, ..
-            }) = compilers.get(key.as_bytes())
+            let Some(sccache_build::CompilerDriver::Rust { verbose_version }) =
+                compilers.get(key.as_bytes())
             else {
                 bail!("rustc not declared in installation metadata");
             };
@@ -311,7 +308,11 @@ impl Toolchain {
         )
     }
 
-    pub(crate) fn clippy(&self) -> Result<(PathBuf, PathBuf)> {
+    /// Official driver and Cargo from the selected Rust release.
+    ///
+    /// # Errors
+    /// Missing tools or inconsistent installation descriptors.
+    pub fn clippy(&self) -> Result<(PathBuf, PathBuf)> {
         clippy_tools(&self.companion_root()?, &self.version)
     }
 
@@ -1006,7 +1007,6 @@ mod installation_tests {
                 sccache_build::CompilerDriver::Rust {
                     verbose_version:
                         "rustc 1.99.0\nrelease: 1.99.0\nhost: x86_64-unknown-linux-gnu\n".into(),
-                    clippy_metadata: None,
                 },
             )]),
         )?;
@@ -1091,7 +1091,6 @@ esac
                 sccache_build::CompilerDriver::Rust {
                     verbose_version:
                         "rustc 1.99.0\nrelease: 1.99.0\nhost: x86_64-unknown-linux-gnu\n".into(),
-                    clippy_metadata: None,
                 },
             )]),
         )?;
@@ -1117,14 +1116,12 @@ esac
                 TreePath::new(b"bin/rustc".to_vec())?,
                 CompilerDriver::Rust {
                     verbose_version: version.into(),
-                    clippy_metadata: None,
                 },
             ),
             (
                 TreePath::new(b"bin/clippy-driver".to_vec())?,
                 CompilerDriver::Rust {
                     verbose_version: version.into(),
-                    clippy_metadata: None,
                 },
             ),
         ]);
