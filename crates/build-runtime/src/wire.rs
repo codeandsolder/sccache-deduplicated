@@ -480,7 +480,10 @@ impl ActionRequest {
                     .components
                     .insert(
                         "native/link-discovery".into(),
-                        ContentId(typed_digest(b"native-link-discovery-v4\0", continuation)?),
+                        ContentId(typed_digest(
+                            b"native-link-discovery-v5\0",
+                            &(&continuation.control, &continuation.relay_arguments),
+                        )?),
                     )
                     .is_none(),
                 "reserved linker discovery component"
@@ -545,20 +548,11 @@ impl ActionRequest {
                 ContentId(typed_digest(b"native-working-producer-v1\0", producer)?),
             );
             if self.discovers_dependencies() {
-                // A discovery hit revalidates the original coherent producer
-                // tree; a worker reservation still carries the exact declaration.
+                // The coherent producer and its working roots identify the
+                // lookup group. Replay validates the current external inputs;
+                // neither their speculative recipe nor historical working
+                // bytes belong in discovery identity.
                 fingerprint.components.remove("output/working-inputs");
-                let mut base = self.root.recipe.clone();
-                base.layers.retain(|layer| {
-                    !layer
-                        .destination
-                        .as_ref()
-                        .is_some_and(|path| producer.roots.contains(path))
-                });
-                fingerprint.components.insert(
-                    "root/working-base".into(),
-                    ContentId(typed_digest(b"native-working-base-v1\0", &base)?),
-                );
                 true
             } else {
                 false
@@ -593,14 +587,14 @@ impl ActionRequest {
                     .components
                     .insert(
                         "native/runtime-dependencies".into(),
-                        ContentId(typed_digest(
-                            if self.runtime_dependencies.observes() {
-                                b"native-runtime-discovery-v3\0"
-                            } else {
-                                b"native-runtime-dependencies-v2\0"
-                            },
-                            &self.runtime_dependencies
-                        )?)
+                        if self.runtime_dependencies.observes() {
+                            ContentId::of(b"native-runtime-discovery-v4")
+                        } else {
+                            ContentId(typed_digest(
+                                b"native-runtime-dependencies-v2\0",
+                                &self.runtime_dependencies,
+                            )?)
+                        }
                     )
                     .is_none(),
                 "reserved runtime dependency component"

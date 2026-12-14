@@ -970,6 +970,51 @@ mod tests {
     }
 
     #[test]
+    fn discovery_budget_does_not_change_reusable_identity() -> Result<()> {
+        let mut initial = spec()?;
+        let control = BuildPath::new(b"/relay".to_vec())?;
+        initial.scratch.insert(control.clone());
+        initial.late_link = Some(crate::wire::LinkContinuation {
+            control,
+            relay_arguments: vec![b"relay".to_vec()],
+            max_requests: 4,
+        });
+        initial.runtime_dependencies =
+            crate::wire::RuntimeDependencies::Observe { max_attempts: 4 };
+        let original = initial.action_request()?;
+        let mut limited = initial.clone();
+        limited.runtime_dependencies =
+            crate::wire::RuntimeDependencies::Observe { max_attempts: 1 };
+        limited
+            .late_link
+            .as_mut()
+            .context("missing relay")?
+            .max_requests = 1;
+        let limited_request = limited.action_request()?;
+        assert_eq!(
+            original.action_fingerprint()?,
+            limited_request.action_fingerprint()?
+        );
+        assert_ne!(
+            original.declaration_digest()?,
+            limited_request.declaration_digest()?
+        );
+        assert_eq!(limited.dependency_limits()?.runtime_attempts, 1);
+        assert_eq!(limited.dependency_limits()?.links_per_attempt, 1);
+        limited
+            .late_link
+            .as_mut()
+            .context("missing relay")?
+            .relay_arguments
+            .push(b"changed".to_vec());
+        assert_ne!(
+            original.action_fingerprint()?,
+            limited.action_request()?.action_fingerprint()?
+        );
+        Ok(())
+    }
+
+    #[test]
     fn live_link_output_contract_matches_exact_worker_action() -> Result<()> {
         let mut initial = spec()?;
         let control = BuildPath::new(b"/relay".to_vec())?;
@@ -1043,7 +1088,12 @@ mod tests {
         assert_ne!(key(&a)?, key(&changed)?);
         changed = b.clone();
         changed.root.recipe.layers[0].tree = TreeId([6; 32]);
-        assert_ne!(key(&a)?, key(&changed)?);
+        changed.root.id = TreeId([7; 32]);
+        assert_eq!(key(&a)?, key(&changed)?);
+        assert_ne!(
+            request_a.declaration_digest()?,
+            changed.action_request()?.declaration_digest()?
+        );
         changed = b.clone();
         changed
             .command

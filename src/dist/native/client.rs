@@ -1075,7 +1075,6 @@ impl NativeCacheClient {
         use crate::build_runtime::wire::{
             DependencyDecision, DependencyDemand, DependencyDiscovery,
         };
-        let limits = spec.dependency_limits()?;
         let blob = DependencyDiscovery::reference(manifest)?;
         ensure!(
             blob.size <= self.metadata_limit,
@@ -1103,7 +1102,11 @@ impl NativeCacheClient {
         file.rewind()?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
-        let discovery = DependencyDiscovery::decode(&bytes, limits)?;
+        let discovery = DependencyDiscovery::decode(
+            &bytes,
+            spec.runtime_dependencies,
+            spec.late_link.is_some(),
+        )?;
         drop(delivery);
         match discovery {
             discovery @ (DependencyDiscovery::Runtime(_)
