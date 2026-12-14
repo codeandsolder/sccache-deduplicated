@@ -505,7 +505,7 @@ impl NativeSessions {
         &self,
         ticket: Ticket,
         publisher: Publisher,
-        manifest: ResultManifest,
+        manifest: &ResultManifest,
     ) -> Result<()> {
         ensure!(
             matches!(publisher, Publisher::Worker { .. }),
@@ -520,7 +520,7 @@ impl NativeSessions {
             .context("missing continuation state")?;
         if let Some(previous) = &link.discovery {
             ensure!(
-                DependencyDiscovery::manifest_bytes(previous)? == manifest,
+                &DependencyDiscovery::manifest_bytes(previous)? == manifest,
                 "discovery declaration changed"
             );
             return Ok(());
@@ -547,7 +547,7 @@ impl NativeSessions {
         );
         let bytes = link.discovery(&action.request, &action.inputs)?.encode()?;
         ensure!(
-            DependencyDiscovery::manifest_bytes(&bytes)? == manifest,
+            &DependencyDiscovery::manifest_bytes(&bytes)? == manifest,
             "discovery differs from observed dependency requests"
         );
         ensure!(

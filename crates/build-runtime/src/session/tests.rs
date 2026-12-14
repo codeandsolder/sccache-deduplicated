@@ -7346,7 +7346,7 @@ fn runtime_refinement_releases_removed_tree_authority() -> Result<()> {
     assert!(
         matches!(&replay.receipt.observations[0], RuntimeObservation::Executed { path, .. } if path.as_bytes() == b"/attempt-2")
     );
-    service.dependency_begin(ticket, worker, discovery.manifest()?)?;
+    service.dependency_begin(ticket, worker, &discovery.manifest()?)?;
     drop(service);
     Ok(())
 }
@@ -7948,12 +7948,8 @@ fn dependency_publication(observed: bool, add_tree: bool) -> Result<()> {
         Ok(&extension)
     })?;
     let discovery_receipt = discovery.manifest()?;
-    assert!(
-        service
-            .dependency_begin(ticket, worker, output.clone())
-            .is_err()
-    );
-    service.dependency_begin(ticket, worker, discovery_receipt.clone())?;
+    assert!(service.dependency_begin(ticket, worker, &output).is_err());
+    service.dependency_begin(ticket, worker, &discovery_receipt)?;
     let mut resolved = initial.clone();
     resolved.replace_link_outputs(&BTreeMap::new(), &link_outputs)?;
     let mut resolved = resolved.resolved_dependencies(evidence)?;
