@@ -17,7 +17,7 @@ mod elf;
 pub(super) mod relocation;
 
 use crate::{
-    build_runtime::{MappedTree, PreparedTree, SourceDigestCache},
+    build_runtime::MappedTree,
     compiler::rust_target::LinkTargetSpec,
     dist::{PathTransformer, pkg},
 };
@@ -369,21 +369,11 @@ pub(super) struct DirectDriverPlan {
     pub tools: pkg::NativeToolchain,
     pub inputs: MappedTree,
     pub outputs: auxiliary::AuxiliaryOutputs,
-    pub linker_companions: auxiliary::AuxiliaryOutputs,
     pub links: bool,
     pub relative_root: Option<PathBuf>,
     pub independent_output_arguments: Option<Vec<OsString>>,
     projected_arguments: Option<Vec<OsString>>,
     pub environment: BTreeMap<OsString, OsString>,
-}
-
-pub(super) struct CapturedInputs {
-    executable: crate::build_runtime::BuildPath,
-    pub environment: BTreeMap<OsString, OsString>,
-    pub trees: Vec<PreparedTree>,
-    pub outputs: auxiliary::AuxiliaryOutputs,
-    pub linker_companions: auxiliary::AuxiliaryOutputs,
-    pub coordinates: crate::dist::PathLayout,
 }
 
 // Selected once from the invocation's actual Rust target specification.
@@ -393,39 +383,6 @@ struct RustLinkTarget {
     flavor: String,
     native: bool,
     arch: Option<String>,
-}
-
-impl CapturedInputs {
-    pub(super) fn live_command(
-        &self,
-        capture: &super::link_capture::CapturedInvocation,
-        original: &crate::build_runtime::CommandSpec,
-    ) -> Result<crate::build_runtime::CommandSpec> {
-        use std::os::unix::ffi::OsStrExt;
-        Ok(crate::build_runtime::CommandSpec {
-            address_space: crate::build_runtime::AddressSpaceLayout::Inherited,
-            argv0: None,
-            executable: self.executable.clone(),
-            arguments: capture
-                .arguments
-                .iter()
-                .map(|arg| arg.as_os_str().as_bytes().to_vec())
-                .collect(),
-            cwd: crate::build_runtime::BuildPath::new(capture.cwd.as_os_str().as_bytes().to_vec())?,
-            environment: self
-                .environment
-                .iter()
-                .map(|(key, value)| {
-                    (
-                        key.as_os_str().as_bytes().to_vec(),
-                        value.as_os_str().as_bytes().to_vec(),
-                    )
-                })
-                .collect(),
-            stdin: None,
-            umask: original.umask,
-        })
-    }
 }
 
 pub(super) struct LinkInputs {
@@ -945,49 +902,6 @@ impl LinkInputs {
             .as_dist_abs(&resolved)
             .context("resolved linker has no native mapping")?;
         Ok(Some(OsString::from(logical)))
-    }
-
-    pub(super) fn prepare_captured(
-        &self,
-        capture: &super::link_capture::CapturedInvocation,
-        generated_paths: &BTreeSet<PathBuf>,
-        cache: &SourceDigestCache,
-        native: Option<&super::NativePreparation>,
-    ) -> Result<CapturedInputs> {
-        let driver = driver::DriverPlan::discover(self, capture, generated_paths)?;
-        let executable = crate::build_runtime::BuildPath::new(
-            self.transformer
-                .logical_absolute_path(&driver.executable)
-                .context("resolved linker executable has no logical path")?
-                .into_bytes(),
-        )?;
-        let DirectDriverPlan {
-            tools,
-            inputs,
-            outputs,
-            linker_companions,
-            environment,
-            ..
-        } = self.prepare_mappings(driver, capture, generated_paths, true, (native, false))?;
-        let inputs = if let Some(native) = native {
-            native.prepare_mapping(inputs)?
-        } else {
-            inputs.prepare()?
-        };
-        let coordinates = tools.coordinates;
-        let tools = if let Some(native) = native {
-            native.prepare_toolchain_mapping(tools.mapping)?
-        } else {
-            tools.mapping.prepare_with_cache(cache, None)?
-        };
-        Ok(CapturedInputs {
-            executable,
-            environment,
-            trees: vec![tools, inputs],
-            outputs,
-            linker_companions,
-            coordinates,
-        })
     }
 
     pub(super) fn prepare_direct(
@@ -1817,7 +1731,6 @@ impl LinkInputs {
             normalized,
             (retained_environment.as_deref(), projected_root.as_deref()),
         )?;
-        let linker_companions = linker_companion_outputs(&closure);
         let (inputs, projected_arguments) =
             finish_driver_mapping(inputs, compound, &mut relative_root, &mut environment)?;
         Ok(DirectDriverPlan {
@@ -1829,23 +1742,12 @@ impl LinkInputs {
                 closure.outputs,
                 driver.compilation.outputs,
             ),
-            linker_companions,
             links: driver.links,
             independent_output_arguments: relative_root.as_ref().and(independent_output_arguments),
             relative_root,
             environment,
         })
     }
-}
-
-fn linker_companion_outputs(closure: &closure::LinkClosure) -> auxiliary::AuxiliaryOutputs {
-    let mut linker_companions = auxiliary::AuxiliaryOutputs::default();
-    for (path, presence) in &closure.outputs {
-        if closure.primary_output.as_ref() != Some(path) {
-            linker_companions.file(path.clone(), presence.required());
-        }
-    }
-    linker_companions
 }
 
 fn observe_compound_source(

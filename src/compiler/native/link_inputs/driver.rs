@@ -1435,6 +1435,7 @@ impl DriverPlan {
         self.search.coff && self.plugin_loader == PluginLoader::Ignored
     }
 
+    #[cfg(test)]
     pub(super) fn discover(
         input: &LinkInputs,
         capture: &CapturedInvocation,

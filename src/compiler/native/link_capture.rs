@@ -18,8 +18,6 @@ use crate::build_runtime::{
     wire::{LinkProbe, LinkProbeKind, LinkProbeOutcome},
 };
 
-use super::CompilerPlan;
-
 #[derive(Clone)]
 pub(super) struct CapturedInvocation {
     pub arguments: Vec<OsString>,
@@ -50,36 +48,6 @@ pub(super) struct LinkProbeScope {
 }
 
 impl LinkProbeScope {
-    pub(super) fn new(plan: &CompilerPlan) -> Result<Self> {
-        let root = Arc::new(plan.spec.root.recipe.compose_prepared(&plan.inputs)?);
-        let mounts = plan
-            .spec
-            .mounts
-            .iter()
-            .map(|(path, id)| {
-                let tree = plan
-                    .inputs
-                    .iter()
-                    .find(|tree| tree.id() == *id)
-                    .context("missing live linker mount")?;
-                Ok((path.clone(), tree.clone()))
-            })
-            .collect::<Result<BTreeMap<_, _>>>()?;
-        let namespace = ManifestNamespace::new(
-            &root,
-            mounts
-                .iter()
-                .map(|(path, tree)| (path.clone(), tree.manifest()))
-                .collect(),
-        )?;
-        let writable = namespace.writable_locations(&plan.spec)?;
-        Ok(Self {
-            root,
-            mounts,
-            writable,
-        })
-    }
-
     pub(super) fn contains_writable_path(&self, path: &BuildPath) -> bool {
         let immutable_mount = self
             .mounts
@@ -95,6 +63,7 @@ impl LinkProbeScope {
 
     /// Explicit mounts replace the root's hidden entries. Working-input
     /// layer exclusion is only necessary for paths in the composed root.
+    #[cfg(test)]
     pub(super) fn explicit_mount_contains(&self, path: &BuildPath) -> Option<bool> {
         self.mounts
             .iter()
@@ -129,6 +98,7 @@ impl LinkProbeScope {
     /// The spelling itself can be generated even if the worker resolves it
     /// to an admitted immutable file. Do not try to open that alias in the
     /// origin namespace or classify its immutable referent as generated.
+    #[cfg(test)]
     pub(super) fn generated_alias(&self, operand: &Path, resolved: &BuildPath) -> Result<bool> {
         if operand.as_os_str().as_bytes() == resolved.as_bytes() {
             return Ok(false);
@@ -186,6 +156,7 @@ fn need_probe(path: &Path, kind: LinkProbeKind) -> Result<NeedLinkProbe> {
 }
 
 impl CapturedInvocation {
+    #[cfg(test)]
     pub(super) fn from_request(request: &crate::build_runtime::LinkRequest) -> Result<Self> {
         request.validate()?;
         let cwd = PathBuf::from(OsStr::from_bytes(request.cwd.as_bytes()));
@@ -253,12 +224,14 @@ impl CapturedInvocation {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn modified_input(&self, path: &Path) -> bool {
         self.live
             .as_ref()
             .is_some_and(|live| live.modified_inputs.contains(path))
     }
 
+    #[cfg(test)]
     pub(super) fn configure_live_scope(
         &mut self,
         generated: BTreeSet<PathBuf>,
