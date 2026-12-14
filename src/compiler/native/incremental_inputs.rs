@@ -83,6 +83,7 @@ pub(super) fn retained_identity(
         )?;
         client
             .compiler_probes()
+            .host_facts()
             .memo_value(key, || registry_identity(tree, root))
     }
     #[cfg(not(all(

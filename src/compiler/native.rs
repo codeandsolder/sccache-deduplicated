@@ -57,8 +57,8 @@ pub use driver_probe::DriverProbe;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub(super) use driver_probe::{driver_fact_environment, native_target_environment};
-mod link_outputs;
 mod incremental_inputs;
+mod link_outputs;
 mod provenance_capture;
 
 struct DirectEndpoint {
