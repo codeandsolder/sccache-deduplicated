@@ -4376,6 +4376,45 @@ fn native_driver_probe_replay() -> Result<()> {
     let first = check()?;
     let second = check()?;
     assert_failed_driver_probe_replay(&first, &second)?;
+    // A failed discovery probe must not replace the real compiler exit.
+    fs::write(
+        directory.join("negative.c"),
+        b"#error deliberately unavailable\n",
+    )?;
+    let negative = || query(&directory, "negative", &["negative.c", "-o", "negative"]);
+    let first = negative()?;
+    assert_eq!(
+        first.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(String::from_utf8_lossy(&first.stderr).contains("deliberately unavailable"));
+    assert!(!directory.join("negative").exists());
+    assert_failed_driver_probe_replay(&first, &negative()?)?;
+    fs::write(directory.join("main.c"), b"int main(void) { return 0; }\n")?;
+    let absent_library = || {
+        query(
+            &directory,
+            "missing-library",
+            &[
+                "main.c",
+                "-lsccache_intentionally_missing",
+                "-o",
+                "missing-library",
+            ],
+        )
+    };
+    let first = absent_library()?;
+    assert_eq!(
+        first.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(String::from_utf8_lossy(&first.stderr).contains("sccache_intentionally_missing"));
+    assert!(!directory.join("missing-library").exists());
+    assert_failed_driver_probe_replay(&first, &absent_library()?)?;
     service.stop()?;
     fleet.finish()?;
     Ok(())

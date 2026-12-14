@@ -1061,6 +1061,7 @@ impl LinkInputs {
             .discover_link_closure(driver, capture, driver.search.clone(), &|_| false)
             .ok()?;
         if closure.information_exit
+            || closure.incomplete
             || closure.paths.opaque
             || !self.ordinary_link_inputs(&closure)
             || !Self::relocatable_plugin_selection(driver, &closure)
@@ -1130,7 +1131,7 @@ impl LinkInputs {
             candidate_driver.search.clone(),
             &|_| false,
         )?;
-        if !original_closure.same_selection(&candidate_closure) {
+        if original_closure.incomplete || !original_closure.same_selection(&candidate_closure) {
             debug!("relative link candidate selected different input closure");
             return Ok(None);
         }
@@ -1343,7 +1344,9 @@ impl LinkInputs {
         source: Option<&compile::SourceObservation>,
     ) -> Option<PathBuf> {
         // Auxiliary reports can embed paths, unlike ordinary ELF output.
-        if !driver.compilation.auxiliary.files.is_empty()
+        if closure.incomplete
+            || driver.compilation.incomplete
+            || !driver.compilation.auxiliary.files.is_empty()
             || !driver.compilation.auxiliary.generated_dirs.is_empty()
             || !Self::relocatable_plugin_selection(driver, closure)
         {
@@ -1383,6 +1386,9 @@ impl LinkInputs {
         ordinary_inputs: &dyn Fn() -> bool,
         source: Option<compile::SourceObservation>,
     ) -> (Option<PathBuf>, Option<compile::ProjectedSource>) {
+        if closure.incomplete || driver.compilation.incomplete {
+            return (None, None);
+        }
         let source =
             source.or_else(|| observe_compound_source(driver, closure, capture, environment));
         let Some(root) = self.relative_link_root(
@@ -1696,6 +1702,8 @@ impl LinkInputs {
         };
         let mut closure =
             self.discover_link_closure(&driver, capture, driver.search.clone(), &generated)?;
+        let preserve_search =
+            preserve_search || closure.incomplete || driver.compilation.incomplete;
         let environment = native
             .map(super::NativePreparation::managed_environment)
             .transpose()?
@@ -1755,7 +1763,8 @@ impl LinkInputs {
         let project_source = relocate_relative.is_some()
             && driver.native_elf_linker
             && !driver.opaque_driver
-            && !closure.information_exit;
+            && !closure.information_exit
+            && !closure.incomplete;
         let source = driver.compilation.resolve_pending_source(
             &driver.executable,
             &self.physical(&capture.cwd)?,
@@ -1794,8 +1803,13 @@ impl LinkInputs {
             &generated,
             projection.archives && compatible,
         )?;
-        let normalized =
-            self.normalize_archives(&driver, &closure, preserve_search, &generated, native)?;
+        let normalized = self.normalize_archives(
+            &driver,
+            &closure,
+            preserve_search || driver.compilation.incomplete,
+            &generated,
+            native,
+        )?;
         self.add_selected_link_inputs(
             &mut inputs,
             &mut driver,
@@ -1875,9 +1889,11 @@ fn observe_compound_source(
                     .filter(|path| path.is_file() && !driver.compilation.generated.contains(path)),
             );
             driver.compilation.directories.extend(paths.directories);
-            Some(source)
+            driver.compilation.incomplete = source.is_none();
+            source
         }
         Err(error) => {
+            driver.compilation.incomplete = true;
             debug!("compound source observation rejected: {error:#}");
             None
         }
