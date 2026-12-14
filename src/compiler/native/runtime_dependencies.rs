@@ -859,8 +859,11 @@ impl CallerNamespace for Capture<'_> {
         }
     }
 
-    fn observed_member(&mut self, path: &BuildPath) -> Result<CallerEntry> {
-        if self.expose_replacement(path) {
+    fn observed_member(&mut self, path: &BuildPath, provisional: bool) -> Result<CallerEntry> {
+        // A missing upstream input may have prevented a producer from
+        // writing this output. Retry with that input before exposing an
+        // old caller file to a later stage of the incomplete execution.
+        if !provisional && self.expose_replacement(path) {
             // Do not feed a zero-length membership placeholder to the
             // compiler's serialized AST reader.
             self.discover(path)
@@ -1034,7 +1037,10 @@ pub(super) fn restore_seed(
         }
         let path = BuildPath::new([b"/", path.as_bytes()].concat())?;
         ensure!(
-            matches!(capture.observed_member(&path)?, CallerEntry::Present(_)),
+            matches!(
+                capture.observed_member(&path, false)?,
+                CallerEntry::Present(_)
+            ),
             "retained directory member disappeared: {path:?}"
         );
     }

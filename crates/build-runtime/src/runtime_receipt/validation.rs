@@ -64,11 +64,13 @@ pub trait CallerNamespace {
 
     /// Discover a name requested by an observation of the original
     /// namespace, rather than a mutation destination. A compiler-selected
-    /// output can also be a read-before-write input.
+    /// output can also be a read-before-write input. When an earlier
+    /// observation already requires extending the namespace, a later
+    /// replacement read may be an artifact of that incomplete execution.
     ///
     /// # Errors
     /// The caller namespace cannot establish the observed name.
-    fn observed_member(&mut self, path: &BuildPath) -> Result<CallerEntry> {
+    fn observed_member(&mut self, path: &BuildPath, _provisional: bool) -> Result<CallerEntry> {
         self.member(path)
     }
 
@@ -97,8 +99,8 @@ impl<T: CallerNamespace + ?Sized> CallerNamespace for &mut T {
     fn member(&mut self, path: &BuildPath) -> Result<CallerEntry> {
         (**self).member(path)
     }
-    fn observed_member(&mut self, path: &BuildPath) -> Result<CallerEntry> {
-        (**self).observed_member(path)
+    fn observed_member(&mut self, path: &BuildPath, provisional: bool) -> Result<CallerEntry> {
+        (**self).observed_member(path, provisional)
     }
     fn children(&mut self, path: &BuildPath) -> Result<Vec<Vec<u8>>> {
         (**self).children(path)
@@ -228,7 +230,9 @@ impl<'a, C: CallerNamespace> Reconciliation<'a, C> {
             cached.entry.clone()
         } else {
             let entry = match level {
-                DiscoveryLevel::Member if observed => self.caller.observed_member(path)?,
+                DiscoveryLevel::Member if observed => {
+                    self.caller.observed_member(path, self.extended)?
+                }
                 DiscoveryLevel::Member => self.caller.member(path)?,
                 DiscoveryLevel::Complete => self.caller.discover(path)?,
             };
