@@ -301,6 +301,7 @@ fn query_information(
     cwd: &Path,
     environment: &BTreeMap<OsString, OsString>,
     arguments: Vec<OsString>,
+    reuse: crate::compiler::compiler_query::Reuse,
 ) -> Result<std::process::Output> {
     crate::compiler::compiler_query::run_sync(
         program,
@@ -310,7 +311,7 @@ fn query_information(
             .map(|(key, value)| (key.clone(), value.clone())),
         arguments,
         None,
-        crate::compiler::compiler_query::Reuse::Verified,
+        reuse,
     )
 }
 
@@ -326,7 +327,13 @@ fn query_version(
         .filter(|pair| pair[0] == "-flavor")
         .map_or_else(Vec::new, <[OsString]>::to_vec);
     query.push("--version".into());
-    let version = query_information(program, cwd, environment, query)?;
+    let version = query_information(
+        program,
+        cwd,
+        environment,
+        query,
+        crate::compiler::compiler_query::Reuse::InstalledInformation,
+    )?;
     ensure!(
         version.status.success(),
         "query selected tool version: {}",
@@ -366,16 +373,13 @@ impl BfdScriptDirectory {
         if let Some(selected) = self.selected.get() {
             return Ok(selected.as_deref());
         }
-        let private = tempfile::Builder::new()
-            .prefix("sccache-bfd-script-probe-")
-            .tempdir()?;
-        let absent = private.path().join("absent.ld");
-        // An absolute nonexistent name is first attempted literally, then
-        // concatenated to the built-in directory by BFD. It cannot reach
-        // linker execution. Force only the diagnostic locale; preserve
-        // the loader environment and working directory of the real tool.
-        let mut environment = self.environment.clone();
-        environment.insert("LC_ALL".into(), "C".into());
+        // The executable itself is not a directory. Using a stable child
+        // coordinate gives the shared query memo the same negative lookup
+        // across plans, without creating an ephemeral filesystem witness.
+        let absent = self.linker.join("sccache-bfd-script-probe.ld");
+        // BFD tries the absolute operand, then appends it to its built-in
+        // script directory. No user linker script or input is involved.
+        let environment = bfd_information_environment(&self.environment);
         let output = query_information(
             &self.linker,
             &self.cwd,
@@ -385,6 +389,7 @@ impl BfdScriptDirectory {
                 "-T".into(),
                 absent.as_os_str().to_owned(),
             ],
+            crate::compiler::compiler_query::Reuse::InstalledInformation,
         )?;
         ensure!(
             !output.status.success(),
@@ -407,6 +412,22 @@ impl BfdScriptDirectory {
         );
         Ok(selected.as_deref())
     }
+}
+
+/// These queries report the installed BFD configuration, not a user link.
+/// Keep its loader and emulation inputs, not build-system orchestration.
+fn bfd_information_environment(
+    environment: &BTreeMap<OsString, OsString>,
+) -> BTreeMap<OsString, OsString> {
+    let mut selected =
+        super::super::super::dynamic_dependencies::loader_probe_environment(environment);
+    for name in ["GNUTARGET", "LDEMULATION"] {
+        if let Some(value) = environment.get(OsStr::new(name)) {
+            selected.insert(name.into(), value.clone());
+        }
+    }
+    selected.insert("LC_ALL".into(), "C".into());
+    selected
 }
 
 fn script_probe_directory(stdout: &[u8], absent: &Path) -> Result<Option<PathBuf>> {
@@ -456,7 +477,13 @@ fn native_driver_target(
     mut arguments: Vec<OsString>,
 ) -> Result<bool> {
     arguments.push("-dumpmachine".into());
-    let target = query_information(program, cwd, environment, arguments)?;
+    let target = query_information(
+        program,
+        cwd,
+        environment,
+        arguments,
+        crate::compiler::compiler_query::Reuse::Verified,
+    )?;
     ensure!(target.status.success(), "query C link target");
     let target = std::str::from_utf8(&target.stdout)?.trim();
     Ok(target.contains("linux") && native_arch(target.split('-').next().unwrap_or_default()))
@@ -1698,7 +1725,13 @@ fn configured_bfd_sysroot(
     environment: &BTreeMap<OsString, OsString>,
     paths: &crate::dist::PathTransformer,
 ) -> Result<Option<PathBuf>> {
-    let output = query_information(linker, cwd, environment, vec!["--print-sysroot".into()])?;
+    let output = query_information(
+        linker,
+        cwd,
+        &bfd_information_environment(environment),
+        vec!["--print-sysroot".into()],
+        crate::compiler::compiler_query::Reuse::InstalledInformation,
+    )?;
     ensure!(output.status.success(), "query configured GNU ld sysroot");
     let Some(root) = parse_bfd_sysroot(&output.stdout)? else {
         return Ok(None);
@@ -1759,6 +1792,11 @@ fn gnu_linker_defaults(
     if let Some(emulation) = selection.emulation {
         query.extend(["-m".into(), emulation]);
     }
+    let reuse = if selection.sysroot.is_some() {
+        crate::compiler::compiler_query::Reuse::Verified
+    } else {
+        crate::compiler::compiler_query::Reuse::InstalledInformation
+    };
     if let Some(sysroot) = selection.sysroot {
         let sysroot = if sysroot.is_absolute() && sysroot != Path::new("/") {
             input.physical(&sysroot)?
@@ -1778,7 +1816,13 @@ fn gnu_linker_defaults(
             query.push("-EL".into());
         }
     }
-    let output = query_information(linker, cwd, environment, query)?;
+    let output = query_information(
+        linker,
+        cwd,
+        &bfd_information_environment(environment),
+        query,
+        reuse,
+    )?;
     ensure!(output.status.success(), "query GNU ld search directories");
     let name = if selection.format.is_some() {
         selection.format
@@ -1904,12 +1948,13 @@ mod tests {
 
     #[test]
     fn bfd_script_directory_trace_preserves_raw_paths_and_absence() -> Result<()> {
-        let absent = Path::new("/tmp/private-probe/absent.ld");
-        let prefix = b"GNU ld test\ncannot find script file /tmp/private-probe/absent.ld\n";
+        let absent = Path::new("/usr/bin/ld/sccache-bfd-script-probe.ld");
+        let prefix =
+            b"GNU ld test\ncannot find script file /usr/bin/ld/sccache-bfd-script-probe.ld\n";
         assert_eq!(script_probe_directory(prefix, absent)?, None);
         let output = [
             prefix.as_slice(),
-            b"cannot find script file /custom path/line\nbreak//tmp/private-probe/absent.ld\n",
+            b"cannot find script file /custom path/line\nbreak//usr/bin/ld/sccache-bfd-script-probe.ld\n",
         ]
         .concat();
         assert_eq!(

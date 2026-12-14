@@ -110,6 +110,7 @@ fn controlled_catalog(directory: &Path) -> Result<()> {
             }
         };
         let manifest = VerifiedOwnerManifest::new(ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::from([("output".into(), artifact)]),
             stdout: None,
             stderr: None,

@@ -374,6 +374,7 @@ async fn benchmark_cas_mixed_group_commit() -> Result<()> {
                     }
                 } else {
                     let manifest = ResultManifest {
+                        exit_code: 0,
                         outputs: BTreeMap::from([(
                             "obj".into(),
                             Artifact::File {
@@ -464,6 +465,7 @@ fn benchmark_cas_metadata_contention() -> Result<()> {
     };
     let id = store.publish_tree(&tree, staged)?;
     let result = ResultManifest {
+        exit_code: 0,
         outputs: BTreeMap::from([("tree".into(), Artifact::Tree(tree.clone()))]),
         stdout: None,
         stderr: None,
@@ -714,6 +716,7 @@ fn package_trees_and_actions_share_one_blob_index_across_restart() -> Result<()>
     let other_id = store.publish_tree(&other, vec![])?;
     assert_ne!(tree_id, other_id);
     let result = ResultManifest {
+        exit_code: 0,
         outputs: BTreeMap::from([(
             "output".into(),
             Artifact::File {
@@ -1341,6 +1344,7 @@ fn result_tree_and_input_tree_share_and_retain_leaf_blobs() -> Result<()> {
     let tree = sample_tree(blob)?;
     let id = store.publish_tree(&tree, vec![staged])?;
     let result = ResultManifest {
+        exit_code: 0,
         outputs: BTreeMap::from([
             ("codegen".into(), Artifact::Tree(tree)),
             (

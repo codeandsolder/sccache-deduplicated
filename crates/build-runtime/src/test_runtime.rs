@@ -122,6 +122,10 @@ impl TestReceipt {
             self.id == case.id && self.action == case.action && self.reuse == case.reuse,
             "test receipt does not match the admitted test action"
         );
+        ensure!(
+            self.manifest.success(),
+            "failed test cannot publish a success receipt"
+        );
         case.request.validate_result(&self.manifest)
     }
 }
@@ -183,7 +187,7 @@ pub struct TestAttempt {
 /// let cases = [pure.clone(), network.clone()];
 /// let inventory = TestInventory::new(&scope,
 ///     TestAttempt { run: ContentId::of(b"unique-run-1"), source: source_id }, cases.clone())?;
-/// let output = ResultManifest { outputs: BTreeMap::new(), stdout: None, stderr: None };
+/// let output = ResultManifest { exit_code: 0, outputs: BTreeMap::new(), stdout: None, stderr: None };
 /// assert!(inventory.record(&a, pure.action(), false, output.clone()).is_err());
 /// let first = inventory.shard([inventory.record(&a, pure.action(), true, output.clone())?])?;
 /// assert!(inventory.merge([first.clone()]).is_err());

@@ -19,6 +19,7 @@ fn action(name: &str) -> ActionFingerprint {
 
 fn result(blob: BlobRef) -> ResultManifest {
     ResultManifest {
+        exit_code: 0,
         outputs: BTreeMap::from([(
             "obj".into(),
             Artifact::File {
@@ -29,6 +30,44 @@ fn result(blob: BlobRef) -> ResultManifest {
         stdout: None,
         stderr: None,
     }
+}
+
+#[test]
+fn failed_results_retain_exit_status_and_diagnostics_without_artifacts() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = NativeStore::open(dir.path())?;
+    let staged = store.stage(&b"compiler error"[..])?;
+    let blob = staged.reference();
+    let action = action("failed compilation");
+    let mut manifest = ResultManifest {
+        exit_code: 7,
+        outputs: BTreeMap::new(),
+        stdout: None,
+        stderr: Some(blob),
+    };
+    let failed = store.publish(&action, &manifest, vec![staged], ActionMode::Reuse)?;
+    let lease = store
+        .lookup(action.key()?)?
+        .context("missing cached failure")?;
+    assert_eq!(lease.manifest(), &manifest);
+    assert_eq!(lease.manifest().exit_code, 7);
+    let mut bytes = Vec::new();
+    lease.open_blob(blob.id)?.read_to_end(&mut bytes)?;
+    assert_eq!(bytes, b"compiler error");
+    drop(lease);
+    manifest.exit_code = 8;
+    assert_ne!(manifest.id()?, failed.result);
+    manifest.outputs = result(blob).outputs;
+    assert!(
+        store
+            .publish(&action, &manifest, Vec::new(), ActionMode::Refresh)
+            .is_err()
+    );
+    let lease = store
+        .lookup(action.key()?)?
+        .context("lost cached failure")?;
+    assert_eq!(lease.manifest().id()?, failed.result);
+    Ok(())
 }
 
 #[test]

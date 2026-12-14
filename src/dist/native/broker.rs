@@ -339,7 +339,8 @@ fn serve_inner(
                         missing.iter().all(|(id, size)| blobs.get(id) == Some(size)),
                         "invalid missing result closure"
                     );
-                    if !spec.discovers_dependencies()
+                    if manifest.success()
+                        && !spec.discovers_dependencies()
                         && let Some(replacement) = delivery.consider_recompute(
                             &spec,
                             missing,
@@ -365,8 +366,10 @@ fn serve_inner(
                 // Closing a connection-owned result lease is independent of local
                 // file installation. Send completion only after all transfers and
                 // their validation have finished.
-                for group in retained.values() {
-                    delivery.retain(group, &manifest, build_policy.renewal_interval)?;
+                if manifest.success() {
+                    for group in retained.values() {
+                        delivery.retain(group, &manifest, build_policy.renewal_interval)?;
+                    }
                 }
                 drop(delivery);
                 send(stream, &Event::Done, policy.max_metadata_bytes)?;
@@ -644,7 +647,7 @@ fn run_inner(
                 return Ok(NativeBuildResult {
                     source,
                     output,
-                    manifest: Some(manifest),
+                    manifest: manifest.success().then_some(manifest),
                 });
             }
             Event::Failed { source, failure } => {

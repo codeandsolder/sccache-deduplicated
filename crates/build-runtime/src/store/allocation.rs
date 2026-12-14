@@ -847,6 +847,7 @@ mod tests {
             components: BTreeMap::from([("content".into(), blob.id)]),
         };
         let manifest = ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::from([("obj".into(), Artifact::File { blob, mode: None })]),
             stdout: None,
             stderr: None,
@@ -1152,6 +1153,7 @@ mod tests {
             components: BTreeMap::from([("content".into(), blob.id)]),
         };
         let manifest = ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::from([("obj".into(), Artifact::File { blob, mode: None })]),
             stdout: None,
             stderr: None,

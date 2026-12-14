@@ -2481,3 +2481,12 @@ tree access is restricted to the admitted generation on the same connection.
 Explicit operands and runtime loader dependencies are discovered for the
 actual invocation. Custom and mutable installations use versioned inventory
 witnesses rather than this proof.
+
+### Runtime replay inputs
+
+A successfully reconciled observed execution retains its admitted filesystem
+through publication. The origin derives a compact replay seed from the
+observed content, metadata, directory topology and required linker inputs.
+Discarding unconsumed speculative inputs from that seed does not require
+executing the compiler again. Missing inputs or changes to the execution
+namespace that affect the current attempt still require reconciliation.

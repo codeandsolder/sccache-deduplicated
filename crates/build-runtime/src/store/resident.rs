@@ -542,6 +542,7 @@ mod demand_tests {
             components: BTreeMap::new(),
         };
         let manifest = ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::from([("out".into(), Artifact::File { blob, mode: None })]),
             stdout: None,
             stderr: None,

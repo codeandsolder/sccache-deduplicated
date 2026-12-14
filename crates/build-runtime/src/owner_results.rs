@@ -573,6 +573,7 @@ mod tests {
     ) -> Result<ResultManifest> {
         let stage = store.stage(bytes)?;
         let manifest = ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::from([(
                 "obj".into(),
                 Artifact::File {

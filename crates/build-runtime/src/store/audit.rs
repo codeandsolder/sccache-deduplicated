@@ -334,6 +334,7 @@ mod tests {
 
     fn result(blob: BlobRef) -> ResultManifest {
         ResultManifest {
+            exit_code: 0,
             outputs: BTreeMap::from([("output".into(), Artifact::File { blob, mode: None })]),
             stdout: None,
             stderr: None,
