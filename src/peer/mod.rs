@@ -1318,9 +1318,135 @@ struct BlobSourceCandidate {
     score: f64,
 }
 
-struct BlobSourceSnapshot {
-    candidates: Vec<BlobSourceCandidate>,
-    recovery_rates: Option<BTreeMap<Peer, placement::PlacementPathRates>>,
+type SourceWorker<'a> = (
+    ServerId,
+    &'a ServerDetails,
+    bool,
+    bool,
+    u64,
+    Vec<&'a dist::NativeInputBlobs>,
+);
+type SignedSources = Vec<Vec<(dist::NativeBlobSource, ServerNonce)>>;
+
+struct SourceBatch<'a> {
+    blobs: &'a [(sccache::build_runtime::BlobRef, Option<ServerId>)],
+    workers: &'a [SourceWorker<'a>],
+    current: &'a ServerRegistry,
+    recipient: sccache::build_runtime::wire::BlobRecipient,
+    recovery: Option<&'a placement::PeerRecoveryPlan>,
+    now: Instant,
+    allow_unknown: bool,
+    limit: usize,
+}
+
+impl SourceBatch<'_> {
+    fn rank_candidates(
+        &self,
+        blob: sccache::build_runtime::BlobRef,
+        producer: Option<ServerId>,
+        matching: &mut HashMap<usize, bool>,
+        options: &mut Vec<BlobSourceCandidate>,
+    ) {
+        for (id, worker, local, healthy, rate, trees) in self.workers {
+            let Some(live) = self.current.get(id) else {
+                continue;
+            };
+            if live.server_nonce != worker.server_nonce || !live.source_available(*id, producer) {
+                continue;
+            }
+            let locality = if producer == Some(*id) {
+                4_u8
+            } else if !healthy {
+                continue;
+            } else if worker
+                .recent_residency
+                .retained(blob.id, blob.size, self.now)
+                || trees.iter().any(|&tree| {
+                    *matching
+                        .entry(std::ptr::from_ref(tree) as usize)
+                        .or_insert_with(|| tree.get(&blob.id) == Some(&blob.size))
+                })
+            {
+                3
+            } else if worker
+                .recent_residency
+                .contains(blob.id, blob.size, self.now)
+            {
+                2
+            } else {
+                u8::from(
+                    worker
+                        .capabilities
+                        .native_placement
+                        .residency
+                        .as_ref()
+                        .is_some_and(|residency| residency.may_contain(blob.id)),
+                )
+            };
+            if locality == 0 && !self.allow_unknown {
+                continue;
+            }
+            options.push(BlobSourceCandidate {
+                local: *local,
+                id: *id,
+                nonce: live.server_nonce.clone(),
+                seen: worker.last_seen,
+                locality,
+                rate: *rate,
+                score: self
+                    .recovery
+                    .as_ref()
+                    .map_or(0.0, |plan| plan.score(*id, blob.size)),
+            });
+        }
+    }
+
+    fn sign(&self) -> Result<SignedSources> {
+        let mut matching = HashMap::<usize, bool>::new();
+        let mut options = Vec::new();
+        let mut signed = Vec::with_capacity(self.blobs.len());
+        for &(blob, producer) in self.blobs {
+            matching.clear();
+            options.clear();
+            self.rank_candidates(blob, producer, &mut matching, &mut options);
+            let rank = |a: &BlobSourceCandidate, b: &BlobSourceCandidate| {
+                b.local
+                    .cmp(&a.local)
+                    .then_with(|| b.locality.cmp(&a.locality))
+                    .then_with(|| a.score.total_cmp(&b.score))
+                    .then_with(|| b.rate.cmp(&a.rate))
+                    .then_with(|| b.seen.cmp(&a.seen))
+                    .then_with(|| a.id.cmp(&b.id))
+            };
+            if options.len() > self.limit {
+                options.select_nth_unstable_by(self.limit, rank);
+                options.truncate(self.limit);
+            }
+            options.sort_unstable_by(rank);
+            let sources = options
+                .iter()
+                .take(self.limit)
+                .map(|candidate| {
+                    let owner = self
+                        .current
+                        .get(&candidate.id)
+                        .context("source missing from immutable snapshot")?;
+                    let token = owner
+                        .job_authorizer
+                        .generate_blob_token(blob, self.recipient)?;
+                    Ok((
+                        dist::NativeBlobSource {
+                            server: candidate.id,
+                            token,
+                        },
+                        candidate.nonce.clone(),
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            signed.push(sources);
+        }
+        Ok(signed)
+    }
 }
 
 impl ServerDetails {
@@ -2519,93 +2645,53 @@ fn validate_heartbeat(
 }
 
 impl Scheduler {
-    fn blob_source_snapshot(
+    #[cfg(test)]
+    fn native_blob_sources(
         &self,
         blob: sccache::build_runtime::BlobRef,
         requester: Option<ServerId>,
         recipient: sccache::build_runtime::wire::BlobRecipient,
         producer: Option<ServerId>,
         recovery_network: Option<&NetworkSnapshot>,
-    ) -> Result<BlobSourceSnapshot> {
-        let servers = self
-            .servers
-            .lock()
-            .map_err(|_| anyhow::anyhow!("servers mutex poisoned"))?;
-        // Result receipts may name a just-produced blob that has not yet
-        // appeared in a heartbeat. For result recovery prefer positive
-        // inventory hints, but allow other native workers to answer exactly.
-        let receiver_rates = requester
-            .and_then(|id| servers.get(&id))
-            .map_or_default(|details| {
-                details
-                    .capabilities
-                    .native_placement
-                    .peer_download_rates
-                    .as_slice()
-            });
-        let rate = |source: ServerId| {
-            receiver_rates
-                .binary_search_by_key(&source, |rate| rate.peer)
-                .ok()
-                .map_or(0, |index| receiver_rates[index].logical_bytes_per_second)
-        };
-        let recovery_rates =
-            recovery_network.map(|network| placement::PeerRecoveryPlan::rates(network, &servers));
-        let now = Instant::now();
-        let candidates = servers
-            .iter()
-            .filter_map(|(&id, details)| {
-                let local = matches!(recipient, sccache::build_runtime::wire::BlobRecipient::Node(receiver) if receiver == id);
-                if (Some(id) == requester && !local) || !details.source_available(id, producer) {
-                    return None;
-                }
-                let placement = &details.capabilities.native_placement;
-                let pinned = details.jobs_assigned.iter().any(|(id, assigned)| {
-                    placement
-                        .queue
-                        .jobs
-                        .get(id)
-                        .is_some_and(|progress| progress.phase.inputs_ready())
-                        && assigned.inputs.get(&blob.id) == Some(&blob.size)
-                });
-                let locality = if producer == Some(id) {
-                    4_u8
-                } else if pinned || details.recent_residency.retained(blob.id, blob.size, now) {
-                    3_u8
-                } else if details.recent_residency.contains(blob.id, blob.size, now) {
-                    2_u8
-                } else {
-                    u8::from(
-                        placement
-                            .residency
-                            .as_ref()
-                            .is_some_and(|residency| residency.may_contain(blob.id)),
-                    )
-                };
-                (locality > 0
-                    || (matches!(
-                        recipient,
-                        sccache::build_runtime::wire::BlobRecipient::Scheduler
-                    ) && requester.is_none()))
-                .then(|| BlobSourceCandidate {
-                    local,
-                    id,
-                    nonce: details.server_nonce.clone(),
-                    seen: details.last_seen,
-                    locality,
-                    rate: rate(id),
-                    score: 0.0,
-                })
-            })
-            .collect::<Vec<_>>();
-        drop(servers);
-        Ok(BlobSourceSnapshot {
-            candidates,
-            recovery_rates,
-        })
+    ) -> Result<Vec<dist::NativeBlobSource>> {
+        self.native_blob_source_batch(&[(blob, producer)], requester, recipient, recovery_network)?
+            .pop()
+            .context("missing source plan")
     }
 }
 
+impl Scheduler {
+    fn revalidate_blob_sources(
+        &self,
+        blobs: &[(sccache::build_runtime::BlobRef, Option<ServerId>)],
+        signed: SignedSources,
+    ) -> Result<Vec<Vec<dist::NativeBlobSource>>> {
+        let servers = self
+            .servers
+            .lock()
+            .map_err(|_| anyhow::anyhow!("servers mutex poisoned"))?
+            .clone();
+        let plans = signed
+            .into_iter()
+            .zip(blobs)
+            .map(|(sources, (_, producer))| {
+                sources
+                    .into_iter()
+                    .filter_map(|(source, nonce)| {
+                        let current = servers.get(&source.server)?;
+                        (current.server_nonce == nonce
+                            && current.source_available(source.server, *producer))
+                        .then_some(source)
+                    })
+                    .collect()
+            })
+            .collect();
+        drop(servers);
+        Ok(plans)
+    }
+}
+
+#[async_trait::async_trait]
 #[async_trait::async_trait]
 impl SchedulerIncoming for Scheduler {
     fn placement_package_inputs(
@@ -2903,82 +2989,103 @@ impl SchedulerIncoming for Scheduler {
         Ok(selected)
     }
 
-    fn native_blob_sources(
+    fn native_blob_source_batch(
         &self,
-        blob: sccache::build_runtime::BlobRef,
+        blobs: &[(sccache::build_runtime::BlobRef, Option<ServerId>)],
         requester: Option<ServerId>,
         recipient: sccache::build_runtime::wire::BlobRecipient,
-        producer: Option<ServerId>,
         recovery_network: Option<&NetworkSnapshot>,
-    ) -> Result<Vec<dist::NativeBlobSource>> {
-        let BlobSourceSnapshot {
-            mut candidates,
-            recovery_rates,
-        } = self.blob_source_snapshot(blob, requester, recipient, producer, recovery_network)?;
-        if let Some((network, rates)) = recovery_network.zip(recovery_rates) {
-            let recovery = placement::PeerRecoveryPlan::new(network, rates);
-            for candidate in &mut candidates {
-                candidate.score = recovery.score(candidate.id, blob.size);
-            }
+    ) -> Result<Vec<Vec<dist::NativeBlobSource>>> {
+        use sccache::build_runtime::wire::BlobRecipient;
+        if blobs.is_empty() {
+            return Ok(Vec::new());
         }
-        candidates.sort_unstable_by(|a, b| {
-            b.local
-                .cmp(&a.local)
-                .then_with(|| b.locality.cmp(&a.locality))
-                .then_with(|| a.score.total_cmp(&b.score))
-                .then_with(|| b.rate.cmp(&a.rate))
-                .then_with(|| b.seen.cmp(&a.seen))
-                .then_with(|| a.id.cmp(&b.id))
+        let snapshot = self
+            .servers
+            .lock()
+            .map_err(|_| anyhow::anyhow!("servers mutex poisoned"))?
+            .clone();
+        let receiver_rates = requester
+            .and_then(|id| snapshot.get(&id))
+            .map_or_default(|worker| {
+                worker
+                    .capabilities
+                    .native_placement
+                    .peer_download_rates
+                    .as_slice()
+            });
+        let recovery = recovery_network.map(|network| {
+            let rates = placement::PeerRecoveryPlan::rates(network, &snapshot);
+            placement::PeerRecoveryPlan::new(network, rates)
         });
-        let limit = if matches!(
-            recipient,
-            sccache::build_runtime::wire::BlobRecipient::Scheduler
-        ) {
+        let now = Instant::now();
+        let allow_unknown = recipient == BlobRecipient::Scheduler && requester.is_none();
+        let limit = if recipient == BlobRecipient::Scheduler {
             usize::MAX
         } else {
             sccache::build_runtime::wire::MAX_BLOB_SOURCES
         };
-        let authorizers = {
-            let servers = self
-                .servers
-                .lock()
-                .map_err(|_| anyhow::anyhow!("servers mutex poisoned"))?;
-            candidates
-                .into_iter()
-                .filter_map(|candidate| {
-                    let current = servers.get(&candidate.id)?;
-                    (current.server_nonce == candidate.nonce
-                        && current.source_available(candidate.id, producer))
-                    .then(|| {
-                        (
-                            candidate.id,
-                            candidate.nonce,
-                            Arc::clone(&current.job_authorizer),
-                        )
-                    })
-                })
-                .take(limit)
-                .collect::<Vec<_>>()
-        };
-        let sources = authorizers
-            .into_iter()
-            .map(|(server, nonce, authorizer)| {
-                let token = authorizer.generate_blob_token(blob, recipient)?;
-                Ok((dist::NativeBlobSource { server, token }, nonce))
+        // A worker contributes each pinned immutable tree at most once.
+        // Match a digest against each shared tree only once per requested blob,
+        // even when that tree is pinned by multiple workers.
+        let producers: HashSet<_> = blobs.iter().filter_map(|(_, producer)| *producer).collect();
+        let workers = snapshot
+            .iter()
+            .filter_map(|(&id, worker)| {
+                let local = matches!(recipient, BlobRecipient::Node(receiver) if receiver == id);
+                if Some(id) == requester && !local {
+                    return None;
+                }
+                let healthy = worker.source_available(id, None);
+                if !healthy && !producers.contains(&id) {
+                    return None;
+                }
+                let placement = &worker.capabilities.native_placement;
+                let rate = receiver_rates
+                    .binary_search_by_key(&id, |rate| rate.peer)
+                    .ok()
+                    .map_or(0, |index| receiver_rates[index].logical_bytes_per_second);
+                let trees = if healthy
+                    && (producers.len() != 1
+                        || blobs.iter().any(|(_, producer)| *producer != Some(id)))
+                {
+                    dist::NativeInputClosure::distinct_trees(
+                        worker.jobs_assigned.iter().filter_map(|(job, assignment)| {
+                            placement
+                                .queue
+                                .jobs
+                                .get(job)
+                                .is_some_and(|progress| progress.phase.inputs_ready())
+                                .then_some(&assignment.inputs)
+                        }),
+                    )
+                    .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
+                Some((id, worker, local, healthy, rate, trees))
             })
-            .collect::<Result<Vec<_>>>()?;
-        let servers = self
+            .collect::<Vec<_>>();
+        let current = self
             .servers
             .lock()
-            .map_err(|_| anyhow::anyhow!("servers mutex poisoned"))?;
-        Ok(sources
-            .into_iter()
-            .filter_map(|(source, nonce)| {
-                let current = servers.get(&source.server)?;
-                (current.server_nonce == nonce && current.source_available(source.server, producer))
-                    .then_some(source)
-            })
-            .collect())
+            .map_err(|_| anyhow::anyhow!("servers mutex poisoned"))?
+            .clone();
+        let signed = SourceBatch {
+            blobs,
+            workers: &workers,
+            current: &current,
+            recipient,
+            recovery: recovery.as_ref(),
+            now,
+            allow_unknown,
+            limit,
+        }
+        .sign()?;
+        drop(workers);
+        drop(snapshot);
+        drop(current);
+        self.revalidate_blob_sources(blobs, signed)
     }
 
     fn handle_heartbeat_server(
@@ -4107,6 +4214,7 @@ mod scheduler_tests {
         )?;
         assert_eq!(ranked[0].server, peer);
         assert_eq!(ranked[2].server, empty);
+        verify_heterogeneous_sources(&scheduler, blob, peer, empty)?;
         let direct = scheduler.native_blob_sources(
             blob,
             None,
@@ -4127,6 +4235,34 @@ mod scheduler_tests {
         for server in [requester, peer, empty] {
             assert_no_assigned_jobs(&scheduler, &server);
         }
+        Ok(())
+    }
+
+    fn verify_heterogeneous_sources(
+        scheduler: &Scheduler,
+        blob: sccache::build_runtime::BlobRef,
+        peer: ServerId,
+        empty: ServerId,
+    ) -> Result<()> {
+        use sccache::build_runtime::ContentId;
+        let second = sccache::build_runtime::BlobRef {
+            id: ContentId::of(b"distinct result"),
+            size: 37,
+        };
+        let batch = scheduler.native_blob_source_batch(
+            &[
+                (blob, Some(empty)),
+                (second, Some(peer)),
+                (blob, Some(empty)),
+            ],
+            None,
+            sccache::build_runtime::wire::BlobRecipient::Node(ServerId::from_digest([4; 32])),
+            None,
+        )?;
+        assert_eq!(batch.len(), 3);
+        assert_eq!(batch[0][0].server, empty);
+        assert_eq!(batch[1][0].server, peer);
+        assert_eq!(batch[2][0].server, empty);
         Ok(())
     }
 
