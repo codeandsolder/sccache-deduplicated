@@ -298,6 +298,14 @@ mod path_transform {
             )
         }
 
+        /// Logical destinations where late caller inputs may be added.
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        pub(crate) fn runtime_relocated_destinations(&self) -> impl Iterator<Item = &str> {
+            self.roots.iter().filter_map(|(local, logical)| {
+                (local != Path::new(logical)).then_some(logical.as_str())
+            })
+        }
+
         /// All physical placements at the most specific logical prefix.
         /// Round-trip filtering preserves explicit literal-root exceptions.
         #[cfg(all(feature = "dist-client", target_os = "linux"))]

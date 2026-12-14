@@ -729,13 +729,13 @@ impl ExecutionSpec {
                     "execution/runtime-receipt".into(),
                     components["execution/runtime-receipt"],
                 );
-                result_components.extend(
-                    components
-                        .iter()
-                        .filter(|(name, _)| name.starts_with("mount/"))
-                        .map(|(name, digest)| (name.clone(), *digest)),
-                );
             }
+            result_components.extend(
+                components
+                    .iter()
+                    .filter(|(name, _)| name.starts_with("mount/"))
+                    .map(|(name, digest)| (name.clone(), *digest)),
+            );
             if let Some(layout) = components.get("command/address-space") {
                 result_components.insert("command/address-space".into(), *layout);
             }

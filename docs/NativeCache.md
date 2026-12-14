@@ -2442,6 +2442,18 @@ second cache daemon, full exported tar file or compiler invocation per
 compilation is needed. Mutable project data and session account/host
 configuration are not part of this image generation.
 
+At image admission, the broker partitions independent immutable directory
+subtrees into reusable CAS components. The execution root contains the
+residual namespace and dynamic project inputs; unaffected components are
+mounted directly by tree identity. Directory cuts never split hardlink
+classes, and launcher-owned mutable paths remain in the residual namespace.
+A component intersecting a relocated caller input or a writable region is
+composed at its original path instead. The full generation still determines
+compiler identity, while mounted components bind their actual execution
+geometry. Components with fewer than 128 descendants remain in the root to
+avoid excessive small mounts.
+
+
 Runtime result identity binds the complete environment generation once and
 projects only observed names not already covered by that generation.
 Directory observations inside immutable image directories use the admitted
