@@ -75,6 +75,41 @@ fn get_clap_command() -> ClapCommand {
                     "Filter stderr logging by level or target (e.g. warn,native_cas_replay=trace)",
                 ),
         );
+    let command = installation_commands(command);
+    let command = identity_commands(command, &config_with_help_message);
+    #[cfg(feature = "scheduler-dashboard")]
+    let command = command.subcommand(
+        ClapCommand::new("verify-dashboard")
+            .about("Verify embedded dashboard generation or explicit build inputs")
+            .arg(flag_infer_long("assets").value_parser(clap::value_parser!(PathBuf)))
+            .arg(flag_infer_long("source").value_parser(clap::value_parser!(PathBuf)))
+            .arg(flag_infer_long("manifest").action(clap::ArgAction::SetTrue)),
+    );
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    let command = node_commands(command, &config_with_help_message);
+    native_package_commands(command)
+        .subcommand(
+            ClapCommand::new("scheduler")
+                .about(
+                    "Launch as a scheduler, to dispatch distributed builds across multiple servers",
+                )
+                .args(&[
+                    config_with_help_message("Use the scheduler config file at PATH")
+                        .required(true),
+                    listener_fd(),
+                ]),
+        )
+        .subcommand(
+            ClapCommand::new("server")
+                .about("Launch as a server, to handle distributed builds assigned by the scheduler")
+                .args(&[
+                    config_with_help_message("Use the server config file at PATH").required(true),
+                    listener_fd(),
+                ]),
+        )
+}
+
+fn installation_commands(command: ClapCommand) -> ClapCommand {
     #[cfg(target_os = "linux")]
     let command = command.subcommand(
         ClapCommand::new("native-sync-system")
@@ -128,37 +163,7 @@ fn get_clap_command() -> ClapCommand {
             .group(ArgGroup::new("installation_input").args(["manifest", "recipe", "local-path"]).required(true))
             .arg(flag_infer_long("output").value_parser(clap::value_parser!(PathBuf)).required(true)),
     );
-    let command = identity_commands(command, &config_with_help_message);
-    #[cfg(feature = "scheduler-dashboard")]
-    let command = command.subcommand(
-        ClapCommand::new("verify-dashboard")
-            .about("Verify embedded dashboard generation or explicit build inputs")
-            .arg(flag_infer_long("assets").value_parser(clap::value_parser!(PathBuf)))
-            .arg(flag_infer_long("source").value_parser(clap::value_parser!(PathBuf)))
-            .arg(flag_infer_long("manifest").action(clap::ArgAction::SetTrue)),
-    );
-    #[cfg(all(target_os = "linux", feature = "dist-client"))]
-    let command = node_commands(command, &config_with_help_message);
-    native_package_commands(command)
-        .subcommand(
-            ClapCommand::new("scheduler")
-                .about(
-                    "Launch as a scheduler, to dispatch distributed builds across multiple servers",
-                )
-                .args(&[
-                    config_with_help_message("Use the scheduler config file at PATH")
-                        .required(true),
-                    listener_fd(),
-                ]),
-        )
-        .subcommand(
-            ClapCommand::new("server")
-                .about("Launch as a server, to handle distributed builds assigned by the scheduler")
-                .args(&[
-                    config_with_help_message("Use the server config file at PATH").required(true),
-                    listener_fd(),
-                ]),
-        )
+    command
 }
 
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
@@ -409,62 +414,19 @@ pub fn parse_command(matches: &clap::ArgMatches) -> anyhow::Result<Command> {
             manifest: matches.get_flag("manifest"),
             source: matches.get_one::<PathBuf>("source").cloned(),
         },
-        Some(("cluster-init", matches)) => Command::ClusterInit {
-            directory: matches
-                .get_one::<PathBuf>("directory")
-                .context("missing cluster directory")?
-                .clone(),
-        },
-        Some(("cluster-id", matches)) => Command::ClusterId {
-            directory: matches
-                .get_one::<PathBuf>("directory")
-                .context("missing member directory")?
-                .clone(),
-        },
-        Some(("enrollment-directory", matches)) => {
-            Command::PrintDirectory(enrollment_directory(matches)?)
-        }
-        Some(("scheduler-catalog-directory", matches)) => Command::PrintDirectory(
-            load_service_config(matches, config::scheduler::from_path)?
-                .native_cache
-                .index_directory,
-        ),
-        Some(("cluster-migrate-registry", matches)) => Command::ClusterMigrateRegistry {
-            directory: matches
-                .get_one::<PathBuf>("directory")
-                .context("missing cluster directory")?
-                .clone(),
-        },
-        Some(("cluster-revoke", matches)) => Command::ClusterRevoke {
-            directory: matches
-                .get_one::<PathBuf>("directory")
-                .context("missing cluster directory")?
-                .clone(),
-            peer: *matches
-                .get_one::<ServerId>("peer")
-                .context("missing peer ID")?,
-        },
-        Some(("cluster-status", matches)) => Command::ClusterStatus {
-            maintenance: matches.get_flag("maintenance"),
-            client_config: matches
-                .get_one::<PathBuf>("client-config")
-                .context("missing client config")?
-                .clone(),
-        },
-        Some((name @ ("migrate-scheduler-config" | "migrate-worker-config"), matches)) => {
-            Command::MigrateConfig {
-                config: matches
-                    .get_one::<PathBuf>("config")
-                    .context("missing peer config")?
-                    .clone(),
-                role: if name == "migrate-scheduler-config" {
-                    PeerConfigRole::Scheduler
-                } else {
-                    PeerConfigRole::Worker
-                },
-            }
-        }
-        Some(("auth", matches)) => Command::Auth(parse_auth(matches)?),
+        Some((
+            name @ ("cluster-init"
+            | "cluster-id"
+            | "enrollment-directory"
+            | "scheduler-catalog-directory"
+            | "cluster-migrate-registry"
+            | "cluster-revoke"
+            | "cluster-status"
+            | "migrate-scheduler-config"
+            | "migrate-worker-config"
+            | "auth"),
+            matches,
+        )) => parse_management(name, matches)?,
         Some((
             name @ ("native-decode-package"
             | "native-provision-package"
@@ -502,6 +464,64 @@ pub fn parse_command(matches: &clap::ArgMatches) -> anyhow::Result<Command> {
             listener_fds(matches),
         ),
         _ => unreachable!("Subcommand is enforced by clap"),
+    })
+}
+
+fn parse_management(name: &str, matches: &clap::ArgMatches) -> anyhow::Result<Command> {
+    Ok(match name {
+        "cluster-init" => Command::ClusterInit {
+            directory: matches
+                .get_one::<PathBuf>("directory")
+                .context("missing cluster directory")?
+                .clone(),
+        },
+        "cluster-id" => Command::ClusterId {
+            directory: matches
+                .get_one::<PathBuf>("directory")
+                .context("missing member directory")?
+                .clone(),
+        },
+        "enrollment-directory" => Command::PrintDirectory(enrollment_directory(matches)?),
+        "scheduler-catalog-directory" => Command::PrintDirectory(
+            load_service_config(matches, config::scheduler::from_path)?
+                .native_cache
+                .index_directory,
+        ),
+        "cluster-migrate-registry" => Command::ClusterMigrateRegistry {
+            directory: matches
+                .get_one::<PathBuf>("directory")
+                .context("missing cluster directory")?
+                .clone(),
+        },
+        "cluster-revoke" => Command::ClusterRevoke {
+            directory: matches
+                .get_one::<PathBuf>("directory")
+                .context("missing cluster directory")?
+                .clone(),
+            peer: *matches
+                .get_one::<ServerId>("peer")
+                .context("missing peer ID")?,
+        },
+        "cluster-status" => Command::ClusterStatus {
+            maintenance: matches.get_flag("maintenance"),
+            client_config: matches
+                .get_one::<PathBuf>("client-config")
+                .context("missing client config")?
+                .clone(),
+        },
+        "migrate-scheduler-config" | "migrate-worker-config" => Command::MigrateConfig {
+            config: matches
+                .get_one::<PathBuf>("config")
+                .context("missing peer config")?
+                .clone(),
+            role: if name == "migrate-scheduler-config" {
+                PeerConfigRole::Scheduler
+            } else {
+                PeerConfigRole::Worker
+            },
+        },
+        "auth" => Command::Auth(parse_auth(matches)?),
+        _ => bail!("Unknown management command {name}"),
     })
 }
 
@@ -830,6 +850,54 @@ fn parse_installation(name: &str, matches: &clap::ArgMatches) -> anyhow::Result<
                 .clone(),
         },
         #[cfg(target_os = "linux")]
+        "native-resolve-rust" | "native-sync-rust" => parse_rust_installation(name, matches)?,
+        #[cfg(target_os = "linux")]
+        "native-attest-installation" => Command::NativeAttestInstallation {
+            root: matches
+                .get_one::<PathBuf>("root")
+                .context("missing installation root")?
+                .clone(),
+            manifests: matches
+                .get_many::<PathBuf>("manifest")
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect(),
+            recipe: matches.get_one::<PathBuf>("recipe").cloned(),
+            local_paths: matches
+                .get_many::<PathBuf>("local-path")
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect(),
+            output: matches
+                .get_one::<PathBuf>("output")
+                .context("missing catalog output")?
+                .clone(),
+        },
+        "native-audit" => Command::NativeAudit {
+            index: matches
+                .get_one::<PathBuf>("index")
+                .context("missing native index path")?
+                .clone(),
+            schema: matches.get_one::<String>("schema").cloned(),
+            action_key: matches.get_one::<String>("action-key").cloned(),
+            reclaim_roots: matches.get_one::<u64>("reclaim-roots").copied(),
+            without: matches
+                .get_many::<String>("without")
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect(),
+        },
+        _ => bail!("Unknown installation command {name}"),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn parse_rust_installation(name: &str, matches: &clap::ArgMatches) -> anyhow::Result<Command> {
+    Ok(match name {
+        #[cfg(target_os = "linux")]
         "native-resolve-rust" => Command::NativeResolveRust {
             manifest: matches
                 .get_one::<PathBuf>("manifest")
@@ -886,46 +954,7 @@ fn parse_installation(name: &str, matches: &clap::ArgMatches) -> anyhow::Result<
                 .get_one::<std::num::NonZeroUsize>("jobs")
                 .context("missing acquisition concurrency")?,
         },
-        #[cfg(target_os = "linux")]
-        "native-attest-installation" => Command::NativeAttestInstallation {
-            root: matches
-                .get_one::<PathBuf>("root")
-                .context("missing installation root")?
-                .clone(),
-            manifests: matches
-                .get_many::<PathBuf>("manifest")
-                .into_iter()
-                .flatten()
-                .cloned()
-                .collect(),
-            recipe: matches.get_one::<PathBuf>("recipe").cloned(),
-            local_paths: matches
-                .get_many::<PathBuf>("local-path")
-                .into_iter()
-                .flatten()
-                .cloned()
-                .collect(),
-            output: matches
-                .get_one::<PathBuf>("output")
-                .context("missing catalog output")?
-                .clone(),
-        },
-        "native-audit" => Command::NativeAudit {
-            index: matches
-                .get_one::<PathBuf>("index")
-                .context("missing native index path")?
-                .clone(),
-            schema: matches.get_one::<String>("schema").cloned(),
-            action_key: matches.get_one::<String>("action-key").cloned(),
-            reclaim_roots: matches.get_one::<u64>("reclaim-roots").copied(),
-            without: matches
-                .get_many::<String>("without")
-                .into_iter()
-                .flatten()
-                .cloned()
-                .collect(),
-        },
-        _ => bail!("Unknown installation command {name}"),
+        _ => bail!("Unknown Rust installation command {name}"),
     })
 }
 

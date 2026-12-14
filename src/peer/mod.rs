@@ -271,6 +271,12 @@ unsafe fn run(command: Command) -> Result<i32> {
             source,
             manifest,
         } => verify_dashboard(assets.as_deref(), source.as_deref(), manifest),
+        #[cfg(target_os = "linux")]
+        provisioning @ (Command::NativeSyncSystem { .. }
+        | Command::NativeComposeInstallation { .. }
+        | Command::NativeResolveRust { .. }
+        | Command::NativeSyncRust { .. }
+        | Command::NativeAttestInstallation { .. }) => run_provisioning(provisioning),
         Command::NativeDecodePackage {
             compression,
             max_tar_bytes,
@@ -315,6 +321,33 @@ unsafe fn run(command: Command) -> Result<i32> {
             Duration::from_secs(decoder_timeout_secs),
             manifest_output.as_deref(),
         ),
+        management @ (Command::NativeAudit { .. }
+        | Command::ClusterInit { .. }
+        | Command::ClusterId { .. }
+        | Command::PrintDirectory(_)
+        | Command::ClusterMigrateRegistry { .. }
+        | Command::ClusterRevoke { .. }
+        | Command::ClusterStatus { .. }
+        | Command::MigrateConfig { .. }
+        | Command::Auth(_)) => run_management(management),
+        // SAFETY: this is executable startup; activation owns the preserved
+        // inherited descriptors, and no runtime exists yet.
+        Command::Scheduler(config, fds) => unsafe {
+            start_scheduler(*config, inherited_listeners(&fds)?)
+        },
+        // SAFETY: the startup contract transfers exclusive listener ownership.
+        Command::Server(config, fds) => unsafe {
+            start_activated_worker(*config, inherited_listeners(&fds)?)
+        },
+        #[cfg(all(target_os = "linux", feature = "dist-client"))]
+        // SAFETY: fresh executable startup transfers the inherited descriptors.
+        Command::Node(command) => unsafe { node::run(command) },
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_provisioning(command: Command) -> Result<i32> {
+    match command {
         #[cfg(target_os = "linux")]
         Command::NativeSyncSystem {
             client_config,
@@ -364,27 +397,7 @@ unsafe fn run(command: Command) -> Result<i32> {
             local_paths,
             output,
         } => attest_installation(&root, &manifests, recipe, &local_paths, &output),
-        management @ (Command::NativeAudit { .. }
-        | Command::ClusterInit { .. }
-        | Command::ClusterId { .. }
-        | Command::PrintDirectory(_)
-        | Command::ClusterMigrateRegistry { .. }
-        | Command::ClusterRevoke { .. }
-        | Command::ClusterStatus { .. }
-        | Command::MigrateConfig { .. }
-        | Command::Auth(_)) => run_management(management),
-        // SAFETY: this is executable startup; activation owns the preserved
-        // inherited descriptors, and no runtime exists yet.
-        Command::Scheduler(config, fds) => unsafe {
-            start_scheduler(*config, inherited_listeners(&fds)?)
-        },
-        // SAFETY: the startup contract transfers exclusive listener ownership.
-        Command::Server(config, fds) => unsafe {
-            start_activated_worker(*config, inherited_listeners(&fds)?)
-        },
-        #[cfg(all(target_os = "linux", feature = "dist-client"))]
-        // SAFETY: fresh executable startup transfers the inherited descriptors.
-        Command::Node(command) => unsafe { node::run(command) },
+        _ => bail!("Not an installation provisioning command"),
     }
 }
 
