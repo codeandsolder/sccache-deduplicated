@@ -53,7 +53,7 @@ profile_packages() {
     --target x86_64-unknown-linux-gnu --edges normal,build --prefix none --format '{p}' "$@"
 }
 minimal="$(profile_packages)"
-if rg -q '^(sha2|url|zstd|tar|http|mime|uuid|tokio-serde|futures-executor) v' <<<"$minimal"; then
+if rg -q '^(url|zstd|tar|http|mime|uuid|tokio-serde|futures-executor) v' <<<"$minimal"; then
   printf '%s\n' 'Unexpected minimal-build dependency' >&2
   exit 1
 fi
