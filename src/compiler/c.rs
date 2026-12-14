@@ -1262,6 +1262,7 @@ enum CSourceInput {
     },
     Stdin(Arc<[u8]>),
     CanonicalAssembly(Vec<u8>),
+    Probe(super::static_probe::Source),
 }
 
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -1303,7 +1304,8 @@ impl CSourceInput {
         match self {
             Self::Replay { stdin, .. } => stdin.clone(),
             Self::Stdin(bytes) => Some(Arc::clone(bytes)),
-            Self::File { .. } | Self::CanonicalAssembly(_) => None,
+            Self::Probe(source) if source.original == Path::new("-") => Some(source.bytes.clone()),
+            Self::File { .. } | Self::CanonicalAssembly(_) | Self::Probe(_) => None,
         }
     }
 }
@@ -1340,6 +1342,34 @@ struct CCompilation<I: CCompilerImpl> {
     compiler: I,
     cwd: PathBuf,
     env_vars: Vec<(OsString, OsString)>,
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) fn static_probe_compilation<I: CCompilerImpl>(
+    compiler: I,
+    executable: PathBuf,
+    parsed_args: ParsedArguments,
+    source: super::static_probe::Source,
+    cwd: PathBuf,
+    env_vars: Vec<(OsString, OsString)>,
+) -> Box<dyn Compilation> {
+    let relocate_native_object = super::canonical_native::relocatable_object(&parsed_args);
+    Box::new(CCompilation {
+        parsed_args,
+        eligibility: NativeEligibility::Ready,
+        native_resolution: None,
+        address_space: crate::build_runtime::AddressSpaceLayout::Inherited,
+        relocate_native_object,
+        relocate_split_dwarf: false,
+        gcov_delivery: None,
+        source: CSourceInput::Probe(source),
+        known_executables: Some(HashSet::new()),
+        empty_translation_unit: None,
+        executable,
+        compiler,
+        cwd,
+        env_vars,
+    })
 }
 
 /// Supported C compilers.
@@ -2275,6 +2305,59 @@ where
                 &parsed_args.common_args,
                 self.compiler.kind(),
             )?;
+        }
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        if let Some(preparation) = &native
+            && !super::c_driver_environment::opaque_driver_extension(&self.original_arguments)
+            && let Some(source) = super::static_probe::capture(
+                self.compiler.kind(),
+                &parsed_args,
+                &cwd,
+                self.stdin.as_ref(),
+                &env_vars,
+            )
+            && let Some(generation) = preparation.managed_compiler(&self.executable)?
+            && preparation
+                .qualify_static_probe(
+                    &self.executable,
+                    &cwd,
+                    &parsed_args,
+                    &source,
+                    &env_vars,
+                    pool,
+                )
+                .await?
+        {
+            // The input is actual source, not a guessed preprocessed stream.
+            // No local compiler is run. Native execution and the scheduler's
+            // runtime receipts establish the full dependency closure; the
+            // existing result cache owns both success and failure.
+            let key = sccache_binary_codec::encoding().digest(
+                b"sccache-static-source-replay-v1\0",
+                &(
+                    generation,
+                    self.executable_digest,
+                    &self.executable,
+                    source.identity(),
+                    source.logical_input(),
+                    format!("{:?}", parsed_args.language),
+                    &parsed_args.common_args,
+                    &parsed_args.preprocessor_args,
+                    &parsed_args.arch_args,
+                    &env_vars,
+                ),
+            )?;
+            return Ok(HashResult {
+                key: ContentId(key),
+                compilation: static_probe_compilation(
+                    self.compiler.clone(),
+                    self.executable.clone(),
+                    parsed_args,
+                    source,
+                    cwd,
+                    env_vars,
+                ),
+            });
         }
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         if native_identity
@@ -4561,6 +4644,14 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    fn native_diagnostic_source(&self) -> Option<(PathBuf, PathBuf)> {
+        match &self.source {
+            CSourceInput::Probe(source) => source.diagnostic_source(),
+            _ => None,
+        }
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
     fn native_stdin(&self) -> Option<Arc<[u8]>> {
         self.source.stdin()
     }
@@ -4595,6 +4686,16 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
                 ..self.parsed_args.clone()
             };
             &canonical
+        } else if let CSourceInput::Probe(source) = &self.source
+            && source.closed
+        {
+            path_transformer.add_root_mapping(self.cwd.clone(), super::static_probe::ROOT);
+            canonical = ParsedArguments {
+                input: source.logical_input(),
+                double_dash_input: false,
+                ..self.parsed_args.clone()
+            };
+            &canonical
         } else {
             &self.parsed_args
         };
@@ -4615,7 +4716,10 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
             native_source: {
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
                 {
-                    matches!(self.source, CSourceInput::Replay { .. })
+                    matches!(
+                        self.source,
+                        CSourceInput::Replay { .. } | CSourceInput::Probe(_)
+                    )
                 }
                 #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
                 {
@@ -4664,11 +4768,17 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
                 cwd: &self.cwd,
                 env_vars: &self.env_vars,
                 native_resolution: self.native_resolution.as_ref(),
-                native_source: matches!(self.source, CSourceInput::Replay { .. }),
+                native_source: matches!(
+                    self.source,
+                    CSourceInput::Replay { .. } | CSourceInput::Probe(_)
+                ),
             })?;
             physical.address_space = self.address_space;
             let physical = Box::new(physical.into_spec()?);
-            if matches!(self.source, CSourceInput::Replay { .. }) {
+            if matches!(
+                self.source,
+                CSourceInput::Replay { .. } | CSourceInput::Probe(_)
+            ) {
                 CPackagingPolicy::ProjectedSourceReplay(physical)
             } else {
                 CPackagingPolicy::ProjectedPreprocessed(physical)
@@ -4679,6 +4789,8 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
             } else {
                 CPackagingPolicy::ExactSourceReplay
             }
+        } else if matches!(self.source, CSourceInput::Probe(_)) {
+            CPackagingPolicy::RawProbe
         } else if matches!(
             self.compiler.kind(),
             CCompilerKind::Gcc | CCompilerKind::Clang
@@ -4822,6 +4934,7 @@ impl CInputsPackager {
         } = self;
         let mut inputs = pkg::CompilerInputs::new(path_transformer);
         let mut canonical = None;
+        let mut probe = None;
         let mut source_prefix_maps = None;
         match source {
             CSourceInput::File { path, bytes, .. } => {
@@ -4850,12 +4963,28 @@ impl CInputsPackager {
             }
             CSourceInput::CanonicalAssembly(bytes) => canonical = Some(bytes),
             CSourceInput::Stdin(_) => {}
+            CSourceInput::Probe(source) => {
+                if source.closed
+                    && source.original != Path::new("-")
+                    && source.original != Path::new("/dev/null")
+                {
+                    probe = Some((source.logical_input(), source.bytes));
+                }
+            }
         }
         for input_path in extra_hash_files.iter().chain(&extra_dist_files) {
             inputs.file(input_path, None)?;
         }
         let mut plan = inputs.into_native_input_plan()?;
         plan.source_prefix_maps = source_prefix_maps;
+        if let Some((path, bytes)) = probe {
+            use crate::build_runtime::{TreeMetadata, TreePath};
+            plan.mapping.add_bytes(
+                TreePath::new(path.as_os_str().as_encoded_bytes()[1..].to_vec())?,
+                bytes.to_vec(),
+                TreeMetadata::compiler_file(0o444),
+            )?;
+        }
         if let Some(assembly) = canonical {
             use crate::build_runtime::{TreeMetadata, TreePath};
             plan.mapping.add_bytes(
