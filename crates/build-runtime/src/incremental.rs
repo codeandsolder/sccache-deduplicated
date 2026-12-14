@@ -131,16 +131,6 @@ fn option_value<'a>(
     Ok(Some(suffix.strip_prefix(b"=").unwrap_or(suffix)))
 }
 
-fn remap_coordinate(value: &[u8], root: Option<&VersionedSource<'_>>) -> Vec<u8> {
-    let Some(separator) = value.iter().rposition(|&byte| byte == b'=') else {
-        return value.to_vec();
-    };
-    let mut mapped = source_coordinate(&value[..separator], root);
-    mapped.push(b'=');
-    mapped.extend(source_coordinate(&value[separator + 1..], root));
-    mapped
-}
-
 struct StableArguments {
     arguments: Vec<Vec<u8>>,
     metadata: Vec<Vec<u8>>,
@@ -191,7 +181,10 @@ fn stable_arguments(
         if let Some(option) = option_value(argument, b"-Z", &mut args)? {
             // An assertion about the seed is not a different seed. rustc
             // treats this option as untracked in its dep-graph identity.
-            if !option.starts_with(b"assert-incr-state=") {
+            if !option.starts_with(b"assert-incr-state=")
+                && !option.starts_with(b"remap-cwd-prefix=")
+                && !option.starts_with(b"remap_cwd_prefix=")
+            {
                 stable.extend([b"-Z".to_vec(), option.to_vec()]);
             }
             continue;
@@ -226,11 +219,9 @@ fn stable_arguments(
             stable.push(kind.to_vec());
             continue;
         }
-        if let Some(remap) = option_value(argument, b"--remap-path-prefix", &mut args)? {
-            stable.extend([
-                b"--remap-path-prefix".to_vec(),
-                remap_coordinate(remap, root),
-            ]);
+        if option_value(argument, b"--remap-path-prefix", &mut args)?.is_some()
+            || option_value(argument, b"--remap-path-scope", &mut args)?.is_some()
+        {
             continue;
         }
         stable.push(source_coordinate(argument, root));
@@ -242,28 +233,6 @@ fn stable_arguments(
         arguments: stable,
         metadata,
     })
-}
-
-fn stable_environment(environment: &BTreeMap<Vec<u8>, Vec<u8>>) -> Vec<(Vec<u8>, Vec<u8>)> {
-    environment
-        .iter()
-        .filter_map(|(name, value)| {
-            if name.starts_with(b"CARGO_PKG_VERSION")
-                || matches!(
-                    name.as_slice(),
-                    b"OUT_DIR" | b"CARGO_MANIFEST_DIR" | b"CARGO_MANIFEST_PATH"
-                )
-                || name.starts_with(b"CARGO_BIN_EXE_")
-                || name.starts_with(b"DEP_")
-            {
-                // Generated artifacts, versions, and their paths are actual
-                // compiler inputs, not the identity of a retention family.
-                return None;
-            }
-            let value = value.clone();
-            Some((name.clone(), value))
-        })
-        .collect()
 }
 
 impl ExecutionSpec {
@@ -316,7 +285,7 @@ impl ExecutionSpec {
     ///
     /// # Errors
     /// The reserved session argument conflicts with a declared path or the
-    /// command has no complete compiler toolchain layer.
+    /// command has no selected compiler identity.
     pub fn rust_incremental_family(&self) -> Result<Option<ContentId>> {
         Ok(self
             .rust_incremental_identity()?
@@ -339,9 +308,15 @@ impl ExecutionSpec {
                     &command.environment,
                 )
             });
-        let stable = stable_arguments(&command.arguments, root.as_ref())?;
-        let environment = stable_environment(&command.environment);
-        let cwd = source_coordinate(command.cwd.as_bytes(), root.as_ref());
+        let local = VersionedSource {
+            root: command
+                .environment
+                .get(b"CARGO_MANIFEST_DIR".as_slice())
+                .map_or(command.cwd.as_bytes(), Vec::as_slice),
+            coordinate: b"/source".to_vec(),
+        };
+        let source_root = root.as_ref().unwrap_or(&local);
+        let stable = stable_arguments(&command.arguments, Some(source_root))?;
         let executable = command.executable.as_bytes();
         let driver = executable
             .rsplit(|&byte| byte == b'/')
@@ -365,34 +340,15 @@ impl ExecutionSpec {
             "private incremental session conflicts with declared filesystem paths"
         );
         let toolchain = self
-            .root
-            .recipe
-            .layers
-            .first()
-            .filter(|layer| layer.source.is_none() && layer.destination.is_none())
-            .context("incremental session requires a complete toolchain layer")?;
+            .incremental_toolchain
+            .context("incremental session requires the selected compiler identity")?;
         let family = ContentId(typed_digest(
-            b"sccache-rust-incremental-family-v2\0",
-            &(
-                self.platform,
-                &command.executable,
-                cwd,
-                command.umask,
-                stable.arguments,
-                environment,
-            ),
+            b"sccache-rust-incremental-family-v3\0",
+            &(driver, stable.arguments),
         )?);
-        let family = if command.address_space == crate::AddressSpaceLayout::NonRandomized {
-            ContentId(typed_digest(
-                b"sccache-rust-incremental-nonrandomized-layout-v1\0",
-                &family,
-            )?)
-        } else {
-            family
-        };
         let disambiguator = ContentId(typed_digest(
-            b"sccache-rust-incremental-disambiguator-v8\0",
-            &(toolchain.tree, stable.metadata),
+            b"sccache-rust-incremental-disambiguator-v9\0",
+            &(toolchain, stable.metadata),
         )?);
         Ok(Some(IncrementalIdentity {
             family,

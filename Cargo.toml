@@ -238,7 +238,7 @@ repository = "https://github.com/codeandsolder/sccache-deduplicated"
 publish = false
 
 [workspace.dependencies]
-lurkmoar = { git = "https://github.com/codeandsolder/lurkmoar-rs", rev = "6d4e0a15e8b31635319b0ba39f764c5844f4b9ba", default-features = false }
+lurkmoar = { git = "https://github.com/codeandsolder/lurkmoar-rs", rev = "fbca25439bcb48a5f38f5d859eab69b178b9ce53", default-features = false }
 jsonwebtoken-btls = { git = "https://github.com/codeandsolder/btls-fast.git", branch = "main", default-features = false }
 btls = { git = "https://github.com/codeandsolder/btls-fast.git", branch = "main", default-features = false }
 tokio-btls = { git = "https://github.com/codeandsolder/btls-fast.git", branch = "main", default-features = false }

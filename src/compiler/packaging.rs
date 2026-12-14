@@ -139,6 +139,13 @@ impl DeferredToolchain {
         }
     }
 
+    pub(super) const fn managed_rust_identity(&self) -> Option<ContentId> {
+        match self {
+            Self::Rust(toolchain, _) => toolchain.managed_implementation,
+            _ => None,
+        }
+    }
+
     pub(super) fn managed_covers_inputs(
         &self,
         environment: &crate::server::shared::installations::ManagedEnvironment,
@@ -214,6 +221,8 @@ impl DeferredToolchain {
                     | CPackagingPolicy::Preprocessed
                     | CPackagingPolicy::ProjectedPreprocessed(_)
                     | CPackagingPolicy::SourceReplay
+                    | CPackagingPolicy::RawProbe
+                    | CPackagingPolicy::ProjectedSourceReplay(_)
             ) | Self::Rust(_, RustResultPolicy::Semantic)
         )
         .then(|| CompilerResultIdentity { semantic: *key })

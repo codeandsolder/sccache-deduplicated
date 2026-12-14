@@ -1953,7 +1953,7 @@ dependencies = [
 [[package]]
 name = "lurkmoar"
 version = "0.1.0"
-source = "git+https://github.com/codeandsolder/lurkmoar-rs?rev=6d4e0a15e8b31635319b0ba39f764c5844f4b9ba#6d4e0a15e8b31635319b0ba39f764c5844f4b9ba"
+source = "git+https://github.com/codeandsolder/lurkmoar-rs?rev=fbca25439bcb48a5f38f5d859eab69b178b9ce53#fbca25439bcb48a5f38f5d859eab69b178b9ce53"
 dependencies = [
  "bytes",
  "flate2",

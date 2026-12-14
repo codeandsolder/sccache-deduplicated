@@ -72,6 +72,7 @@ fn assignment(marker: u8) -> Result<NativeAssignment> {
             late_link: None,
             runtime_dependencies: sccache_build::wire::RuntimeDependencies::Static,
             rust_argument_offset: None,
+            incremental_toolchain: None,
             early_outputs: std::collections::BTreeSet::new(),
             compiler_result: None,
             working_inputs: std::collections::BTreeSet::new(),

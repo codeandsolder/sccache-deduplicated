@@ -1541,7 +1541,7 @@ where
         ))
     }
 
-    pub(super) fn with_identity(
+    pub(super) const fn with_identity(
         compiler: I,
         executable: PathBuf,
         digest: ContentId,
@@ -1549,12 +1549,7 @@ where
     ) -> Self {
         Self {
             executable,
-            executable_digest: compiler.version().map_or(digest, |version| {
-                let mut m = CompilerKeyHasher::new();
-                m.update(digest.as_bytes());
-                m.update(version.as_bytes());
-                m.finish()
-            }),
+            executable_digest: digest,
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             script_driver,
             compiler,
@@ -2305,7 +2300,8 @@ where
                 self.stdin.as_ref(),
                 &env_vars,
             )
-            && let Some(generation) = preparation.managed_compiler(&self.executable)?
+            && let Some(compiler_identity) =
+                preparation.managed_compiler_identity(&self.executable)?
             && preparation
                 .qualify_static_probe(
                     &self.executable,
@@ -2324,11 +2320,9 @@ where
             let key = sccache_binary_codec::encoding().digest(
                 b"sccache-static-source-replay-v1\0",
                 &(
-                    generation,
-                    self.executable_digest,
-                    &self.executable,
+                    compiler_identity,
                     source.identity(),
-                    source.logical_input(),
+                    source.original == Path::new("-"),
                     format!("{:?}", parsed_args.language),
                     &parsed_args.common_args,
                     &parsed_args.preprocessor_args,
@@ -2501,7 +2495,7 @@ where
         ))]
         let managed_generation = native
             .as_ref()
-            .map(|preparation| preparation.managed_compiler(&self.executable))
+            .map(|preparation| preparation.managed_compiler_identity(&self.executable))
             .transpose()?
             .flatten();
         #[cfg(all(
@@ -2512,8 +2506,8 @@ where
         let native_toolchain = if let Some(generation) = managed_generation {
             Some(CCompilerIdentity {
                 executables: HashSet::new(),
-                driver: self.executable_digest,
-                implementation: vec![generation],
+                driver: generation,
+                implementation: Vec::new(),
                 assembler: None,
             })
         } else if let Some(preparation) = native.clone()
@@ -3236,11 +3230,6 @@ where
                 |paths| paths.map_bytes(&directory).into_owned(),
             )
         });
-        if native_identity && debug_compilation_dir.is_none() && !native_source {
-            // Debug path flags and prefix-map operands are delivery metadata.
-            // Any actual preprocessor macro effect is already in its output.
-            common_and_arch_args.retain(|arg| !debug_path_option(arg));
-        }
         if canonical_section_assembly {
             // The synthetic section-only input has no source locations.
             // Remove the same maps from execution, not just its identity.
@@ -3445,11 +3434,6 @@ where
                 projection,
             }
         });
-        if let Some(identity) = canonical_native.as_ref().and_then(|paths| {
-            paths.builtin_file_identity(&preprocessor_output, &key_args, &cwd, self.compiler.kind())
-        }) {
-            extra_hashes.push(identity);
-        }
         let mapped_input = analysis.key_bytes;
         let key_input = if native_identity {
             if !relocate_native_object && !relocate_split_dwarf && !relocate_gcov {
@@ -3479,8 +3463,6 @@ where
                 || {
                     if exact_source_coordinates {
                         Cow::Borrowed(preprocessor_output.as_slice())
-                    } else if debug_compilation_dir.is_some() || native_source {
-                        Cow::Borrowed(mapped_input.as_ref())
                     } else {
                         NativeSourcePaths::native_line_marker_identity(&mapped_input)
                     }
@@ -3539,12 +3521,6 @@ where
                 .with_native_output_policy(
                     native_identity.then_some((relocate_native_object, canonical_section_assembly)),
                 )
-                .with_input_file_name(if canonical_section_assembly {
-                    None
-                } else {
-                    hashed_input_file_name(self.parsed_args.language, &self.parsed_args.input)
-                })
-                .with_debug_compilation_dir(debug_compilation_dir.as_deref())
                 .compute()
         };
         let key = compute_key(&common_and_arch_args, &key_input);
@@ -5818,20 +5794,6 @@ mod reachable_stage_tests {
     }
 }
 
-pub(super) const INPUT_FILE_NAME_DOMAIN: &[u8] = b"c-input-file-name-v1";
-
-/// The file name of `input` to put in the hash key, if any.
-///
-/// The inputs of nvcc's device-code steps are its own temporaries, named after
-/// the source, and identical device code from different sources is meant to be
-/// shared.
-/// The exact directory emitted as debug compilation metadata, after the
-/// compiler's last matching prefix-map rule. Worktrees may safely share C/C++
-/// objects without debug information or when their debug directories map to
-/// the same path, but not when emitted `DW_AT_comp_dir` would differ.
-///
-/// The original (not previously transformed) path is tested against each
-/// mapping, with the last match winning; both GCC and Clang use this order.
 /// These switches select a debugging information level on GCC/Clang.
 /// Modifiers such as `-gcolumn-info`, `-gz`, and `-gstrict-dwarf` do not
 /// enable it by themselves; treating every `-g*` option as an enabler would
@@ -5929,15 +5891,8 @@ fn effective_debug_compilation_dir(
     Some(effective)
 }
 
-pub(super) fn hashed_input_file_name(language: Language, input: &Path) -> Option<&OsStr> {
-    match language {
-        Language::CudaFE | Language::Ptx | Language::Cubin => None,
-        _ => input.file_name(),
-    }
-}
-
 /// The cache is versioned by the inputs to `HashKeyParams::compute`.
-pub const CACHE_VERSION: &[u8] = b"21";
+pub const CACHE_VERSION: &[u8] = b"22";
 
 /// Environment variables that are factored into the cache key.
 static CACHED_ENV_VARS: LazyLock<HashSet<&'static OsStr>> = LazyLock::new(|| {
@@ -5979,6 +5934,32 @@ fn canonical_argument_bytes<'a>(
     })
 }
 
+// Use the same normalized argument sequence for hashing and diagnostics.
+fn semantic_argument_bytes<'a>(
+    arguments: &'a [OsString],
+    basedirs: &'a [Vec<u8>],
+) -> Vec<Cow<'a, [u8]>> {
+    let arguments = canonical_argument_bytes(arguments, basedirs).zip(arguments);
+    let mut literal = false;
+    let mut skip = false;
+    arguments
+        .filter_map(|(bytes, argument)| {
+            if std::mem::take(&mut skip) {
+                return None;
+            }
+            if std::mem::take(&mut literal) {
+                return Some(bytes);
+            }
+            literal = matches!(argument.as_encoded_bytes(), b"-D" | b"/D" | b"-U" | b"/U");
+            if argument == "-fdebug-compilation-dir" {
+                skip = true;
+                return None;
+            }
+            (!debug_path_option(argument)).then_some(bytes)
+        })
+        .collect::<Vec<_>>()
+}
+
 /// Distinguish length and payload even when arbitrary, non-UTF8 bytes occur.
 pub(super) fn hash_length_prefixed(m: &mut CompilerKeyHasher, bytes: &[u8]) {
     m.update(&(bytes.len() as u128).to_le_bytes());
@@ -6003,13 +5984,6 @@ pub(super) fn hash_auxiliary_inputs(
     } else {
         m.update(&[0]);
     }
-}
-
-/// A source filename is embedded in some C objects but not in others.
-/// Keep presence distinct from the next hash field, even for empty names.
-pub(super) fn hash_input_file_name_marker(m: &mut CompilerKeyHasher, present: bool) {
-    m.delimiter(INPUT_FILE_NAME_DOMAIN);
-    m.update(&[u8::from(present)]);
 }
 
 /// Hash the effective compiler environment dependencies, not the order
@@ -6061,8 +6035,6 @@ pub struct HashKeyParams<'a> {
     basedirs: &'a [Vec<u8>],
     assembler_digest: Option<ContentId>,
     native_output_policy: Option<(bool, bool)>,
-    input_file_name: Option<&'a OsStr>,
-    debug_compilation_dir: Option<&'a [u8]>,
 }
 
 impl<'a> HashKeyParams<'a> {
@@ -6092,8 +6064,6 @@ impl<'a> HashKeyParams<'a> {
             basedirs: &[],
             assembler_digest: None,
             native_output_policy: None,
-            input_file_name: None,
-            debug_compilation_dir: None,
         }
     }
 
@@ -6133,19 +6103,6 @@ impl<'a> HashKeyParams<'a> {
         self
     }
 
-    /// Sets the file name, without its directory, of the source being compiled.
-    pub const fn with_input_file_name(mut self, input_file_name: Option<&'a OsStr>) -> Self {
-        self.input_file_name = input_file_name;
-        self
-    }
-
-    /// Adds the effective debug compilation directory when debug metadata
-    /// includes one. Omitting it preserves nondebug cache identity.
-    pub const fn with_debug_compilation_dir(mut self, directory: Option<&'a [u8]>) -> Self {
-        self.debug_compilation_dir = directory;
-        self
-    }
-
     /// Computes the hash key based on the configured parameters.
     ///
     /// If `basedirs` are provided, paths in the preprocessor output will be normalized by
@@ -6167,7 +6124,12 @@ impl<'a> HashKeyParams<'a> {
         m.audit_field("sccache.key.language");
         m.update(self.language.as_str().as_bytes());
         m.audit_field("sccache.key.arguments");
-        hash_arguments(&mut m, self.arguments, self.basedirs);
+        let arguments = semantic_argument_bytes(self.arguments, self.basedirs);
+        m.delimiter(b"c-argv-v1");
+        m.update(&(arguments.len() as u128).to_le_bytes());
+        for argument in arguments {
+            hash_length_prefixed(&mut m, &argument);
+        }
         m.audit_field("sccache.key.auxiliary");
         hash_auxiliary_inputs(&mut m, self.extra_hashes, self.assembler_digest);
         m.audit_field("sccache.key.native_output_policy");
@@ -6176,29 +6138,8 @@ impl<'a> HashKeyParams<'a> {
         } else {
             m.update(&[0]);
         }
-        // The compiler writes the source's file name into the object (the
-        // STT_FILE symbol on ELF), and -P leaves it out of the preprocessed
-        // output, so two sources that preprocess the same would share an
-        // object naming only one of them. The directory is left out: the
-        // symbol does not record it, and keeping it would cost cache hits
-        // across checkouts.
-        m.audit_field("sccache.key.input_basename");
-        hash_input_file_name_marker(&mut m, self.input_file_name.is_some());
-        if let Some(input_file_name) = self.input_file_name {
-            hash_length_prefixed(&mut m, input_file_name.as_encoded_bytes());
-        }
-
         m.audit_field("sccache.key.environment");
         hash_cached_env_vars(&mut m, self.env_vars, &CACHED_ENV_VARS);
-
-        // Version only the debug-dependent keys: objects without debug data
-        // retain their existing cache identity, while old unsafe debug hits
-        // cannot alias the additional domain and directory payload.
-        m.audit_field("sccache.key.debug_compdir");
-        if let Some(dir) = self.debug_compilation_dir {
-            m.delimiter(b"c-effective-debug-compdir-v1");
-            hash_length_prefixed(&mut m, dir);
-        }
 
         // Strip basedirs from preprocessor output if configured
         let preprocessor_output_to_hash = strip_basedirs(self.preprocessor_output, self.basedirs);
@@ -6215,7 +6156,7 @@ impl<'a> HashKeyParams<'a> {
 
     fn input_evidence(&self) -> Vec<(String, ContentId)> {
         use super::input_evidence::indexed_fields;
-        let canonical = canonical_argument_bytes(self.arguments, self.basedirs).collect::<Vec<_>>();
+        let canonical = semantic_argument_bytes(self.arguments, self.basedirs);
         let arguments = canonical.iter().map(|bytes| ContentId::of(bytes));
         let auxiliary = self.extra_hashes.iter().copied();
         indexed_fields("arguments", arguments)
@@ -6223,7 +6164,7 @@ impl<'a> HashKeyParams<'a> {
             .chain(indexed_fields("auxiliary", auxiliary))
             .chain(super::input_evidence::c_option_families(
                 self.arguments,
-                &canonical,
+                &canonical_argument_bytes(self.arguments, self.basedirs).collect::<Vec<_>>(),
             ))
             .collect()
     }
@@ -7614,30 +7555,17 @@ ASSEMBLE("nop");
     }
 
     #[test]
-    fn debug_compilation_directory_changes_only_debug_dependent_cache_keys() {
-        let args = ovec!["-g"];
-        let key = |directory: Option<&[u8]>| {
-            HashKeyParams::new(
-                ContentId::of(b"cc"),
-                Language::C,
-                &args,
-                b"same-preprocessed-source",
-            )
-            .with_debug_compilation_dir(directory)
-            .compute()
+    fn debug_paths_do_not_partition_compilation_results() {
+        let key = |directory: &str, debug: &str| {
+            let arguments = vec![
+                OsString::from(debug),
+                OsString::from(format!("-fdebug-compilation-dir={directory}")),
+                OsString::from(format!("-fdebug-prefix-map={directory}=.")),
+            ];
+            HashKeyParams::new(ContentId::of(b"cc"), Language::C, &arguments, b"source").compute()
         };
-        assert_ne!(key(Some(b"/build/a")), key(Some(b"/build/b")));
-        assert_eq!(key(Some(b"/virtual")), key(Some(b"/virtual")));
-        assert_eq!(
-            key(None),
-            HashKeyParams::new(
-                ContentId::of(b"cc"),
-                Language::C,
-                &args,
-                b"same-preprocessed-source"
-            )
-            .compute(),
-        );
+        assert_eq!(key("/worktree-a", "-g"), key("/worktree-b", "-g"));
+        assert_ne!(key("/worktree-a", "-g"), key("/worktree-a", "-g0"));
     }
 
     #[test]
@@ -7680,52 +7608,6 @@ ASSEMBLE("nop");
             .with_assembler_digest(None)
             .compute();
         assert_eq!(h1, h4);
-    }
-
-    #[test]
-    fn test_input_file_name_differs() {
-        let args = ovec!["a", "b", "c"];
-        let hash_for = |input: &str| {
-            HashKeyParams::new(ContentId::of(b"abcd"), Language::C, &args, b"")
-                .with_input_file_name(Path::new(input).file_name())
-                .compute()
-        };
-        assert_neq!(hash_for("alpha.c"), hash_for("beta.c"));
-        assert_eq!(hash_for("alpha.c"), hash_for("src/alpha.c"));
-        assert_eq!(hash_for("/a/alpha.c"), hash_for("/b/alpha.c"));
-    }
-
-    #[test]
-    fn test_device_code_input_file_name_ignored() {
-        let args = ovec!["a", "b", "c"];
-        let hash_for = |language: Language, input: &str| {
-            HashKeyParams::new(ContentId::of(b"abcd"), language, &args, b"device code")
-                .with_input_file_name(hashed_input_file_name(language, Path::new(input)))
-                .compute()
-        };
-        // nvcc names the inputs of its device-code steps after the source, so
-        // two sources with the same device code must still share these entries.
-        assert_eq!(
-            hash_for(Language::CudaFE, "alpha.cpp1.ii"),
-            hash_for(Language::CudaFE, "beta.cpp1.ii")
-        );
-        assert_eq!(
-            hash_for(Language::Ptx, "alpha.cpp1.ii"),
-            hash_for(Language::Ptx, "beta.cpp1.ii")
-        );
-        assert_eq!(
-            hash_for(Language::Cubin, "alpha.ptx"),
-            hash_for(Language::Cubin, "beta.ptx")
-        );
-        // Everything else keeps the file name in the key.
-        assert_neq!(
-            hash_for(Language::C, "alpha.c"),
-            hash_for(Language::C, "beta.c")
-        );
-        assert_neq!(
-            hash_for(Language::Cuda, "alpha.cu"),
-            hash_for(Language::Cuda, "beta.cu")
-        );
     }
 
     #[test]
