@@ -218,11 +218,16 @@ impl Request {
 }
 
 impl Prepared {
-    fn preflight(self, store: &NativeStore, read: &ReadTransaction) -> Option<Validated> {
+    fn preflight(
+        self,
+        store: &NativeStore,
+        read: &ReadTransaction,
+        publication: &mut Publication,
+    ) -> Option<Validated> {
         match self {
             Self::Tree(work) => work
                 .advance(|tree| {
-                    if tree.preflight(store, read)? {
+                    if tree.preflight(store, read, publication)? {
                         Ok(PublicationProgress::Complete(tree.lease(store)?))
                     } else {
                         Ok(PublicationProgress::Continue(tree))
@@ -231,7 +236,7 @@ impl Prepared {
                 .map(Validated::Tree),
             Self::Result(work) => work
                 .advance(|result| {
-                    let plan = result.preflight(store, read)?;
+                    let plan = result.preflight(store, read, publication)?;
                     if plan.unchanged {
                         Ok(PublicationProgress::Complete(result.lease(store)?))
                     } else {
@@ -247,14 +252,20 @@ impl Prepared {
 }
 
 impl Validated {
-    fn revalidate(&self, store: &NativeStore, write: &WriteTransaction) -> Result<()> {
+    fn revalidate(
+        &self,
+        store: &NativeStore,
+        write: &WriteTransaction,
+        publication: &mut Publication,
+    ) -> Result<()> {
         match self {
             Self::Tree(_) => Ok(()),
-            Self::Result(work) => {
-                work.payload
-                    .result
-                    .revalidate_replacement(store, write, &work.payload.plan)
-            }
+            Self::Result(work) => work.payload.result.revalidate_replacement(
+                store,
+                write,
+                &work.payload.plan,
+                publication,
+            ),
         }
     }
 
@@ -428,20 +439,20 @@ impl NativeStore {
         }
         let _mutation = self.inner.lock_mutations()?;
         let read = self.inner.db.begin_read()?;
+        let mut publication = Publication::default();
         validated.extend(
             prepared
                 .drain(..)
-                .filter_map(|request| request.preflight(self, &read)),
+                .filter_map(|request| request.preflight(self, &read, &mut publication)),
         );
         drop(read);
         if validated.is_empty() {
             return Ok(());
         }
         let write = self.inner.db.begin_write()?;
-        let mut publication = Publication::default();
         let mut index = 0;
         while index < validated.len() {
-            if let Err(error) = validated[index].revalidate(self, &write) {
+            if let Err(error) = validated[index].revalidate(self, &write, &mut publication) {
                 validated.remove(index).fail(error);
             } else {
                 validated[index].attach(self, &write, &mut publication)?;

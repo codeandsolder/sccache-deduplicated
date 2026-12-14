@@ -853,7 +853,57 @@ async fn mixed_result_and_tree_publications_share_one_durable_transaction() -> R
     assert_eq!(store.stats()?.blobs, 1);
     assert_eq!(store.stats()?.actions, 2);
     assert_eq!(store.stats()?.results, 1);
+    assert_eq!(store.take_reservation_work().probes, 0);
     assert_eq!(store.evict(action("a").key()?)?, Eviction::Pinned);
+    Ok(())
+}
+
+#[tokio::test]
+async fn publication_reuses_resident_checks_only_for_the_current_batch() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = NativeStore::open(dir.path())?;
+    let stage = store.stage(&b"shared resident content"[..])?;
+    let blob = stage.reference();
+    let manifest = result(blob);
+    store.publish(
+        &action("initial"),
+        &manifest,
+        vec![stage],
+        ActionMode::Reuse,
+    )?;
+    store.take_reservation_work();
+    let tree = NativeStore::blob_retention_manifest(blob)?;
+    let (a, b, retained) = tokio::join!(
+        store.publish_pinned_async(
+            action("alias-a"),
+            manifest.clone(),
+            vec![],
+            ActionMode::Reuse,
+            ()
+        ),
+        store.publish_pinned_async(
+            action("alias-b"),
+            manifest.clone(),
+            vec![],
+            ActionMode::Reuse,
+            ()
+        ),
+        store.publish_tree_pinned_async(tree, vec![], ()),
+    );
+    let (a, b, retained) = (a?, b?, retained?);
+    assert_eq!(store.take_reservation_work().probes, 1);
+    for lease in [&a, &b] {
+        let mut bytes = Vec::new();
+        lease.open_blob(blob.id)?.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, b"shared resident content");
+    }
+    drop((a, b, retained));
+    fs::remove_file(store.inner.generated_blob_path(blob.id))?;
+    assert!(
+        store
+            .publish(&action("next"), &manifest, vec![], ActionMode::Reuse)
+            .is_err()
+    );
     Ok(())
 }
 
@@ -1297,9 +1347,9 @@ fn cross_encoding_repair_is_atomic_for_old_and_new_index_snapshots() -> Result<(
                 vec![replacement],
                 ActionMode::Reuse,
             )?;
-            let plan = prepared.preflight(&store, &before)?;
-            let write = store.inner.db.begin_write()?;
             let mut publication = Publication::default();
+            let plan = prepared.preflight(&store, &before, &mut publication)?;
+            let write = store.inner.db.begin_write()?;
             prepared.attach(&store, &write, &mut publication, &plan)?;
             assert!(new_path.is_file());
             assert!(!old_path.exists());
@@ -1370,10 +1420,10 @@ fn aborted_cross_encoding_repair_never_adopts_an_uncommitted_representation() ->
                 vec![staged],
                 ActionMode::Reuse,
             )?;
-            let plan = prepared.preflight(&store, &read)?;
+            let mut publication = Publication::default();
+            let plan = prepared.preflight(&store, &read, &mut publication)?;
             drop(read);
             let write = store.inner.db.begin_write()?;
-            let mut publication = Publication::default();
             prepared.attach(&store, &write, &mut publication, &plan)?;
             assert!(encoded_path.exists());
             if interrupted {
