@@ -23,6 +23,10 @@ run_inventory() {
     --no-fail-fast --no-tests=fail "$@"
 }
 tier="${1:?expected routine, focused, archive, release-core, release-final or smoke}"
+# Local/routine builds opt into native compilation; the release archive uses the shared package.
+case "$tier" in
+  routine) args+=(--features sccache/btls-source-build) ;;
+esac
 case "$tier" in
   routine)
     # Expensive external-toolchain, large-payload and storage stress tests
@@ -118,7 +122,7 @@ case "$tier" in
     # Compile only the selected test target and its actual application
     # subject. A manual selection never changes the ordinary PR/release gates.
     compile_inventory --locked -p sccache --target x86_64-unknown-linux-gnu \
-      --no-default-features --features dist-tests --cargo-profile ci "${selection[@]}"
+      --no-default-features --features dist-tests,btls-source-build --cargo-profile ci "${selection[@]}"
     run_inventory --run-ignored all --success-output immediate -E "$filter"
     exit
     ;;

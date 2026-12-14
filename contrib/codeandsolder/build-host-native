@@ -30,6 +30,8 @@ export CFLAGS="-march=native" CXXFLAGS="-march=native"
 export SCCACHE_START_SERVER=0 SCCACHE_NO_AUTO_START_SERVER=1
 rustup target add --toolchain "$rust_toolchain" wasm32-unknown-unknown
 (
+    scripts/btls-native-package build "$tmp/btls-native" "$target" "$rust_toolchain"
+    BORING_BSSL_PATH="$tmp/btls-native" BORING_BSSL_ASSUME_PATCHED=1 \
     CARGO_TARGET_DIR="$tmp/native-target" env -u RUSTC -u RUSTDOC cargo +"$rust_toolchain" build --locked --release --target "$target" --no-default-features --features "$features" --bin sccache
 ) &
 native_pid=$!
