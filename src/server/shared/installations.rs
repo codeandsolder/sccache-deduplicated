@@ -179,6 +179,7 @@ pub(super) struct Mounted {
     root: RetainedTreeMetadata,
     root_manifest: File,
     groups: Groups,
+    _component_leases: Vec<Arc<crate::build_runtime::TreeLease>>,
 }
 
 enum InstallationSource {
@@ -342,7 +343,7 @@ impl Installations {
         compilers: BTreeMap<TreePath, crate::build_runtime::CompilerDriver>,
     ) -> Result<()> {
         let generation = identity(mount.root())?;
-        let mounted = Self::describe(InstallationSource::Mount(mount), targets, compilers)?;
+        let mounted = Self::describe(InstallationSource::Mount(mount), targets, compilers, None)?;
         ensure!(
             generations.insert(generation, mounted).is_none(),
             "duplicate installation generation"
@@ -355,17 +356,18 @@ impl Installations {
         source: InstallationSource,
         targets: BTreeSet<String>,
         compilers: crate::build_runtime::CompilerDescriptors,
+        image_store: Option<&crate::build_runtime::NativeStore>,
     ) -> Result<Arc<Mounted>> {
         let tree = source.lease().manifest();
         let mut groups = Groups::new(tree)?;
-        #[cfg(feature = "dist-server")]
-        let layout = if matches!(&source, InstallationSource::Image { .. }) {
-            Some(layout::ImageLayout::publish(tree, &mut groups)?)
-        } else {
-            None
-        };
-        #[cfg(not(feature = "dist-server"))]
-        let layout = None;
+        let mut component_leases = Vec::new();
+        let layout = image_store
+            .map(|store| -> Result<_> {
+                let layout = layout::ImageLayout::publish(tree, &mut groups)?;
+                component_leases = layout.retain(store, &groups)?;
+                Ok(layout)
+            })
+            .transpose()?;
         let index = Index::new(
             source.lease().id(),
             tree,
@@ -384,6 +386,7 @@ impl Installations {
             root,
             root_manifest,
             groups,
+            _component_leases: component_leases,
         }))
     }
 

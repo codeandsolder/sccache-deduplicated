@@ -39,6 +39,31 @@ impl ImageLayout {
         })
     }
 
+    /// Publish the component identities in the same CAS that already holds
+    /// the complete image. No archive or individual file is transferred.
+    /// Keep these indexed roots alive for the lifetime of the generation.
+    #[cfg(any(feature = "dist-server", test))]
+    pub(super) fn retain(
+        &self,
+        store: &crate::build_runtime::NativeStore,
+        groups: &super::libraries::Groups,
+    ) -> Result<Vec<std::sync::Arc<crate::build_runtime::TreeLease>>> {
+        std::iter::once(self.residual)
+            .chain(self.components.values().copied())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|id| {
+                if let Some(lease) = store.lookup_shared_tree(id)? {
+                    return Ok(lease);
+                }
+                let tree = groups.get(&id)?.manifest.manifest();
+                let lease = store.publish_tree_pinned(tree, Vec::new())?;
+                ensure!(lease.id() == id, "image component identity changed");
+                Ok(std::sync::Arc::new(lease))
+            })
+            .collect()
+    }
+
     pub(super) fn prepare(&self, proof: &Proof) -> Result<PreparedImageLayout> {
         let ids = std::iter::once(self.residual)
             .chain(self.components.values().copied())
@@ -208,6 +233,36 @@ mod tests {
             },
             blob,
         ))
+    }
+
+    #[test]
+    fn published_components_are_resident_without_staging_their_bytes_again() -> Result<()> {
+        let (generation, _) = sample_generation()?;
+        let temp = tempfile::tempdir()?;
+        let store = crate::build_runtime::NativeStore::open(&temp.path().join("store"))?;
+        let bytes = store.stage(&b"system"[..])?;
+        let _whole = store.publish_tree_pinned(&generation, vec![bytes])?;
+        let mut groups = super::super::libraries::Groups::default();
+        let layout = ImageLayout::publish(&generation, &mut groups)?;
+        let retained = layout.retain(&store, &groups)?;
+        let expected = std::iter::once(layout.residual)
+            .chain(layout.components.values().copied())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            retained
+                .iter()
+                .map(|lease| lease.id())
+                .collect::<BTreeSet<_>>(),
+            expected
+        );
+        for id in expected {
+            let lease = store
+                .lookup_shared_tree(id)?
+                .context("missing indexed component")?;
+            assert!(lease.is_indexed());
+            assert!(lease.holds_tree(id));
+        }
+        Ok(())
     }
 
     #[test]
