@@ -943,6 +943,7 @@ fn rejects_symlink_and_fifo_outputs_without_following_or_blocking() -> Result<()
         files: BTreeMap::new(),
         staged: BTreeMap::new(),
         budget: None,
+        encoding: BlobEncoding::ZstdChunks,
         remaining: 100,
         scratch: dir.path().to_path_buf(),
     };
@@ -1145,6 +1146,7 @@ fn main() {{
                 files: BTreeMap::new(),
                 staged: BTreeMap::new(),
                 budget: None,
+                encoding: BlobEncoding::ZstdChunks,
                 remaining: 16 * 1024 * 1024,
                 scratch: self.root.path().to_owned(),
             },
@@ -1347,6 +1349,7 @@ fn generated_output_content_identity_ignores_capture_timestamps_and_modes() -> R
             files: BTreeMap::new(),
             staged: BTreeMap::new(),
             budget: None,
+            encoding: BlobEncoding::ZstdChunks,
             remaining: 4096,
             scratch: tmp.path().to_owned(),
         };
@@ -1444,6 +1447,7 @@ async fn captured_output_publication_reuses_original_inode() -> Result<()> {
         files: BTreeMap::new(),
         staged: BTreeMap::new(),
         budget: Some(store.reserve_staging(4096)?),
+        encoding: store.physical_encoding(),
         remaining: 4096,
         scratch: dir.path().to_path_buf(),
     };
@@ -1464,14 +1468,14 @@ async fn captured_output_publication_reuses_original_inode() -> Result<()> {
         },
         files: capture.files,
         staged: capture.staged,
-        encoding: BlobEncoding::ZstdChunks,
+        encoding: capture.encoding,
         incremental: None,
         _early_leases: Vec::new(),
     };
     drop(capture.budget);
     assert_eq!(
         store.space_status()?.forecast_bytes,
-        Some(store.staging_forecast(blob.size, NativeStore::physical_encoding())?)
+        Some(store.staging_forecast(blob.size, store.physical_encoding())?)
     );
     assert_eq!(store.space_status()?.reserved_bytes, Some(0));
     let before = result.open_file(blob.id)?.metadata()?;
@@ -1612,6 +1616,7 @@ async fn capture_without_resident_headroom_still_has_verified_delivery_bytes() -
         files: BTreeMap::new(),
         staged: BTreeMap::new(),
         budget: Some(store.reserve_staging(0)?),
+        encoding: store.physical_encoding(),
         remaining: 4096,
         scratch: dir.path().to_path_buf(),
     };
@@ -1633,10 +1638,8 @@ async fn capture_without_resident_headroom_still_has_verified_delivery_bytes() -
     );
     assert_eq!(store.space_status()?.reserved_bytes, Some(0));
     assert_eq!(store.space_status()?.forecast_bytes, Some(0));
-    let mut reader = crate::BlobReader::open(
-        capture.files[&blob.id].try_clone()?,
-        BlobEncoding::ZstdChunks,
-    )?;
+    let mut reader =
+        crate::BlobReader::open(capture.files[&blob.id].try_clone()?, capture.encoding)?;
     let mut decoded = Vec::new();
     reader.read_to_end(&mut decoded)?;
     assert_eq!(decoded, bytes);
@@ -1700,6 +1703,7 @@ async fn captured_group_retries_without_partial_resident_reservations() -> Resul
         files: BTreeMap::new(),
         staged: BTreeMap::new(),
         budget: Some(store.reserve_staging(0)?),
+        encoding: store.physical_encoding(),
         remaining: 4096,
         scratch: dir.path().to_path_buf(),
     };
@@ -1731,7 +1735,7 @@ async fn captured_group_retries_without_partial_resident_reservations() -> Resul
         manifest: manifest.clone(),
         files: capture.files,
         staged: capture.staged,
-        encoding: BlobEncoding::ZstdChunks,
+        encoding: capture.encoding,
         incremental: None,
         _early_leases: Vec::new(),
     };
@@ -2083,6 +2087,7 @@ fn cancellation_during_capture_discards_partial_cas_and_scratch_frames() -> Resu
             files: BTreeMap::new(),
             staged: BTreeMap::new(),
             budget: managed.then(|| store.reserve_staging(0)).transpose()?,
+            encoding: store.physical_encoding(),
             remaining: size,
             scratch: directory.path().to_owned(),
         };
@@ -2124,6 +2129,7 @@ fn expired_execution_deadline_rejects_capture_before_any_result() -> Result<()> 
         files: BTreeMap::new(),
         staged: BTreeMap::new(),
         budget: None,
+        encoding: BlobEncoding::ZstdChunks,
         remaining: 100,
         scratch: directory.path().to_owned(),
     };

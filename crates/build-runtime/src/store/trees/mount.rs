@@ -1,5 +1,4 @@
-//! Read-only virtual trees backed directly by independently compressed CAS objects.
-//! A Bubblewrap worker receives a normal filesystem without persistent expanded copies.
+//! Read-only virtual trees over shared immutable ordinary backing files.
 use std::{
     collections::{BTreeMap, HashMap},
     ffi::{OsStr, OsString},
@@ -7,18 +6,19 @@ use std::{
     io::{self, Read, Seek, SeekFrom},
     os::unix::{
         ffi::OsStrExt,
-        fs::{MetadataExt, PermissionsExt, symlink},
+        fs::{FileExt as _, MetadataExt, PermissionsExt, symlink},
     },
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock, Weak},
     time::{Duration, SystemTime},
 };
 
 use anyhow::{Context, Result, ensure};
 use fuser::{
-    Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo,
-    IoctlFlags, LockOwner, MountOption, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory,
-    ReplyEmpty, ReplyEntry, ReplyIoctl, ReplyOpen, ReplyStatx, Request, StatxMask,
+    BackingId, Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation,
+    INodeNo, InitFlags, IoctlFlags, LockOwner, MountOption, OpenFlags, ReplyAttr, ReplyData,
+    ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyIoctl, ReplyOpen, ReplyStatx,
+    Request, StatxMask,
 };
 use rustix::fs::{AtFlags, CWD, Timestamps, utimensat};
 use rustix::time::Timespec;
@@ -49,6 +49,7 @@ struct Node {
     kind: Kind,
     metadata: TreeMetadata,
     parent: INodeNo,
+    opened: Mutex<Weak<OpenedBacking>>,
 }
 
 impl Node {
@@ -103,9 +104,72 @@ fn read_file_range(reader: &mut BlobReader, offset: u64, size: u32) -> io::Resul
     Ok(out)
 }
 
+enum FileBacking {
+    Raw(File),
+    Decoded(Arc<crate::content_spool::Spool>),
+    // Only needed when active decoded scratch exhausts its resource budget.
+    Framed(Mutex<BlobReader>),
+}
+
+impl FileBacking {
+    fn open(lease: &TreeLease, blob: BlobRef, mut reader: BlobReader) -> Result<Self> {
+        if !reader.is_encoded() {
+            return Ok(Self::Raw(reader.into_file()));
+        }
+        let cache = &lease.data.inner.decoded_spools;
+        match cache.open_blocking(blob, |out| {
+            io::copy(&mut reader, out)?;
+            Ok(())
+        }) {
+            Ok(spool) => Ok(Self::Decoded(spool)),
+            Err(error)
+                if error
+                    .downcast_ref::<rustix::io::Errno>()
+                    .is_some_and(|err| {
+                        matches!(*err, rustix::io::Errno::NOSPC | rustix::io::Errno::MFILE)
+                    }) =>
+            {
+                Ok(Self::Framed(Mutex::new(reader)))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn file(&self) -> Result<Option<&File>> {
+        match self {
+            Self::Raw(file) => Ok(Some(file)),
+            Self::Decoded(spool) => Ok(Some(spool.reader()?)),
+            Self::Framed(_) => Ok(None),
+        }
+    }
+
+    fn read(&self, len: u64, offset: u64, size: u32) -> Result<Vec<u8>> {
+        if let Self::Framed(reader) = self {
+            let mut reader = reader
+                .lock()
+                .map_err(|_| anyhow::anyhow!("CAS reader poisoned"))?;
+            return Ok(read_file_range(&mut reader, offset, size)?);
+        }
+        let file = self.file()?.context("missing ordinary CAS backing")?;
+        let count = usize::try_from(len.saturating_sub(offset).min(u64::from(size)))?;
+        let mut bytes = vec![0; count];
+        if count != 0 {
+            file.read_exact_at(&mut bytes, offset)?;
+        }
+        Ok(bytes)
+    }
+}
+
+struct OpenedBacking {
+    // Drop the kernel registration before releasing its pinned backing file.
+    passthrough: Option<BackingId>,
+    data: FileBacking,
+    size: u64,
+}
+
 struct OpenHandles {
     next: u64,
-    readers: BTreeMap<FileHandle, Arc<Mutex<BlobReader>>>,
+    readers: BTreeMap<FileHandle, Arc<OpenedBacking>>,
 }
 
 struct VirtualFs {
@@ -114,6 +178,7 @@ struct VirtualFs {
     handles: Mutex<OpenHandles>,
     uid: u32,
     gid: u32,
+    passthrough: bool,
 }
 
 /// Inodes are logical names in this immutable filesystem, not ordinals
@@ -145,6 +210,7 @@ impl VirtualFs {
             }),
             uid: rustix::process::geteuid().as_raw(),
             gid: rustix::process::getegid().as_raw(),
+            passthrough: false,
         };
         filesystem.register(b"")?;
         Ok(filesystem)
@@ -197,10 +263,61 @@ impl VirtualFs {
             kind,
             metadata,
             parent: inode_for_path(parent),
+            opened: Mutex::default(),
         });
         nodes.insert(ino, Arc::clone(&node));
         drop(nodes);
         Ok((ino, node))
+    }
+
+    fn opened_backing(
+        &self,
+        node: &Node,
+        blob: BlobRef,
+        reply: &ReplyOpen,
+    ) -> Result<Arc<OpenedBacking>> {
+        // Even a decoded cache hit must refer to an available, verified
+        // physical CAS object. Never hide a missing or corrupted source.
+        let reader = self.lease.open_decoded(blob.id)?;
+        let mut opened = node
+            .opened
+            .lock()
+            .map_err(|_| anyhow::anyhow!("CAS inode open lock poisoned"))?;
+        if let Some(backing) = opened.upgrade() {
+            return Ok(backing);
+        }
+        let data = FileBacking::open(&self.lease, blob, reader)?;
+        let passthrough = if self.passthrough {
+            if let Some(file) = data.file()? {
+                match reply.open_backing(file) {
+                    Ok(id) => Some(id),
+                    Err(error)
+                        if matches!(
+                            error.raw_os_error(),
+                            Some(libc::EPERM | libc::ENOTTY | libc::EOPNOTSUPP | libc::EINVAL)
+                        ) =>
+                    {
+                        // Unsupported backing filesystem or kernel/mount
+                        // policy; retain ordinary buffered FUSE access.
+                        log::debug!("CAS backing registration unavailable: {error}");
+                        None
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let backing = Arc::new(OpenedBacking {
+            passthrough,
+            data,
+            size: blob.size,
+        });
+        *opened = Arc::downgrade(&backing);
+        drop(opened);
+        Ok(backing)
     }
 
     fn node(&self, ino: INodeNo) -> Option<Arc<Node>> {
@@ -274,6 +391,37 @@ fn timestamp(ts: TreeTimestamp) -> Result<SystemTime> {
 }
 
 impl Filesystem for VirtualFs {
+    fn init(&mut self, _: &Request, config: &mut fuser::KernelConfig) -> io::Result<()> {
+        // Read-only immutable files are ideal for kernel passthrough. The
+        // ioctl requires CAP_SYS_ADMIN; do not broaden service privileges.
+        let privileged = rustix::thread::capabilities(None).is_ok_and(|caps| {
+            caps.effective
+                .contains(rustix::thread::CapabilitySet::SYS_ADMIN)
+        });
+        if privileged && config.capabilities().contains(InitFlags::FUSE_PASSTHROUGH) {
+            config
+                .set_max_stack_depth(2)
+                .map_err(|_| io::Error::other("FUSE backing stack depth unsupported"))?;
+            self.passthrough = config.add_capabilities(InitFlags::FUSE_PASSTHROUGH).is_ok();
+        }
+        if config
+            .capabilities()
+            .contains(InitFlags::FUSE_DO_READDIRPLUS)
+        {
+            let mut flags = InitFlags::FUSE_DO_READDIRPLUS;
+            if config
+                .capabilities()
+                .contains(InitFlags::FUSE_READDIRPLUS_AUTO)
+            {
+                flags |= InitFlags::FUSE_READDIRPLUS_AUTO;
+            }
+            config
+                .add_capabilities(flags)
+                .map_err(|_| io::Error::other("FUSE directory attributes unsupported"))?;
+        }
+        Ok(())
+    }
+
     fn ioctl(
         &self,
         _: &Request,
@@ -291,18 +439,34 @@ impl Filesystem for VirtualFs {
     }
 
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        let found = self.node(parent).and_then(|node| {
-            if !matches!(node.kind, Kind::Directory(_))
-                || name.is_empty()
-                || name.as_bytes().contains(&b'/')
-            {
-                return None;
+        let Some(node) = self.node(parent) else {
+            reply.error(Errno::ENOENT);
+            return;
+        };
+        if !matches!(node.kind, Kind::Directory(_)) {
+            reply.error(Errno::ENOTDIR);
+            return;
+        }
+        if name.is_empty() || name.as_bytes().contains(&b'/') {
+            reply.error(Errno::ENOENT);
+            return;
+        }
+        let path = node.child_path(name);
+        if !self.lease.manifest().entries.contains_key(path.as_slice()) {
+            // FUSE node zero is a negative dentry. Its attributes are
+            // ignored by the kernel; absence is immutable for this view.
+            match self.node_attr(INodeNo(0), &node) {
+                Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
+                Err(_) => reply.error(Errno::EIO),
             }
-            self.register(&node.child_path(name)).ok()
-        });
-        match found.and_then(|(ino, node)| self.node_attr(ino, &node).ok()) {
-            Some(attr) => reply.entry(&TTL, &attr, Generation(0)),
-            None => reply.error(Errno::ENOENT),
+            return;
+        }
+        match self
+            .register(&path)
+            .and_then(|(ino, node)| self.node_attr(ino, &node))
+        {
+            Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
+            Err(_) => reply.error(Errno::EIO),
         }
     }
 
@@ -364,6 +528,57 @@ impl Filesystem for VirtualFs {
         );
     }
 
+    fn readdirplus(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _fh: FileHandle,
+        offset: u64,
+        mut reply: ReplyDirectoryPlus,
+    ) {
+        let Some(node) = self.node(ino) else {
+            reply.error(Errno::ENOENT);
+            return;
+        };
+        let Some(directory) = node.directory(self.lease.manifest()) else {
+            reply.error(Errno::ENOTDIR);
+            return;
+        };
+        let Ok(start) = usize::try_from(offset) else {
+            reply.error(Errno::EOVERFLOW);
+            return;
+        };
+        for index in start..directory.children.len().saturating_add(2) {
+            let entry = match index {
+                0 => self.attr(ino).map(|attr| (OsStr::new("."), attr)),
+                1 => self.attr(node.parent).map(|attr| (OsStr::new(".."), attr)),
+                _ => {
+                    let name = &directory.children[index - 2];
+                    self.register(&node.child_path(name))
+                        .and_then(|(child, entry)| {
+                            self.node_attr(child, &entry)
+                                .map(|attr| (name.as_os_str(), attr))
+                        })
+                }
+            };
+            let Ok((name, attr)) = entry else {
+                reply.error(Errno::EIO);
+                return;
+            };
+            if reply.add(
+                attr.ino,
+                (index + 1) as u64,
+                name,
+                &TTL,
+                &attr,
+                Generation(0),
+            ) {
+                break;
+            }
+        }
+        reply.ok();
+    }
+
     fn open(
         &self,
         _req: &Request,
@@ -376,31 +591,39 @@ impl Filesystem for VirtualFs {
             reply.error(Errno::EROFS);
             return;
         }
-        let node = self.node(ino);
-        let Some(Kind::File(blob)) = node.as_deref().map(|node| &node.kind) else {
+        let Some(node) = self.node(ino) else {
+            reply.error(Errno::ENOENT);
+            return;
+        };
+        let Kind::File(blob) = &node.kind else {
             reply.error(Errno::EISDIR);
             return;
         };
-        let opened = self.lease.open_decoded(blob.id);
-        match opened {
-            Ok(reader) => {
-                let Ok(mut handles) = self.handles.lock() else {
-                    reply.error(Errno::EIO);
-                    return;
-                };
-                let handle = FileHandle(handles.next);
-                let Some(next) = handles.next.checked_add(1) else {
-                    reply.error(Errno::EMFILE);
-                    return;
-                };
-                handles.next = next;
-                handles.readers.insert(handle, Arc::new(Mutex::new(reader)));
-                reply.opened(handle, FopenFlags::FOPEN_KEEP_CACHE);
-            }
+        let backing = match self.opened_backing(&node, *blob, &reply) {
+            Ok(backing) => backing,
             Err(error) => {
                 log::error!("failed to open virtual CAS file: {error:#}");
                 reply.error(Errno::EIO);
+                return;
             }
+        };
+        let Ok(mut handles) = self.handles.lock() else {
+            reply.error(Errno::EIO);
+            return;
+        };
+        let handle = FileHandle(handles.next);
+        let Some(next) = handles.next.checked_add(1) else {
+            reply.error(Errno::EMFILE);
+            return;
+        };
+        handles.next = next;
+        handles.readers.insert(handle, Arc::clone(&backing));
+        drop(handles);
+        if let Some(id) = &backing.passthrough {
+            // Passthrough uses the backing inode's page cache, not FUSE's.
+            reply.opened_passthrough(handle, FopenFlags::empty(), id);
+        } else {
+            reply.opened(handle, FopenFlags::FOPEN_KEEP_CACHE);
         }
     }
 
@@ -415,26 +638,20 @@ impl Filesystem for VirtualFs {
         _lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        // Only hold the table lock while obtaining the reader. A seek/read
-        // pair is atomic per handle; unrelated files can decode independently.
-        let reader = if let Ok(handles) = self.handles.lock() {
+        let backing = if let Ok(handles) = self.handles.lock() {
             handles.readers.get(&fh).cloned()
         } else {
             reply.error(Errno::EIO);
             return;
         };
-        let Some(reader) = reader else {
+        let Some(backing) = backing else {
             reply.error(Errno::EBADF);
             return;
         };
-        let Ok(mut reader) = reader.lock() else {
-            reply.error(Errno::EIO);
-            return;
-        };
-        match read_file_range(&mut reader, offset, size) {
+        match backing.data.read(backing.size, offset, size) {
             Ok(out) => reply.data(&out),
             Err(error) => {
-                log::error!("virtual CAS decode failed: {error}");
+                log::error!("virtual CAS read failed: {error:#}");
                 reply.error(Errno::EIO);
             }
         }
@@ -459,7 +676,9 @@ impl Filesystem for VirtualFs {
             reply.error(Errno::EIO);
             return;
         };
-        handles.readers.remove(&fh);
+        let backing = handles.readers.remove(&fh);
+        drop(handles);
+        drop(backing);
         reply.ok();
     }
 }
@@ -486,6 +705,7 @@ impl ReadOnlyView {
         let mountpoint = directory.path().join("root");
         fs::create_dir(&mountpoint)?;
         let mut config = Config::default();
+        config.n_threads = Some(std::thread::available_parallelism().map_or(2, |n| n.get().min(4)));
         config.mount_options = vec![
             MountOption::RO,
             MountOption::DefaultPermissions,
@@ -804,6 +1024,7 @@ impl InstallationMount {
         let lease = Arc::new(lease);
         let filesystem = VirtualFs::new(Arc::clone(&lease), &mut || Ok(()))?;
         let mut config = Config::default();
+        config.n_threads = Some(std::thread::available_parallelism().map_or(2, |n| n.get().min(4)));
         if public {
             config.acl = fuser::SessionACL::All;
         }
@@ -1436,6 +1657,47 @@ mod tests {
         worker.join().expect("eviction worker panicked");
         assert!(matches!(result??, Eviction::Removed { .. }));
         assert!(!root.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn separate_immutable_views_share_decoded_backing_and_exact_file_bytes() -> Result<()> {
+        let temp = crate::store::immediate_allocation_tempdir()?;
+        let store = NativeStore::open(&temp.path().join("store"))?;
+        let bytes = b"shared compiler bytes".repeat(32_768);
+        let stage = store.stage(bytes.as_slice())?;
+        let blob = stage.reference();
+        let first =
+            store.publish_tree_pinned(&NativeStore::blob_retention_manifest(blob)?, vec![stage])?;
+        let mut other = NativeStore::blob_retention_manifest(blob)?;
+        let entry = other
+            .entries
+            .remove(b"blob".as_slice())
+            .context("retention file")?;
+        other
+            .entries
+            .insert(TreePath::new(b"alias".to_vec())?, entry);
+        let second = store.publish_tree_pinned(&other, Vec::new())?;
+        let first = first.mount_readonly(temp.path())?;
+        let second = second.mount_readonly(temp.path())?;
+        assert_eq!(fs::read(first.root().join("blob"))?, bytes);
+        let backing = store
+            .inner
+            .decoded_spools
+            .ready(blob)?
+            .context("missing decoded file")?;
+        let metadata = backing.reader()?.metadata()?;
+        assert_eq!(fs::read(second.root().join("alias"))?, bytes);
+        let reused = store
+            .inner
+            .decoded_spools
+            .ready(blob)?
+            .context("lost decoded file")?;
+        assert_eq!(reused.reader()?.metadata()?.ino(), metadata.ino());
+        assert_eq!(reused.reader()?.metadata()?.dev(), metadata.dev());
+        assert_eq!(fs::read(first.root().join("blob"))?, bytes);
+        assert!(fs::metadata(first.root().join("absent")).is_err());
+        assert!(fs::metadata(first.root().join("absent")).is_err());
         Ok(())
     }
 

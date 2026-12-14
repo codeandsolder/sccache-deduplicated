@@ -1,23 +1,31 @@
-//! Bounded build-local verified content spools. The cache owns one reference
+//! Bounded shared verified decoded content spools. The cache owns one reference
 //! per admitted blob; each data handle and in-flight retrieval pins that slot.
 //! Eviction is permitted only when the cache is its sole owner.
-use super::{BlobRef, ContentId, ContentLane, File, Path, PathBuf, Result, Write, lock, rfs};
-use anyhow::{Context, ensure};
+use crate::{BlobRef, ContentId};
+use anyhow::{Context, Result, ensure};
+use rustix::fs as rfs;
 use std::{
     collections::BTreeMap,
     os::unix::fs::MetadataExt,
     sync::{Arc, Mutex, OnceLock, Weak},
 };
+use std::{
+    fs::File,
+    io::Write,
+    os::unix::{fs::PermissionsExt as _, io::AsRawFd as _},
+    path::{Path, PathBuf},
+    sync::MutexGuard,
+};
 
 #[derive(Clone, Copy)]
-pub(super) struct Limits {
+pub struct Limits {
     max_bytes: u64,
     max_files: usize,
     min_available: u64,
 }
 
 impl Limits {
-    pub(super) fn for_scratch(scratch: &Path) -> Result<Self> {
+    pub fn for_scratch(scratch: &Path) -> Result<Self> {
         use rustix::process::{Resource, getrlimit};
         let stat = rfs::statvfs(scratch)?;
         let available = stat
@@ -34,8 +42,22 @@ impl Limits {
         })
     }
 
+    // Decoded execution files are transient scratch, not a second durable
+    // CAS. Bound the scratch cache by the same configured resident ceiling
+    // (when present) and the existing filesystem/descriptor limits.
+    pub fn for_store(scratch: &Path, policy: Option<crate::SpacePolicy>) -> Result<Self> {
+        let mut limits = Self::for_scratch(scratch)?;
+        if let Some(policy) = policy {
+            if let Some(ceiling) = policy.max_resident_bytes {
+                limits.max_bytes = limits.max_bytes.min(ceiling);
+            }
+            limits.min_available = limits.min_available.max(policy.target_available_bytes);
+        }
+        Ok(limits)
+    }
+
     #[cfg(test)]
-    pub(super) const fn testing(max_bytes: u64, max_files: usize) -> Self {
+    pub const fn testing(max_bytes: u64, max_files: usize) -> Self {
         Self {
             max_bytes,
             max_files,
@@ -44,15 +66,43 @@ impl Limits {
     }
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
+    mutex
+        .lock()
+        .map_err(|_| anyhow::anyhow!("decoded content cache lock poisoned"))
+}
+
+#[derive(Clone)]
+pub struct ContentLane(Arc<tokio::sync::Semaphore>);
+
+impl ContentLane {
+    pub fn new(width: usize) -> Self {
+        Self(Arc::new(tokio::sync::Semaphore::new(width)))
+    }
+
+    pub async fn run<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let permit = Arc::clone(&self.0).acquire_owned().await?;
+        tokio::task::spawn_blocking(move || {
+            let result = work();
+            drop(permit);
+            result
+        })
+        .await?
+    }
+}
+
 type Key = (ContentId, u64);
 type FetchFlight = tokio::sync::Mutex<()>;
 
-pub(super) struct Spool {
-    pub(super) blob: BlobRef,
+pub struct Spool {
+    pub blob: BlobRef,
     file: OnceLock<File>,
 }
 impl Spool {
-    pub(super) fn reader(&self) -> Result<&File> {
+    pub fn reader(&self) -> Result<&File> {
         self.file.get().context("uninitialized intermediate spool")
     }
 }
@@ -120,7 +170,7 @@ impl State {
     }
 }
 
-pub(super) struct Cache {
+pub struct Cache {
     scratch: PathBuf,
     limits: Limits,
     fragment: u64,
@@ -130,13 +180,10 @@ pub(super) struct Cache {
 }
 
 impl Cache {
-    pub(super) fn new(scratch: &Path, limits: Limits, lane: ContentLane) -> Result<Self> {
+    pub fn new(scratch: &Path, limits: Limits, lane: ContentLane) -> Result<Self> {
         let fragment = rfs::statvfs(scratch)?.f_frsize;
         ensure!(fragment > 0, "invalid spool filesystem fragment size");
-        ensure!(
-            limits.max_files > 0 && limits.max_bytes >= fragment,
-            "insufficient spool resources"
-        );
+        ensure!(limits.max_files > 0, "insufficient spool resources");
         Ok(Self {
             scratch: scratch.to_owned(),
             limits,
@@ -159,7 +206,7 @@ impl Cache {
 
     /// Pin only a completed spool. This never waits on the per-content
     /// fetch lock, allocates a new spool, or initiates a transfer.
-    pub(super) fn ready(&self, blob: BlobRef) -> Result<Option<Arc<Spool>>> {
+    pub fn ready(&self, blob: BlobRef) -> Result<Option<Arc<Spool>>> {
         let mut state = lock(&self.state)?;
         Ok(state
             .touch((blob.id, blob.size))?
@@ -280,7 +327,7 @@ impl Cache {
     /// Wait for the same content outside the blocking pool. Only the flight
     /// owner reserves storage and occupies a worker; unrelated blobs can
     /// make progress even with arbitrarily many aliases of a cold blob.
-    pub(super) async fn open(
+    pub async fn open(
         self: &Arc<Self>,
         blob: BlobRef,
         fetch: impl FnOnce(&mut dyn Write) -> Result<()> + Send + 'static,
@@ -304,6 +351,31 @@ impl Cache {
             .await
     }
 
+    /// Synchronous local retrieval on a filesystem request thread. The same
+    /// flight/reservation/cache machinery handles remote asynchronous reads.
+    pub fn open_blocking(
+        &self,
+        blob: BlobRef,
+        fetch: impl FnOnce(&mut dyn Write) -> Result<()>,
+    ) -> Result<Arc<Spool>> {
+        if let Some(pin) = self.ready(blob)? {
+            return Ok(pin);
+        }
+        let flight = self.flight(blob)?;
+        let _guard = flight.blocking_lock();
+        if let Some(pin) = self.ready(blob)? {
+            return Ok(pin);
+        }
+        self.fetch(blob, fetch)
+    }
+
+    /// Reclaim idle decoded scratch before evicting durable CAS content.
+    pub fn drop_idle(&self) -> Result<()> {
+        let mut state = lock(&self.state)?;
+        while state.evict_one() {}
+        Ok(())
+    }
+
     fn fetch(
         &self,
         blob: BlobRef,
@@ -315,7 +387,11 @@ impl Cache {
             let mut verifier = crate::blob_digest::DigestWriter::new(&mut file, blob.size);
             fetch(&mut verifier)?;
             blob.verify(verifier.finish()?)?;
-            self.complete(&slot, file)
+            // Keep only a read-only descriptor, including for kernel FUSE
+            // passthrough. No writable handle survives publication.
+            file.set_permissions(std::fs::Permissions::from_mode(0o400))?;
+            let readonly = File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+            self.complete(&slot, readonly)
         })();
         if let Err(error) = result {
             // The async flight excludes other fetchers. No incomplete slot
@@ -593,7 +669,7 @@ mod tests {
         let mut command = std::process::Command::new(std::env::current_exe()?);
         command.args([
             "--exact",
-            "intermediate_fs::spool::tests::many_unique_reads_stay_inside_descriptor_budget",
+            "content_spool::tests::many_unique_reads_stay_inside_descriptor_budget",
         ]);
         // SAFETY: setrlimit only changes the pre-exec child's own descriptor limit.
         unsafe {

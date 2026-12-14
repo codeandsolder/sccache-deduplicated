@@ -851,8 +851,7 @@ impl ImportedTree {
                     self.bytes <= self.policy.max_expanded_bytes,
                     "expanded package size limit exceeded"
                 );
-                let staged =
-                    StageBudget::new(store).stage_compressed(data.take(size), Some(size))?;
+                let staged = StageBudget::new(store).stage_content(data.take(size), Some(size))?;
                 let blob = staged.reference();
                 ensure!(blob.size == size, "archive member size mismatch");
                 self.staged.entry(blob.id).or_insert(staged);

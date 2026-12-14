@@ -471,7 +471,7 @@ mod tests {
     #[test]
     fn original_archive_digest_reused_from_encoded_output_keeps_source_bytes() -> Result<()> {
         use crate::{TreeEntry, TreeManifest, TreeMetadata, TreePath};
-        let directory = tempfile::tempdir()?;
+        let directory = crate::store::immediate_allocation_tempdir()?;
         let store = NativeStore::open(directory.path())?;
         let (tar, expanded) = fixture()?;
         let original = gzip(&tar, flate2::Compression::fast())?;
@@ -481,7 +481,7 @@ mod tests {
         };
         // Force the preexisting encoded representation to test an original
         // package whose content ID was already occupied by that CAS layout.
-        let staged = crate::StageBudget::new(&store).stage_compressed(original.as_slice(), None)?;
+        let staged = crate::StageBudget::new(&store).stage_content(original.as_slice(), None)?;
         let reference = staged.reference();
         let tree = TreeManifest {
             root: policy.directory,
@@ -749,7 +749,7 @@ mod tests {
         let logical = blob.size + small_source.size + fast_source.size;
         assert_eq!(store.stats()?.logical_bytes, logical);
 
-        fs::remove_file(store.inner.encoded_blob_path(blob.id))?;
+        fs::remove_file(store.inner.generated_blob_path(blob.id))?;
         assert!(
             store
                 .lookup_package(small_source.identity, policy)?

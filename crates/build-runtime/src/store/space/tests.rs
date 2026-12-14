@@ -40,7 +40,7 @@ fn allocation_for(path: &std::path::Path, content: &[u8]) -> Result<u64> {
 }
 
 fn measured(store: &NativeStore, content: &[u8]) -> Result<u64> {
-    super::super::allocation::measure(&store.inner.encoded_blob_path(ContentId::of(content)))
+    super::super::allocation::measure(&store.inner.generated_blob_path(ContentId::of(content)))
 }
 
 fn publish(store: &NativeStore, name: &str) -> Result<ActionKey> {
@@ -961,7 +961,7 @@ async fn captured_output_holds_only_forecast_until_durable_sealing() -> Result<(
     let store = NativeStore::open_managed(1, dir.path(), dir.path(), policy())?;
     let bytes = b"captured output".repeat(10_000);
     let size = u64::try_from(bytes.len())?;
-    let forecast = store.staging_forecast(size, NativeStore::physical_encoding())?;
+    let forecast = store.staging_forecast(size, store.physical_encoding())?;
     let captured = store
         .reserve_staging(0)?
         .try_stage_capture(size, bytes.as_slice())?
@@ -1644,7 +1644,7 @@ fn rejected_reserved_upload_releases_its_charge() -> Result<()> {
     limit.max_resident_bytes = Some(10);
     limit.target_resident_bytes = Some(10);
     let store = NativeStore::open_managed(1, temp.path(), temp.path(), limit)?;
-    let blob_forecast = store.staging_forecast(3, crate::BlobEncoding::ZstdChunks)?;
+    let blob_forecast = store.staging_forecast(3, store.physical_encoding())?;
     let mut budget = store.reserve_staging(blob_forecast + 7)?;
     assert!(
         budget
@@ -2006,7 +2006,7 @@ fn physical_forecast_precedes_empty_and_incompressible_writes() -> Result<()> {
             id: ContentId::of(&input),
             size: size as u64,
         };
-        let forecast = store.staging_forecast(expected.size, NativeStore::physical_encoding())?;
+        let forecast = store.staging_forecast(expected.size, store.physical_encoding())?;
         let mut stage = store.prepare_physical(expected, BlobEncoding::Raw)?;
         assert_eq!(store.space_status()?.forecast_bytes, Some(forecast));
         stage.read_from(input.as_slice())?;
@@ -2028,7 +2028,7 @@ fn unknown_stream_reserves_header_before_read_and_releases_on_failure() -> Resul
         fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
             let forecast = self
                 .0
-                .staging_forecast(0, NativeStore::physical_encoding())
+                .staging_forecast(0, self.0.physical_encoding())
                 .map_err(std::io::Error::other)?;
             let status = self.0.space_status().map_err(std::io::Error::other)?;
             assert_eq!(status.forecast_bytes, Some(forecast));

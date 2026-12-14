@@ -217,7 +217,7 @@ impl<'a, 'b> EarlyCapture<'a, 'b> {
         if size > self.remaining {
             return Ok(());
         }
-        let stage = match self.store.reserve_staging(0)?.stage_compressed(
+        let stage = match self.store.reserve_staging(0)?.stage_content(
             CheckedReader::new(file.take(size.saturating_add(1)), check),
             Some(size),
         ) {
@@ -256,7 +256,7 @@ impl<'a, 'b> EarlyCapture<'a, 'b> {
             }
             Err(error) => return Err(error),
         };
-        if lease.open_physical(blob.id)?.1 != NativeStore::physical_encoding() {
+        if lease.open_physical(blob.id)?.1 != self.store.physical_encoding() {
             return Ok(());
         }
         check()?;
@@ -312,7 +312,7 @@ impl<'a, 'b> EarlyCapture<'a, 'b> {
             // Content ingested by this capture uses the canonical encoding.
             let (file, encoding) = retained.lease.open_physical(blob.id)?;
             ensure!(
-                encoding == NativeStore::physical_encoding(),
+                encoding == capture.encoding,
                 "early artifact encoding mismatch"
             );
             capture
@@ -485,11 +485,12 @@ mod tests {
         Ok((spec, locations))
     }
 
-    fn capture_buffer(root: &Path) -> Capture {
+    fn capture_buffer(root: &Path, encoding: crate::BlobEncoding) -> Capture {
         Capture {
             files: BTreeMap::new(),
             staged: BTreeMap::new(),
             budget: None,
+            encoding,
             remaining: 4096,
             scratch: root.to_path_buf(),
         }
@@ -569,7 +570,7 @@ mod tests {
                 Some(&mut early),
                 &mut || Ok(()),
             )?;
-            let mut final_capture = capture_buffer(root);
+            let mut final_capture = capture_buffer(root, store.physical_encoding());
             match outcome {
                 "success" => {
                     assert!(status.success());

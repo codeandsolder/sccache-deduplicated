@@ -124,6 +124,7 @@ impl FrameCache {
 pub struct BlobReader {
     file: File,
     parts: Vec<Part>,
+    pending_layout: Option<(u64, u32)>,
     plain_len: u64,
     encoded: bool,
     position: u64,
@@ -229,11 +230,16 @@ impl BlobReader {
     /// Returns an error if the on-disk file or its chunk directory is malformed.
     pub fn open(file: File, encoding: BlobEncoding) -> Result<Self> {
         let stored_len = file.metadata()?.len();
-        Ok(Self::open_with_length(file, encoding, stored_len, None).map_err(|(_, error)| error)?)
+        let mut reader =
+            Self::open_with_length(file, encoding, stored_len, None).map_err(|(_, error)| error)?;
+        reader.load_layout()?;
+        Ok(reader)
     }
 
     /// The durable index, not the physical file's header, owns the logical
-    /// size. Reject an incompatible declaration before walking its frames.
+    /// size. Only validate the fixed header here. The integrity layer either
+    /// attests this exact physical version or verifies every logical byte.
+    /// Presence checks and physical transfers must not walk its frame layout.
     #[cfg(all(unix, feature = "store"))]
     pub(crate) fn open_indexed(
         file: File,
@@ -250,14 +256,15 @@ impl BlobReader {
         stored_len: u64,
         expected_len: Option<u64>,
     ) -> std::result::Result<Self, (File, io::Error)> {
-        let (parts, plain_len) = match Self::read_layout(&file, encoding, stored_len, expected_len)
-        {
-            Ok(layout) => layout,
-            Err(error) => return Err((file, error)),
-        };
+        let (plain_len, pending_layout) =
+            match Self::read_header(&file, encoding, stored_len, expected_len) {
+                Ok(layout) => layout,
+                Err(error) => return Err((file, error)),
+            };
         Ok(Self {
             file,
-            parts,
+            parts: Vec::new(),
+            pending_layout,
             plain_len,
             encoded: encoding != BlobEncoding::Raw,
             position: 0,
@@ -266,17 +273,17 @@ impl BlobReader {
         })
     }
 
-    fn read_layout(
+    fn read_header(
         file: &File,
         encoding: BlobEncoding,
         stored_len: u64,
         expected_len: Option<u64>,
-    ) -> io::Result<(Vec<Part>, u64)> {
+    ) -> io::Result<(u64, Option<(u64, u32)>)> {
         if encoding == BlobEncoding::Raw {
             if expected_len.is_some_and(|expected| expected != stored_len) {
                 return Err(invalid_blob_data("raw CAS logical length mismatch"));
             }
-            return Ok((Vec::new(), stored_len));
+            return Ok((stored_len, None));
         }
         if stored_len < HEADER {
             return Err(invalid_blob_data("truncated encoded CAS header"));
@@ -298,6 +305,15 @@ impl BlobReader {
                 "CAS chunk index exceeds physical payload bounds",
             ));
         }
+        Ok((plain_len, Some((stored_len, count))))
+    }
+
+    fn load_layout(&mut self) -> io::Result<()> {
+        let Some((stored_len, count)) = self.pending_layout else {
+            return Ok(());
+        };
+        let plain_len = self.plain_len;
+        let file = &self.file;
         let mut offset = HEADER;
         // An untrusted sparse file must not allocate its full claimed index
         // before any frame has actually been checked.
@@ -331,7 +347,9 @@ impl BlobReader {
         if decoded != plain_len || offset != stored_len {
             return Err(invalid_blob_data("CAS payload length mismatch"));
         }
-        Ok((parts, plain_len))
+        self.parts = parts;
+        self.pending_layout = None;
+        Ok(())
     }
 
     #[cfg(all(unix, feature = "store"))]
@@ -341,6 +359,8 @@ impl BlobReader {
 
     #[cfg(all(unix, feature = "store"))]
     pub(crate) fn verify_content(&mut self, expected: BlobRef) -> Result<()> {
+        // A zero-length encoded file still has a physical framing contract.
+        self.load_layout()?;
         crate::copy_verified(&mut *self, expected, io::sink())?;
         // Do not retain a decompressed frame in every newly verified reader.
         self.current = None;
@@ -369,6 +389,7 @@ impl BlobReader {
     }
 
     fn chunk(&mut self, idx: usize) -> io::Result<&[u8]> {
+        self.load_layout()?;
         let part = *self
             .parts
             .get(idx)
@@ -461,6 +482,18 @@ pub fn encode_raw(reader: impl Read, target: &mut File, bound: Option<u64>) -> R
         anyhow::Error::from,
     )?;
     Ok(digest.finish())
+}
+
+pub fn encode_as(
+    encoding: BlobEncoding,
+    reader: impl Read,
+    file: &mut File,
+    bound: Option<u64>,
+) -> Result<BlobRef> {
+    match encoding {
+        BlobEncoding::Raw => encode_raw(reader, file, bound),
+        BlobEncoding::ZstdChunks => encode(reader, file, bound),
+    }
 }
 
 fn write_physical_frame(

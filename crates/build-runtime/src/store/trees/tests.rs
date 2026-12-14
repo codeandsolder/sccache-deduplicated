@@ -120,7 +120,7 @@ async fn verified_ingress_checks_unpinned_physical_content_and_exact_index_recor
         );
     }
     // A cold index record alone is not proof of physical availability.
-    std::fs::remove_file(store.inner.encoded_blob_path(blob.id))?;
+    std::fs::remove_file(store.inner.generated_blob_path(blob.id))?;
     assert!(store.lookup_shared_verified_tree(&proof)?.is_none());
 
     let service = Arc::new(TreeIngress::new(
@@ -1294,7 +1294,7 @@ fn indexed_tree_repairs_only_physically_missing_content() -> Result<()> {
     );
     let id = store.publish_tree(&manifest, vec![good, bad])?;
     let before = store.stats()?;
-    std::fs::remove_file(store.inner.encoded_blob_path(bad_ref.id))?;
+    std::fs::remove_file(store.inner.generated_blob_path(bad_ref.id))?;
     assert!(store.lookup_tree(id)?.is_none());
     assert!(!store.inner.lock_pins()?.trees.contains_key(&id));
     let reserve = store.reserve_tree_upload(&manifest)?;

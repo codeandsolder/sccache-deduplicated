@@ -1,7 +1,7 @@
 //! Native build storage: action identities, result manifests and immutable files.
 //!
 //! Workers own physical content and its indexes; the scheduler catalogs metadata.
-//! The CAS retains independently compressed Zstd frames on every filesystem.
+//! Workers select native or compressed CAS backing independently of wire encoding.
 //! Original package archives retain exact bytes; immutable execution trees
 //! expose decoded content through a shared read-only filesystem view.
 
@@ -338,6 +338,8 @@ pub use source::try_reflink;
 // Cluster principals are independent of socket endpoints and TLS implementation.
 pub use sccache_peer_identity::PeerId;
 
+#[cfg(all(target_os = "linux", feature = "store"))]
+mod content_spool;
 #[cfg(all(target_os = "linux", feature = "store"))]
 mod fuse_session;
 #[cfg(all(target_os = "linux", feature = "store"))]
