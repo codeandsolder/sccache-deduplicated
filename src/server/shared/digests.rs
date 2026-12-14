@@ -909,7 +909,13 @@ impl MemoTransport {
                         .ok_or_else(|| {
                             anyhow::anyhow!("installation lease connection unavailable")
                         })?;
-                    Ok(Box::new(BlobReader::open(file, encoding)?))
+                    Ok(if encoding == BlobEncoding::Raw {
+                        crate::build_runtime::OpenedBlob::File(file)
+                    } else {
+                        crate::build_runtime::OpenedBlob::Reader(Box::new(BlobReader::open(
+                            file, encoding,
+                        )?))
+                    })
                 }),
             }
         }))

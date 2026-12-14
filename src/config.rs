@@ -277,7 +277,7 @@ pub struct InstallationMountConfig {
 /// The profile and native library are administrator-owned local inputs.
 /// # Errors
 /// Returns invalid configuration, unsupported build feature or initialization errors.
-pub fn configure_cas_codec(path: Option<&Path>) -> Result<()> {
+pub fn configure_cas_codec(path: Option<&Path>, runtime: &tokio::runtime::Handle) -> Result<()> {
     let Some(path) = path else {
         return Ok(());
     };
@@ -291,10 +291,13 @@ pub fn configure_cas_codec(path: Option<&Path>) -> Result<()> {
             .and_then(std::io::read_to_string)
             .with_context(|| format!("cannot read CAS codec profile {}", path.display()))?;
         let config = toml::from_str(&profile).context("invalid CAS codec profile")?;
-        futures::executor::block_on(crate::build_runtime::configure_cas_codec(&config))
+        runtime.block_on(crate::build_runtime::configure_cas_codec(&config))
     }
     #[cfg(not(all(unix, feature = "native-store")))]
-    bail!("CAS codec configuration requires native-store on Unix")
+    {
+        let _ = runtime;
+        bail!("CAS codec configuration requires native-store on Unix")
+    }
 }
 
 /// An administrator-attested, argument-transparent compiler launcher.

@@ -8,18 +8,26 @@ use crate::{
     },
 };
 
-#[server(endpoint = "trace_search")]
-async fn load_trace_search(search: TraceSearch) -> Result<TraceOverview, ServerFnError> {
-    let service = use_context::<crate::server::traces::TraceService>()
-        .ok_or_else(|| ServerFnError::new("Trace service unavailable"))?;
-    service.search(search).await.map_err(ServerFnError::new)
-}
-
-#[server(endpoint = "trace_detail")]
-async fn load_trace_detail(id: String) -> Result<TraceDetail, ServerFnError> {
-    let service = use_context::<crate::server::traces::TraceService>()
-        .ok_or_else(|| ServerFnError::new("Trace service unavailable"))?;
-    service.detail(id).await.map_err(ServerFnError::new)
+#[expect(
+    clippy::future_not_send,
+    reason = "browser fetch promises run in Leptos LocalResource on the JavaScript event loop"
+)]
+async fn post_json<T: serde::de::DeserializeOwned>(
+    path: &str,
+    value: &(impl serde::Serialize + Sync),
+) -> Result<T, String> {
+    let response = gloo_net::http::Request::post(path)
+        .json(value)
+        .map_err(|error| error.to_string())?
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    if !response.ok() {
+        let status = response.status();
+        let body = response.text().await.map_err(|error| error.to_string())?;
+        return Err(format!("HTTP {status}: {body}"));
+    }
+    response.json().await.map_err(|error| error.to_string())
 }
 
 fn ms(ns: u64) -> String {
@@ -368,20 +376,24 @@ pub(super) fn TracePanel(data: super::DashboardSource) -> impl IntoView {
         lookup: RwSignal::new(String::new()),
     };
     let detail_revision = RwSignal::new(0_u64);
-    let overview = Resource::new(
-        move || (applied.get(), revision.get()),
-        |(query, _)| load_trace_search(query),
-    );
-    let detail = Resource::new(
-        move || (navigation.selected.get(), detail_revision.get()),
-        |(id, _)| async move {
+    let overview = LocalResource::new(move || {
+        let query = applied.get();
+        let _ = revision.get();
+        async move { post_json::<TraceOverview>("/api/trace_search", &query).await }
+    });
+    let detail = LocalResource::new(move || {
+        let id = navigation.selected.get();
+        let _ = detail_revision.get();
+        async move {
             if id.is_empty() {
                 Ok(None)
             } else {
-                load_trace_detail(id).await.map(Some)
+                post_json::<TraceDetail>("/api/trace_detail", &id)
+                    .await
+                    .map(Some)
             }
-        },
-    );
+        }
+    });
     view! {
         <section id="traces">
             <h2>"Request traces"</h2>
@@ -408,13 +420,13 @@ pub(super) fn TracePanel(data: super::DashboardSource) -> impl IntoView {
                 {move || detail.get().map(|result| match result {
                     Ok(Some(detail)) => view!{<Timeline detail=detail navigation=navigation/>}.into_any(),
                     Ok(None) => view!{<p class=styles::muted>"Select a request or open a trace ID."</p>}.into_any(),
-                    Err(error) => view!{<p class=styles::warning>{error.to_string()}</p>}.into_any(),
+                    Err(error) => view!{<p class=styles::warning>{error}</p>}.into_any(),
                 })}
             </Suspense>
             </div>}.into_any()}
             <Suspense fallback=move || view!{<p hidden=move || !matches!(navigation.view.get(), TraceView::Completed | TraceView::Phases)>"Loading traces…"</p>}>
                 {move || overview.get().map(|result| match result {
-                    Err(error) => view!{<p hidden=move || !matches!(navigation.view.get(), TraceView::Completed | TraceView::Phases) class=styles::warning>{error.to_string()}</p>}.into_any(),
+                    Err(error) => view!{<p hidden=move || !matches!(navigation.view.get(), TraceView::Completed | TraceView::Phases) class=styles::warning>{error}</p>}.into_any(),
                     Ok(data) => view!{
                         <div id="trace-completed" class=styles::trace_pane hidden=move || navigation.view.get() != TraceView::Completed>
                         <p class=styles::muted>"At most 100 completed requests. New spans may take a few seconds to appear."</p>

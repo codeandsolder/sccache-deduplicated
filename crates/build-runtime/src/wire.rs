@@ -255,17 +255,17 @@ impl OwnerObject {
         use crate::OwnerManifest as _;
         match self {
             Self::Result { id, manifest } => {
-                let (actual, blobs) = manifest.verified_identity()?;
+                let (actual, blobs, _) = manifest.verified_identity()?;
                 ensure!(actual == *id, "owner lease result identity mismatch");
                 Ok((OwnerObjectId::Result(actual), blobs))
             }
             Self::Tree { id, manifest } => {
-                let (actual, blobs) = manifest.verified_identity()?;
+                let (actual, blobs, _) = manifest.verified_identity()?;
                 ensure!(actual == *id, "owner lease tree identity mismatch");
                 Ok((OwnerObjectId::Tree(actual), blobs))
             }
             Self::Package(package) => {
-                let (identity, blobs) = package.verified_identity()?;
+                let (identity, blobs, _) = package.verified_identity()?;
                 Ok((OwnerObjectId::Package(identity), blobs))
             }
         }
@@ -1605,6 +1605,10 @@ pub const MESH_WATCH_PUBLICATION: u16 = 2;
 pub const MESH_WATCH_RECEIPTS: u16 = 10;
 pub const MESH_UPDATE_RECEIPTS: u16 = 21;
 pub const MESH_RECEIPT_EVENTS: u16 = 22;
+/// Reverse acknowledgment after the exact subscription has been installed.
+pub const MESH_RECEIPT_REGISTERED: u16 = 23;
+/// A bounded batch is replayed until its claims are explicitly removed.
+pub const MAX_RECEIPT_EVENT_BATCH: usize = 512;
 pub const MESH_WATCH_DELEGATION: u16 = 11;
 pub const MESH_WATCH_ADMISSION: u16 = 12;
 
@@ -1622,7 +1626,7 @@ pub struct DelegationWatch {
 }
 
 /// Exact allocation whose terminal receipt is retained by its worker.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ReceiptClaim {
     pub job: u64,
     pub ticket: Ticket,

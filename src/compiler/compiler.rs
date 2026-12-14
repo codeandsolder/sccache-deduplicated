@@ -529,73 +529,60 @@ where
                 any(target_arch = "x86_64", target_arch = "aarch64")
             ))]
             let invocation = invocation.with_selected_driver(selected_driver)?;
-            let mut invocation = invocation;
-            let mut elapsed = Duration::ZERO;
-            loop {
-                let preparation = native.acquire_preparation().await?;
-                let start = Instant::now();
-                activity::phase(Phase::HashInputs);
-                let context = GenerateHashKeyContext {
-                    intent: DiscoveryIntent::Native(invocation.clone()),
-                    creator: &creator,
-                    cwd: cwd.clone(),
-                    env_vars: env_vars.clone(),
-                    pool: &pool,
-                    session: Arc::clone(&session),
-                };
-                if mode == crate::build_runtime::ActionMode::Reuse
-                    && invocation.planned().is_none()
-                    && let Some((key, output)) =
-                        preparation.scope(self.try_static_probe(&context)).await?
-                {
-                    reports.push(activity::native_stage(
-                        crate::protocol::NativeCompileReport {
-                            key: crate::build_runtime::ActionKey(key.0),
-                            mode,
-                            source: crate::protocol::NativeBuildSource::Static,
-                            stage: crate::protocol::NativeStage::Compile,
-                            successful: true,
-                            duration: start.elapsed(),
-                        },
-                    ));
-                    return Ok((CompileResult::Native(start.elapsed()), output));
-                }
-                let result = preparation.scope(self.generate_hash_key(context)).await;
-                debug!(
-                    "[{out_pretty}]: generate_hash_key took {}",
-                    fmt_duration_as_secs(&start.elapsed())
-                );
-                let HashResult { key, compilation } = match result {
-                    Ok(result) => result,
-                    Err(error) => {
-                        return match error.downcast::<ProcessError>() {
-                            Ok(ProcessError(output)) => Ok((CompileResult::Error, output)),
-                            Err(error) => Err(error),
-                        };
-                    }
-                };
-                let start = Instant::now();
-                let result = Box::pin(super::native::compile(
-                    invocation.clone(),
-                    preparation,
-                    cwd.clone(),
-                    compilation,
-                    (mode, &key),
-                    &pool,
-                    reports,
-                ))
-                .await;
-                elapsed += start.elapsed();
-                if let Err(error) = &result
-                    && let Some(conflict) =
-                        error.downcast_ref::<super::native::RuntimeLiteralConflict>()
-                    && invocation.constrain_literal_path(conflict.0.clone())
-                {
-                    debug!("[{out_pretty}]: replanning Rust namespace for {conflict}");
-                    continue;
-                }
-                return result.map(|output| (CompileResult::Native(elapsed), output));
+            let preparation = native.acquire_preparation().await?;
+            let start = Instant::now();
+            activity::phase(Phase::HashInputs);
+            let context = GenerateHashKeyContext {
+                intent: DiscoveryIntent::Native(invocation.clone()),
+                creator: &creator,
+                cwd: cwd.clone(),
+                env_vars,
+                pool: &pool,
+                session,
+            };
+            if mode == crate::build_runtime::ActionMode::Reuse
+                && invocation.planned().is_none()
+                && let Some((key, output)) =
+                    preparation.scope(self.try_static_probe(&context)).await?
+            {
+                reports.push(activity::native_stage(
+                    crate::protocol::NativeCompileReport {
+                        key: crate::build_runtime::ActionKey(key.0),
+                        mode,
+                        source: crate::protocol::NativeBuildSource::Static,
+                        stage: crate::protocol::NativeStage::Compile,
+                        successful: true,
+                        duration: start.elapsed(),
+                    },
+                ));
+                return Ok((CompileResult::Native(start.elapsed()), output));
             }
+            let result = preparation.scope(self.generate_hash_key(context)).await;
+            debug!(
+                "[{out_pretty}]: generate_hash_key took {}",
+                fmt_duration_as_secs(&start.elapsed())
+            );
+            let HashResult { key, compilation } = match result {
+                Ok(result) => result,
+                Err(error) => {
+                    return match error.downcast::<ProcessError>() {
+                        Ok(ProcessError(output)) => Ok((CompileResult::Error, output)),
+                        Err(error) => Err(error),
+                    };
+                }
+            };
+            let start = Instant::now();
+            let result = Box::pin(super::native::compile(
+                invocation,
+                preparation,
+                cwd,
+                compilation,
+                (mode, &key),
+                &pool,
+                reports,
+            ))
+            .await;
+            result.map(|output| (CompileResult::Native(start.elapsed()), output))
         }
     }
 
@@ -2012,18 +1999,23 @@ where
     if let Some(memo) = &discovery.native_probes {
         let executable = cwd.join(executable);
         let memo = Arc::clone(memo);
-        if let Some(managed) = super::preparation::blocking(pool, move || {
-            if let Some(environment) = memo.managed_environment()?
+        let managed = super::preparation::blocking(pool, move || {
+            let environment = memo.managed_environment()?;
+            if let Some(environment) = &environment
                 && let Some(compiler) = environment.compiler(&executable)?
             {
                 return Ok(Some(compiler));
             }
-            crate::server::shared::installations::compiler_descriptor(&executable, |root| {
+            let compiler = crate::server::shared::installations::compiler_descriptor(&executable, |root| {
                 memo.installation(root)
-            })
+            })?;
+            anyhow::ensure!(compiler.is_some() || environment.is_none(),
+                "compiler {} is not part of the selected managed environment or an admitted installation",
+                executable.display());
+            Ok(compiler)
         })
-        .await??
-        {
+        .await??;
+        if let Some(managed) = managed {
             return Ok((
                 compiler_from_installation(
                     managed.executable,

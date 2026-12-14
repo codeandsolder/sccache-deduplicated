@@ -169,7 +169,7 @@ impl crate::TreeIngressTransport for TestWorker {
     ) -> crate::PackageCatalogFuture<'_> {
         Box::pin(async move {
             ensure!(worker == self.peer, "unknown worker");
-            self.store.package_catalog(query.blobs())
+            self.store.package_catalog(query.value())
         })
     }
 

@@ -762,14 +762,14 @@ impl NativeDispatcher {
             "native dispatcher reservation or compiler limit out of range"
         );
         let worker_result_limit = worker.max_result_bytes();
-        let (receipt_changes, receipt_events) = tokio::sync::mpsc::unbounded_channel();
+        let receipt_events = Arc::new(receipt_watch::Journal::default());
         let shared = Arc::new(Shared {
             worker,
             queue,
             reservations: Mutex::new(Reservations::new(
                 capacity,
                 worker_result_limit,
-                receipt_changes,
+                Arc::clone(&receipt_events),
             )),
             completion_changed: tokio::sync::Notify::new(),
             queue_changed: tokio::sync::watch::channel(()).0,
@@ -940,7 +940,7 @@ impl NativeDispatcher {
                 .unwrap_or(NativeQueueSnapshot::MAX_CAPACITY),
             receipt_credits: u32::try_from(reservations.receipt_credits())
                 .unwrap_or(NativeQueueSnapshot::MAX_CAPACITY),
-            jobs: std::collections::BTreeMap::new(),
+            jobs: sccache::dist::JobMap::new(),
         }
     }
 

@@ -321,7 +321,8 @@ mod tests {
         let second = store.lookup_shared_tree(id)?.context("resident tree")?;
         assert_eq!(first.id(), second.id());
         assert_eq!(first.manifest(), second.manifest());
-        assert!(Arc::ptr_eq(&first, &second));
+        assert!(std::ptr::eq(first.manifest(), second.manifest()));
+        assert!(std::ptr::eq(first.blobs(), second.blobs()));
         assert_eq!(store.evict_tree(id)?, Eviction::Pinned);
         drop(first);
         assert_eq!(store.evict_tree(id)?, Eviction::Pinned);

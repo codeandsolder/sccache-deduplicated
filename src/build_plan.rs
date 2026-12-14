@@ -6,7 +6,6 @@ use std::{
     ffi::OsStr,
     fs,
     io::{self, IsTerminal, Read as _, Write},
-    num::NonZeroUsize,
     os::unix::{
         ffi::OsStrExt as _,
         fs::{MetadataExt as _, OpenOptionsExt as _},
@@ -310,25 +309,27 @@ pub fn execute_node(
     Ok(PlanCompletion::Finished)
 }
 
-/// Dispatch the ready frontier with a bound on outstanding requests, not a
-/// CPU quota. Do not send dependent actions until their artifacts are ready.
+/// Dispatch ready work up to the managed IPC admission capacity, not a
+/// caller-selected concurrency limit. The daemon owns execution admission.
+/// Do not send dependent actions until their artifacts are ready.
 /// After a failure, drain already submitted requests before returning.
 pub fn dispatch(
     mut graph: BuildGraph,
-    max_in_flight: NonZeroUsize,
+    connection_capacity: usize,
     execute: impl Fn(usize, &(dyn Fn(&BuildPath) -> Result<()> + Sync)) -> Result<()> + Sync,
 ) -> Result<()> {
     enum Event {
         Artifact { producer: usize, path: BuildPath },
         Finished(usize, Result<()>),
     }
+    ensure!(connection_capacity > 0, "missing build admission capacity");
     let started = std::time::Instant::now();
     thread::scope(|scope| {
         let (sender, receiver) = mpsc::channel();
         let mut active = 0;
         let mut failure = None;
         while !graph.is_complete() {
-            while failure.is_none() && active < max_in_flight.get() {
+            while failure.is_none() && active < connection_capacity {
                 let Some(index) = graph.take_ready() else {
                     break;
                 };
@@ -399,7 +400,7 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt as _;
     use std::sync::{
-        Barrier, Mutex,
+        Barrier, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
     };
 
@@ -540,28 +541,24 @@ mod tests {
         let graph = BuildGraph::new(&[vec![], vec![], vec![0.into(), 1.into()]], &[1, 1, 1])?;
         let barrier = Barrier::new(2);
         let completed = Mutex::new(Vec::new());
-        dispatch(
-            graph,
-            NonZeroUsize::new(2).context("invalid width")?,
-            |index, _| {
-                if index < 2 {
-                    barrier.wait();
-                } else {
-                    assert_eq!(
-                        completed
-                            .lock()
-                            .map_err(|_| anyhow::anyhow!("completion record poisoned"))?
-                            .len(),
-                        2
-                    );
-                }
-                completed
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("completion record poisoned"))?
-                    .push(index);
-                Ok(())
-            },
-        )?;
+        dispatch(graph, 256, |index, _| {
+            if index < 2 {
+                barrier.wait();
+            } else {
+                assert_eq!(
+                    completed
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("completion record poisoned"))?
+                        .len(),
+                    2
+                );
+            }
+            completed
+                .lock()
+                .map_err(|_| anyhow::anyhow!("completion record poisoned"))?
+                .push(index);
+            Ok(())
+        })?;
         assert_eq!(
             completed
                 .into_inner()
@@ -573,10 +570,44 @@ mod tests {
     }
 
     #[test]
+    fn ready_frontier_is_not_limited_to_the_previous_default() -> Result<()> {
+        const READY: usize = 65;
+        let graph = BuildGraph::new(&[const { Vec::new() }; READY], &[1; READY])?;
+        let config = crate::config::Config::default();
+        let session = CompileSession::new(&config, true)?;
+        let started = Mutex::new(0);
+        let all_started = Condvar::new();
+        dispatch(graph, session.build_dispatch_capacity(), |_, _| {
+            let mut count = started
+                .lock()
+                .map_err(|_| anyhow::anyhow!("start counter poisoned"))?;
+            *count += 1;
+            let last = *count == READY;
+            drop(count);
+            if last {
+                all_started.notify_all();
+            }
+            let (remaining, _) = all_started
+                .wait_timeout_while(
+                    started
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("start counter poisoned"))?,
+                    std::time::Duration::from_secs(10),
+                    |count| *count < READY,
+                )
+                .map_err(|_| anyhow::anyhow!("start counter poisoned"))?;
+            let ready = *remaining == READY;
+            drop(remaining);
+            ensure!(ready, "ready work was throttled");
+            Ok(())
+        })
+    }
+
+    #[test]
     fn failed_node_never_releases_dependents() -> Result<()> {
         let graph = BuildGraph::new(&[vec![], vec![0.into()]], &[1, 1])?;
         let attempted = AtomicBool::new(false);
-        let result = dispatch(graph, NonZeroUsize::MIN, |index, _| {
+        let result = dispatch(graph, 256, |index, _| {
             if index == 0 {
                 anyhow::bail!("failure");
             }
@@ -606,27 +637,23 @@ mod tests {
         let (consumer_done, done) = mpsc::sync_channel(1);
         let done = Mutex::new(done);
         let attempted = AtomicBool::new(false);
-        let result = dispatch(
-            graph,
-            NonZeroUsize::new(2).context("invalid width")?,
-            |index, artifact_ready| match index {
-                0 => {
-                    artifact_ready(&metadata)?;
-                    done.lock()
-                        .map_err(|_| anyhow::anyhow!("completion channel poisoned"))?
-                        .recv_timeout(std::time::Duration::from_secs(5))?;
-                    anyhow::bail!("producer failed during code generation");
-                }
-                1 => {
-                    consumer_done.send(())?;
-                    Ok(())
-                }
-                _ => {
-                    attempted.store(true, Ordering::Relaxed);
-                    Ok(())
-                }
-            },
-        );
+        let result = dispatch(graph, 256, |index, artifact_ready| match index {
+            0 => {
+                artifact_ready(&metadata)?;
+                done.lock()
+                    .map_err(|_| anyhow::anyhow!("completion channel poisoned"))?
+                    .recv_timeout(std::time::Duration::from_secs(5))?;
+                anyhow::bail!("producer failed during code generation");
+            }
+            1 => {
+                consumer_done.send(())?;
+                Ok(())
+            }
+            _ => {
+                attempted.store(true, Ordering::Relaxed);
+                Ok(())
+            }
+        });
         assert!(
             result
                 .is_err_and(|error| error.to_string() == "producer failed during code generation")
@@ -638,7 +665,7 @@ mod tests {
     #[test]
     fn panic_is_reported_instead_of_waiting_for_a_lost_message() -> Result<()> {
         let graph = BuildGraph::new(&[vec![]], &[1])?;
-        let result = dispatch(graph, NonZeroUsize::MIN, |_, _| {
+        let result = dispatch(graph, 256, |_, _| {
             std::panic::resume_unwind(Box::new("injected unwind"))
         });
         assert!(result.is_err());

@@ -22,6 +22,11 @@ use std::str::FromStr;
 #[cfg(feature = "dist-server")]
 use crate::errors::{Error, Result};
 
+#[cfg(feature = "dist-server")]
+mod job_map;
+#[cfg(feature = "dist-server")]
+pub use job_map::JobMap;
+
 #[cfg(feature = "dist-client")]
 pub mod client_auth;
 #[cfg(any(feature = "dist-client", feature = "dist-server"))]
@@ -1016,7 +1021,7 @@ pub struct NativeQueueSnapshot {
     pub publication_slots: u32,
     /// Independent terminal-receipt budget remaining after local reservations.
     pub receipt_credits: u32,
-    pub jobs: std::collections::BTreeMap<JobId, NativeJobProgress>,
+    pub jobs: JobMap<NativeJobProgress>,
 }
 
 /// Changed reservations since the last captured report. A missing entry is
@@ -1052,7 +1057,7 @@ impl NativeQueueSnapshot {
             staging_slots: 0,
             publication_slots: 0,
             receipt_credits: 0,
-            jobs: std::collections::BTreeMap::new(),
+            jobs: JobMap::new(),
         }
     }
 
@@ -1066,7 +1071,7 @@ impl NativeQueueSnapshot {
             staging_slots: self.staging_slots,
             publication_slots: self.publication_slots,
             receipt_credits: self.receipt_credits,
-            jobs: std::collections::BTreeMap::new(),
+            jobs: JobMap::new(),
         }
     }
 
@@ -1235,17 +1240,16 @@ pub trait SchedulerIncoming: Send + Sync + 'static {
         blobs: &std::collections::BTreeMap<crate::build_runtime::ContentId, u64>,
         trusted: &std::collections::BTreeSet<ServerId>,
     ) -> ExtResult<Option<ServerId>, Error>;
-    /// Select likely sources for a missing exact blob without allocating a job.
+    /// Rank and authorize an ordered batch of exact blobs using shared fleet evidence.
     /// # Errors
     /// The scheduler could not access worker state or sign a source capability.
-    fn native_blob_sources(
+    fn native_blob_source_batch(
         &self,
-        blob: crate::build_runtime::BlobRef,
+        blobs: &[(crate::build_runtime::BlobRef, Option<ServerId>)],
         requester: Option<ServerId>,
         recipient: crate::build_runtime::wire::BlobRecipient,
-        producer: Option<ServerId>,
         recovery_network: Option<&crate::build_runtime::NetworkSnapshot>,
-    ) -> ExtResult<Vec<NativeBlobSource>, Error>;
+    ) -> ExtResult<Vec<Vec<NativeBlobSource>>, Error>;
     /// Record advisory producer residency for the current worker epoch.
     fn observe_native_lifecycle(
         &self,

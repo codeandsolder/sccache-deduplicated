@@ -41,11 +41,22 @@ impl Codec {
     /// # Errors
     /// The value cannot be encoded within the configured limit.
     pub fn digest(self, domain: &[u8], value: &(impl Serialize + ?Sized)) -> Result<[u8; 32]> {
+        Ok(self.digest_with_size(domain, value)?.0)
+    }
+
+    /// Hash and measure the same canonical serialization in one pass.
+    /// # Errors
+    /// The value cannot be encoded within the configured limit.
+    pub fn digest_with_size(
+        self,
+        domain: &[u8],
+        value: &(impl Serialize + ?Sized),
+    ) -> Result<([u8; 32], u64)> {
         let mut hasher = blake3::Hasher::new();
         hasher.update(IDENTITY_DOMAIN);
         hasher.update(domain);
-        self.encode_into(&mut hasher, value)?;
-        Ok(*hasher.finalize().as_bytes())
+        let remaining = self.encode_remaining(&mut hasher, value)?;
+        Ok((*hasher.finalize().as_bytes(), self.limit - remaining))
     }
 
     /// The exact size of the new encoding, without allocating its output.
@@ -98,6 +109,14 @@ impl Codec {
     /// destination may contain an incomplete prefix on error; callers must
     /// discard it or publish it only after successful encoding.
     pub fn encode_into(self, writer: impl Write, value: &(impl Serialize + ?Sized)) -> Result<()> {
+        self.encode_remaining(writer, value).map(|_| ())
+    }
+
+    fn encode_remaining(
+        self,
+        writer: impl Write,
+        value: &(impl Serialize + ?Sized),
+    ) -> Result<u64> {
         postcard::serialize_with_flavor(
             value,
             BufferedWriter {
@@ -265,7 +284,7 @@ impl<W: Write> BufferedWriter<W> {
 }
 
 impl<W: Write> postcard::ser_flavors::Flavor for BufferedWriter<W> {
-    type Output = ();
+    type Output = u64;
 
     #[inline]
     fn try_push(&mut self, byte: u8) -> Result<()> {
@@ -301,8 +320,9 @@ impl<W: Write> postcard::ser_flavors::Flavor for BufferedWriter<W> {
         Ok(())
     }
 
-    fn finalize(mut self) -> Result<()> {
-        self.drain()
+    fn finalize(mut self) -> Result<u64> {
+        self.drain()?;
+        Ok(self.remaining)
     }
 }
 
@@ -402,6 +422,10 @@ mod tests {
             .concat(),
         );
         assert_eq!(codec.digest(b"fixture\0", &value)?, *expected.as_bytes());
+        assert_eq!(
+            codec.digest_with_size(b"fixture\0", &value)?,
+            (*expected.as_bytes(), data.len() as u64)
+        );
         assert_ne!(
             codec.digest(b"fixture\0", &value)?,
             codec.digest(b"other\0", &value)?

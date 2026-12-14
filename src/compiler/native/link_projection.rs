@@ -618,7 +618,9 @@ mod tests {
     fn retained(session: Ticket, bytes: &'static [u8]) -> ReferenceBlobProvider {
         ReferenceBlobProvider::retained(session, move |requested| {
             ensure!(requested == blob(bytes), "wrong exact content");
-            Ok(Box::new(std::io::Cursor::new(bytes)))
+            Ok(crate::build_runtime::OpenedBlob::Reader(Box::new(
+                std::io::Cursor::new(bytes),
+            )))
         })
     }
 

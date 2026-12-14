@@ -1,33 +1,35 @@
-//! Scheduler-local Leptos SSR and WASM hydration application.
+//! Scheduler-local HTTP service and separately built browser application.
 use serde::{Deserialize, Serialize};
 
-#[cfg(any(feature = "ssr", feature = "hydrate"))]
+#[cfg(all(feature = "browser", target_arch = "wasm32"))]
 mod app;
-#[cfg(feature = "ssr")]
+#[cfg(feature = "server")]
 pub mod server;
-#[cfg(any(feature = "ssr", feature = "hydrate"))]
+#[cfg(all(feature = "browser", target_arch = "wasm32"))]
 mod styles;
 pub mod traces;
+#[cfg(any(test, all(feature = "browser", target_arch = "wasm32")))]
+mod view_model;
 
 /// Content-derived compatibility identity, independent of host architecture.
 pub const GENERATION: &str = include_str!(concat!(env!("OUT_DIR"), "/dashboard-generation"));
 
-#[cfg(feature = "ssr")]
+#[cfg(feature = "server")]
 mod fingerprint;
 
 /// Keep the generation marker in the actual optimized WASM data, not in an
 /// unrelated sidecar. The native asset loader checks this embedded marker.
-#[cfg(all(feature = "hydrate", target_arch = "wasm32"))]
+#[cfg(all(feature = "browser", target_arch = "wasm32"))]
 #[wasm_bindgen::prelude::wasm_bindgen]
 #[must_use = "the embedded identity is consumed by generation verification"]
 pub fn dashboard_generation() -> String {
     GENERATION.to_owned()
 }
 
-#[cfg(all(feature = "hydrate", target_arch = "wasm32"))]
+#[cfg(all(feature = "browser", target_arch = "wasm32"))]
 #[wasm_bindgen::prelude::wasm_bindgen]
-pub fn hydrate() {
-    leptos::mount::hydrate_body(app::App);
+pub fn mount() {
+    leptos::mount::mount_to_body(app::App);
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]

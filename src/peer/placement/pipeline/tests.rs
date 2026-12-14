@@ -45,7 +45,7 @@ fn placement() -> NativePlacement {
             staging_slots: 2,
             publication_slots: 2,
             receipt_credits: 65536,
-            jobs: std::collections::BTreeMap::new(),
+            jobs: sccache::dist::JobMap::new(),
         },
         timing: sccache::build_runtime::wire::WorkerTiming {
             execution_nanoseconds: 1_000_000_000,

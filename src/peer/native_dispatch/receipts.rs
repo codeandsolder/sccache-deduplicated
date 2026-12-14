@@ -1,5 +1,5 @@
 //! Terminal receipts and active reservations have independent resource limits.
-use super::receipt_watch::{Change, Event};
+use super::receipt_watch::{Change, Event, Journal};
 use super::{
     ContentId, HashMap, Instant, JobId, NativeJobPhase, NativeJobProgress, Reservation, Terminal,
 };
@@ -43,15 +43,11 @@ pub(super) struct Reservations {
     bytes: u64,
     budget: u64,
     max_charge: u64,
-    receipt_changes: tokio::sync::mpsc::UnboundedSender<Event>,
+    receipt_changes: Arc<Journal>,
 }
 
 impl Reservations {
-    pub fn new(
-        capacity: usize,
-        max_result_bytes: u64,
-        receipt_changes: tokio::sync::mpsc::UnboundedSender<Event>,
-    ) -> Self {
+    pub fn new(capacity: usize, max_result_bytes: u64, receipt_changes: Arc<Journal>) -> Self {
         let max_charge = max_result_bytes
             .max(16 * 1024)
             .saturating_add(METADATA_CHARGE);
@@ -186,7 +182,7 @@ impl Reservations {
         }
         if !entry.owner_released {
             entry.owner_released = true;
-            let _ = self.receipt_changes.send(Event {
+            self.receipt_changes.record(Event {
                 owner: Arc::clone(&entry.owner),
                 change: Change::Remove(claim),
             });
@@ -226,7 +222,7 @@ impl Reservations {
         for &id in &retired {
             if let Some(entry) = self.receipts.remove(&id) {
                 if !entry.owner_released {
-                    let _ = self.receipt_changes.send(Event {
+                    self.receipt_changes.record(Event {
                         owner: Arc::clone(&entry.owner),
                         change: Change::Remove(ReceiptClaim {
                             job: id.0,
@@ -293,7 +289,7 @@ impl Reservations {
         debug_assert!(charge <= self.max_charge);
         self.bytes = self.bytes.saturating_add(charge);
         let now = Instant::now();
-        let _ = self.receipt_changes.send(Event {
+        self.receipt_changes.record(Event {
             owner: Arc::clone(&reporter),
             change: Change::Add(ReceiptClaim {
                 job: id.0,

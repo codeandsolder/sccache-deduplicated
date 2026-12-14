@@ -127,13 +127,15 @@ pub struct RustBuildArgs {
     offline: bool,
     #[arg(long)]
     locked: bool,
-    #[arg(short = 'j', long = "jobs", default_value = "64")]
-    max_in_flight: NonZeroUsize,
+    /// Ignored: the managed executor admits all ready work according to its capacity.
+    #[arg(short = 'j', long = "jobs", allow_hyphen_values = true)]
+    _jobs: Option<OsString>,
     /// Wait for complete libraries instead of pipelining immutable metadata.
     #[arg(long)]
     no_metadata_pipelining: bool,
-    #[arg(long, default_value = "16")]
-    source_jobs: NonZeroUsize,
+    /// Ignored: source acquisition concurrency is selected locally.
+    #[arg(long = "source-jobs", allow_hyphen_values = true)]
+    _source_jobs: Option<OsString>,
     #[arg(last = true)]
     pub trailing: Vec<OsString>,
 }
@@ -235,7 +237,9 @@ impl RustBuildArgs {
             dev_dependencies: self.dev_dependencies() || self.mode == Mode::Metadata,
             host: toolchain.host.clone(),
             target: toolchain.target.clone(),
-            source_jobs: self.source_jobs,
+            source_jobs: std::thread::available_parallelism()
+                .unwrap_or(NonZeroUsize::MIN)
+                .max(NonZeroUsize::MIN.saturating_add(15)),
         }
     }
 
@@ -528,7 +532,7 @@ fn execute_once(
     let import = import_root(args, &cwd, &environment);
     let WorkspaceSnapshot {
         workspace,
-        settings,
+        mut settings,
         inputs,
     } = WorkspaceSnapshot::discover(
         args.manifest_path.as_deref(),
@@ -548,7 +552,8 @@ fn execute_once(
         .target_dir
         .as_deref()
         .or_else(|| settings.target_dir())
-        .unwrap_or(&default_target);
+        .unwrap_or(&default_target)
+        .to_owned();
     if args.mode == Mode::Metadata {
         ensure!(
             args.format_version == 1,
@@ -557,14 +562,14 @@ fn execute_once(
         if args.no_deps {
             return metadata::write(&sccache_rust_build::workspace_metadata(
                 &workspace,
-                &cwd.join(target_root),
+                &cwd.join(&target_root),
                 &registries,
                 None,
             )?);
         }
     }
     if args.mode == Mode::Clean {
-        if let Some(output) = OutputDirectory::open(&cwd.join(target_root), &workspace, false)? {
+        if let Some(output) = OutputDirectory::open(&cwd.join(&target_root), &workspace, false)? {
             output.clean()?;
         }
         return Ok(0);
@@ -590,6 +595,9 @@ fn execute_once(
             import,
         );
     }
+    if let Some(root) = installation {
+        managed_toolchain::configure_queries(&mut settings, root)?;
+    }
     let target = args
         .target
         .as_deref()
@@ -604,7 +612,7 @@ fn execute_once(
         registries,
         selected,
         import,
-        target_root: cwd.join(target_root),
+        target_root: cwd.join(&target_root),
         purpose,
         handoff,
         fixes,
@@ -1052,20 +1060,24 @@ fn execute_plan(
         graph.packages.len(),
         planner.len()
     );
-    build_plan::dispatch(readiness, args.max_in_flight, |index, artifact_ready| {
-        let node = planner
-            .prepare(index)
-            .with_context(|| format!("prepare build node {index}"))?;
-        if args.verbose > 0 {
-            eprintln!("{}", node.label);
-        }
-        let completion =
-            build_plan::execute_node(&session, &node, artifact_ready, |command, diagnostic| {
-                fixes.map_or(Ok(()), |fixes| fixes.observe(command, diagnostic))
-            })
-            .with_context(|| node.label.clone())?;
-        planner.complete(index, completion)
-    })?;
+    build_plan::dispatch(
+        readiness,
+        session.build_dispatch_capacity(),
+        |index, artifact_ready| {
+            let node = planner
+                .prepare(index)
+                .with_context(|| format!("prepare build node {index}"))?;
+            if args.verbose > 0 {
+                eprintln!("{}", node.label);
+            }
+            let completion =
+                build_plan::execute_node(&session, &node, artifact_ready, |command, diagnostic| {
+                    fixes.map_or(Ok(()), |fixes| fixes.observe(command, diagnostic))
+                })
+                .with_context(|| node.label.clone())?;
+            planner.complete(index, completion)
+        },
+    )?;
     Ok(0)
 }
 
@@ -1218,6 +1230,26 @@ mod tests {
             explicit.get(OsStr::new("CARGO_TARGET_DIR")),
             Some(&OsString::from("/explicit"))
         );
+    }
+
+    #[test]
+    fn caller_job_options_do_not_change_build_selection() -> Result<()> {
+        for options in [
+            vec!["-j1", "--source-jobs=1"],
+            vec!["--jobs=-1", "--source-jobs=128"],
+            vec!["--jobs", "0"],
+        ] {
+            let args = RustBuildArgs::try_parse_from(
+                ["sccache", "build", "--lib"].into_iter().chain(options),
+            )?;
+            let targets = args.plan_options()?.targets;
+            assert_eq!(targets.len(), 1);
+            assert!(matches!(
+                targets.get(&TargetKind::Library),
+                Some(TargetSelection::All)
+            ));
+        }
+        Ok(())
     }
 
     #[test]

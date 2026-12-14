@@ -114,7 +114,6 @@ pub(super) struct NativePreparation {
     client: Arc<NativeCompilerClient>,
     observed: Arc<InvocationDigests>,
     live_link: bool,
-    literal_paths: BTreeSet<PathBuf>,
     #[cfg(all(
         target_env = "gnu",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -129,7 +128,6 @@ impl NativePreparation {
             client,
             observed: Arc::default(),
             live_link: false,
-            literal_paths: BTreeSet::new(),
             planned: None,
             #[cfg(all(
                 target_env = "gnu",
@@ -164,17 +162,6 @@ impl NativePreparation {
             DistInfo::SchedulerStatus(_, status)
                 if status.nonrandomized_address_space_platforms.contains(&self.client.policy.platform)
         )
-    }
-
-    pub(super) const fn literal_paths(&self) -> &BTreeSet<PathBuf> {
-        &self.literal_paths
-    }
-
-    /// Replan coordinates without discarding physical inode observations.
-    /// The memo validates the current descriptor version independently of
-    /// the namespace projection and never spans compiler invocations.
-    pub(super) fn constrain_literal_path(&mut self, path: PathBuf) -> bool {
-        self.literal_paths.insert(path)
     }
 
     /// One resolver for installed-file fingerprints and compiler dependency
@@ -251,7 +238,9 @@ impl NativePreparation {
                     .get(rustix::process::geteuid().as_raw(), reference.session)?;
                 let package = group.retained_package(reference.receipt)?;
                 let provider = ReferenceBlobProvider::retained(reference.session, move |blob| {
-                    Ok(Box::new(group.read(blob)?))
+                    Ok(crate::build_runtime::OpenedBlob::File(
+                        group.read(blob)?.into_parts().0,
+                    ))
                 });
                 package.index.prepare(reference, stem, &provider)?
             }
@@ -852,7 +841,9 @@ impl NativeCompilerClient {
                             blob == reference.blob,
                             "different requested retained content"
                         );
-                        Ok(Box::new(group.read(blob)?))
+                        Ok(crate::build_runtime::OpenedBlob::File(
+                            group.read(blob)?.into_parts().0,
+                        ))
                     },
                 ))
             }
@@ -1180,7 +1171,9 @@ impl NativeCompilerClient {
                     // SAFETY: geteuid only queries process credentials.
                     let (token, group) = client.open_intermediate(unsafe { libc::geteuid() })?;
                     let provider = ReferenceBlobProvider::retained(token, move |blob| {
-                        Ok(Box::new(group.read(blob)?))
+                        Ok(crate::build_runtime::OpenedBlob::File(
+                            group.read(blob)?.into_parts().0,
+                        ))
                     });
                     Ok(StageLease { token, provider })
                 }
@@ -5515,9 +5508,13 @@ mod tests {
             use std::os::fd::AsRawFd;
             let pinned = readers.get(&blob.id).context("missing captured blob")?;
             let file = std::fs::File::open(format!("/proc/self/fd/{}", pinned.as_raw_fd()))?;
-            Ok(Box::new(crate::build_runtime::BlobReader::open(
-                file, encoding,
-            )?))
+            Ok(if encoding == crate::build_runtime::BlobEncoding::Raw {
+                crate::build_runtime::OpenedBlob::File(file)
+            } else {
+                crate::build_runtime::OpenedBlob::Reader(Box::new(
+                    crate::build_runtime::BlobReader::open(file, encoding)?,
+                ))
+            })
         });
         let (mut link_plan, artifact) = link.plan(plan, manifest, producer, &provider)?;
         verify_metadata_retention(&link_plan)?;

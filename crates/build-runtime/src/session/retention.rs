@@ -168,12 +168,11 @@ impl Group {
 
     fn admission_charge(
         &self,
-        manifest: &impl serde::Serialize,
+        encoded_size: u64,
         blobs: &BTreeMap<ContentId, u64>,
         max_metadata: u64,
     ) -> Result<u64> {
-        let bytes = sccache_binary_codec::encoding()
-            .encoded_size(manifest)?
+        let bytes = encoded_size
             .checked_add(u64::try_from(blobs.len())?.saturating_mul(128))
             .and_then(|bytes| bytes.checked_add(256))
             .context("native retention metadata size overflow")?;
@@ -205,7 +204,7 @@ impl Group {
         if already_retained(self, verified)? {
             return Ok(None);
         }
-        self.admission_charge(verified.manifest(), verified.blobs(), limit)
+        self.admission_charge(verified.encoded_size(), verified.blobs(), limit)
             .map(Some)
     }
 

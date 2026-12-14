@@ -62,6 +62,18 @@ impl TransferSession {
         }
     }
 
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    pub(super) async fn retained_descriptor(
+        &mut self,
+        request: TransferRequest,
+    ) -> Result<Option<std::fs::File>> {
+        let native = self
+            .native
+            .as_mut()
+            .context("native scheduler configuration required")?;
+        Ok(native.open_retained(request).await?.map(|(file, _)| file))
+    }
+
     pub(super) async fn handle(&mut self, request: TransferRequest) -> Result<TransferReply> {
         ensure!(
             self.chunk_bytes > 0,
@@ -166,6 +178,50 @@ impl NativeTransfer {
         }
     }
 
+    async fn open_retained(
+        &self,
+        request: TransferRequest,
+    ) -> Result<
+        Option<(
+            std::fs::File,
+            Option<Arc<sccache_build::process_spawn::ProtectedFile>>,
+        )>,
+    > {
+        let uid = self.uid;
+        match request {
+            TransferRequest::IntermediateRead { session, blob } => {
+                let group = self.client.intermediate(uid, session)?;
+                let file = Box::pin(group.read_async(blob)).await?;
+                let (file, verified) = file.into_parts();
+                Ok(Some((file, Some(verified))))
+            }
+            TransferRequest::IntermediatePackage {
+                session,
+                identity,
+                upstream,
+                path,
+                offline,
+            } => {
+                let group = self.client.intermediate(uid, session)?;
+                let file = tokio::task::spawn_blocking(move || {
+                    let Some(package) = group.retain_package(identity, upstream, path, offline)?
+                    else {
+                        return Ok::<_, anyhow::Error>(None);
+                    };
+                    Ok(Some(package.open_metadata()?))
+                })
+                .await??;
+                Ok(file.map(|file| (file, None)))
+            }
+            TransferRequest::IntermediatePackageReceipt { session, receipt } => {
+                let group = self.client.intermediate(uid, session)?;
+                let package = group.retained_package(receipt)?;
+                Ok(Some((package.open_metadata()?, None)))
+            }
+            _ => bail!("invalid retained descriptor request"),
+        }
+    }
+
     const fn owns_lease(&self) -> bool {
         #[cfg(feature = "dist-server")]
         if self.rust_toolchain.is_some() {
@@ -196,13 +252,6 @@ impl NativeTransfer {
         let root = lease.root().to_owned();
         self.rust_toolchain = Some(lease);
         Ok(TransferReply::RustToolchainRoot(root))
-    }
-
-    fn begin_package_read(&mut self, file: std::fs::File) -> Result<TransferReply> {
-        let size = file.metadata()?.len();
-        ensure!(size > 0, "empty retained package metadata");
-        self.intermediate_read = Some(IntermediateRead::new(file, size, None));
-        Ok(TransferReply::ReadStarted(Some(size)))
     }
 
     async fn handle_intermediate(
@@ -239,56 +288,21 @@ impl NativeTransfer {
                         .await??;
                 Ok(TransferReply::IntermediateProjected(outcomes))
             }
-            TransferRequest::IntermediateRead { session, blob } => {
+            request @ (TransferRequest::IntermediateRead { .. }
+            | TransferRequest::IntermediatePackage { .. }
+            | TransferRequest::IntermediatePackageReceipt { .. }) => {
                 ensure!(
                     self.intermediate_read.is_none(),
                     "intermediate read already active"
                 );
-                let group = self.client.intermediate(uid, session)?;
-                // Retrieval already drives asynchronous owner lookup and peer I/O.
-                // Do not occupy a blocking worker while that same runtime needs
-                // its blocking pool to verify the retained bytes.
-                let file = Box::pin(group.read_async(blob)).await?;
-                if blob.size != 0 {
-                    let (file, verified) = file.into_parts();
-                    self.intermediate_read =
-                        Some(IntermediateRead::new(file, blob.size, Some(verified)));
-                }
-                Ok(TransferReply::ReadStarted(Some(blob.size)))
-            }
-            TransferRequest::IntermediatePackage {
-                session,
-                identity,
-                upstream,
-                path,
-                offline,
-            } => {
-                ensure!(
-                    self.intermediate_read.is_none(),
-                    "intermediate read already active"
-                );
-                let group = self.client.intermediate(uid, session)?;
-                let file = tokio::task::spawn_blocking(move || {
-                    let Some(package) = group.retain_package(identity, upstream, path, offline)?
-                    else {
-                        return Ok::<_, anyhow::Error>(None);
-                    };
-                    Ok(Some(package.open_metadata()?))
-                })
-                .await??;
-                let Some(file) = file else {
+                let Some((file, verified)) = self.open_retained(request).await? else {
                     return Ok(TransferReply::ReadStarted(None));
                 };
-                self.begin_package_read(file)
-            }
-            TransferRequest::IntermediatePackageReceipt { session, receipt } => {
-                ensure!(
-                    self.intermediate_read.is_none(),
-                    "intermediate read already active"
-                );
-                let group = self.client.intermediate(uid, session)?;
-                let package = group.retained_package(receipt)?;
-                self.begin_package_read(package.open_metadata()?)
+                let size = file.metadata()?.len();
+                if size != 0 {
+                    self.intermediate_read = Some(IntermediateRead::new(file, size, verified));
+                }
+                Ok(TransferReply::ReadStarted(Some(size)))
             }
             TransferRequest::IntermediateChunk => {
                 let reader = self
@@ -303,7 +317,7 @@ impl NativeTransfer {
                 if reader.remaining == 0 {
                     self.intermediate_read = None;
                 }
-                Ok(TransferReply::Chunk(bytes))
+                Ok(TransferReply::Chunk(bytes.into()))
             }
             _ => bail!("invalid intermediate request"),
         }
