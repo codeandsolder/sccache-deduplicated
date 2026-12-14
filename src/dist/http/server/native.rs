@@ -2035,15 +2035,14 @@ where
         let result = tokio::time::timeout(allocation_timeout, async {
             let placement_sessions = Arc::clone(&sessions);
             let prepared = tokio::task::spawn_blocking(move || {
-                Ok::<_, anyhow::Error>(
-                    match prepare_schedule(&sessions, &network, requester, schedule)? {
-                        Ok((reservation, assignment, snapshot)) => {
-                            let missing = package_inputs(&assignment)?;
-                            Ok((reservation, assignment, snapshot, missing))
-                        }
-                        Err(replay) => Err(replay),
-                    },
-                )
+                let prepared = prepare_schedule(&sessions, &network, requester, schedule)?;
+                Ok::<_, anyhow::Error>(match prepared {
+                    Ok((reservation, assignment, snapshot)) => {
+                        let missing = package_inputs(&assignment)?;
+                        Ok((reservation, assignment, snapshot, missing))
+                    }
+                    Err(replay) => Err(replay),
+                })
             })
             .await??;
             match prepared {
