@@ -5979,7 +5979,7 @@ mod tests {
         let policy = ExecutionPolicy {
             platform: ContentId::of(b"test"),
             bubblewrap: "/usr/bin/bwrap".into(),
-            scratch: root.clone(),
+            scratch: root,
             timeout: Duration::from_secs(60),
             max_result_bytes: 64 * 1024 * 1024,
             compiler_cgroup: None,
@@ -6041,73 +6041,83 @@ mod tests {
                 plan.declare_caller_outputs(cwd, caller_outputs)?;
                 Ok(plan)
             };
-            let a = plan(&first, "first.o", &[])?;
-            let mut b = plan(&second, "second.o", &[])?;
-            let initial = a.spec.action_request()?.action_fingerprint()?;
-            let other = b.spec.action_request()?.action_fingerprint()?;
-            assert_eq!(
-                initial, other,
-                "source/output directory changed the exact action"
+            assert_static_probe_replay(&first, &second, &store, &policy, success, plan)?;
+        }
+        Ok(())
+    }
+
+    fn assert_static_probe_replay(
+        first: &Path,
+        second: &Path,
+        store: &NativeStore,
+        policy: &ExecutionPolicy,
+        success: bool,
+        plan: impl Fn(&Path, &str, &[&str]) -> Result<CompilerPlan>,
+    ) -> Result<()> {
+        let a = plan(first, "first.o", &[])?;
+        let mut b = plan(second, "second.o", &[])?;
+        let initial = a.spec.action_request()?.action_fingerprint()?;
+        let other = b.spec.action_request()?.action_fingerprint()?;
+        assert_eq!(
+            initial, other,
+            "source/output directory changed the exact action"
+        );
+        let changed = plan(second, "different.o", &["-O2"])?;
+        assert_ne!(
+            initial,
+            changed.spec.action_request()?.action_fingerprint()?
+        );
+        let (result, complete, _, discovery) =
+            execute_observed_fixture_with_discovery(&a, store, policy)?;
+        assert_eq!(result.status().success(), success);
+        let manifest = result
+            .cacheable_result()
+            .context("expected cacheable compiler result")?;
+        let staged = manifest
+            .blobs()?
+            .into_iter()
+            .map(|(id, size)| {
+                store.stage_expected(
+                    crate::build_runtime::BlobRef { id, size },
+                    result.open_blob(id)?,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let fingerprint = complete.spec.action_request()?.action_fingerprint()?;
+        store.publish(&fingerprint, manifest, staged, ActionMode::Reuse)?;
+        let replay = cold_fixture_runtime_replay(discovery)?;
+        runtime_dependencies::restore_seed(&mut b, None, &replay.seed)?;
+        let decision = runtime_dependencies::resolve(&mut b, None, &replay.receipt)?;
+        let crate::build_runtime::wire::DependencyDecision::Verified { evidence, .. } = decision
+        else {
+            anyhow::bail!("same probe requires another dependency discovery");
+        };
+        b.spec.resolve_dependencies(Some(evidence))?;
+        let other = b.spec.action_request()?.action_fingerprint()?;
+        assert_eq!(fingerprint, other);
+        let hit = store
+            .lookup(other.key()?)?
+            .context("second source directory missed")?;
+        assert_eq!(hit.manifest(), manifest);
+        assert_eq!(hit.manifest().exit_code == 0, success);
+        if !success {
+            assert!(hit.manifest().outputs.is_empty());
+            let blob = hit
+                .manifest()
+                .stderr
+                .context("missing real error diagnostic")?;
+            let mut diagnostic = Vec::new();
+            hit.open_blob(blob.id)?.read_to_end(&mut diagnostic)?;
+            let logical = Path::new(super::super::static_probe::ROOT).join("conftest.c");
+            let diagnostic = super::super::static_probe::restore_diagnostics(
+                diagnostic,
+                &logical,
+                &second.join("conftest.c"),
             );
-            let changed = plan(&second, "different.o", &["-O2"])?;
-            assert_ne!(
-                initial,
-                changed.spec.action_request()?.action_fingerprint()?
+            assert!(memchr::memmem::find(&diagnostic, b"undeclared_name").is_some());
+            assert!(
+                memchr::memmem::find(&diagnostic, logical.as_os_str().as_encoded_bytes()).is_none()
             );
-            let (result, complete, _, discovery) =
-                execute_observed_fixture_with_discovery(&a, &store, &policy)?;
-            assert_eq!(result.status().success(), success);
-            let manifest = result
-                .cacheable_result()
-                .context("expected cacheable compiler result")?;
-            let staged = manifest
-                .blobs()?
-                .into_iter()
-                .map(|(id, size)| {
-                    store.stage_expected(
-                        crate::build_runtime::BlobRef { id, size },
-                        result.open_blob(id)?,
-                    )
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let fingerprint = complete.spec.action_request()?.action_fingerprint()?;
-            store.publish(&fingerprint, manifest, staged, ActionMode::Reuse)?;
-            let replay = cold_fixture_runtime_replay(discovery)?;
-            runtime_dependencies::restore_seed(&mut b, None, &replay.seed)?;
-            let decision = runtime_dependencies::resolve(&mut b, None, &replay.receipt)?;
-            let crate::build_runtime::wire::DependencyDecision::Verified { evidence, .. } =
-                decision
-            else {
-                anyhow::bail!("same probe requires another dependency discovery");
-            };
-            b.spec.resolve_dependencies(Some(evidence))?;
-            let other = b.spec.action_request()?.action_fingerprint()?;
-            assert_eq!(fingerprint, other);
-            let hit = store
-                .lookup(other.key()?)?
-                .context("second source directory missed")?;
-            assert_eq!(hit.manifest(), manifest);
-            assert_eq!(hit.manifest().exit_code == 0, success);
-            if !success {
-                assert!(hit.manifest().outputs.is_empty());
-                let blob = hit
-                    .manifest()
-                    .stderr
-                    .context("missing real error diagnostic")?;
-                let mut diagnostic = Vec::new();
-                hit.open_blob(blob.id)?.read_to_end(&mut diagnostic)?;
-                let logical = Path::new(static_probe::ROOT).join("conftest.c");
-                let diagnostic = static_probe::restore_diagnostics(
-                    diagnostic,
-                    &logical,
-                    &second.join("conftest.c"),
-                );
-                assert!(memchr::memmem::find(&diagnostic, b"undeclared_name").is_some());
-                assert!(
-                    memchr::memmem::find(&diagnostic, logical.as_os_str().as_encoded_bytes())
-                        .is_none()
-                );
-            }
         }
         Ok(())
     }

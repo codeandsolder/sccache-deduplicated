@@ -33,14 +33,13 @@ impl Source {
     // Preserve the basename (including the ELF STT_FILE identity) and
     // preserve the distinction between file, null-device and stdin input.
     pub fn logical_input(&self) -> PathBuf {
-        if !self.closed || matches!(self.original.to_str(), Some("-" | "/dev/null")) {
-            self.original.clone()
+        if self.closed
+            && !matches!(self.original.to_str(), Some("-" | "/dev/null"))
+            && let Some(name) = self.original.file_name()
+        {
+            Path::new(ROOT).join(name)
         } else {
-            Path::new(ROOT).join(
-                self.original
-                    .file_name()
-                    .expect("validated source basename"),
-            )
+            self.original.clone()
         }
     }
 
@@ -88,7 +87,7 @@ pub(super) fn capture(
         || !matches!(args.language, Language::C | Language::Cxx)
         || args.compilation_flag != "-c"
         || args.outputs.len() != 1
-        || !args.outputs.get("obj").is_some_and(|o| !o.optional)
+        || args.outputs.get("obj").is_none_or(|o| o.optional)
         || !args.dependency_args.is_empty()
         || args.depfile.is_some()
         || !args.extra_dist_files.is_empty()
@@ -321,24 +320,27 @@ fn closed_arguments(args: &ParsedArguments, env: &[(OsString, OsString)]) -> boo
         .chain(&args.unhashed_args)
         .all(|arg| {
             let b = arg.as_encoded_bytes();
-            !(b.starts_with(b"-g") && !matches!(b, b"-g0" | b"-gno-record-gcc-switches"))
-                && ![
-                    b"-fdebug".as_slice(),
-                    b"-fcoverage",
-                    b"-include",
-                    b"-imacros",
-                    b"-I",
-                    b"-isystem",
-                    b"-iquote",
-                    b"-idirafter",
-                    b"--sysroot",
-                    b"-isysroot",
-                ]
-                .iter()
-                .any(|p| b.starts_with(p))
-                && !b.contains(&b'/')
-                && !b.contains(&b'\\')
-                && !b.contains(&b'@')
+            if b.starts_with(b"-g") && !matches!(b, b"-g0" | b"-gno-record-gcc-switches") {
+                return false;
+            }
+            if [
+                b"-fdebug".as_slice(),
+                b"-fcoverage",
+                b"-include",
+                b"-imacros",
+                b"-I",
+                b"-isystem",
+                b"-iquote",
+                b"-idirafter",
+                b"--sysroot",
+                b"-isysroot",
+            ]
+            .iter()
+            .any(|p| b.starts_with(p))
+            {
+                return false;
+            }
+            !b.iter().any(|byte| matches!(*byte, b'/' | b'\\' | b'@'))
         })
 }
 
@@ -508,26 +510,6 @@ fn tokens_are_closed(
 /// macro inventory. No compiler semantic result is inferred from this proof.
 pub(super) fn macros_are_closed(source: &[u8], definitions: &[u8]) -> bool {
     use std::collections::{BTreeMap, BTreeSet};
-    let mut macros = BTreeMap::new();
-    for line in definitions.split(|&b| b == b'\n') {
-        if line.is_empty() {
-            continue;
-        }
-        let Some(definition) = line.strip_prefix(b"#define ") else {
-            return false;
-        };
-        let len = word_len(definition);
-        if len == 0 {
-            return false;
-        }
-        let (name, replacement) = definition.split_at(len);
-        if macros.insert(name, replacement).is_some() {
-            return false;
-        }
-    }
-    if macros.is_empty() {
-        return false;
-    }
     fn check<'a>(
         name: &[u8],
         macros: &BTreeMap<&'a [u8], &'a [u8]>,
@@ -557,6 +539,26 @@ pub(super) fn macros_are_closed(source: &[u8], definitions: &[u8]) -> bool {
             proven.insert(name.to_vec());
         }
         safe
+    }
+    let mut macros = BTreeMap::new();
+    for line in definitions.split(|&b| b == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let Some(definition) = line.strip_prefix(b"#define ") else {
+            return false;
+        };
+        let len = word_len(definition);
+        if len == 0 {
+            return false;
+        }
+        let (name, replacement) = definition.split_at(len);
+        if macros.insert(name, replacement).is_some() {
+            return false;
+        }
+    }
+    if macros.is_empty() {
+        return false;
     }
     let mut visiting = BTreeSet::new();
     let mut proven = BTreeSet::new();
