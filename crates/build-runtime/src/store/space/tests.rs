@@ -2046,6 +2046,80 @@ fn physical_forecast_precedes_empty_and_incompressible_writes() -> Result<()> {
 }
 
 #[test]
+fn unknown_stream_amortizes_reservation_growth_and_releases_headroom() -> Result<()> {
+    struct SmallReads<'a> {
+        store: &'a NativeStore,
+        remaining: &'a [u8],
+        observed: &'a mut Vec<u64>,
+    }
+
+    impl std::io::Read for SmallReads<'_> {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            let forecast = self
+                .store
+                .space_status()
+                .map_err(std::io::Error::other)?
+                .forecast_bytes
+                .ok_or_else(|| std::io::Error::other("missing managed forecast"))?;
+            if self.observed.last() != Some(&forecast) {
+                self.observed.push(forecast);
+            }
+            let count = out.len().min(self.remaining.len()).min(4096);
+            out[..count].copy_from_slice(&self.remaining[..count]);
+            self.remaining = &self.remaining[count..];
+            Ok(count)
+        }
+    }
+
+    let dir = crate::store::immediate_allocation_tempdir()?;
+    let store = NativeStore::open_managed(1, dir.path(), dir.path(), policy())?;
+    let mut bytes = vec![0_u8; 1 << 20];
+    blake3::Hasher::new().finalize_xof().fill(&mut bytes);
+    let mut observed = Vec::new();
+    let stage = store.stage(SmallReads {
+        store: &store,
+        remaining: &bytes,
+        observed: &mut observed,
+    })?;
+    assert_eq!(
+        stage.reference(),
+        BlobRef {
+            id: ContentId::of(&bytes),
+            size: bytes.len() as u64
+        }
+    );
+    // 256 source reads do not trigger 256 reservations on an idle store.
+    assert!(observed.len() < 32, "reservation growth: {observed:?}");
+    assert_eq!(store.space_status()?.forecast_bytes, Some(0));
+    drop(stage);
+    let status = store.space_status()?;
+    assert_eq!(status.forecast_bytes, Some(0));
+    assert_eq!(status.staged_bytes, Some(0));
+    assert_eq!(status.reserved_bytes, Some(0));
+    Ok(())
+}
+
+#[test]
+fn optional_stream_headroom_does_not_cross_the_target_watermark() -> Result<()> {
+    let dir = crate::store::immediate_allocation_tempdir()?;
+    let store = NativeStore::open_managed(
+        1,
+        dir.path(),
+        dir.path(),
+        SpacePolicy {
+            target_available_bytes: u64::MAX,
+            ..policy()
+        },
+    )?;
+    let mut budget = StageBudget::new(&store);
+    budget.grow_with_slack(4096, u64::MAX)?;
+    assert_eq!(store.space_status()?.forecast_bytes, Some(4096));
+    drop(budget);
+    assert_eq!(store.space_status()?.forecast_bytes, Some(0));
+    Ok(())
+}
+
+#[test]
 fn unknown_stream_reserves_header_before_read_and_releases_on_failure() -> Result<()> {
     struct FailingReader<'a>(&'a NativeStore);
     impl std::io::Read for FailingReader<'_> {

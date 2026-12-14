@@ -151,22 +151,49 @@ impl State {
         }
     }
 
-    fn evict_one(&mut self) -> bool {
-        // The global state lock excludes new acquisitions. A reference count
-        // of one therefore proves there is no data handle, reader or fetcher.
-        let victim = self
-            .order
-            .values()
-            .find(|key| {
-                self.entries
-                    .get(key)
-                    .is_some_and(|entry| Arc::strong_count(&entry.slot) == 1)
-            })
-            .copied();
-        victim.is_some_and(|key| {
+    /// Reclaim oldest idle slots in one ordered pass. Charges are estimates
+    /// of available space, so the caller re-observes filesystem availability
+    /// before granting an admission that depends on physical reclamation.
+    fn evict_for(&mut self, mut bytes: u64, mut files: u64) -> bool {
+        let mut victims = Vec::new();
+        for &key in self.order.values() {
+            if bytes == 0 && files == 0 {
+                break;
+            }
+            if let Some(entry) = self.entries.get(&key)
+                && Arc::strong_count(&entry.slot) == 1
+            {
+                victims.push(key);
+                bytes = bytes.saturating_sub(entry.charge);
+                files = files.saturating_sub(1);
+            }
+        }
+        let progress = !victims.is_empty();
+        for key in victims {
             self.remove(key);
-            true
-        })
+        }
+        progress
+    }
+}
+
+#[derive(Default)]
+struct Flights {
+    entries: BTreeMap<Key, Weak<FetchFlight>>,
+    sweep_at: usize,
+}
+
+impl Flights {
+    fn get(&mut self, key: Key) -> Arc<FetchFlight> {
+        if let Some(flight) = self.entries.get(&key).and_then(Weak::upgrade) {
+            return flight;
+        }
+        if self.entries.len() >= self.sweep_at {
+            self.entries.retain(|_, flight| flight.strong_count() != 0);
+            self.sweep_at = self.entries.len().saturating_mul(2).max(64);
+        }
+        let flight = Arc::new(FetchFlight::default());
+        self.entries.insert(key, Arc::downgrade(&flight));
+        flight
     }
 }
 
@@ -175,7 +202,7 @@ pub struct Cache {
     limits: Limits,
     fragment: u64,
     state: Mutex<State>,
-    flights: Mutex<BTreeMap<Key, Weak<FetchFlight>>>,
+    flights: Mutex<Flights>,
     lane: ContentLane,
 }
 
@@ -229,18 +256,28 @@ impl Cache {
                 .f_bavail
                 .checked_mul(stat.f_frsize)
                 .context("scratch size overflow")?;
-            let space = charge <= self.limits.max_bytes.saturating_sub(state.bytes)
-                && charge
-                    <= available
-                        .saturating_sub(self.limits.min_available)
-                        .saturating_sub(state.pending_bytes)
-                && (stat.f_files == 0 || stat.f_favail > state.pending_files as u64);
-            let descriptor = state.entries.len() < self.limits.max_files;
-            if space && descriptor {
+            let bytes = charge
+                .saturating_sub(self.limits.max_bytes.saturating_sub(state.bytes))
+                .max(
+                    charge.saturating_sub(
+                        available
+                            .saturating_sub(self.limits.min_available)
+                            .saturating_sub(state.pending_bytes),
+                    ),
+                );
+            let descriptors =
+                (state.entries.len() as u64 + 1).saturating_sub(self.limits.max_files as u64);
+            let inodes = if stat.f_files == 0 {
+                0
+            } else {
+                (state.pending_files as u64 + 1).saturating_sub(stat.f_favail)
+            };
+            let files = descriptors.max(inodes);
+            if bytes == 0 && files == 0 {
                 break;
             }
-            if !state.evict_one() {
-                return Err(if descriptor {
+            if !state.evict_for(bytes, files) {
+                return Err(if descriptors == 0 {
                     rustix::io::Errno::NOSPC
                 } else {
                     rustix::io::Errno::MFILE
@@ -290,8 +327,10 @@ impl Cache {
             .charge;
         let charge = actual.max(reserved);
         let extra = charge - reserved;
-        while extra > self.limits.max_bytes.saturating_sub(state.bytes) {
-            if !state.evict_one() {
+        let deficit = extra.saturating_sub(self.limits.max_bytes.saturating_sub(state.bytes));
+        if deficit != 0 {
+            state.evict_for(deficit, 0);
+            if extra > self.limits.max_bytes.saturating_sub(state.bytes) {
                 return Err(rustix::io::Errno::NOSPC.into());
             }
         }
@@ -312,16 +351,7 @@ impl Cache {
     }
 
     fn flight(&self, blob: BlobRef) -> Result<Arc<FetchFlight>> {
-        let mut flights = lock(&self.flights)?;
-        flights.retain(|_, flight| flight.strong_count() != 0);
-        let entry = flights.entry((blob.id, blob.size)).or_default();
-        if let Some(flight) = entry.upgrade() {
-            return Ok(flight);
-        }
-        let flight = Arc::new(FetchFlight::default());
-        *entry = Arc::downgrade(&flight);
-        drop(flights);
-        Ok(flight)
+        Ok(lock(&self.flights)?.get((blob.id, blob.size)))
     }
 
     /// Wait for the same content outside the blocking pool. Only the flight
@@ -368,7 +398,7 @@ impl Cache {
     /// Reclaim idle decoded scratch before evicting durable CAS content.
     pub fn drop_idle(&self) -> Result<()> {
         let mut state = lock(&self.state)?;
-        while state.evict_one() {}
+        state.evict_for(u64::MAX, u64::MAX);
         Ok(())
     }
 
@@ -468,6 +498,45 @@ mod tests {
                 .is_err()
         );
         drop((b, d));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn large_spool_reclaims_oldest_idle_slots_and_preserves_pinned_content() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let fragment = rfs::statvfs(scratch.path())?.f_frsize;
+        let cache = Arc::new(Cache::new(
+            scratch.path(),
+            Limits::testing(fragment * 10, 5),
+            ContentLane::new(2),
+        )?);
+        let pinned = open(&cache, b"a").await?;
+        for bytes in [b"b", b"c", b"d", b"e"] {
+            open(&cache, bytes).await?;
+        }
+        // Keep b as the most recent idle entry; a remains pinned even
+        // though it is the oldest entry.
+        assert!(cache.ready(blob(b"b"))?.is_some());
+        let bytes = vec![0x42; usize::try_from(fragment * 3)?];
+        let large = open(&cache, &bytes).await?;
+        assert!(cache.ready(blob(b"c"))?.is_none());
+        assert!(cache.ready(blob(b"d"))?.is_none());
+        for bytes in [b"a", b"b", b"e"] {
+            assert!(cache.ready(blob(bytes))?.is_some());
+        }
+        cache.drop_idle()?;
+        assert!(cache.ready(blob(b"b"))?.is_none());
+        assert!(cache.ready(blob(b"e"))?.is_none());
+        let mut actual = vec![0; bytes.len()];
+        large.reader()?.read_exact_at(&mut actual, 0)?;
+        assert_eq!(actual, bytes);
+        let mut byte = [0];
+        pinned.reader()?.read_exact_at(&mut byte, 0)?;
+        assert_eq!(&byte, b"a");
+        drop((pinned, large));
+        cache.drop_idle()?;
+        assert!(cache.ready(blob(b"a"))?.is_none());
+        assert!(cache.ready(blob(&bytes))?.is_none());
         Ok(())
     }
 
