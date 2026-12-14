@@ -548,17 +548,11 @@ impl ActionRequest {
                 // A discovery hit revalidates the original coherent producer
                 // tree; a worker reservation still carries the exact declaration.
                 fingerprint.components.remove("output/working-inputs");
-                let mut base = self.root.recipe.clone();
-                base.layers.retain(|layer| {
-                    !layer
-                        .destination
-                        .as_ref()
-                        .is_some_and(|path| producer.roots.contains(path))
-                });
-                fingerprint.components.insert(
-                    "root/working-base".into(),
-                    ContentId(typed_digest(b"native-working-base-v1\0", &base)?),
-                );
+                // The non-producer root is an execution declaration, not
+                // a discovery identity. Replay validates the original
+                // coherent working set and all observed external inputs
+                // against the caller's current namespace. Unobserved input
+                // changes and recipe partitioning must not hide that receipt.
                 true
             } else {
                 false

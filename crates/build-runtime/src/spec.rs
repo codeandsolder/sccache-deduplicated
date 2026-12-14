@@ -1043,7 +1043,12 @@ mod tests {
         assert_ne!(key(&a)?, key(&changed)?);
         changed = b.clone();
         changed.root.recipe.layers[0].tree = TreeId([6; 32]);
-        assert_ne!(key(&a)?, key(&changed)?);
+        changed.root.id = TreeId([7; 32]);
+        assert_eq!(key(&a)?, key(&changed)?);
+        assert_ne!(
+            request_a.declaration_digest()?,
+            changed.action_request()?.declaration_digest()?
+        );
         changed = b.clone();
         changed
             .command
@@ -1053,6 +1058,17 @@ mod tests {
         let evidence = Some(ContentId::of(b"validated external observations"));
         a.resolve_dependencies(evidence)?;
         b.resolve_dependencies(evidence)?;
+        // A replay of the same original coherent working tree and same
+        // observed external closure must select the same completed result
+        // even when an unrelated declared tree was changed.
+        let mut external = a.clone();
+        external.root.recipe.layers[0].tree = TreeId([6; 32]);
+        external.root.id = TreeId([7; 32]);
+        assert_eq!(key(&a)?, key(&external)?);
+        external.runtime_dependencies = crate::wire::RuntimeDependencies::Verified {
+            evidence: ContentId::of(b"changed observed external dependency"),
+        };
+        assert_ne!(key(&a)?, key(&external)?);
         assert_ne!(key(&a)?, key(&b)?);
         Ok(())
     }

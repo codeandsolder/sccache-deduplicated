@@ -6033,7 +6033,11 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
     let warm_evidence = cargo_traffic::ExecutionEvidence::read(&provenance)?;
     let executions =
         |stats: &sccache::server::ServerStats| stats.dist_compiles.values().sum::<usize>();
-    warm_evidence.verify_reuse(&cold_evidence, executions(&warm) - executions(&cold))?;
+    warm_evidence.verify_reuse(
+        &cold_evidence,
+        executions(&warm) - executions(&cold),
+        &root.join("node.log"),
+    )?;
     verify_expired_cargo_leases(&root)?;
     // The full-export mode uses ordinary persistent Cargo build directories
     // and must consume the same compiler graph without a FUSE session.
@@ -6057,8 +6061,11 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
     cargo_traffic::Traffic::read(&root)?.report("full export", &warm_traffic);
     assert_eq!(all.dist_errors, 0);
     assert!(all.cache_hits.all() > warm.cache_hits.all());
-    cargo_traffic::ExecutionEvidence::read(&provenance)?
-        .verify_reuse(&warm_evidence, executions(&all) - executions(&warm))?;
+    cargo_traffic::ExecutionEvidence::read(&provenance)?.verify_reuse(
+        &warm_evidence,
+        executions(&all) - executions(&warm),
+        &root.join("node.log"),
+    )?;
 
     verify_explicit_cargo_build_directory(
         &service,
