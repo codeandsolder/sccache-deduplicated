@@ -201,7 +201,7 @@ fn configured_scripts_prune_build_only_closure_and_supply_metadata() -> Result<(
     let root = temp.path().canonicalize()?;
     override_fixture(&root)?;
     let mut settings = Settings::default();
-    let host = crate::CompilerIdentity::discover(&root, None, None)?
+    let host = crate::CompilerIdentity::test_toolchain(&root)?
         .platforms(None, &settings)?
         .host
         .triple;
@@ -220,8 +220,7 @@ rustc-cfg = ['custom="value"']
     fs::write(root.join(".cargo/config.toml"), &config)?;
     settings.document = toml::from_str(&config)?;
     let workspace = Workspace::discover(&root.join("Cargo.toml"))?;
-    let toolchain =
-        crate::CompilerIdentity::discover(&root, None, None)?.platforms(None, &settings)?;
+    let toolchain = crate::CompilerIdentity::test_toolchain(&root)?.platforms(None, &settings)?;
     let graph = fixture_graph(&root, &workspace, &toolchain)?;
     let options = PlanOptions::default();
     let selected = Planner::select(
@@ -258,7 +257,7 @@ fn configured_scripts_are_selected_by_execution_domain_and_shared_by_platform() 
     fs::write(&manifest, definition)?;
     let workspace = Workspace::discover(&manifest)?;
     let mut settings = Settings::default();
-    let host = crate::CompilerIdentity::discover(&root, None, None)?
+    let host = crate::CompilerIdentity::test_toolchain(&root)?
         .platforms(None, &settings)?
         .host
         .triple;
@@ -281,7 +280,7 @@ token = "not-a-triple-override"
             toml::from_str(&format!("[target.{host}.fixture]\ntoken='shared'"))?
         };
         let toolchain =
-            crate::CompilerIdentity::discover(&root, None, None)?.platforms(explicit, &settings)?;
+            crate::CompilerIdentity::test_toolchain(&root)?.platforms(explicit, &settings)?;
         let graph = fixture_graph(&root, &workspace, &toolchain)?;
         let options = PlanOptions::default();
         let selected = Planner::select(

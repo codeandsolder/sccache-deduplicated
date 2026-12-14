@@ -825,7 +825,6 @@ pub(super) use eviction::{
 };
 pub use eviction::{ReclamationDemand, ReclamationPlan};
 mod retention;
-pub(super) use retention::RetentionSweep;
 
 // A six-hour half life makes a burst of recent requests matter without
 // preserving yesterday's popularity forever. Linear interpolation between

@@ -2,13 +2,13 @@
 //! Physical allocation is always counted once; the ranking is a heuristic,
 //! not an authorization to retire a leased or changed root.
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError, TryLockError};
 
 use anyhow::{Context, Result};
 use redb::{Database, ReadTransaction, ReadableDatabase, WriteTransaction};
 
 use super::{EvictionObservation, EvictionTarget, Root, UsageRecord, UsageRoot, now_ms};
-use crate::{BlobResidency, ContentId, store::NativeStore};
+use crate::{BlobResidency, ContentId, TreeId, store::NativeStore};
 
 mod index;
 use index::Graph;
@@ -193,6 +193,15 @@ impl ReclamationJournal {
         Ok((read, changes))
     }
 
+    fn is_current(&self) -> bool {
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reclamation
+            .as_ref()
+            .is_some_and(ReclamationChanges::is_empty)
+    }
+
     fn invalidate(&self) {
         self.pending
             .lock()
@@ -284,6 +293,47 @@ impl NativeStore {
             .reclamation
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let result = self.inspect_reclamation_graph(&mut index, analytics, inspect);
+        drop(index);
+        result
+    }
+
+    // Healthy maintenance must not wait behind a cold analytics scan.
+    pub(super) fn retention_candidates(&self, limit: usize) -> Result<Vec<TreeId>> {
+        let mut index = match self.inner.reclamation.try_lock() {
+            Ok(index) => index,
+            Err(TryLockError::WouldBlock) => return Ok(Vec::new()),
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+        };
+        let result = if let Some(graph) = index.0.as_mut()
+            && self.inner.reclamation_changes.is_current()
+        {
+            self.select_retention_candidates(graph, limit)
+        } else {
+            self.inspect_reclamation_graph(&mut index, false, |graph, _, _| {
+                self.select_retention_candidates(graph, limit)
+            })
+        };
+        drop(index);
+        result
+    }
+
+    fn select_retention_candidates(&self, graph: &mut Graph, limit: usize) -> Result<Vec<TreeId>> {
+        if !graph.has_compaction_candidates() {
+            return Ok(Vec::new());
+        }
+        let pins = self.inner.lock_pins()?;
+        let candidates = graph.compaction_candidates(limit, |id| pins.trees.contains_key(&id));
+        drop(pins);
+        Ok(candidates)
+    }
+
+    fn inspect_reclamation_graph<T>(
+        &self,
+        index: &mut ReclamationIndex,
+        analytics: bool,
+        inspect: impl FnOnce(&mut Graph, Option<crate::analytics::CacheDistribution>, u64) -> Result<T>,
+    ) -> Result<T> {
         let result = (|| {
             let (read, changes) = self.inner.reclamation_changes.snapshot(&self.inner.db)?;
             let now = now_ms();
@@ -316,7 +366,6 @@ impl NativeStore {
             index.0 = None;
             self.inner.reclamation_changes.invalidate();
         }
-        drop(index);
         result
     }
 

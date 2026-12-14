@@ -942,7 +942,6 @@ struct Inner {
     space_maintenance: Mutex<()>,
     reclamation: Mutex<space::ReclamationIndex>,
     reclamation_changes: space::ReclamationJournal,
-    retention_sweep: Mutex<space::RetentionSweep>,
     demand_generation: u64,
     space_wakeup: tokio::sync::Notify,
     #[cfg(target_os = "linux")]
@@ -2442,7 +2441,6 @@ impl NativeStore {
             space_maintenance: Mutex::default(),
             reclamation: Mutex::default(),
             reclamation_changes: space::ReclamationJournal::default(),
-            retention_sweep: Mutex::default(),
             demand_generation,
             space_wakeup: tokio::sync::Notify::new(),
             #[cfg(target_os = "linux")]
