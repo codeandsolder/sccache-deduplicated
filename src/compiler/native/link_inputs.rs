@@ -864,10 +864,10 @@ impl LinkInputs {
             // The driver receives its own options, not raw ld arguments.
             // Decode only the forwarding operands defined by the driver.
             let mut forwarded = Vec::new();
-            let mut words = words.into_iter();
-            while let Some(word) = words.next() {
+            let mut remaining = words.into_iter();
+            while let Some(word) = remaining.next() {
                 if word == "-Xlinker" {
-                    forwarded.extend(words.next());
+                    forwarded.extend(remaining.next());
                 } else if let Some(value) = word.as_bytes().strip_prefix(b"-Wl,") {
                     forwarded.extend(
                         value
