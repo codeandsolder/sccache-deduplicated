@@ -610,7 +610,8 @@ impl<'a> PreparedPathLookup<'a> {
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 pub struct PreparedNamespace {
     root: crate::ExecutionRoot,
-    manifest: TreeManifest,
+    manifest: std::sync::Arc<TreeManifest>,
+    hardlinks: BTreeMap<TreePath, Vec<TreePath>>,
     members: BTreeSet<TreePath>,
     unbound: BTreeMap<TreePath, TreeEntry>,
     blobs: BTreeMap<ContentId, u64>,
@@ -626,8 +627,20 @@ impl PreparedNamespace {
 
     /// The final manifest with composed inode equivalences.
     #[must_use = "the verified manifest must be used"]
-    pub const fn manifest(&self) -> &TreeManifest {
+    pub fn manifest(&self) -> &TreeManifest {
         &self.manifest
+    }
+
+    /// Share the finalized root with other consumers of the same namespace.
+    #[must_use = "the immutable manifest is shared by the action"]
+    pub fn shared_manifest(&self) -> std::sync::Arc<TreeManifest> {
+        std::sync::Arc::clone(&self.manifest)
+    }
+
+    /// Hardlink equivalences indexed during finalization.
+    #[must_use = "the index retains all admitted inode aliases"]
+    pub const fn hardlinks(&self) -> &BTreeMap<TreePath, Vec<TreePath>> {
+        &self.hardlinks
     }
 
     /// Directory-only entries that still require materialization.
@@ -693,7 +706,7 @@ impl PreparedNamespace {
     #[must_use = "the reopened composition must be used"]
     pub fn composition(&self) -> PreparedComposition {
         log::trace!(target: "sccache_namespace", "reopen entries={} unbound={}", self.manifest.entries.len(), self.unbound.len());
-        let mut manifest = self.manifest.clone();
+        let mut manifest = self.manifest.as_ref().clone();
         manifest.entries.extend(self.unbound.clone());
         PreparedComposition {
             recipe: self.root.recipe.clone(),
@@ -813,14 +826,18 @@ impl PreparedComposition {
                 unbound.insert(path, std::mem::replace(previous, entry));
             }
         }
-        let (id, blobs) = self.manifest.identity_and_blobs()?;
+        let mut hardlinks = BTreeMap::new();
+        let (id, blobs) = self
+            .manifest
+            .identity_and_blobs_with_links(&mut hardlinks)?;
         log::trace!(target: "sccache_namespace", "verify namespace entries={} blobs={}", self.manifest.entries.len(), blobs.len());
         Ok(PreparedNamespace {
             root: crate::ExecutionRoot {
                 id,
                 recipe: self.recipe,
             },
-            manifest: self.manifest,
+            manifest: std::sync::Arc::new(self.manifest),
+            hardlinks,
             members: self.members,
             unbound,
             blobs,

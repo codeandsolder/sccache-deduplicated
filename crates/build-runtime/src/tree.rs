@@ -397,8 +397,50 @@ impl TreeManifest {
         Ok((TreeId(typed_digest(b"sccache-tree-v1\0", self)?), blobs))
     }
 
+    /// Index hardlink aliases in an existing manifest without resolving
+    /// unrelated paths. Normally built during the identity/closure traversal.
+    #[must_use = "the index contains the existing inode equivalences"]
+    pub fn hardlink_index(&self) -> BTreeMap<TreePath, Vec<TreePath>> {
+        let mut links = BTreeMap::<_, Vec<_>>::new();
+        for (path, entry) in &self.entries {
+            if let TreeEntry::Hardlink(target) = entry {
+                links.entry(target.clone()).or_default().push(path.clone());
+            }
+        }
+        links
+    }
+
+    /// Retain the complete equivalence class of every observed hardlink
+    /// inode. Look up only selected paths and their actual aliases.
+    pub fn retain_linked_paths(
+        &self,
+        links: &BTreeMap<TreePath, Vec<TreePath>>,
+        content: &mut std::collections::BTreeSet<TreePath>,
+        topology: &std::collections::BTreeSet<TreePath>,
+    ) {
+        if links.is_empty() {
+            return;
+        }
+        let targets = content
+            .union(topology)
+            .filter_map(|path| {
+                let (path, entry) = self.entries.get_key_value(path)?;
+                let target = match entry {
+                    TreeEntry::Hardlink(target) => target,
+                    _ => path,
+                };
+                links.get_key_value(target)
+            })
+            .map(|(target, _)| target)
+            .collect::<std::collections::BTreeSet<_>>();
+        for target in targets {
+            content.insert(target.clone());
+            content.extend(links[target].iter().cloned());
+        }
+    }
+
     /// Index aliases during the existing identity/closure traversal.
-    #[cfg(all(target_os = "linux", feature = "store"))]
+    #[cfg(all(target_os = "linux", any(feature = "store", feature = "mapping")))]
     pub(crate) fn identity_and_blobs_with_links(
         &self,
         links: &mut BTreeMap<TreePath, Vec<TreePath>>,
@@ -422,6 +464,63 @@ mod tests {
                 nanoseconds: 0,
             },
         }
+    }
+
+    #[test]
+    fn observed_inode_closure_retains_only_selected_alias_groups() -> Result<()> {
+        use std::collections::BTreeSet;
+        let path = |name: &str| TreePath::new(name.as_bytes().to_vec());
+        let names = |paths: &[&str]| {
+            paths
+                .iter()
+                .map(|name| path(name))
+                .collect::<Result<BTreeSet<_>>>()
+        };
+        let regular = TreeEntry::File {
+            blob: BlobRef {
+                id: ContentId::of(b"same bytes"),
+                size: 10,
+            },
+            metadata: TreeMetadata::compiler_file(0o644),
+        };
+        let root = TreeManifest {
+            root: metadata(),
+            entries: BTreeMap::from([
+                (path("first")?, regular.clone()),
+                (path("first-alias")?, TreeEntry::Hardlink(path("first")?)),
+                (path("first-other")?, TreeEntry::Hardlink(path("first")?)),
+                (path("second")?, regular.clone()),
+                (path("second-alias")?, TreeEntry::Hardlink(path("second")?)),
+                (path("unlinked")?, regular),
+                (
+                    path("sym")?,
+                    TreeEntry::Symlink {
+                        target: b"first".to_vec(),
+                        modified: TreeTimestamp::COMPILER,
+                    },
+                ),
+                (path("sym-alias")?, TreeEntry::Hardlink(path("sym")?)),
+            ]),
+        };
+        root.validate()?;
+        let links = root.hardlink_index();
+        let mut content = names(&["first-alias", "unlinked"])?;
+        root.retain_linked_paths(&links, &mut content, &names(&["sym-alias", "missing"])?);
+        assert_eq!(
+            content,
+            names(&[
+                "first",
+                "first-alias",
+                "first-other",
+                "unlinked",
+                "sym",
+                "sym-alias"
+            ])?
+        );
+        let mut content = BTreeSet::new();
+        root.retain_linked_paths(&links, &mut content, &names(&["second"])?);
+        assert_eq!(content, names(&["second", "second-alias"])?);
+        Ok(())
     }
 
     #[test]
