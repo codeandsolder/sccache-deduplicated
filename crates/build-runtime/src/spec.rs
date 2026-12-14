@@ -1218,6 +1218,7 @@ mod tests {
     #[test]
     fn stock_clippy_has_a_separate_incremental_family_from_rustc() -> Result<()> {
         let mut action = spec()?;
+        action.command.executable = BuildPath::new(b"/rust/bin/rustc".to_vec())?;
         action
             .command
             .arguments
