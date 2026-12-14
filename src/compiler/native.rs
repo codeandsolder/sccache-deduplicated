@@ -2262,7 +2262,7 @@ fn internal_rust_artifact_messages_preserve_diagnostic_format() {
 }
 
 impl CompilerPlan {
-    fn environment_tree(&self) -> Option<&PreparedTree> {
+    const fn environment_tree(&self) -> Option<&PreparedTree> {
         self.environment.as_ref()
     }
 

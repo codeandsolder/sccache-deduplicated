@@ -164,9 +164,7 @@ mod tests {
         },
     };
 
-    #[test]
-    fn independent_components_remain_mounts_when_another_component_has_dynamic_inputs() -> Result<()>
-    {
+    fn sample_generation() -> Result<(TreeManifest, BlobRef)> {
         let metadata = TreeMetadata::COMPILER_DIRECTORY;
         let path = |bytes: &[u8]| TreePath::new(bytes.to_vec());
         let blob = BlobRef {
@@ -203,10 +201,21 @@ mod tests {
                 modified: metadata.modified,
             },
         );
-        let generation = TreeManifest {
-            root: metadata,
-            entries,
-        };
+        Ok((
+            TreeManifest {
+                root: metadata,
+                entries,
+            },
+            blob,
+        ))
+    }
+
+    #[test]
+    fn independent_components_remain_mounts_when_another_component_has_dynamic_inputs() -> Result<()>
+    {
+        let (generation, blob) = sample_generation()?;
+        let metadata = generation.root;
+        let path = |bytes: &[u8]| TreePath::new(bytes.to_vec());
         let provider = ReferenceBlobProvider::new(|_| {
             anyhow::bail!("component preparation must not open blob data")
         });
