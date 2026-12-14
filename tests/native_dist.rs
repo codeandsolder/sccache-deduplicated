@@ -4116,7 +4116,9 @@ fn run_c_driver_environment_audit(
             .env("SCCACHE_LOG", "sccache::native_action=info")
             .env("MACOSX_DEPLOYMENT_TARGET", deployment)
             .env("SDKROOT", sdk)
-            .env("CCC_OVERRIDE_OPTIONS", override_options);
+            .env("CCC_OVERRIDE_OPTIONS", override_options)
+            .env("UNRELATED_BUILD_VALUE", deployment)
+            .env("GITHUB_RUN_ID", deployment);
         if let Some(target) = target {
             command.arg(target);
         }
@@ -4145,6 +4147,29 @@ fn run_c_driver_environment_audit(
     assert_eq!(source, "worker");
     assert_ne!(old, new);
     assert_ne!(first, second);
+    fs::write(
+        directory.join("compound.c"),
+        b"int main(void) { return 0; }\n",
+    )?;
+    let compound = |value: &str| -> Result<((String, String), Vec<u8>)> {
+        let output = service
+            .command(executable::sccache())
+            .args(["/usr/bin/gcc", "compound.c", "-o", "compound"])
+            .current_dir(&directory)
+            .env("SCCACHE_CONF", config)
+            .env("SCCACHE_LOG", "sccache::native_action=info")
+            .env("UNRELATED_BUILD_VALUE", value)
+            .env("GITHUB_RUN_ID", value)
+            .output()?;
+        Ok((
+            action_report(&output)?,
+            fs::read(directory.join("compound"))?,
+        ))
+    };
+    let ((key, _), first) = compound("first")?;
+    let ((same, origin), second) = compound("second")?;
+    assert_eq!((same, origin), (key, "hit".into()));
+    assert_eq!(first, second);
     Ok(())
 }
 

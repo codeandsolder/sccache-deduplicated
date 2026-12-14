@@ -1383,25 +1383,9 @@ fn root_metadata_identity(
 /// Keep compiler and loader inputs, not per-crate Cargo metadata or
 /// orchestration, in the identity of synthetic host CPU queries.
 fn cpu_query_environment(env: &[(OsString, OsString)]) -> Vec<(OsString, OsString)> {
-    env.iter()
-        .filter(|(name, _)| {
-            !compiler_control_environment(name)
-                && !name.starts_with("CARGO_")
-                && !matches!(
-                    name.to_str(),
-                    Some(
-                        "OUT_DIR"
-                            | "NUM_JOBS"
-                            | "OPT_LEVEL"
-                            | "PROFILE"
-                            | "DEBUG"
-                            | "HOST"
-                            | "TARGET"
-                    )
-                )
-        })
-        .cloned()
-        .collect()
+    let mut result = fact_environment(env, false);
+    result.retain(|(name, _)| name != "RUSTC_BOOTSTRAP");
+    result
 }
 
 /// Target facts use only the last effective target and sysroot, with path
@@ -1425,27 +1409,41 @@ fn target_fact_arguments(arguments: &[Argument<ArgData>], cwd: &Path) -> Vec<OsS
 
 /// Target facts do not observe Cargo metadata, caller source or arbitrary
 /// project-defined environment. Preserve the loader and custom-target context.
-fn synthetic_query_environment(
+fn fact_environment(
     env: &[(OsString, OsString)],
-    custom: bool,
+    custom_target: bool,
 ) -> Vec<(OsString, OsString)> {
-    let mut result = env
-        .iter()
+    // These are compiler/loader inputs, not arbitrary build metadata. The
+    // root parser, version, target and CPU queries never run caller macros.
+    env.iter()
         .filter(|(name, _)| {
             name.starts_with("LD_")
                 || matches!(
                     name.to_str(),
                     Some(
-                        "PATH" | "DYLD_LIBRARY_PATH" | "DYLD_FALLBACK_LIBRARY_PATH" | "CLIPPY_ARGS"
+                        "PATH"
+                            | "GLIBC_TUNABLES"
+                            | "DYLD_LIBRARY_PATH"
+                            | "DYLD_FALLBACK_LIBRARY_PATH"
+                            | "CLIPPY_ARGS"
+                            | "RUSTC_BOOTSTRAP"
                     )
                 )
-                || (custom && name == "RUST_TARGET_PATH")
+                || (custom_target && name == "RUST_TARGET_PATH")
         })
         .cloned()
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+fn synthetic_query_environment(
+    env: &[(OsString, OsString)],
+    custom: bool,
+) -> Vec<(OsString, OsString)> {
+    let mut result = fact_environment(env, custom);
     // This is private compiler introspection, not the caller's compilation.
+    result.retain(|(name, _)| name != "RUSTC_BOOTSTRAP");
     result.push(("RUSTC_BOOTSTRAP".into(), "1".into()));
-    result
+    effective_environment(result)
 }
 
 /// Internal compiler introspection may use unstable print-only options.
@@ -3906,10 +3904,15 @@ where
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let root_identity = None;
         if self.parsed_args.crate_name.is_empty() {
+            let fact_env = if root_identity.is_some() {
+                fact_environment(&env_vars, target_spec.is_some())
+            } else {
+                env_vars.clone()
+            };
             self.parsed_args.crate_name = CompilerQuery {
                 executable: &self.executable,
                 cwd: &cwd,
-                environment: &env_vars,
+                environment: &fact_env,
                 pool,
             }
             .crate_name(
@@ -4101,7 +4104,10 @@ where
             if native_discovery && self.parsed_args.link_mode != RustLinkMode::None {
                 let unstable = native_unstable_permission(&self.version, &env_vars)
                     .allows(Some(&self.parsed_args.crate_name));
-                let query_env = compiler_query_environment(&env_vars, unstable);
+                let query_env = compiler_query_environment(
+                    &fact_environment(&env_vars, target_spec.is_some()),
+                    unstable,
+                );
                 let types = crate_types::discover(
                     &effective_arguments,
                     self.stdin.as_deref(),
@@ -4679,46 +4685,46 @@ where
         // Reuse the initial link-aware dep-info targets when available. Other
         // output contracts still require their own compiler query in the original
         // namespace, before selecting a canonical input layout.
-        let discover_outputs = |identity: Option<[u8; 32]>| {
-            let parsed = &self.parsed_args;
-            let stdin = self.stdin.as_deref();
-            let executable = &self.executable;
-            let cwd = &cwd;
-            let env_vars = &env_vars;
-            let arguments = &prepass_os_string_arguments;
-            async move {
-                if link_names.is_some() {
-                    return Ok(None);
-                }
-                if parsed.exact_outputs {
-                    let query_env = compiler_query_environment(env_vars, unstable_options);
-                    return outputs::discover(
-                        parsed, stdin, creator, executable, cwd, &query_env, identity,
+        let discover_outputs =
+            |identity: Option<[u8; 32]>, environment: Vec<(OsString, OsString)>| {
+                let parsed = &self.parsed_args;
+                let stdin = self.stdin.as_deref();
+                let executable = &self.executable;
+                let cwd = &cwd;
+                let arguments = &prepass_os_string_arguments;
+                async move {
+                    if link_names.is_some() {
+                        return Ok(None);
+                    }
+                    if parsed.exact_outputs {
+                        let query_env = compiler_query_environment(&environment, unstable_options);
+                        return outputs::discover(
+                            parsed, stdin, creator, executable, cwd, &query_env, identity,
+                        )
+                        .await
+                        .map(Some);
+                    }
+                    if let Some(metadata) = &parsed.metadata_only_output {
+                        return Ok(Some(vec![metadata.clone()]));
+                    }
+                    let arguments = arguments
+                        .iter()
+                        .flat_map(|(arg, val)| iter::once(arg).chain(val.as_ref()))
+                        .cloned()
+                        .collect();
+                    get_compiler_outputs(
+                        stdin,
+                        creator,
+                        executable,
+                        arguments,
+                        cwd,
+                        &environment,
+                        identity.map(ContentId),
                     )
                     .await
-                    .map(Some);
+                    .map(Some)
                 }
-                if let Some(metadata) = &parsed.metadata_only_output {
-                    return Ok(Some(vec![metadata.clone()]));
-                }
-                let arguments = arguments
-                    .iter()
-                    .flat_map(|(arg, val)| iter::once(arg).chain(val.as_ref()))
-                    .cloned()
-                    .collect();
-                get_compiler_outputs(
-                    stdin,
-                    creator,
-                    executable,
-                    arguments,
-                    cwd,
-                    env_vars,
-                    identity.map(ContentId),
-                )
-                .await
-                .map(Some)
-            }
-        };
+            };
 
         // Foreign actions already have a source dependency pass. Reuse its
         // actual content identities instead of independently witnessing a
@@ -4727,7 +4733,7 @@ where
             if native_discovery {
                 Ok(None)
             } else {
-                discover_outputs(None).await
+                discover_outputs(None, env_vars.clone()).await
             }
         };
 
@@ -4764,8 +4770,20 @@ where
             // Include the complete discovered source/extern/target closure
             // and the original effective invocation. Output paths are the
             // caller's real destinations, never the temporary query roots.
+            let mut query_environment = compiler_link_environment(
+                &env_vars,
+                &env_dep_names,
+                &self.parsed_args.crate_name,
+                is_clippy_driver(&self.executable),
+                self.parsed_args.link_mode == RustLinkMode::Whole,
+            );
+            super::rust_target::normalize_search_environment(
+                &mut query_environment,
+                &env_dep_names,
+                named_target.as_ref(),
+            );
             let identity = sccache_binary_codec::encoding().digest(
-                b"sccache rust output contract v1",
+                b"sccache rust output contract v2",
                 &(
                     compiler_identity,
                     &cwd,
@@ -4775,16 +4793,16 @@ where
                         .iter()
                         .flat_map(Argument::iter_os_strings)
                         .collect::<Vec<_>>(),
-                    &env_vars,
+                    &query_environment,
                     self.stdin.as_deref().map(ContentId::of),
                     (&source_files, &source_hashes),
                     (&abs_externs, &extern_hashes),
                     (&target_json_files, &target_json_hash),
                 ),
             )?;
-            discover_outputs(Some(identity)).await?
+            discover_outputs(Some(identity), query_environment).await?
         } else if native_discovery && linked_outputs.is_none() {
-            discover_outputs(None).await?
+            discover_outputs(None, env_vars.clone()).await?
         } else {
             outputs
         };
@@ -7761,6 +7779,9 @@ mod test {
                 ("OUT_DIR".into(), path.into()),
                 ("LD_LIBRARY_PATH".into(), "/compiler/lib".into()),
                 ("CLIPPY_ARGS".into(), "--cap-lints=allow".into()),
+                ("ARBITRARY_BUILD_INPUT".into(), name.into()),
+                ("HOME".into(), path.into()),
+                ("SOURCE_DATE_EPOCH".into(), name.into()),
             ]
         };
         let first = cpu_query_environment(&environment("first", "/first"));
