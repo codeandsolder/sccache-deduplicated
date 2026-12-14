@@ -6052,7 +6052,7 @@ fn native_frontend_build_scripts_proc_macros_and_content_invalidation() -> Resul
     run(&["build", "--locked", "--offline"])?;
     verify(b"native-plan-ok\n")?;
     run(&["check", "--locked", "--offline", "--all-targets"])?;
-    run_native_plan_executable_tests(&run, &workspace)?;
+    run_native_plan_executable_tests(run, &workspace)?;
     let source = workspace.join("src/main.rs");
     let modified = fs::metadata(&source)?.modified()?;
     let previous = fs::read_to_string(&source)?;
