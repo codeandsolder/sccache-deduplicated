@@ -67,7 +67,7 @@ impl BlobResidency {
 // counters are enough for nearly all cells; exact sparse overflow counts
 // handle arbitrary collisions, including adversarially selected digests.
 #[cfg(all(unix, feature = "store"))]
-pub(super) struct CountingResidency {
+pub struct CountingResidency {
     counters: Vec<u8>,
     overflow: std::collections::HashMap<usize, u32>,
     bits: Vec<u8>,
