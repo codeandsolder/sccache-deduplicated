@@ -350,6 +350,11 @@ impl RegistryProjection {
         Arc::clone(&self.manifest)
     }
 
+    #[cfg(all(target_os = "linux", feature = "mapping"))]
+    pub(crate) fn shared_blobs(&self) -> Arc<std::collections::BTreeMap<crate::ContentId, u64>> {
+        Arc::clone(&self.blobs)
+    }
+
     #[must_use = "returns the verified source metadata"]
     pub fn verified(&self) -> VerifiedRegistryPackage<'_> {
         VerifiedRegistryPackage {

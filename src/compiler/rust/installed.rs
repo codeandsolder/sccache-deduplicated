@@ -548,7 +548,7 @@ impl<'a> ManagedLibrarySelection<'a> {
             "installation library count mismatch"
         );
         for (id, manifest) in ids.into_iter().zip(manifests) {
-            let tree = PreparedTree::from_references(manifest, &self.root.proof.provider)?;
+            let tree = manifest.prepare(&self.root.proof.provider);
             anyhow::ensure!(tree.id() == id, "installation library identity mismatch");
             if destination_root == canonical_root {
                 // Use the precomputed CAS tree itself, not another mapped

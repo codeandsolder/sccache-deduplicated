@@ -3472,13 +3472,7 @@ fn prepare_execution_layout(
             ensure!(
                 inputs
                     .iter()
-                    .all(|tree| !tree.manifest().entries.keys().any(|entry| {
-                        entry == &relative
-                            || entry
-                                .as_bytes()
-                                .strip_prefix(relative.as_bytes())
-                                .is_some_and(|tail| tail.starts_with(b"/"))
-                    })),
+                    .all(|tree| !tree.manifest().contains_path_or_descendant(&relative)),
                 "private compiler output directory overlaps an admitted input"
             );
             private.add_directory(relative)?;

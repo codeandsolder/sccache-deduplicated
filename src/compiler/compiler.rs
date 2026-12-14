@@ -2945,6 +2945,27 @@ LLVM version: 6.0",
             |descriptor| transport.installation(descriptor),
         )?
         .context("missing environment")?;
+        let metadata_only = crate::server::shared::installations::ManagedEnvironment::select(
+            &mounted,
+            |descriptor| {
+                let mut proof = transport
+                    .installation(descriptor)?
+                    .context("missing installation")?;
+                proof.libraries = Arc::new(|_| {
+                    anyhow::bail!("compiler identity must not request the complete tree")
+                });
+                Ok(Some(proof))
+            },
+        )?
+        .context("missing metadata-only environment")?;
+        assert_eq!(
+            metadata_only
+                .compiler(Path::new("/bin/g++"))?
+                .context("missing C++ role")?
+                .digest,
+            ContentId::of(b"gcc")
+        );
+        drop(metadata_only);
         let alias = environment
             .compiler(Path::new("/bin/g++"))?
             .context("missing C++ role")?;

@@ -323,8 +323,8 @@ pub use mapped::{
     DescriptorDigestProvider, DescriptorMemo, DescriptorMiss, DiscoveryFileIdentity,
     InstallationCatalog, InstallationReport, InstalledTreeRecord, InvocationDigests,
     MappedMetadata, MappedTree, OpenedBlob, PinnedInput, PreparedScriptResult, PreparedTree,
-    ReferenceBlobProvider, ReferenceReplacement, ReferenceResolver, SourceDigestCache,
-    hash_descriptor,
+    ReferenceBlobProvider, ReferenceReplacement, ReferenceResolver, RetainedTreeMetadata,
+    SourceDigestCache, hash_descriptor,
 };
 
 #[cfg(all(target_os = "linux", feature = "mapping"))]
