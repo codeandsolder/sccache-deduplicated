@@ -85,6 +85,7 @@ pub type SourcePrefixMaps = Vec<(Vec<u8>, Vec<u8>)>;
 /// Native input contents and the frontend's explicit codegen-only roles.
 #[cfg(target_os = "linux")]
 pub struct NativeInputPlan {
+    pub incremental_auxiliary_inputs: std::collections::BTreeSet<crate::build_runtime::TreePath>,
     pub mapping: crate::build_runtime::MappedTree,
     pub codegen_only: std::collections::BTreeSet<crate::build_runtime::TreePath>,
     pub link_metadata: std::collections::BTreeSet<crate::build_runtime::TreePath>,

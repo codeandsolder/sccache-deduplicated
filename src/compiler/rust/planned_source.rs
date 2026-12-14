@@ -1,11 +1,20 @@
 //! Package-scoped Rust inputs can explicitly reference shared source/data
 //! outside their package. Resolve ordinary Rust path syntax from the source
 //! snapshot without launching a compiler or recursively inventorying siblings.
+use crate::build_runtime::{
+    ContentId, PreparedTree, TreeEntry, lexical_path,
+    runtime_receipt::{
+        ObservedPath,
+        namespace::{ManifestNamespace, ManifestObject, NamespaceLookup},
+    },
+};
 use anyhow::{Context, Result};
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
+use std::io::Read;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
 use syn::LitStr;
@@ -29,9 +38,9 @@ struct Reference {
 }
 
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
-struct SourceFacts {
+pub(super) struct SourceFacts {
     references: Vec<Reference>,
-    environment: BTreeSet<Vec<u8>>,
+    pub(super) environment: BTreeSet<Vec<u8>>,
 }
 
 impl Reference {
@@ -107,6 +116,45 @@ fn literal(token: &TokenTree) -> Option<String> {
 
 /// Parse string-valued builtin macros once, without embedding a checkout
 /// coordinate or the current environment in the retained syntax facts.
+pub(super) fn owned_path(name: &OsStr) -> bool {
+    matches!(
+        name.to_str(),
+        Some(
+            "CARGO"
+                | "CARGO_HOME"
+                | "CARGO_BUILD_BUILD_DIR"
+                | "CARGO_MANIFEST_DIR"
+                | "CARGO_MANIFEST_PATH"
+                | "CARGO_TARGET_DIR"
+                | "OUT_DIR"
+                | "RUSTC"
+                | "RUSTDOC"
+        )
+    )
+}
+
+fn string_constant(tokens: &[TokenTree]) -> Option<String> {
+    if let [token] = tokens {
+        return literal(token);
+    }
+    if let [
+        TokenTree::Ident(name),
+        TokenTree::Punct(bang),
+        TokenTree::Group(group),
+    ] = tokens
+        && name == "concat"
+        && bang.as_char() == '!'
+    {
+        let args = group.stream().into_iter().collect::<Vec<_>>();
+        return args
+            .split(|token| matches!(token, TokenTree::Punct(p) if p.as_char() == ','))
+            .filter(|arg| !arg.is_empty())
+            .map(string_constant)
+            .collect();
+    }
+    None
+}
+
 fn string_expression(tokens: &[TokenTree]) -> Option<Vec<Segment>> {
     if let [token] = tokens {
         return literal(token).map(|value| vec![Segment::Literal(value)]);
@@ -124,7 +172,9 @@ fn string_expression(tokens: &[TokenTree]) -> Option<Vec<Segment>> {
     }
     let arguments = group.stream().into_iter().collect::<Vec<_>>();
     match name.to_string().as_str() {
-        "env" => Some(vec![Segment::Environment(literal(arguments.first()?)?)]),
+        "env" => Some(vec![Segment::Environment(string_constant(
+            first_argument(&arguments),
+        )?)]),
         "concat" => {
             let mut result = Vec::new();
             for argument in
@@ -165,7 +215,7 @@ fn path_attributes(tokens: TokenStream, module: &Path, paths: &mut Vec<Reference
     }
 }
 
-fn references(tokens: TokenStream, module_path: &Path, paths: &mut Vec<Reference>) {
+fn references(tokens: TokenStream, module_path: &Path, facts: &mut SourceFacts) {
     let tokens = tokens.into_iter().collect::<Vec<_>>();
     let mut index = 0;
     while index < tokens.len() {
@@ -173,7 +223,8 @@ fn references(tokens: TokenStream, module_path: &Path, paths: &mut Vec<Reference
             [TokenTree::Punct(hash), TokenTree::Group(attribute), ..]
                 if hash.as_char() == '#' && attribute.delimiter() == Delimiter::Bracket =>
             {
-                path_attributes(attribute.stream(), module_path, paths);
+                path_attributes(attribute.stream(), module_path, &mut facts.references);
+                references(attribute.stream(), module_path, facts);
                 index += 2;
             }
             [
@@ -182,15 +233,38 @@ fn references(tokens: TokenStream, module_path: &Path, paths: &mut Vec<Reference
                 TokenTree::Group(arguments),
                 ..,
             ] if bang.as_char() == '!'
-                && (name == "include" || name == "include_bytes" || name == "include_str") =>
+                && (name == "include" || name == "include_bytes" || name == "include_str")
+                && (index == 0
+                    || !matches!(&tokens[index - 1], TokenTree::Punct(p) if p.as_char() == ':')) =>
             {
                 let arguments = arguments.stream().into_iter().collect::<Vec<_>>();
                 if let Some(expression) = string_expression(first_argument(&arguments)) {
-                    paths.push(Reference {
+                    for segment in &expression {
+                        if let Segment::Environment(name) = segment
+                            && !owned_path(OsStr::new(name))
+                        {
+                            facts.environment.insert(name.as_bytes().to_vec());
+                        }
+                    }
+                    facts.references.push(Reference {
                         module: None,
                         expression,
                         source: name == "include",
                     });
+                } else {
+                    references(arguments.into_iter().collect(), module_path, facts);
+                }
+                index += 3;
+            }
+            [
+                TokenTree::Ident(name),
+                TokenTree::Punct(bang),
+                TokenTree::Group(arguments),
+                ..,
+            ] if bang.as_char() == '!' && (name == "env" || name == "option_env") => {
+                let args = arguments.stream().into_iter().collect::<Vec<_>>();
+                if let Some(name) = string_constant(first_argument(&args)) {
+                    facts.environment.insert(name.into_bytes());
                 }
                 index += 3;
             }
@@ -202,8 +276,12 @@ fn references(tokens: TokenStream, module_path: &Path, paths: &mut Vec<Reference
             ] if module == "mod" && end.as_char() == ';' => {
                 let name = name.to_string();
                 let name = name.strip_prefix("r#").unwrap_or(&name);
-                paths.push(Reference::literal(module_path, format!("{name}.rs")));
-                paths.push(Reference::literal(module_path, format!("{name}/mod.rs")));
+                facts
+                    .references
+                    .push(Reference::literal(module_path, format!("{name}.rs")));
+                facts
+                    .references
+                    .push(Reference::literal(module_path, format!("{name}/mod.rs")));
                 index += 3;
             }
             [
@@ -214,11 +292,11 @@ fn references(tokens: TokenStream, module_path: &Path, paths: &mut Vec<Reference
             ] if module == "mod" && body.delimiter() == Delimiter::Brace => {
                 let name = name.to_string();
                 let name = name.strip_prefix("r#").unwrap_or(&name);
-                references(body.stream(), &module_path.join(name), paths);
+                references(body.stream(), &module_path.join(name), facts);
                 index += 3;
             }
             [TokenTree::Group(group), ..] => {
-                references(group.stream(), module_path, paths);
+                references(group.stream(), module_path, facts);
                 index += 1;
             }
             _ => index += 1,
@@ -226,7 +304,7 @@ fn references(tokens: TokenStream, module_path: &Path, paths: &mut Vec<Reference
     }
 }
 
-fn source_facts(bytes: &[u8]) -> SourceFacts {
+pub(super) fn source_facts(bytes: &[u8]) -> SourceFacts {
     let mut facts = SourceFacts::default();
     if let Ok(source) = std::str::from_utf8(bytes)
         && (source.contains("include")
@@ -235,8 +313,7 @@ fn source_facts(bytes: &[u8]) -> SourceFacts {
             || source.contains("env"))
         && let Ok(tokens) = source.parse::<TokenStream>()
     {
-        super::planned_identity::literal_environment_names(tokens.clone(), &mut facts.environment);
-        references(tokens, Path::new(""), &mut facts.references);
+        references(tokens, Path::new(""), &mut facts);
     }
     facts
 }
@@ -248,24 +325,100 @@ pub(super) struct SourceCapture {
     pub(super) environment: BTreeSet<Vec<u8>>,
 }
 
+struct RegistrySource<'a> {
+    tree: &'a PreparedTree,
+    root: &'a Path,
+    stem: PathBuf,
+    namespace: ManifestNamespace<'a>,
+}
+
+impl<'a> RegistrySource<'a> {
+    fn new(tree: &'a PreparedTree, root: &'a Path) -> Result<Self> {
+        let stem = Path::new("/").join(root.file_name().context("missing registry package name")?);
+        Ok(Self {
+            tree,
+            root,
+            stem,
+            namespace: ManifestNamespace::new(tree.manifest(), BTreeMap::new())?,
+        })
+    }
+
+    fn file_id(&self, path: &Path) -> Result<Option<ContentId>> {
+        let Ok(relative) = path.strip_prefix(self.root) else {
+            return Ok(None);
+        };
+        let path = self.stem.join(relative);
+        let lookup = self.namespace.resolve(
+            &ObservedPath::new(path.as_os_str().as_encoded_bytes().to_vec())?,
+            true,
+        )?;
+        Ok(match lookup {
+            NamespaceLookup::Present {
+                object: ManifestObject::Entry(TreeEntry::File { blob, .. }),
+                ..
+            } => Some(blob.id),
+            _ => None,
+        })
+    }
+
+    fn rust_files(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        self.tree
+            .manifest()
+            .entries
+            .iter()
+            .filter_map(|(path, entry)| {
+                if matches!(entry, TreeEntry::Directory(_)) {
+                    return None;
+                }
+                let path = Path::new("/").join(OsStr::from_bytes(path.as_bytes()));
+                let relative = path.strip_prefix(&self.stem).ok()?;
+                (relative.extension() == Some(OsStr::new("rs"))).then(|| self.root.join(relative))
+            })
+    }
+
+    fn facts<'b>(&self, id: ContentId, index: &'b mut FactsIndex) -> Result<&'b SourceFacts> {
+        use std::collections::btree_map::Entry;
+        Ok(match index.entry(id) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let mut bytes = Vec::new();
+                self.tree.open_blob(id)?.read_to_end(&mut bytes)?;
+                entry.insert(source_facts(&bytes))
+            }
+        })
+    }
+}
+
 pub(super) fn capture_shared_sources(
     inputs: &mut BTreeSet<PathBuf>,
     environment: &[(OsString, OsString)],
     native: &super::super::native::NativePreparation,
     crate_name: &str,
 ) -> Result<SourceCapture> {
+    let tree = native.retained_registry_tree()?;
+    let registry = tree
+        .as_ref()
+        .map(|tree| {
+            let root = native
+                .planned()
+                .context("missing registry plan")?
+                .source
+                .as_path();
+            RegistrySource::new(tree, root)
+        })
+        .transpose()?;
     #[cfg(all(
         target_env = "gnu",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     {
         let key = sccache_binary_codec::encoding()
-            .digest(b"rust-source-facts-index-v1\0", &crate_name)?;
+            .digest(b"rust-source-facts-index-v2\0", &crate_name)?;
         native
             .installed_tree_memo()
             .host_facts()
             .memo_content_index(key, |index: &mut FactsIndex| {
-                capture(inputs, environment, index)
+                capture(inputs, environment, index, registry.as_ref())
             })
     }
     #[cfg(not(all(
@@ -274,7 +427,12 @@ pub(super) fn capture_shared_sources(
     )))]
     {
         let _ = (native, crate_name);
-        capture(inputs, environment, &mut FactsIndex::new())
+        capture(
+            inputs,
+            environment,
+            &mut FactsIndex::new(),
+            registry.as_ref(),
+        )
     }
 }
 
@@ -282,6 +440,7 @@ fn capture(
     inputs: &mut BTreeSet<PathBuf>,
     environment: &[(OsString, OsString)],
     index: &mut FactsIndex,
+    registry: Option<&RegistrySource<'_>>,
 ) -> Result<SourceCapture> {
     let environment = environment
         .iter()
@@ -292,30 +451,46 @@ fn capture(
         .filter(|path| path.extension() == Some(OsStr::new("rs")) && path.is_file())
         .cloned()
         .collect::<Vec<_>>();
+    if let Some(registry) = registry {
+        pending.extend(registry.rust_files());
+    }
     let mut captured = BTreeMap::new();
     let mut scanned = BTreeSet::new();
     let mut names = BTreeSet::new();
     let mut used = BTreeSet::new();
     while let Some(path) = pending.pop() {
-        let physical = path.canonicalize()?;
         if !scanned.insert(path.clone()) {
             continue;
         }
-        let bytes = match captured.entry(physical) {
-            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                let bytes = std::fs::read(entry.key())
-                    .with_context(|| format!("read Rust source {}", path.display()))?;
-                entry.insert(crate::build_runtime::CapturedBytes::new(bytes)?)
-            }
+        let facts = if let Some(registry) = registry.filter(|r| path.starts_with(r.root)) {
+            let Some(id) = registry.file_id(&path)? else {
+                continue;
+            };
+            used.insert(id);
+            registry.facts(id, index)?
+        } else {
+            let physical = path.canonicalize()?;
+            let bytes = match captured.entry(physical) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let bytes = std::fs::read(entry.key())
+                        .with_context(|| format!("read Rust source {}", path.display()))?;
+                    entry.insert(crate::build_runtime::CapturedBytes::new(bytes)?)
+                }
+            };
+            let id = bytes.blob().id;
+            used.insert(id);
+            index
+                .entry(id)
+                .or_insert_with(|| source_facts(bytes.bytes()))
         };
-        let id = bytes.blob().id;
-        used.insert(id);
-        let facts = index
-            .entry(id)
-            .or_insert_with(|| source_facts(bytes.bytes()));
         for (reference, source) in facts.resolve(&path, &environment, &mut names) {
-            if reference.is_file() {
+            let logical = lexical_path(&reference);
+            if let Some(registry) = registry.filter(|r| logical.starts_with(r.root)) {
+                if source && registry.file_id(&logical)?.is_some() && !scanned.contains(&logical) {
+                    pending.push(logical);
+                }
+            } else if reference.is_file() {
                 let reference =
                     super::super::canonical_paths::physical_operand(Path::new("/"), &reference)
                         .map_or_else(|| reference.canonicalize(), Ok)?;
@@ -364,6 +539,7 @@ mod tests {
                 root.join("crate").into_os_string(),
             )],
             &mut FactsIndex::new(),
+            None,
         )?;
         assert_eq!(
             files,
@@ -375,11 +551,7 @@ mod tests {
             ])
         );
         assert_eq!(captured.bytes.len(), 3);
-        assert!(
-            captured
-                .environment
-                .contains(b"CARGO_MANIFEST_DIR".as_slice())
-        );
+        assert!(captured.environment.is_empty());
         Ok(())
     }
     #[test]
@@ -402,6 +574,7 @@ mod tests {
                 &mut files,
                 &[("INPUT".into(), path.as_os_str().to_owned())],
                 &mut index,
+                None,
             )?;
             assert_eq!(files, BTreeSet::from([source.clone(), path.clone()]));
         }
@@ -413,9 +586,49 @@ mod tests {
             &mut files,
             &[("INPUT".into(), b.into_os_string())],
             &mut index,
+            None,
         )?;
         assert_eq!(files, BTreeSet::from([source, a]));
         assert!(result.environment.is_empty());
+        Ok(())
+    }
+    #[test]
+    fn literal_paths_are_distinct_from_compile_time_include_coordinates() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("lib.rs");
+        let generated = root.path().join("generated.inc");
+        std::fs::write(
+            &source,
+            r#"
+            // env!("CARGO_HOME")
+            const COMMENT: &str = "env!(\"RUSTC\")";
+            include!(concat!(env!("OUT_DIR"), "/generated.inc"));
+            const PATH: &str = concat!(env!(concat!("CARGO_", "MANIFEST_DIR")), "/data");
+            const DATA: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_PATH"), ".data"));
+        "#,
+        )?;
+        std::fs::write(
+            &generated,
+            "const TOOL: Option<&str> = option_env!(r#\"RUSTDOC\"#);",
+        )?;
+        let env = [
+            ("OUT_DIR".into(), root.path().as_os_str().to_owned()),
+            (
+                "CARGO_MANIFEST_PATH".into(),
+                root.path().join("Cargo.toml").into_os_string(),
+            ),
+        ];
+        let result = capture(
+            &mut BTreeSet::from([source]),
+            &env,
+            &mut FactsIndex::new(),
+            None,
+        )?;
+        assert_eq!(
+            result.environment,
+            BTreeSet::from([b"CARGO_MANIFEST_DIR".to_vec(), b"RUSTDOC".to_vec()])
+        );
+        assert!(result.bytes.contains_key(&generated.canonicalize()?));
         Ok(())
     }
 }

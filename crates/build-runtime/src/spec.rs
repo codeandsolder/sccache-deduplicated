@@ -289,12 +289,12 @@ pub struct CompilerResultIdentity {
 /// #     Ok(ExecutionSpec {
 /// #         unkeyed_environment: BTreeSet::new(),
 /// #         late_link: None,
-/// #         runtime_dependencies: sccache_build::wire::RuntimeDependencies::Static,
+/// #         incremental_auxiliary: None,
 /// #         rust_argument_offset: None,
 /// #         incremental_toolchain: None,
 /// #         early_outputs: std::collections::BTreeSet::new(),
 /// #         compiler_result: None,
-/// #         working_inputs: BTreeSet::new(), working_producer: None, scratch: BTreeSet::new(),
+/// #         working_inputs: BTreeSet::new(), scratch: BTreeSet::new(),
 /// #         platform: ContentId::of(b"example-linux-runtime-v1"),
 /// #         root: ExecutionRoot::resolve(
 /// #             TreeRecipe::union(TreeMetadata::COMPILER_DIRECTORY, [id]),
@@ -331,7 +331,8 @@ pub struct ExecutionSpec {
     /// Execution-only environment inputs, whose values do not invalidate cached results.
     pub unkeyed_environment: BTreeSet<Vec<u8>>,
     pub late_link: Option<crate::wire::LinkContinuation>,
-    pub runtime_dependencies: crate::wire::RuntimeDependencies,
+    /// Content identity of explicitly admitted auxiliary inputs outside rustc's normal source/extern graph.
+    pub incremental_auxiliary: Option<ContentId>,
     /// Offset of the logical Rust argv in the command (including wrapped compilers).
     pub rust_argument_offset: Option<usize>,
     /// Selected compiler implementation for compatible incremental state.
@@ -343,8 +344,6 @@ pub struct ExecutionSpec {
     /// action's generated output tree. Other input files remain immutable
     /// except at independently declared replacement-file output paths.
     pub working_inputs: BTreeSet<TreePath>,
-    /// Verified logical action that produced this coherent working input set.
-    pub working_producer: Option<crate::ActionKey>,
     /// Existing directories made privately writable but never captured as results.
     pub scratch: BTreeSet<BuildPath>,
     pub platform: ContentId,
@@ -355,31 +354,24 @@ pub struct ExecutionSpec {
 }
 
 impl ExecutionSpec {
-    #[must_use = "discovery actions require origin continuation"]
+    #[must_use = "link actions require origin continuation"]
     pub const fn discovers_dependencies(&self) -> bool {
-        self.runtime_dependencies
-            .requires_discovery(self.late_link.is_some())
+        self.late_link.is_some()
     }
 
-    /// # Errors
-    /// Invalid discovery request limits.
-    pub fn dependency_limits(&self) -> Result<crate::wire::DependencyLimits> {
-        crate::wire::DependencyLimits::new(
-            self.late_link.as_ref(),
-            self.runtime_dependencies,
-            self.early_outputs.len(),
-        )
+    #[must_use = "the linker continuation must respect the declared request limit"]
+    pub const fn dependency_limits(&self) -> crate::wire::DependencyLimits {
+        crate::wire::DependencyLimits::new(self.late_link.as_ref())
     }
 
-    /// Complete dependency discovery for a cache lookup or publication key.
-    ///
+    /// Finalize the one live linker continuation.
     /// # Errors
-    /// Missing discovery configuration or runtime approval.
-    pub fn resolve_dependencies(&mut self, evidence: Option<ContentId>) -> Result<()> {
-        self.runtime_dependencies = self
-            .runtime_dependencies
-            .resolved(self.late_link.is_some(), evidence)?;
-        self.late_link = None;
+    /// Missing continuation or invalid final specification.
+    pub fn resolve_dependencies(&mut self) -> Result<()> {
+        ensure!(
+            self.late_link.take().is_some(),
+            "missing linker continuation"
+        );
         self.validate()
     }
 
@@ -408,12 +400,6 @@ impl ExecutionSpec {
             "execution/logical-filesystem".into(),
             ContentId::of(b"logical-inode-device-allocation-statfs-v6"),
         );
-        if self.runtime_dependencies != crate::wire::RuntimeDependencies::Static {
-            components.insert(
-                "execution/runtime-receipt".into(),
-                ContentId::of(b"runtime-observation-v4"),
-            );
-        }
         if let Some(offset) = self.rust_response_offset() {
             components.insert(
                 "command/rust-argument-offset".into(),
@@ -456,12 +442,6 @@ impl ExecutionSpec {
                 "linker relay requires declared private scratch and exact action identity"
             );
         }
-        self.dependency_limits()?;
-        self.runtime_dependencies.validate_contract(
-            self.compiler_result.is_some(),
-            self.late_link.is_some(),
-            &self.root,
-        )?;
         self.validate_mounts_and_scratch()?;
         let mut paths = BTreeMap::new();
         for (name, output) in &self.outputs {
@@ -541,12 +521,6 @@ impl ExecutionSpec {
     }
 
     fn validate_working_inputs(&self) -> Result<()> {
-        ensure!(
-            self.working_producer.is_none()
-                || (!self.working_inputs.is_empty()
-                    && self.runtime_dependencies != crate::wire::RuntimeDependencies::Static),
-            "opaque working producer requires observed working inputs"
-        );
         if !self.working_inputs.is_empty() {
             ensure!(
                 self.compiler_result.is_none(),
@@ -762,7 +736,7 @@ impl ExecutionSpec {
                 .collect::<Result<Vec<_>>>()?;
             components.insert(
                 "output/working-inputs".into(),
-                ContentId(typed_digest(b"native-working-inputs-v1\0", &layers)?),
+                ContentId(typed_digest(b"native-working-inputs-v2\0", &layers)?),
             );
         }
         let trees = self.input_trees();
@@ -790,14 +764,7 @@ impl ExecutionSpec {
         let result_fingerprint = self.result_fingerprint(&components, output_identity);
         Ok(ActionRequest {
             late_link: self.late_link.clone(),
-            runtime_dependencies: self.runtime_dependencies,
             incremental: self.rust_incremental_identity()?,
-            working_producer: self
-                .working_producer
-                .map(|action| crate::wire::WorkingProducer {
-                    action,
-                    roots: self.working_inputs.clone(),
-                }),
             early_outputs: self.early_outputs.clone(),
             result_fingerprint,
             fingerprint: ActionFingerprint {
@@ -822,13 +789,12 @@ mod tests {
         Ok(ExecutionSpec {
             unkeyed_environment: std::collections::BTreeSet::new(),
             late_link: None,
-            runtime_dependencies: crate::wire::RuntimeDependencies::Static,
+            incremental_auxiliary: None,
             rust_argument_offset: None,
             incremental_toolchain: Some(ContentId::of(b"test-toolchain")),
             early_outputs: std::collections::BTreeSet::new(),
             compiler_result: None,
             working_inputs: std::collections::BTreeSet::new(),
-            working_producer: None,
             scratch: std::collections::BTreeSet::new(),
             platform: ContentId::of(b"platform"),
             root: ExecutionRoot {
@@ -868,7 +834,6 @@ mod tests {
 
     #[test]
     fn execution_only_environment_changes_execution_but_not_cache_identity() -> Result<()> {
-        use crate::wire::RuntimeDependencies;
         let mut first = spec()?;
         let epoch = b"SOURCE_DATE_EPOCH".to_vec();
         first.unkeyed_environment.insert(epoch.clone());
@@ -895,32 +860,19 @@ mod tests {
             let key = |spec: &ExecutionSpec| spec.action_request()?.action_fingerprint()?.key();
             assert_ne!(first.command, second.command);
             assert_ne!(first.command, absent.command);
-            for runtime in [
-                RuntimeDependencies::Static,
-                RuntimeDependencies::Observe { max_attempts: 2 },
-                RuntimeDependencies::Verified {
-                    evidence: ContentId::of(b"selected files"),
-                },
-            ] {
-                first.runtime_dependencies = runtime;
-                second.runtime_dependencies = runtime;
-                absent.runtime_dependencies = runtime;
-                assert_eq!(key(&first)?, key(&second)?);
-                assert_eq!(key(&first)?, key(&absent)?);
-                let mut changed = second.clone();
-                changed
-                    .command
-                    .environment
-                    .insert(b"LANG".to_vec(), b"C".to_vec());
-                // Static semantic actions delegate environment identity
-                // to the compiler frontend; observed actions also bind context.
-                if semantic.is_none() || runtime != RuntimeDependencies::Static {
-                    assert_ne!(key(&first)?, key(&changed)?);
-                }
-                changed = second.clone();
-                changed.unkeyed_environment.clear();
-                assert_ne!(key(&second)?, key(&changed)?);
+            assert_eq!(key(&first)?, key(&second)?);
+            assert_eq!(key(&first)?, key(&absent)?);
+            let mut changed = second.clone();
+            changed
+                .command
+                .environment
+                .insert(b"LANG".to_vec(), b"C".to_vec());
+            if semantic.is_none() {
+                assert_ne!(key(&first)?, key(&changed)?);
             }
+            changed = second.clone();
+            changed.unkeyed_environment.clear();
+            assert_ne!(key(&second)?, key(&changed)?);
         }
         Ok(())
     }
@@ -935,12 +887,8 @@ mod tests {
             relay_arguments: vec![b"relay".to_vec()],
             max_requests: 4,
         });
-        initial.runtime_dependencies =
-            crate::wire::RuntimeDependencies::Observe { max_attempts: 4 };
         let original = initial.action_request()?;
         let mut limited = initial.clone();
-        limited.runtime_dependencies =
-            crate::wire::RuntimeDependencies::Observe { max_attempts: 1 };
         limited
             .late_link
             .as_mut()
@@ -955,8 +903,7 @@ mod tests {
             original.declaration_digest()?,
             limited_request.declaration_digest()?
         );
-        assert_eq!(limited.dependency_limits()?.runtime_attempts, 1);
-        assert_eq!(limited.dependency_limits()?.links_per_attempt, 1);
+        assert_eq!(limited.dependency_limits().max_requests, 1);
         limited
             .late_link
             .as_mut()
@@ -1013,62 +960,24 @@ mod tests {
     }
 
     #[test]
-    fn opaque_working_inputs_share_discovery_but_not_execution_identity() -> Result<()> {
+    fn declared_working_inputs_bind_actual_generated_content() -> Result<()> {
         let mut a = spec()?;
-        a.runtime_dependencies = crate::wire::RuntimeDependencies::Observe { max_attempts: 4 };
         a.scratch.insert(BuildPath::new(b"/work".to_vec())?);
         let placement = TreePath::new(b"work".to_vec())?;
         a.working_inputs.insert(placement.clone());
-        a.working_producer = Some(crate::ActionKey([8; 32]));
         a.root.recipe.layers.push(crate::TreeLayer {
             tree: TreeId([3; 32]),
-            kind: crate::TreeLayerKind::Immutable,
+
             source: None,
             destination: Some(placement),
         });
         let mut b = a.clone();
         b.root.id = TreeId([4; 32]);
         b.root.recipe.layers[1].tree = TreeId([5; 32]);
-        let request_a = a.action_request()?;
-        let request_b = b.action_request()?;
-        let key = |spec: &ExecutionSpec| spec.action_request()?.action_fingerprint()?.key();
-        assert_eq!(key(&a)?, key(&b)?);
         assert_ne!(
-            request_a.declaration_digest()?,
-            request_b.declaration_digest()?
+            a.action_request()?.action_fingerprint()?,
+            b.action_request()?.action_fingerprint()?
         );
-        let mut changed = b.clone();
-        changed.working_producer = Some(crate::ActionKey([9; 32]));
-        assert_ne!(key(&a)?, key(&changed)?);
-        changed = b.clone();
-        changed.root.recipe.layers[0].tree = TreeId([6; 32]);
-        changed.root.id = TreeId([7; 32]);
-        assert_eq!(key(&a)?, key(&changed)?);
-        assert_ne!(
-            request_a.declaration_digest()?,
-            changed.action_request()?.declaration_digest()?
-        );
-        changed = b.clone();
-        changed
-            .command
-            .arguments
-            .push(b"--changed-link-option".to_vec());
-        assert_ne!(key(&a)?, key(&changed)?);
-        let evidence = Some(ContentId::of(b"validated external observations"));
-        a.resolve_dependencies(evidence)?;
-        b.resolve_dependencies(evidence)?;
-        // A replay of the same original coherent working tree and same
-        // observed external closure must select the same completed result
-        // even when an unrelated declared tree was changed.
-        let mut external = a.clone();
-        external.root.recipe.layers[0].tree = TreeId([6; 32]);
-        external.root.id = TreeId([7; 32]);
-        assert_eq!(key(&a)?, key(&external)?);
-        external.runtime_dependencies = crate::wire::RuntimeDependencies::Verified {
-            evidence: ContentId::of(b"changed observed external dependency"),
-        };
-        assert_ne!(key(&a)?, key(&external)?);
-        assert_ne!(key(&a)?, key(&b)?);
         Ok(())
     }
 
@@ -1157,7 +1066,7 @@ mod tests {
             .arguments
             .insert(0, crate::RUST_INCREMENTAL_ARGUMENT.as_bytes().to_vec());
         assert!(action.rust_incremental_identity()?.is_some());
-        action.runtime_dependencies = crate::wire::RuntimeDependencies::Observe { max_attempts: 2 };
+        action.incremental_toolchain = None;
         assert!(action.rust_incremental_identity().is_err());
         Ok(())
     }
@@ -1609,7 +1518,6 @@ mod tests {
         assert_ne!(first, key(&changed)?);
         changed = original.clone();
         changed.root.recipe.layers.push(crate::TreeLayer {
-            kind: crate::TreeLayerKind::Immutable,
             tree: TreeId([4; 32]),
             source: None,
             destination: Some(TreePath::new(b"layer".to_vec())?),
@@ -1649,99 +1557,25 @@ mod tests {
     }
 
     #[test]
-    fn discovery_resolution_requires_the_same_approval_on_both_boundaries() -> Result<()> {
-        use crate::wire::RuntimeDependencies;
-        let evidence = ContentId::of(b"approved namespace");
-        for (runtime, approval, accepted) in [
-            (RuntimeDependencies::Static, None, false),
-            (RuntimeDependencies::Static, Some(evidence), false),
-            (
-                RuntimeDependencies::Observe { max_attempts: 2 },
-                None,
-                false,
-            ),
-            (
-                RuntimeDependencies::Observe { max_attempts: 2 },
-                Some(evidence),
-                true,
-            ),
-        ] {
-            let mut action = spec()?;
-            action.runtime_dependencies = runtime;
-            let request = action.action_request()?;
-            let resolved = request.resolved_dependencies(approval);
-            assert_eq!(action.resolve_dependencies(approval).is_ok(), accepted);
-            assert_eq!(resolved.is_ok(), accepted);
-            if accepted {
-                assert_eq!(
-                    action.runtime_dependencies,
-                    RuntimeDependencies::Verified { evidence }
-                );
-                assert_eq!(resolved?.runtime_dependencies, action.runtime_dependencies);
-                assert!(!action.discovers_dependencies());
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn exact_observed_result_identity_is_independent_of_unconsumed_root_bytes() -> Result<()> {
-        use crate::wire::RuntimeDependencies;
-        let mut initial = spec()?;
-        initial.runtime_dependencies = RuntimeDependencies::Observe { max_attempts: 16 };
-        let key = |spec: &ExecutionSpec| spec.action_request()?.action_fingerprint()?.key();
-        let mut second = initial.clone();
-        second.root.id = TreeId([9; 32]);
-        second.root.recipe.layers[0].tree = TreeId([12; 32]);
-        // Different speculative roots must consult the same discovery
-        // history. Their exact worker declarations still differ.
-        assert_eq!(key(&initial)?, key(&second)?);
-        assert_ne!(
-            initial.action_request()?.declaration_digest()?,
-            second.action_request()?.declaration_digest()?
-        );
-        let evidence = ContentId::of(b"same verified namespace");
-        initial.resolve_dependencies(Some(evidence))?;
-        second.resolve_dependencies(Some(evidence))?;
-        assert_eq!(key(&initial)?, key(&second)?);
-        second.command.arguments.push(b"different".to_vec());
-        assert_ne!(key(&initial)?, key(&second)?);
-        second = initial.clone();
-        second.runtime_dependencies = RuntimeDependencies::Verified {
-            evidence: ContentId::of(b"changed namespace"),
-        };
-        assert_ne!(key(&initial)?, key(&second)?);
-        Ok(())
-    }
-
-    #[test]
-    fn observed_semantic_identity_requires_matching_execution_context_and_evidence() -> Result<()> {
-        use crate::wire::RuntimeDependencies;
-        let mut original = spec()?;
-        original.compiler_result = Some(CompilerResultIdentity {
-            semantic: ContentId::of(b"selected inputs"),
+    fn linker_finalization_requires_an_active_continuation() -> Result<()> {
+        let mut action = spec()?;
+        assert!(action.resolve_dependencies().is_err());
+        assert!(action.action_request()?.resolved_dependencies().is_err());
+        let control = BuildPath::new(b"/relay".to_vec())?;
+        action.scratch.insert(control.clone());
+        action.late_link = Some(crate::wire::LinkContinuation {
+            control,
+            relay_arguments: vec![b"relay".to_vec()],
+            max_requests: 1,
         });
-        original.runtime_dependencies = RuntimeDependencies::Observe { max_attempts: 16 };
-        let key = |spec: &ExecutionSpec| spec.action_request()?.action_fingerprint()?.key();
-        let initial = key(&original)?;
-        let mut changed = original.clone();
-        changed.root.id = TreeId([9; 32]);
-        changed.root.recipe.layers[0].tree = TreeId([12; 32]);
-        assert_eq!(initial, key(&changed)?);
-        changed.command.arguments.push(b"different".to_vec());
-        assert_ne!(initial, key(&changed)?);
-        changed = original.clone();
-        changed
-            .command
-            .environment
-            .insert(b"LANG".to_vec(), b"C".to_vec());
-        assert_ne!(initial, key(&changed)?);
-        let mut first = original.clone();
-        first.resolve_dependencies(Some(ContentId::of(b"observed dependencies")))?;
-        let mut second = original;
-        second.resolve_dependencies(Some(ContentId::of(b"changed dependencies")))?;
-        assert_ne!(initial, key(&first)?);
-        assert_ne!(key(&first)?, key(&second)?);
+        let request = action.action_request()?;
+        action.resolve_dependencies()?;
+        assert_eq!(request.resolved_dependencies()?, action.action_request()?);
+        assert!(!action.discovers_dependencies());
+        assert_ne!(
+            request.action_fingerprint()?,
+            action.action_request()?.action_fingerprint()?
+        );
         Ok(())
     }
 

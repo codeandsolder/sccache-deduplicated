@@ -179,13 +179,12 @@ mod tests {
         Ok(ExecutionSpec {
             unkeyed_environment: std::collections::BTreeSet::new(),
             late_link: None,
-            runtime_dependencies: crate::wire::RuntimeDependencies::Static,
+            incremental_auxiliary: None,
             rust_argument_offset: None,
             incremental_toolchain: None,
             early_outputs: std::collections::BTreeSet::new(),
             compiler_result: None,
             working_inputs: std::collections::BTreeSet::new(),
-            working_producer: None,
             scratch: std::collections::BTreeSet::new(),
             platform: ContentId::of(b"fixture"),
             root: ExecutionRoot {

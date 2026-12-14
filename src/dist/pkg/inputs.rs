@@ -45,6 +45,8 @@ struct InputFile {
 pub struct CompilerInputs {
     paths: InputTreePaths,
     files: BTreeMap<String, InputFile>,
+    #[cfg(target_os = "linux")]
+    incremental_auxiliary_inputs: std::collections::BTreeSet<crate::build_runtime::TreePath>,
 }
 
 impl CompilerInputs {
@@ -52,6 +54,8 @@ impl CompilerInputs {
         Self {
             paths: InputTreePaths::new(transformer),
             files: BTreeMap::new(),
+            #[cfg(target_os = "linux")]
+            incremental_auxiliary_inputs: std::collections::BTreeSet::new(),
         }
     }
 
@@ -87,6 +91,19 @@ impl CompilerInputs {
         self.record_file(path, generated, role).map(|_| ())
     }
 
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    pub(crate) fn incremental_auxiliary_file(&mut self, placement: &str) -> Result<()> {
+        self.incremental_auxiliary_inputs
+            .insert(crate::build_runtime::TreePath::new(
+                placement
+                    .strip_prefix('/')
+                    .context("nonabsolute auxiliary input")?
+                    .as_bytes()
+                    .to_vec(),
+            )?);
+        Ok(())
+    }
+
     /// The actual normalized placement of an observed file. Qualification
     /// must compare this coordinate, not the unnormalized argv spelling.
     #[cfg(target_os = "linux")]
@@ -94,7 +111,7 @@ impl CompilerInputs {
         self.record_file(path, |_| None, InputRole::Shared)
     }
 
-    fn record_file(
+    pub(crate) fn record_file(
         &mut self,
         path: &Path,
         generated: impl FnOnce(&Path) -> Option<crate::build_runtime::CapturedBytes>,
@@ -205,6 +222,7 @@ impl CompilerInputs {
             link_archives,
             source_prefix_maps: None,
             source_environment: None,
+            incremental_auxiliary_inputs: self.incremental_auxiliary_inputs,
         })
     }
 }

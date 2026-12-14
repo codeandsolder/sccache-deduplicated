@@ -263,6 +263,7 @@ printf '%s' '{"linker-flavor":"gnu-lld","os":"linux","arch":"x86_64"}'
         linker_flavor: Some("gnu-lld".into()),
         os: Some("linux".into()),
         arch: Some("x86_64".into()),
+        ..LinkTargetSpec::default()
     };
     inputs.prepare_rust_target(
         &[argument, "-Clinker-flavor=ld.lld".into()],

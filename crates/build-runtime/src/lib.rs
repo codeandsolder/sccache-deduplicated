@@ -162,7 +162,7 @@ pub mod rust_response;
 mod spec;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 pub use recipe::{PreparedComposition, PreparedNamespace, PreparedPathLookup};
-pub use recipe::{TreeLayer, TreeLayerKind, TreeRecipe};
+pub use recipe::{TreeLayer, TreeRecipe};
 pub use spec::{
     AddressSpaceLayout, BuildPath, CommandInput, CommandSpec, CompilerResultIdentity,
     ExecutionRoot, ExecutionSpec, OutputSpec,
@@ -272,15 +272,6 @@ pub use checkpoint::{CheckedReader, Checkpoint};
 mod execution;
 #[cfg(all(target_os = "linux", feature = "mapping"))]
 pub mod sandbox;
-#[cfg(all(
-    target_os = "linux",
-    feature = "store",
-    feature = "normalized-discovery",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-pub use execution::{ObservationAttempt, execute_observed};
-
 #[cfg(all(target_os = "linux", feature = "store"))]
 pub use execution::{
     CapturedExecution, CompilerCgroup, EarlyArtifact, EarlyArtifactObserver, ExecutionObserver,

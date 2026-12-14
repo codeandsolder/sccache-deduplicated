@@ -20,9 +20,8 @@ pub(crate) use dependency::validate_link_outputs;
 pub use dependency::{
     DEPENDENCY_DISCOVERY_OUTPUT, DependencyDecision, DependencyDemand, DependencyDiscovery,
     DependencyInputTransition, DependencyLimits, DependencyRequest, DependencyResolution,
-    DependencySupply, EarlyArtifactProof, LinkContinuation, LinkOutputs, LinkProbe, LinkProbeKind,
-    LinkProbeOutcome, LinkRequest, LinkResponse, LinkResponseSnapshot, RuntimeDependencies,
-    RuntimeReplay, RuntimeSeed, WorkingProducer, WorkingRuntimeReplay, link_output_name,
+    DependencySupply, LinkContinuation, LinkOutputs, LinkProbe, LinkProbeKind, LinkProbeOutcome,
+    LinkRequest, LinkResponse, LinkResponseSnapshot, link_output_name,
 };
 
 /// Correlation only; never included in an action fingerprint or execution spec.
@@ -338,9 +337,7 @@ pub enum Publisher {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionRequest {
     pub(crate) late_link: Option<LinkContinuation>,
-    pub(crate) runtime_dependencies: RuntimeDependencies,
     pub incremental: Option<crate::IncrementalIdentity>,
-    pub working_producer: Option<WorkingProducer>,
     pub early_outputs: BTreeSet<String>,
     pub(crate) result_fingerprint: Option<ActionFingerprint>,
     pub(crate) fingerprint: ActionFingerprint,
@@ -478,7 +475,7 @@ impl ActionRequest {
                     .insert(
                         "native/link-discovery".into(),
                         ContentId(typed_digest(
-                            b"native-link-discovery-v5\0",
+                            b"native-link-discovery-v6\0",
                             &(&continuation.control, &continuation.relay_arguments),
                         )?),
                     )
@@ -486,14 +483,6 @@ impl ActionRequest {
                 "reserved linker discovery component"
             );
         }
-        self.runtime_dependencies.validate_contract(
-            self.result_fingerprint.is_some(),
-            self.late_link.is_some(),
-            &self.root,
-        )?;
-        self.bind_runtime_identity(&mut fingerprint)?;
-        let opaque = self.bind_working_producer_identity(&mut fingerprint)?;
-        self.dependency_limits()?;
         self.root.recipe.validate()?;
         ensure!(
             self.root
@@ -503,16 +492,7 @@ impl ActionRequest {
                 .all(|layer| self.input_trees.contains(&layer.tree)),
             "native root recipe references an undeclared input"
         );
-        // Runtime discovery groups are indexed by the command and output
-        // contract, not the speculative root. Every candidate is replayed
-        // against the current caller and admitted under its verified closure.
-        // Exact roots remain in allocation declarations and attempt approval.
-        // Only a static execution has no receipt with which to refine its
-        // input identity.
-        if !opaque
-            && self.result_fingerprint.is_none()
-            && self.runtime_dependencies == RuntimeDependencies::Static
-        {
+        if self.result_fingerprint.is_none() {
             ensure!(
                 fingerprint
                     .components
@@ -524,117 +504,26 @@ impl ActionRequest {
         Ok(fingerprint)
     }
 
-    fn bind_working_producer_identity(&self, fingerprint: &mut ActionFingerprint) -> Result<bool> {
-        Ok(if let Some(producer) = &self.working_producer {
-            ensure!(
-                self.result_fingerprint.is_none()
-                    && self.runtime_dependencies != RuntimeDependencies::Static,
-                "opaque working producer requires observed exact execution"
-            );
-            let layers = producer.layers(&self.root)?;
-            ensure!(
-                fingerprint.components.get("output/working-inputs")
-                    == Some(&ContentId(typed_digest(
-                        b"native-working-inputs-v1\0",
-                        &layers
-                    )?)),
-                "working producer does not match the exact working layers"
-            );
-            fingerprint.components.insert(
-                "input/working-producer".into(),
-                ContentId(typed_digest(b"native-working-producer-v1\0", producer)?),
-            );
-            if self.discovers_dependencies() {
-                // A discovery hit revalidates the original coherent producer
-                // tree; a worker reservation still carries the exact declaration.
-                fingerprint.components.remove("output/working-inputs");
-                // The non-producer root is an execution declaration, not
-                // a discovery identity. Replay validates the original
-                // coherent working set and all observed external inputs
-                // against the caller's current namespace. Unobserved input
-                // changes and recipe partitioning must not hide that receipt.
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        })
-    }
-
-    fn bind_runtime_identity(&self, fingerprint: &mut ActionFingerprint) -> Result<()> {
-        if self.runtime_dependencies != RuntimeDependencies::Static {
-            if self.result_fingerprint.is_some() {
-                // A receipt can only establish a closure for the command and
-                // execution context actually observed. Do not bind unconsumed
-                // tree bytes, but do bind the exact pre-execution declaration.
-                ensure!(
-                    fingerprint
-                        .components
-                        .insert(
-                            "native/runtime-context".into(),
-                            ContentId(typed_digest(
-                                b"native-runtime-context-v1\0",
-                                &self.fingerprint
-                            )?),
-                        )
-                        .is_none(),
-                    "reserved runtime context component"
-                );
-            }
-            ensure!(
-                fingerprint
-                    .components
-                    .insert(
-                        "native/runtime-dependencies".into(),
-                        if self.runtime_dependencies.observes() {
-                            ContentId::of(b"native-runtime-discovery-v4")
-                        } else {
-                            ContentId(typed_digest(
-                                b"native-runtime-dependencies-v2\0",
-                                &self.runtime_dependencies,
-                            )?)
-                        }
-                    )
-                    .is_none(),
-                "reserved runtime dependency component"
-            );
-        }
-        Ok(())
-    }
-
-    #[must_use = "discovery actions require origin continuation"]
+    #[must_use = "link actions require origin continuation"]
     pub const fn discovers_dependencies(&self) -> bool {
-        self.runtime_dependencies
-            .requires_discovery(self.late_link.is_some())
+        self.late_link.is_some()
     }
 
+    #[must_use = "the linker continuation must respect the declared request limit"]
+    pub const fn dependency_limits(&self) -> DependencyLimits {
+        DependencyLimits::new(self.late_link.as_ref())
+    }
+
+    /// Complete a linker continuation under its resolved declared root.
     /// # Errors
-    /// Invalid discovery request limits.
-    pub fn dependency_limits(&self) -> Result<DependencyLimits> {
+    /// No linker continuation is active.
+    pub fn resolved_dependencies(&self) -> Result<Self> {
+        let mut result = self.clone();
         ensure!(
-            self.incremental.is_none() || self.runtime_dependencies == RuntimeDependencies::Static,
-            "incremental compilation requires declared inputs"
+            result.late_link.take().is_some(),
+            "missing linker continuation"
         );
-        DependencyLimits::new(
-            self.late_link.as_ref(),
-            self.runtime_dependencies,
-            self.early_outputs.len(),
-        )
-    }
-
-    /// Complete a late-bound action under its fully resolved root.
-    ///
-    /// # Errors
-    /// Missing continuation or runtime approval.
-    pub fn resolved_dependencies(&self, evidence: Option<ContentId>) -> Result<Self> {
-        let resolved = self
-            .runtime_dependencies
-            .resolved(self.late_link.is_some(), evidence)?;
-        let mut final_request = self.clone();
-        final_request.runtime_dependencies = resolved;
-        final_request.late_link = None;
-        Ok(final_request)
+        Ok(result)
     }
 
     /// Verify a successful result's outputs against the original declaration.

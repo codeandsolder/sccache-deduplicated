@@ -49,9 +49,6 @@ impl RustHasher {
             .map(|p| p.as_path().to_owned())
             .collect::<BTreeSet<_>>();
         inputs.extend(target_spec);
-        if let Some(manifest) = super::cargo_manifest_input(&env_vars, &cwd) {
-            inputs.extend(super::cargo_manifest_declared_inputs(&manifest)?.files);
-        }
         let mut observed_dirs = Vec::new();
         if let Some(metadata) = &plan.cargo_metadata {
             anyhow::ensure!(
@@ -83,14 +80,27 @@ impl RustHasher {
             inputs.extend(policy.files);
             policy.directories
         });
+        let mut incremental_auxiliary_inputs = BTreeSet::new();
+        let declarations = super::cargo_manifest_input(&env_vars, &cwd)
+            .as_deref()
+            .map(super::cargo_manifest_declared_inputs)
+            .transpose()?
+            .unwrap_or_default();
+        for path in declarations.files {
+            if plan.registry.is_none() || !path.starts_with(plan.source.as_path()) {
+                incremental_auxiliary_inputs.insert(path.clone());
+                inputs.insert(path);
+            }
+        }
         if plan.registry.is_some() {
             inputs.retain(|p| !p.starts_with(plan.source.as_path()));
         } else {
-            let (files, directories) = declared_source_tree(plan, &cwd, &env_vars)?;
-            inputs.extend(files);
+            let (source_files, directories) = declared_source_tree(plan, &cwd, &env_vars)?;
+            inputs.extend(source_files);
             observed_dirs.extend(directories);
         }
         if let Some(generated) = &plan.generated {
+            inputs.remove(generated.as_path());
             for entry in walkdir::WalkDir::new(generated.as_path()).follow_links(true) {
                 let entry = entry?;
                 if entry.file_type().is_dir() {
@@ -107,18 +117,23 @@ impl RustHasher {
             &self.parsed_args.crate_name,
         )?;
         let generated_files = capture.bytes;
-        let env_dep_names = capture
+        let mut env_dep_names = capture
             .environment
             .into_iter()
+            .chain(plan.environment_inputs.iter().cloned())
             .map(|name| {
                 use std::os::unix::ffi::OsStringExt as _;
                 OsString::from_vec(name)
             })
-            .collect();
+            .collect::<std::collections::HashSet<_>>();
+        env_dep_names.extend(declarations.environment);
         if let Some(paths) = canonical_paths.as_mut() {
             paths.allow_literal_inputs();
             let mut relocated = arguments.clone();
-            if operands::prepare(&mut relocated, paths, &cwd).is_some() {
+            if paths.constrain_observed_environment(&env_vars, &env_dep_names, &cwd)
+                && paths.preserve_literal_input_paths(inputs.iter().map(PathBuf::as_path))
+                && operands::prepare(&mut relocated, paths, &cwd).is_some()
+            {
                 arguments = relocated;
             } else {
                 canonical_paths = None;
@@ -151,6 +166,7 @@ impl RustHasher {
                         || name.ends_with(".dylib")
                         || name.ends_with(".dll"))
                 {
+                    incremental_auxiliary_inputs.insert(path.clone());
                     inputs.insert(path);
                 }
             }
@@ -234,6 +250,7 @@ impl RustHasher {
                     .as_ref()
                     .map(|identity| identity.selected(&target)),
                 incremental: self.parsed_args.incremental == IncrementalMode::WorkerPrivate,
+                incremental_auxiliary_inputs,
                 result_policy: super::super::packaging::RustResultPolicy::Exact,
                 standalone_source_projection: false,
                 private_output_directory: None,

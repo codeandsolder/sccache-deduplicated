@@ -296,10 +296,6 @@ impl ExecutionSpec {
         if !self.rust_incremental_enabled() {
             return Ok(None);
         }
-        ensure!(
-            self.runtime_dependencies == crate::wire::RuntimeDependencies::Static,
-            "incremental compilation requires declared inputs"
-        );
         let command = &self.command;
         let root =
             versioned_source_root(command.cwd.as_bytes(), &command.environment).or_else(|| {
@@ -350,6 +346,15 @@ impl ExecutionSpec {
             b"sccache-rust-incremental-disambiguator-v9\0",
             &(toolchain, stable.metadata),
         )?);
+        // The extra identity is advisory seed compatibility only. The
+        // declared inputs already participate in the ordinary result key.
+        let disambiguator = match self.incremental_auxiliary {
+            Some(auxiliary) => ContentId(typed_digest(
+                b"sccache-rust-incremental-auxiliary-v1\0",
+                &(disambiguator, auxiliary),
+            )?),
+            None => disambiguator,
+        };
         Ok(Some(IncrementalIdentity {
             family,
             disambiguator,

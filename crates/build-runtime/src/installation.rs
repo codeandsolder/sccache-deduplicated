@@ -223,7 +223,7 @@ impl crate::NativeStore {
         &self,
         installation: &InstallationRecipe,
     ) -> Result<crate::TreeLease> {
-        use crate::{TreeLayer, TreeLayerKind, TreeMetadata};
+        use crate::{TreeLayer, TreeMetadata};
         let mut recipe = installation.tree_recipe()?;
         let mut metadata = Vec::new();
         write_compiler_descriptors(&mut metadata, &installation.compilers)?;
@@ -240,7 +240,6 @@ impl crate::NativeStore {
         };
         let metadata_lease = self.publish_tree_pinned(&metadata_tree, vec![staged])?;
         recipe.layers.push(TreeLayer {
-            kind: TreeLayerKind::Immutable,
             tree: metadata_lease.id(),
             source: None,
             destination: None,

@@ -11,15 +11,12 @@ use crate::{
             namespace::{ManifestNamespace, ManifestObject, NamespaceLookup},
         },
     },
-    compiler::native::NativePreparation,
     dist::PathLayout,
 };
 use anyhow::{Context, Result};
-use proc_macro2::{TokenStream, TokenTree};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
-    io::Read,
     os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
 };
@@ -99,12 +96,11 @@ impl Coordinates {
                 .roots
                 .iter()
                 .find(|(_, logical)| logical == Path::new("/source"))
-                .map(|(root, _)| root.as_path())
-                .unwrap_or(Path::new("/"));
+                .map_or_else(|| Path::new("/"), |(root, _)| root.as_path());
             let common = source
                 .ancestors()
                 .find(|ancestor| path.starts_with(ancestor))
-                .unwrap_or(Path::new("/"));
+                .unwrap_or_else(|| Path::new("/"));
             let up = source
                 .strip_prefix(common)
                 .map_or(0, |suffix| suffix.components().count());
@@ -136,16 +132,14 @@ fn file_id(namespace: &ManifestNamespace<'_>, path: &Path) -> Result<Option<Cont
 }
 
 type Records = BTreeSet<(Vec<u8>, ContentId)>;
-type Sources<'a> = BTreeMap<ContentId, &'a PreparedTree>;
 
 /// Resolve logical file entries using the admitted manifest. Ignore modes,
 /// timestamp, directory membership and hardlink layout in the result key.
-fn records<'a>(
-    tree: &'a PreparedTree,
+fn records(
+    tree: &PreparedTree,
     coordinates: &Coordinates,
     registry: Option<&TreeLayer>,
     files: &mut Records,
-    sources: &mut Sources<'a>,
     extern_files: &BTreeSet<PathBuf>,
 ) -> Result<()> {
     let manifest = tree.manifest();
@@ -179,86 +173,9 @@ fn records<'a>(
         if registry.is_none() && extern_files.contains(&absolute) {
             continue;
         }
-        if logical.extension() == Some(OsStr::new("rs")) {
-            sources.insert(id, tree);
-        }
         files.insert((logical.into_os_string().into_vec(), id));
     }
     Ok(())
-}
-
-pub(super) fn literal_environment_names(tokens: TokenStream, names: &mut BTreeSet<Vec<u8>>) {
-    let mut previous = None;
-    for token in tokens {
-        if let TokenTree::Group(group) = &token {
-            if previous == Some(true)
-                && let Some(TokenTree::Literal(literal)) = group.stream().into_iter().next()
-                && let Ok(name) = syn::parse_str::<syn::LitStr>(&literal.to_string())
-            {
-                names.insert(name.value().into_bytes());
-            }
-            literal_environment_names(group.stream(), names);
-        }
-        previous = match token {
-            TokenTree::Ident(name) if name == "env" || name == "option_env" => Some(false),
-            TokenTree::Punct(punct) if punct.as_char() == '!' && previous == Some(false) => {
-                Some(true)
-            }
-            _ => None,
-        };
-    }
-}
-
-// Read and lex Rust source only on a content-memo miss. The memo is shared
-// across compiler processes, worktrees and source placement; it is not a
-// compiler probe and is never keyed by an inode, environment or caller.
-fn scan_environment_names(sources: &Sources<'_>) -> Result<BTreeSet<Vec<u8>>> {
-    let mut names = BTreeSet::new();
-    for (id, tree) in sources {
-        let mut bytes = Vec::new();
-        tree.open_blob(*id)?.read_to_end(&mut bytes)?;
-        if let Ok(source) = std::str::from_utf8(&bytes)
-            && source.contains("env")
-            && let Ok(tokens) = source.parse::<TokenStream>()
-        {
-            literal_environment_names(tokens, &mut names);
-        }
-    }
-    Ok(names)
-}
-
-fn environment_names(
-    sources: &Sources<'_>,
-    native: &NativePreparation,
-) -> Result<BTreeSet<Vec<u8>>> {
-    if sources.is_empty() {
-        return Ok(BTreeSet::new());
-    }
-    #[cfg(all(
-        target_env = "gnu",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    {
-        let key = sccache_binary_codec::encoding().digest(
-            b"rust-source-literal-environment-v1\0",
-            &sources.keys().collect::<Vec<_>>(),
-        )?;
-        let (names, _) = native.installed_tree_memo().memo_immutable_value(
-            key,
-            false,
-            || scan_environment_names(sources),
-            |_| true,
-        )?;
-        Ok(names)
-    }
-    #[cfg(not(all(
-        target_env = "gnu",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )))]
-    {
-        let _ = native;
-        scan_environment_names(sources)
-    }
 }
 
 fn environment(
@@ -291,7 +208,14 @@ fn environment(
                         | b"CARGO_BIN_NAME"
                 )
         })
-        .map(|(name, value)| (name.clone(), coordinates.env(value)))
+        .map(|(name, value)| {
+            let value = if names.contains(name) || plan.environment_inputs.contains(name) {
+                value.clone()
+            } else {
+                coordinates.env(value)
+            };
+            (name.clone(), value)
+        })
         .collect()
 }
 
@@ -410,27 +334,7 @@ pub(in crate::compiler) fn key(
     layout: &PathLayout,
     tree: &PreparedTree,
     registry: Option<&(PreparedTree, TreeLayer)>,
-    (native, local_names): (&NativePreparation, Option<BTreeSet<Vec<u8>>>),
-) -> Result<ContentId> {
-    input_identity(
-        plan,
-        command,
-        layout,
-        tree,
-        registry,
-        local_names,
-        |sources| environment_names(sources, native),
-    )
-}
-
-fn input_identity(
-    plan: &CompilerPlanRequest,
-    command: &CommandSpec,
-    layout: &PathLayout,
-    tree: &PreparedTree,
-    registry: Option<&(PreparedTree, TreeLayer)>,
-    local_names: Option<BTreeSet<Vec<u8>>>,
-    names: impl FnOnce(&Sources<'_>) -> Result<BTreeSet<Vec<u8>>>,
+    observed: BTreeSet<Vec<u8>>,
 ) -> Result<ContentId> {
     let parsed = ArgsIter::new(
         command
@@ -444,30 +348,22 @@ fn input_identity(
     let coordinates = Coordinates::new(plan, layout, command, &parsed);
     let arguments = arguments(command, parsed, tree.manifest(), &coordinates)?;
     let mut files = BTreeSet::new();
-    let mut sources = BTreeMap::new();
     records(
         tree,
         &coordinates,
         None,
         &mut files,
-        &mut sources,
         &arguments.extern_files,
     )?;
-    if local_names.is_some() {
-        sources.clear();
-    }
     if let Some((tree, layer)) = registry {
         records(
             tree,
             &coordinates,
             Some(layer),
             &mut files,
-            &mut sources,
             &arguments.extern_files,
         )?;
     }
-    let mut observed = local_names.unwrap_or_default();
-    observed.extend(names(&sources)?);
     let environment = environment(plan, command, &coordinates, &observed);
     let pairs = arguments
         .pairs
@@ -475,7 +371,7 @@ fn input_identity(
         .map(|(flag, value)| (flag.into_vec(), value.map(OsString::into_vec)))
         .collect::<Vec<_>>();
     Ok(ContentId(sccache_binary_codec::encoding().digest(
-        b"declared-rust-semantic-inputs-v1\0",
+        b"declared-rust-semantic-inputs-v2\0",
         &(
             pairs,
             arguments.externs,
@@ -554,14 +450,13 @@ mod tests {
                 ),
             ]),
         };
-        input_identity(
+        key(
             &plan,
             &command,
             &PathLayout::default(),
             &tree,
             None,
-            None,
-            scan_environment_names,
+            super::super::planned_source::source_facts(source).environment,
         )
     }
 
@@ -586,6 +481,24 @@ mod tests {
                 ("one", "y", "setting"),
                 "dep"
             )?
+        );
+        assert_ne!(
+            identity(
+                "/a",
+                "libdep-a.rlib",
+                source,
+                b"dep",
+                ("/a/source", "x", "setting"),
+                "dep"
+            )?,
+            identity(
+                "/b",
+                "libdep-b.rlib",
+                source,
+                b"dep",
+                ("/b/source", "x", "setting"),
+                "dep"
+            )?,
         );
         for (src, dep, observed, declared, alias) in [
             (
@@ -641,19 +554,13 @@ mod tests {
 
     #[test]
     fn literal_environment_names_follow_rust_tokens() -> Result<()> {
-        let mut names = BTreeSet::new();
         let source = r##"
             // env!("COMMENT")
             const A: &str = "env!(\"STRING\")";
             mod nested { const B: Option<&str> = option_env!(r#"ACTUAL"#); }
             const C: &str = env!("ESCAPED\x5fNAME", "required");
         "##;
-        literal_environment_names(
-            source
-                .parse::<TokenStream>()
-                .map_err(|error| anyhow::anyhow!("{error}"))?,
-            &mut names,
-        );
+        let names = super::super::planned_source::source_facts(source.as_bytes()).environment;
         assert_eq!(
             names,
             BTreeSet::from([b"ACTUAL".to_vec(), b"ESCAPED_NAME".to_vec()])

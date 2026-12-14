@@ -29,7 +29,7 @@ fn spec(tree: &TreeManifest, identity: &[u8]) -> Result<ExecutionSpec> {
     Ok(ExecutionSpec {
         unkeyed_environment: std::collections::BTreeSet::new(),
         late_link: None,
-        runtime_dependencies: crate::wire::RuntimeDependencies::Static,
+        incremental_auxiliary: None,
         rust_argument_offset: None,
         incremental_toolchain: None,
         early_outputs: std::collections::BTreeSet::new(),
@@ -37,7 +37,6 @@ fn spec(tree: &TreeManifest, identity: &[u8]) -> Result<ExecutionSpec> {
             semantic: ContentId::of(identity),
         }),
         working_inputs: BTreeSet::new(),
-        working_producer: None,
         scratch: BTreeSet::new(),
         platform: ContentId::of(b"linux"),
         root: ExecutionRoot {
@@ -489,7 +488,6 @@ fn codegen_role_requires_the_actual_admitted_output_tree() -> Result<()> {
     consumer_spec.working_inputs.insert(working.clone());
     let mut recipe = consumer_spec.root.recipe.clone();
     recipe.layers.push(TreeLayer {
-        kind: crate::TreeLayerKind::Immutable,
         tree: generated.id()?,
         source: None,
         destination: Some(working),
@@ -527,64 +525,6 @@ fn codegen_role_requires_the_actual_admitted_output_tree() -> Result<()> {
         ..input
     };
     assert!(!graph.is_generated_input(&other, &alias)?);
-    Ok(())
-}
-
-#[test]
-fn opaque_working_set_traces_producer_across_physical_variants() -> Result<()> {
-    use crate::TreeLayer;
-    let source = tree(b"source", b"source")?;
-    let generated = tree(b"new-nonce.rcgu.o", b"current object")?;
-    let historical = tree(b"old-nonce.rcgu.o", b"historical object")?;
-    let mut producer_spec = spec(&source, b"producer")?;
-    producer_spec
-        .outputs
-        .get_mut("artifact")
-        .context("missing output")?
-        .kind = OutputKind::GeneratedTree;
-    let generated_result = ResultManifest {
-        exit_code: 0,
-        outputs: BTreeMap::from([("artifact".into(), Artifact::GeneratedTree(generated))]),
-        stdout: None,
-        stderr: None,
-    };
-    let mut producer = ActionProvenance::new(&producer_spec, &generated_result, Origin::Executed)?;
-    producer.set_frontend(FrontendEvidence {
-        outputs: BTreeMap::from([("artifact".into(), ArtifactRole::RustCodegen)]),
-        ..Default::default()
-    })?;
-    let mut consumer = spec(&source, b"consumer")?;
-    consumer.compiler_result = None;
-    consumer.runtime_dependencies = crate::wire::RuntimeDependencies::Verified {
-        evidence: ContentId::of(b"external observations"),
-    };
-    consumer.scratch.insert(BuildPath::new(b"/work".to_vec())?);
-    let placement = TreePath::new(b"work".to_vec())?;
-    consumer.working_inputs.insert(placement.clone());
-    consumer.working_producer = Some(producer.action());
-    let mut recipe = consumer.root.recipe.clone();
-    recipe.layers.push(TreeLayer {
-        kind: crate::TreeLayerKind::Immutable,
-        tree: historical.id()?,
-        source: None,
-        destination: Some(placement),
-    });
-    let trees = BTreeMap::from([(source.id()?, &source), (historical.id()?, &historical)]);
-    consumer.root = ExecutionRoot::resolve(recipe, &trees)?;
-    let linked = result(b"linked binary")?;
-    let consumer = ActionProvenance::new(&consumer, &linked, Origin::CacheHit)?;
-    let mut graph = ProvenanceGraph::default();
-    graph.insert(
-        &producer,
-        &BTreeMap::from([(source.id()?, &source)]),
-        &generated_result,
-    )?;
-    graph.insert(&consumer, &trees, &linked)?;
-    let closure = graph.closure(blob(b"linked binary")?, |_, _| false)?;
-    assert_eq!(
-        closure.actions,
-        BTreeSet::from([producer.id()?, consumer.id()?])
-    );
     Ok(())
 }
 

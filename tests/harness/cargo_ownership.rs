@@ -1,5 +1,7 @@
 //! Exercise native publication and execution lifetimes.
-use super::{Fleet, LocalService, Process, cargo_fixture_service, native_fixture_command};
+use super::{
+    FixtureFrontend, Fleet, LocalService, Process, cargo_fixture_service, native_fixture_command,
+};
 use anyhow::{Context, Result, ensure};
 use sccache::server::ConnectionLimits;
 use std::{
@@ -66,8 +68,9 @@ fn child_is_ours() {
     }
 
     fn command(&self, tree: &Path, args: &[&str], target: Option<&Path>) -> Result<Command> {
-        let mut command = native_fixture_command(self.service, tree, self.root)?;
-        command.args(["--native-rust", "--"]).args(args);
+        let mut command =
+            native_fixture_command(self.service, tree, self.root, FixtureFrontend::Build)?;
+        command.args(args);
         if let Some(target) = target {
             command.arg("--target-dir").arg(target);
         }
@@ -229,9 +232,9 @@ fn native_execution_owns_private_publications() -> Result<()> {
     fs::write(root.join("direct.toml"), "client_side_mode = false\n")?;
     let fixture = Fixture::new(&root, &service)?;
     let command = |workspace: &Path, args: &[&str]| -> Result<Command> {
-        let mut command = super::native_fixture_command(&service, workspace, &root)?;
+        let mut command =
+            super::native_fixture_command(&service, workspace, &root, FixtureFrontend::Build)?;
         command
-            .args(["--native-rust", "--"])
             .args(args)
             .arg("--offline")
             .arg("--target-dir")

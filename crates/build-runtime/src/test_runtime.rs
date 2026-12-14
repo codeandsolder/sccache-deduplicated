@@ -161,12 +161,12 @@ pub struct TestAttempt {
 /// # let source_id = source.id()?;
 /// # let spec = ExecutionSpec {
 /// #     unkeyed_environment: BTreeSet::new(),
+/// #     incremental_auxiliary: None,
 /// #     rust_argument_offset: None,
 /// #     incremental_toolchain: None,
 /// #     late_link: None,
-/// #     runtime_dependencies: sccache_build::wire::RuntimeDependencies::Static,
 /// #     early_outputs: std::collections::BTreeSet::new(),
-/// #     compiler_result: None, working_inputs: BTreeSet::new(), working_producer: None, scratch: BTreeSet::new(),
+/// #     compiler_result: None, working_inputs: BTreeSet::new(), scratch: BTreeSet::new(),
 /// #     platform: ContentId::of(b"example-runtime-v1"),
 /// #     root: ExecutionRoot::resolve(TreeRecipe::union(TreeMetadata::COMPILER_DIRECTORY, [source_id]),
 /// #         &BTreeMap::from([(source_id, &source)]))?, mounts: BTreeMap::new(),

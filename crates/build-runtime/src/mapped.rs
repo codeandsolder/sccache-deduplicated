@@ -1973,7 +1973,7 @@ mod tests {
     fn registry_snapshot_prepares_from_lease_without_touching_projection() -> Result<()> {
         use crate::{
             PackageCompression, PackageIdentity, PackageReceipt, PackageSource, RegistryProjection,
-            RetainedPackage, TreeLayer, TreeLayerKind, TreeRecipe, wire::Ticket,
+            RetainedPackage, TreeLayer, TreeRecipe, wire::Ticket,
         };
         let directory = tempfile::tempdir()?;
         let root = directory.path().join("package-1.0.0");
@@ -2069,7 +2069,7 @@ mod tests {
             hardlinks: BTreeSet::new(),
             layers: vec![TreeLayer {
                 tree: tree.id(),
-                kind: TreeLayerKind::Immutable,
+
                 source: Some(stem),
                 destination: Some(TreePath::new(b"build".to_vec())?),
             }],

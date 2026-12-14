@@ -38,7 +38,7 @@ pub fn discovery(marker: &[u8]) -> Result<crate::wire::DependencyDiscovery> {
         BuildPath,
         wire::{DependencyDiscovery, LinkRequest},
     };
-    Ok(DependencyDiscovery::Link(vec![LinkRequest {
+    Ok(DependencyDiscovery(vec![LinkRequest {
         arguments: vec![marker.to_vec()],
         cwd: BuildPath::new(b"/work".to_vec())?,
         environment: BTreeMap::new(),

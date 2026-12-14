@@ -21,7 +21,7 @@ use crate::{
         DescriptorDigestProvider, ExecutionSpec, InvocationDigests, MAX_DESCRIPTOR_BATCH,
         MappedTree, OutputKind, OutputSpec, PreparedComposition, PreparedTree,
         ReferenceBlobProvider, ResultManifest, SourceDigestCache, TreeEntry, TreeLayer,
-        TreeLayerKind, TreeManifest, TreePath, TreeRecipe,
+        TreeManifest, TreePath, TreeRecipe,
         intermediate_fs::{IntermediateReference, intermediate_reference},
         wire::Ticket,
     },
@@ -57,6 +57,7 @@ pub use driver_probe::DriverProbe;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub(super) use driver_probe::{driver_fact_environment, native_target_environment};
+mod incremental_inputs;
 mod link_outputs;
 mod provenance_capture;
 
@@ -104,6 +105,7 @@ pub(super) struct NativePreparation {
     ))]
     selected_driver: Option<Arc<super::wrapper::SelectedDriver>>,
     planned: Option<Arc<crate::build_runtime::CompilerPlanRequest>>,
+    registry_tree: Arc<std::sync::OnceLock<PreparedTree>>,
 }
 
 impl NativePreparation {
@@ -113,6 +115,7 @@ impl NativePreparation {
             observed: Arc::default(),
             live_link: false,
             planned: None,
+            registry_tree: Arc::default(),
             #[cfg(all(
                 target_env = "gnu",
                 any(target_arch = "x86_64", target_arch = "aarch64")
@@ -193,6 +196,7 @@ impl NativePreparation {
         planned: Option<crate::build_runtime::CompilerPlanRequest>,
     ) -> Self {
         self.planned = planned.map(Arc::new);
+        self.registry_tree = Arc::default();
         self
     }
 
@@ -200,10 +204,10 @@ impl NativePreparation {
         self.planned.as_deref()
     }
 
-    fn registry_layer(
-        &self,
-        transformer: &dist::PathTransformer,
-    ) -> Result<Option<(PreparedTree, TreeLayer)>> {
+    pub(super) fn retained_registry_tree(&self) -> Result<Option<PreparedTree>> {
+        if let Some(tree) = self.registry_tree.get() {
+            return Ok(Some(tree.clone()));
+        }
         let Some(plan) = self.planned() else {
             return Ok(None);
         };
@@ -237,6 +241,25 @@ impl NativePreparation {
                 )?
             }
         };
+        let _ = self.registry_tree.set(tree.clone());
+        Ok(Some(tree))
+    }
+
+    fn registry_layer(
+        &self,
+        transformer: &dist::PathTransformer,
+    ) -> Result<Option<(PreparedTree, TreeLayer)>> {
+        let Some(tree) = self.retained_registry_tree()? else {
+            return Ok(None);
+        };
+        let source = self
+            .planned()
+            .context("missing registry plan")?
+            .source
+            .as_path();
+        let stem = source
+            .file_name()
+            .context("registry source has no package stem")?;
         let logical = transformer
             .logical_absolute_path(source)
             .context("registry source has no logical placement")?;
@@ -249,9 +272,8 @@ impl NativePreparation {
         )?;
         let layer = TreeLayer {
             tree: tree.id(),
-            source: Some(TreePath::new(stem.as_bytes().to_vec())?),
+            source: Some(TreePath::new(stem.as_encoded_bytes().to_vec())?),
             destination: Some(destination),
-            kind: TreeLayerKind::Immutable,
         };
         Ok(Some((tree, layer)))
     }
@@ -1212,13 +1234,12 @@ impl NativeCompilerClient {
                         request.append_response((**response).clone())?;
                         (request, scope)
                     }
-                    _ => anyhow::bail!("only a live linker can request additional inputs"),
                 };
                 let decision =
                     current.resolve_live_link_round(&native, request.0, request.1, &mut pending)?;
                 if matches!(decision, DependencyDecision::Link(_)) {
                     let mut completed = current.clone();
-                    completed.spec.resolve_dependencies(None)?;
+                    completed.spec.resolve_dependencies()?;
                     *resolved
                         .lock()
                         .map_err(|_| anyhow::anyhow!("resolved linker plan poisoned"))? =
@@ -1347,7 +1368,7 @@ impl NativeCompilerClient {
         let key = if resolved.is_none()
             && let Some(mut initial) = initial_link_spec
         {
-            initial.resolve_dependencies(None)?;
+            initial.resolve_dependencies()?;
             initial.action_request()?.action_fingerprint()?.key()?
         } else {
             verified_action_key(key, resolved.as_ref())?
@@ -2501,7 +2522,6 @@ impl CompilerPlan {
             let tree = tree.select_paths(selected)?;
             root = root.append(
                 TreeLayer {
-                    kind: TreeLayerKind::Immutable,
                     tree: tree.id(),
                     source: None,
                     destination: None,
@@ -2558,6 +2578,7 @@ impl CompilerPlan {
         let mut command = command.into_spec()?;
         let pkg::NativeInputPlan {
             mapping: mapped,
+            incremental_auxiliary_inputs,
             codegen_only,
             link_metadata,
             link_archives: _,
@@ -2578,7 +2599,7 @@ impl CompilerPlan {
                 &source_coordinates,
                 &inputs,
                 registry.as_ref(),
-                (native, source_environment),
+                source_environment.context("missing planned source environment")?,
             )?;
             compiler_result = Some(CompilerResultIdentity { semantic });
         }
@@ -2595,6 +2616,24 @@ impl CompilerPlan {
             Some(toolchain.incremental_identity)
         } else {
             toolchain.additional_identity
+        };
+        let incremental_auxiliary = if command.arguments.first().is_some_and(|argument| {
+            argument == crate::build_runtime::RUST_INCREMENTAL_ARGUMENT.as_bytes()
+        }) {
+            let local = incremental_inputs::identity(
+                inputs.manifest(),
+                &incremental_auxiliary_inputs,
+                toolchain.environment.as_deref(),
+            )?;
+            let retained = match (native, registry.as_ref()) {
+                (Some(native), Some((tree, layer))) => {
+                    incremental_inputs::retained_identity(&native.client, tree, layer)?
+                }
+                _ => None,
+            };
+            incremental_inputs::combine(local, retained)?
+        } else {
+            None
         };
         let PreparedExecutionLayout {
             inputs,
@@ -2626,13 +2665,12 @@ impl CompilerPlan {
         let spec = ExecutionSpec {
             unkeyed_environment,
             late_link: None,
-            runtime_dependencies: crate::build_runtime::wire::RuntimeDependencies::Static,
             rust_argument_offset,
             incremental_toolchain: rust_argument_offset.map(|_| toolchain.incremental_identity),
+            incremental_auxiliary,
             early_outputs: std::collections::BTreeSet::new(),
             compiler_result,
             working_inputs: BTreeSet::new(),
-            working_producer: None,
             scratch,
             platform: identity.0,
             root,
@@ -2996,7 +3034,6 @@ impl NativeLink {
             let destination =
                 TreePath::new(logical.strip_prefix("/")?.as_os_str().as_bytes().to_vec())?;
             recipe.layers.push(TreeLayer {
-                kind: crate::build_runtime::TreeLayerKind::Immutable,
                 tree: prepared.id(),
                 source: None,
                 destination: Some(destination.clone()),
@@ -3009,8 +3046,7 @@ impl NativeLink {
         // Linking uses the exact action contract, including all link arguments,
         // external dependencies, and generated codegen content.
         plan.spec.compiler_result = None;
-        plan.spec.working_producer = None;
-        plan.spec.runtime_dependencies = crate::build_runtime::wire::RuntimeDependencies::Static;
+        plan.spec.incremental_auxiliary = None;
         plan.spec.command.arguments = self
             .workspace
             .link_arguments(&artifact)
@@ -3802,7 +3838,6 @@ mod tests {
                     decision =
                         next.resolve_live_link_round(native, request, scope, &mut pending)?;
                 }
-                _ => anyhow::bail!("unexpected fixture linker decision"),
             }
         };
         execution.declare_outputs(&next.live_companions, checkpoint)?;
@@ -3855,7 +3890,7 @@ mod tests {
             },
         )?;
         assert_eq!(launches, 1);
-        plan.spec.resolve_dependencies(None)?;
+        plan.spec.resolve_dependencies()?;
         Ok(captured)
     }
 
@@ -4172,11 +4207,11 @@ mod tests {
                 String::from_utf8_lossy(&stderr)
             );
         }
-        let (root, members) = link_plan
+        let root = link_plan
             .spec
             .root
             .recipe
-            .compose_prepared_membership(&link_plan.inputs)?;
+            .compose_prepared(&link_plan.inputs)?;
         {
             let source_path = TreePath::new(
                 cwd.join(name)
@@ -4186,7 +4221,7 @@ mod tests {
                     .to_vec(),
             )?;
             assert!(plan.codegen_only.contains(&source_path));
-            assert!(!root.entries.contains_key(&source_path) || members.contains(&source_path));
+            assert!(!root.entries.contains_key(&source_path));
         }
         publish_fixture_trees(&link_plan, &linked)?;
         NativeLink::join_companions(NativeLink::stage_companions(&link_plan))?;
@@ -5350,7 +5385,7 @@ void payload(void) {
 
     #[test]
     #[ignore = "requires nightly Rust and Linux Bubblewrap"]
-    fn native_rust_incremental_reuses_only_validated_work_products() -> Result<()> {
+    fn native_rust_incremental_reuses_work_products() -> Result<()> {
         verify_native_incremental(false)
     }
 
@@ -5391,6 +5426,91 @@ pub fn value() -> u32 { 42 }
             "declared Rust loader/toolchain closure failed"
         );
         Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires nightly Rust and Linux Bubblewrap"]
+    fn native_incremental_declared_assembly_payload_changes() -> Result<()> {
+        let rustc = fixture_rustc()?;
+        let fixture = CompilerPlanFixture::new()?;
+        let cwd = tempfile::tempdir_in(fixture.root.path())?;
+        let cwd = cwd.path().canonicalize()?;
+        std::fs::create_dir(cwd.join("build"))?;
+        std::fs::write(
+            cwd.join("Cargo.toml"),
+            r#"[package]
+name = "input"
+version = "0.1.0"
+[package.metadata.sccache]
+inputs = ["payload.bin"]
+"#,
+        )?;
+        let args = incremental_fixture_arguments(false);
+        let environment = vec![
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("CARGO_MANIFEST_DIR".into(), cwd.as_os_str().to_owned()),
+        ];
+        let source = r#"core::arch::global_asm!(".pushsection .sccache_payload,\"a\"\n.incbin \"payload.bin\"\n.popsection");
+pub fn value() -> u32 { 42 }
+"#;
+        let plan = |source: &str| {
+            incremental_fixture_plan(&fixture, &cwd, &rustc, &args, &environment, source, false)
+        };
+        std::fs::write(cwd.join("payload.bin"), b"original")?;
+        let (first, _) = plan(source)?;
+        let mut baseline = execute_fixture_plan(&first, &fixture.store, &cwd)?;
+        check_incremental_assembly_payload(&baseline, b"original")?;
+        fixture
+            .rt
+            .block_on(baseline.retain_incremental(
+                &fixture.store,
+                Duration::from_secs(60),
+                Vec::new(),
+            ))?
+            .context("missing retained incremental successor")?;
+        let (edited, _) = plan(&source.replace("42", "43"))?;
+        let warm = execute_fixture_plan(&edited, &fixture.store, &cwd)?;
+        assert!(warm.incremental_seed_used());
+        check_incremental_assembly_payload(&warm, b"original")?;
+        std::fs::write(cwd.join("payload.bin"), b"changed")?;
+        let (changed, _) = plan(source)?;
+        let result = execute_fixture_plan(&changed, &fixture.store, &cwd)?;
+        assert!(!result.incremental_seed_used());
+        check_incremental_assembly_payload(&result, b"changed")?;
+        Ok(())
+    }
+
+    fn check_incremental_assembly_payload(
+        result: &crate::build_runtime::CapturedExecution,
+        expected: &[u8],
+    ) -> Result<()> {
+        use object::{Object, ObjectSection};
+        let manifest = result
+            .successful_result()
+            .context("missing incremental archive")?;
+        for output in manifest.outputs.values() {
+            if let Artifact::File { blob, .. } = output {
+                let mut bytes = Vec::new();
+                result.open_blob(blob.id)?.read_to_end(&mut bytes)?;
+                // Inspect the assembler-produced section, not the Rust
+                // include_bytes! copy of the same payload.
+                let Ok(archive) = object::read::archive::ArchiveFile::parse(bytes.as_slice())
+                else {
+                    continue;
+                };
+                for member in archive.members() {
+                    let member = member?;
+                    let Ok(object) = object::File::parse(member.data(bytes.as_slice())?) else {
+                        continue;
+                    };
+                    if let Some(section) = object.section_by_name(".sccache_payload") {
+                        assert_eq!(section.data()?, expected, "stale assembler work product");
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        anyhow::bail!("incremental output omitted the actual assembly payload")
     }
 
     fn incremental_fixture_arguments(split_link: bool) -> [OsString; 8] {

@@ -110,25 +110,11 @@ impl RustCompilation {
                         && !name.as_encoded_bytes().starts_with(b"SCCACHE_CANONICAL_")
                 })
                 .map(|(name, value)| {
-                    // Only compiler-side coordinates follow the worker layout.
-                    // CARGO_BIN_EXE_* and CARGO_TARGET_TMPDIR are caller-side
-                    // runtime coordinates, often embedded by env! in a test.
-                    // Their literal values must reach rustc and its action key.
-                    let owned = matches!(
-                        name.to_str(),
-                        Some(
-                            "CARGO"
-                                | "CARGO_HOME"
-                                | "CARGO_BUILD_BUILD_DIR"
-                                | "CARGO_MANIFEST_DIR"
-                                | "CARGO_MANIFEST_PATH"
-                                | "CARGO_TARGET_DIR"
-                                | "OUT_DIR"
-                                | "RUSTC"
-                                | "RUSTDOC"
-                        )
-                    );
-                    let value = if owned {
+                    // Only unobserved compiler-side coordinates follow the
+                    // worker layout. Literal program values and publication
+                    // coordinates must reach rustc and its action key unchanged.
+                    let owned = super::planned_source::owned_path(name);
+                    let value = if owned && !self.env_dep_names.contains(name) {
                         self.canonical_paths.as_ref().map_or_else(
                             || value.clone(),
                             |paths| paths.env_value_to_canonical(name, value),

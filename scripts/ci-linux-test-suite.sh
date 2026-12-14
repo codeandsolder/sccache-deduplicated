@@ -48,14 +48,15 @@ case "$tier" in
       compiler::native::tests::native_relative_link_namespace_is_relocatable
       compiler::native_query::tests::queries_without_memo_preserve_status_and_enforce_admitted_output_limit
       execution::tests::live_linker_preserves_codegen_and_post_link_processing
-      execution::tests::observed_linker_probes_share_live_compiler_namespace
-      execution::tests::observed_retry_captures_only_the_approved_attempt
-      execution::tests::observed_early_artifact_precedes_final_validation
+      execution::tests::live_linker_probes_share_live_compiler_namespace
+      execution::tests::declared_missing_input_returns_original_result_without_retry
+      execution::tests::declared_early_artifact_precedes_final_capture
       execution::tests::composed_caller_hardlinks_retain_worker_inode_and_write_propagation
       execution::tests::concurrent_namespace_operations_preserve_observation_order
       execution::tests::process_aliases_resolve_through_caller_symlinks_without_importing_procfs
       execution::tests::descriptor_aliases_preserve_unnamed_and_unlinked_inodes
-      compiler::native::tests::native_rust_incremental_reuses_only_validated_work_products
+      compiler::native::tests::native_rust_incremental_reuses_work_products
+      compiler::native::tests::native_incremental_declared_assembly_payload_changes
       execution::tests::distinct_roots_execute_their_own_source_bytes_via_cached_file_overlays
       compiler::native::tests::native_substituted_assembler_declares_inputs_and_invalidates
       compiler::native::tests::native_c_header_probe_compiles_once_and_tracks_header_changes

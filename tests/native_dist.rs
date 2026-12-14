@@ -38,6 +38,8 @@ mod cargo_ownership;
 mod cargo_traffic;
 #[path = "harness/executable.rs"]
 mod executable;
+#[path = "harness/managed_rust.rs"]
+mod managed_rust;
 #[path = "harness/metadata_pipeline.rs"]
 mod metadata_pipeline;
 
@@ -96,7 +98,7 @@ impl Process {
         let mut filter = if role == "node" {
             "info,sccache::server=debug,sccache::compiler=debug,sccache_build::discovery=debug,native_command_arguments=trace,native_placement_replay=trace,native_body_transfer=trace".to_owned()
         } else {
-            "info,native_placement_replay=trace,native_body_transfer=trace,native_runtime_observation=debug,sccache_build::execution=debug".to_owned()
+            "info,native_placement_replay=trace,native_body_transfer=trace,native_link_continuation=debug,sccache_build::execution=debug".to_owned()
         };
         if profile {
             filter.push_str(",native_digest_read=trace,sccache::compiler::probe_memo=trace");
@@ -2274,6 +2276,26 @@ impl LocalService {
         provenance: Option<PathBuf>,
         connection_limits: ConnectionLimits,
     ) -> Result<Self> {
+        Self::start_with_origin(
+            root,
+            fleet,
+            traces,
+            compiler_aliases,
+            provenance,
+            connection_limits,
+            |_| {},
+        )
+    }
+
+    fn start_with_origin(
+        root: &Path,
+        fleet: &Fleet,
+        traces: Option<sccache::latency_trace::TraceConfig>,
+        compiler_aliases: CompilerAliases,
+        provenance: Option<PathBuf>,
+        connection_limits: ConnectionLimits,
+        configure_origin: impl FnOnce(&mut server::NativeWorkerConfig),
+    ) -> Result<Self> {
         let _ = env_logger::builder()
             .is_test(true)
             .filter_level(log::LevelFilter::Warn)
@@ -2327,7 +2349,7 @@ impl LocalService {
         let mut cluster = fleet.cluster.clone();
         cluster.directory = cluster.directory.with_file_name("origin-identity");
         let mut storage = seed::fixture_storage()?;
-        let node = seed::zero_core_node(
+        let mut node = seed::zero_core_node(
             config,
             socket.clone(),
             cluster,
@@ -2336,6 +2358,7 @@ impl LocalService {
             &mut storage,
             space(),
         )?;
+        configure_origin(&mut node.worker.native_worker);
         let process = Process::start(
             root,
             "node",
@@ -3304,22 +3327,42 @@ fn trace_rust_single_execution_pair(
         ),
     )?;
     let extern_arg = format!("trace_identity={}/libtrace_identity.so", target.display());
-    let artifact = target.join("trace_linked");
+    for (name, stable) in [("trace_linked", false), ("trace_stable_linked", true)] {
+        trace_rust_linked_result_pair(root, &target, &extern_arg, name, stable, command)?;
+        verify_rust_single_execution_traces(collector, name)?;
+    }
+    Ok(())
+}
+
+fn trace_rust_linked_result_pair(
+    root: &Path,
+    target: &Path,
+    extern_arg: &str,
+    crate_name: &str,
+    stable: bool,
+    command: impl Fn(&[&str]) -> Command,
+) -> Result<()> {
+    let artifact = target.join(crate_name);
+    let out_dir = target.to_str().context("output directory")?;
     let mut previous = None;
     for outcome in ["worker", "hit"] {
         let before = native_worker_assignments(root)?;
-        let result = command(&[
+        let mut invocation = command(&[
             "--edition=2024",
-            "--crate-name=trace_linked",
+            "--crate-name",
+            crate_name,
             "--crate-type=bin",
             "--emit=link,dep-info",
             "--out-dir",
             out_dir,
             "--extern",
-            &extern_arg,
+            extern_arg,
             "main.rs",
-        ])
-        .output()?;
+        ]);
+        if stable {
+            invocation.env("RUSTC_BOOTSTRAP", "-1");
+        }
+        let result = invocation.output()?;
         ensure!(
             result.status.success(),
             "linked Rust request failed: {}",
@@ -3345,14 +3388,14 @@ fn trace_rust_single_execution_pair(
         previous = Some((reports[0].0.clone(), bytes));
         fs::remove_file(&artifact)?;
     }
-    verify_rust_single_execution_traces(collector)
+    Ok(())
 }
 
-fn verify_rust_single_execution_traces(collector: &TraceCollector) -> Result<()> {
+fn verify_rust_single_execution_traces(collector: &TraceCollector, crate_name: &str) -> Result<()> {
     let linked = |span: &opentelemetry_proto::tonic::trace::v1::Span, outcome: &str| {
         span.name == "compile"
             && span.parent_span_id.is_empty()
-            && trace_attribute(span, "sccache.output").as_deref() == Some("trace_linked")
+            && trace_attribute(span, "sccache.output").as_deref() == Some(crate_name)
             && trace_attribute(span, "sccache.outcome").as_deref() == Some(outcome)
     };
     let spans = collector.collect(|spans| {
@@ -5196,13 +5239,7 @@ fn cargo_fixture_service(
 }
 
 fn configure_cargo_fixture_command(command: &mut Command, root: &Path) -> Result<()> {
-    for key in [
-        "PATH",
-        "HOME",
-        "RUSTUP_HOME",
-        "CARGO_HOME",
-        "RUSTUP_TOOLCHAIN",
-    ] {
+    for key in ["PATH", "HOME", "CARGO_HOME"] {
         if let Some(value) = std::env::var_os(key) {
             command.env(key, value);
         }
@@ -5218,6 +5255,10 @@ fn configure_cargo_fixture_command(command: &mut Command, root: &Path) -> Result
 
 /// Exercise the native frontend, an intermediate Rust
 /// library, the broker, a scheduler cache hit and final executable delivery.
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercise one complete leased publication and reuse lifecycle"
+)]
 fn cargo_leased_intermediates_recreate_target(
     service: &LocalService,
     root: &Path,
@@ -5262,14 +5303,21 @@ fn cargo_leased_intermediates_recreate_target(
         let mut command = service.command(executable::sccache());
         command
             .current_dir(&workspace)
-            .args(["--native-rust", "--", "build", "--offline", "-j", "2"])
+            .args([
+                "--native-rust",
+                "--",
+                "build",
+                "--offline",
+                "-j",
+                "2",
+                "--rustc",
+            ])
+            .arg(seed::pinned_rustc()?)
             .env("SCCACHE_CONF", &direct_config)
             .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
             .env("RUSTC_WRAPPER", executable::sccache())
             .env("CARGO_TARGET_DIR", workspace.join("target"))
             .env("TMPDIR", root);
-        // CI installs the pinned toolchain using rustup. Preserve only the
-        // toolchain discovery environment, never its compiler-cache socket.
         configure_cargo_fixture_command(&mut command, root)?;
         let output = command.output()?;
         ensure!(
@@ -5546,7 +5594,8 @@ fn native_intermediate_leases_survive_idle_and_overlapping_builds() -> Result<()
         let mut command = service.command(executable::sccache());
         command
             .current_dir(root.join(role))
-            .args(["--native-rust", "--", "build", "--offline"])
+            .args(["--native-rust", "--", "build", "--offline", "--rustc"])
+            .arg(seed::pinned_rustc()?)
             .env("SCCACHE_CONF", &config)
             .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
             .env("RUSTC_WRAPPER", executable::sccache())
@@ -5798,10 +5847,18 @@ impl LockedCargoHome {
     }
 }
 
+#[derive(Clone, Copy)]
+enum FixtureFrontend<'a> {
+    Build,
+    Preflight(&'a Path),
+    Snapshot(&'a Path),
+}
+
 fn native_fixture_command(
     service: &LocalService,
     workspace: &Path,
     root: &Path,
+    frontend: FixtureFrontend<'_>,
 ) -> Result<Command> {
     let mut command = service.command("/usr/bin/timeout");
     configure_cargo_fixture_command(&mut command, root)?;
@@ -5812,6 +5869,20 @@ fn native_fixture_command(
         .env("SCCACHE_CONF", root.join("direct.toml"))
         .env("RUSTC_WRAPPER", executable::sccache())
         .env("TMPDIR", root);
+    match frontend {
+        FixtureFrontend::Build => {
+            command.arg("--native-rust");
+        }
+        FixtureFrontend::Preflight(snapshot) => {
+            command
+                .args(["--native-runtime-packages", "--snapshot"])
+                .arg(snapshot);
+        }
+        FixtureFrontend::Snapshot(snapshot) => {
+            command.args(["--native-rust", "--snapshot"]).arg(snapshot);
+        }
+    }
+    command.args(["--", "--rustc"]).arg(seed::pinned_rustc()?);
     Ok(command)
 }
 
@@ -5958,16 +6029,14 @@ fn native_frontend_builds_with_both_cargo_package_locks_exclusively_held() -> Re
     write_registry_frontend_workspace(&workspace, &checksum, &git_url, &commit)?;
     let cargo_home = LockedCargoHome::create(&root)?;
     fs::write(root.join("direct.toml"), "client_side_mode = false\n")?;
-    let command = || -> Result<Command> {
-        let mut command = native_fixture_command(&service, &workspace, &root)?;
+    let command = |frontend| -> Result<Command> {
+        let mut command = native_fixture_command(&service, &workspace, &root, frontend)?;
         command.env("CARGO_HOME", &cargo_home.path);
         Ok(command)
     };
     let snapshot = root.join("native-resolution");
-    let preflight = command()?
-        .args(["--native-runtime-packages", "--snapshot"])
-        .arg(&snapshot)
-        .args(["--", "build", "--locked"])
+    let preflight = command(FixtureFrontend::Preflight(&snapshot))?
+        .args(["build", "--locked"])
         .output()?;
     ensure!(
         preflight.status.success(),
@@ -5981,11 +6050,9 @@ fn native_frontend_builds_with_both_cargo_package_locks_exclusively_held() -> Re
     assert_eq!(upstream.count(), 1);
     let build = |target: &str| -> Result<()> {
         let target = root.join(target);
-        let output = command()?
+        let output = command(FixtureFrontend::Snapshot(&snapshot))?
             .env("SCCACHE_LOG", "sccache::rust_build=debug")
-            .args(["--native-rust", "--snapshot"])
-            .arg(&snapshot)
-            .args(["--", "build", "--locked", "--offline", "--target-dir"])
+            .args(["build", "--locked", "--offline", "--target-dir"])
             .arg(&target)
             .output()?;
         ensure!(
@@ -6082,8 +6149,7 @@ fn run_native_plan_fixture(
     root: &Path,
     arguments: &[&str],
 ) -> Result<std::process::Output> {
-    let output = native_fixture_command(service, workspace, root)?
-        .args(["--native-rust", "--"])
+    let output = native_fixture_command(service, workspace, root, FixtureFrontend::Build)?
         .args(arguments)
         .output()?;
     ensure!(
@@ -6353,8 +6419,8 @@ fn run_mixed_cargo(
     subcommands: &[&str],
 ) -> Result<()> {
     for &subcommand in subcommands {
-        let output = native_fixture_command(service, workspace, root)?
-            .args(["--native-rust", "--", subcommand, "--offline"])
+        let output = native_fixture_command(service, workspace, root, FixtureFrontend::Build)?
+            .args([subcommand, "--offline"])
             .arg("--target-dir")
             .arg(target)
             .output()?;
@@ -15990,15 +16056,8 @@ fn verify_native_compile_only_export(
 ) -> Result<()> {
     let target = root.join("compile-only");
     let run = || -> Result<()> {
-        let output = native_fixture_command(service, workspace, root)?
-            .args([
-                "--native-rust",
-                "--",
-                "test",
-                "--no-run",
-                "--offline",
-                "--target-dir",
-            ])
+        let output = native_fixture_command(service, workspace, root, FixtureFrontend::Build)?
+            .args(["test", "--no-run", "--offline", "--target-dir"])
             .arg(&target)
             .output()?;
         ensure!(
@@ -16322,13 +16381,12 @@ fn assembler_fixture_spec(
     Ok(ExecutionSpec {
         unkeyed_environment: std::collections::BTreeSet::new(),
         late_link: None,
-        runtime_dependencies: sccache::build_runtime::wire::RuntimeDependencies::Static,
+        incremental_auxiliary: None,
         rust_argument_offset: None,
         incremental_toolchain: None,
         early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
         working_inputs: std::collections::BTreeSet::default(),
-        working_producer: None,
         scratch: std::collections::BTreeSet::default(),
         platform: ContentId::of(PLATFORM.as_bytes()),
         root: ExecutionRoot::resolve(
@@ -16337,13 +16395,11 @@ fn assembler_fixture_spec(
                 directories: root_tree.manifest().root,
                 layers: vec![
                     TreeLayer {
-                        kind: sccache::build_runtime::TreeLayerKind::Immutable,
                         tree: root_tree.id(),
                         source: None,
                         destination: None,
                     },
                     TreeLayer {
-                        kind: sccache::build_runtime::TreeLayerKind::Immutable,
                         tree: source_tree.id(),
                         source: None,
                         destination: Some(TreePath::new(b"src".to_vec())?),

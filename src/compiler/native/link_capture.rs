@@ -64,7 +64,6 @@ exec 3>&-
 case "$kind" in
     exit) exit "$value" ;;
     signal) kill -"$value" "$$"; exit 1 ;;
-    restart) exit 125 ;;
     *) exit 1 ;;
 esac
 "#;

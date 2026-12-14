@@ -6,7 +6,7 @@ use super::{NativeCompilerClient, broker};
 use crate::{
     build_runtime::{
         ActionMode, BuildPath, CommandSpec, ContentId, ExecutionRoot, ExecutionSpec, MappedTree,
-        TreeMetadata, TreePath, TreeRecipe, wire::RuntimeDependencies,
+        TreeMetadata, TreePath, TreeRecipe,
     },
     compiler::{
         CCompilerKind,
@@ -1139,12 +1139,11 @@ impl DriverProbe {
             outputs,
             unkeyed_environment: BTreeSet::from([b"SOURCE_DATE_EPOCH".to_vec()]),
             late_link: None,
-            runtime_dependencies: RuntimeDependencies::Static,
+            incremental_auxiliary: None,
             rust_argument_offset: None,
             incremental_toolchain: None,
             early_outputs: BTreeSet::new(),
             working_inputs: BTreeSet::new(),
-            working_producer: None,
             compiler_result: (!self.shape.syntax_check)
                 .then_some(crate::build_runtime::CompilerResultIdentity { semantic }),
             scratch,
