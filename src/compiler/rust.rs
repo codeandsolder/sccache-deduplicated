@@ -1297,7 +1297,7 @@ fn merge_declared_rust_environment(
 }
 
 /// Arbitrary code loaded into rustc can inspect any process environment value
-/// or absence, not only the env!/option_env! records reported by rustc. An
+/// or absence, not only the `env!` and `option_env!` records reported by rustc. An
 /// unplanned invocation must not probe under one environment and execute
 /// under another. Keep the whole compiler-visible environment, including
 /// the absence of variables that the ordinary compiler policy synthesizes.
