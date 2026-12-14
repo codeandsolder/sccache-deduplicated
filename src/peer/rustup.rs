@@ -189,43 +189,7 @@ impl Inventory {
                 inventory.skipped.insert(name);
                 continue;
             }
-            let package = if channel.pkg.contains_key(&component.pkg) {
-                component.pkg.as_str()
-            } else {
-                channel
-                    .renames
-                    .get(&component.pkg)
-                    .context("installed package missing from channel manifest")?
-                    .to
-                    .as_str()
-            };
-            validate_name(package)?;
-            if package == "rustc" {
-                inventory.add_rustc(&channel.pkg[package], &component.target)?;
-            }
-            let target = channel
-                .pkg
-                .get(package)
-                .and_then(|pkg| pkg.target.get(&component.target))
-                .with_context(|| {
-                    format!("installed component {name} missing release package target")
-                })?;
-            let qualified = if component.target == "*" {
-                package.to_owned()
-            } else {
-                format!("{package}-{}", component.target)
-            };
-            let mut names = vec![name.clone(), qualified, package.to_owned(), component.pkg];
-            // Preserve priority: exact targeted component before unqualified names.
-            let mut seen = BTreeSet::new();
-            names.retain(|name| seen.insert(name.clone()));
-            inventory.selected.insert(
-                name,
-                SelectedComponent {
-                    locator: target.locator()?,
-                    names,
-                },
-            );
+            inventory.select(&channel, component)?;
         }
         ensure!(
             installed.is_empty(),
@@ -235,6 +199,112 @@ impl Inventory {
             !inventory.selected.is_empty(),
             "no installed Rust build components selected"
         );
+        inventory.add_clippy()?;
+        Ok(inventory)
+    }
+
+    fn select(&mut self, channel: &Channel, component: Component) -> Result<()> {
+        let name = component.installed_name()?;
+        if self.selected.contains_key(&name) {
+            return Ok(());
+        }
+        let package = if channel.pkg.contains_key(&component.pkg) {
+            component.pkg.as_str()
+        } else {
+            channel
+                .renames
+                .get(&component.pkg)
+                .context("requested package missing from channel manifest")?
+                .to
+                .as_str()
+        };
+        validate_name(package)?;
+        if package == "rustc" {
+            self.add_rustc(&channel.pkg[package], &component.target)?;
+        }
+        let target = channel
+            .pkg
+            .get(package)
+            .and_then(|pkg| pkg.target.get(&component.target))
+            .with_context(|| {
+                format!("requested component {name} missing release package target")
+            })?;
+        let qualified = if component.target == "*" {
+            package.to_owned()
+        } else {
+            format!("{package}-{}", component.target)
+        };
+        let mut names = vec![name.clone(), qualified, package.to_owned(), component.pkg];
+        // Preserve priority: exact targeted component before unqualified names.
+        let mut seen = BTreeSet::new();
+        names.retain(|name| seen.insert(name.clone()));
+        self.selected.insert(
+            name,
+            SelectedComponent {
+                locator: target.locator()?,
+                names,
+            },
+        );
+        Ok(())
+    }
+
+    fn from_release(
+        channel: &Channel,
+        host: &str,
+        targets: &[String],
+        components: &[String],
+    ) -> Result<Self> {
+        ensure!(
+            channel.version == "2",
+            "unsupported Rust release metadata version"
+        );
+        validate_name(host)?;
+        let mut inventory = Self {
+            release: channel.date.clone(),
+            selected: BTreeMap::new(),
+            compilers: BTreeMap::new(),
+            skipped: BTreeSet::new(),
+        };
+        inventory.select(
+            channel,
+            Component {
+                pkg: "rustc".into(),
+                target: host.into(),
+            },
+        )?;
+        for target in std::iter::once(host).chain(targets.iter().map(String::as_str)) {
+            validate_name(target)?;
+            inventory.select(
+                channel,
+                Component {
+                    pkg: "rust-std".into(),
+                    target: target.into(),
+                },
+            )?;
+        }
+        for name in components {
+            validate_name(name)?;
+            let package = channel
+                .renames
+                .get(name)
+                .map_or(name.as_str(), |rename| rename.to.as_str());
+            let metadata = channel
+                .pkg
+                .get(package)
+                .with_context(|| format!("unknown Rust component {name}"))?;
+            let target = if metadata.target.contains_key("*") {
+                "*"
+            } else {
+                host
+            };
+            inventory.select(
+                channel,
+                Component {
+                    pkg: package.into(),
+                    target: target.into(),
+                },
+            )?;
+        }
         inventory.add_clippy()?;
         Ok(inventory)
     }
@@ -355,6 +425,37 @@ struct ProvisioningReport {
     acquired_packages: u64,
     reused_packages: u64,
     downloaded_archive_bytes: u64,
+}
+
+/// Resolve exact release components without an installed Rustup toolchain.
+pub fn resolve_release(
+    manifest: &Path,
+    host: &str,
+    targets: &[String],
+    components: &[String],
+    config: &Path,
+    recipe_path: &Path,
+    jobs: NonZeroUsize,
+) -> Result<()> {
+    let channel: Channel = toml::from_str(&read_metadata(manifest)?)?;
+    let inventory = Inventory::from_release(&channel, host, targets, components)?;
+    let client = super::package_client(config)?;
+    let (recipe, packages) = inventory.resolve(&client, jobs)?;
+    let tree = recipe.tree_recipe()?;
+    sccache_atomic_file::replace(recipe_path, sccache_atomic_file::Durability::File, |file| {
+        recipe.write(file.as_file_mut())
+    })?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "release": recipe.release,
+            "components": recipe.components.keys().collect::<Vec<_>>(),
+            "packages": packages,
+            "recipe_fingerprint": tree.fingerprint()?,
+            "recipe_layers": tree.layers.len(),
+        }))?
+    );
+    Ok(())
 }
 
 pub fn sync(

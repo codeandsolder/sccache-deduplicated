@@ -347,6 +347,41 @@ fn closed_environment(environment: &[(OsString, OsString)]) -> Vec<(OsString, Os
     env.into_iter().collect()
 }
 
+/// Native target facts are local to the submitting CPU and immutable compiler
+/// generation. A different project can never change that CPU. Explicit driver
+/// or loader overrides are separate inputs and must be observed normally.
+type NativeTargetEnvironment = (ContentId, Vec<(OsString, OsString)>);
+
+pub(in crate::compiler) fn native_target_environment(
+    memo: &crate::compiler::probe_memo::ProbeMemo,
+    executable: &Path,
+    environment: &[(OsString, OsString)],
+) -> Result<Option<NativeTargetEnvironment>> {
+    let Some(managed) = memo.managed_environment()? else {
+        return Ok(None);
+    };
+    if !matches!(
+        managed.driver(executable),
+        Some(
+            crate::build_runtime::CompilerDriver::Gcc { .. }
+                | crate::build_runtime::CompilerDriver::Clang { .. }
+        )
+    ) || environment
+        .iter()
+        .any(|(name, value)| caller_override(name, value))
+    {
+        return Ok(None);
+    }
+    let mut effective = closed_environment(&[]);
+    // The chosen linker emulation may affect the target state of a link.
+    for (name, value) in environment {
+        if matches!(name.to_str(), Some("GNUTARGET" | "LDEMULATION")) {
+            effective.push((name.clone(), value.clone()));
+        }
+    }
+    Ok(Some((ContentId(managed.id().0), effective)))
+}
+
 /// The native target expansion is consumed as target flags, not as the
 /// driver transcript's host-specific paths. Its complete immutable toolchain
 /// and normalized invocation are sufficient within the originating host.
