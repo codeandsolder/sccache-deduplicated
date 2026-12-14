@@ -16,6 +16,7 @@ pub(super) mod relocation;
 
 use crate::{
     build_runtime::{MappedTree, PreparedTree, SourceDigestCache, TreePath},
+    compiler::rust_target::LinkTargetSpec,
     dist::{PathTransformer, pkg},
 };
 
@@ -107,11 +108,11 @@ fn default_linker(flavor: &str) -> &'static OsStr {
 
 fn selected_linker<'a>(
     options: &'a super::super::rust::NativeLinkDiscovery,
-    spec: &'a serde_json::Value,
+    spec: &'a LinkTargetSpec,
 ) -> Result<(&'a OsStr, &'a str)> {
     let base = spec
-        .get("linker-flavor")
-        .and_then(serde_json::Value::as_str)
+        .linker_flavor
+        .as_deref()
         .context("target does not declare linker flavor")?;
     let flavor = options.flavor.as_deref().map_or_else(
         || {
@@ -132,11 +133,7 @@ fn selected_linker<'a>(
             options
                 .flavor
                 .is_none()
-                .then(|| {
-                    spec.get("linker")
-                        .and_then(serde_json::Value::as_str)
-                        .map(OsStr::new)
-                })
+                .then(|| spec.linker.as_deref().map(OsStr::new))
                 .flatten()
         })
         .unwrap_or_else(|| default_linker(flavor));
@@ -188,12 +185,14 @@ fn rust_linker_selection_respects_cli_flavors_and_target_family() -> Result<()> 
             lld,
             ..NativeLinkDiscovery::default()
         };
-        let spec = serde_json::json!({"linker-flavor":base});
+        let spec = serde_json::from_value(serde_json::json!({"linker-flavor":base}))?;
         let (actual_name, actual_flavor) = selected_linker(&options, &spec)?;
         assert_eq!(actual_flavor, expected_flavor);
         assert_eq!(actual_name, OsStr::new(expected_name));
     }
-    let spec = serde_json::json!({"linker-flavor":"gnu-lld-cc","linker":"target-driver"});
+    let spec = serde_json::from_value(
+        serde_json::json!({"linker-flavor":"gnu-lld-cc","linker":"target-driver"}),
+    )?;
     let options = NativeLinkDiscovery {
         flavor: Some("ld".into()),
         ..NativeLinkDiscovery::default()
@@ -237,7 +236,12 @@ printf '%s' '{"linker-flavor":"gnu-lld","os":"linux","arch":"x86_64"}'
     let mut inputs = LinkInputs::new(compiler, cwd.clone(), Vec::new(), &transformer);
     let mut argument = OsString::from("-Clinker=");
     argument.push(alias);
-    inputs.prepare_rust_target(&[argument, "-Clinker-flavor=ld.lld".into()], 2, &aliases)?;
+    inputs.prepare_rust_target(
+        &[argument.clone(), "-Clinker-flavor=ld.lld".into()],
+        2,
+        &aliases,
+        None,
+    )?;
     let capture = super::link_capture::CapturedInvocation {
         arguments: vec!["-o".into(), "program".into()],
         cwd: cwd.clone(),
@@ -253,6 +257,21 @@ printf '%s' '{"linker-flavor":"gnu-lld","os":"linux","arch":"x86_64"}'
         assert!(plan.tools.contains(&linker));
     }
     assert_eq!(fs::read(cwd.join("queries"))?, b"x");
+    let builtin = LinkTargetSpec {
+        linker: None,
+        linker_flavor: Some("gnu-lld".into()),
+        os: Some("linux".into()),
+        arch: Some("x86_64".into()),
+    };
+    inputs.prepare_rust_target(
+        &[argument, "-Clinker-flavor=ld.lld".into()],
+        2,
+        &aliases,
+        Some(&builtin),
+    )?;
+    assert_eq!(inputs.relay()?, Some(("ld.lld".into(), 2)));
+    assert_eq!(fs::read(cwd.join("queries"))?, b"x");
+
     Ok(())
 }
 
@@ -794,7 +813,7 @@ impl LinkInputs {
     fn target_spec(
         &self,
         options: &super::super::rust::NativeLinkDiscovery,
-    ) -> Result<serde_json::Value> {
+    ) -> Result<LinkTargetSpec> {
         let mut query = vec![
             OsString::from("-Z"),
             OsString::from("unstable-options"),
@@ -841,28 +860,32 @@ impl LinkInputs {
         arguments: &[OsString],
         expected: usize,
         aliases: &crate::config::CompilerAliases,
+        builtin: Option<&LinkTargetSpec>,
     ) -> Result<()> {
         if expected == 0 {
             return Ok(());
         }
         let mut options = super::super::rust::native_link_discovery(arguments)?;
-        let spec = self.target_spec(&options)?;
-        let (name, _) = selected_linker(&options, &spec)?;
+        let custom;
+        let spec = if let Some(spec) = builtin {
+            spec
+        } else {
+            custom = self.target_spec(&options)?;
+            &custom
+        };
+        let (name, _) = selected_linker(&options, spec)?;
         if let Some(logical) = self.resolve_alias(name, aliases)? {
             let mut argument = OsString::from("-Clinker=");
             argument.push(&logical);
             self.linker_alias = Some(argument);
             options.linker = Some(logical);
         }
-        let (name, flavor) = selected_linker(&options, &spec)?;
+        let (name, flavor) = selected_linker(&options, spec)?;
         self.rust_target = Some(RustLinkTarget {
             name: name.to_owned(),
             flavor: flavor.to_owned(),
-            native: spec.get("os").and_then(serde_json::Value::as_str) == Some("linux")
-                && spec
-                    .get("arch")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(driver::native_arch),
+            native: spec.os.as_deref() == Some("linux")
+                && spec.arch.as_deref().is_some_and(driver::native_arch),
             expected,
         });
         Ok(())

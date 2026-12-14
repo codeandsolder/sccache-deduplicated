@@ -132,7 +132,7 @@ pub(super) async fn discover<T: CommandCreatorSync>(
                 && !matches!(arg.get_data(), Some(ArgData::Unstable(ArgAssignment { key: opt, .. })) if matches!(opt.as_str(), "unpretty" | "parse-crate-root-only"))
         }).flat_map(Argument::iter_os_strings));
         compiler
-            .source_fact(creator, &query, stdin, root_identity, root_crate_types)
+            .parsed_fact(creator, &query, stdin, root_identity, root_crate_types)
             .await?
     } else {
         EffectiveCrateTypes::new(

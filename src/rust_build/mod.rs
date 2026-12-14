@@ -387,6 +387,7 @@ enum Purpose {
     Execute,
     ExecutePrimary,
     RuntimePackages,
+    ProjectDirectory,
 }
 
 impl Purpose {
@@ -394,7 +395,7 @@ impl Purpose {
         use crate::cargo_launcher::ScratchLayout;
         match self {
             Self::ExecutePrimary => ScratchLayout::RuntimePrimary,
-            Self::Execute | Self::RuntimePackages => ScratchLayout::Unique,
+            Self::Execute | Self::RuntimePackages | Self::ProjectDirectory => ScratchLayout::Unique,
         }
     }
 }
@@ -413,6 +414,18 @@ fn import_root(
                 .map(|p| PathBuf::from(p).join(".cargo"))
         })
         .map(|path| cwd.join(path))
+}
+
+fn project_directory(args: &RustBuildArgs, cwd: &Path) -> Result<PathBuf> {
+    if let Some(manifest) = &args.manifest_path {
+        let path = cwd.join(manifest).canonicalize()?;
+        Ok(path
+            .parent()
+            .context("manifest has no parent directory")?
+            .to_path_buf())
+    } else {
+        Ok(cwd.to_owned())
+    }
 }
 
 fn execute(mut args: RustBuildArgs, purpose: Purpose, handoff: Option<PathBuf>) -> Result<i32> {
@@ -962,6 +975,14 @@ fn parse(mut args: Vec<OsString>, purpose: Purpose, handoff: Option<PathBuf>) ->
     // Cargo accepts options both before and after the command. Clap handles
     // these identically; toolchain insertion must precede application args.
     match RustBuildArgs::try_parse_from(args) {
+        Ok(args) if purpose == Purpose::ProjectDirectory => {
+            use std::os::unix::ffi::OsStrExt as _;
+            let directory = project_directory(&args, &std::env::current_dir()?)?;
+            let mut output = io::stdout().lock();
+            output.write_all(directory.as_os_str().as_bytes())?;
+            output.write_all(b"\n")?;
+            Ok(0)
+        }
         Ok(args) => execute(args, purpose, handoff),
         Err(error)
             if purpose == Purpose::RuntimePackages
@@ -989,6 +1010,7 @@ pub fn run_if_requested() -> Option<Result<i32>> {
     let mut args: Vec<_> = std::env::args_os().collect();
     let first = args.get(1)?.to_str()?;
     let purpose = match first {
+        "--native-project-directory" => Purpose::ProjectDirectory,
         "--native-runtime-packages" => Purpose::RuntimePackages,
         "--native-rust" => Purpose::Execute,
         "--native-rust-primary" => {
@@ -1045,6 +1067,33 @@ pub fn run_if_requested() -> Option<Result<i32>> {
 mod tests {
     use super::*;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    #[test]
+    fn project_directory_uses_only_frontend_manifest_selection() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let cwd = temp.path().canonicalize()?;
+        let project = cwd.join("other project");
+        fs::create_dir(&project)?;
+        fs::write(project.join("Cargo.toml"), "")?;
+        let args = RustBuildArgs::try_parse_from([
+            "sccache",
+            "run",
+            "--manifest-path=other project/Cargo.toml",
+            "--",
+            "--manifest-path",
+            "missing.toml",
+        ])?;
+        assert_eq!(project_directory(&args, &cwd)?, project);
+        let args = RustBuildArgs::try_parse_from([
+            "sccache",
+            "run",
+            "--",
+            "--manifest-path",
+            "missing.toml",
+        ])?;
+        assert_eq!(project_directory(&args, &cwd)?, cwd);
+        Ok(())
+    }
 
     #[test]
     fn profile_selection_agrees_with_build_planning() -> Result<()> {

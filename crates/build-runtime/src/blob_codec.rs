@@ -125,6 +125,8 @@ pub struct BlobReader {
     file: File,
     parts: Vec<Part>,
     pending_layout: Option<(u64, u32)>,
+    #[cfg(unix)]
+    stored_len: u64,
     plain_len: u64,
     encoded: bool,
     position: u64,
@@ -154,6 +156,26 @@ fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<()> {
             }
         },
     )
+}
+
+/// Sequential physical reads without changing the open file description's
+/// offset. A shortened inode is an error, not an apparently valid EOF.
+#[cfg(all(unix, feature = "store"))]
+struct PhysicalStream<'a> {
+    file: &'a File,
+    len: u64,
+    offset: u64,
+}
+
+#[cfg(all(unix, feature = "store"))]
+impl Read for PhysicalStream<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let count = usize::try_from(self.len.saturating_sub(self.offset).min(out.len() as u64))
+            .map_err(io::Error::other)?;
+        read_at(self.file, &mut out[..count], self.offset)?;
+        self.offset += count as u64;
+        Ok(count)
+    }
 }
 
 fn write_at(file: &File, bytes: &[u8], offset: u64) -> io::Result<()> {
@@ -265,6 +287,8 @@ impl BlobReader {
             file,
             parts: Vec::new(),
             pending_layout,
+            #[cfg(unix)]
+            stored_len,
             plain_len,
             encoded: encoding != BlobEncoding::Raw,
             position: 0,
@@ -359,13 +383,36 @@ impl BlobReader {
 
     #[cfg(all(unix, feature = "store"))]
     pub(crate) fn verify_content(&mut self, expected: BlobRef) -> Result<()> {
-        // A zero-length encoded file still has a physical framing contract.
-        self.load_layout()?;
-        crate::copy_verified(&mut *self, expected, io::sink())?;
-        // Do not retain a decompressed frame in every newly verified reader.
+        self.copy_verified_to(expected, io::sink())?;
         self.current = None;
-        self.rewind()?;
+        self.deferred_error = None;
+        self.position = 0;
         Ok(())
+    }
+
+    /// Decode and verify a whole blob without constructing a seek index.
+    /// The caller owns a private destination until this succeeds.
+    #[cfg(all(unix, feature = "store"))]
+    pub(crate) fn copy_verified_to(
+        &self,
+        expected: BlobRef,
+        destination: impl Write,
+    ) -> Result<()> {
+        transfer(
+            PhysicalStream {
+                file: &self.file,
+                len: self.stored_len,
+                offset: 0,
+            },
+            io::sink(),
+            destination,
+            expected,
+            if self.encoded {
+                BlobEncoding::ZstdChunks
+            } else {
+                BlobEncoding::Raw
+            },
+        )
     }
 
     #[cfg(all(unix, feature = "store"))]
@@ -507,20 +554,42 @@ fn write_physical_frame(
         "invalid encoded CAS frame"
     );
     let stored = u32::try_from(physical.len())?;
-    file.write_all(&(stored | if raw { RAW_CHUNK } else { 0 }).to_le_bytes())
-        .context(BlobDestinationError)?;
-    file.write_all(&u32::try_from(plain)?.to_le_bytes())
-        .context(BlobDestinationError)?;
+    let mut widths = [0; 8];
+    widths[..4].copy_from_slice(&(stored | if raw { RAW_CHUNK } else { 0 }).to_le_bytes());
+    widths[4..].copy_from_slice(&u32::try_from(plain)?.to_le_bytes());
+    file.write_all(&widths).context(BlobDestinationError)?;
     file.write_all(physical).context(BlobDestinationError)?;
     Ok(())
 }
 
-fn write_encoded_chunk(file: &mut impl Write, bytes: &[u8]) -> Result<()> {
-    let encoded = zstd::bulk::compress(bytes, 1).context(BlobDestinationError)?;
-    if encoded.len() < bytes.len() {
-        write_physical_frame(file, bytes.len(), &encoded, false)
-    } else {
-        write_physical_frame(file, bytes.len(), bytes, true)
+/// One compression context and output allocation per stream. Each frame
+/// remains an independent standard Zstd frame, with raw bypass if larger.
+#[derive(Default)]
+struct FrameEncoder {
+    context: Option<zstd::bulk::Compressor<'static>>,
+    encoded: Vec<u8>,
+}
+
+impl FrameEncoder {
+    fn write(&mut self, file: &mut impl Write, bytes: &[u8]) -> Result<()> {
+        let context = match &mut self.context {
+            Some(context) => context,
+            slot @ None => {
+                slot.insert(zstd::bulk::Compressor::new(1).context(BlobDestinationError)?)
+            }
+        };
+        self.encoded.clear();
+        self.encoded
+            .try_reserve(zstd::zstd_safe::compress_bound(bytes.len()))
+            .context(BlobDestinationError)?;
+        let count = context
+            .compress_to_buffer(bytes, &mut self.encoded)
+            .context(BlobDestinationError)?;
+        if count < bytes.len() {
+            write_physical_frame(file, bytes.len(), &self.encoded[..count], false)
+        } else {
+            write_physical_frame(file, bytes.len(), bytes, true)
+        }
     }
 }
 
@@ -546,6 +615,7 @@ fn transport_header(size: u64) -> Result<[u8; 32]> {
 /// or seek-back operation is necessary.
 pub struct BlobWireEncoder {
     remaining: u64,
+    encoder: FrameEncoder,
 }
 
 impl BlobWireEncoder {
@@ -554,7 +624,13 @@ impl BlobWireEncoder {
     /// # Errors
     /// Returns an error if the stream exceeds the format's chunk count.
     pub fn new(size: u64) -> Result<(Self, [u8; 32])> {
-        Ok((Self { remaining: size }, transport_header(size)?))
+        Ok((
+            Self {
+                remaining: size,
+                encoder: FrameEncoder::default(),
+            },
+            transport_header(size)?,
+        ))
     }
 
     /// Exact number of input bytes required for the next frame. Zero means EOF.
@@ -575,7 +651,7 @@ impl BlobWireEncoder {
             "noncanonical CAS frame length"
         );
         let mut encoded = Vec::with_capacity(bytes.len().saturating_add(8));
-        write_encoded_chunk(&mut encoded, bytes)?;
+        self.encoder.write(&mut encoded, bytes)?;
         self.remaining -= u64::try_from(bytes.len())?;
         Ok(encoded)
     }
@@ -722,10 +798,11 @@ trait FrameSink {
     }
 }
 
-struct CpuFrames;
+#[derive(Default)]
+struct CpuFrames(FrameEncoder);
 impl FrameSink for CpuFrames {
     fn frame(&mut self, file: &mut File, bytes: Vec<u8>) -> Result<Vec<u8>> {
-        write_encoded_chunk(file, &bytes)?;
+        self.0.write(file, &bytes)?;
         Ok(bytes)
     }
 }
@@ -742,7 +819,7 @@ pub fn encode(reader: impl Read, file: &mut File, bound: Option<u64>) -> Result<
     if let Some(codec) = configured_cas_codec() {
         return codec.encode_reader(reader, file, bound);
     }
-    encode_with(reader, file, bound, &mut CpuFrames)
+    encode_with(reader, file, bound, &mut CpuFrames::default())
 }
 
 fn encode_with(
@@ -1105,6 +1182,64 @@ mod tests {
             reader.read_to_end(&mut content)?;
             assert_eq!(content, bytes);
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn whole_blob_verification_and_copy_preserve_seekable_content() -> Result<()> {
+        let mut mixed = vec![0x42; CHUNK * 2 + 17];
+        blake3::Hasher::new()
+            .finalize_xof()
+            .fill(&mut mixed[CHUNK..CHUNK * 2]);
+        for bytes in [&[][..], b"short".as_slice(), mixed.as_slice()] {
+            for encoding in [BlobEncoding::Raw, BlobEncoding::ZstdChunks] {
+                let mut file = tempfile::tempfile()?;
+                let expected = encode_as(encoding, bytes, &mut file, None)?;
+                let len = file.metadata()?.len();
+                let mut reader = BlobReader::open_indexed(file, encoding, len, expected.size)
+                    .map_err(|(_, error)| error)?;
+                let offset = expected.size / 2;
+                reader.seek(SeekFrom::Start(offset))?;
+                let mut copy = Vec::new();
+                reader.copy_verified_to(expected, &mut copy)?;
+                assert_eq!(copy, bytes);
+                assert_eq!(reader.stream_position()?, offset);
+                reader.verify_content(expected)?;
+                let mut actual = Vec::new();
+                reader.read_to_end(&mut actual)?;
+                assert_eq!(actual, bytes);
+                let mut wrong = expected;
+                wrong.id = ContentId::of(b"unrelated");
+                assert!(reader.copy_verified_to(wrong, io::sink()).is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn streaming_verification_classifies_malformed_resident_frames() -> Result<()> {
+        let input = vec![0x42; CHUNK + 17];
+        let mut file = tempfile::tempfile()?;
+        let expected = encode(input.as_slice(), &mut file, None)?;
+        let len = file.metadata()?.len();
+        let mut reader = BlobReader::open_indexed(
+            file.try_clone()?,
+            BlobEncoding::ZstdChunks,
+            len,
+            expected.size,
+        )
+        .map_err(|(_, error)| error)?;
+        // Change a declared plaintext width without changing the physical size.
+        write_at(&file, &1_u32.to_le_bytes(), HEADER + 4)?;
+        let err = reader
+            .verify_content(expected)
+            .expect_err("invalid frame geometry");
+        assert!(
+            err.downcast_ref::<io::Error>()
+                .is_some_and(is_invalid_blob_payload)
+        );
         Ok(())
     }
 

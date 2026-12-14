@@ -2,8 +2,8 @@
 //! state machine never waits for input and buffers at most one codec frame.
 
 use super::{
-    BlobDestinationError, BlobEncoding, BlobRef, CHUNK, ChunkWidths, FrameDecoder, Result, Write,
-    parse_widths, transport_header, validate_transport_header, write_encoded_chunk,
+    BlobDestinationError, BlobEncoding, BlobRef, CHUNK, ChunkWidths, FrameDecoder, FrameEncoder,
+    Result, Write, invalid_blob_data, parse_widths, transport_header, validate_transport_header,
 };
 use crate::blob_digest::BlobDigest;
 use anyhow::{Context, ensure};
@@ -23,6 +23,7 @@ pub struct BlobIngest {
     state: InputState,
     pending: Vec<u8>,
     decoder: FrameDecoder,
+    encoder: FrameEncoder,
     digest: BlobDigest,
 }
 
@@ -47,6 +48,7 @@ impl BlobIngest {
             },
             pending: Vec::new(),
             decoder: FrameDecoder::default(),
+            encoder: FrameEncoder::default(),
             digest: BlobDigest::new(Some(expected.size)),
         })
     }
@@ -69,7 +71,9 @@ impl BlobIngest {
                 InputState::Header => 32,
                 InputState::Widths => 8,
                 InputState::Frame(widths) => widths.stored,
-                InputState::Complete => anyhow::bail!("trailing native CAS content"),
+                InputState::Complete => {
+                    return Err(invalid_blob_data("trailing native CAS content").into());
+                }
                 InputState::Raw => unreachable!("raw ingestion handled separately"),
             };
             if self.pending.is_empty() && input.len() >= need {
@@ -106,7 +110,7 @@ impl BlobIngest {
         }
         while !bytes.is_empty() {
             if self.pending.is_empty() && bytes.len() >= CHUNK {
-                write_encoded_chunk(file, &bytes[..CHUNK])?;
+                self.encoder.write(file, &bytes[..CHUNK])?;
                 bytes = &bytes[CHUNK..];
             } else {
                 let count = bytes.len().min(CHUNK - self.pending.len());
@@ -122,7 +126,7 @@ impl BlobIngest {
 
     fn flush_raw_chunk(&mut self, file: &mut impl Write) -> Result<()> {
         if !self.pending.is_empty() {
-            write_encoded_chunk(file, &self.pending)?;
+            self.encoder.write(file, &self.pending)?;
             self.pending.clear();
         }
         Ok(())
@@ -136,7 +140,8 @@ impl BlobIngest {
     ) -> Result<()> {
         self.state = match self.state {
             InputState::Header => {
-                let count = validate_transport_header(part.try_into()?, self.expected)?;
+                let count = validate_transport_header(part.try_into()?, self.expected)
+                    .map_err(invalid_blob_data)?;
                 if self.target == BlobEncoding::ZstdChunks {
                     file.write_all(part).context(BlobDestinationError)?;
                 }
@@ -152,7 +157,8 @@ impl BlobIngest {
                     .size
                     .checked_sub(self.digest.size())
                     .context("CAS transfer chunk position overflow")?;
-                let widths = parse_widths(part.try_into()?, remaining)?;
+                let widths =
+                    parse_widths(part.try_into()?, remaining).map_err(invalid_blob_data)?;
                 if self.target == BlobEncoding::ZstdChunks {
                     file.write_all(part).context(BlobDestinationError)?;
                 }
@@ -179,7 +185,7 @@ impl BlobIngest {
         Ok(())
     }
 
-    pub(crate) fn finish(self, file: &mut impl Write) -> Result<()> {
+    pub(crate) fn finish(mut self, file: &mut impl Write) -> Result<()> {
         ensure!(
             matches!(self.state, InputState::Raw | InputState::Complete),
             std::io::Error::new(
@@ -192,7 +198,7 @@ impl BlobIngest {
             && self.target == BlobEncoding::ZstdChunks
             && !self.pending.is_empty()
         {
-            write_encoded_chunk(file, &self.pending)?;
+            self.encoder.write(file, &self.pending)?;
         }
         Ok(())
     }

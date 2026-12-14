@@ -1364,6 +1364,30 @@ fn pressure_reclaims_cold_overlapping_roots_before_hot_exclusive_content() -> Re
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn scratch_reclamation_avoids_unnecessary_durable_eviction_planning() -> Result<()> {
+    let directory = crate::store::immediate_allocation_tempdir()?;
+    let store = NativeStore::open(directory.path())?;
+    let action = publish(&store, "resident content")?;
+    let mut observations = 0;
+    let report = store.reclaim(
+        policy(),
+        || Ok(forecast(0)),
+        incoming_forecast(0),
+        || {
+            observations += 1;
+            Ok(if observations == 1 { 100 } else { 250 })
+        },
+        |_| {},
+    )?;
+    assert!(report.target_satisfied);
+    assert!(report.reclamation.is_none());
+    assert_eq!(report.evicted_roots, 0);
+    assert!(store.lookup(action)?.is_some());
+    Ok(())
+}
+
 #[test]
 fn pressure_report_distinguishes_committed_groups_from_interrupted_plan() -> Result<()> {
     let directory = crate::store::immediate_allocation_tempdir()?;

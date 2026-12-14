@@ -212,29 +212,7 @@ pub struct NativeLinkLayout {
     pub(crate) link_archives: std::collections::BTreeSet<PathBuf>,
     pub(crate) external_linkers: usize,
     pub(crate) split_codegen: bool,
-}
-
-#[cfg(feature = "dist-client")]
-impl NativeLinkLayout {
-    pub(crate) const fn new(
-        dep_info: Option<PathBuf>,
-        environment: Vec<(OsString, OsString)>,
-        codegen_only: std::collections::BTreeSet<PathBuf>,
-        link_metadata: std::collections::BTreeSet<PathBuf>,
-        link_archives: std::collections::BTreeSet<PathBuf>,
-        external_linkers: usize,
-        split_codegen: bool,
-    ) -> Self {
-        Self {
-            dep_info,
-            environment,
-            codegen_only,
-            link_metadata,
-            link_archives,
-            external_linkers,
-            split_codegen,
-        }
-    }
+    pub(super) builtin_target: Option<super::rust_target::LinkTargetSpec>,
 }
 
 /// Logical stage topology and private final-result delivery destinations.

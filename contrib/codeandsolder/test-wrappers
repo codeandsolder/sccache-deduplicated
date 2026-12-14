@@ -21,7 +21,8 @@ printf '\n' >>"$CARGO_LOG"
 SH
 cat >"$root/bin/sccache" <<'SH'
 #!/usr/bin/env bash
-if [[ ${1:-} == --cargo-project-directory ]]; then
+if [[ ${1:-} == --native-project-directory || ${1:-} == --cargo-project-directory ]]; then
+    printf "%s\n" "$1" >>"$DISCOVERY_LOG"
     shift 2
     directory=$(pwd -P)
     while (($#)); do
@@ -35,8 +36,8 @@ if [[ ${1:-} == --cargo-project-directory ]]; then
     exit 0
 fi
 if [[ ${1:-} == --cargo-runtime-packages ]]; then
-    if [[ -n ${TEST_NATIVE_REQUIREMENT:-} ]]; then printf '%s\n' "$TEST_NATIVE_REQUIREMENT"; fi
-    exit 0
+    echo 'Unexpected stock Cargo profile discovery' >&2
+    exit 1
 fi
 printf 'args=' >>"$CARGO_REAL_LOG"
 printf '%q ' "$@" >>"$CARGO_REAL_LOG"
@@ -47,6 +48,7 @@ chmod +x "$root/bin/rustup" "$root/bin/cargo" "$root/bin/sccache"
 export RUSTUP_LOG="$root/rustup.log"
 export CARGO_LOG="$root/cargo.log"
 export CARGO_REAL_LOG="$root/sccache.log"
+export DISCOVERY_LOG="$root/discovery.log"
 export CODEANDSOLDER_REAL_RUSTUP="$root/bin/rustup"
 export CODEANDSOLDER_CARGO_WRAPPER="$root/bin/cargo"
 
@@ -81,10 +83,14 @@ export PATH="$root/bin:$PATH"
 # an assumption about the repository running these wrapper regressions.
 mkdir "$root/empty-project"
 (cd "$root/empty-project"; cargo_wrapper_main "$root/bin/sccache" "$root/bin/sccache-runtime" "$root/absent-marker" +1.99.0 test --locked -- --exact "with spaces")
-rg -Fxq "args=--project-dir $(printf '%q' "$root/empty-project") --host-toolchain --leased-intermediates -- cargo +1.99.0 test --locked -- --exact with\\ spaces " "$RUNTIME_LOG"
+rg -Fxq "args=--project-dir $(printf '%q' "$root/empty-project") --host-toolchain -- native-rust +1.99.0 test --locked -- --exact with\\ spaces " "$RUNTIME_LOG"
+[[ $(cat "$DISCOVERY_LOG") == --native-project-directory ]]
 touch "$root/marker"
 (cd "$root/empty-project"; cargo_wrapper_main "$root/bin/sccache" "$root/bin/sccache-runtime" "$root/marker" +1.99.0 test --locked)
-rg -Fxq 'args=--cargo-final -- +1.99.0 test --locked ' "$CARGO_REAL_LOG"
+rg -Fxq 'args=--native-rust -- +1.99.0 test --locked ' "$CARGO_REAL_LOG"
+# No discovery, rustup lookup or outer runtime for a nested build.
+[[ $(wc -l <"$DISCOVERY_LOG") == 1 ]]
+[[ $(wc -l <"$RUSTUP_LOG") == 4 ]]
 if (cargo_wrapper_main "$root/bin/sccache" "$root/absent-runtime" "$root/absent-marker" +1.99.0 build); then
     echo 'missing runtime unexpectedly succeeded' >&2
     exit 1
@@ -108,23 +114,15 @@ printf 'poppler-utils\n' > "$root/project with spaces/.sccache-runtime-packages"
 git init -q "$root/project with spaces"
 (cargo_wrapper_main "$root/bin/sccache" "$root/bin/sccache-runtime" "$root/absent-marker" +1.99.0 test --manifest-path "$root/project with spaces/rust/Cargo.toml")
 rg -Fq -- "--project-dir $(printf '%q' "$root/project with spaces/rust") --host-toolchain" "$RUNTIME_LOG" || exit 1
-if (cargo_wrapper_main "$root/bin/sccache" "$root/bin/sccache-runtime" "$root/marker" +1.99.0 test --manifest-path "$root/project with spaces/rust/Cargo.toml"); then
-    echo 'nested Cargo unexpectedly accepted a different profile' >&2
-    exit 1
-else
-    [[ $? == 69 ]]
-fi
-printf 'image\n%s\n%s\n' "$("$root/bin/sccache-runtime-profile" key "$root/project with spaces/.sccache-runtime-packages")" 'libfontconfig-dev
-poppler-utils' > "$root/marker"
 (cargo_wrapper_main "$root/bin/sccache" "$root/bin/sccache-runtime" "$root/marker" +1.99.0 test --manifest-path "$root/project with spaces/rust/Cargo.toml")
-export TEST_NATIVE_REQUIREMENT=libfontconfig-dev
-(cargo_wrapper_main "$root/bin/sccache" "$root/bin/sccache-runtime" "$root/marker" +1.99.0 test --manifest-path "$root/project with spaces/rust/Cargo.toml")
-export TEST_NATIVE_REQUIREMENT=libudev-dev
-if (cargo_wrapper_main "$root/bin/sccache" "$root/bin/sccache-runtime" "$root/marker" +1.99.0 test --manifest-path "$root/project with spaces/rust/Cargo.toml"); then
-    echo 'nested Cargo unexpectedly accepted an absent transitive requirement' >&2
-    exit 1
-else
-    [[ $? == 69 ]]
-fi
-unset TEST_NATIVE_REQUIREMENT
-echo 'Managed Cargo defaults to common runtime; nested invocation and missing-runtime refusal verified.'
+rg -Fxq "args=--native-rust -- +1.99.0 test --manifest-path $(printf '%q' "$root/project with spaces/rust/Cargo.toml") " "$CARGO_REAL_LOG"
+[[ $(wc -l <"$DISCOVERY_LOG") == 3 ]]
+[[ $(wc -l <"$RUSTUP_LOG") == 4 ]]
+# With no explicit toolchain the native frontend, not the wrapper, selects it.
+(cd "$root/empty-project"; cargo_wrapper_main "$root/bin/sccache" "$root/bin/sccache-runtime" "$root/absent-marker" build --locked)
+rg -Fxq "args=--project-dir $(printf '%q' "$root/empty-project") --host-toolchain -- native-rust build --locked " "$RUNTIME_LOG"
+(cargo_wrapper_main "$root/bin/sccache" "$root/absent-runtime" "$root/absent-marker" --version)
+rg -Fxq 'args=--version ' "$CARGO_REAL_LOG"
+(cargo_wrapper_main "$root/bin/sccache" "$root/absent-runtime" "$root/absent-marker" build --help)
+rg -Fxq 'args=--native-rust -- build --help ' "$CARGO_REAL_LOG"
+echo 'Managed Rust entrypoint uses native planning and nested execution without Cargo or duplicate discovery.'

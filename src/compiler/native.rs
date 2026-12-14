@@ -3912,7 +3912,12 @@ fn rust_link_inputs(
         .iter()
         .map(std::ffi::OsString::from)
         .collect::<Vec<_>>();
-    inputs.prepare_rust_target(&arguments, layout.external_linkers, aliases)?;
+    inputs.prepare_rust_target(
+        &arguments,
+        layout.external_linkers,
+        aliases,
+        layout.builtin_target.as_ref(),
+    )?;
     Ok(Arc::new(inputs))
 }
 

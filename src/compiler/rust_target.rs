@@ -1,6 +1,6 @@
 //! Resolve the target tuple and selected custom specification, never the
 //! contents of all directories searched by rustc.
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
@@ -10,6 +10,23 @@ use crate::errors::{Context, Result};
 use crate::mock_command::CommandCreatorSync;
 
 const TARGET_PATH: &str = "RUST_TARGET_PATH";
+
+/// The linker-facing fields of rustc's resolved target specification.
+/// Deserialize the compiler's catalog directly into these compact records;
+/// unneeded target options never enter the retained metadata.
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) struct LinkTargetSpec {
+    pub linker: Option<String>,
+    pub linker_flavor: Option<String>,
+    pub os: Option<String>,
+    pub arch: Option<String>,
+}
+
+pub(super) enum ResolvedTarget {
+    Builtin(LinkTargetSpec),
+    Custom(NamedTargetSpec),
+}
 
 pub(super) fn tuple_from_path(path: &Path) -> Result<String> {
     path.file_stem()
@@ -71,35 +88,21 @@ impl<T: CommandCreatorSync> TargetQuery<'_, T> {
         String::from_utf8(output.stdout).context("invalid rustc target discovery output")
     }
 
-    async fn builtin_targets(&self) -> Result<BTreeSet<String>> {
-        // Built-in target membership is a property of the installed
-        // compiler, not the crate, sysroot override or custom target path.
-        let output = self
-            .query
-            .target_fact(
-                self.creator,
-                &["--print".into(), "target-list".into()],
-                None,
-                Some(self.compiler_identity),
-            )
-            .await?;
-        let targets = String::from_utf8(output.stdout)?
-            .lines()
-            .map(str::to_owned)
-            .collect::<BTreeSet<_>>();
-        anyhow::ensure!(!targets.is_empty(), "rustc reported no built-in targets");
-        Ok(targets)
-    }
-
     /// Built-in names take precedence even over an existing same-named JSON
-    /// file. A custom name is then resolved through the actual ordered search
-    /// paths or rustc's own configured target-library location.
-    pub async fn discover(self) -> Result<Option<NamedTargetSpec>> {
-        if self.builtin_targets().await?.contains(self.target) {
-            return Ok(None);
+    /// file. Reuse the same compiler catalog for membership and link metadata.
+    /// A custom name is resolved through the actual ordered search paths
+    /// or rustc's own configured target-library location.
+    pub async fn discover(self) -> Result<ResolvedTarget> {
+        if let Some(spec) = self
+            .query
+            .builtin_target_catalog(self.creator, self.compiler_identity)
+            .await?
+            .remove(self.target)
+        {
+            return Ok(ResolvedTarget::Builtin(spec));
         }
         if let Some(spec) = search_path_spec(self.target, self.query.cwd, self.query.environment) {
-            return Ok(Some(spec));
+            return Ok(ResolvedTarget::Custom(spec));
         }
         let mut arguments = vec!["--print", "target-libdir", "--target", self.target];
         if self.unstable_options {
@@ -116,7 +119,7 @@ impl<T: CommandCreatorSync> TargetQuery<'_, T> {
             "rustc selected custom target specification is unavailable: {}",
             path.display()
         );
-        Ok(Some(NamedTargetSpec {
+        Ok(ResolvedTarget::Custom(NamedTargetSpec {
             path,
             search_dir: None,
         }))
@@ -241,15 +244,25 @@ mod tests {
             }
             .discover()
         };
-        next_command(&creator, Ok(MockChild::new(exit_status(0), "custom\n", "")));
-        assert!(runtime.block_on(discover())?.is_none());
         next_command(
             &creator,
-            Ok(MockChild::new(exit_status(0), "another\n", "")),
+            Ok(MockChild::new(
+                exit_status(0),
+                r#"{"custom":{"linker-flavor":"gnu-cc"}}"#,
+                "",
+            )),
         );
-        let spec = runtime
-            .block_on(discover())?
-            .context("custom target was not discovered")?;
+        let ResolvedTarget::Builtin(spec) = runtime.block_on(discover())? else {
+            anyhow::bail!("built-in target was not discovered");
+        };
+        assert_eq!(spec.linker_flavor.as_deref(), Some("gnu-cc"));
+        next_command(
+            &creator,
+            Ok(MockChild::new(exit_status(0), r#"{"another":{}}"#, "")),
+        );
+        let ResolvedTarget::Custom(spec) = runtime.block_on(discover())? else {
+            anyhow::bail!("custom target was not discovered");
+        };
         assert_eq!(spec.path, temp.path().join("custom.json"));
         Ok(())
     }

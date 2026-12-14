@@ -1,63 +1,55 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# The managed site always builds within a provisioned immutable runtime.
-# Nested Cargo invocations already share that runtime. Cargo's remaining
-# command line is opaque to this launcher.
+# Cargo's command name is an entrypoint to the native Rust frontend. It
+# does not resolve or launch an upstream Cargo for ordinary Rust builds.
 cargo_wrapper_main() {
     local binary="$1" runtime="$2" marker="$3"
     shift 3
-    local project profile requested missing destination=
-    local -a prefix=() runtime_args=()
+    local project destination='' arg
+    local -a prefix=()
     if [[ ${1:-} == +* ]]; then
         prefix=("$1")
         shift
     fi
     if [[ ${1:-} == --destination-artifacts ]]; then
         [[ $# -ge 3 && -n $2 && ! -e $marker ]] || {
-            printf 'Destination artifacts require a new directory and an outer managed Cargo invocation\n' >&2
+            printf 'Destination artifacts require a new directory and an outer managed invocation\n' >&2
             return 64
         }
         destination=$2
         shift 2
     fi
-    set -- "${prefix[@]}" "$@"
-    project=$("$binary" --cargo-project-directory -- "$@") || return
-    profile=$(dirname -- "$runtime")/sccache-runtime-profile
-    if [[ -e $marker ]]; then
-        requested=$("$profile" cargo-request "$binary" "$project" "$@") || return
-        if [[ -n $requested ]]; then
-            # A nested invocation can require any subset of the immutable
-            # outer profile. No package installation or image switch here.
-            missing=$(LC_ALL=C comm -23 <(printf '%s\n' "$requested") <(tail -n +3 "$marker" | LC_ALL=C sort -u))
-            if [[ -n $missing ]]; then
-                printf 'Nested Cargo requires packages outside the runtime profile:\n%s\n' "$missing" >&2
-                return 69
+    if [[ -z "$destination" ]]; then
+        case ${1:-} in
+            -V|--version) exec "$binary" --version ;;
+            -h|--help|'') exec "$binary" --native-rust -- --help ;;
+        esac
+        for arg in "$@"; do
+            [[ $arg != -- ]] || break
+            if [[ $arg == --help || $arg == -h ]]; then
+                exec "$binary" --native-rust -- "${prefix[@]}" "$@"
             fi
-        fi
-        exec "$binary" --cargo-final -- "$@"
+        done
+    fi
+    set -- "${prefix[@]}" "$@"
+    if [[ -e $marker ]]; then
+        # The native plan checks its own active dependency requirements
+        # against the immutable session. No separate graph discovery.
+        exec "$binary" --native-rust -- "$@"
     fi
     if [[ ! -x $runtime ]]; then
         printf 'Managed compiler runtime is unavailable: %s\n' "$runtime" >&2
         return 69
     fi
-    local selection
-    if [[ ${1:-} == +* ]]; then
-        selection="${1:1}"
-        shift
-    else
-        selection=$(rustup show active-toolchain)
-        selection="${selection%% *}"
-    fi
-    # Resolve exactly the toolchain the caller selected, without replacing
-    # it with the image's bundled toolchain.
-    rustup which --toolchain "$selection" rustc >/dev/null
     if [[ -n $destination ]]; then
-        runtime_args=(--destination-artifacts "$destination")
-    else
-        runtime_args=(--leased-intermediates)
+        # Destination export still uses the explicitly selected legacy
+        # publication path until native retained output export is available.
+        project=$("$binary" --cargo-project-directory -- "$@") || return
+        exec "$runtime" --project-dir "$project" --host-toolchain --destination-artifacts "$destination" -- cargo "$@"
     fi
-    exec "$runtime" --project-dir "$project" --host-toolchain "${runtime_args[@]}" -- cargo "+$selection" "$@"
+    project=$("$binary" --native-project-directory -- "$@") || return
+    exec "$runtime" --project-dir "$project" --host-toolchain -- native-rust "$@"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
