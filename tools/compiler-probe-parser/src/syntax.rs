@@ -609,30 +609,39 @@ pub(crate) fn normalize_expression(source: &str, state: &State, pp: bool) -> Str
     if pp {
         return expanded;
     }
-    let tokens = tokens(&expanded);
-    let significant: Vec<_> = tokens.iter().filter(|t| t.kind != Kind::Trivia).collect();
+    rewrite_parenthesized_types(&expanded, |name| {
+        if state.variables.contains_key(name) {
+            return None;
+        }
+        primitive_spelling(*state.types.get(name)?, state).map(str::to_owned)
+    })
+}
+
+/// Disambiguate parenthesized type names using a caller's scoped type
+/// inventory. The replacement is a type spelling, never a guessed value.
+pub(crate) fn rewrite_parenthesized_types(
+    source: &str,
+    mut spelling: impl FnMut(&str) -> Option<String>,
+) -> String {
+    let list = tokens(source);
+    let significant: Vec<_> = list.iter().filter(|t| t.kind != Kind::Trivia).collect();
     let mut replacements = Vec::new();
     for window in significant.windows(3) {
         let [open, name, close] = window else {
             continue;
         };
-        if open.value != "("
-            || close.value != ")"
-            || name.kind != Kind::Identifier
-            || state.variables.contains_key(name.value)
-        {
+        if open.value != "(" || close.value != ")" || name.kind != Kind::Identifier {
             continue;
         }
-        if let Some(layout) = state.types.get(name.value)
-            && let Some(spelling) = primitive_spelling(*layout, state)
-            && spelling != name.value
+        if let Some(replacement) = spelling(name.value)
+            && replacement != name.value
         {
-            replacements.push((name.start, name.value.len(), spelling));
+            replacements.push((name.start, name.value.len(), replacement));
         }
     }
-    let mut normalized = expanded;
+    let mut normalized = source.to_owned();
     for (start, len, spelling) in replacements.into_iter().rev() {
-        normalized.replace_range(start..start + len, spelling);
+        normalized.replace_range(start..start + len, &spelling);
     }
     normalized
 }

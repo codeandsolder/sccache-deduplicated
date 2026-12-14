@@ -96,6 +96,15 @@ fn pointer_convertible(from: &CType, to: &CType) -> bool {
                 || matches!(b,CType::Named(s) if s=="void"))
 }
 
+fn scalar_spelling(ty: &CType) -> Option<String> {
+    match ty {
+        CType::Named(name) => Some(name.clone()),
+        CType::Pointer(inner) => Some(format!("{} *", scalar_spelling(inner)?)),
+        CType::Qualified(inner, q) => Some(format!("{} {}", scalar_spelling(inner)?, q.join(" "))),
+        _ => None,
+    }
+}
+
 fn bits_mask(size: u32) -> u64 {
     u64::MAX >> (64 - size * 8)
 }
@@ -299,6 +308,46 @@ impl Lower<'_> {
     }
 
     fn scalar(
+        &mut self,
+        node: Node<'_>,
+        source: &str,
+        locals: &Locals,
+        depth: usize,
+    ) -> Option<Typed> {
+        if depth >= MAX_DEPTH {
+            return None;
+        }
+        if !self.scan.index.type_aliases.is_empty() {
+            let raw = text(node, source);
+            let normalized = syntax::rewrite_parenthesized_types(raw, |name| {
+                if locals.names.contains_key(name) {
+                    return None;
+                }
+                let ty = self.resolve(self.scan.index.type_aliases.get(name)?.clone())?;
+                if !self.known_type(&ty) {
+                    return None;
+                }
+                scalar_spelling(&ty)
+            });
+            if normalized != raw {
+                let wrapper = format!("int f(void){{return {normalized};}}");
+                let tree = parser(Language::C).parse(&wrapper, None)?;
+                if tree.root_node().has_error() {
+                    return None;
+                }
+                let node = tree
+                    .root_node()
+                    .named_child(0)?
+                    .child_by_field_name("body")?
+                    .named_child(0)?
+                    .named_child(0)?;
+                return self.scalar_inner(node, &wrapper, locals, depth);
+            }
+        }
+        self.scalar_inner(node, source, locals, depth)
+    }
+
+    fn scalar_inner(
         &mut self,
         node: Node<'_>,
         source: &str,
