@@ -533,35 +533,35 @@ where
     let compiler_interval = crate::server::activity::TraceInterval::new(
         crate::server::activity::IntervalKind::RustDiscoveryCompiler,
     );
-    let (discovery, observed_files, observed_dirs, temp_dir) = if trace_reads || normalize_metadata
-    {
-        #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        {
-            let (output, paths, temp_dir) =
-                normalized_dependency_query(&request, prepared, temp_dir).await?;
-            let output = crate::util::successful_output(output)?;
-            if trace_reads {
-                (output, paths.files, paths.directories, temp_dir)
-            } else {
-                (output, BTreeSet::new(), BTreeSet::new(), temp_dir)
+    let (mut discovery, observed_files, observed_dirs, temp_dir) =
+        if trace_reads || normalize_metadata {
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            {
+                let (output, paths, temp_dir) =
+                    normalized_dependency_query(&request, prepared, temp_dir).await?;
+                let output = crate::util::successful_output(output)?;
+                if trace_reads {
+                    (output, paths.files, paths.directories, temp_dir)
+                } else {
+                    (output, BTreeSet::new(), BTreeSet::new(), temp_dir)
+                }
             }
-        }
-        #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
-        bail!("native compiler observation requires Linux distributed support");
-    } else {
-        let mut cmd = creator.clone().new_command_sync(executable);
-        cmd.args(&prepared.args)
-            .env_clear()
-            .envs(env_vars.to_vec())
-            .current_dir(cwd);
-        trace!("[{crate_name}]: get dep-info: {cmd:?}");
-        (
-            run_input_output(cmd, stdin.map(<[u8]>::to_vec)).await?,
-            BTreeSet::new(),
-            BTreeSet::new(),
-            temp_dir,
-        )
-    };
+            #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+            bail!("native compiler observation requires Linux distributed support");
+        } else {
+            let mut cmd = creator.clone().new_command_sync(executable);
+            cmd.args(&prepared.args)
+                .env_clear()
+                .envs(env_vars.to_vec())
+                .current_dir(cwd);
+            trace!("[{crate_name}]: get dep-info: {cmd:?}");
+            (
+                run_input_output(cmd, stdin.map(<[u8]>::to_vec)).await?,
+                BTreeSet::new(),
+                BTreeSet::new(),
+                temp_dir,
+            )
+        };
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     drop(compiler_interval);
@@ -574,6 +574,9 @@ where
     let exact_probe = request.exact_probe;
     let parsed = crate::util::blocking_input_work(pool, move || {
         let parsed = if let Some(exact) = exact_probe {
+            if probe.expands_libraries() {
+                discovery.stdout = exact.take_expanded_source(discovery.stdout)?;
+            }
             let (outputs, text) = exact.read(&discovery.stdout)?;
             let mut parsed = parse_dep_text(text, &dep_file, &cwd, None)?;
             parsed.linked_outputs = Some(outputs);
@@ -3539,6 +3542,7 @@ pub(super) struct NativeLinkDiscovery {
     pub linker: Option<OsString>,
     pub flavor: Option<String>,
     pub lld: Option<bool>,
+    pub native_search: Vec<PathBuf>,
     pub pre_link_args: Vec<OsString>,
     pub link_args: Vec<OsString>,
 }
@@ -3552,6 +3556,11 @@ pub(super) fn native_link_discovery(args: &[OsString]) -> Result<NativeLinkDisco
             Some(Target(target)) => discovery.target = Some(target.clone().into_arg_os_string()),
             Some(Sysroot(path)) => discovery.sysroot = Some(path.clone()),
             Some(CrateName(name)) => discovery.crate_name = Some(name.clone()),
+            Some(LinkPath(ArgLinkPath { kind, path }))
+                if matches!(kind.as_str(), "native" | "all") =>
+            {
+                discovery.native_search.push(path.clone());
+            }
             Some(CodeGen(ArgAssignment {
                 key: opt,
                 value: Some(value),

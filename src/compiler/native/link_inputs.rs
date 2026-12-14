@@ -11,12 +11,14 @@ use anyhow::{Context, Result, ensure};
 pub(super) mod auxiliary;
 mod closure;
 pub(super) mod compile;
+mod declared;
+pub(super) use declared::DeclaredLink;
 mod driver;
 mod elf;
 pub(super) mod relocation;
 
 use crate::{
-    build_runtime::{MappedTree, PreparedTree, SourceDigestCache},
+    build_runtime::MappedTree,
     compiler::rust_target::LinkTargetSpec,
     dist::{PathTransformer, pkg},
 };
@@ -202,181 +204,15 @@ fn rust_linker_selection_respects_cli_flavors_and_target_family() -> Result<()> 
     Ok(())
 }
 
-#[test]
-fn rust_target_and_alias_selection_are_shared_by_relay_and_captured_driver() -> Result<()> {
-    use crate::config::{CompilerAlias, CompilerAliases};
-    use std::{fs, os::unix::fs::PermissionsExt};
-    let temp = tempfile::tempdir()?;
-    let cwd = temp.path().canonicalize()?;
-    let compiler = cwd.join("rustc");
-    fs::write(
-        &compiler,
-        br#"#!/bin/sh
-printf x >> queries
-printf '%s' '{"linker-flavor":"gnu-lld","os":"linux","arch":"x86_64"}'
-"#,
-    )?;
-    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o755))?;
-    let alias = cwd.join("launcher");
-    let linker = cwd.join("ld.lld");
-    let bytes = b"#!/bin/sh\nprintf '%s\\n' 'LLD 23.1.4 (compatible with GNU linkers)'\n";
-    fs::write(&alias, bytes)?;
-    fs::write(&linker, bytes)?;
-    fs::set_permissions(&linker, fs::Permissions::from_mode(0o755))?;
-    let aliases = CompilerAliases(
-        std::iter::once((
-            alias.clone(),
-            CompilerAlias {
-                compiler: linker.clone(),
-                blake3: blake3::hash(bytes).to_hex().to_string(),
-            },
-        ))
-        .collect(),
-    );
-    let transformer = PathTransformer::new();
-    let mut inputs = LinkInputs::new(compiler, cwd.clone(), Vec::new(), &transformer);
-    let mut argument = OsString::from("-Clinker=");
-    argument.push(alias);
-    inputs.prepare_rust_target(
-        &[argument.clone(), "-Clinker-flavor=ld.lld".into()],
-        2,
-        &aliases,
-        None,
-    )?;
-    let capture = super::link_capture::CapturedInvocation {
-        arguments: vec!["-o".into(), "program".into()],
-        cwd: cwd.clone(),
-        environment: BTreeMap::new(),
-        responses: BTreeMap::new(),
-        live: None,
-        existing_paths: BTreeMap::new(),
-    };
-    for _ in 0..2 {
-        assert_eq!(inputs.relay()?, Some(("ld.lld".into(), 2)));
-        let plan = driver::DriverPlan::discover(&inputs, &capture, &BTreeSet::new())?;
-        assert_eq!(plan.executable, linker);
-        assert!(plan.tools.contains(&linker));
-    }
-    assert_eq!(fs::read(cwd.join("queries"))?, b"x");
-    let builtin = LinkTargetSpec {
-        linker: None,
-        linker_flavor: Some("gnu-lld".into()),
-        os: Some("linux".into()),
-        arch: Some("x86_64".into()),
-        ..LinkTargetSpec::default()
-    };
-    inputs.prepare_rust_target(
-        &[argument, "-Clinker-flavor=ld.lld".into()],
-        2,
-        &aliases,
-        Some(&builtin),
-    )?;
-    assert_eq!(inputs.relay()?, Some(("ld.lld".into(), 2)));
-    assert_eq!(fs::read(cwd.join("queries"))?, b"x");
-
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires installed GCC and Linux filesystem tracing"]
-fn gcc_link_plugin_selection_reuses_captured_driver_plan() -> Result<()> {
-    let scratch = tempfile::tempdir()?;
-    let cwd = scratch.path().canonicalize()?;
-    let gcc = which::which("gcc")?;
-    let environment = BTreeMap::from([
-        (
-            "PATH".into(),
-            std::env::var_os("PATH").context("missing PATH")?,
-        ),
-        ("LC_ALL".into(), "C".into()),
-    ]);
-    let transformer = PathTransformer::new();
-    // Rust has already selected GCC as the linker. The original Rust
-    // compiler must never be invoked to determine GCC's installed plugin.
-    let mut input = LinkInputs::new(
-        cwd.join("unavailable-rustc"),
-        cwd.clone(),
-        environment.clone().into_iter().collect(),
-        &transformer,
-    );
-    input.rust_target = Some(RustLinkTarget {
-        name: gcc.into_os_string(),
-        flavor: "gnu-cc".into(),
-        native: true,
-        expected: 1,
-    });
-    let object = cwd.join("worker.o");
-    let generated = BTreeSet::from([object.clone()]);
-    let mut capture = super::link_capture::CapturedInvocation {
-        arguments: vec![
-            "-fuse-ld=bfd".into(),
-            object.into_os_string(),
-            "-o".into(),
-            "program".into(),
-        ],
-        cwd,
-        environment,
-        responses: BTreeMap::new(),
-        live: None,
-        existing_paths: BTreeMap::new(),
-    };
-    let plan = driver::DriverPlan::discover(&input, &capture, &generated)?;
-    let mut closure =
-        input.discover_link_closure(&plan, &capture, plan.search.clone(), &|path| {
-            generated.contains(path)
-        })?;
-    assert_eq!(closure.plugins.len(), 1);
-    let implicit = closure.plugins[0].clone();
-    assert!(LinkInputs::relocatable_plugin_selection(&plan, &closure));
-    // Repeated relocation checks consume the existing plan, even when
-    // the original compiler cannot execute a query.
-    assert!(LinkInputs::relocatable_plugin_selection(&plan, &closure));
-    closure.plugins.push(implicit.clone());
-    assert!(!LinkInputs::relocatable_plugin_selection(&plan, &closure));
-    closure.plugins = vec!["/other/liblto_plugin.so".into()];
-    assert!(!LinkInputs::relocatable_plugin_selection(&plan, &closure));
-
-    // Explicit injection is not an implicit driver role, even for the
-    // same DSO. Disabling GCC's own plugin leaves exactly this request.
-    capture.arguments.extend([
-        "-fno-use-linker-plugin".into(),
-        "-Xlinker".into(),
-        "-plugin".into(),
-        "-Xlinker".into(),
-        implicit.clone(),
-    ]);
-    let explicit = driver::DriverPlan::discover(&input, &capture, &generated)?;
-    let closure =
-        input.discover_link_closure(&explicit, &capture, explicit.search.clone(), &|path| {
-            generated.contains(path)
-        })?;
-    assert_eq!(closure.plugins, [implicit]);
-    assert!(!LinkInputs::relocatable_plugin_selection(
-        &explicit, &closure
-    ));
-    assert!(!capture.cwd.join("program").exists());
-    Ok(())
-}
-
 pub(super) struct DirectDriverPlan {
     pub tools: pkg::NativeToolchain,
     pub inputs: MappedTree,
     pub outputs: auxiliary::AuxiliaryOutputs,
-    pub linker_companions: auxiliary::AuxiliaryOutputs,
     pub links: bool,
     pub relative_root: Option<PathBuf>,
     pub independent_output_arguments: Option<Vec<OsString>>,
     projected_arguments: Option<Vec<OsString>>,
     pub environment: BTreeMap<OsString, OsString>,
-}
-
-pub(super) struct CapturedInputs {
-    executable: crate::build_runtime::BuildPath,
-    pub environment: BTreeMap<OsString, OsString>,
-    pub trees: Vec<PreparedTree>,
-    pub outputs: auxiliary::AuxiliaryOutputs,
-    pub linker_companions: auxiliary::AuxiliaryOutputs,
-    pub coordinates: crate::dist::PathLayout,
 }
 
 // Selected once from the invocation's actual Rust target specification.
@@ -385,40 +221,7 @@ struct RustLinkTarget {
     name: OsString,
     flavor: String,
     native: bool,
-    expected: usize,
-}
-
-impl CapturedInputs {
-    pub(super) fn live_command(
-        &self,
-        capture: &super::link_capture::CapturedInvocation,
-        original: &crate::build_runtime::CommandSpec,
-    ) -> Result<crate::build_runtime::CommandSpec> {
-        use std::os::unix::ffi::OsStrExt;
-        Ok(crate::build_runtime::CommandSpec {
-            address_space: crate::build_runtime::AddressSpaceLayout::Inherited,
-            argv0: None,
-            executable: self.executable.clone(),
-            arguments: capture
-                .arguments
-                .iter()
-                .map(|arg| arg.as_os_str().as_bytes().to_vec())
-                .collect(),
-            cwd: crate::build_runtime::BuildPath::new(capture.cwd.as_os_str().as_bytes().to_vec())?,
-            environment: self
-                .environment
-                .iter()
-                .map(|(key, value)| {
-                    (
-                        key.as_os_str().as_bytes().to_vec(),
-                        value.as_os_str().as_bytes().to_vec(),
-                    )
-                })
-                .collect(),
-            stdin: None,
-            umask: original.umask,
-        })
-    }
+    arch: Option<String>,
 }
 
 pub(super) struct LinkInputs {
@@ -752,8 +555,8 @@ impl LinkInputs {
 
     /// Reconstruct the caller's linker search environment only for link
     /// actions. Codegen intentionally uses the compiler's own tool directory.
-    /// Search directories are not mounted: the capture resolves individual
-    /// tools and libraries and their exact immutable contents.
+    /// Native inputs and the selected SDK are already declared; this only
+    /// lowers the caller's typed linker search settings into their namespace.
     pub(super) fn configure_link_search(
         &self,
         command: &mut crate::build_runtime::CommandSpec,
@@ -764,7 +567,12 @@ impl LinkInputs {
             .environment
             .insert(b"PATH".to_vec(), b"/bin:/usr/bin".to_vec());
         for (name, value) in &self.environment {
-            if !super::super::c_driver_environment::link_caller_variable(name) {
+            if !super::super::c_driver_environment::link_caller_variable(name)
+                || (name == "LD_LIBRARY_PATH"
+                    && command
+                        .environment
+                        .contains_key(b"LD_LIBRARY_PATH".as_slice()))
+            {
                 continue;
             }
             let logical = driver::map_environment_value(name, value, &|path| {
@@ -795,7 +603,7 @@ impl LinkInputs {
         }
     }
 
-    fn physical(&self, logical: &Path) -> Result<PathBuf> {
+    pub(super) fn physical(&self, logical: &Path) -> Result<PathBuf> {
         if logical.is_absolute() {
             Ok(self
                 .transformer
@@ -850,68 +658,6 @@ impl LinkInputs {
         Ok(serde_json::from_slice(&output.stdout)?)
     }
 
-    /// Admit writable parents of explicit linker outputs before dispatch,
-    /// without running the compiler or linker to discover them.
-    pub(super) fn explicit_output_directories(&self, arguments: &[String]) -> Result<Vec<PathBuf>> {
-        use crate::compiler::response_files::ResponseBudget;
-        use std::os::unix::ffi::OsStrExt;
-        let Some(target) = &self.rust_target else {
-            return Ok(Vec::new());
-        };
-        let arguments = arguments.iter().map(OsString::from).collect::<Vec<_>>();
-        let options = super::super::rust::native_link_discovery(&arguments)?;
-        let mut words = options.pre_link_args;
-        words.extend(options.link_args);
-        let coff = matches!(target.flavor.as_str(), "msvc" | "msvc-lld");
-        if target.flavor.ends_with("-cc") {
-            // The driver receives its own options, not raw ld arguments.
-            // Decode only the forwarding operands defined by the driver.
-            let mut forwarded = Vec::new();
-            let mut remaining = words.into_iter();
-            while let Some(word) = remaining.next() {
-                if word == "-Xlinker" {
-                    forwarded.extend(remaining.next());
-                } else if let Some(value) = word.as_bytes().strip_prefix(b"-Wl,") {
-                    forwarded.extend(
-                        value
-                            .split(|byte| *byte == b',')
-                            .map(OsStr::from_bytes)
-                            .map(OsStr::to_owned),
-                    );
-                }
-            }
-            words = forwarded;
-        }
-        let reproduce = self
-            .environment
-            .iter()
-            .rev()
-            .find(|(name, _)| name == "LLD_REPRODUCE")
-            .map(|(_, value)| Path::new(value));
-        let syntax = closure::ResponseSyntax::for_linker(coff, &words)?;
-        let mut budget = ResponseBudget::default();
-        let (words, _) =
-            closure::expand_response(&words, &self.cwd, syntax, &mut budget, |path| {
-                Ok(closure::ResponseSource::File(self.physical(path)?))
-            })?;
-        let mut directories = BTreeSet::new();
-        for path in closure::explicit_output_paths(words, coff, reproduce)? {
-            if path.as_os_str().is_empty() || path == Path::new("-") || path.starts_with("/dev") {
-                continue;
-            }
-            let Some(parent) = path.parent() else {
-                continue;
-            };
-            let physical = self.physical(parent)?;
-            // Optional or inactive outputs must not manufacture directories
-            // that the caller did not create.
-            if physical.is_dir() {
-                directories.insert(physical);
-            }
-        }
-        Ok(directories.into_iter().collect())
-    }
-
     pub(super) fn prepare_rust_target(
         &mut self,
         arguments: &[OsString],
@@ -943,7 +689,7 @@ impl LinkInputs {
             flavor: flavor.to_owned(),
             native: spec.os.as_deref() == Some("linux")
                 && spec.arch.as_deref().is_some_and(driver::native_arch),
-            expected,
+            arch: spec.arch.clone(),
         });
         Ok(())
     }
@@ -983,64 +729,6 @@ impl LinkInputs {
             .as_dist_abs(&resolved)
             .context("resolved linker has no native mapping")?;
         Ok(Some(OsString::from(logical)))
-    }
-
-    pub(super) fn relay(&self) -> Result<Option<(OsString, usize)>> {
-        self.rust_target
-            .as_ref()
-            .map(|target| {
-                Ok((
-                    Path::new(&target.name)
-                        .file_name()
-                        .context("linker has no basename")?
-                        .to_owned(),
-                    target.expected,
-                ))
-            })
-            .transpose()
-    }
-
-    pub(super) fn prepare_captured(
-        &self,
-        capture: &super::link_capture::CapturedInvocation,
-        generated_paths: &BTreeSet<PathBuf>,
-        cache: &SourceDigestCache,
-        native: Option<&super::NativePreparation>,
-    ) -> Result<CapturedInputs> {
-        let driver = driver::DriverPlan::discover(self, capture, generated_paths)?;
-        let executable = crate::build_runtime::BuildPath::new(
-            self.transformer
-                .logical_absolute_path(&driver.executable)
-                .context("resolved linker executable has no logical path")?
-                .into_bytes(),
-        )?;
-        let DirectDriverPlan {
-            tools,
-            inputs,
-            outputs,
-            linker_companions,
-            environment,
-            ..
-        } = self.prepare_mappings(driver, capture, generated_paths, true, (native, false))?;
-        let inputs = if let Some(native) = native {
-            native.prepare_mapping(inputs)?
-        } else {
-            inputs.prepare()?
-        };
-        let coordinates = tools.coordinates;
-        let tools = if let Some(native) = native {
-            native.prepare_toolchain_mapping(tools.mapping)?
-        } else {
-            tools.mapping.prepare_with_cache(cache, None)?
-        };
-        Ok(CapturedInputs {
-            executable,
-            environment,
-            trees: vec![tools, inputs],
-            outputs,
-            linker_companions,
-            coordinates,
-        })
     }
 
     pub(super) fn prepare_direct(
@@ -1870,7 +1558,6 @@ impl LinkInputs {
             normalized,
             (retained_environment.as_deref(), projected_root.as_deref()),
         )?;
-        let linker_companions = linker_companion_outputs(&closure);
         let (inputs, projected_arguments) =
             finish_driver_mapping(inputs, compound, &mut relative_root, &mut environment)?;
         Ok(DirectDriverPlan {
@@ -1882,23 +1569,12 @@ impl LinkInputs {
                 closure.outputs,
                 driver.compilation.outputs,
             ),
-            linker_companions,
             links: driver.links,
             independent_output_arguments: relative_root.as_ref().and(independent_output_arguments),
             relative_root,
             environment,
         })
     }
-}
-
-fn linker_companion_outputs(closure: &closure::LinkClosure) -> auxiliary::AuxiliaryOutputs {
-    let mut linker_companions = auxiliary::AuxiliaryOutputs::default();
-    for (path, presence) in &closure.outputs {
-        if closure.primary_output.as_ref() != Some(path) {
-            linker_companions.file(path.clone(), presence.required());
-        }
-    }
-    linker_companions
 }
 
 fn observe_compound_source(

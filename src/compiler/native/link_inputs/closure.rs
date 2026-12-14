@@ -23,31 +23,58 @@ pub(super) fn coff_ignores_environment(words: &[OsString]) -> Result<bool> {
     coff::ignores_environment(words)
 }
 
-/// Enumerate explicitly selected output paths before a compiler can invoke
-/// the linker. The live linker still decides which files are actually emitted.
-pub(super) fn explicit_output_paths(
+/// Explicit linker file operands and search roots. This is a declaration,
+/// not an attempt to reproduce the eventual linker's resolution algorithm.
+#[derive(Default)]
+pub(super) struct DeclaredPaths {
+    pub files: BTreeSet<PathBuf>,
+    pub search: BTreeSet<PathBuf>,
+    pub outputs: BTreeSet<PathBuf>,
+}
+
+pub(super) fn declared_paths(
     words: Vec<OsString>,
     coff: bool,
     reproduce: Option<&Path>,
-) -> Result<BTreeSet<PathBuf>> {
+) -> Result<DeclaredPaths> {
     if coff {
-        return coff::explicit_output_paths(words, reproduce);
+        return coff::declared_paths(words, reproduce);
     }
-    // This is a fragment of the eventual linker argv. The driver's own
-    // arguments may supply additional state changes and the primary output.
     let (plan, _) = CommandInputs::parse_words(
         words,
         InformationOptions::Unknown,
         None,
         ArgumentPhase::RawResponse,
     )?;
-    Ok(plan
-        .side_outputs
-        .into_iter()
-        .chain(plan.report_outputs)
-        .chain(plan.primary_output)
-        .chain(plan.reproduce.or_else(|| reproduce.map(Path::to_owned)))
-        .collect())
+    let mut result = DeclaredPaths {
+        outputs: plan
+            .side_outputs
+            .into_iter()
+            .chain(plan.report_outputs)
+            .chain(plan.primary_output)
+            .chain(plan.reproduce.or_else(|| reproduce.map(Path::to_owned)))
+            .collect(),
+        ..DeclaredPaths::default()
+    };
+    result.search.extend(plan.rpath_link);
+    for operand in plan.operands {
+        match operand {
+            Operand::File(path, _)
+            | Operand::Script(path, _)
+            | Operand::OpaqueFile(path)
+            | Operand::SymbolsOrDirectory(path, _) => {
+                result.files.insert(path);
+            }
+            Operand::Plugin(path) => {
+                result.files.insert(path.into());
+            }
+            Operand::Search(path) => {
+                result.search.insert(path);
+            }
+            Operand::Library(..) | Operand::NoStandardLibraries => {}
+        }
+    }
+    Ok(result)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]

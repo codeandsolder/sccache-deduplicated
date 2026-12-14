@@ -854,71 +854,6 @@ fn nested_worker_responses_use_actual_parser_and_resumable_snapshots() -> Result
 }
 
 #[test]
-fn driver_preflights_independent_generated_operands_in_one_batch() -> Result<()> {
-    use crate::build_runtime::{
-        runtime_receipt::ObservedPath,
-        wire::{LinkProbe, LinkProbeKind},
-    };
-    use crate::compiler::native::link_capture::NeedLinkProbe;
-    let cwd = PathBuf::from("/captured");
-    let transformer = crate::dist::PathTransformer::new();
-    let input = LinkInputs::new(
-        PathBuf::from("/bin/false"),
-        cwd.clone(),
-        Vec::new(),
-        &transformer,
-    );
-    let args = ["a.o", "b.o", "a.o", "c.o"].map(OsString::from);
-    let generated = BTreeSet::new();
-    let probe = |path: &Path| -> Result<()> {
-        Err(NeedLinkProbe(BTreeSet::from([LinkProbe {
-            path: ObservedPath::new(path.as_os_str().as_bytes().to_vec())?,
-            kind: LinkProbeKind::RegularFile,
-        }]))
-        .into())
-    };
-    let mut operands = DriverProbeOperands::default();
-    let error = operands
-        .prepare(
-            &input,
-            &args,
-            DriverMode::CapturedLink {
-                generated: &generated,
-                logical_cwd: &cwd,
-                probe: &probe,
-            },
-        )
-        .expect_err("missing worker identities");
-    let pending = &error
-        .downcast_ref::<NeedLinkProbe>()
-        .context("wrong preflight error")?
-        .0;
-    assert_eq!(pending.len(), 3);
-    let generated = pending
-        .iter()
-        .map(|probe| PathBuf::from(OsStr::from_bytes(probe.path.as_bytes())))
-        .collect();
-    let result = operands.prepare(
-        &input,
-        &args,
-        DriverMode::CapturedLink {
-            generated: &generated,
-            logical_cwd: &cwd,
-            probe: &probe,
-        },
-    )?;
-    assert_eq!(result.len(), args.len());
-    for (placeholder, original) in result.iter().zip(&args) {
-        assert!(Path::new(placeholder).is_file());
-        assert_eq!(
-            operands.logical(&input, Path::new(placeholder))?,
-            cwd.join(original)
-        );
-    }
-    Ok(())
-}
-
-#[test]
 fn retained_caller_response_is_read_from_current_origin() -> Result<()> {
     use crate::build_runtime::{
         BuildPath,
@@ -1166,123 +1101,6 @@ fn collect2_linker(
     discovery::selected_child_executable(program, &selection, cwd, &query_env, private)
 }
 
-#[derive(Clone, Copy)]
-enum DriverMode<'a> {
-    CapturedLink {
-        generated: &'a BTreeSet<PathBuf>,
-        logical_cwd: &'a Path,
-        probe: &'a dyn Fn(&Path) -> Result<()>,
-    },
-    Direct {
-        stdin: Option<&'a [u8]>,
-    },
-}
-
-/// A print-only driver needs the names and existence of generated operands,
-/// not a copy of the compiler's transient codegen data. Keep scratch out of
-/// both the immutable closure and the final argument namespace.
-#[derive(Default)]
-struct DriverProbeOperands {
-    scratch: Option<tempfile::TempDir>,
-    original: BTreeMap<PathBuf, PathBuf>,
-}
-
-impl DriverProbeOperands {
-    fn prepare(
-        &mut self,
-        input: &LinkInputs,
-        args: &[OsString],
-        mode: DriverMode<'_>,
-    ) -> Result<Vec<OsString>> {
-        // A compiler driver may receive hundreds of generated objects.
-        // Discover all independent operand identities before invoking it;
-        // never launch its print-only query once per individual operand.
-        if let DriverMode::CapturedLink {
-            generated,
-            logical_cwd,
-            probe,
-        } = mode
-        {
-            super::super::link_capture::collect_probes(
-                args.iter()
-                    .filter(|arg| !arg.as_bytes().starts_with(b"-"))
-                    .map(|arg| logical_cwd.join(arg))
-                    .filter(|path| !generated.contains(path)),
-                |path| probe(&path),
-            )?;
-        }
-        args.iter()
-            .map(|arg| {
-                if let DriverMode::CapturedLink {
-                    generated,
-                    logical_cwd,
-                    ..
-                } = mode
-                    && !arg.as_bytes().starts_with(b"-")
-                {
-                    let path = logical_cwd.join(arg);
-                    if generated.contains(&path) {
-                        return self.placeholder(path);
-                    }
-                }
-                translate_argument(arg, &|path| input.physical(path))
-            })
-            .collect()
-    }
-
-    fn placeholder(&mut self, logical: PathBuf) -> Result<OsString> {
-        if self.scratch.is_none() {
-            self.scratch = Some(
-                tempfile::Builder::new()
-                    .prefix("sccache-driver-generated-")
-                    .tempdir()?,
-            );
-        }
-        let root = self
-            .scratch
-            .as_ref()
-            .context("missing driver scratch")?
-            .path()
-            .canonicalize()?;
-        let directory = root.join(self.original.len().to_string());
-        std::fs::create_dir(&directory)?;
-        let placeholder = directory.join(logical.file_name().context("generated input basename")?);
-        std::fs::File::create(&placeholder)?;
-        self.original.insert(placeholder.clone(), logical);
-        Ok(placeholder.into_os_string())
-    }
-
-    fn verify(&self, discovery: &mut DiscoveryPaths) -> Result<()> {
-        if let Some(scratch) = &self.scratch {
-            let root = scratch.path().canonicalize()?;
-            ensure!(
-                !discovery
-                    .opened_files
-                    .iter()
-                    .any(|path| path.starts_with(&root)
-                        || path
-                            .canonicalize()
-                            .is_ok_and(|path| path.starts_with(&root))),
-                "driver planning query reads generated input contents"
-            );
-            discovery.exclude_scratch(scratch.path());
-        }
-        Ok(())
-    }
-
-    fn logical(&self, input: &LinkInputs, path: &Path) -> Result<PathBuf> {
-        if let Some(logical) = self.original.get(path) {
-            return Ok(logical.clone());
-        }
-        Ok(PathBuf::from(
-            input
-                .transformer
-                .logical_absolute_path(path)
-                .context("driver path has no native mapping")?,
-        ))
-    }
-}
-
 fn resolve_driver(
     input: &LinkInputs,
     flavor: &str,
@@ -1290,7 +1108,7 @@ fn resolve_driver(
     cwd: &Path,
     environment: &BTreeMap<OsString, OsString>,
     expanded: Vec<OsString>,
-    mode: DriverMode<'_>,
+    stdin: Option<&[u8]>,
 ) -> Result<ResolvedDriver> {
     let mut tools = BTreeSet::new();
     let mut compilation = CompileGraph::default();
@@ -1299,45 +1117,35 @@ fn resolve_driver(
     let (linker, arguments) = if flavor.ends_with("-cc") {
         let driver = executable;
         tools.insert(driver.to_owned());
-        let mut operands = DriverProbeOperands::default();
-        let arguments = operands.prepare(input, &expanded, mode)?;
+        let arguments = expanded
+            .iter()
+            .map(|arg| translate_argument(arg, &|path| input.physical(path)))
+            .collect::<Result<Vec<_>>>()?;
         let private = tempfile::Builder::new()
             .prefix("sccache-driver-plan-")
             .tempdir()?;
         let output;
         (output, discovery) = query_driver(driver, &arguments, cwd, environment, private.path())?;
-        operands.verify(&mut discovery)?;
         let (link, stages) = dry_commands(&output.stderr)?;
-        if let DriverMode::Direct { stdin } = mode {
-            let stages = stages
-                .into_iter()
-                .map(|(program, arguments)| {
-                    Ok((
-                        locate(program.as_os_str(), cwd, environment, input)?,
-                        arguments,
-                    ))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            compilation = CompileGraph::discover(
-                driver,
-                &stages,
-                &arguments,
-                cwd,
-                environment,
-                private.path(),
-                stdin,
-            )?;
-        } else {
-            ensure!(
-                stages.is_empty(),
-                "captured link driver unexpectedly contains compilation stages"
-            );
-        }
+        let stages = stages
+            .into_iter()
+            .map(|(program, arguments)| {
+                Ok((
+                    locate(program.as_os_str(), cwd, environment, input)?,
+                    arguments,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        compilation = CompileGraph::discover(
+            driver,
+            &stages,
+            &arguments,
+            cwd,
+            environment,
+            private.path(),
+            stdin,
+        )?;
         let Some((program, command)) = link else {
-            ensure!(
-                matches!(mode, DriverMode::Direct { .. }),
-                "captured link driver did not identify a linker"
-            );
             tools.extend(compilation.tools.iter().cloned());
             return Ok(ResolvedDriver {
                 linker: None,
@@ -1350,7 +1158,14 @@ fn resolve_driver(
         };
         let program = locate(program.as_os_str(), cwd, environment, input)?;
         tools.insert(program.clone());
-        let logical = |path: &Path| operands.logical(input, path);
+        let logical = |path: &Path| -> Result<PathBuf> {
+            Ok(PathBuf::from(
+                input
+                    .transformer
+                    .logical_absolute_path(path)
+                    .context("driver path has no native mapping")?,
+            ))
+        };
         let link_arguments = command
             .iter()
             .map(|arg| translate_argument(arg, &logical))
@@ -1435,49 +1250,6 @@ impl DriverPlan {
         self.search.coff && self.plugin_loader == PluginLoader::Ignored
     }
 
-    pub(super) fn discover(
-        input: &LinkInputs,
-        capture: &CapturedInvocation,
-        generated: &BTreeSet<PathBuf>,
-    ) -> Result<Self> {
-        let target = input
-            .rust_target
-            .as_ref()
-            .context("missing prepared Rust linker target")?;
-        let linker_name = target.name.as_os_str();
-        let flavor = target.flavor.as_str();
-        let environment = environment(input, capture)?;
-        let cwd = input.physical(&capture.cwd)?;
-        let executable = locate(linker_name, &cwd, &environment, input)?;
-        let mut response_budget = ResponseBudget::default();
-        // Direct linkers must interpret raw arguments and environment together.
-        // Compiler drivers have a separate response expansion stage.
-        let (expanded, response_files) = if flavor.ends_with("-cc") {
-            let syntax = if has_response_files(&capture.arguments) {
-                let version = query_version(&executable, &cwd, &environment, &capture.arguments)?;
-                compiler_response_syntax(&version, &capture.arguments)
-            } else {
-                closure::ResponseSyntax::Gnu
-            };
-            expand_capture(input, capture, syntax, &mut response_budget)?
-        } else {
-            (capture.arguments.clone(), BTreeMap::new())
-        };
-        Self::from_driver(
-            input,
-            capture,
-            (executable, flavor),
-            (cwd, environment),
-            (expanded, response_files, response_budget),
-            Some(target.native),
-            DriverMode::CapturedLink {
-                generated,
-                logical_cwd: &capture.cwd,
-                probe: &|path| capture.ensure_file_known(path),
-            },
-        )
-    }
-
     pub(super) fn discover_direct(
         input: &LinkInputs,
         capture: &CapturedInvocation,
@@ -1501,8 +1273,7 @@ impl DriverPlan {
             (executable, "gnu-cc"),
             (cwd, environment),
             (expanded, response_files, response_budget),
-            None,
-            DriverMode::Direct { stdin },
+            stdin,
         )
     }
 
@@ -1516,12 +1287,11 @@ impl DriverPlan {
             closure::ResponseFiles,
             ResponseBudget,
         ),
-        native: Option<bool>,
-        mode: DriverMode<'_>,
+        stdin: Option<&[u8]>,
     ) -> Result<Self> {
         let opaque_driver = flavor.ends_with("-cc")
             && super::super::super::c_driver_environment::opaque_driver_extension(&expanded);
-        let target_arguments = native.is_none().then(|| driver_search_arguments(&expanded));
+        let target_arguments = driver_search_arguments(&expanded);
         let ResolvedDriver {
             linker,
             arguments,
@@ -1536,7 +1306,7 @@ impl DriverPlan {
             &cwd,
             &environment,
             expanded,
-            mode,
+            stdin,
         )?;
         let Some(linker) = linker else {
             return Ok(Self {
@@ -1555,12 +1325,7 @@ impl DriverPlan {
                 discovery,
             });
         };
-        let native = match target_arguments {
-            Some(arguments) => {
-                native_driver_target(&input.compiler, &cwd, &environment, arguments)?
-            }
-            None => native.context("missing captured linker target")?,
-        };
+        let native = native_driver_target(&input.compiler, &cwd, &environment, target_arguments)?;
         let version = query_linker_version(&linker, &cwd, &environment, &arguments)?;
         let bfd = version.starts_with(b"GNU ld");
         let plugin_loader = PluginLoader::from_version(&version);
@@ -1586,11 +1351,8 @@ impl DriverPlan {
             (cwd, environment),
             (plugin_loader, coff, native),
         )?;
-        // A direct driver always executes with runtime dependency observation.
-        // Missing libraries are linker diagnostics, not discovery failures.
-        if matches!(mode, DriverMode::Direct { .. }) {
-            search.missing = closure::MissingInputPolicy::Observed;
-        }
+        // Missing libraries are linker diagnostics, not planning failures.
+        search.missing = closure::MissingInputPolicy::Observed;
         Ok(Self {
             executable,
             arguments,
@@ -1664,7 +1426,7 @@ fn linker_search(
 /// LLD COFF prepends both environment strings before expanding any response
 /// files. Only the original argv selects the response dialect or suppresses
 /// this injection. Preserve the multiplexer selector outside that argv.
-fn coff_environment_arguments(
+pub(super) fn coff_environment_arguments(
     mut arguments: Vec<OsString>,
     environment: &BTreeMap<OsString, OsString>,
     budget: &mut ResponseBudget,
@@ -2165,70 +1927,6 @@ mod tests {
             Path::new("rust-lld"),
             &["-flavor", "wasm"].map(OsString::from)
         ));
-    }
-
-    #[test]
-    #[ignore = "requires Clang and Linux filesystem tracing"]
-    fn clang_driver_plans_worker_generated_objects() -> Result<()> {
-        let scratch = tempfile::tempdir()?;
-        let cwd = scratch.path().canonicalize()?;
-        let clang = which::which("clang")?;
-        let environment = std::env::vars_os().collect::<BTreeMap<_, _>>();
-        let transformer = crate::dist::PathTransformer::new();
-        let input = LinkInputs::new(
-            clang.clone(),
-            cwd.clone(),
-            environment.clone().into_iter().collect(),
-            &transformer,
-        );
-        let object = cwd.join("worker-only/symbols.o");
-        let relative = PathBuf::from("worker-only/unit.rcgu.o");
-        let args = vec![
-            "-o".into(),
-            "out".into(),
-            object.clone().into_os_string(),
-            relative.clone().into_os_string(),
-        ];
-        let generated = BTreeSet::from([object.clone(), cwd.join(&relative)]);
-        let plan = resolve_driver(
-            &input,
-            "gnu-cc",
-            &clang,
-            &cwd,
-            &environment,
-            args.clone(),
-            DriverMode::CapturedLink {
-                generated: &generated,
-                logical_cwd: &cwd,
-                probe: &|_| Ok(()),
-            },
-        )?;
-        assert!(plan.linker.is_some());
-        assert!(plan.arguments.contains(&object.clone().into_os_string()));
-        assert!(
-            plan.arguments
-                .contains(&cwd.join(&relative).into_os_string())
-        );
-        assert!(!object.exists());
-        assert!(!cwd.join(relative).exists());
-        assert!(!cwd.join("out").exists());
-        assert!(
-            resolve_driver(
-                &input,
-                "gnu-cc",
-                &clang,
-                &cwd,
-                &environment,
-                args,
-                DriverMode::CapturedLink {
-                    generated: &BTreeSet::new(),
-                    logical_cwd: &cwd,
-                    probe: &|_| Ok(()),
-                },
-            )
-            .is_err()
-        );
-        Ok(())
     }
 
     #[test]

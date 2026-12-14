@@ -2163,8 +2163,6 @@ pub use crate::compiler::CoverageDelivery;
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
 pub use crate::protocol::NativeBuildSource;
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
-pub(crate) use client::OriginDependencyResolver;
-#[cfg(all(target_os = "linux", feature = "dist-client"))]
 pub use client::{NativeBuildPolicy, NativeBuildResult};
 #[cfg(all(target_os = "linux", feature = "dist-client"))]
 mod test_execution;
