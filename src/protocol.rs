@@ -98,7 +98,7 @@ pub enum Response {
 /// Maximum application payload in a transfer frame. The framing envelope
 /// stays well below the default 8 MiB IPC frame limit.
 pub const TRANSFER_CHUNK_BYTES: usize = 1024 * 1024;
-pub const NAMESPACE_PROTOCOL_VERSION: u32 = 47;
+pub const NAMESPACE_PROTOCOL_VERSION: u32 = 48;
 /// Bound authorization work and metadata per local IPC frame.
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 pub const MAX_INTERMEDIATE_AUTHORIZATION_BLOBS: usize = 256;
@@ -149,6 +149,11 @@ pub enum TransferRequest {
         session: crate::build_runtime::wire::Ticket,
         originals: Vec<crate::build_runtime::BlobRef>,
     },
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    RustToolchain {
+        request: crate::rust_toolchain::ReleaseRequest,
+        offline: bool,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -158,10 +163,16 @@ pub enum TransferReply {
     Ack,
     IntermediateOpened(crate::build_runtime::wire::Ticket),
     IntermediateProjected(Vec<crate::build_runtime::OwnerProjection>),
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    RustToolchainRoot(std::path::PathBuf),
 }
 
 impl TransferRequest {
     pub(crate) const fn is_intermediate(&self) -> bool {
+        #[cfg(all(target_os = "linux", feature = "dist-client"))]
+        if matches!(self, Self::RustToolchain { .. }) {
+            return true;
+        }
         matches!(
             self,
             Self::IntermediateOpen
@@ -192,6 +203,8 @@ impl std::fmt::Debug for TransferRequest {
             Self::IntermediatePackageReceipt { .. } => "IntermediatePackageReceipt",
             Self::Abort => "Abort",
             Self::IntermediateProjectArchives { .. } => "IntermediateProjectArchives",
+            #[cfg(all(target_os = "linux", feature = "dist-client"))]
+            Self::RustToolchain { .. } => "RustToolchain",
         };
         f.write_str(name)
     }
@@ -205,6 +218,8 @@ impl std::fmt::Debug for TransferReply {
             Self::Ack => f.write_str("Ack"),
             Self::IntermediateOpened(_) => f.write_str("IntermediateOpened"),
             Self::IntermediateProjected(_) => f.write_str("IntermediateProjected"),
+            #[cfg(all(target_os = "linux", feature = "dist-client"))]
+            Self::RustToolchainRoot(_) => f.write_str("RustToolchainRoot"),
         }
     }
 }

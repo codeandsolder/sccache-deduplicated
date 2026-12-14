@@ -9,17 +9,126 @@ use std::{
     path::Path,
 };
 
-use anyhow::{Context, Result, ensure};
-use sccache::{
+use crate::{
     build_runtime::{
         CompilerDriver, InstallationCatalog, InstallationRecipe, InstalledComponent,
         PackageCompression, PackageIdentity, TreePath,
     },
     dist::native::{NativeCacheClient, PackageLocator, map_bounded},
 };
+use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
 const MAX_METADATA_BYTES: u64 = 64 * 1024 * 1024;
+
+#[cfg(feature = "dist-client")]
+/// Exact requested compiler release and the components needed for a build.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, Deserialize)]
+pub struct ReleaseRequest {
+    pub channel: String,
+    pub host: String,
+    pub targets: BTreeSet<String>,
+    pub components: BTreeSet<String>,
+}
+
+#[cfg(feature = "dist-client")]
+impl ReleaseRequest {
+    /// Resolve the official distribution metadata path, never a caller URL.
+    pub(crate) fn manifest_path(&self) -> Result<String> {
+        validate_name(&self.host)?;
+        for name in self.targets.iter().chain(&self.components) {
+            validate_name(name)?;
+        }
+        let channel = self
+            .channel
+            .strip_suffix(&format!("-{}", self.host))
+            .unwrap_or(&self.channel);
+        validate_name(channel)?;
+        let (kind, date) = channel
+            .split_once('-')
+            .map_or((channel, None), |(kind, date)| (kind, Some(date)));
+        if matches!(kind, "stable" | "beta" | "nightly") {
+            if let Some(date) = date {
+                let bytes = date.as_bytes();
+                ensure!(
+                    bytes.len() == 10
+                        && bytes.iter().enumerate().all(|(i, b)| {
+                            if matches!(i, 4 | 7) {
+                                *b == b'-'
+                            } else {
+                                b.is_ascii_digit()
+                            }
+                        }),
+                    "invalid dated Rust release"
+                );
+                return Ok(format!("dist/{date}/channel-rust-{kind}.toml"));
+            }
+            return Ok(format!("dist/channel-rust-{kind}.toml"));
+        }
+        ensure!(
+            date.is_none()
+                && (2..=3).contains(&kind.split('.').count())
+                && kind
+                    .split('.')
+                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())),
+            "expected a Rust release version or stable/beta/nightly channel"
+        );
+        Ok(format!("dist/channel-rust-{kind}.toml"))
+    }
+
+    #[cfg(feature = "dist-server")]
+    pub(crate) fn is_pinned(&self) -> bool {
+        self.manifest_path().is_ok_and(|path| {
+            path.matches('/').count() == 2
+                || path.rsplit('/').next().is_some_and(|name| {
+                    name.strip_prefix("channel-rust-").is_some_and(|name| {
+                        name.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                            && name.matches('.').count() == 3
+                    })
+                })
+        })
+    }
+
+    #[cfg(feature = "dist-server")]
+    pub(crate) fn resolve(
+        &self,
+        manifest: &[u8],
+        client: &NativeCacheClient,
+        jobs: NonZeroUsize,
+        offline: bool,
+    ) -> Result<ResolvedRelease> {
+        let channel: Channel = toml::from_str(std::str::from_utf8(manifest)?)?;
+        let inventory = Inventory::from_release(
+            &channel,
+            &self.host,
+            &self.targets.iter().cloned().collect::<Vec<_>>(),
+            &self.components.iter().cloned().collect::<Vec<_>>(),
+        )?;
+        let locators = inventory
+            .selected
+            .values()
+            .map(|component| (component.locator.identity, component.locator.clone()))
+            .collect();
+        let (recipe, _) = inventory.resolve_mode(client, jobs, offline)?;
+        Ok(ResolvedRelease { recipe, locators })
+    }
+}
+
+#[cfg(all(feature = "dist-client", feature = "dist-server"))]
+pub(crate) struct ResolvedRelease {
+    pub recipe: InstallationRecipe,
+    pub locators: BTreeMap<PackageIdentity, PackageLocator>,
+}
+
+#[cfg(all(feature = "dist-client", feature = "dist-server"))]
+pub(crate) fn validate_release_manifest(bytes: &[u8]) -> Result<()> {
+    let channel: Channel = toml::from_str(std::str::from_utf8(bytes)?)?;
+    ensure!(
+        channel.version == "2" && !channel.pkg.is_empty(),
+        "invalid Rust release manifest"
+    );
+    Ok(())
+}
 
 #[derive(Debug, Deserialize)]
 struct RustupConfig {
@@ -352,19 +461,40 @@ impl Inventory {
         client: &NativeCacheClient,
         jobs: NonZeroUsize,
     ) -> Result<(InstallationRecipe, ProvisioningReport)> {
+        self.resolve_mode(client, jobs, false)
+    }
+
+    fn resolve_mode(
+        &self,
+        client: &NativeCacheClient,
+        jobs: NonZeroUsize,
+        offline: bool,
+    ) -> Result<(InstallationRecipe, ProvisioningReport)> {
         let unique = self
             .selected
             .values()
             .map(|component| (component.locator.identity, &component.locator))
             .collect::<BTreeMap<_, _>>();
-        let acquired = sccache::http_client::io_runtime()?.block_on(map_bounded(
+        let acquired = crate::http_client::io_runtime()?.block_on(map_bounded(
             unique.into_values(),
             jobs,
             |locator| async move {
-                let package = client
-                    .acquire_rust_package(locator)
-                    .await
-                    .with_context(|| format!("provision Rust archive {}", locator.path))?;
+                let package = if offline {
+                    crate::dist::native::PackageAcquisition {
+                        package: client
+                            .lookup_rust_package(locator.identity)
+                            .await?
+                            .with_context(|| {
+                                format!("offline Rust archive unavailable: {}", locator.path)
+                            })?,
+                        reused: true,
+                    }
+                } else {
+                    client
+                        .acquire_rust_package(locator)
+                        .await
+                        .with_context(|| format!("provision Rust archive {}", locator.path))?
+                };
                 info!(
                     "Resolved Rust archive {}, reused: {}",
                     locator.path, package.reused
@@ -428,19 +558,20 @@ struct ProvisioningReport {
 }
 
 /// Resolve exact release components without an installed Rustup toolchain.
+/// # Errors
+/// Invalid release metadata, unavailable package content or output failure.
 pub fn resolve_release(
     manifest: &Path,
     host: &str,
     targets: &[String],
     components: &[String],
-    config: &Path,
+    client: &NativeCacheClient,
     recipe_path: &Path,
     jobs: NonZeroUsize,
 ) -> Result<()> {
     let channel: Channel = toml::from_str(&read_metadata(manifest)?)?;
     let inventory = Inventory::from_release(&channel, host, targets, components)?;
-    let client = super::package_client(config)?;
-    let (recipe, packages) = inventory.resolve(&client, jobs)?;
+    let (recipe, packages) = inventory.resolve(client, jobs)?;
     let tree = recipe.tree_recipe()?;
     sccache_atomic_file::replace(recipe_path, sccache_atomic_file::Durability::File, |file| {
         recipe.write(file.as_file_mut())
@@ -458,9 +589,12 @@ pub fn resolve_release(
     Ok(())
 }
 
+/// Attest an existing installation against the original package release.
+/// # Errors
+/// Invalid inventory, unavailable packages or attestation/output failure.
 pub fn sync(
     root: &Path,
-    config: &Path,
+    client: &NativeCacheClient,
     catalog_path: &Path,
     recipe_path: &Path,
     full: bool,
@@ -472,8 +606,7 @@ pub fn sync(
     );
     let root = root.canonicalize()?;
     let inventory = Inventory::read(&root, full)?;
-    let client = super::package_client(config)?;
-    let (recipe, packages) = inventory.resolve(&client, jobs)?;
+    let (recipe, packages) = inventory.resolve(client, jobs)?;
     let tree_recipe = recipe.tree_recipe()?;
     let selected = recipe.selected_manifests()?;
     let (catalog, attestation) = InstallationCatalog::attest(&root, &selected, Some(catalog_path))?;

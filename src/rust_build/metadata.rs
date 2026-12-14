@@ -1,6 +1,6 @@
 //! Package-manager-independent workspace inspection and source formatting.
 use super::RustBuildArgs;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use sccache_rust_build::Workspace;
 use sccache_rust_build::WorkspaceMetadata;
 use sccache_rust_build::settings;
@@ -23,11 +23,8 @@ pub(super) fn format_sources(
     args: &RustBuildArgs,
     installation: Option<&Path>,
 ) -> Result<i32> {
-    let executable = if let Some(root) = installation {
-        settings::installation_tool(&root.canonicalize()?, "rustfmt")?
-    } else {
-        settings::tool("rustfmt", None, args.toolchain.as_deref(), &workspace.root)?
-    };
+    let root = installation.context("formatting requires a managed Rust installation")?;
+    let executable = settings::installation_tool(&root.canonicalize()?, "rustfmt")?;
     let mut formatted = BTreeSet::new();
     for root in selected {
         let manifest = workspace.package(root)?;

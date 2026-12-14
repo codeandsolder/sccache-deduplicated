@@ -2,10 +2,20 @@
 # Execute one build session in an already resident, immutable runtime image.
 set -euo pipefail
 script=$(realpath -- "$0")
+profile_tool=${script%/*}/sccache-runtime-profile
 original_args=("$@")
 attempt_root=
 if [[ ${1:-} == --attempt ]]; then
     attempt_root=${2:?}
+    shift 2
+fi
+
+managed_rust_selected=false
+managed_rust_root=
+if [[ ${1:-} == --managed-rust-root ]]; then
+    (($# >= 2)) || exit 64
+    managed_rust_selected=true
+    managed_rust_root=$2
     shift 2
 fi
 
@@ -226,6 +236,11 @@ if [[ -n "$destination" ]]; then
 fi
 attempt_generation=$(<"$update_state")
 [[ $attempt_generation == ready\ * ]] || exit 75
+# Hold one daemon-owned CAS installation lease for the complete attempt.
+# The resumed attempt, rather than the supervisor, owns the generation.
+if [[ $host_toolchain == true && ( $1 == cargo || $1 == native-rust ) && $managed_rust_selected == false ]]; then
+    exec "$profile_tool" run-native /usr/local/bin/sccache "$script" "$attempt_root" -- "${original_args[@]:2}"
+fi
 session=$(mktemp -d -- "$attempt_root/attempt.XXXXXXXX")
 session_label="${attempt_root##*/}-${session##*/}"
 engine_probe_pid=
@@ -265,7 +280,6 @@ engine_probe_pid=$!
 # Worktrees and subdirectories of one repository share the same package
 # declaration. A missing immutable profile is resolved by the fleet broker
 # before execution; the running container never modifies its packages.
-profile_tool=$(dirname -- "$(realpath -- "$0")")/sccache-runtime-profile
 manifest=$("$profile_tool" manifest "$project_dir")
 bind_dir "$(dirname -- "$manifest")"
 managed_rust=false
@@ -274,6 +288,14 @@ if [[ $host_toolchain == true && ( $1 == cargo || $1 == native-rust ) ]]; then
     managed_rust=true
     enable_leased_intermediates
     rust_args=("${@:2}")
+    if [[ -n $managed_rust_root ]]; then
+        if [[ ${rust_args[0]:-} == +* ]]; then
+            rust_args=("${rust_args[0]}" --managed-installation "$managed_rust_root" "${rust_args[@]:1}")
+        else
+            rust_args=(--managed-installation "$managed_rust_root" "${rust_args[@]}")
+        fi
+    fi
+
     if [[ -n "$destination" ]]; then
         # The same retention choice is part of preflight and execution.
         if [[ ${rust_args[0]:-} == +* ]]; then
@@ -339,18 +361,14 @@ environment_root=$("$profile_tool" environment "$image" /etc/sccache/runtime-env
 }
 mounts+=(--mount "type=bind,src=$environment_root,dst=/run/sccache-environment,readonly")
 
-# Managed Cargo retains the exact installed host Rustup selection,
-# but compiler processes see the common immutable system runtime. The host
-# installation is read-only and its actual bytes still enter native identity.
-# The host-toolchain mode inherits ordinary build environment.
+# Native Rust uses the leased CAS generation selected before preflight.
+# Inherit ordinary build environment, not the host Rustup installation.
 build_env=()
 if [[ $host_toolchain == true ]]; then
-    rust_home=$(realpath -e -- "${RUSTUP_HOME:-$home/.rustup}")
-    [[ -d $rust_home/toolchains && $rust_home != *,* ]] || exit 64
-    for protected in /usr /bin /sbin /lib /lib64 /etc /opt/sccache-rustup /run /dev /proc /sys /var/lib /var/cache /tmp; do
-        [[ $rust_home != "$protected" && $rust_home != "$protected/"* && $protected != "$rust_home/"* ]] || exit 64
-    done
-    mounts+=(--mount "type=bind,src=$rust_home,dst=$rust_home,readonly")
+    if [[ $managed_rust == true && -n $managed_rust_root && $managed_rust_root != /run/sccache-shared/toolchains/* ]]; then
+        [[ $managed_rust_root == /* && $managed_rust_root != *,* ]] || exit 64
+        mounts+=(--mount "type=bind,src=$managed_rust_root,dst=$managed_rust_root,readonly")
+    fi
     # Pass names, not values, to avoid exposing the inherited environment in
     # docker's process command line. Transport and namespace settings belong
     # to the managed launcher. All other project inputs remain available.
@@ -360,7 +378,6 @@ if [[ $host_toolchain == true ]]; then
         esac
         build_env+=(--env "$name")
     done < <(compgen -e)
-    build_env+=(--env "RUSTUP_HOME=$rust_home")
     # Keep the image's compiler and site wrappers first. Project and CI
     # helper executables remain accessible without importing host /usr.
     runtime_path=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -392,7 +409,7 @@ for path in /usr/local/libexec/sccache-bin/sccache \
     mounts+=(--mount "type=bind,src=$path,dst=$path,readonly")
 done
 mounts+=(--mount "type=bind,src=$(dirname "$update_state"),dst=/etc/sccache/update-state,readonly"
-         --mount "type=bind,src=/run/sccache-shared,dst=/run/sccache-shared,readonly"
+         --mount "type=bind,src=/run/sccache-shared,dst=/run/sccache-shared,readonly,bind-propagation=rslave"
          --mount "type=bind,src=$profile_tool,dst=/usr/local/bin/sccache-runtime-profile,readonly")
 
 mounts+=(--mount "type=bind,src=$session/tmp,dst=/tmp")

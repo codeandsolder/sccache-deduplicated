@@ -286,7 +286,7 @@ fn link_directives_follow_dependency_domains_and_order() -> Result<()> {
     let root = temp.path().canonicalize()?;
     fixture(&root)?;
     let mut settings = Settings::default();
-    let host = crate::CompilerIdentity::discover(&root, None, None)?
+    let host = crate::CompilerIdentity::test_toolchain(&root)?
         .platforms(None, &settings)?
         .host
         .triple;
@@ -301,7 +301,7 @@ fn link_directives_follow_dependency_domains_and_order() -> Result<()> {
         let config = configuration(&host, if cross { alternate } else { &host })?;
         settings.document = toml::from_str(&config)?;
         let toolchain =
-            crate::CompilerIdentity::discover(&root, None, None)?.platforms(target, &settings)?;
+            crate::CompilerIdentity::test_toolchain(&root)?.platforms(target, &settings)?;
         let graph = fixture_graph(&root, &workspace, &toolchain)?;
         let options = PlanOptions {
             mode: Mode::Check,
@@ -420,7 +420,7 @@ fn scoped_link_arguments_follow_cargo_target_and_dependency_semantics() -> Resul
     let root = temp.path().canonicalize()?;
     scoped_link_fixture(&root)?;
     let mut settings = Settings::default();
-    let host = crate::CompilerIdentity::discover(&root, None, None)?
+    let host = crate::CompilerIdentity::test_toolchain(&root)?
         .platforms(None, &settings)?
         .host
         .triple;
@@ -432,8 +432,7 @@ rustc-link-arg-cdylib = ["--dependency-cdylib"]
 "#
     ))?;
     let workspace = Workspace::discover(&root.join("Cargo.toml"))?;
-    let toolchain =
-        crate::CompilerIdentity::discover(&root, None, None)?.platforms(None, &settings)?;
+    let toolchain = crate::CompilerIdentity::test_toolchain(&root)?.platforms(None, &settings)?;
     let graph = fixture_graph(&root, &workspace, &toolchain)?;
     let options = PlanOptions {
         mode: Mode::Check,
