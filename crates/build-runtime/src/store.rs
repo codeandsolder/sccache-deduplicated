@@ -1596,6 +1596,55 @@ impl Inner {
         Ok(())
     }
 
+    fn recover_blob_files(
+        &self,
+        resident: &mut BTreeMap<ContentId, (BlobEncoding, u64)>,
+        stale_shards: &[bool; 256],
+    ) -> Result<()> {
+        for shard in fs::read_dir(self.root.join("blobs"))? {
+            let shard = shard?;
+            ensure!(shard.file_type()?.is_dir(), "invalid blob shard");
+            let prefix = shard.file_name();
+            let prefix = prefix.to_str().context("invalid blob shard name")?;
+            ensure!(prefix.len() == 2, "invalid blob shard name");
+            let shard_index = usize::from(u8::from_str_radix(prefix, 16)?);
+            let mut removed = false;
+            for entry in fs::read_dir(shard.path())? {
+                let entry = entry?;
+                let suffix = entry.file_name();
+                let suffix = suffix.to_str().context("invalid blob file name")?;
+                let (suffix, encoding) = suffix
+                    .strip_suffix(".raw")
+                    .map_or((suffix, BlobEncoding::ZstdChunks), |suffix| {
+                        (suffix, BlobEncoding::Raw)
+                    });
+                let id =
+                    ContentId(*blake3::Hash::from_hex(format!("{prefix}{suffix}"))?.as_bytes());
+                ensure!(
+                    entry.file_type()?.is_file()
+                        && entry.path() == self.physical_blob_path(id, encoding),
+                    "invalid blob file"
+                );
+                match resident.get_mut(&id) {
+                    Some((selected, allocated)) if *selected == encoding => {
+                        *allocated = allocation::measure(&entry.path())?;
+                    }
+                    _ => {
+                        fs::remove_file(entry.path())?;
+                        removed = true;
+                    }
+                }
+            }
+            // A previous process may have unlinked a pending blob without
+            // successfully syncing its shard. Recovery must make those
+            // deletions durable too, even if the scan finds no orphan files.
+            if removed || stale_shards[shard_index] {
+                File::open(shard.path())?.sync_all()?;
+            }
+        }
+        Ok(())
+    }
+
     fn recover_orphans(&self) -> Result<()> {
         // Only run at open, while the exclusive database lock prevents a
         // second live store from staging or publishing files.
@@ -1642,47 +1691,7 @@ impl Inner {
             "missing indexed physical encoding for {current:?}"
         );
         drop(live);
-        for shard in fs::read_dir(self.root.join("blobs"))? {
-            let shard = shard?;
-            ensure!(shard.file_type()?.is_dir(), "invalid blob shard");
-            let prefix = shard.file_name();
-            let prefix = prefix.to_str().context("invalid blob shard name")?;
-            ensure!(prefix.len() == 2, "invalid blob shard name");
-            let shard_index = usize::from(u8::from_str_radix(prefix, 16)?);
-            let mut removed = false;
-            for entry in fs::read_dir(shard.path())? {
-                let entry = entry?;
-                let suffix = entry.file_name();
-                let suffix = suffix.to_str().context("invalid blob file name")?;
-                let (suffix, encoding) = suffix
-                    .strip_suffix(".raw")
-                    .map_or((suffix, BlobEncoding::ZstdChunks), |suffix| {
-                        (suffix, BlobEncoding::Raw)
-                    });
-                let id =
-                    ContentId(*blake3::Hash::from_hex(format!("{prefix}{suffix}"))?.as_bytes());
-                ensure!(
-                    entry.file_type()?.is_file()
-                        && entry.path() == self.physical_blob_path(id, encoding),
-                    "invalid blob file"
-                );
-                match resident.get_mut(&id) {
-                    Some((selected, allocated)) if *selected == encoding => {
-                        *allocated = allocation::measure(&entry.path())?;
-                    }
-                    _ => {
-                        fs::remove_file(entry.path())?;
-                        removed = true;
-                    }
-                }
-            }
-            // A previous process may have unlinked a pending blob without
-            // successfully syncing its shard. Recovery must make those
-            // deletions durable too, even if the scan finds no orphan files.
-            if removed || stale_shards[shard_index] {
-                File::open(shard.path())?.sync_all()?;
-            }
-        }
+        self.recover_blob_files(&mut resident, &stale_shards)?;
         // A stale layout can refer to an entirely absent shard. Persist
         // that namespace observation before retiring its pending deletion.
         if !stale_layouts.is_empty() {
