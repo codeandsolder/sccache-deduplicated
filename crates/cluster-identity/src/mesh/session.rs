@@ -54,6 +54,7 @@ impl Mesh {
             path,
             peer_path: hello.path,
             nonce: hello.nonce,
+            incarnation: self.incarnation,
         };
         tokio::time::timeout(self.policy.handshake, wire::write(&mut socket, &local)).await??;
         let remote = RemotePeer {
@@ -62,7 +63,8 @@ impl Mesh {
             local_path: path,
             remote_path: hello.path,
         };
-        let (candidate, queues) = Link::new(self.local, remote, peer, hello.nonce);
+        let (candidate, queues) =
+            Link::new(self.local, remote, peer, hello.nonce, hello.incarnation);
         let active = self.install(Arc::clone(&candidate), epoch)?;
         if Arc::ptr_eq(&active, &candidate) {
             run(
@@ -106,6 +108,7 @@ impl Mesh {
             path: remote.local_path,
             peer_path: remote.remote_path,
             nonce,
+            incarnation: self.incarnation,
         };
         let answer = tokio::time::timeout(self.policy.handshake, async {
             wire::write(&mut socket, &hello).await?;
@@ -128,7 +131,8 @@ impl Mesh {
             ),
             "mesh hello response does not match TLS path"
         );
-        let (candidate, queues) = Link::new(self.local, remote, self.local, nonce);
+        let (candidate, queues) =
+            Link::new(self.local, remote, self.local, nonce, answer.incarnation);
         let active = self.install(Arc::clone(&candidate), epoch)?;
         if Arc::ptr_eq(&active, &candidate) {
             let mesh = Arc::downgrade(self);

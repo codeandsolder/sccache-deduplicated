@@ -5,7 +5,7 @@ use bytes::Bytes;
 use futures::{Sink, SinkExt as _, Stream, StreamExt as _};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-pub const PROTOCOL: &str = "sccache-mesh-postcard-v1";
+pub const PROTOCOL: &str = "sccache-mesh-postcard-v2";
 pub const PATH: &str = "/api/v1/cluster/mesh";
 pub const MAX_FRAME: usize = 256 * 1024;
 pub(super) const MAX_BODY: usize = MAX_FRAME - 4096;
@@ -19,6 +19,7 @@ pub(super) struct Hello {
     pub path: NetworkPath,
     pub peer_path: NetworkPath,
     pub nonce: [u8; 16],
+    pub incarnation: [u8; 16],
 }
 
 #[derive(Debug, Serialize, Deserialize)]
