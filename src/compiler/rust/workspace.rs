@@ -130,6 +130,90 @@ impl Inputs {
         Ok(())
     }
 
+    /// Reuse a realized graph from the actual workspace inputs already
+    /// hashed for the action. The graph is independent of the current
+    /// crate's source/extern closure and the physical checkout coordinates.
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(super) fn memoized_projection(
+        &self,
+        cargo: &Path,
+        cwd: &Path,
+        environment: &[(OsString, OsString)],
+        observed: &HashSet<OsString>,
+        paths: &CanonicalRustPaths,
+        identities: &[(PathBuf, crate::build_runtime::ContentId)],
+    ) -> Result<Vec<u8>> {
+        let project = || self.verify_projection(cargo, cwd, environment, observed, paths);
+        let Some(memo) = super::super::preparation::probe_memo() else {
+            return project();
+        };
+        let key = self.projection_key(cargo, cwd, environment, observed, paths, identities)?;
+        memo.memo_value(key, project)
+    }
+
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn projection_key(
+        &self,
+        cargo: &Path,
+        cwd: &Path,
+        environment: &[(OsString, OsString)],
+        observed: &HashSet<OsString>,
+        paths: &CanonicalRustPaths,
+        identities: &[(PathBuf, crate::build_runtime::ContentId)],
+    ) -> Result<[u8; 32]> {
+        // Use the actual placement, including the resolved coordinates of
+        // aliases. Presence-only files deliberately exclude their contents.
+        let coordinate = |path: &Path| -> Result<_> {
+            ensure!(
+                paths.native_input_is_visible(path),
+                "Cargo metadata path cannot be projected: {}",
+                path.display()
+            );
+            Ok((
+                paths.to_canonical(path),
+                paths.to_canonical(&path.canonicalize()?),
+            ))
+        };
+        let files = identities
+            .iter()
+            .map(|(path, digest)| Ok((coordinate(path)?, *digest)))
+            .collect::<Result<BTreeSet<_>>>()?;
+        let presence = self
+            .presence_paths
+            .iter()
+            .map(|path| coordinate(path))
+            .collect::<Result<BTreeSet<_>>>()?;
+        let directories = self
+            .projected_directories(paths)
+            .map(|path| coordinate(path))
+            .collect::<Result<BTreeSet<_>>>()?;
+        let graph = serde_json::to_vec(&relocate_metadata(
+            self.metadata
+                .clone()
+                .context("missing observed Cargo metadata")?,
+            Some(paths),
+        )?)?;
+        Ok(sccache_binary_codec::encoding().digest(
+            b"sccache-cargo-workspace-projection-v1",
+            &(
+                paths.to_canonical(cargo),
+                paths.canonical_cwd(cwd),
+                coordinate(&self.root)?,
+                paths.env_to_canonical_preserving(environment, observed),
+                files,
+                presence,
+                directories,
+                graph,
+            ),
+        )?)
+    }
+
     /// Check Cargo against the same sparse input placement as the worker.
     /// No compatibility aliases or whole-workspace mounts are exposed.
     /// A failed proof retains the physical graph, not a local compilation.
@@ -141,6 +225,9 @@ impl Inputs {
         observed: &HashSet<OsString>,
         paths: &CanonicalRustPaths,
     ) -> Result<Vec<u8>> {
+        let _interval = crate::server::activity::TraceInterval::new(
+            crate::server::activity::IntervalKind::CargoMetadataProjection,
+        );
         use crate::build_runtime::sandbox::SandboxInvocation;
         use crate::dist::{
             PathTransformer,
@@ -475,7 +562,20 @@ fn collect_inputs(cargo: &Path, metadata: Metadata, observed: DiscoveryPaths) ->
         .filter_map(|path| path.canonicalize().ok())
         .collect::<BTreeSet<_>>();
     let mut toolchain_files = BTreeSet::from([cargo.to_owned()]);
-    for path in observed.files {
+    // Kernel-opened executable images and ELF interpreters do not necessarily
+    // have an ordinary open observation. They are graph execution inputs.
+    let images = observed
+        .executed_files
+        .iter()
+        .chain(&observed.interpreter_files)
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    for path in observed
+        .files
+        .into_iter()
+        .chain(observed.executed_files)
+        .chain(observed.interpreter_files)
+    {
         let resolved = path.canonicalize()?;
         let runtime = resolved.starts_with(&toolchain)
             && !matches!(
@@ -485,7 +585,7 @@ fn collect_inputs(cargo: &Path, metadata: Metadata, observed: DiscoveryPaths) ->
         if runtime {
             toolchain_files.insert(path.clone());
         }
-        if runtime || opened.contains(&resolved) {
+        if runtime || images.contains(&path) || opened.contains(&resolved) {
             files.insert(path);
         } else {
             // Preserve a real file for the metadata query without making
@@ -553,111 +653,176 @@ mod tests {
         Ok(())
     }
 
-    #[test]
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    const PACKAGE: &str = "[package]\nname = \"workspace\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\n";
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    const DEPENDENCY: &str =
+        "[package]\nname = \"dependency\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn workspace_fixture(workspace: &Path) -> Result<Vec<(OsString, OsString)>> {
+        for directory in ["src", "dependency/src", "target"] {
+            fs::create_dir_all(workspace.join(directory))?;
+        }
+        fs::write(
+            workspace.join("Cargo.toml"),
+            format!("{PACKAGE}dependency = {{ path = \"dependency\" }}\n"),
+        )?;
+        fs::write(workspace.join("dependency/Cargo.toml"), DEPENDENCY)?;
+        fs::write(workspace.join("src/lib.rs"), "pub fn example() {}")?;
+        fs::write(
+            workspace.join("dependency/src/lib.rs"),
+            "pub fn dependency() {}",
+        )?;
+        fs::write(workspace.join("target/CACHEDIR.TAG"), "")?;
+        Ok(vec![
+            ("SCCACHE_EXPERIMENTAL_CANONICAL_RUST".into(), "1".into()),
+            (
+                "SCCACHE_CANONICAL_BUILD_ROOT".into(),
+                workspace.as_os_str().to_owned(),
+            ),
+            (
+                "CARGO_TARGET_DIR".into(),
+                workspace.join("target").into_os_string(),
+            ),
+            ("HOME".into(), "/tmp".into()),
+            ("PATH".into(), "/usr/bin:/bin".into()),
+        ])
+    }
+
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn realize_fixture(
+        cargo: &Path,
+        workspace: &Path,
+        environment: &[(OsString, OsString)],
+        paths: &CanonicalRustPaths,
+    ) -> Result<Vec<u8>> {
+        let environment = super::super::compiler_execution_environment(
+            environment,
+            &HashSet::new(),
+            "workspace",
+            true,
+        );
+        let graph = discover(cargo, workspace, environment.clone())?;
+        let identities = graph
+            .files
+            .iter()
+            .map(|path| Ok((path.clone(), CompilerKeyHasher::path_sync(path)?)))
+            .collect::<Result<Vec<_>>>()?;
+        graph.memoized_projection(
+            cargo,
+            workspace,
+            &environment,
+            &HashSet::new(),
+            paths,
+            &identities,
+        )
+    }
+
+    #[tokio::test]
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     #[ignore = "requires Linux Bubblewrap and managed Cargo toolchain"]
-    fn verifies_metadata_projection_and_rejects_missing_absolute_input() -> Result<()> {
+    async fn verifies_metadata_projection_and_rejects_missing_absolute_input() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
         let workspace = root.join("workspace");
         let dependency = workspace.join("dependency");
-        let target = workspace.join("target");
-        for directory in [
-            workspace.join("src"),
-            dependency.join("src"),
-            target.clone(),
-        ] {
-            fs::create_dir_all(directory)?;
-        }
-        let manifest = workspace.join("Cargo.toml");
-        let dependency_manifest =
-            "[package]\nname = \"dependency\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
-        fs::write(dependency.join("Cargo.toml"), dependency_manifest)?;
-        fs::write(workspace.join("src/lib.rs"), "pub fn example() {}")?;
-        fs::write(dependency.join("src/lib.rs"), "pub fn dependency() {}")?;
-        fs::write(target.join("CACHEDIR.TAG"), "")?;
-        let package = "[package]\nname = \"workspace\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\n";
-        let rustc = std::process::Command::new("rustc")
-            .args(["--print", "sysroot"])
+        let env = workspace_fixture(&workspace)?;
+        let rustc = std::process::Command::new("rustup")
+            .args(["which", "rustc"])
             .output()?;
         ensure!(rustc.status.success(), "locate rust sysroot");
-        let sysroot = PathBuf::from(std::str::from_utf8(&rustc.stdout)?.trim());
+        let rustc = PathBuf::from(std::str::from_utf8(&rustc.stdout)?.trim());
+        let sysroot = rustc
+            .parent()
+            .and_then(Path::parent)
+            .context("rust sysroot")?;
         let cargo = sysroot.join("bin/cargo");
-        let env = vec![
-            ("SCCACHE_EXPERIMENTAL_CANONICAL_RUST".into(), "1".into()),
-            (
-                "SCCACHE_CANONICAL_BUILD_ROOT".into(),
-                workspace.clone().into_os_string(),
-            ),
-            ("CARGO_TARGET_DIR".into(), target.into_os_string()),
-            ("HOME".into(), "/tmp".into()),
-            ("PATH".into(), "/usr/bin:/bin".into()),
-        ];
         let mut paths =
-            CanonicalRustPaths::from_env(&env, &workspace, &sysroot).context("canonical roots")?;
+            CanonicalRustPaths::from_env(&env, &workspace, sysroot).context("canonical roots")?;
         paths.allow_literal_inputs();
-        let execution_environment =
-            super::super::compiler_execution_environment(&env, &HashSet::new(), "workspace", true);
-        fs::write(
-            &manifest,
-            format!("{package}dependency = {{ path = \"dependency\" }}\n"),
-        )?;
-        let inputs = discover(&cargo, &workspace, execution_environment.clone())?;
-        inputs
-            .verify_projection(
-                &cargo,
-                &workspace,
-                &execution_environment,
-                &HashSet::new(),
-                &paths,
-            )
-            .context("relative dependency must project")?;
-        let lease = root.join("lease");
-        let output = lease.join("debug/deps");
-        fs::create_dir_all(&output)?;
-        fs::write(lease.join("CACHEDIR.TAG"), "")?;
-        let mut lease_paths = CanonicalRustPaths::from_env_with_output_dir(
-            &env,
-            &workspace,
-            &sysroot,
-            Some(&output),
-            None,
-        )
-        .context("canonical intermediate roots")?;
-        lease_paths.allow_literal_inputs();
-        let realized = inputs
-            .verify_projection(
-                &cargo,
-                &workspace,
-                &execution_environment,
-                &HashSet::new(),
-                &lease_paths,
-            )
-            .context("independent intermediate lease must project")?;
-        let realized: Value = serde_json::from_slice(&realized)?;
-        assert_eq!(realized["build_directory"], "/intermediate");
 
-        // The same dependency expressed as an absolute checkout path must
-        // not be silently rewritten when Cargo will actually read that path.
-        fs::write(
-            &manifest,
-            format!(
-                "{package}dependency = {{ path = {:?} }}\n",
-                dependency.to_str().context("dependency path")?
-            ),
-        )?;
-        let inputs = discover(&cargo, &workspace, execution_environment.clone())?;
-        assert!(
-            inputs
-                .verify_projection(
-                    &cargo,
+        let memo = std::sync::Arc::new(super::super::super::probe_memo::ProbeMemo::default());
+        let admission = super::super::super::preparation::Admission::default()
+            .with_probes(std::sync::Arc::clone(&memo));
+        admission
+            .scope(async {
+                let expected = realize_fixture(&cargo, &workspace, &env, &paths)
+                    .context("relative dependency must project")?;
+                let first = memo.hits();
+                assert_eq!(realize_fixture(&cargo, &workspace, &env, &paths)?, expected);
+                assert_eq!(memo.hits(), first + 1);
+
+                let second = root.join("independent");
+                let second_env = workspace_fixture(&second)?;
+                let mut second_paths = CanonicalRustPaths::from_env(&second_env, &second, sysroot)
+                    .context("independent canonical roots")?;
+                second_paths.allow_literal_inputs();
+                let project_second =
+                    || realize_fixture(&cargo, &second, &second_env, &second_paths);
+                assert_eq!(project_second()?, expected);
+                assert_eq!(memo.hits(), first + 2);
+
+                // Cargo observes the target's presence, not the contents of its
+                // source body. A manifest edit, in contrast, changes the graph.
+                fs::write(second.join("src/lib.rs"), "pub fn changed() {}")?;
+                assert_eq!(project_second()?, expected);
+                assert_eq!(memo.hits(), first + 3);
+                fs::write(
+                    second.join("dependency/Cargo.toml"),
+                    DEPENDENCY.replace("0.1.0", "0.2.0"),
+                )?;
+                // The dependency manifest is observed even if --no-deps reports
+                // only the workspace package. Assert a new projection, not a
+                // particular JSON difference.
+                project_second()?;
+                assert_eq!(memo.hits(), first + 3);
+
+                let lease = root.join("lease");
+                let output = lease.join("debug/deps");
+                fs::create_dir_all(&output)?;
+                fs::write(lease.join("CACHEDIR.TAG"), "")?;
+                let mut lease_paths = CanonicalRustPaths::from_env_with_output_dir(
+                    &env,
                     &workspace,
-                    &execution_environment,
-                    &HashSet::new(),
-                    &paths
+                    sysroot,
+                    Some(&output),
+                    None,
                 )
-                .is_err()
-        );
-        Ok(())
+                .context("canonical intermediate roots")?;
+                lease_paths.allow_literal_inputs();
+                let realized = realize_fixture(&cargo, &workspace, &env, &lease_paths)
+                    .context("independent intermediate lease must project")?;
+                let realized: Value = serde_json::from_slice(&realized)?;
+                assert_eq!(realized["build_directory"], "/intermediate");
+
+                // An absolute path in the manifest is not a relocatable edge.
+                fs::write(
+                    workspace.join("Cargo.toml"),
+                    format!(
+                        "{PACKAGE}dependency = {{ path = {:?} }}\n",
+                        dependency.to_str().context("dependency path")?,
+                    ),
+                )?;
+                assert!(realize_fixture(&cargo, &workspace, &env, &paths).is_err());
+                Ok(())
+            })
+            .await
     }
 
     #[test]
