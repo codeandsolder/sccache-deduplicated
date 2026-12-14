@@ -1,0 +1,5 @@
+# Compiler-owned incremental work products
+
+The worker restores and retains ordinary rustc incremental directories from the CAS under the compiler compatibility identity. The runtime proof file, retained receipt replay, seed authorization and cold-retry protocol are removed. Rustc owns its incremental dependency invalidation. Incremental executions use declared inputs, not runtime discovery. The v6 incremental disambiguator intentionally excludes old proof-bearing snapshots without a compatibility shim.
+
+Drain and update scheduler, workers and clients together to distributed wire 53 and namespace protocol 49. Rollback requires a coordinated deployment. No global CAS or result epoch change is required by removal of advisory incremental proof metadata.

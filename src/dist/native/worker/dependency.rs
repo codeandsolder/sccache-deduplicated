@@ -61,7 +61,7 @@ impl<'a> DependencyExecution<'a> {
             request,
         };
         log::debug!(target: "native_runtime_observation", "dependency request {}: {}", demand.sequence, match &demand.request {
-            DependencyRequest::Preflight(_) => "preflight",
+            DependencyRequest::Preflight => "preflight",
             DependencyRequest::Link(_) => "link",
             DependencyRequest::LinkResponse(_) => "link_response",
             DependencyRequest::Runtime(_) => "runtime",

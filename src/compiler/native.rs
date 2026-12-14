@@ -1246,7 +1246,7 @@ impl NativeCompilerClient {
                     let replay_seed = if demand.sequence == 0 {
                         let seed = match &demand.request {
                             DependencyRequest::Replay(_) | DependencyRequest::ReplayWorking(_) => None,
-                            DependencyRequest::Preflight(_) => verified_replay.take(),
+                            DependencyRequest::Preflight => verified_replay.take(),
                             _ => {
                                 verified_replay = None;
                                 None
@@ -1266,7 +1266,7 @@ impl NativeCompilerClient {
                     };
                     let count = current.inputs.len();
                     let decision = match &demand.request {
-                        DependencyRequest::Preflight(proof) => {
+                        DependencyRequest::Preflight => {
                             let (receipt, snapshot) = match replay_seed.as_ref() {
                                 Some(VerifiedReplay::Runtime { receipt, snapshot }) => (Some(receipt.as_ref()), snapshot.as_deref()),
                                 Some(VerifiedReplay::Working(snapshot)) => {
@@ -1275,7 +1275,7 @@ impl NativeCompilerClient {
                                 }
                                 None => (None, None),
                             };
-                            let decision = current.preflight_runtime(Some(&native), proof.as_deref(), receipt, snapshot)?;
+                            let decision = current.preflight_runtime(Some(&native), receipt, snapshot)?;
                             attempt_root = current.spec.root.id;
                             attempt_outputs.clone_from(&current.live_companions);
                             current.seen_live_companions.clear();
@@ -2189,7 +2189,6 @@ struct CompilerPlan {
     runtime_closure_audit: runtime_dependencies::ClosureAudit,
     live_companions: crate::build_runtime::wire::LinkOutputs,
     seen_live_companions: crate::build_runtime::wire::LinkOutputs,
-    retained_runtime: Option<Box<runtime_dependencies::RetainedRuntimeProof>>,
     runtime_bootstrap: BTreeSet<PathBuf>,
     #[cfg(all(
         target_env = "gnu",
@@ -2252,13 +2251,6 @@ enum VerifiedReplay {
         snapshot: Option<Box<RuntimeReplaySnapshot>>,
     },
     Working(Box<WorkingReplaySnapshot>),
-}
-
-/// A historical observation revalidated against current caller inputs.
-struct RevalidatedRuntime {
-    plan: CompilerPlan,
-    evidence: ContentId,
-    incremental_guard: ContentId,
 }
 
 type SourcePrefixMaps = [(Vec<u8>, Vec<u8>)];
@@ -3089,7 +3081,7 @@ impl CompilerPlan {
             self.bind_runtime_hardlinks()?;
             return Ok(DependencyDecision::Retry);
         }
-        if receipt.incremental_guard.is_none() && self.finish_live_companions()? {
+        if self.finish_live_companions()? {
             return Ok(DependencyDecision::Retry);
         }
         runtime_dependencies::resolve(self, Some(native), receipt)
@@ -3101,52 +3093,13 @@ impl CompilerPlan {
     fn preflight_runtime(
         &mut self,
         native: Option<&NativePreparation>,
-        proof: Option<&crate::build_runtime::wire::IncrementalProof>,
         replay: Option<&crate::build_runtime::wire::RuntimeReplay>,
         snapshot: Option<&RuntimeReplaySnapshot>,
     ) -> Result<crate::build_runtime::wire::DependencyDecision> {
         use crate::build_runtime::wire::DependencyDecision;
-        let retained = proof.and_then(|proof| {
-            self.revalidate_runtime_seed(
-                native,
-                &proof.replay,
-                snapshot.filter(|_| replay == Some(&proof.replay)),
-            )
-            .map(|verified| (proof, verified))
-        });
-        let retained_cold = if let Some((proof, mut verified)) = retained {
-            let reuse = verified.incremental_guard == proof.guard;
-            debug!(
-                "incremental preflight: prior guard {:?}, replay guard {:?}, reuse {reuse}",
-                proof.guard, verified.incremental_guard
-            );
-            if reuse {
-                let link_contexts = std::mem::take(&mut verified.plan.runtime_link_contexts);
-                let link_required = std::mem::take(&mut verified.plan.runtime_link_required);
-                verified.plan.retained_runtime =
-                    Some(Box::new(runtime_dependencies::RetainedRuntimeProof {
-                        proof: proof.clone(),
-                        evidence: verified.evidence,
-                        link_contexts,
-                        link_required,
-                    }));
-                *self = verified.plan;
-                return Ok(DependencyDecision::Preflight { reuse: true });
-            }
-            Some(verified.plan)
-        } else {
-            None
-        };
-        // A distinct result-discovery receipt is scoped to this provisional
-        // action, rather than the broader incremental family. Prefer its
-        // revalidated closure if available, but never replay the same proof
-        // twice or discard a valid retained closure on a failed alternative.
-        let discovery = replay
-            .filter(|replay| proof.is_none_or(|proof| &proof.replay != *replay))
-            .and_then(|replay| self.revalidate_runtime_seed(native, replay, snapshot));
-        if !discovery.is_some_and(|verified| self.seed_cold_runtime(verified.plan))
-            && !retained_cold.is_some_and(|candidate| self.seed_cold_runtime(candidate))
-        {
+        let discovery =
+            replay.and_then(|replay| self.revalidate_runtime_seed(native, replay, snapshot));
+        if !discovery.is_some_and(|verified| self.seed_cold_runtime(verified)) {
             #[cfg(all(
                 target_env = "gnu",
                 any(target_arch = "x86_64", target_arch = "aarch64")
@@ -3163,33 +3116,20 @@ impl CompilerPlan {
             }
             runtime_dependencies::seed_bootstrap(self, native)?;
         }
-        Ok(DependencyDecision::Preflight { reuse: false })
+        Ok(DependencyDecision::Preflight)
     }
 
-    /// Revalidate both kinds of historical observations in isolation before
-    /// admitting the next attempt. Closure verification and work-product
-    /// authorization are separate decisions.
+    /// Revalidate a historical result observation before admitting a cold attempt.
     fn revalidate_runtime_seed(
         &self,
         native: Option<&NativePreparation>,
         replay: &crate::build_runtime::wire::RuntimeReplay,
         snapshot: Option<&RuntimeReplaySnapshot>,
-    ) -> Option<RevalidatedRuntime> {
+    ) -> Option<Self> {
         use crate::build_runtime::wire::DependencyDecision;
         let mut candidate = self.clone();
         match candidate.replay_runtime_captured(native, replay, snapshot, false) {
-            Ok((
-                DependencyDecision::Verified {
-                    evidence,
-                    incremental_guard,
-                    ..
-                },
-                _,
-            )) => Some(RevalidatedRuntime {
-                plan: candidate,
-                evidence,
-                incremental_guard,
-            }),
+            Ok((DependencyDecision::Verified { .. }, _)) => Some(candidate),
             Ok((decision, _)) => {
                 debug!("runtime replay seed no longer verifies: {decision:?}");
                 None
@@ -3202,7 +3142,7 @@ impl CompilerPlan {
     }
 
     /// A historical linker invocation may seed bytes, but not output roles,
-    /// link evidence, or incremental work-product authority.
+    /// or link evidence.
     fn seed_cold_runtime(&mut self, candidate: Self) -> bool {
         let mut spec = self.spec.clone();
         spec.root = candidate.spec.root;
@@ -3344,13 +3284,10 @@ impl CompilerPlan {
                 runtime_dependencies::restore_seed_captured(self, native, &replay.seed, retain)?
             }
         };
-        let mut receipt = replay.receipt.clone();
-        // Replaying an approved result does not restore an incremental
-        // seed. Its original work-product proof was checked at publication.
-        receipt.incremental_guard = None;
+        let receipt = &replay.receipt;
         // Reconcile current negative lookups and directory observations even
         // when all previously captured file bytes are still current.
-        let decision = runtime_dependencies::resolve(self, native, &receipt)?;
+        let decision = runtime_dependencies::resolve(self, native, receipt)?;
         let snapshot = seed
             .filter(|_| {
                 matches!(
@@ -3598,7 +3535,6 @@ impl CompilerPlan {
             runtime_closure_audit: runtime_dependencies::ClosureAudit::default(),
             live_companions: BTreeMap::new(),
             seen_live_companions: BTreeMap::new(),
-            retained_runtime: None,
             runtime_bootstrap: toolchain.runtime_bootstrap,
             #[cfg(all(
                 target_env = "gnu",
@@ -4924,7 +4860,7 @@ mod tests {
         let verified = seeded
             .revalidate_runtime_seed(Some(native), replay, None)
             .context("live link receipt did not qualify cold execution")?;
-        assert!(seeded.seed_cold_runtime(verified.plan));
+        assert!(seeded.seed_cold_runtime(verified));
         let DependencyDecision::Verified { evidence, .. } =
             seeded.replay_runtime(Some(native), replay)?
         else {
@@ -4964,8 +4900,7 @@ mod tests {
         crate::build_runtime::wire::DependencyDiscovery,
     )> {
         use crate::build_runtime::{
-            Checkpoint, LinkExecution, LiveLinker, ObservationAttempt, ObservedIncrementalSeed,
-            execute_observed,
+            Checkpoint, LinkExecution, LiveLinker, ObservationAttempt, execute_observed,
             wire::{
                 DependencyDecision, DependencyDiscovery, DependencyRequest, LinkRequest,
                 RuntimeDependencies,
@@ -4982,19 +4917,8 @@ mod tests {
             .transpose()?;
         let mut current = plan.clone();
         let mut receipts = Vec::new();
-        let seed = ObservedIncrementalSeed::select(&current.spec, store, 64 << 20)?;
-        let mut reuse_incremental = matches!(
-            current.preflight_runtime(
-                native.as_ref(),
-                seed.as_ref().map(ObservedIncrementalSeed::proof),
-                None,
-                None,
-            )?,
-            DependencyDecision::Preflight { reuse: true }
-        );
-        let mut requests = vec![DependencyRequest::Preflight(
-            seed.as_ref().map(|seed| Box::new(seed.proof().clone())),
-        )];
+        current.preflight_runtime(native.as_ref(), None, None)?;
+        let mut requests = vec![DependencyRequest::Preflight];
         for _ in 0..max_attempts {
             let active = current.spec.input_trees();
             let leases = current
@@ -5029,7 +4953,6 @@ mod tests {
                     })
                 })
                 .transpose()?;
-            let mut retry = false;
             let mut approved_seed = None;
             let result = execute_observed(
                 &current.spec,
@@ -5041,7 +4964,6 @@ mod tests {
                 ObservationAttempt {
                     early: None,
                     approve_early: None,
-                    incremental_seed: seed.as_ref().filter(|_| reuse_incremental),
                     metadata_limit: 64 * 1024 * 1024,
                     linker: linker.as_mut(),
                     approve: &mut |_, receipt, _| {
@@ -5065,26 +4987,19 @@ mod tests {
                         requests.push(DependencyRequest::Runtime(Box::new(receipt.clone())));
                         receipts.push(receipt);
                         match decision {
-                            DependencyDecision::Verified {
-                                evidence,
-                                incremental_guard,
-                                seed,
-                            } => {
+                            DependencyDecision::Verified { evidence, seed } => {
                                 approved_seed = Some(*seed);
                                 next.spec.resolve_dependencies(Some(evidence))?;
-                                Ok(Some(incremental_guard))
+                                Ok(true)
                             }
-                            DependencyDecision::Retry | DependencyDecision::RetryCold => {
-                                retry = true;
-                                Ok(None)
-                            }
+                            DependencyDecision::Retry => Ok(false),
                             _ => anyhow::bail!("unexpected fixture runtime decision"),
                         }
                     },
                 },
             )?;
             let (next, _) = state.into_inner();
-            if let Some(mut result) = result {
+            if let Some(result) = result {
                 let discovery = DependencyDiscovery::from_execution(
                     requests,
                     &next.spec.root,
@@ -5103,11 +5018,7 @@ mod tests {
                 {
                     verify_fixture_link_replay(plan, &next, native, replay)?;
                 }
-                result.qualify_incremental(&discovery)?;
                 return Ok((result, next, receipts, discovery));
-            }
-            if retry {
-                reuse_incremental = false;
             }
             current = next;
         }
@@ -6584,8 +6495,7 @@ mod tests {
         let _ = env_logger::builder().is_test(true).try_init();
         runtime_dependencies::restore_seed(&mut plan, None, &replay.seed)?;
         let root = plan.spec.root.clone();
-        let mut receipt = replay.receipt.clone();
-        receipt.incremental_guard = None;
+        let receipt = replay.receipt.clone();
         let len = receipt.observations.len();
         for end in [len / 3, 2 * len / 3, len] {
             let mut prefix = receipt.clone();
@@ -6754,12 +6664,9 @@ void payload(void) {
         ));
         let (unchanged, prepared, _) = resolve(&DependencyDemand {
             sequence: 0,
-            request: DependencyRequest::Preflight(None),
+            request: DependencyRequest::Preflight,
         })?;
-        assert_eq!(
-            unchanged.decision,
-            DependencyDecision::Preflight { reuse: false }
-        );
+        assert_eq!(unchanged.decision, DependencyDecision::Preflight);
         assert_eq!(unchanged.root, lookup.root);
         // A real captured assembler payload must be reused, not prepared
         // a second time. Check the shared immutable manifest actually
@@ -6786,17 +6693,14 @@ void payload(void) {
         std::fs::write(cwd.join("blob7.bin"), b"replaced-asm-payload")?;
         let (preflight, trees, outputs) = resolve(&DependencyDemand {
             sequence: 0,
-            request: DependencyRequest::Preflight(None),
+            request: DependencyRequest::Preflight,
         })?;
-        assert!(matches!(
-            preflight.decision,
-            DependencyDecision::Preflight { reuse: false }
-        ));
+        assert!(matches!(preflight.decision, DependencyDecision::Preflight));
         assert!(outputs.is_empty());
         preflight.validate(
             &DependencyDemand {
                 sequence: 0,
-                request: DependencyRequest::Preflight(None),
+                request: DependencyRequest::Preflight,
             },
             &initial.spec.root,
             initial.spec.root.id,
@@ -7028,673 +6932,6 @@ pub fn value() -> u32 { 42 }
             old_plan.spec.action_request()?.action_fingerprint()?,
             new_plan.spec.action_request()?.action_fingerprint()?,
         );
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "requires nightly Rust and Linux Bubblewrap"]
-    fn native_runtime_incremental_external_input_mutation() -> Result<()> {
-        verify_runtime_incremental_input_mutation(false)
-    }
-
-    #[test]
-    #[ignore = "requires nightly Rust and Linux Bubblewrap"]
-    fn native_runtime_incremental_dual_role_input_mutation() -> Result<()> {
-        verify_runtime_incremental_input_mutation(true)
-    }
-
-    #[test]
-    #[ignore = "requires nightly Rust and Linux Bubblewrap"]
-    fn native_observed_rust_cross_edit_reuses_verified_work_products() -> Result<()> {
-        let rustc = fixture_rustc()?;
-        let fixture = CompilerPlanFixture::new()?;
-        let cwd = tempfile::tempdir_in(fixture.root.path())?;
-        let cwd = cwd.path().canonicalize()?;
-        std::fs::create_dir(cwd.join("build"))?;
-        std::fs::write(cwd.join("payload.bin"), b"initial-incremental-assembly")?;
-        std::fs::write(
-            cwd.join("stable.rs"),
-            b"#[inline(never)] pub fn stable() -> u32 { 17 }\n",
-        )?;
-        let source = r#"
-core::arch::global_asm!(concat!(".pushsection .sccache_payload,\"a\"\n", ".incbin \"payload.bin\"\n", ".popsection"));
-pub mod changed;
-pub mod stable;
-"#;
-        let mut args = incremental_fixture_arguments(false).to_vec();
-        args.extend(["-Zquery-dep-graph", "-Zprint-mono-items", "-Clto=off"].map(OsString::from));
-        let environment = vec![("PATH".into(), "/usr/bin:/bin".into())];
-        let plan = |value: u32| -> Result<CompilerPlan> {
-            std::fs::write(
-                cwd.join("changed.rs"),
-                format!("#[inline(never)] pub fn changed() -> u32 {{ {value} }}\n"),
-            )?;
-            let (plan, _) = incremental_fixture_plan(
-                &fixture,
-                &cwd,
-                &rustc,
-                &args,
-                &environment,
-                source,
-                false,
-            )?;
-            Ok(plan)
-        };
-        let first = plan(42)?;
-        let policy = ExecutionPolicy {
-            platform: first.spec.platform,
-            bubblewrap: "/usr/bin/bwrap".into(),
-            scratch: cwd.clone(),
-            timeout: Duration::from_secs(120),
-            max_result_bytes: 64 << 20,
-            compiler_cgroup: None,
-        };
-        let (mut original, original_plan, _) =
-            execute_observed_fixture(&first, &fixture.store, &policy)?;
-        let original_key = original_plan.spec.action_request()?.action_fingerprint()?;
-        fixture
-            .rt
-            .block_on(original.retain_incremental(
-                &fixture.store,
-                Duration::from_secs(60),
-                Vec::new(),
-            ))?
-            .context("missing original retained work products")?;
-        let cold_dir = tempfile::tempdir_in(fixture.root.path())?;
-        let cold_store = NativeStore::open(&cold_dir.path().join("store"))?;
-        for value in [43, 456, 42] {
-            let next = plan(value)?;
-            let (cold, cold_plan, _) = execute_observed_fixture(&next, &cold_store, &policy)?;
-            let (mut warm, warm_plan, receipts) =
-                execute_observed_fixture(&next, &fixture.store, &policy)?;
-            assert_observed_warm_reuse(value, &cold, &warm, &receipts)?;
-            let warm_key = warm_plan.spec.action_request()?.action_fingerprint()?;
-            assert_eq!(
-                warm_key,
-                cold_plan.spec.action_request()?.action_fingerprint()?
-            );
-            assert_eq!(warm_key == original_key, value == 42);
-            assert_eq!(
-                warm.successful_result()
-                    .context("missing warm result")?
-                    .outputs,
-                cold.successful_result()
-                    .context("missing cold result")?
-                    .outputs
-            );
-            check_incremental_assembly_payload(&warm, b"initial-incremental-assembly")?;
-            fixture
-                .rt
-                .block_on(warm.retain_incremental(
-                    &fixture.store,
-                    Duration::from_secs(60),
-                    Vec::new(),
-                ))?
-                .context("missing retained warm successor")?;
-            assert_observed_replay_key(next, &fixture.store, &warm_plan)?;
-        }
-        Ok(())
-    }
-
-    fn assert_observed_warm_reuse(
-        value: u32,
-        cold: &crate::build_runtime::CapturedExecution,
-        warm: &crate::build_runtime::CapturedExecution,
-        receipts: &[crate::build_runtime::runtime_receipt::RuntimeReceipt],
-    ) -> Result<()> {
-        ensure!(
-            warm.incremental_seed_used(),
-            "source-only edit did not restore retained work products: {value}"
-        );
-        ensure!(
-            receipts
-                .last()
-                .is_some_and(|receipt| receipt.incremental_guard.is_some()),
-            "warm attempt not approved"
-        );
-        check_observed_codegen_reuse(warm)?;
-        assert!(!cold.incremental_seed_used());
-        eprintln!(
-            "edit {value}: cold {:?}; warm {:?}",
-            cold.timings(),
-            warm.timings()
-        );
-        Ok(())
-    }
-
-    fn assert_observed_replay_key(
-        mut replayed: CompilerPlan,
-        store: &NativeStore,
-        warm_plan: &CompilerPlan,
-    ) -> Result<()> {
-        let seed =
-            crate::build_runtime::ObservedIncrementalSeed::select(&replayed.spec, store, 64 << 20)?
-                .context("missing warm replay")?;
-        let crate::build_runtime::wire::DependencyDecision::Verified { evidence, .. } =
-            replayed.replay_runtime(None, &seed.proof().replay)?
-        else {
-            anyhow::bail!("retained replay does not verify current source");
-        };
-        replayed.spec.resolve_dependencies(Some(evidence))?;
-        assert_eq!(
-            warm_plan.spec.action_request()?.action_fingerprint()?,
-            replayed.spec.action_request()?.action_fingerprint()?
-        );
-        Ok(())
-    }
-
-    fn check_observed_codegen_reuse(warm: &crate::build_runtime::CapturedExecution) -> Result<()> {
-        let mut decisions = String::new();
-        warm.open_blob(
-            warm.diagnostics()
-                .0
-                .context("missing codegen decisions")?
-                .id,
-        )?
-        .read_to_string(&mut decisions)?;
-        ensure!(
-            decisions
-                .lines()
-                .any(|line| line.starts_with("CGU_REUSE ") && line.ends_with(" PostLto")),
-            "no rustc work product reuse: {decisions}"
-        );
-        ensure!(
-            decisions
-                .lines()
-                .any(|line| line.starts_with("CGU_REUSE ") && line.ends_with(" No")),
-            "no rustc recompilation: {decisions}"
-        );
-        Ok(())
-    }
-
-    fn check_incremental_assembly_payload(
-        result: &crate::build_runtime::CapturedExecution,
-        expected: &[u8],
-    ) -> Result<()> {
-        use object::{Object, ObjectSection};
-        let manifest = result
-            .successful_result()
-            .context("missing incremental archive")?;
-        for output in manifest.outputs.values() {
-            if let Artifact::File { blob, .. } = output {
-                let mut bytes = Vec::new();
-                result.open_blob(blob.id)?.read_to_end(&mut bytes)?;
-                // Inspect the assembler-produced section, not the Rust
-                // include_bytes! copy of the same payload.
-                let Ok(archive) = object::read::archive::ArchiveFile::parse(bytes.as_slice())
-                else {
-                    continue;
-                };
-                for member in archive.members() {
-                    let member = member?;
-                    let Ok(object) = object::File::parse(member.data(bytes.as_slice())?) else {
-                        continue;
-                    };
-                    if let Some(section) = object.section_by_name(".sccache_payload") {
-                        assert_eq!(section.data()?, expected, "stale assembler work product");
-                        return Ok(());
-                    }
-                }
-            }
-        }
-        anyhow::bail!("incremental output omitted the actual assembly payload")
-    }
-
-    fn verify_warm_incremental_successors(
-        fixture: &CompilerPlanFixture,
-        first: &CompilerPlan,
-        policy: &ExecutionPolicy,
-        baseline: &crate::build_runtime::CapturedExecution,
-        cold_plan: &CompilerPlan,
-    ) -> Result<()> {
-        let select = || {
-            crate::build_runtime::ObservedIncrementalSeed::select(
-                &first.spec,
-                &fixture.store,
-                64 << 20,
-            )?
-            .context("missing retained session proof")
-        };
-        let cold_proof = select()?.proof().clone();
-        let fingerprint = |plan: &CompilerPlan| plan.spec.action_request()?.action_fingerprint();
-        let cold_key = fingerprint(cold_plan)?;
-        // Execute and retain two successive warm sessions. Neither may lose
-        // the actual external assembly dependency or change result identity.
-        for _ in 0..2 {
-            let (mut unchanged, warm_plan, receipts) =
-                execute_observed_fixture(first, &fixture.store, policy)?;
-            assert!(
-                unchanged.incremental_seed_used(),
-                "unchanged external inputs must permit seed reuse"
-            );
-            assert!(
-                receipts
-                    .last()
-                    .is_some_and(|receipt| receipt.incremental_guard.is_some())
-            );
-            check_incremental_assembly_payload(&unchanged, b"initial-incremental-assembly")?;
-            assert_eq!(cold_key, fingerprint(&warm_plan)?);
-            assert_eq!(
-                baseline.successful_result(),
-                unchanged.successful_result(),
-                "warm result differs from the cold reference"
-            );
-            fixture
-                .rt
-                .block_on(unchanged.retain_incremental(
-                    &fixture.store,
-                    Duration::from_secs(60),
-                    Vec::new(),
-                ))?
-                .context("missing retained warm successor")?;
-            assert_eq!(
-                select()?.proof(),
-                &cold_proof,
-                "warm session must retain the complete cold proof"
-            );
-        }
-        Ok(())
-    }
-
-    fn assert_unverified_preflight_isolation(
-        plan: &CompilerPlan,
-        proof: &crate::build_runtime::wire::IncrementalProof,
-    ) -> Result<()> {
-        use crate::build_runtime::wire::DependencyDecision;
-        let mut expected = plan.clone();
-        expected.preflight_runtime(None, None, None, None)?;
-        let mut candidate = plan.clone();
-        assert_eq!(
-            candidate.preflight_runtime(None, Some(proof), Some(&proof.replay), None)?,
-            DependencyDecision::Preflight { reuse: false }
-        );
-        assert_eq!(candidate.spec, expected.spec);
-        assert!(
-            candidate
-                .inputs
-                .iter()
-                .map(PreparedTree::id)
-                .eq(expected.inputs.iter().map(PreparedTree::id))
-        );
-        assert_eq!(
-            candidate.runtime_link_contexts,
-            expected.runtime_link_contexts
-        );
-        assert_eq!(
-            candidate.runtime_link_required,
-            expected.runtime_link_required
-        );
-        assert_eq!(candidate.live_companions, expected.live_companions);
-        assert_eq!(candidate.destinations, expected.destinations);
-        assert!(candidate.retained_runtime.is_none());
-        Ok(())
-    }
-
-    fn assert_cold_replay_preference(
-        plan: &CompilerPlan,
-        proof: &crate::build_runtime::wire::IncrementalProof,
-        replay: Option<&crate::build_runtime::wire::RuntimeReplay>,
-        expected: &crate::build_runtime::ExecutionRoot,
-    ) -> Result<()> {
-        use crate::build_runtime::wire::DependencyDecision;
-        let mut candidate = plan.clone();
-        assert_eq!(
-            candidate.preflight_runtime(None, Some(proof), replay, None)?,
-            DependencyDecision::Preflight { reuse: false }
-        );
-        // Re-observation can partition the same physical namespace into
-        // different content and membership layers. Compare the resolved root
-        // identity, not its particular construction recipe, while requiring
-        // every other execution field to remain exactly as declared.
-        assert_eq!(candidate.spec.root.id, expected.id);
-        candidate.spec.validate()?;
-        let mut expected_spec = plan.spec.clone();
-        expected_spec.root = candidate.spec.root.clone();
-        assert_eq!(candidate.spec, expected_spec);
-        assert_eq!(candidate.runtime_link_contexts, plan.runtime_link_contexts);
-        assert_eq!(candidate.runtime_link_required, plan.runtime_link_required);
-        assert_eq!(candidate.live_companions, plan.live_companions);
-        assert_eq!(candidate.destinations, plan.destinations);
-        assert!(candidate.retained_runtime.is_none());
-        Ok(())
-    }
-
-    /// Drive the actual origin continuation and one real worker compiler
-    /// attempt. No exact-result discovery receipt is delivered at any point.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "exercise one complete cold execution and origin continuation"
-    )]
-    fn execute_guard_mismatch_cold(
-        fixture: &CompilerPlanFixture,
-        plan: &CompilerPlan,
-        proof: &crate::build_runtime::wire::IncrementalProof,
-        policy: &ExecutionPolicy,
-    ) -> Result<(crate::build_runtime::CapturedExecution, CompilerPlan)> {
-        use crate::build_runtime::{
-            ObservationAttempt, execute_observed,
-            wire::{DependencyDecision, DependencyDemand, DependencyRequest},
-        };
-        let client = test_preparation(&fixture.config)?.client;
-        let resolved = Arc::new(std::sync::Mutex::new(None));
-        let mut resolve = client
-            .dependency_resolver(plan, Arc::default(), &resolved)
-            .context("missing runtime resolver")?;
-        let demand = DependencyDemand {
-            sequence: 0,
-            request: DependencyRequest::Preflight(Some(Box::new(proof.clone()))),
-        };
-        let started = std::time::Instant::now();
-        let (resolution, trees, outputs) = resolve(&demand)?;
-        let preflight_elapsed = started.elapsed();
-        assert_eq!(
-            resolution.decision,
-            DependencyDecision::Preflight { reuse: false }
-        );
-        assert_ne!(resolution.root.id, plan.spec.root.id);
-        assert!(!trees.is_empty());
-        assert!(outputs.is_empty());
-        assert!(
-            resolved
-                .lock()
-                .map_err(|_| anyhow::anyhow!("resolved cold plan mutex poisoned"))?
-                .is_none()
-        );
-        resolution.validate(
-            &demand,
-            &plan.spec.root,
-            plan.spec.root.id,
-            &plan.live_companions,
-            &plan.live_companions,
-            true,
-        )?;
-        let mut spec = plan.spec.clone();
-        spec.root = resolution.root;
-        let active = spec.input_trees();
-        let leases = plan
-            .inputs
-            .iter()
-            .chain(&trees)
-            .filter(|tree| active.contains(&tree.id()))
-            .map(|tree| tree.import(&fixture.store).map(Arc::new))
-            .collect::<Result<Vec<_>>>()?;
-        let mut runtime_requests = 0;
-        let started = std::time::Instant::now();
-        let result = execute_observed(
-            &spec,
-            &fixture.store,
-            policy,
-            &leases,
-            || Ok(()),
-            |_| {},
-            ObservationAttempt {
-                early: None,
-                approve_early: None,
-                incremental_seed: None,
-                metadata_limit: 64 << 20,
-                linker: None,
-                approve: &mut |_, receipt, _| {
-                    assert!(receipt.incremental_guard.is_none());
-                    runtime_requests += 1;
-                    let demand = DependencyDemand {
-                        sequence: runtime_requests,
-                        request: DependencyRequest::Runtime(Box::new(receipt)),
-                    };
-                    let (resolution, _, _) = resolve(&demand)?;
-                    resolution.validate(
-                        &demand,
-                        &spec.root,
-                        spec.root.id,
-                        &plan.live_companions,
-                        &plan.live_companions,
-                        true,
-                    )?;
-                    let DependencyDecision::Verified {
-                        incremental_guard, ..
-                    } = resolution.decision
-                    else {
-                        anyhow::bail!(
-                            "verified cold closure must execute once: {:?}",
-                            resolution.decision
-                        );
-                    };
-                    Ok(Some(incremental_guard))
-                },
-            },
-        )?
-        .context("missing approved cold result")?;
-        assert_eq!(runtime_requests, 1);
-        assert!(!result.incremental_seed_used());
-        let complete = resolved
-            .lock()
-            .map_err(|_| anyhow::anyhow!("resolved cold plan mutex poisoned"))?
-            .take()
-            .context("missing resolved cold plan")?;
-        assert!(complete.retained_runtime.is_none());
-        eprintln!(
-            "guard mismatch: one retained preflight replay ({preflight_elapsed:?}), zero discovery replays, {runtime_requests} runtime request ({:?}); compiler {:?}",
-            started.elapsed(),
-            result.timings()
-        );
-        Ok((result, complete))
-    }
-
-    fn verify_runtime_incremental_input_mutation(dual_role: bool) -> Result<()> {
-        let _ = env_logger::builder()
-            .is_test(true)
-            .filter_module("sccache::compiler::native", log::LevelFilter::Debug)
-            .filter_module("sccache_build::execution", log::LevelFilter::Debug)
-            .try_init();
-        let rustc = fixture_rustc()?;
-        let fixture = CompilerPlanFixture::new()?;
-        let cwd = tempfile::tempdir_in(fixture.root.path())?;
-        let cwd = cwd.path().canonicalize()?;
-        std::fs::create_dir(cwd.join("build"))?;
-        let payload = cwd.join("payload.bin");
-        let args = incremental_fixture_arguments(false);
-        let environment = vec![("PATH".into(), "/usr/bin:/bin".into())];
-        let source = r#"
-core::arch::global_asm!(concat!(".pushsection .sccache_payload,\"a\"\n", ".incbin \"payload.bin\"\n", ".popsection"));
-pub fn value() -> u32 { 42 }
-"#;
-        let source = if dual_role {
-            format!("{source}\npub static FRONTEND: &[u8] = include_bytes!(\"payload.bin\");\n")
-        } else {
-            source.to_owned()
-        };
-        let plan = |source: &str| {
-            incremental_fixture_plan(&fixture, &cwd, &rustc, &args, &environment, source, false)
-                .map(|(plan, _)| plan)
-        };
-        std::fs::write(&payload, b"initial-incremental-assembly")?;
-        let first = plan(&source)?;
-        let policy = ExecutionPolicy {
-            platform: first.spec.platform,
-            bubblewrap: "/usr/bin/bwrap".into(),
-            scratch: cwd.clone(),
-            timeout: Duration::from_secs(60),
-            max_result_bytes: 64 * 1024 * 1024,
-            compiler_cgroup: None,
-        };
-        let (mut baseline, cold_plan, _) =
-            execute_observed_fixture(&first, &fixture.store, &policy)?;
-        check_incremental_assembly_payload(&baseline, b"initial-incremental-assembly")?;
-        fixture
-            .rt
-            .block_on(baseline.retain_incremental(
-                &fixture.store,
-                Duration::from_secs(60),
-                Vec::new(),
-            ))?
-            .context("missing retained incremental successor")?;
-
-        verify_warm_incremental_successors(&fixture, &first, &policy, &baseline, &cold_plan)?;
-        verify_runtime_mutation_cases(
-            &fixture, &policy, &first, &cold_plan, plan, &source, dual_role,
-        )
-    }
-
-    fn verify_runtime_mutation_cases(
-        fixture: &CompilerPlanFixture,
-        policy: &ExecutionPolicy,
-        first: &CompilerPlan,
-        cold_plan: &CompilerPlan,
-        plan: impl Fn(&str) -> Result<CompilerPlan>,
-        source: &str,
-        dual_role: bool,
-    ) -> Result<()> {
-        let payload = policy.scratch.join("payload.bin");
-        std::fs::write(&payload, b"changed-incremental-assembly")?;
-        let proof = crate::build_runtime::ObservedIncrementalSeed::select(
-            &first.spec,
-            &fixture.store,
-            64 << 20,
-        )?
-        .context("missing retained proof")?
-        .proof()
-        .clone();
-        let fingerprint = |plan: &CompilerPlan| plan.spec.action_request()?.action_fingerprint();
-        let initial_key = fingerprint(first)?;
-        let original_exact = fingerprint(cold_plan)?;
-        // Runtime-only byte changes need not change the provisional key.
-        // A simultaneous Rust source edit does, without changing the family.
-        let edited = source.replace("{ 42 }", "{ 43 }");
-        let cases = if dual_role {
-            vec![source]
-        } else {
-            vec![source, edited.as_str()]
-        };
-        let reference_dir = tempfile::tempdir_in(fixture.root.path())?;
-        let reference_store = NativeStore::open(&reference_dir.path().join("store"))?;
-        for (index, source) in cases.into_iter().enumerate() {
-            let second = plan(source)?;
-            assert_eq!(
-                first.spec.rust_incremental_family()?,
-                second.spec.rust_incremental_family()?
-            );
-            assert_eq!(
-                fingerprint(&second)? == initial_key,
-                !dual_role && index == 0
-            );
-            // Make the proof fail after reconstructing the seed, not just
-            // during input discovery. Its additional mount is not authorized.
-            let mut invalid = proof.clone();
-            let mount = invalid
-                .replay
-                .receipt
-                .private_mounts
-                .values()
-                .next()
-                .context("missing retained private mount")?
-                .clone();
-            invalid.replay.receipt.private_mounts.insert(
-                BuildPath::new(b"/sccache-1432-unauthorized-mount".to_vec())?,
-                mount,
-            );
-            assert_unverified_preflight_isolation(&second, &invalid)?;
-            let (result, complete) = if dual_role {
-                let (result, complete, _) =
-                    execute_observed_fixture(&second, &fixture.store, policy)?;
-                (result, complete)
-            } else {
-                execute_guard_mismatch_cold(fixture, &second, &proof, policy)?
-            };
-            check_incremental_assembly_payload(&result, b"changed-incremental-assembly")?;
-            if !dual_role && index == 0 {
-                // Both copies of an identical verified receipt must give the
-                // same cold seed. A failed distinct alternative cannot erase it.
-                assert_cold_replay_preference(
-                    &second,
-                    &proof,
-                    Some(&proof.replay),
-                    &complete.spec.root,
-                )?;
-                assert_cold_replay_preference(
-                    &second,
-                    &proof,
-                    Some(&invalid.replay),
-                    &complete.spec.root,
-                )?;
-            }
-            let started = std::time::Instant::now();
-            let (reference, reference_plan, reference_receipts) =
-                execute_observed_fixture(&second, &reference_store, policy)?;
-            assert_eq!(result.successful_result(), reference.successful_result());
-            let exact = fingerprint(&complete)?;
-            assert_ne!(exact, original_exact);
-            assert_eq!(exact, fingerprint(&reference_plan)?);
-            eprintln!(
-                "independent cold reference (dual role {dual_role}, edit {index}): {} attempt(s), {:?}",
-                reference_receipts.len(),
-                started.elapsed()
-            );
-        }
-        if !dual_role {
-            verify_changed_runtime_selection(
-                fixture,
-                policy,
-                &plan,
-                &reference_store,
-                &proof,
-                source,
-                &payload,
-            )?;
-        }
-        Ok(())
-    }
-
-    fn verify_changed_runtime_selection(
-        fixture: &CompilerPlanFixture,
-        policy: &ExecutionPolicy,
-        plan: impl Fn(&str) -> Result<CompilerPlan>,
-        reference_store: &NativeStore,
-        proof: &crate::build_runtime::wire::IncrementalProof,
-        source: &str,
-        payload: &std::path::Path,
-    ) -> Result<()> {
-        let fingerprint = |plan: &CompilerPlan| plan.spec.action_request()?.action_fingerprint();
-        // Different current selection: the old path can still exist and
-        // verify, but a discovery receipt scoped to this source is better.
-        std::fs::write(
-            policy.scratch.join("replacement.bin"),
-            b"replacement-assembly",
-        )?;
-        let changed_selection = plan(&source.replace("payload.bin", "replacement.bin"))?;
-        let (reference, reference_plan, _, discovery) =
-            execute_observed_fixture_with_discovery(&changed_selection, reference_store, policy)?;
-        let discovery = cold_fixture_runtime_replay(discovery)?;
-        let (result, complete, receipts) =
-            execute_observed_fixture(&changed_selection, &fixture.store, policy)?;
-        assert!(!result.incremental_seed_used());
-        assert!(
-            receipts
-                .iter()
-                .all(|receipt| receipt.incremental_guard.is_none())
-        );
-        check_incremental_assembly_payload(&result, b"replacement-assembly")?;
-        assert_eq!(fingerprint(&complete)?, fingerprint(&reference_plan)?);
-        assert_eq!(result.successful_result(), reference.successful_result());
-        assert_cold_replay_preference(
-            &changed_selection,
-            proof,
-            Some(&discovery),
-            &reference_plan.spec.root,
-        )?;
-
-        // The actual retained file disappears. Its proof must remain
-        // isolated, and actual observation still finds the replacement.
-        std::fs::remove_file(payload)?;
-        let changed_selection = plan(&source.replace("payload.bin", "replacement.bin"))?;
-        assert_unverified_preflight_isolation(&changed_selection, proof)?;
-        let (result, _, receipts) =
-            execute_observed_fixture(&changed_selection, &fixture.store, policy)?;
-        assert!(!result.incremental_seed_used());
-        assert!(
-            receipts
-                .iter()
-                .all(|receipt| receipt.incremental_guard.is_none())
-        );
-        check_incremental_assembly_payload(&result, b"replacement-assembly")?;
         Ok(())
     }
 

@@ -81,27 +81,6 @@ impl DependencyState {
         Ok(())
     }
 
-    fn authorized_incremental_guard(&self) -> Option<ContentId> {
-        let (first, resolution) = self.requests.first()?;
-        let DependencyRequest::Preflight(Some(proof)) = &first.request else {
-            return None;
-        };
-        if !matches!(
-            resolution.as_ref()?.resolution.decision,
-            DependencyDecision::Preflight { reuse: true }
-        ) || self.requests.iter().any(|(_, resolution)| {
-            resolution.as_ref().is_some_and(|resolution| {
-                matches!(
-                    resolution.resolution.decision,
-                    DependencyDecision::RetryCold | DependencyDecision::Retry
-                )
-            })
-        }) {
-            return None;
-        }
-        Some(proof.guard)
-    }
-
     fn validate_early_prefixes(
         &self,
         receipt: &crate::runtime_receipt::RuntimeReceipt,
@@ -112,8 +91,7 @@ impl DependencyState {
                 bail!("invalid early observation index");
             };
             ensure!(
-                receipt.private_mounts == prefix.receipt.private_mounts
-                    && receipt.incremental_guard == prefix.receipt.incremental_guard,
+                receipt.private_mounts == prefix.receipt.private_mounts,
                 "runtime receipt changed its early observation namespace"
             );
             let mut observed = receipt.observations.iter();
@@ -161,9 +139,7 @@ impl DependencyState {
         }
         if matches!(
             resolution.decision,
-            DependencyDecision::Preflight { .. }
-                | DependencyDecision::Retry
-                | DependencyDecision::RetryCold
+            DependencyDecision::Preflight | DependencyDecision::Retry
         ) {
             self.attempt_root = resolution.root.id;
             self.attempt_outputs.clone_from(&self.outputs);
@@ -252,11 +228,6 @@ impl NativeSessions {
         );
         if let DependencyRequest::Runtime(receipt) = &demand.request {
             link.validate_early_prefixes(receipt)?;
-            ensure!(
-                receipt.incremental_guard.is_none()
-                    || receipt.incremental_guard == link.authorized_incremental_guard(),
-                "runtime receipt uses an unapproved retained session"
-            );
         }
         if let DependencyRequest::EarlyArtifact(prefix) = &demand.request {
             ensure!(
@@ -266,16 +237,11 @@ impl NativeSessions {
                     && !link.early_attempt_names.contains_key(&prefix.artifact.name),
                 "unexpected early artifact proof"
             );
-            ensure!(
-                prefix.receipt.incremental_guard.is_none()
-                    || prefix.receipt.incremental_guard == link.authorized_incremental_guard(),
-                "early receipt uses an unapproved retained session"
-            );
         }
         link.validate_link_round(&demand.request)?;
         let next_sequence = link.sequence.advance(limits, sequence, &demand.request)?;
         let size = sccache_binary_codec::encoding().encoded_size(&demand.request)?;
-        let preflight = matches!(&demand.request, DependencyRequest::Preflight(_));
+        let preflight = matches!(&demand.request, DependencyRequest::Preflight);
         let early = matches!(&demand.request, DependencyRequest::EarlyArtifact(_));
         let request_bytes = if early {
             link.early_request_bytes
@@ -419,12 +385,11 @@ impl NativeSessions {
             &action.request.input_trees,
         );
         log::debug!(target: "native_runtime_observation", "scheduler dependency resolution {sequence}: {}", match &supply.resolution.decision {
-            DependencyDecision::Preflight { .. } => "preflight",
+            DependencyDecision::Preflight => "preflight",
             DependencyDecision::Link(_) => "link",
             DependencyDecision::LinkSnapshot(_) => "link_snapshot",
             DependencyDecision::EarlyArtifact { .. } => "early_artifact",
             DependencyDecision::Retry => "retry",
-            DependencyDecision::RetryCold => "retry_cold",
             DependencyDecision::Verified { .. } => "verified",
         });
         let manifest_ids = supply.manifests.keys().copied().collect();
@@ -459,7 +424,7 @@ impl NativeSessions {
                 let validate_root = |next: &crate::TreeManifest| {
                     let refinement = matches!(
                         supply.resolution.decision,
-                        DependencyDecision::Preflight { .. } | DependencyDecision::Retry
+                        DependencyDecision::Preflight | DependencyDecision::Retry
                     ) || (request.runtime_dependencies.observes()
                         && matches!(supply.resolution.decision, DependencyDecision::Link(_)));
                     if refinement
