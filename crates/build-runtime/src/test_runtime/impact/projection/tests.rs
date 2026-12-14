@@ -57,6 +57,7 @@ fn add(
     let spec = ExecutionSpec {
         unkeyed_environment: std::collections::BTreeSet::new(),
         late_link: None,
+        incremental_auxiliary: None,
         rust_argument_offset: None,
         incremental_toolchain: None,
         early_outputs: std::collections::BTreeSet::new(),
@@ -386,6 +387,7 @@ fn runtime_spec(root: &TreeManifest) -> Result<ExecutionSpec> {
     Ok(ExecutionSpec {
         unkeyed_environment: std::collections::BTreeSet::new(),
         late_link: None,
+        incremental_auxiliary: None,
         rust_argument_offset: None,
         incremental_toolchain: None,
         early_outputs: std::collections::BTreeSet::new(),

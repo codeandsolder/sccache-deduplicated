@@ -161,6 +161,7 @@ pub struct TestAttempt {
 /// # let source_id = source.id()?;
 /// # let spec = ExecutionSpec {
 /// #     unkeyed_environment: BTreeSet::new(),
+/// #     incremental_auxiliary: None,
 /// #     rust_argument_offset: None,
 /// #     incremental_toolchain: None,
 /// #     late_link: None,

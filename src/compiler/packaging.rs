@@ -114,6 +114,7 @@ impl NativePackaging {
             ),
             CompilerInventory::DirectDriver(mapping, toolchain, _) => (
                 NativeInputPlan {
+                    incremental_auxiliary_inputs: std::collections::BTreeSet::new(),
                     mapping,
                     codegen_only: std::collections::BTreeSet::new(),
                     link_metadata: std::collections::BTreeSet::new(),
