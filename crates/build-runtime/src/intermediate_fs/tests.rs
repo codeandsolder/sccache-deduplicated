@@ -855,12 +855,16 @@ fn leased_registry_projection_is_atomic_lazy_and_private() -> Result<()> {
     assert_eq!(content.fetches.load(Ordering::SeqCst), 0);
     let a = first.root().join("Cargo.toml");
     let b = second.root().join("Cargo.toml");
-    assert_eq!(
-        intermediate_reference(&crate::PinnedInput::open(&a, false)?)?
-            .context("missing source reference")?
-            .blob,
-        blob(GOOD)
-    );
+    let observation = |path: &Path| {
+        super::intermediate_observation(&crate::PinnedInput::open(path, false)?)?
+            .context("missing source reference observation")
+    };
+    let original = observation(&a)?;
+    assert_eq!(original.reference.blob, blob(GOOD));
+    assert_eq!(original, observation(&a)?);
+    let other = observation(&b)?;
+    assert_eq!(other.reference, original.reference);
+    assert_ne!(other, original);
     assert!(publisher.publish(&first).is_err());
     assert!(fs::write(&a, b"private mutation").is_err());
     assert!(fs::remove_file(&a).is_err());

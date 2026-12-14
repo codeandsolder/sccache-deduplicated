@@ -7,8 +7,8 @@
 use super::{
     Arc, BTreeMap, Config, Duration, Errno, FileAttr, FileExt, FileHandle, FileType, FuseSession,
     Generation, INodeNo, IntermediateReference, IntermediateState, MountOption, Mutex, OsStr,
-    OsString, Path, PathBuf, REFERENCE_XATTR, Result, SESSION_XATTR, Spool, SystemTime, ensure,
-    fs_error, lock, missing, unix_time,
+    OsString, Path, PathBuf, REFERENCE_XATTR, ReferenceObservation, Result, SESSION_XATTR, Spool,
+    SystemTime, ensure, fs_error, lock, missing, unix_time,
 };
 use crate::{BlobRef, RegistryProjection, TreeEntry, TreeMetadata};
 use anyhow::Context;
@@ -30,7 +30,7 @@ struct Entry {
 
 enum EntryData {
     Directory(BTreeMap<OsString, INodeNo>),
-    File(BlobRef),
+    File(ReferenceObservation),
 }
 
 impl Entry {
@@ -106,7 +106,7 @@ impl Namespace {
             i64::from(entry.metadata.modified.nanoseconds),
         )?;
         let (size, links) = match &entry.data {
-            EntryData::File(blob) => (blob.size, 1),
+            EntryData::File(observation) => (observation.reference.blob.size, 1),
             EntryData::Directory(children) => (
                 0,
                 2 + u32::try_from(
@@ -169,7 +169,10 @@ impl Namespace {
                 TreeEntry::File { blob, metadata } => Entry {
                     parent,
                     metadata: *metadata,
-                    data: EntryData::File(*blob),
+                    data: EntryData::File(ReferenceObservation::new(IntermediateReference {
+                        session: projection.session(),
+                        blob: *blob,
+                    })),
                 },
                 _ => anyhow::bail!("unsupported registry entry"),
             };
@@ -329,7 +332,7 @@ impl Filesystem for RegistryFs {
             return;
         }
         let result = lock(&self.namespace).and_then(|namespace| match namespace.node(ino)?.data {
-            EntryData::File(blob) => Ok(blob),
+            EntryData::File(observation) => Ok(observation.reference.blob),
             EntryData::Directory(_) => Err(rustix::io::Errno::ISDIR.into()),
         });
         let blob = match result {
@@ -469,12 +472,9 @@ impl Filesystem for RegistryFs {
     fn getxattr(&self, _: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
         let result = lock(&self.namespace).and_then(|namespace| match &namespace.node(ino)?.data {
             EntryData::Directory(_) if name == SESSION_XATTR => Ok(self.state.session.0.to_vec()),
-            EntryData::File(blob) if name == REFERENCE_XATTR => Ok(IntermediateReference {
-                session: self.state.session,
-                blob: *blob,
+            EntryData::File(observation) if name == REFERENCE_XATTR => {
+                Ok(observation.encode().to_vec())
             }
-            .encode()
-            .to_vec()),
             _ => Err(rustix::io::Errno::NODATA.into()),
         });
         super::operations::xattr_reply(reply, size, result);
@@ -588,7 +588,9 @@ mod tests {
         assert_eq!(ns.attr(cargo)?.perm, 0o644);
         assert_eq!(ns.attr(lib)?.perm, 0o755);
         assert_ne!(cargo, lib);
-        assert!(matches!(ns.node(cargo)?.data, EntryData::File(actual) if actual == blob));
+        assert!(
+            matches!(ns.node(cargo)?.data, EntryData::File(actual) if actual.reference.blob == blob)
+        );
         assert_eq!(ns.directory(package)?.len(), 4);
         assert_eq!(ns.node(src)?.parent, package);
         assert!(ns.publish(OsStr::new("first"), &projection).is_err());

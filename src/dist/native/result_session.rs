@@ -183,13 +183,13 @@ impl NativeResultSession {
                 .map_err(|error| self.client.recover_error(error))?
             {
                 let receipt = package.receipt;
-                if let Some(retained) = self
+                let retained = self
                     .packages
                     .lock()
                     .map_err(|_| anyhow::anyhow!("intermediate package map poisoned"))?
                     .get(&receipt)
-                    .cloned()
-                {
+                    .cloned();
+                if let Some(retained) = retained {
                     return Ok(Some(retained));
                 }
                 let index = IndexedRegistryPackage::new(package)?;

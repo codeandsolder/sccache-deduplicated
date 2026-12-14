@@ -1950,6 +1950,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercise one complete retained package projection and content lifecycle"
+    )]
     fn registry_snapshot_prepares_from_lease_without_touching_projection() -> Result<()> {
         use crate::{
             PackageCompression, PackageIdentity, PackageReceipt, PackageSource, RegistryProjection,
