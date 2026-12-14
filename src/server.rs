@@ -34,7 +34,7 @@ use bytes::{Bytes, BytesMut};
 use fs_err as fs;
 use futures::channel::mpsc;
 use futures::future::FutureExt;
-use futures::{Sink, SinkExt, Stream, StreamExt, TryFutureExt, future};
+use futures::{Sink, SinkExt, StreamExt, TryFutureExt, future};
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -52,7 +52,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{ExitStatus, Output};
 use std::sync::Arc;
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Waker};
 use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::{
@@ -60,8 +60,7 @@ use tokio::{
     runtime::{Handle, Runtime},
     time,
 };
-use tokio_serde::Framed;
-use tokio_util::codec::{LengthDelimitedCodec, length_delimited};
+use tokio_util::codec::{Decoder, Encoder, Framed, LengthDelimitedCodec, length_delimited};
 
 use crate::errors::{Error, HttpClientError, ProcessError, Result, anyhow, bail};
 
@@ -72,10 +71,6 @@ type StartupRunner = Box<
     dyn FnOnce(tokio_util::sync::CancellationToken) -> future::BoxFuture<'static, io::Result<()>>
         + Send,
 >;
-type ByteTransport<I> = tokio_util::codec::Framed<I, LengthDelimitedCodec>;
-type ResponseSink<I> = futures::sink::SinkErrInto<ByteTransport<I>, Bytes, Error>;
-type RequestStream<I> = futures::stream::ErrInto<ResponseSink<I>, Error>;
-type MetadataTransport<I> = Framed<RequestStream<I>, Request, Response, MetadataCodec>;
 
 const NONCACHEABLE_LOG_ENV: &str = "SCCACHE_NONCACHEABLE_LOG";
 
@@ -601,7 +596,7 @@ pub fn start_server(
                 "native submission and managed installations require a unified node (--peer node)"
             );
             info!("start_server: {addr}");
-            crate::config::configure_cas_codec(config.dist.cas_codec.as_deref())?;
+            crate::config::configure_cas_codec(config.dist.cas_codec.as_deref(), runtime.handle())?;
             crate::latency_trace::configure(config.traces.as_ref())?;
             Ok(())
         })(),
@@ -799,15 +794,16 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
                     let unix = A::unix_stream(&socket)
                         .context("shared compiler service requires a Unix socket")?;
                     let peer = shared::Peer::capture(unix, &executor.policy.allowed_uids)?;
+                    let role = ConnectionRole::SharedPublic {
+                        executor,
+                        peer: Arc::new(peer),
+                    };
+                    #[cfg(feature = "dist-client")]
                     return service
-                        .bind_with_role(
-                            socket,
-                            ConnectionRole::SharedPublic {
-                                executor,
-                                peer: Arc::new(peer),
-                            },
-                        )
+                        .bind_first_unix(socket, role, None, A::unix_stream)
                         .await;
+                    #[cfg(not(feature = "dist-client"))]
+                    return service.bind_with_role(socket, role).await;
                 }
                 service.bind_accepted::<A>(socket).await
             }
@@ -1218,7 +1214,7 @@ where
                     result.map_err(|error| format!("{error:#}")),
                 )))
             }
-            Request::CompilerMemo { .. } => {
+            Request::CompilerMemo { .. } | Request::RetainedDescriptor(_) => {
                 bail!("compiler memo requires a dedicated authenticated Unix connection")
             }
             Request::ObserveCompile(_)
@@ -1240,8 +1236,6 @@ where
         }
     }
 }
-
-use futures::TryStreamExt;
 
 impl<C> SccacheService<C>
 where
@@ -1296,21 +1290,21 @@ where
         A::Socket: 'static,
     {
         #[cfg(all(target_os = "linux", feature = "dist-client"))]
-        if let Some(broker) = self.native_client.memo_broker.clone()
-            && A::unix_stream(&socket).is_some()
-        {
+        if A::unix_stream(&socket).is_some() {
+            let broker = self.native_client.memo_broker.clone();
             return self
-                .bind_ordinary_unix(socket, broker, A::unix_stream)
+                .bind_first_unix(socket, ConnectionRole::Ordinary, broker, A::unix_stream)
                 .await;
         }
         self.bind(socket).await
     }
 
     #[cfg(all(target_os = "linux", feature = "dist-client"))]
-    async fn bind_ordinary_unix<T>(
+    async fn bind_first_unix<T>(
         self,
         mut socket: T,
-        broker: Arc<shared::digests::Broker>,
+        role: ConnectionRole,
+        broker: Option<Arc<shared::digests::Broker>>,
         unix: fn(&T) -> Option<&tokio::net::UnixStream>,
     ) -> Result<()>
     where
@@ -1330,12 +1324,26 @@ where
                 crate::ipc::read_async::<Request>(&mut socket),
             ) => request.context("idle request framing deadline exceeded")??,
         };
-        let Request::CompilerMemo { namespace_protocol } = first else {
-            return self
-                .bind_with_initial(socket, ConnectionRole::Ordinary, Some(first))
-                .await;
+        let namespace_protocol = match first {
+            Request::RetainedDescriptor(request) => {
+                return self
+                    .serve_retained_descriptor(socket, &role, request, unix)
+                    .await;
+            }
+            Request::CompilerMemo { namespace_protocol }
+                if matches!(role, ConnectionRole::Ordinary) =>
+            {
+                namespace_protocol
+            }
+            first => return self.bind_with_initial(socket, role, Some(first)).await,
         };
         let _active = self.request_activity.begin();
+        let Some(broker) = broker else {
+            socket
+                .write_all(&crate::ipc::frame(&Response::CompilerMemoUnavailable)?)
+                .await?;
+            return Ok(());
+        };
         let scope = if namespace_protocol == crate::protocol::NAMESPACE_PROTOCOL_VERSION {
             shared::digests::Scope::ordinary(unix(&socket).context("missing Unix peer")?)
         } else {
@@ -1364,6 +1372,79 @@ where
         drop(socket);
         stream.set_nonblocking(false)?;
         self.serve_ordinary_memo(broker, stream, scope).await
+    }
+
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    async fn serve_retained_descriptor<T>(
+        &self,
+        mut socket: T,
+        role: &ConnectionRole,
+        request: crate::protocol::TransferRequest,
+        unix: fn(&T) -> Option<&tokio::net::UnixStream>,
+    ) -> Result<()>
+    where
+        T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        use crate::build_runtime::descriptor_wire::{self, Mode};
+        use crate::protocol::TransferReply;
+        use tokio::io::AsyncWriteExt as _;
+        let _active = self.request_activity.begin();
+        let mut transfers = TransferSession::new(
+            crate::protocol::TRANSFER_CHUNK_BYTES,
+            &self.native_client,
+            role,
+        );
+        let budget = self.compile_limits.budget(Phase::IdentifyToolchain);
+        let work = async { time::timeout(budget, transfers.retained_descriptor(request)).await? };
+        tokio::pin!(work);
+        let interval = sccache_timing::timeouts().ipc_heartbeat();
+        let mut ticker = time::interval_at(time::Instant::now() + interval, interval);
+        let result = loop {
+            tokio::select! {
+                biased;
+                () = self.connection_shutdown.cancelled() => return Ok(()),
+                result = &mut work => break result,
+                _ = ticker.tick() => {
+                    time::timeout(sccache_timing::timeouts().ipc_inactivity(), socket.write_all(&crate::ipc::frame(&Response::Heartbeat)?)).await??;
+                }
+            }
+        };
+        let (reply, file) = match result {
+            Ok(Some(file)) => (
+                Ok(TransferReply::ReadStarted(Some(file.metadata()?.len()))),
+                Some(file),
+            ),
+            Ok(None) => (Ok(TransferReply::ReadStarted(None)), None),
+            Err(error) => (Err(format!("{error:#}")), None),
+        };
+        time::timeout(
+            sccache_timing::timeouts().ipc_inactivity(),
+            socket.write_all(&crate::ipc::frame(&Response::Transfer(reply))?),
+        )
+        .await??;
+        if let Some(file) = file {
+            let stream = unix(&socket).context("missing Unix descriptor transport")?;
+            time::timeout(sccache_timing::timeouts().ipc_inactivity(), async {
+                loop {
+                    stream.writable().await?;
+                    match stream.try_io(tokio::io::Interest::WRITABLE, || {
+                        descriptor_wire::send(stream, &[1], &[&file], Mode::Nonblocking).map_err(
+                            |error| {
+                                error.downcast_ref::<rustix::io::Errno>().map_or_else(
+                                    || std::io::Error::other(error.to_string()),
+                                    |errno| std::io::Error::from_raw_os_error(errno.raw_os_error()),
+                                )
+                            },
+                        )
+                    }) {
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                        result => return result,
+                    }
+                }
+            })
+            .await??;
+        }
+        Ok(())
     }
 
     #[cfg(all(target_os = "linux", feature = "dist-client"))]
@@ -1415,15 +1496,7 @@ where
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let chunk_bytes = crate::protocol::TRANSFER_CHUNK_BYTES;
-        let io = length_delimited::Builder::new()
-            .max_frame_length(crate::ipc::MAX_FRAME_BYTES)
-            .new_framed(socket);
-
-        let (sink, mut stream) = SccacheTransport {
-            inner: Framed::new(io.sink_err_into().err_into(), MetadataCodec),
-        }
-        .split();
-        let mut sink = sink.sink_err_into::<Error>();
+        let (mut sink, mut stream) = Framed::new(socket, MetadataCodec::new()).split();
 
         let (reqs_tx, mut reqs_rx) = tokio::sync::mpsc::channel(1);
         if let Some(request) = initial {
@@ -3101,79 +3174,94 @@ impl<R, B> Message<R, B> {
     }
 }
 
-struct MetadataCodec;
-impl<T> tokio_serde::Serializer<T> for MetadataCodec
-where
-    T: serde::Serialize,
-{
+/// Local IPC uses one length-delimited frame per typed metadata message.
+struct MetadataCodec(LengthDelimitedCodec);
+
+impl MetadataCodec {
+    fn new() -> Self {
+        Self(
+            length_delimited::Builder::new()
+                .max_frame_length(crate::ipc::MAX_FRAME_BYTES)
+                .new_codec(),
+        )
+    }
+
+    fn request(frame: Option<BytesMut>) -> Result<Option<Message<Request, Body<()>>>> {
+        frame
+            .map(|body| crate::ipc::decode(&body).map(Message::WithoutBody))
+            .transpose()
+    }
+}
+
+impl Decoder for MetadataCodec {
+    type Item = Message<Request, Body<()>>;
     type Error = Error;
 
-    fn serialize(self: Pin<&mut Self>, item: &T) -> std::result::Result<Bytes, Self::Error> {
-        Ok(Bytes::from(crate::ipc::encode(item)?))
+    fn decode(&mut self, source: &mut BytesMut) -> Result<Option<Self::Item>> {
+        Self::request(self.0.decode(source)?)
+    }
+
+    fn decode_eof(&mut self, source: &mut BytesMut) -> Result<Option<Self::Item>> {
+        Self::request(self.0.decode_eof(source)?)
     }
 }
 
-impl<T> tokio_serde::Deserializer<T> for MetadataCodec
-where
-    T: serde::de::DeserializeOwned,
-{
+impl Encoder<Frame<Response, Response>> for MetadataCodec {
     type Error = Error;
 
-    fn deserialize(self: Pin<&mut Self>, buf: &BytesMut) -> std::result::Result<T, Self::Error> {
-        crate::ipc::decode(buf)
+    fn encode(
+        &mut self,
+        frame: Frame<Response, Response>,
+        destination: &mut BytesMut,
+    ) -> Result<()> {
+        let response = match frame {
+            Frame::Message { message } => message,
+            Frame::Body { chunk } => chunk,
+        };
+        let body = Bytes::from(crate::ipc::encode(&response)?);
+        self.0.encode(body, destination)?;
+        Ok(())
     }
 }
 
-/// Implementation of `Stream + Sink` that tokio-proto is expecting
-///
-/// This type is composed of a few layers:
-///
-/// * First there's `I`, the I/O object implementing `AsyncRead` and
-///   `AsyncWrite`
-/// * Next that's framed using the `length_delimited` module in tokio-io giving
-///   us a `Sink` and `Stream` of `BytesMut`.
-/// * Next that sink/stream is wrapped in `ReadMetadata` which will cause the
-///   `Stream` implementation to switch from `BytesMut` to `Request` by parsing
-///   the native metadata bytes.
-/// * Finally that sink/stream is wrapped in `WriteMetadata` which will cause the
-///   `Sink` implementation to switch from `BytesMut` to `Response` meaning that
-///   all `Response` types pushed in will be converted to `BytesMut` and pushed
-///   below.
-struct SccacheTransport<I: AsyncRead + AsyncWrite + Unpin> {
-    inner: MetadataTransport<I>,
-}
-
-impl<I: AsyncRead + AsyncWrite + Unpin> Stream for SccacheTransport<I> {
-    type Item = Result<Message<Request, Body<()>>>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Pin::new(&mut self.inner)
-            .poll_next(cx)
-            .map(|r| r.map(|s| s.map(Message::WithoutBody)))
+#[test]
+fn metadata_codec_preserves_framing_and_bounds() -> Result<()> {
+    let mut codec = MetadataCodec::new();
+    let first = crate::ipc::frame(&Request::ZeroStats)?;
+    let second = crate::ipc::frame(&Request::ActiveCompiles)?;
+    let mut input = BytesMut::new();
+    for byte in &first[..first.len() - 1] {
+        input.extend_from_slice(&[*byte]);
+        assert!(codec.decode(&mut input)?.is_none());
     }
-}
+    input.extend_from_slice(&first[first.len() - 1..]);
+    input.extend_from_slice(&second);
+    assert!(matches!(
+        codec.decode(&mut input)?,
+        Some(Message::WithoutBody(Request::ZeroStats))
+    ));
+    assert!(matches!(
+        codec.decode_eof(&mut input)?,
+        Some(Message::WithoutBody(Request::ActiveCompiles))
+    ));
+    assert!(codec.decode_eof(&mut input)?.is_none());
 
-impl<I: AsyncRead + AsyncWrite + Unpin> Sink<Frame<Response, Response>> for SccacheTransport<I> {
-    type Error = Error;
+    let mut output = BytesMut::new();
+    codec.encode(
+        Frame::Message {
+            message: Response::ZeroStats,
+        },
+        &mut output,
+    )?;
+    assert_eq!(&output[..], &crate::ipc::frame(&Response::ZeroStats)?[..]);
 
-    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
-        Pin::new(&mut self.inner).poll_ready(cx)
-    }
-
-    fn start_send(mut self: Pin<&mut Self>, item: Frame<Response, Response>) -> Result<()> {
-        match item {
-            Frame::Message { message } => Pin::new(&mut self.inner).start_send(message),
-            Frame::Body { chunk } => Pin::new(&mut self.inner).start_send(chunk),
-        }
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-
-    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
-        Pin::new(&mut self.inner).poll_close(cx)
-    }
+    let mut truncated = BytesMut::from(&first[..first.len() - 1]);
+    assert!(MetadataCodec::new().decode_eof(&mut truncated).is_err());
+    let mut oversized = BytesMut::from(&u32::MAX.to_be_bytes()[..]);
+    assert!(MetadataCodec::new().decode(&mut oversized).is_err());
+    let mut invalid = BytesMut::from(&[0, 0, 0, 1, 0][..]);
+    assert!(MetadataCodec::new().decode(&mut invalid).is_err());
+    Ok(())
 }
 
 /// Helper future which tracks the `ActiveInfo` below. This future will resolve

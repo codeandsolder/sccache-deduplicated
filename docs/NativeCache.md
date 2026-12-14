@@ -59,35 +59,25 @@ objects whose physical and logical lengths coincide, so pre-existing
 cross-encoding false hits are discarded individually. Older binaries cannot
 reopen the new path layout.
 
-### Resident content verification
+### Immutable resident content
 
-A resident CAS inode must be a regular, owner-controlled, nonwritable file.
-Newly observed inode versions are verified against the logical BLAKE3 identity,
-including raw archives, uncompressed container chunks and compressed chunks.
-The opened descriptor is checked before and after verification; a mismatch is
-a normal missing-content observation that permits verified replacement. Real
-filesystem, resource and index failures remain errors.
+Verify logical BLAKE3 identity and length when content enters the CAS, then
+publish an owner-controlled read-only file and its physical encoding, length
+and mtime in the same index transaction. Resident presence uses one
+non-following metadata query; ordinary reads check the opened descriptor
+against that physical shape once. No payload rehash, clock-age test,
+inode-version attestation, verification cache or kernel read lease is needed.
+Link count and ctime changes do not invalidate immutable content. Obvious
+missing, wrong-sized, modified or nonregular files are repairable misses;
+actual I/O and index failures remain errors.
 
-Successful mature-version observations are reused by a bounded, per-store
-memo and a durable verification index. The observation identifies the exact
-inode, timestamps, size, mode, owner, link count, logical identity and physical
-encoding. Concurrent misses for one identity share a verification slot;
-unrelated identities do not wait for its digest. The index is checkpointed
-in bounded batches during maintenance, on large cold scans, and on orderly
-shutdown, not by a synchronous write on every cache hit. GC removes durable
-observations with the corresponding content. A hardlink or replacement that
-changes the inode version requires another verification.
-
-The shared three-second metadata race window also applies to resident
-objects: a fresh observation is checked for its current open only and is
-never retained as an attestation that can age into a hit. Unattested objects
-and newly changed versions incur a full logical hash; ordinary mature hits
-do not decompress or rehash payloads solely for verification. The local
-storage contract still assumes reliable inode change reporting, quiescent
-owner-controlled immutable inodes during consumption and filesystem data
-integrity (for example, ZFS block checksums). The metadata certificate is
-not protection against a privileged concurrent writer or silent changes
-that bypass filesystem integrity and metadata reporting.
+Local immutable content is trusted until removed or replaced by verified
+ingestion. Same-size modifications preserving mtime are outside this
+contract; filesystem integrity (e.g. ZFS checksums) handles storage errors.
+External sources, generated content and network transfers still require
+logical verification. Local hardlink seeding and local decoded backing reuse
+the source's admitted identity. The old encoding-only index is converted
+once using existing file metadata; obsolete attestation tables are removed.
 
 BLAKE3-256 is the existing identity format, not a configurable algorithm.
 The considered XXH3-128 and GxHash-128 alternatives hash warm memory faster,
@@ -536,7 +526,45 @@ Bubblewrap or an execution scratch directory. A newly empty storage peer
 requires content placement before it can serve objects.
 
 The native store uses one transactional index, lease/GC implementation, and
-usage-aware eviction policy on every storage peer. The
+usage-aware eviction policy on every storage peer. The advertised Bloom
+filter is derived from committed live-membership deltas; owner aliases,
+allocation settlement and usage checkpoints do not rebuild it. Local
+four-bit counters with exact overflow handling permit deletion without false
+negatives from collisions. Immutable heartbeat bitmaps are reused until
+their bits change; the filter is reconstructed only on resize, initial
+observation, or a bounded journal reset. The wire representation is unchanged.
+
+Periodic cache-distribution reports use the same in-memory ownership groups
+and committed mutation journal as eviction. Stored lengths come from staged
+inode metadata on publication (or one metadata observation when recovering
+an existing graph), and physical allocations come from the authoritative
+allocation ledger. Static size counts and foreground/delivery demand
+timestamp cohorts are updated only for changed content. The report combines
+root access counts, alias counts and age distributions per ownership group,
+without rewalking durable reverse references or acquiring the pin mutex for
+each blob. Actual ages are derived from absolute observation timestamps when
+sampled, so idle content ages without background per-object expiry work.
+Explicit integrity/recovery checks remain separate.
+
+Healthy-space retention compaction also uses the shared graph: only changed
+ownership groups and affected tree classifications update the candidate set.
+A canonical single-blob retention tree is eligible only when another direct
+durable tree still owns its content; package-only archive references, active
+and retired incremental heads, and result roots do not qualify. Unchanged
+inventory requires no repeated blob scan, and the next maintenance pass can
+process new coverage or a released pin without a periodic sweep delay.
+Candidates are bounded and rotated across passes; direct ownership and pins
+are revalidated under the mutation claim before the zero-byte retirement.
+
+The shared graph projects authoritative usage onto access count, last-use
+time, heat, regeneration cost and current-generation membership. It does
+not duplicate successful-execution/first-observation witnesses or full
+generation identities. Per-blob physical measurement stores the encoded
+length and two state flags, not another generation number. Cold usage
+snapshots use packed projected records instead of cloning the authoritative
+B-tree. A root with one ownership group stores its group inline; heavily
+shared roots retain an ordered tree. The 64-bit per-blob graph-value budget
+is 144 bytes, excluding hash-table keys/capacity and group/root aggregates. The
 optional resident watermarks count allocated blocks (st_blocks × 512) of distinct
 live and pending-GC inodes, not logical content lengths. For a quota-managed dataset,
 filesystem free-space watermarks additionally account for metadata, temporary files,
@@ -777,10 +805,9 @@ the daemon already holds CAP_SYS_ADMIN, retaining the registered backing
 ID until the final handle is released. Other mounts serve positional
 reads from the same ordinary backing. Immutable directory entries include
 attributes when READDIRPLUS is negotiated and missing paths are cached
-for the lifetime of the metadata TTL. Indexed presence and physical
-transfer access validate the fixed header and inode attestation without
-building a frame index; logical decode or new verification loads the
-layout when needed.
+for the lifetime of the metadata TTL. Indexed presence checks physical size and mtime without opening payloads.
+Reads validate the fixed header when needed; local sequential decode does
+not construct a seek index or hash the admitted content again.
 
 Unknown-length staging grows its reservation in bounded batches (128 KiB to
 4 MiB of optional headroom), capped by the current unclaimed space above the
@@ -2115,105 +2142,36 @@ The only learning action is a choice among real placements, or a reordering
 of real input fetches. If there is no useful opportunity, the system simply
 uses the fastest predicted placement. New jobs can always proceed normally.
 
-### Build-scoped Cargo intermediate retention
+### Build-scoped native Rust intermediate retention
 
-On Linux, the managed Cargo launcher can use `sccache --cargo-final -- <cargo arguments>`.
-It invokes stock rustup-selected Cargo, with a private per-invocation build directory
-mounted through FUSE (requires access to `/dev/fuse` and `fusermount3`).
-Compile-only commands install durable final outputs in the selected Cargo
-target directory. Executing built-in commands use a separate invocation-owned
-final target; see the ownership contract below.
-The exclusive top-level managed runtime explicitly invokes
-`sccache --cargo-primary -- <cargo arguments>`. Its private /tmp contains
-the fixed FUSE lease path
-`/tmp/sccache-cargo/lease-primary/intermediates/primary`. Cargo's own
-command-line build-directory configuration selects this actual path,
-including literal OUT_DIR uses; the compiler fingerprint does not discard
-or rewrite them. Recursive stock Cargo and external Cargo subcommands
-inherit the workspace-hashed `nested/{workspace-path-hash}` template
-inside that lease, including invocations through the absolute $CARGO binary.
-Independent nested launchers that do not inherit a build-directory
-selection use unique scratch leases rather than claiming the primary slot.
-No container-wide Cargo configuration forces unrelated builds into that
-slot. Different runtime sessions own disjoint mount namespaces and backing
-directories. An explicit `CARGO_BUILD_BUILD_DIR` is a caller-owned publication
-root: the launcher resolves the effective directory through Cargo and scopes
-materialized build outputs beneath
-`.sccache-retained/<final-target-path-hash>/<workspace-path-hash>/current`.
-The two hashes use the exact absolute publication and workspace coordinates.
-The outer command selects this stable directory via CLI; raw recursive Cargo
-inherits a separate `current/nested/{workspace-path-hash}` tree with its own
-Cargo build lock. Placing this tree inside the generation lets full Cargo
-cleanup reclaim nested outputs together with primary outputs. A mutating
-clean recovers an interrupted generation under its scope lock before
-delegating the actual selection to Cargo; dry-run leaves generation state
-unchanged.
-Each compiling invocation obtains exclusive scope and descendant ownership,
-rotates any previous materialized generation aside, and builds in a fresh
-tree at the identical absolute coordinate. After completion, the superseded
-tree is reclaimed; a failed invocation restores its preceding intermediate
-tree, not the independently caller-owned final aliases. No previous Cargo
-mtime fingerprints can suppress a new compiler or build-script action.
-Compiler CAS reuse, including unchanged generated source, is independent of
-the scope hash. Explicit CLI build-directory overrides retain Cargo's
-precedence and relative configuration-file origin. `sccache --cargo-all`
-retains materialized outputs under the same fresh-publication policy.
-Arbitrary external subcommands inherit an explicitly selected root template
-and remain responsible for their own additional output configuration.
+The managed Rust frontend resolves workspace and action graphs in-process.
+On Linux, `sccache --native-rust -- <Rust build arguments>` owns a unique
+scratch lease; the exclusive runtime uses `--native-rust-primary` and its
+private `/tmp/sccache-cargo/lease-primary/intermediates` coordinate. The
+historical directory name is retained for stable compiler action paths.
+The lease owns the lazy FUSE mount, registry sources and build-script output
+trees, and retains them until all invocation descendants exit.
 
-Final target aliases are caller-owned mutable publication paths, not runtime
-inputs. For `cargo run`, `cargo test`, `cargo bench`, fresh Nextest run/bench, and
-Nextest archive creation, the managed launcher selects a private final target
-and keeps it alive until all execution descendants exit. The exclusive
-runtime uses a stable private final path even with caller-retained
-intermediates, preserving literal CARGO_BIN_EXE paths across sessions.
-Cargo itself still
-selects and invokes the configured runner; application/test arguments are
-unchanged. This prevents a different workspace from replacing a final
-executable while the runner is waiting to open it. Execution leases own the complete intermediate transaction, including test
-binaries, generated files and build-script outputs, and reclaim it with the
-private final target. Exclusive managed runtimes use the same actual
-primary build directory for both compile-only and executing invocations,
-including their recursive Cargo template. Each invocation still owns its
-own private /tmp, so there is no need to introduce a workspace hash or
-a second execution-only build-script coordinate for its top-level Cargo.
-This preserves literal OUT_DIR and generated source paths across command
-types and relocated workspaces. Even two exclusive runtimes with equal
-literal paths must not share those mutable execution inputs. Stable runtime
-paths permit compiler CAS reuse without sharing mutable execution fingerprints. The caller must not
-concurrently mutate or clean the same retained workspace transaction.
-`build`, `test --no-run`, `bench --no-run`, and compile-only Nextest
-commands retain publication semantics. Test harness paths reported by
-`--no-run` and Nextest list are durable even without an explicit retained
-root: the launcher uses the scoped configured build/target directory rather
-than a temporary lease. These intentionally exported inputs belong to the
-caller; use distinct publication targets for concurrently used inventories.
-Nextest archive creation publishes only the archive from a private transaction.
+Compile-only builds publish final outputs in the selected target directory.
+The directory has a cache marker and an exclusive ownership lock; cleaning
+keeps the directory inode stable. Executing `run` and `test` instead use a
+private final root inside the invocation lease, preserving their generated
+data, test scratch and embedded child executable paths while other builds
+publish to public targets. A configured runner receives the actual
+invocation-owned executable, package working directory and original
+program arguments. Runtime-primary sessions have equal literal paths but
+independent mount namespaces and ownership. Nested native builds use their
+own leases; compiler-internal parent target coordinates are not inherited
+as caller-selected output directories.
 
-For fresh Nextest runs, benchmarks, listings and archives, the runtime
-profile uses Nextest's own forwarded Cargo unit graph. Discovery does not
-execute tests or build scripts, and archive discovery queries the equivalent
-list operation without creating an archive. Nextest owns build scope and
-rerun selection; the same package inventory and immutable runtime
-requirement collector used by ordinary Cargo consumes that graph.
-Prebuilt Nextest runs use the caller's explicit runtime declarations.
-Nextest runs from prebuilt metadata or archives retain their explicitly supplied inputs. For durable or hardware-qualified execution outside the invocation,
-use an explicit destination bundle. Raw recursive stock Cargo and arbitrary
-external runners own their own target selection; do not share their mutable
-publication paths. A caller-selected final publication directory is also
-the scope of `cargo clean`; do not share it when independent cleanup is
-required.
-
-Stock Cargo's experimental checksum mode does not cover same-mtime changes
-to build-script file inputs. Managed compilation therefore starts a fresh
-intermediate transaction rather than modifying Cargo's private fingerprints
-or selecting the checksum-dependent rustc action identity. This includes
-explicit durable publication roots. Unchanged actions may be submitted again
-but use the content-addressed compiler cache. Within a transaction, raw
-recursive stock Cargo retains its own upstream freshness semantics; arbitrary
-external subcommands and prebuilt inputs remain caller-owned. Independent
-consumers of exported executables must use independent publication targets,
-including for cleanup and subsequent builds.
+There is no Cargo fingerprint database. Each graph describes the actual
+actions and source inputs and reuses compiler CAS results rather than
+trusting timestamps. Compile-only `test --no-run` publishes harnesses in
+the selected target's profile test directory. For execution requiring
+generated data or dynamically linked retained outputs after the build
+exits, explicitly materialize a destination bundle. Independently consumed
+exports need distinct publication directories. Optional Nextest diagnostic
+observation accepts complete prebuilt inventories and performs no build.
 
 Hardware-dependent execution is an explicit separate phase. The managed site
 `cargo --destination-artifacts NEW_DIRECTORY build|test ...` materializes
@@ -2434,9 +2392,9 @@ the selected channel/package metadata. The daemon obtains the declared role
 and executable CAS identity from the admitted mount, not from compiler
 version, sysroot, vendor preprocessing or proxy queries. The mount also
 exposes the small immutable `.sccache-compilers` table to the native Rust
-planner. Native Clippy companions must declare the matching Rust release and
-metadata capability explicitly; a stock Clippy driver is not a native
-companion.
+planner. Clippy uses the official driver and Cargo from the selected Rust
+release; Cargo is required for Clippy metadata lints, not ordinary native
+Rust build execution.
 
 For other managed toolchains, acquire the exact original package archives
 into the local worker store, then compose an installation from a release

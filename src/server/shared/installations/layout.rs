@@ -423,6 +423,7 @@ mod tests {
                 },
             )]),
             Some(&store),
+            &BTreeMap::new(),
         )?;
         let environment = ManagedEnvironment::select(temp.path(), |_| Ok(Some(mounted.proof())))?
             .context("missing image environment")?;

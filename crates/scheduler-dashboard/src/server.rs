@@ -8,16 +8,15 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use axum::{
-    Router,
-    extract::{Path as AxumPath, Query, Request},
-    http::header,
+    Json, Router,
+    extract::{Path as AxumPath, Query},
+    http::{StatusCode, header},
     response::{
-        IntoResponse,
+        Html, IntoResponse,
         sse::{KeepAlive, Sse},
     },
     routing::{get, post},
 };
-use leptos::prelude::*;
 use tower_http::set_header::SetResponseHeaderLayer;
 
 use crate::{
@@ -79,6 +78,7 @@ impl Default for DashboardState {
 }
 
 impl DashboardState {
+    #[cfg(test)]
     pub(crate) fn snapshot(&self) -> DashboardData {
         self.feed.inspect(Clone::clone)
     }
@@ -320,47 +320,54 @@ fn sample_loop(
     }
 }
 
+fn browser_shell() -> String {
+    let assets = format!("/pkg/{}", crate::GENERATION);
+    format!(
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>sccache | Scheduler status</title>
+<link rel="stylesheet" href="{assets}/sccache-dashboard.css">
+<script type="module">import init, {{ mount }} from "{assets}/sccache-dashboard.js"; await init(); mount();</script>
+</head><body><noscript>Scheduler status requires JavaScript to load the Rust/WASM dashboard.</noscript></body></html>"#
+    )
+}
+
+fn trace_error(error: &anyhow::Error) -> (StatusCode, String) {
+    (StatusCode::BAD_REQUEST, error.to_string())
+}
+
 fn router(
     state: DashboardState,
     metrics: metrics::MetricsService,
     traces: traces::TraceService,
     assets: assets::Assets,
 ) -> Router {
-    let _ = any_spawner::Executor::init_tokio();
-    let ssr_state = state.clone();
-    let api_state = state.clone();
-    let options = leptos::config::LeptosOptions::builder()
-        .output_name("sccache-dashboard")
-        .site_pkg_dir(format!("pkg/{}", crate::GENERATION))
-        .build();
-    let render = leptos_axum::render_app_to_stream_with_context(
-        move || provide_context(ssr_state.clone()),
-        move || crate::app::shell(options.clone()),
-    );
-    let trace_rpc = move |request: Request| {
-        let traces = traces.clone();
-        async move {
-            leptos_axum::handle_server_fns_with_context(
-                move || provide_context(traces.clone()),
-                request,
-            )
-            .await
-        }
-    };
+    let detail_service = traces.clone();
     Router::new()
-        .route("/", get(render))
-        .route("/api/trace_search", post(trace_rpc.clone()))
-        .route("/api/trace_detail", post(trace_rpc))
+        .route("/", get(|| async { Html(browser_shell()) }))
         .route(
-            "/api/snapshot",
-            post(move |request: Request| {
-                let state = api_state.clone();
+            "/api/trace_search",
+            post(move |Json(search): Json<crate::traces::TraceSearch>| {
+                let traces = traces.clone();
                 async move {
-                    leptos_axum::handle_server_fns_with_context(
-                        move || provide_context(state.clone()),
-                        request,
-                    )
-                    .await
+                    traces
+                        .search(search)
+                        .await
+                        .map(Json)
+                        .map_err(|error| trace_error(&error))
+                }
+            }),
+        )
+        .route(
+            "/api/trace_detail",
+            post(move |Json(id): Json<String>| {
+                let traces = detail_service.clone();
+                async move {
+                    traces
+                        .detail(id)
+                        .await
+                        .map(Json)
+                        .map_err(|error| trace_error(&error))
                 }
             }),
         )
@@ -625,10 +632,32 @@ mod tests {
             .await?;
         assert!(html.contains("Scheduler status"));
         assert!(html.contains("sccache-dashboard.css"));
-        assert!(html.contains("Scheduler activity"));
+        assert!(html.contains(&format!("/pkg/{}/sccache-dashboard.js", crate::GENERATION)));
+        assert!(!html.contains("/api/snapshot"));
         assert!(!html.contains("id=\"jobs\""));
         assert!(!html.contains("id=\"topology\""));
         assert!(!html.contains("id=\"metrics\""));
+        let response = client
+            .post(format!("{base}/api/trace_search"))
+            .json(&crate::traces::TraceSearch::default())
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            response
+                .text()
+                .await?
+                .contains("trace storage not configured")
+        );
+        let response = client
+            .post(format!("{base}/api/trace_detail"))
+            .json("invalid")
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(response.text().await?.contains("invalid trace ID"));
+        let response = client.post(format!("{base}/api/snapshot")).send().await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
         server.abort();
         Ok(())
     }

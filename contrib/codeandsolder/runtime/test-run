@@ -70,6 +70,12 @@ cp "$here/../sccache-resume" "$root/sccache-resume"
 cat > "$root/runner/sccache-runtime-profile" <<'MOCK'
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ $1 == run-native ]]; then
+    [[ $2 == /usr/local/bin/sccache && $5 == -- ]]
+    # Model the lease owner handing off its selected installation to the
+    # actual runtime attempt. The test stops at profile discovery.
+    exec "$3" --attempt "$4" --managed-rust-root '' "${@:6}"
+fi
 [[ $1 == manifest ]]
 for _ in {1..100}; do
     if [[ -s $TEST_ROOT/probe-pid ]]; then exit 43; fi

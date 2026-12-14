@@ -114,7 +114,6 @@ pub(super) struct NativePreparation {
     client: Arc<NativeCompilerClient>,
     observed: Arc<InvocationDigests>,
     live_link: bool,
-    literal_paths: BTreeSet<PathBuf>,
     #[cfg(all(
         target_env = "gnu",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -129,7 +128,6 @@ impl NativePreparation {
             client,
             observed: Arc::default(),
             live_link: false,
-            literal_paths: BTreeSet::new(),
             planned: None,
             #[cfg(all(
                 target_env = "gnu",
@@ -164,17 +162,6 @@ impl NativePreparation {
             DistInfo::SchedulerStatus(_, status)
                 if status.nonrandomized_address_space_platforms.contains(&self.client.policy.platform)
         )
-    }
-
-    pub(super) const fn literal_paths(&self) -> &BTreeSet<PathBuf> {
-        &self.literal_paths
-    }
-
-    /// Replan coordinates without discarding physical inode observations.
-    /// The memo validates the current descriptor version independently of
-    /// the namespace projection and never spans compiler invocations.
-    pub(super) fn constrain_literal_path(&mut self, path: PathBuf) -> bool {
-        self.literal_paths.insert(path)
     }
 
     /// One resolver for installed-file fingerprints and compiler dependency
@@ -251,7 +238,9 @@ impl NativePreparation {
                     .get(rustix::process::geteuid().as_raw(), reference.session)?;
                 let package = group.retained_package(reference.receipt)?;
                 let provider = ReferenceBlobProvider::retained(reference.session, move |blob| {
-                    Ok(Box::new(group.read(blob)?))
+                    Ok(crate::build_runtime::OpenedBlob::File(
+                        group.read(blob)?.into_parts().0,
+                    ))
                 });
                 package.index.prepare(reference, stem, &provider)?
             }
@@ -320,13 +309,11 @@ impl NativePreparation {
         Ok(None)
     }
 
-    pub(super) fn managed_compiler(&self, executable: &Path) -> Result<Option<ContentId>> {
-        let Some(environment) = self.managed_environment()? else {
-            return Ok(None);
-        };
-        Ok(environment
-            .compiler(executable)?
-            .map(|_| ContentId(environment.id().0)))
+    /// The selected implementation, not the complete execution image.
+    pub(super) fn managed_compiler_identity(&self, executable: &Path) -> Result<Option<ContentId>> {
+        Ok(self
+            .managed_environment()?
+            .and_then(|environment| environment.compiler_identity(executable)))
     }
 
     pub(super) async fn qualify_static_probe(
@@ -852,7 +839,9 @@ impl NativeCompilerClient {
                             blob == reference.blob,
                             "different requested retained content"
                         );
-                        Ok(Box::new(group.read(blob)?))
+                        Ok(crate::build_runtime::OpenedBlob::File(
+                            group.read(blob)?.into_parts().0,
+                        ))
                     },
                 ))
             }
@@ -1159,7 +1148,7 @@ impl NativeCompilerClient {
         }
     }
 
-    fn connect_http(&self) -> Result<NativeCacheClient> {
+    pub(crate) fn connect_http(&self) -> Result<NativeCacheClient> {
         let Endpoint::Direct(endpoint) = &self.endpoint else {
             anyhow::bail!("namespace client cannot authenticate directly with scheduler");
         };
@@ -1180,7 +1169,9 @@ impl NativeCompilerClient {
                     // SAFETY: geteuid only queries process credentials.
                     let (token, group) = client.open_intermediate(unsafe { libc::geteuid() })?;
                     let provider = ReferenceBlobProvider::retained(token, move |blob| {
-                        Ok(Box::new(group.read(blob)?))
+                        Ok(crate::build_runtime::OpenedBlob::File(
+                            group.read(blob)?.into_parts().0,
+                        ))
                     });
                     Ok(StageLease { token, provider })
                 }
@@ -1735,6 +1726,7 @@ struct PreparedToolchain {
     installed: Vec<PreparedTree>,
     runtime_bootstrap: BTreeSet<PathBuf>,
     additional_identity: Option<ContentId>,
+    incremental_identity: ContentId,
     coordinates: dist::PathLayout,
 }
 
@@ -1802,12 +1794,17 @@ fn prepare_managed_toolchain(
             preserves_environment,
             packager.preprocessed_c(opaque),
         );
+        let rust_implementation = packager.managed_rust_identity();
+        let incremental_identity = rust_implementation
+            .or_else(|| environment.compiler_identity(executable))
+            .context("missing admitted compiler identity")?;
         return Ok(Some(PreparedToolchain {
             tree: layout.residual().clone(),
             environment: Some(layout),
             installed: Vec::new(),
             runtime_bootstrap: BTreeSet::new(),
-            additional_identity: Some(ContentId(environment.id().0)),
+            additional_identity: rust_implementation,
+            incremental_identity,
             coordinates: dist::PathLayout::default(),
         }));
     }
@@ -1831,6 +1828,8 @@ fn prepare_toolchain(
         return Ok(toolchain);
     }
     let start = Instant::now();
+    let packager_is_rust = packager.is_rust();
+    let managed_rust = packager.managed_rust_identity();
     let super::packaging::SelectedToolchain {
         package,
         preprocessed_c,
@@ -1887,9 +1886,12 @@ fn prepare_toolchain(
         "native toolchain preparation took {:.3}s",
         start.elapsed().as_secs_f64()
     );
-    let additional_identity = if let Some(environment) = environment {
-        // The fixed base includes all its compiler stages; supplemental
-        // stage code remains bound by the exact prepared root.
+    let incremental_identity = selected_toolchain_identity(managed_rust, &prepared, &installed);
+    let additional_identity = if managed_rust.is_some() || environment.is_some() && packager_is_rust
+    {
+        Some(incremental_identity)
+    } else if let Some(environment) = environment {
+        // A non-managed driver may still use the base's compiler stages.
         let mut digest = crate::util::CompilerKeyHasher::new();
         digest.delimiter(b"native-managed-environment-v1");
         digest.update(&environment.id().0);
@@ -1903,9 +1905,54 @@ fn prepare_toolchain(
         tree: prepared,
         installed,
         additional_identity,
+        incremental_identity,
         coordinates: package.coordinates,
         runtime_bootstrap: package.runtime_bootstrap,
     })
+}
+
+fn selected_toolchain_identity(
+    managed_rust: Option<ContentId>,
+    prepared: &PreparedTree,
+    installed: &[PreparedTree],
+) -> ContentId {
+    managed_rust.map_or_else(
+        || {
+            let mut implementation = crate::util::CompilerKeyHasher::new();
+            implementation.delimiter(b"native-selected-toolchain-v1");
+            implementation.update(&prepared.id().0);
+            for component in installed {
+                implementation.update(&component.id().0);
+            }
+            implementation.finish()
+        },
+        |implementation| rust_runtime_identity(implementation, prepared.manifest()),
+    )
+}
+
+/// The admitted Rust implementation already binds its selected library
+/// components. The remaining prepared runtime carries only actual loader,
+/// helper and explicit additional toolchain inputs. Their content, not the
+/// installation mount path or transport metadata, selects reuse.
+fn rust_runtime_identity(implementation: ContentId, manifest: &TreeManifest) -> ContentId {
+    let files = manifest
+        .entries
+        .values()
+        .filter_map(|entry| {
+            if let crate::build_runtime::TreeEntry::File { blob, .. } = entry {
+                Some(blob.id)
+            } else {
+                None
+            }
+        })
+        .collect::<BTreeSet<_>>();
+    let mut digest = crate::util::CompilerKeyHasher::new();
+    digest.delimiter(b"managed-rust-runtime-v1");
+    digest.update(implementation.as_bytes());
+    for file in files {
+        digest.update(file.as_bytes());
+    }
+    digest.finish()
 }
 
 /// Bind supplementary compiler code to the exact prepared tree, not a
@@ -3614,7 +3661,7 @@ impl CompilerPlan {
             late_link: None,
             runtime_dependencies: runtime_dependencies::policy(observes_runtime),
             rust_argument_offset,
-
+            incremental_toolchain: rust_argument_offset.map(|_| toolchain.incremental_identity),
             early_outputs: std::collections::BTreeSet::new(),
             compiler_result,
             working_inputs: BTreeSet::new(),
@@ -5515,9 +5562,13 @@ mod tests {
             use std::os::fd::AsRawFd;
             let pinned = readers.get(&blob.id).context("missing captured blob")?;
             let file = std::fs::File::open(format!("/proc/self/fd/{}", pinned.as_raw_fd()))?;
-            Ok(Box::new(crate::build_runtime::BlobReader::open(
-                file, encoding,
-            )?))
+            Ok(if encoding == crate::build_runtime::BlobEncoding::Raw {
+                crate::build_runtime::OpenedBlob::File(file)
+            } else {
+                crate::build_runtime::OpenedBlob::Reader(Box::new(
+                    crate::build_runtime::BlobReader::open(file, encoding)?,
+                ))
+            })
         });
         let (mut link_plan, artifact) = link.plan(plan, manifest, producer, &provider)?;
         verify_metadata_retention(&link_plan)?;

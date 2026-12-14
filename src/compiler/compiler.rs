@@ -519,57 +519,44 @@ where
                 any(target_arch = "x86_64", target_arch = "aarch64")
             ))]
             let invocation = invocation.with_selected_driver(selected_driver)?;
-            let mut invocation = invocation;
-            let mut elapsed = Duration::ZERO;
-            loop {
-                let preparation = native.acquire_preparation().await?;
-                let start = Instant::now();
-                activity::phase(Phase::HashInputs);
-                let result = preparation
-                    .scope(self.generate_hash_key(GenerateHashKeyContext {
-                        intent: DiscoveryIntent::Native(invocation.clone()),
-                        creator: &creator,
-                        cwd: cwd.clone(),
-                        env_vars: env_vars.clone(),
-                        pool: &pool,
-                        session: Arc::clone(&session),
-                    }))
-                    .await;
-                debug!(
-                    "[{out_pretty}]: generate_hash_key took {}",
-                    fmt_duration_as_secs(&start.elapsed())
-                );
-                let HashResult { key, compilation } = match result {
-                    Ok(result) => result,
-                    Err(error) => {
-                        return match error.downcast::<ProcessError>() {
-                            Ok(ProcessError(output)) => Ok((CompileResult::Error, output)),
-                            Err(error) => Err(error),
-                        };
-                    }
-                };
-                let start = Instant::now();
-                let result = Box::pin(super::native::compile(
-                    invocation.clone(),
-                    preparation,
-                    cwd.clone(),
-                    compilation,
-                    (mode, &key),
-                    &pool,
-                    reports,
-                ))
+            let preparation = native.acquire_preparation().await?;
+            let start = Instant::now();
+            activity::phase(Phase::HashInputs);
+            let result = preparation
+                .scope(self.generate_hash_key(GenerateHashKeyContext {
+                    intent: DiscoveryIntent::Native(invocation.clone()),
+                    creator: &creator,
+                    cwd: cwd.clone(),
+                    env_vars,
+                    pool: &pool,
+                    session,
+                }))
                 .await;
-                elapsed += start.elapsed();
-                if let Err(error) = &result
-                    && let Some(conflict) =
-                        error.downcast_ref::<super::native::RuntimeLiteralConflict>()
-                    && invocation.constrain_literal_path(conflict.0.clone())
-                {
-                    debug!("[{out_pretty}]: replanning Rust namespace for {conflict}");
-                    continue;
+            debug!(
+                "[{out_pretty}]: generate_hash_key took {}",
+                fmt_duration_as_secs(&start.elapsed())
+            );
+            let HashResult { key, compilation } = match result {
+                Ok(result) => result,
+                Err(error) => {
+                    return match error.downcast::<ProcessError>() {
+                        Ok(ProcessError(output)) => Ok((CompileResult::Error, output)),
+                        Err(error) => Err(error),
+                    };
                 }
-                return result.map(|output| (CompileResult::Native(elapsed), output));
-            }
+            };
+            let start = Instant::now();
+            let result = Box::pin(super::native::compile(
+                invocation,
+                preparation,
+                cwd,
+                compilation,
+                (mode, &key),
+                &pool,
+                reports,
+            ))
+            .await;
+            result.map(|output| (CompileResult::Native(start.elapsed()), output))
         }
     }
 
@@ -1872,12 +1859,16 @@ compiler_version=__VERSION__
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 fn compiler_from_installation<T: CommandCreatorSync>(
-    executable: PathBuf,
-    root: PathBuf,
-    driver: crate::build_runtime::CompilerDriver,
-    digest: ContentId,
+    managed: crate::server::shared::installations::ManagedCompiler,
 ) -> Result<Box<dyn Compiler<T>>> {
     use crate::build_runtime::{CompilerDriver as D, CudaHost};
+    let crate::server::shared::installations::ManagedCompiler {
+        executable,
+        root,
+        driver,
+        digest,
+        rust,
+    } = managed;
     // All driver roles share the same manifest-backed construction, with no
     // subprocess, wrapper qualification or executable digest read.
     macro_rules! c {
@@ -1886,19 +1877,12 @@ fn compiler_from_installation<T: CommandCreatorSync>(
         };
     }
     let compiler: Box<dyn Compiler<T>> = match driver {
-        D::Rust {
+        D::Rust { verbose_version } => Box::new(Rust::from_installation(
+            executable,
+            root,
             verbose_version,
-            clippy_metadata,
-        } => {
-            if crate::build_runtime::rust_response::is_native_clippy_driver(&executable) {
-                anyhow::ensure!(
-                    clippy_metadata.as_deref()
-                        == Some(sccache_rust_build::CLIPPY_METADATA_CAPABILITY),
-                    "native Clippy has no matching declared metadata ABI"
-                );
-            }
-            Box::new(Rust::from_installation(executable, root, verbose_version)?)
-        }
+            rust.context("missing managed Rust implementation")?,
+        )?),
         D::Gcc { version, cxx } => c!(Gcc {
             gplusplus: cxx,
             version: Some(version),
@@ -1986,27 +1970,24 @@ where
     if let Some(memo) = &discovery.native_probes {
         let executable = cwd.join(executable);
         let memo = Arc::clone(memo);
-        if let Some(managed) = super::preparation::blocking(pool, move || {
-            if let Some(environment) = memo.managed_environment()?
+        let managed = super::preparation::blocking(pool, move || {
+            let environment = memo.managed_environment()?;
+            if let Some(environment) = &environment
                 && let Some(compiler) = environment.compiler(&executable)?
             {
                 return Ok(Some(compiler));
             }
-            crate::server::shared::installations::compiler_descriptor(&executable, |root| {
+            let compiler = crate::server::shared::installations::compiler_descriptor(&executable, |root| {
                 memo.installation(root)
-            })
+            })?;
+            anyhow::ensure!(compiler.is_some() || environment.is_none(),
+                "compiler {} is not part of the selected managed environment or an admitted installation",
+                executable.display());
+            Ok(compiler)
         })
-        .await??
-        {
-            return Ok((
-                compiler_from_installation(
-                    managed.executable,
-                    managed.root,
-                    managed.driver,
-                    managed.digest,
-                )?,
-                None,
-            ));
+        .await??;
+        if let Some(managed) = managed {
+            return Ok((compiler_from_installation(managed)?, None));
         }
     }
     let pool = pool.clone();
@@ -2454,8 +2435,7 @@ mod test {
         assert!(is_rustc_like("/path/to/clippy-driver.exe"));
         assert!(is_rustc_like("/PATH/TO/CLIPPY-DRIVER.EXE"));
         assert!(is_rustc_like("/Path/To/Clippy-Driver.Exe"));
-        assert!(is_rustc_like("/path/to/sccache-clippy-driver"));
-        assert!(is_rustc_like("/PATH/TO/SCCACHE-CLIPPY-DRIVER.EXE"));
+        assert!(!is_rustc_like("/PATH/TO/SCCACHE-CLIPPY-DRIVER.EXE"));
         assert!(!is_rustc_like("rust"));
         assert!(!is_rustc_like("RUST"));
     }
@@ -2611,7 +2591,7 @@ LLVM version: 6.0",
     }
 
     #[test]
-    fn test_compiler_version_affects_hash() -> Result<()> {
+    fn compiler_content_not_reported_version_identifies_result() -> Result<()> {
         let f = TestFixture::new();
         let clang = f.mk_bin("clang")?;
         let creator = new_creator();
@@ -2622,45 +2602,51 @@ LLVM version: 6.0",
         // Write a dummy input file so the preprocessor cache mode can work
         std::fs::write(f.tempdir.path().join("foo.c"), "whatever")?;
 
-        let results = [11, 12]
-            .iter()
-            .map(|version| -> Result<_> {
-                let output = format!("compiler_id=clang\ncompiler_version=\"{version}.0.0\"");
-                next_command(&creator, Ok(MockChild::new(exit_status(0), output, "")));
-                next_assembler(&creator, "GNU assembler (GNU Binutils) 2.42", "");
-                let c = detect_compiler(
-                    creator.clone(),
-                    &clang,
-                    f.tempdir.path(),
-                    &[],
-                    &[],
+        let results = [
+            (11, "implementation-a"),
+            (12, "implementation-a"),
+            (12, "implementation-b"),
+        ]
+        .iter()
+        .map(|(version, implementation)| -> Result<_> {
+            std::fs::write(&clang, implementation)?;
+            let output = format!("compiler_id=clang\ncompiler_version=\"{version}.0.0\"");
+            next_command(&creator, Ok(MockChild::new(exit_status(0), output, "")));
+            next_assembler(&creator, "GNU assembler (GNU Binutils) 2.42", "");
+            let c = detect_compiler(
+                creator.clone(),
+                &clang,
+                f.tempdir.path(),
+                &[],
+                &[],
+                pool,
+                CompilerDiscovery::default(),
+            )
+            .wait()?
+            .0;
+            next_command(
+                &creator,
+                Ok(MockChild::new(exit_status(0), "preprocessor output", "")),
+            );
+            let mut hasher = match c.parse_arguments(&arguments, ".".as_ref(), &[]) {
+                CompilerArguments::Ok(h) => h,
+                o => bail!("Bad result from parse_arguments: {o:?}"),
+            };
+            hasher
+                .generate_hash_key(GenerateHashKeyContext {
+                    intent: DiscoveryIntent::KeyOnly,
+                    creator: &creator,
+                    cwd: cwd.to_path_buf(),
+                    env_vars: vec![],
                     pool,
-                    CompilerDiscovery::default(),
-                )
-                .wait()?
-                .0;
-                next_command(
-                    &creator,
-                    Ok(MockChild::new(exit_status(0), "preprocessor output", "")),
-                );
-                let mut hasher = match c.parse_arguments(&arguments, ".".as_ref(), &[]) {
-                    CompilerArguments::Ok(h) => h,
-                    o => bail!("Bad result from parse_arguments: {o:?}"),
-                };
-                hasher
-                    .generate_hash_key(GenerateHashKeyContext {
-                        intent: DiscoveryIntent::KeyOnly,
-                        creator: &creator,
-                        cwd: cwd.to_path_buf(),
-                        env_vars: vec![],
-                        pool,
-                        session: CompilationSession::for_test(),
-                    })
-                    .wait()
-            })
-            .collect::<Result<Vec<_>>>()?;
-        assert_eq!(results.len(), 2);
-        assert_ne!(results[0].key, results[1].key);
+                    session: CompilationSession::for_test(),
+                })
+                .wait()
+        })
+        .collect::<Result<Vec<_>>>()?;
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0].key, results[1].key);
+        assert_ne!(results[1].key, results[2].key);
         Ok(())
     }
 
@@ -2971,7 +2957,6 @@ LLVM version: 6.0",
                 "rustc",
                 D::Rust {
                     verbose_version: rust_version.into(),
-                    clippy_metadata: None,
                 },
                 CompilerKind::Rust,
             ),

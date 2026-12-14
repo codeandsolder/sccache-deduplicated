@@ -107,10 +107,14 @@ jobs:
           case "$MODE" in
             cargo-artifacts|cargo-incremental) cargo_flags+=(-Z checksum-freshness) ;;
           esac
+          features=sccache/dist-tests,sccache/gpu-cas,sccache/direct-metrics,sccache/scheduler-dashboard
+          if rg -q '^btls-source-build = ' Cargo.toml; then
+            features+=,sccache/btls-source-build
+          fi
           command time -v -o "$RUNNER_TEMP/compile-time.txt" cargo nextest list "${cargo_flags[@]}" \
             --locked --workspace --target x86_64-unknown-linux-gnu \
             --no-default-features \
-            --features sccache/dist-tests,sccache/gpu-cas,sccache/direct-metrics,sccache/scheduler-dashboard,sccache-dashboard/ssr \
+            --features "$features" \
             --lib --bins --test native_dist --list-type binaries-only --message-format json \
             > "$RUNNER_TEMP/inventory.json"
           {

@@ -28,9 +28,13 @@ unfinished gates are awaited, and failed gates prevent publication. The
 publisher rechecks the latest exact-SHA CI results after its publication
 queue. This also applies when reusing release build artifacts. The
 selected source must contain the release validation scripts.
-Three independent Ubuntu 24.04 jobs compile the optimized test archive,
-link the native executable with final-target fat LTO, and compile the browser
-WASM, JS and CSS. All compiler jobs use mandatory managed sccache. The package
+The Ubuntu 24.04 BTLS producer restores an exact native package by locked
+BTLS revision (including its locked generator), hosted runner image, target
+CPU/CRT profile and package-format version. On a miss it builds and link-tests the package
+once with managed sccache. Both the optimized test archive and the final
+native executable consume that same artifact, without compiling bindgen or
+CMake. The browser WASM, JS and CSS build is independent of the native
+package lane. All compiler jobs use mandatory managed sccache. The package
 job attaches the verified browser generation to a non-loadable ELF resource
 section without relinking. Every fleet role receives that same portable
 executable. Core integration tests start as soon as the test archive is ready;

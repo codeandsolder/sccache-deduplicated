@@ -281,16 +281,15 @@ impl TreeIngress {
         #[cfg(test)]
         self.store.observe_tree_charge();
         let id = tree.id();
-        let charge =
-            usize::try_from(sccache_binary_codec::encoding().encoded_size(tree.manifest())?)?
-                .checked_add(
-                    tree.blobs()
-                        .len()
-                        .checked_mul(128)
-                        .context("tree ingress metadata overflow")?,
-                )
-                .and_then(|bytes| bytes.checked_add(256))
-                .context("tree ingress metadata overflow")?;
+        let charge = usize::try_from(tree.encoded_size())?
+            .checked_add(
+                tree.blobs()
+                    .len()
+                    .checked_mul(128)
+                    .context("tree ingress metadata overflow")?,
+            )
+            .and_then(|bytes| bytes.checked_add(256))
+            .context("tree ingress metadata overflow")?;
         let session = {
             let mut registry = self.registry()?;
             if let Some(entry) = registry.entries.get(&ticket) {
@@ -501,12 +500,10 @@ impl TreeIngress {
             return Err(error);
         }
         let Pending { tree, transfer } = *pending;
-        let published = async {
-            let lease = transfer.publish_async(&self.store, tree).await?;
-            let store = self.store.clone();
-            tokio::task::spawn_blocking(move || store.remember_shared_tree(lease)).await?
-        }
-        .await;
+        let published = transfer
+            .publish_async(&self.store, tree)
+            .await
+            .map(Arc::new);
         let mut state = Self::session(&session)?;
         ensure!(
             matches!(state.phase, Phase::Publishing(_)),
@@ -630,7 +627,7 @@ impl TreeIngress {
                         let manifest = service
                             .store
                             .incremental_seed(identity)?
-                            .map(|lease| Arc::new(lease.manifest().clone()));
+                            .map(|lease| lease.shared_manifest());
                         #[cfg(not(target_os = "linux"))]
                         let manifest = {
                             let _ = identity;
@@ -1087,7 +1084,8 @@ mod tests {
             let Phase::Ready(warm) = &session.phase else {
                 anyhow::bail!("resident input should be ready");
             };
-            let same = Arc::ptr_eq(warm, &lease);
+            let same = std::ptr::eq(warm.manifest(), lease.manifest())
+                && std::ptr::eq(warm.blobs(), lease.blobs());
             drop(session);
             assert!(same);
         }

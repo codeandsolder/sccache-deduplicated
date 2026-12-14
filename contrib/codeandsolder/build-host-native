@@ -17,7 +17,7 @@ source contrib/codeandsolder/release-protocol.env
 migration_requirements=$(contrib/codeandsolder/host-native-metadata source-contract contrib/codeandsolder | sed -n 's/^migration_requirements=//p')
 rust_toolchain=$(scripts/repository-rust-toolchain)
 host_fingerprint="$(contrib/codeandsolder/host-native-metadata fingerprint)"
-features=dist-client,dist-server,direct-metrics,scheduler-dashboard
+features=dist-client,dist-server,direct-metrics,scheduler-dashboard,trace-export
 target="$(rustc +"$rust_toolchain" -vV | sed -n 's/^host: //p')"
 [[ -n "$target" ]]
 tmp="$(mktemp -d "$(dirname -- "$output")/.sccache-build.XXXXXXXX")"
@@ -30,6 +30,8 @@ export CFLAGS="-march=native" CXXFLAGS="-march=native"
 export SCCACHE_START_SERVER=0 SCCACHE_NO_AUTO_START_SERVER=1
 rustup target add --toolchain "$rust_toolchain" wasm32-unknown-unknown
 (
+    scripts/btls-native-package build "$tmp/btls-native" "$target" "$rust_toolchain"
+    BORING_BSSL_PATH="$tmp/btls-native" BORING_BSSL_ASSUME_PATCHED=1 \
     CARGO_TARGET_DIR="$tmp/native-target" env -u RUSTC -u RUSTDOC cargo +"$rust_toolchain" build --locked --release --target "$target" --no-default-features --features "$features" --bin sccache
 ) &
 native_pid=$!

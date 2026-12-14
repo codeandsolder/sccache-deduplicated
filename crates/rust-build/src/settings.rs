@@ -43,49 +43,28 @@ impl CompilerFlags {
 
 fn output(command: &mut Command) -> Result<String> {
     let result = command.output()?;
+    query_output(command.get_program(), result)
+}
+
+fn query_output(program: &OsStr, result: std::process::Output) -> Result<String> {
     ensure!(
         result.status.success(),
         "{}: {}",
-        command.get_program().to_string_lossy(),
+        program.to_string_lossy(),
         String::from_utf8_lossy(&result.stderr)
     );
     Ok(String::from_utf8(result.stdout)?.trim_end().to_owned())
 }
 
-/// Resolve the explicitly selected tool or the active toolchain executable.
-///
-/// # Errors
-/// Unavailable executable or failed toolchain selection.
-pub fn tool(
-    name: &str,
-    explicit: Option<&Path>,
-    toolchain: Option<&str>,
-    cwd: &Path,
-) -> Result<PathBuf> {
-    let path = std::env::var_os("PATH");
-    if let Some(executable) = explicit {
-        return Ok(which::which_in(executable, path, cwd)?);
-    }
-    // A missing rustup executable permits an ordinary system installation.
-    // A present but failing rustup must not silently change the toolchain.
-    let rustup = match which::which_in("rustup", path.clone(), cwd) {
-        Ok(rustup) => rustup,
-        Err(which::Error::CannotFindBinaryPath) if toolchain.is_none() => {
-            return Ok(which::which_in(name, path, cwd)?);
-        }
-        Err(error) => return Err(error.into()),
-    };
-    let mut command = Command::new(rustup);
-    command.current_dir(cwd).arg("which");
-    if let Some(toolchain) = toolchain {
-        command.args(["--toolchain", toolchain]);
-    }
-    let executable = PathBuf::from(output(command.arg(name))?);
-    ensure!(
-        executable.is_absolute() && executable.is_file(),
-        "rustup returned an invalid {name} executable"
-    );
-    Ok(executable)
+/// The executor owns the lifetime and memo policy of synthetic compiler
+/// queries. The planner supplies the exact effective command and never
+/// needs to know how its answer was obtained.
+pub trait CompilerQueries: std::fmt::Debug + Send + Sync {
+    /// Run a source-free target or output naming query with empty stdin.
+    ///
+    /// # Errors
+    /// The selected compiler or query service failed.
+    fn query(&self, command: &mut Command) -> Result<std::process::Output>;
 }
 
 /// Select a companion executable from the actual compiler installation.
@@ -105,8 +84,7 @@ pub fn installation_tool(root: &Path, name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Native Clippy is a companion of the exact selected Rust installation.
-/// Never select the stock driver or another toolchain as a fallback.
+/// Read the compiler roles declared by the selected installation.
 fn installation_compilers(root: &Path) -> Result<Option<sccache_build::CompilerDescriptors>> {
     match std::fs::File::open(root.join(sccache_build::COMPILER_METADATA_PATH)) {
         Ok(file) => Ok(Some(sccache_build::read_compiler_descriptors(file)?)),
@@ -145,40 +123,22 @@ fn installation_compilers(root: &Path) -> Result<Option<sccache_build::CompilerD
     }
 }
 
-fn native_clippy(sysroot: &Path, cwd: &Path, version: &str) -> Result<PathBuf> {
-    let driver = installation_tool(sysroot, "sccache-clippy-driver")
-        .context("install the native Clippy companion for the selected Rust toolchain")?;
-    if let Some(compilers) = installation_compilers(sysroot)? {
-        use sccache_build::CompilerDriver;
-        let key = format!("bin/sccache-clippy-driver{}", std::env::consts::EXE_SUFFIX);
-        let Some(CompilerDriver::Rust {
-            verbose_version,
-            clippy_metadata,
-        }) = compilers.get(key.as_bytes())
+fn clippy_tools(root: &Path, version: &str) -> Result<(PathBuf, PathBuf)> {
+    let driver = installation_tool(root, "clippy-driver")?;
+    let cargo = installation_tool(root, "cargo")?;
+    if let Some(compilers) = installation_compilers(root)? {
+        let key = format!("bin/clippy-driver{}", std::env::consts::EXE_SUFFIX);
+        let Some(sccache_build::CompilerDriver::Rust { verbose_version }) =
+            compilers.get(key.as_bytes())
         else {
-            bail!("native Clippy not declared in installation metadata");
+            bail!("Clippy not declared in installation metadata");
         };
         ensure!(
-            clippy_metadata.as_deref() == Some(crate::CLIPPY_METADATA_CAPABILITY)
-                && verbose_version == version,
-            "native Clippy compiler or metadata contract mismatch"
+            verbose_version == version,
+            "Clippy compiler release mismatch"
         );
-        return Ok(driver);
     }
-    let probe = |argument: &str| output(Command::new(&driver).current_dir(cwd).arg(argument));
-    ensure!(
-        probe("--sccache-clippy-metadata-version")? == crate::CLIPPY_METADATA_CAPABILITY,
-        "unsupported native Clippy metadata contract"
-    );
-    ensure!(
-        probe("-vV")? == version,
-        "native Clippy compiler version mismatch"
-    );
-    ensure!(
-        PathBuf::from(probe("--print=sysroot")?).canonicalize()? == sysroot,
-        "native Clippy reported a different sysroot"
-    );
-    Ok(driver)
+    Ok((driver, cargo))
 }
 
 /// Compiler identity is sufficient for dependency version resolution. Target
@@ -192,38 +152,41 @@ pub struct CompilerIdentity {
 }
 
 impl CompilerIdentity {
-    /// Select the compiler and read its version without target probes.
+    /// Inspect an explicitly supplied executable, never an implicit Rustup selection.
     ///
     /// # Errors
-    /// Missing compiler or invalid version response.
-    pub fn discover(cwd: &Path, rustc: Option<&Path>, toolchain: Option<&str>) -> Result<Self> {
-        Self::inspect(cwd, tool("rustc", rustc, toolchain, cwd)?, None)
+    /// Missing executable or invalid version response.
+    pub fn from_executable(cwd: &Path, rustc: &Path) -> Result<Self> {
+        let rustc = cwd.join(rustc);
+        ensure!(
+            rustc.is_file(),
+            "explicit compiler is not a file: {}",
+            rustc.display()
+        );
+        Self::inspect(cwd, rustc, None)
     }
 
-    /// Select a compiler in an explicitly pinned installation.
+    #[cfg(test)]
+    pub(crate) fn test_toolchain(cwd: &Path) -> Result<Self> {
+        Self::from_executable(cwd, &crate::test_support::rustc()?)
+    }
+
+    /// Select a compiler in a declared immutable installation.
     ///
     /// # Errors
     /// Invalid installation, escaping executable or incompatible sysroot.
     pub fn from_root(cwd: &Path, root: &Path) -> Result<Self> {
         let root = cwd.join(root).canonicalize()?;
         let compiler = installation_tool(&root, "rustc")?;
-        if let Some(compilers) = installation_compilers(&root)? {
-            let key = format!("bin/rustc{}", std::env::consts::EXE_SUFFIX);
-            let Some(sccache_build::CompilerDriver::Rust {
-                verbose_version, ..
-            }) = compilers.get(key.as_bytes())
-            else {
-                bail!("rustc not declared in installation metadata");
-            };
-            return Self::from_version(cwd, compiler, Some(root), verbose_version.clone());
-        }
-        let sysroot = compiler_sysroot(&compiler, cwd)?;
-        ensure!(
-            sysroot == root,
-            "rustc reported a different sysroot: {}",
-            sysroot.display()
-        );
-        Self::inspect(cwd, compiler, Some(sysroot))
+        let compilers =
+            installation_compilers(&root)?.context("missing managed compiler descriptors")?;
+        let key = format!("bin/rustc{}", std::env::consts::EXE_SUFFIX);
+        let Some(sccache_build::CompilerDriver::Rust { verbose_version }) =
+            compilers.get(key.as_bytes())
+        else {
+            bail!("rustc not declared in installation metadata");
+        };
+        Self::from_version(cwd, compiler, Some(root), verbose_version.clone())
     }
 
     fn inspect(cwd: &Path, rustc: PathBuf, sysroot: Option<PathBuf>) -> Result<Self> {
@@ -233,9 +196,8 @@ impl CompilerIdentity {
             && let Some(compilers) = installation_compilers(root)?
         {
             let key = format!("bin/rustc{}", std::env::consts::EXE_SUFFIX);
-            let Some(sccache_build::CompilerDriver::Rust {
-                verbose_version, ..
-            }) = compilers.get(key.as_bytes())
+            let Some(sccache_build::CompilerDriver::Rust { verbose_version }) =
+                compilers.get(key.as_bytes())
             else {
                 bail!("rustc not declared in installation metadata");
             };
@@ -346,8 +308,12 @@ impl Toolchain {
         )
     }
 
-    pub(crate) fn clippy(&self) -> Result<PathBuf> {
-        native_clippy(&self.companion_root()?, &self.probe_cwd, &self.version)
+    /// Official driver and Cargo from the selected Rust release.
+    ///
+    /// # Errors
+    /// Missing tools or inconsistent installation descriptors.
+    pub fn clippy(&self) -> Result<(PathBuf, PathBuf)> {
+        clippy_tools(&self.companion_root()?, &self.version)
     }
 
     pub(crate) fn rustdoc(&self) -> Result<PathBuf> {
@@ -385,6 +351,7 @@ impl Toolchain {
     ) -> Result<Vec<FilenamePattern>> {
         let mut command = Command::new(&self.rustc);
         command
+            .current_dir(&self.probe_cwd)
             .env_clear()
             .envs(&settings.environment)
             .args(self.rustflags(host))
@@ -405,7 +372,8 @@ impl Toolchain {
             command.arg("--target").arg(target);
         }
         command.arg("-").stdin(std::process::Stdio::null());
-        output(&mut command)?
+        settings
+            .compiler_query(&mut command)?
             .lines()
             .map(FilenamePattern::parse)
             .collect()
@@ -459,7 +427,7 @@ fn resolve_platform(
         if let Some(target) = target {
             command.arg("--target").arg(target);
         }
-        let cfg = output(&mut command)?;
+        let cfg = settings.compiler_query(&mut command)?;
         let platform = Platform::parse(triple.to_owned(), &cfg)?;
         let next = settings.rustflags(&platform, host, explicit_target)?;
         if selected == next {
@@ -474,6 +442,7 @@ pub struct Settings {
     pub environment: BTreeMap<OsString, OsString>,
     invocation_environment: BTreeMap<OsString, OsString>,
     pub document: Table,
+    compiler_queries: Option<Arc<dyn CompilerQueries>>,
 }
 
 fn merge(parent: &mut Table, child: Table) -> Result<()> {
@@ -640,6 +609,20 @@ fn configured_flags(
 }
 
 impl Settings {
+    /// Use the executor's compiler query service for native planning.
+    pub fn set_compiler_queries(&mut self, queries: Arc<dyn CompilerQueries>) {
+        self.compiler_queries = Some(queries);
+    }
+
+    fn compiler_query(&self, command: &mut Command) -> Result<String> {
+        let result = if let Some(queries) = &self.compiler_queries {
+            queries.query(command)?
+        } else {
+            command.output()?
+        };
+        query_output(command.get_program(), result)
+    }
+
     /// Merge configuration layers and the invocation environment.
     ///
     /// # Errors
@@ -663,6 +646,7 @@ impl Settings {
             environment: invocation_environment.clone(),
             invocation_environment,
             document: Table::new(),
+            compiler_queries: None,
         };
         let paths = import_root.into_iter().map(Path::to_path_buf).chain(
             cwd.ancestors()
@@ -969,36 +953,98 @@ mod installation_tests {
     use std::os::unix::fs::symlink;
 
     #[test]
-    fn native_clippy_requires_the_selected_compiler_and_contract() -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
+    fn managed_planner_routes_cfg_and_filename_queries_through_selected_service() -> Result<()> {
+        use std::{
+            os::unix::process::ExitStatusExt as _,
+            process::{ExitStatus, Output},
+            sync::Mutex,
+        };
+
+        #[derive(Debug, Default)]
+        struct Queries {
+            seen: Mutex<Vec<(PathBuf, PathBuf, Vec<OsString>)>>,
+        }
+
+        impl CompilerQueries for Queries {
+            fn query(&self, command: &mut Command) -> Result<Output> {
+                let arguments = command.get_args().map(OsString::from).collect::<Vec<_>>();
+                let stdout = if arguments.iter().any(|arg| arg == "--print=file-names") {
+                    b"libsccache_probe-sccache_tag.rlib\n".to_vec()
+                } else {
+                    b"unix\n".to_vec()
+                };
+                self.seen
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("query log poisoned"))?
+                    .push((
+                        PathBuf::from(command.get_program()),
+                        command
+                            .get_current_dir()
+                            .context("missing query cwd")?
+                            .to_owned(),
+                        arguments,
+                    ));
+                Ok(Output {
+                    status: ExitStatus::from_raw(0),
+                    stdout,
+                    stderr: Vec::new(),
+                })
+            }
+        }
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        fs::create_dir(root.join("bin"))?;
+        let rustc = root.join("bin/rustc");
+        fs::write(
+            &rustc,
+            b"not an executable; the service supplies compiler facts",
+        )?;
+        sccache_build::write_compiler_descriptors(
+            fs::File::create(root.join(sccache_build::COMPILER_METADATA_PATH))?,
+            &BTreeMap::from([(
+                sccache_build::TreePath::new(b"bin/rustc".to_vec())?,
+                sccache_build::CompilerDriver::Rust {
+                    verbose_version:
+                        "rustc 1.99.0\nrelease: 1.99.0\nhost: x86_64-unknown-linux-gnu\n".into(),
+                },
+            )]),
+        )?;
+        let mut settings = Settings::default();
+        let queries = Arc::new(Queries::default());
+        settings.set_compiler_queries(queries.clone());
+        let toolchain = CompilerIdentity::from_root(&root, &root)?.platforms(None, &settings)?;
+        assert!(toolchain.host.matches("cfg(unix)")?);
+        let patterns = toolchain.filenames(&["rlib".into()], true, false, &settings)?;
+        assert_eq!(patterns[0].render("demo", Some("tag")), "libdemo-tag.rlib");
+        let seen = queries
+            .seen
+            .lock()
+            .map_err(|_| anyhow::anyhow!("query log poisoned"))?;
+        assert_eq!(seen.len(), 2);
+        for (program, cwd, _) in seen.iter() {
+            assert_eq!(program, &rustc);
+            assert_eq!(cwd, &root);
+        }
+        assert_eq!(seen[0].2, ["--print", "cfg"]);
+        assert!(seen[1].2.iter().any(|arg| arg == "--print=file-names"));
+        drop(seen);
+        Ok(())
+    }
+
+    #[test]
+    fn stock_clippy_requires_cargo_in_the_selected_installation() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
         let bin = root.join("bin");
         fs::create_dir(&bin)?;
-        let driver = bin.join("sccache-clippy-driver");
-        let fixture = |capability: &str, version: &str, sysroot: &Path| -> Result<()> {
-            let script = format!(
-                "#!/bin/sh\ncase \"$1\" in\n--sccache-clippy-metadata-version) printf '%s\\n' {capability:?};;\n-vV) printf '%s\\n' {version:?};;\n--print=sysroot) printf '%s\\n' {sysroot:?};;\n*) exit 1;;\nesac\n"
-            );
-            fs::write(&driver, script)?;
-            fs::set_permissions(&driver, fs::Permissions::from_mode(0o755))?;
-            Ok(())
-        };
         fs::write(bin.join("clippy-driver"), b"stock driver")?;
-        assert!(native_clippy(&root, &root, "selected version").is_err());
-        fixture("unknown ABI", "selected version", &root)?;
-        assert!(native_clippy(&root, &root, "selected version").is_err());
-        fixture(
-            crate::CLIPPY_METADATA_CAPABILITY,
-            "different version",
-            &root,
-        )?;
-        assert!(native_clippy(&root, &root, "selected version").is_err());
-        fixture(crate::CLIPPY_METADATA_CAPABILITY, "selected version", &bin)?;
-        assert!(native_clippy(&root, &root, "selected version").is_err());
-        fixture(crate::CLIPPY_METADATA_CAPABILITY, "selected version", &root)?;
-        assert_eq!(native_clippy(&root, &root, "selected version")?, driver);
-        assert_eq!(fs::read(bin.join("clippy-driver"))?, b"stock driver");
+        assert!(clippy_tools(&root, "selected version").is_err());
+        fs::write(bin.join("cargo"), b"stock cargo")?;
+        assert_eq!(
+            clippy_tools(&root, "selected version")?,
+            (bin.join("clippy-driver"), bin.join("cargo"))
+        );
         Ok(())
     }
 
@@ -1026,7 +1072,7 @@ esac
         fs::set_permissions(&rustc, fs::Permissions::from_mode(0o755))?;
         let settings = Settings::default();
         let toolchain =
-            CompilerIdentity::discover(&root, Some(&rustc), None)?.platforms(None, &settings)?;
+            CompilerIdentity::from_executable(&root, &rustc)?.platforms(None, &settings)?;
         assert_eq!(fs::read_to_string(&probe_log)?, "-vV\n--print cfg\n");
         assert!(toolchain.rustdoc().is_err());
         assert_eq!(
@@ -1036,13 +1082,21 @@ esac
         fs::write(bin.join("rustdoc"), b"selected companion")?;
         assert_eq!(toolchain.rustdoc()?, bin.join("rustdoc"));
         fs::write(&probe_log, b"")?;
+        assert!(CompilerIdentity::from_root(&root, &root).is_err());
+        assert_eq!(fs::read_to_string(&probe_log)?, "");
+        sccache_build::write_compiler_descriptors(
+            fs::File::create(root.join(sccache_build::COMPILER_METADATA_PATH))?,
+            &BTreeMap::from([(
+                sccache_build::TreePath::new(b"bin/rustc".to_vec())?,
+                sccache_build::CompilerDriver::Rust {
+                    verbose_version:
+                        "rustc 1.99.0\nrelease: 1.99.0\nhost: x86_64-unknown-linux-gnu\n".into(),
+                },
+            )]),
+        )?;
         let pinned = CompilerIdentity::from_root(&root, &root)?.platforms(None, &settings)?;
         assert_eq!(pinned.rustdoc()?, bin.join("rustdoc"));
-        // Pinned installations verify once up front, not again at lowering.
-        assert_eq!(
-            fs::read_to_string(&probe_log)?,
-            "--print=sysroot\n-vV\n--print cfg\n"
-        );
+        assert_eq!(fs::read_to_string(&probe_log)?, "--print cfg\n");
         Ok(())
     }
 
@@ -1054,21 +1108,20 @@ esac
         fs::create_dir(root.join("bin"))?;
         // Non-executable bytes ensure any subprocess query fails the test.
         fs::write(root.join("bin/rustc"), b"rustc")?;
-        fs::write(root.join("bin/sccache-clippy-driver"), b"clippy")?;
+        fs::write(root.join("bin/clippy-driver"), b"clippy")?;
+        fs::write(root.join("bin/cargo"), b"cargo")?;
         let version = "rustc 1.102.0-nightly (abc 2026-12-02)\nhost: x86_64-unknown-linux-gnu\nrelease: 1.102.0-nightly\n";
         let descriptors = BTreeMap::from([
             (
                 TreePath::new(b"bin/rustc".to_vec())?,
                 CompilerDriver::Rust {
                     verbose_version: version.into(),
-                    clippy_metadata: None,
                 },
             ),
             (
-                TreePath::new(b"bin/sccache-clippy-driver".to_vec())?,
+                TreePath::new(b"bin/clippy-driver".to_vec())?,
                 CompilerDriver::Rust {
                     verbose_version: version.into(),
-                    clippy_metadata: Some(crate::CLIPPY_METADATA_CAPABILITY.into()),
                 },
             ),
         ]);
@@ -1079,8 +1132,8 @@ esac
         let identity = CompilerIdentity::from_root(&root, &root)?;
         assert_eq!(identity.release(), &Version::parse("1.102.0-nightly")?);
         assert_eq!(
-            native_clippy(&root, &root, version)?,
-            root.join("bin/sccache-clippy-driver")
+            clippy_tools(&root, version)?,
+            (root.join("bin/clippy-driver"), root.join("bin/cargo"))
         );
         Ok(())
     }
@@ -1145,6 +1198,7 @@ FORCED = { value = "child", force = true }
         let mut settings = Settings {
             document: parent,
             invocation_environment: BTreeMap::new(),
+            compiler_queries: None,
             environment: BTreeMap::from([
                 ("PRESERVE".into(), "process".into()),
                 ("FORCED".into(), "process".into()),
@@ -1255,6 +1309,7 @@ rustflags = ["--cfg", "predicate"]
                 "--cfg env".into(),
             )]),
             environment: BTreeMap::from([("RUSTFLAGS".into(), "--cfg child".into())]),
+            ..Settings::default()
         };
         let platform = Platform::parse("test".into(), "unix")?;
         assert_eq!(
@@ -1301,7 +1356,7 @@ rustflags = ["--cfg", "predicate"]
     #[test]
     fn compiler_cfg_reaches_fixed_point_and_rejects_cycles() -> Result<()> {
         let cwd = std::env::current_dir()?;
-        let rustc = tool("rustc", None, None, &cwd)?;
+        let rustc = crate::test_support::rustc()?;
         let settings = Settings {
             document: toml::from_str(
                 r#"

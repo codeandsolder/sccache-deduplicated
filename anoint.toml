@@ -1,0 +1,19 @@
+# Reviewed, intentional provider combinations. Keep the focused overlap gate.
+[[allow_overlap]]
+package = "sccache"
+providers = ["nix", "rustix"]
+reason = "Nix supplies namespaces, process control and interface enumeration; Rustix supplies filesystem and networking operations. Neither covers all current platform APIs."
+
+[[allow_overlap]]
+package = "sccache-build"
+providers = ["nix", "rustix"]
+reason = "Nix supplies ptrace, signal and process discovery; Rustix supplies openat2, file identity, reflinks and other filesystem operations."
+
+[[allow_overlap]]
+package = "sccache-build"
+providers = ["tokio", "compio-runtime"]
+reason = "Tokio runs network/service orchestration; Compio owns a separate completion-based disk I/O executor."
+
+[[allow_workspace_overlap]]
+providers = ["nix", "rustix"]
+reason = "Reviewed complementary syscall APIs in the application and native build runtime."

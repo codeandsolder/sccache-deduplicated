@@ -46,6 +46,8 @@ pub enum Request {
     /// First request on a dedicated authenticated Unix compiler memo channel.
     /// The ordinary framing ends after the readiness response.
     CompilerMemo { namespace_protocol: u32 },
+    /// One-shot authenticated Unix descriptor retrieval.
+    RetainedDescriptor(TransferRequest),
 }
 
 /// A server response.
@@ -98,7 +100,7 @@ pub enum Response {
 /// Maximum application payload in a transfer frame. The framing envelope
 /// stays well below the default 8 MiB IPC frame limit.
 pub const TRANSFER_CHUNK_BYTES: usize = 1024 * 1024;
-pub const NAMESPACE_PROTOCOL_VERSION: u32 = 47;
+pub const NAMESPACE_PROTOCOL_VERSION: u32 = 50;
 /// Bound authorization work and metadata per local IPC frame.
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 pub const MAX_INTERMEDIATE_AUTHORIZATION_BLOBS: usize = 256;
@@ -115,13 +117,30 @@ impl std::fmt::Debug for CompileStdinChunk {
     }
 }
 
+mod owned_bytes {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        bytes: &bytes::Bytes,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(bytes)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<bytes::Bytes, D::Error> {
+        serde_bytes::ByteBuf::deserialize(deserializer).map(|bytes| bytes.into_vec().into())
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub enum TransferRequest {
     // Native action stream: only a connection that completed the native
     // handshake can start one. No scheduler tickets or credentials cross IPC.
     NativeStart,
     NativeRead,
-    NativeWrite(#[serde(with = "serde_bytes")] Vec<u8>),
+    NativeWrite(#[serde(with = "owned_bytes")] bytes::Bytes),
     NativeEnd,
     IntermediateOpen,
     IntermediateAuthorize {
@@ -149,19 +168,30 @@ pub enum TransferRequest {
         session: crate::build_runtime::wire::Ticket,
         originals: Vec<crate::build_runtime::BlobRef>,
     },
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    RustToolchain {
+        request: crate::rust_toolchain::ReleaseRequest,
+        offline: bool,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
 pub enum TransferReply {
     ReadStarted(Option<u64>),
-    Chunk(#[serde(with = "serde_bytes")] Vec<u8>),
+    Chunk(#[serde(with = "owned_bytes")] bytes::Bytes),
     Ack,
     IntermediateOpened(crate::build_runtime::wire::Ticket),
     IntermediateProjected(Vec<crate::build_runtime::OwnerProjection>),
+    #[cfg(all(target_os = "linux", feature = "dist-client"))]
+    RustToolchainRoot(std::path::PathBuf),
 }
 
 impl TransferRequest {
     pub(crate) const fn is_intermediate(&self) -> bool {
+        #[cfg(all(target_os = "linux", feature = "dist-client"))]
+        if matches!(self, Self::RustToolchain { .. }) {
+            return true;
+        }
         matches!(
             self,
             Self::IntermediateOpen
@@ -192,6 +222,8 @@ impl std::fmt::Debug for TransferRequest {
             Self::IntermediatePackageReceipt { .. } => "IntermediatePackageReceipt",
             Self::Abort => "Abort",
             Self::IntermediateProjectArchives { .. } => "IntermediateProjectArchives",
+            #[cfg(all(target_os = "linux", feature = "dist-client"))]
+            Self::RustToolchain { .. } => "RustToolchain",
         };
         f.write_str(name)
     }
@@ -205,6 +237,8 @@ impl std::fmt::Debug for TransferReply {
             Self::Ack => f.write_str("Ack"),
             Self::IntermediateOpened(_) => f.write_str("IntermediateOpened"),
             Self::IntermediateProjected(_) => f.write_str("IntermediateProjected"),
+            #[cfg(all(target_os = "linux", feature = "dist-client"))]
+            Self::RustToolchainRoot(_) => f.write_str("RustToolchainRoot"),
         }
     }
 }
@@ -536,12 +570,17 @@ mod tests {
 
     #[test]
     fn planned_compiler_request_survives_ipc_without_a_manifest() -> anyhow::Result<()> {
-        use crate::build_runtime::{BuildPath, CompilerPlanRequest};
+        use crate::build_runtime::{BuildPath, CargoMetadataInputs, CompilerPlanRequest};
         use std::collections::BTreeSet;
         let path = |bytes: &[u8]| BuildPath::new(bytes.to_vec());
         let plan = CompilerPlanRequest {
             source: path(b"/source")?,
             registry: None,
+            cargo_metadata: Some(CargoMetadataInputs {
+                cargo_home: path(b"/cargo")?,
+                files: BTreeSet::from([path(b"/source/Cargo.toml")?]),
+                directories: BTreeSet::from([path(b"/cargo/registry")?]),
+            }),
             artifacts: BTreeSet::from([path(b"/target/dependency.rmeta")?]),
             artifact_directories: BTreeSet::from([path(b"/target")?]),
             generated: Some(path(b"/generated")?),
@@ -573,7 +612,7 @@ mod tests {
             .map(|index| index.to_le_bytes()[0])
             .collect::<Vec<_>>();
         {
-            let request = TransferRequest::NativeWrite(payload.clone());
+            let request = TransferRequest::NativeWrite(payload.clone().into());
             let bytes = crate::ipc::encode(&Request::Transfer(request))?;
             assert!(bytes.len() <= payload.len() + 32);
             match crate::ipc::decode(&bytes)? {
@@ -584,7 +623,7 @@ mod tests {
             }
         }
         let bytes = crate::ipc::encode(&Response::Transfer(Ok(TransferReply::Chunk(
-            payload.clone(),
+            payload.clone().into(),
         ))))?;
         assert!(bytes.len() <= payload.len() + 32);
         let Response::Transfer(Ok(TransferReply::Chunk(decoded))) = crate::ipc::decode(&bytes)?

@@ -213,7 +213,6 @@ struct Shared {
     queue: Arc<ExecutionQueue>,
     reservations: Mutex<Reservations>,
     completion_changed: tokio::sync::Notify,
-    receipt_changes: [tokio::sync::watch::Sender<()>; receipt_watch::SHARDS],
     queue_changed: tokio::sync::watch::Sender<()>,
     capacity: usize,
 }
@@ -228,13 +227,15 @@ impl Shared {
     }
 
     fn update_phase(&self, job: JobId, update: impl FnOnce(&mut Reservation) -> bool) {
-        let changed = self
+        let mut reservations = self
             .reservations
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .active
-            .get_mut(&job)
-            .is_some_and(update);
+            .unwrap_or_else(PoisonError::into_inner);
+        let changed = reservations.active.get_mut(&job).is_some_and(update);
+        if changed {
+            reservations.mark_changed(job);
+        }
+        drop(reservations);
         if changed {
             self.queue_changed.send_replace(());
         }
@@ -249,6 +250,7 @@ impl Shared {
             && entry.remaining != remaining
         {
             entry.remaining = remaining;
+            reservations.mark_changed(job);
             drop(reservations);
             self.queue_changed.send_replace(());
         }
@@ -275,7 +277,6 @@ impl Shared {
         if let Some(entry) = completed {
             entry.changes.send_replace(NativeJobPhase::Terminal);
             self.completion_changed.notify_one();
-            self.receipt_changes[receipt_watch::shard(job.id)].send_replace(());
             self.queue_changed.send_replace(());
             if let Some(trace) = entry.trace {
                 trace.finish(failed, outcome);
@@ -620,8 +621,62 @@ impl ServerIncoming for NativeDispatcher {
         }
     }
 
-    fn native_queue(&self) -> NativeQueueSnapshot {
-        self.snapshot()
+    fn sample_worker_report(&self) -> WorkerCapabilities {
+        WorkerCapabilities {
+            native_platform: self.worker().platform(),
+            nonrandomized_address_space: self.worker().nonrandomized_address_space(),
+            native_placement: self.worker().placement(self.capture_snapshot(true)),
+        }
+    }
+
+    fn take_worker_queue_delta(&self) -> Option<sccache::dist::NativeQueueDelta> {
+        let mut reservations = self
+            .shared
+            .reservations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let header = self.queue_header(&reservations);
+        let delta = reservations.take_delta(Instant::now(), header);
+        drop(reservations);
+        delta
+    }
+
+    fn handle_reconcile_delta(
+        &self,
+        scheduler_incarnation: u64,
+        forgotten: &[JobId],
+        captured: Instant,
+    ) -> Result<usize> {
+        let mut reservations = self
+            .shared
+            .reservations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut removed = 0;
+        let mut reconciled = false;
+        for &id in forgotten {
+            if let Some(entry) = reservations.active.get_mut(&id)
+                && entry.accepted_at < captured
+                && !entry.cancelled.is_cancelled()
+            {
+                entry.orphaned |= entry.scheduler_incarnation != scheduler_incarnation;
+                entry.cancelled.cancel();
+                removed += 1;
+            }
+            if reservations
+                .receipts
+                .get(&id)
+                .is_some_and(|entry| entry.reporter.is_some() && entry.completed_at < captured)
+            {
+                reservations.reconcile_reporter(id);
+                reconciled = true;
+            }
+        }
+        drop(reservations);
+        if reconciled {
+            self.shared.queue_changed.send_replace(());
+        }
+        Ok(removed)
     }
 
     fn subscribe_worker_queue(&self) -> Option<tokio::sync::watch::Receiver<()>> {
@@ -707,12 +762,16 @@ impl NativeDispatcher {
             "native dispatcher reservation or compiler limit out of range"
         );
         let worker_result_limit = worker.max_result_bytes();
+        let receipt_events = Arc::new(receipt_watch::Journal::default());
         let shared = Arc::new(Shared {
             worker,
             queue,
-            reservations: Mutex::new(Reservations::new(capacity, worker_result_limit)),
+            reservations: Mutex::new(Reservations::new(
+                capacity,
+                worker_result_limit,
+                Arc::clone(&receipt_events),
+            )),
             completion_changed: tokio::sync::Notify::new(),
-            receipt_changes: std::array::from_fn(|_| tokio::sync::watch::channel(()).0),
             queue_changed: tokio::sync::watch::channel(()).0,
             capacity,
         });
@@ -726,7 +785,8 @@ impl NativeDispatcher {
         let placement_task = spawn_placement_sampler(runtime, &shared, maintenance_stop.clone());
         let completion_stop = CancellationToken::new();
         let completion_task = spawn_completion_reporter(runtime, &shared, completion_stop.clone());
-        let receipt_task = receipt_watch::spawn(runtime, &shared, completion_stop.clone());
+        let receipt_task =
+            receipt_watch::spawn(runtime, &shared, receipt_events, completion_stop.clone());
         Ok(Self {
             shared,
             compute,
@@ -838,21 +898,35 @@ impl NativeDispatcher {
             drop(error);
             anyhow::bail!("native staging dispatcher unavailable");
         }
+        reservations.mark_changed(id);
         drop(reservations);
         self.shared.queue_changed.send_replace(());
         Ok(())
     }
 
     pub(super) fn snapshot(&self) -> NativeQueueSnapshot {
-        if self.shared.capacity == 0 {
-            return NativeQueueSnapshot::storage_only();
-        }
-        let reservations = self
+        self.capture_snapshot(false)
+    }
+
+    fn capture_snapshot(&self, reset_report: bool) -> NativeQueueSnapshot {
+        let mut reservations = self
             .shared
             .reservations
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let now = Instant::now();
+        let mut snapshot = self.queue_header(&reservations);
+        snapshot.jobs = reservations.progress(Instant::now()).collect();
+        if reset_report {
+            reservations.reset_report();
+        }
+        drop(reservations);
+        snapshot
+    }
+
+    fn queue_header(&self, reservations: &Reservations) -> NativeQueueSnapshot {
+        if self.shared.capacity == 0 {
+            return NativeQueueSnapshot::storage_only();
+        }
         NativeQueueSnapshot {
             capacity: u32::try_from(self.shared.capacity)
                 .unwrap_or(NativeQueueSnapshot::MAX_CAPACITY),
@@ -866,7 +940,7 @@ impl NativeDispatcher {
                 .unwrap_or(NativeQueueSnapshot::MAX_CAPACITY),
             receipt_credits: u32::try_from(reservations.receipt_credits())
                 .unwrap_or(NativeQueueSnapshot::MAX_CAPACITY),
-            jobs: reservations.progress(now).collect(),
+            jobs: sccache::dist::JobMap::new(),
         }
     }
 
@@ -902,11 +976,6 @@ impl NativeDispatcher {
         let retired = reservations.retire_incarnations(scheduler_incarnation, cutoff);
         let reconciled = reservations.reconcile_reporters(known, cutoff);
         drop(reservations);
-        if retired != 0 {
-            for changed in &self.shared.receipt_changes {
-                changed.send_replace(());
-            }
-        }
         if reconciled || retired != 0 {
             self.shared.queue_changed.send_replace(());
         }

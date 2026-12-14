@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Produce a single reusable native TLS package from the locked BTLS revision.
+# All build intermediates live in a temporary directory beside the package.
+set -euo pipefail
+repo=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
+cd "$repo"
+revision() {
+    scripts/ci-check-native-dependencies.sh --lockfile-only |
+        jq -er '.btls | split("#")[1] | select(test("^[0-9a-f]{40}$"))'
+}
+check_package() {
+    local package=$1 target=$2 expected
+    expected=$(revision)
+    [[ -s "$package/bindings.rs" && -s "$package/btls-native.json" && -s "$package/lib/libssl.a" && -s "$package/lib/libcrypto.a" ]]
+    [[ -f "$package/source-revision" && "$(cat "$package/source-revision")" == "$expected" ]] || {
+        printf 'BTLS package source does not match Cargo.lock: %s\n' "$package" >&2
+        return 1
+    }
+    jq -e --arg target "$target" '
+        .format == 1 and
+        .contract.target == $target and
+        .contract.static_cxx_runtime == true and
+        .dynamic_runtime == null
+    ' "$package/btls-native.json" >/dev/null
+}
+case "${1:?expected revision, check or build}" in
+    revision)
+        [[ $# == 1 ]]
+        revision
+        ;;
+    check)
+        [[ $# == 3 ]]
+        check_package "$2" "$3"
+        ;;
+    build)
+        [[ $# == 4 ]]
+        output=$(realpath -m -- "$2")
+        target=$3
+        toolchain=$4
+        [[ ! -e "$output" && -d "$(dirname -- "$output")" ]]
+        [[ "$target" =~ ^[a-zA-Z0-9_-]+$ && "$toolchain" =~ ^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]
+        sha=$(revision)
+        scratch=$(mktemp -d "$(dirname -- "$output")/.btls-native.XXXXXXXX")
+        trap 'rm -rf -- "$scratch"' EXIT
+        mkdir "$scratch/package"
+        git init --quiet "$scratch/source"
+        git -C "$scratch/source" fetch --quiet --depth 1 https://github.com/codeandsolder/btls-fast.git "$sha"
+        git -C "$scratch/source" checkout --quiet --detach FETCH_HEAD
+        [[ "$(git -C "$scratch/source" rev-parse HEAD)" == "$sha" ]]
+        git -C "$scratch/source" submodule update --init --recursive --depth 1
+        # The producer's own lockfile fixes the generator and build tool versions.
+        # The target, CPU flags and native compiler configuration are supplied by
+        # the caller's release lane. Reuse its mandatory cache without modification.
+        (
+            cd "$scratch/source"
+            env -u BORING_BSSL_PATH -u BORING_BSSL_ASSUME_PATCHED -u BORING_BSSL_SOURCE_PATH \
+                -u RUSTC -u RUSTDOC \
+                CARGO_TARGET_DIR="$scratch/target" CARGO_BUILD_BUILD_DIR="$scratch/target" \
+                BORING_BSSL_INSTALL_DIR="$scratch/package" \
+                cargo "+$toolchain" build --locked --release --target "$target" \
+                    -p btls --features static-cxx-runtime --example native_link
+        )
+        # The producer is a native lane. Exercise the exact linked library pair
+        # before admitting it to the reusable package cache.
+        example="$scratch/target/$target/release/examples/native_link"
+        "$example"
+        needed=$(readelf -W --dynamic "$example")
+        if rg -q '\(NEEDED\).*\[(libstdc\+\+|libc\+\+|libc\+\+abi|libunwind)\.so' <<<"$needed"; then
+            printf '%s\n' 'Native BTLS package requires a shared C++ runtime' >&2
+            exit 1
+        fi
+        printf '%s\n' "$sha" > "$scratch/package/source-revision"
+        check_package "$scratch/package" "$target"
+        mv -T -- "$scratch/package" "$output"
+        ;;
+    *) exit 2 ;;
+esac

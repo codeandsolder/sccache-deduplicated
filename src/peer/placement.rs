@@ -1,6 +1,6 @@
 //! Native placement prediction over verified content, worker timing and
 //! directional shared-link observations.
-use super::ServerDetails;
+use super::{ServerDetails, ServerRegistry};
 mod cost;
 pub use cost::DeliveryMix;
 mod delivery;
@@ -9,7 +9,7 @@ mod exploration;
 pub use cost::{ActionClass, ActionCost, AssignedNative, CostBook, WorkerScope, start_checkpoint};
 mod milestone;
 pub use milestone::Milestone;
-mod pipeline;
+pub(super) mod pipeline;
 mod retained;
 pub use exploration::{Exploration, choose_worker};
 pub use retained::RecentResidency;
@@ -23,7 +23,7 @@ use sccache::{
     },
     dist::{self, ServerId},
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 const LOCAL_CAS_PRIOR: u64 = 128 << 20;
 
@@ -56,6 +56,8 @@ pub struct NativeTransferPlan<'a> {
     receiver: Option<&'a (ServerId, ClientDeliveryRates)>,
     remote_fraction: u64,
     delivery_fractions: BTreeMap<ServerId, DeliveryMix>,
+    existing: BTreeMap<Peer, pipeline::ExistingServices>,
+    observed_at: std::time::Instant,
 }
 
 const fn directional_rate(
@@ -312,11 +314,7 @@ pub(super) fn package_placement_inputs<'a>(
 ) -> std::sync::Arc<dist::NativeInputBlobs> {
     let mut missing = dist::NativeInputBlobs::new();
     for details in candidates {
-        let residency = pipeline::WorkerResidency::new(
-            &details.jobs_assigned,
-            &details.capabilities.native_placement,
-            &details.recent_residency,
-        );
+        let residency = pipeline::WorkerResidency::for_worker(details);
         residency.extend_missing(
             dist::NativeInputClosure::distinct_trees([requested]),
             &mut missing,
@@ -331,12 +329,12 @@ pub(super) fn package_placement_inputs<'a>(
 /// Build the bounded direct-source forecast from the exact input unions,
 /// current receiver measurements and the source's authenticated residency.
 fn direct_input_forecasts(
-    servers: &HashMap<ServerId, ServerDetails>,
+    servers: &ServerRegistry,
     requested: Option<&dist::NativeInputClosure>,
 ) -> BTreeMap<Peer, DirectInputs> {
     let mut forecasts = BTreeMap::new();
     let now = std::time::Instant::now();
-    for (&receiver, details) in servers {
+    for (&receiver, details) in servers.iter() {
         let placement = &details.capabilities.native_placement;
         if placement.peer_download_rates.is_empty()
             || now.duration_since(details.last_seen)
@@ -344,11 +342,7 @@ fn direct_input_forecasts(
         {
             continue;
         }
-        let receiver_residency = pipeline::WorkerResidency::new(
-            &details.jobs_assigned,
-            placement,
-            &details.recent_residency,
-        );
+        let receiver_residency = pipeline::WorkerResidency::for_worker(details);
         let mut inputs = dist::NativeInputBlobs::new();
         receiver_residency.extend_missing(
             dist::NativeInputClosure::distinct_trees(requested).chain(
@@ -372,11 +366,7 @@ fn direct_input_forecasts(
                 continue;
             }
             let source_placement = &source.capabilities.native_placement;
-            let residency = pipeline::WorkerResidency::new(
-                &source.jobs_assigned,
-                source_placement,
-                &source.recent_residency,
-            );
+            let residency = pipeline::WorkerResidency::for_worker(source);
             let logical_rate = peer_logical_rate(
                 *rate,
                 Some(&source_placement.interfaces),
@@ -399,7 +389,7 @@ fn direct_input_forecasts(
 }
 
 fn path_rates(
-    servers: &HashMap<ServerId, ServerDetails>,
+    servers: &ServerRegistry,
     worker_interfaces: &BTreeMap<Peer, InterfaceReport>,
     scheduler: &InterfaceReport,
 ) -> BTreeMap<Peer, PlacementPathRates> {
@@ -451,7 +441,7 @@ pub struct PeerRecoveryPlan {
 impl PeerRecoveryPlan {
     pub(super) fn rates(
         network: &NetworkSnapshot,
-        servers: &HashMap<ServerId, ServerDetails>,
+        servers: &ServerRegistry,
     ) -> BTreeMap<Peer, PlacementPathRates> {
         path_rates(servers, &worker_interfaces(servers), &network.interfaces)
     }
@@ -502,9 +492,7 @@ impl PeerRecoveryPlan {
     }
 }
 
-fn worker_interfaces(
-    servers: &HashMap<ServerId, ServerDetails>,
-) -> BTreeMap<Peer, InterfaceReport> {
+fn worker_interfaces(servers: &ServerRegistry) -> BTreeMap<Peer, InterfaceReport> {
     servers
         .iter()
         .filter_map(|(&id, details)| {
@@ -561,7 +549,7 @@ fn scheduler_traffic(
 /// scheduler-relative observations for this link, even when it is unknown.
 fn requester_upload_paths(
     requester: &ClientDeliveryRates,
-    workers: &HashMap<ServerId, ServerDetails>,
+    workers: &ServerRegistry,
     worker_interfaces: &BTreeMap<Peer, InterfaceReport>,
 ) -> (DirectionSnapshot, BTreeMap<Peer, PlacementPathRates>) {
     let mut snapshot = DirectionSnapshot::default();
@@ -619,11 +607,12 @@ fn requester_upload_paths(
 impl<'a> NativeTransferPlan<'a> {
     pub(super) fn new(
         network: &'a NetworkSnapshot,
-        servers: &HashMap<ServerId, ServerDetails>,
+        servers: &ServerRegistry,
         packages: Option<&'a PackageCatalog>,
         requested: Option<&dist::NativeInputClosure>,
         receiver: Option<&'a (ServerId, ClientDeliveryRates)>,
     ) -> Self {
+        let observed_at = std::time::Instant::now();
         let worker_interfaces = worker_interfaces(servers);
         if let Some((_, rates)) = receiver {
             let (send, path_rates) = requester_upload_paths(rates, servers, &worker_interfaces);
@@ -641,21 +630,24 @@ impl<'a> NativeTransferPlan<'a> {
                 direct_inputs: direct_input_forecasts(servers, requested),
                 remote_fraction: 1_000_000,
                 delivery_fractions: BTreeMap::new(),
+                existing: BTreeMap::new(),
+                observed_at,
             };
         }
         let path_rates = path_rates(servers, &worker_interfaces, &network.interfaces);
         let direct_inputs = direct_input_forecasts(servers, requested);
+        let mut existing = BTreeMap::new();
         let (send, mut send_demands) = scheduler_traffic(network, &path_rates, Direction::Send);
         // Other workers' predicted input closures are only needed if they can
         // contend for a known shared resource. Avoid scanning them otherwise.
         if !send.shared.is_empty() {
-            for (&id, details) in servers {
+            for (&id, details) in servers.iter() {
                 let placement = &details.capabilities.native_placement;
                 let rate = path_rates
                     .get(&Peer::Node(id))
                     .and_then(|rates| rates.download);
                 let peer = predicted_peer(Peer::Node(id), rate);
-                let Some(forecast) = WorkerForecast::new(details, None) else {
+                let Some(mut forecast) = WorkerForecast::new(details, None) else {
                     continue;
                 };
                 let rates = DeliveryRates::new(
@@ -664,14 +656,14 @@ impl<'a> NativeTransferPlan<'a> {
                     placement.timing.transfer,
                     rate.map(|rate| rate.bytes_per_second),
                 );
-                let traffic = pipeline::publication_forecast(
+                forecast.observed = Some((details, observed_at));
+                let services = pipeline::ExistingServices::new(
                     forecast,
-                    &dist::NativeInputClosure::default(),
-                    None,
                     rates,
                     direct_inputs.get(&Peer::Node(id)),
-                )
-                .traffic;
+                );
+                let traffic = services.traffic;
+                existing.insert(Peer::Node(id), services);
                 if traffic.wire_bytes > 0 {
                     let demand = Self::input_demand(
                         &send,
@@ -695,7 +687,15 @@ impl<'a> NativeTransferPlan<'a> {
             receiver,
             remote_fraction: 1_000_000,
             delivery_fractions: BTreeMap::new(),
+            existing,
+            observed_at,
         }
+    }
+
+    // With no shared paths or direct-source evidence, another worker's
+    // reservation does not affect an unchanged candidate's placement cost.
+    pub(super) const fn independent_candidates(&self) -> bool {
+        self.receiver.is_none() && self.send.shared.is_empty() && self.direct_inputs.is_empty()
     }
 
     pub(super) const fn with_remote_fraction(mut self, fraction: u64) -> Self {
@@ -843,6 +843,7 @@ pub struct WorkerForecast<'a> {
     pub placement: &'a dist::NativePlacement,
     pub recent: &'a RecentResidency,
     pub cost: ActionCost,
+    pub(super) observed: Option<(&'a ServerDetails, std::time::Instant)>,
 }
 
 impl<'a> WorkerForecast<'a> {
@@ -855,24 +856,25 @@ impl<'a> WorkerForecast<'a> {
             placement,
             recent: &details.recent_residency,
             cost: cost.unwrap_or_else(|| ActionCost::baseline(placement)),
+            observed: Some((details, std::time::Instant::now())),
         })
     }
 }
 
 pub fn native_estimate(
-    forecast: WorkerForecast<'_>,
+    mut forecast: WorkerForecast<'_>,
     requested: &dist::NativeInputClosure,
     peer: Peer,
     plan: &NativeTransferPlan<'_>,
 ) -> PlacementEstimate {
+    if let Some((worker, _)) = forecast.observed {
+        forecast.observed = Some((worker, plan.observed_at));
+    }
     let WorkerForecast {
-        assigned,
         placement,
-        recent,
         cost: action,
         ..
     } = forecast;
-    let bytes = pipeline::missing_input_bytes(assigned, placement, recent, requested);
     let mut rates = DeliveryRates::new(
         &plan.send,
         plan.path_peer(peer, Direction::Send),
@@ -890,17 +892,21 @@ pub fn native_estimate(
     }
     rates.local = local_write_rate(plan.receiver, peer);
     let direct = plan.direct_inputs.get(&peer.principal());
-    let initial = pipeline::publication_forecast(forecast, requested, plan.packages, rates, direct);
-    let (network, externality) = plan.input_completion(peer, initial.traffic);
-    let unconstrained = initial.traffic.wire_time.as_secs_f64();
+    let prepared = pipeline::PreparedPipeline::new(
+        forecast,
+        requested,
+        plan.packages,
+        rates,
+        direct,
+        plan.existing.get(&peer.principal()),
+    );
+    let bytes = prepared.missing_input_union_bytes();
+    let (network, externality) = plan.input_completion(peer, prepared.traffic);
+    let unconstrained = prepared.traffic.wire_time.as_secs_f64();
     if unconstrained > 0.0 {
         rates.contention = (network / unconstrained).max(1.0);
     }
-    let adjusted = if rates.contention > 1.0 {
-        pipeline::publication_forecast(forecast, requested, plan.packages, rates, direct)
-    } else {
-        initial
-    };
+    let adjusted = prepared.simulate(rates.contention);
     let ready_at = adjusted.ready_at;
     let negotiation_at = ready_at + action.phase.publication().as_secs_f64();
     // Already resident candidates do not increase the existing backlog.
@@ -974,7 +980,7 @@ mod tests {
             receive: DirectionSnapshot::default(),
             interfaces: InterfaceReport::default(),
         };
-        let plan = NativeTransferPlan::new(&network, &HashMap::new(), None, None, None);
+        let plan = NativeTransferPlan::new(&network, &ServerRegistry::default(), None, None, None);
         assert_eq!(
             plan.input_completion(
                 a,
@@ -1029,7 +1035,8 @@ mod tests {
             receive: DirectionSnapshot::default(),
             interfaces: InterfaceReport::default(),
         };
-        let mut plan = NativeTransferPlan::new(&network, &HashMap::new(), None, None, None);
+        let mut plan =
+            NativeTransferPlan::new(&network, &ServerRegistry::default(), None, None, None);
         let traffic = InputTraffic {
             wire_bytes: 100_000_000,
             archive_bytes: 0,
@@ -1307,7 +1314,13 @@ mod tests {
             result_bytes: 100 << 20,
         };
         let receiver = (requester, rates.clone());
-        let plan = NativeTransferPlan::new(&network, &HashMap::new(), None, None, Some(&receiver));
+        let plan = NativeTransferPlan::new(
+            &network,
+            &ServerRegistry::default(),
+            None,
+            None,
+            Some(&receiver),
+        );
         assert_eq!(plan.client_completion(worker(1), cost), 6.25);
         rates.peers.push(PeerTransferRate {
             peer: server,
@@ -1324,7 +1337,13 @@ mod tests {
             receive: InterfaceDirection::default(),
         });
         let receiver = (requester, rates);
-        let plan = NativeTransferPlan::new(&network, &HashMap::new(), None, None, Some(&receiver));
+        let plan = NativeTransferPlan::new(
+            &network,
+            &ServerRegistry::default(),
+            None,
+            None,
+            Some(&receiver),
+        );
         assert_eq!(plan.client_completion(worker(1), cost), 2.0);
         let plan = plan.with_delivery_fractions(BTreeMap::from([(
             server,
@@ -1358,7 +1377,13 @@ mod tests {
             ..ClientDeliveryRates::default()
         };
         let receiver = (requester, rates);
-        let plan = NativeTransferPlan::new(&network, &HashMap::new(), None, None, Some(&receiver));
+        let plan = NativeTransferPlan::new(
+            &network,
+            &ServerRegistry::default(),
+            None,
+            None,
+            Some(&receiver),
+        );
         let cost = ActionCost {
             phase: crate::peer::placement::cost::PhaseCost::default(),
             execution_nanoseconds: 1,

@@ -30,9 +30,6 @@ use super::{
 };
 
 mod allocation;
-mod integrity;
-#[cfg(target_os = "linux")]
-mod read_leases;
 mod regret;
 pub use regret::EvictionRegret;
 // This is an application-level page cache, in addition to the filesystem
@@ -61,6 +58,10 @@ const BLOB_PACKAGES: MultimapTableDefinition<'static, &[u8; 32], &[u8; 32]> =
 const TREE_PACKAGES: MultimapTableDefinition<'static, &[u8; 32], &[u8; 32]> =
     MultimapTableDefinition::new("tree_packages_v1");
 const TREES: TableDefinition<'static, &[u8; 32], &[u8]> = TableDefinition::new("trees_v1");
+// A canonical one-file retention root requires only its blob reference.
+// Its public TreeId and ownership semantics are unchanged.
+const SINGLETON_TREES: TableDefinition<'static, &[u8; 32], (&[u8; 32], u64)> =
+    TableDefinition::new("singleton_trees_v1");
 const BLOBS: TableDefinition<'static, &[u8; 32], u64> = TableDefinition::new("blobs_v1");
 const USAGE: TableDefinition<'static, &[u8; 33], &[u8]> = TableDefinition::new("usage_v2");
 // Advisory policy observations are independent of content, result identity,
@@ -75,8 +76,56 @@ const BLOB_DELIVERY: TableDefinition<'static, &[u8; 32], &[u8]> =
     TableDefinition::new("blob_delivery_v1");
 // Missing entries belong to content already present when tracking was installed.
 const BLOB_BIRTH: TableDefinition<'static, &[u8; 32], u64> = TableDefinition::new("blob_birth_v1");
-const BLOB_LAYOUTS: TableDefinition<'static, &[u8; 32], u8> =
+// The physical shape is recorded at publication, not learned on reads.
+type LayoutRecord = (u8, u64, i64, i64);
+const BLOB_LAYOUTS: TableDefinition<'static, &[u8; 32], LayoutRecord> =
+    TableDefinition::new("blob_layouts_v2");
+const LEGACY_BLOB_LAYOUTS: TableDefinition<'static, &[u8; 32], u8> =
     TableDefinition::new("blob_layouts_v1");
+
+#[derive(Clone, Copy)]
+struct BlobLayout {
+    encoding: BlobEncoding,
+    physical_len: u64,
+    mtime: (i64, i64),
+}
+
+impl BlobLayout {
+    fn new(encoding: BlobEncoding, metadata: &fs::Metadata) -> Self {
+        Self {
+            encoding,
+            physical_len: metadata.len(),
+            mtime: (metadata.mtime(), metadata.mtime_nsec()),
+        }
+    }
+
+    fn from_record(record: LayoutRecord) -> Result<Self> {
+        Ok(Self {
+            encoding: BlobEncoding::try_from(record.0)?,
+            physical_len: record.1,
+            mtime: (record.2, record.3),
+        })
+    }
+
+    const fn record(self) -> LayoutRecord {
+        (
+            self.encoding as u8,
+            self.physical_len,
+            self.mtime.0,
+            self.mtime.1,
+        )
+    }
+
+    fn matches(self, metadata: &fs::Metadata, logical_len: u64) -> bool {
+        metadata.is_file()
+            && metadata.uid() == rustix::process::geteuid().as_raw()
+            && metadata.mode() & 0o222 == 0
+            && metadata.len() == self.physical_len
+            && (metadata.mtime(), metadata.mtime_nsec()) == self.mtime
+            && (self.encoding != BlobEncoding::Raw || logical_len == self.physical_len)
+    }
+}
+
 // Local storage policy is independent of wire encoding.
 fn physical_encoding_for(path: &Path) -> Result<BlobEncoding> {
     Ok(if is_native_zfs(path)? {
@@ -265,6 +314,7 @@ pub struct StagedBlob {
     reference: BlobRef,
     encoding: BlobEncoding,
     owner: Arc<Inner>,
+    write: Option<Arc<space::WriteForecast>>,
     reservation: space::StagingReservation,
 }
 
@@ -371,6 +421,7 @@ pub struct PhysicalStager {
     file: Arc<File>,
     path: TempPath,
     written: u64,
+    write: Option<Arc<space::WriteForecast>>,
     reservation: space::StagingReservation,
     shared_reservation: bool,
     state: PhysicalStageState,
@@ -569,6 +620,7 @@ impl PhysicalStager {
             encoding: self.store.physical_encoding(),
             owner: Arc::clone(&self.store.inner),
             reservation: self.reservation,
+            write: self.write,
         };
         if !self.shared_reservation {
             stage
@@ -599,10 +651,11 @@ impl StagedBlob {
     }
 
     pub(crate) fn reconcile_shared_reservation(&self, store: &NativeStore) -> Result<()> {
-        self.reservation.reconcile(
+        self.reservation.reconcile_write(
             store,
             store.staging_forecast(self.reference.size, self.encoding)?,
             self.allocated_bytes(),
+            self.write.as_deref(),
         )
     }
 
@@ -759,6 +812,7 @@ impl Pins {
             let content = Arc::new(ResultContent {
                 id: result,
                 manifest: snapshot.manifest,
+                confirmed: Mutex::new(false),
                 data: LeasedContent {
                     inner: Arc::clone(inner),
                     blobs: Arc::new(snapshot.blobs),
@@ -936,13 +990,11 @@ struct Inner {
     physical_encoding: BlobEncoding,
     #[cfg(target_os = "linux")]
     decoded_spools: crate::content_spool::Cache,
-    integrity: integrity::Integrity,
     deferred_allocations: Mutex<allocation::Deferred>,
     space: Mutex<space::SpaceState>,
     space_maintenance: Mutex<()>,
     reclamation: Mutex<space::ReclamationIndex>,
     reclamation_changes: space::ReclamationJournal,
-    retention_sweep: Mutex<space::RetentionSweep>,
     demand_generation: u64,
     space_wakeup: tokio::sync::Notify,
     #[cfg(target_os = "linux")]
@@ -980,13 +1032,9 @@ impl<L, P, E> BlobIndex<'_, L, P, E>
 where
     L: ReadableTable<&'static [u8; 32], u64>,
     P: ReadableTable<&'static [u8; 32], u64>,
-    E: ReadableTable<&'static [u8; 32], u8>,
+    E: ReadableTable<&'static [u8; 32], LayoutRecord>,
 {
-    fn open_available(
-        &self,
-        inner: &Inner,
-        blob: BlobRef,
-    ) -> Result<Option<(BlobReader, BlobEncoding)>> {
+    fn open_available(&self, inner: &Inner, blob: BlobRef) -> Result<Option<(File, BlobLayout)>> {
         let live = self.live.get(&blob.id.0)?.map(|entry| entry.value());
         let size = if live.is_some() {
             live
@@ -997,7 +1045,7 @@ where
             return Ok(None);
         };
         ensure!(size == blob.size, "inconsistent indexed blob length");
-        inner.open_checked_reader(self.layouts, blob.id, blob.size)
+        inner.open_checked_physical(self.layouts, blob.id, blob.size)
     }
 
     fn inspect(
@@ -1049,8 +1097,6 @@ where
 struct Publication {
     // Drop newly installed but unindexed files before their staging charges.
     uncommitted: UncommittedFiles,
-    #[cfg(target_os = "linux")]
-    fresh_leases: Vec<read_leases::PendingReadLease>,
     directories: BTreeSet<PathBuf>,
     reservations: Vec<space::StagingReservation>,
     changed: Vec<ContentId>,
@@ -1085,10 +1131,18 @@ impl Drop for UncommittedFiles {
 }
 
 impl Publication {
+    fn record_attachment(&mut self, id: ContentId, disposition: Attachment, existing_result: bool) {
+        if matches!(disposition, Attachment::Resurrect | Attachment::Insert) {
+            self.reclamation.membership(id, true);
+        } else if !existing_result || disposition != Attachment::Live {
+            self.reclamation.blob(id);
+        }
+    }
+
     fn present(
         &mut self,
         inner: &Inner,
-        layouts: &impl ReadableTable<&'static [u8; 32], u8>,
+        layouts: &impl ReadableTable<&'static [u8; 32], LayoutRecord>,
         blob: BlobRef,
     ) -> Result<bool> {
         use std::collections::hash_map::Entry;
@@ -1105,7 +1159,7 @@ impl Publication {
     fn all_present(
         &mut self,
         inner: &Inner,
-        layouts: &impl ReadableTable<&'static [u8; 32], u8>,
+        layouts: &impl ReadableTable<&'static [u8; 32], LayoutRecord>,
         blobs: &BTreeMap<ContentId, u64>,
     ) -> Result<bool> {
         for (&id, &size) in blobs {
@@ -1142,10 +1196,6 @@ impl Publication {
         inner
             .reclamation_changes
             .commit(write, std::mem::take(&mut self.reclamation))?;
-        #[cfg(target_os = "linux")]
-        for lease in self.fresh_leases.drain(..) {
-            lease.commit();
-        }
         if !self.retired_results.is_empty() {
             let mut pins = inner.lock_pins()?;
             for &result in &self.retired_results {
@@ -1309,7 +1359,6 @@ impl Inner {
     // The index selects one representation. Never open an alternate path
     // using the selected encoding, including from an older read snapshot.
     fn remove_alternate_blob(&self, id: ContentId, encoding: BlobEncoding) -> Result<()> {
-        self.integrity.forget_lease(id);
         let alternate = match encoding {
             BlobEncoding::Raw => BlobEncoding::ZstdChunks,
             BlobEncoding::ZstdChunks => BlobEncoding::Raw,
@@ -1333,14 +1382,22 @@ impl Inner {
     }
 
     fn indexed_encoding(
-        layouts: &impl ReadableTable<&'static [u8; 32], u8>,
+        layouts: &impl ReadableTable<&'static [u8; 32], LayoutRecord>,
         id: ContentId,
     ) -> Result<BlobEncoding> {
-        let value = layouts
-            .get(&id.0)?
-            .with_context(|| format!("missing indexed physical encoding for {id:?}"))?
-            .value();
-        BlobEncoding::try_from(value)
+        Ok(Self::indexed_layout(layouts, id)?.encoding)
+    }
+
+    fn indexed_layout(
+        layouts: &impl ReadableTable<&'static [u8; 32], LayoutRecord>,
+        id: ContentId,
+    ) -> Result<BlobLayout> {
+        BlobLayout::from_record(
+            layouts
+                .get(&id.0)?
+                .with_context(|| format!("missing indexed physical encoding for {id:?}"))?
+                .value(),
+        )
     }
 
     // Exclude symlinks and avoid blocking on unexpected special files.
@@ -1357,97 +1414,64 @@ impl Inner {
         }
     }
 
-    // Validate the same opened inode that will be returned to the caller.
-    fn open_checked_reader(
+    // Published payloads are immutable. Open the selected representation
+    // and check its inexpensive physical shape, not its logical digest.
+    fn open_checked_physical(
         &self,
-        layouts: &impl ReadableTable<&'static [u8; 32], u8>,
+        layouts: &impl ReadableTable<&'static [u8; 32], LayoutRecord>,
         id: ContentId,
         size: u64,
-    ) -> Result<Option<(BlobReader, BlobEncoding)>> {
-        let encoding = Self::indexed_encoding(layouts, id)?;
-        let Some(file) = self.open_blob_inode(id, encoding)? else {
+    ) -> Result<Option<(File, BlobLayout)>> {
+        let layout = Self::indexed_layout(layouts, id)?;
+        let Some(file) = self.open_blob_inode(id, layout.encoding)? else {
             return Ok(None);
         };
         let metadata = file.metadata()?;
-        let reader = self.verify_opened_inode(file, metadata, encoding, BlobRef { id, size })?;
-        // Batch new mature observations outside publication exclusion.
-        if reader.is_some() {
-            self.checkpoint_integrity(false)?;
-        }
-        Ok(reader.map(|reader| (reader, encoding)))
+        Ok(layout.matches(&metadata, size).then_some((file, layout)))
     }
 
-    fn verify_opened_inode(
+    fn decode_opened(
+        opened: Option<(File, BlobLayout)>,
+        size: u64,
+    ) -> Result<Option<(BlobReader, BlobEncoding)>> {
+        let Some((file, layout)) = opened else {
+            return Ok(None);
+        };
+        match BlobReader::open_indexed(file, layout.encoding, layout.physical_len, size) {
+            Ok(reader) => Ok(Some((reader, layout.encoding))),
+            Err((_, error)) if blob_codec::is_invalid_blob_payload(&error) => Ok(None),
+            Err((_, error)) => Err(error.into()),
+        }
+    }
+
+    fn open_checked_reader(
         &self,
-        mut file: File,
-        mut metadata: fs::Metadata,
-        encoding: BlobEncoding,
-        blob: BlobRef,
-    ) -> Result<Option<BlobReader>> {
-        use integrity::Verification;
-        let started = Instant::now();
-        loop {
-            if !metadata.is_file()
-                || metadata.mode() & 0o222 != 0
-                || metadata.uid() != rustix::process::geteuid().as_raw()
-            {
-                return Ok(None);
-            }
-            let version = crate::FileVersion::from(&metadata);
-            match BlobReader::open_indexed(file, encoding, metadata.len(), blob.size) {
-                Ok(mut reader) => {
-                    match self
-                        .integrity
-                        .verify(&self.db, &mut reader, blob, encoding, version)?
-                    {
-                        Verification::Valid => return Ok(Some(reader)),
-                        Verification::Invalid => return Ok(None),
-                        Verification::Changed => file = reader.into_file(),
-                    }
-                }
-                Err((opened, error)) if blob_codec::is_invalid_blob_payload(&error) => {
-                    // A malformed layout can also be the result of a racing
-                    // modification. The constructor returns the descriptor
-                    // on failure so the next observation cannot change inode.
-                    file = opened;
-                    metadata = file.metadata()?;
-                    if crate::FileVersion::from(&metadata) == version {
-                        return Ok(None);
-                    }
-                }
-                Err((_, error)) => return Err(error.into()),
-            }
-            ensure!(
-                started.elapsed() < sccache_timing::timeouts().native_authorization(),
-                anyhow::Error::from(crate::NativeServiceBusy)
-                    .context("CAS inode version did not stabilize during verification")
-            );
-            metadata = file.metadata()?;
-        }
-    }
-
-    fn checkpoint_integrity(&self, maintenance: bool) -> Result<()> {
-        if self.integrity.checkpoint_due(maintenance) {
-            match self.mutations.try_lock() {
-                Ok(_mutation) => self.integrity.checkpoint(&self.db, false)?,
-                Err(std::sync::TryLockError::WouldBlock) => {}
-                Err(std::sync::TryLockError::Poisoned(_)) => {
-                    return Err(anyhow!("native store mutation lock poisoned"));
-                }
-            }
-        }
-        Ok(())
+        layouts: &impl ReadableTable<&'static [u8; 32], LayoutRecord>,
+        id: ContentId,
+        size: u64,
+    ) -> Result<Option<(BlobReader, BlobEncoding)>> {
+        Self::decode_opened(self.open_checked_physical(layouts, id, size)?, size)
     }
 
     fn blob_present(
         &self,
-        layouts: &impl ReadableTable<&'static [u8; 32], u8>,
+        layouts: &impl ReadableTable<&'static [u8; 32], LayoutRecord>,
         id: ContentId,
         size: u64,
     ) -> Result<bool> {
         #[cfg(test)]
         self.reservation_observation.probe();
-        Ok(self.open_checked_reader(layouts, id, size)?.is_some())
+        let layout = Self::indexed_layout(layouts, id)?;
+        match fs::symlink_metadata(self.physical_blob_path(id, layout.encoding)) {
+            Ok(metadata) => Ok(layout.matches(&metadata, size)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn reference_present(&self, blob: BlobRef) -> Result<bool> {
+        let read = self.db.begin_read()?;
+        self.blob_present(&read.open_table(BLOB_LAYOUTS)?, blob.id, blob.size)
     }
 
     fn open_reference_if_present(
@@ -1467,11 +1491,15 @@ impl Inner {
         &self,
         blobs: &BTreeMap<ContentId, u64>,
         id: ContentId,
-    ) -> Result<(BlobReader, BlobEncoding)> {
+    ) -> Result<(File, BlobLayout, u64)> {
         let size = *blobs
             .get(&id)
             .with_context(|| format!("content {id:?} is not part of the leased manifest"))?;
-        self.open_reference(BlobRef { id, size })
+        let read = self.db.begin_read()?;
+        let (file, layout) = self
+            .open_checked_physical(&read.open_table(BLOB_LAYOUTS)?, id, size)?
+            .with_context(|| format!("missing or invalid native store content {id:?}"))?;
+        Ok((file, layout, size))
     }
 
     fn prepare_blob_directory(&self, parent: &Path, publication: &mut Publication) -> Result<()> {
@@ -1506,13 +1534,7 @@ impl Inner {
         // installing the new path, so one resident allocation remains.
         self.remove_alternate_blob(blob.reference.id, blob.encoding)?;
         // The sealed private stage already carries its verified content ID.
-        // Keep the kernel lease through rename and durable publication.
-        #[cfg(target_os = "linux")]
-        if let Some(lease) = self.integrity.protect_staged(&blob) {
-            publication.fresh_leases.push(lease);
-        }
-        #[cfg(target_os = "linux")]
-        let (id, version) = (blob.reference.id, crate::FileVersion::from(&blob.metadata));
+        // Rename does not change size or modification time.
         let StagedBlob {
             path: staged_path,
             reservation,
@@ -1520,8 +1542,6 @@ impl Inner {
             ..
         } = blob;
         staged_path.persist(&path)?;
-        #[cfg(target_os = "linux")]
-        self.integrity.forget_replaced(id, version);
         publication.uncommitted.0.push(path);
         publication
             .checked
@@ -1552,7 +1572,6 @@ impl Inner {
         // by a failed commit. The mutation lock excludes new publication.
         Self::unlink_blob_path(&raw)?;
         Self::unlink_blob_path(&encoded)?;
-        self.integrity.forget_lease(id);
         Ok(encoded
             .parent()
             .context("invalid blob storage path")?
@@ -1628,6 +1647,47 @@ impl Inner {
         }
     }
 
+    // One-time conversion of the encoding-only index. Existing immutable
+    // content is already admitted: sample its shape without reading payloads.
+    fn initialize_blob_layouts(&self) -> Result<()> {
+        let write = self.db.begin_write()?;
+        if !write
+            .list_tables()?
+            .any(|table| table.name() == LEGACY_BLOB_LAYOUTS.name())
+        {
+            return Ok(());
+        }
+        {
+            let previous = write.open_table(LEGACY_BLOB_LAYOUTS)?;
+            let mut layouts = write.open_table(BLOB_LAYOUTS)?;
+            let legacy_paths = write.open_table(STORE_PATH_FORMAT)?.get(0)?.is_none();
+            for entry in previous.iter()? {
+                let (id, encoding) = entry?;
+                let id = ContentId(*id.value());
+                let encoding = BlobEncoding::try_from(encoding.value())?;
+                let current = self.physical_blob_path(id, encoding);
+                let mut metadata = Self::regular_blob_metadata(&current)?;
+                if metadata.is_none() && legacy_paths && encoding == BlobEncoding::Raw {
+                    metadata = Self::regular_blob_metadata(
+                        &self.physical_blob_path(id, BlobEncoding::ZstdChunks),
+                    )?;
+                }
+                let layout = metadata.as_ref().map_or(
+                    BlobLayout {
+                        encoding,
+                        physical_len: u64::MAX,
+                        mtime: (0, 0),
+                    },
+                    |metadata| BlobLayout::new(encoding, metadata),
+                );
+                layouts.insert(&id.0, layout.record())?;
+            }
+        }
+        write.delete_table(LEGACY_BLOB_LAYOUTS)?;
+        write.commit()?;
+        Ok(())
+    }
+
     // One-time, exclusively owned store migration. No runtime fallback
     // probes the old raw path. Persist every renamed shard before marking
     // the format current; a restart during migration resumes the same work.
@@ -1652,7 +1712,7 @@ impl Inner {
                     id: ContentId(*id.value()),
                     size: size.value(),
                 };
-                let encoding = BlobEncoding::try_from(encoding.value())?;
+                let encoding = BlobLayout::from_record(encoding.value())?.encoding;
                 let current = self.physical_blob_path(blob.id, encoding);
                 let shard = current.parent().context("invalid CAS migration path")?;
                 let exists = match shards.entry(shard.to_owned()) {
@@ -1694,11 +1754,8 @@ impl Inner {
                 // this path. Verify every migrated raw blob; an encoded
                 // index could falsely accept a raw replacement only when
                 // its physical length equals the indexed logical length.
-                if (encoding == BlobEncoding::Raw || metadata.len() == blob.size)
-                    && !self.blob_present(&layouts, blob.id, blob.size)?
-                {
-                    Self::unlink_blob_path(&current)?;
-                    log::warn!("discarding invalid legacy CAS representation {:?}", blob.id);
+                if encoding == BlobEncoding::Raw || metadata.len() == blob.size {
+                    self.verify_legacy_blob(&layouts, blob, &current)?;
                 }
             }
             // The previous attempt may already have removed the last
@@ -1714,6 +1771,36 @@ impl Inner {
             format.insert(0, 1)?;
         }
         write.commit()?;
+        Ok(())
+    }
+
+    // The historical namespace could contain cross-encoding collisions.
+    // Only that one-time migration needs to check an already indexed hash.
+    fn verify_legacy_blob(
+        &self,
+        layouts: &impl ReadableTable<&'static [u8; 32], LayoutRecord>,
+        blob: BlobRef,
+        path: &Path,
+    ) -> Result<()> {
+        let valid = match self.open_checked_reader(layouts, blob.id, blob.size)? {
+            Some((reader, _)) => match reader.copy_verified_to(blob, io::sink()) {
+                Ok(()) => true,
+                Err(error)
+                    if error.is::<crate::BlobIntegrityError>()
+                        || error
+                            .downcast_ref::<io::Error>()
+                            .is_some_and(blob_codec::is_invalid_blob_payload) =>
+                {
+                    false
+                }
+                Err(error) => return Err(error),
+            },
+            None => false,
+        };
+        if !valid {
+            Self::unlink_blob_path(path)?;
+            log::warn!("discarding invalid legacy CAS representation {:?}", blob.id);
+        }
         Ok(())
     }
 
@@ -1800,7 +1887,7 @@ impl Inner {
                 "missing indexed physical encoding for {current:?}"
             );
             if current == Some(id) {
-                resident.insert(id, (BlobEncoding::try_from(layout.value())?, 0));
+                resident.insert(id, (BlobLayout::from_record(layout.value())?.encoding, 0));
                 current = next()?;
             } else {
                 stale_shards[usize::from(id.0[0])] = true;
@@ -1834,10 +1921,8 @@ impl Inner {
                     .map(|(&id, &(_, allocated))| (id, allocated)),
             )?;
             let mut layouts = write.open_table(BLOB_LAYOUTS)?;
-            let mut attestations = write.open_table(integrity::ATTESTATIONS)?;
             for id in stale_layouts {
                 layouts.remove(&id)?;
-                attestations.remove(&id)?;
             }
             // Pending GC and interrupted older recovery have no surviving
             // leases. Retire demand and admission history with the content.
@@ -1960,9 +2045,6 @@ impl Drop for Inner {
             .and_then(|pins| persist_usage(&self.db, &pins.usage_snapshot()));
         if let Err(error) = result {
             log::error!("could not persist native usage on shutdown: {error:#}");
-        }
-        if let Err(error) = self.integrity.checkpoint(&self.db, true) {
-            log::error!("could not persist CAS verification observations on shutdown: {error:#}");
         }
     }
 }
@@ -2190,7 +2272,7 @@ impl NativeStore {
         #[cfg(target_os = "linux")]
         incremental::initialize(&write)?;
         write.open_table(RESULTS)?;
-        write.open_table(TREES)?;
+        trees::initialize_records(&write)?;
         write.open_table(PACKAGES)?;
         write.open_table(PACKAGE_ORIGINS)?;
         write.open_multimap_table(TREE_PACKAGES)?;
@@ -2207,11 +2289,11 @@ impl NativeStore {
         write.open_table(BLOB_BIRTH)?;
         regret::initialize(&write, space::now_ms())?;
         write.open_table(BLOB_LAYOUTS)?;
-        // Old timestamp attestations have no clock domain; retain all CAS bytes.
-        write.delete_table(TableDefinition::<&[u8; 32], &[u8]>::new(
-            "blob_verified_versions_v1",
-        ))?;
-        write.open_table(integrity::ATTESTATIONS)?;
+        // Retire obsolete digest attestations. No resident read or write
+        // uses them, and removing these tables does not discard content.
+        for table in ["blob_verified_versions_v1", "blob_verified_versions_v2"] {
+            write.delete_table(TableDefinition::<&[u8; 32], &[u8]>::new(table))?;
+        }
         write.open_multimap_table(RESULT_ACTIONS)?;
         write.open_multimap_table(BLOB_ROOTS)?;
         duplicate_results::initialize(&write, history::HistoryKind::Worker, true)?;
@@ -2428,13 +2510,11 @@ impl NativeStore {
             physical_encoding,
             #[cfg(target_os = "linux")]
             decoded_spools,
-            integrity: integrity::Integrity::default(),
             deferred_allocations: Mutex::default(),
             space: Mutex::default(),
             space_maintenance: Mutex::default(),
             reclamation: Mutex::default(),
             reclamation_changes: space::ReclamationJournal::default(),
-            retention_sweep: Mutex::default(),
             demand_generation,
             space_wakeup: tokio::sync::Notify::new(),
             #[cfg(target_os = "linux")]
@@ -2450,6 +2530,7 @@ impl NativeStore {
             #[cfg(test)]
             reservation_observation: reservation_observation::Observation::default(),
         });
+        inner.initialize_blob_layouts()?;
         inner.initialize_physical_paths()?;
         inner.recover_orphans()?;
         // Recovery retires pending observation rows before any reader can acquire a lease.
@@ -2576,6 +2657,10 @@ impl NativeStore {
         reservation: space::StagingReservation,
     ) -> Result<PhysicalStager> {
         let (file, path) = NamedTempFile::new_in(self.inner.root.join("staging"))?.into_parts();
+        let write = self.track_staging_write(
+            &path,
+            self.staging_forecast(expected.size, self.physical_encoding())?,
+        )?;
         let mut written = 0;
         let ingest = blob_codec::BlobIngest::new(
             &mut StagingWriter {
@@ -2593,6 +2678,7 @@ impl NativeStore {
             written,
             reservation,
             shared_reservation: true,
+            write,
             state: PhysicalStageState::Receiving(Box::new(ingest)),
             encoded: Vec::new(),
             expected,
@@ -3207,9 +3293,10 @@ impl NativeStore {
                     publication
                         .allocations
                         .push((id, blob.allocation.provisional().then_some(charge)));
-                    let encoding = blob.encoding;
+                    let layout = BlobLayout::new(blob.encoding, &blob.metadata);
+                    publication.reclamation.installed(id, blob.metadata.len());
                     self.inner.install_blob(blob, publication)?;
-                    layouts.insert(&id.0, encoding as u8)?;
+                    layouts.insert(&id.0, layout.record())?;
                     allocations.transition(
                         id,
                         Some(allocation::Class::Live),
@@ -3222,7 +3309,7 @@ impl NativeStore {
                         let blob = staged
                             .remove(&id)
                             .context("validated staged content disappeared")?;
-                        let encoding = blob.encoding;
+                        let layout = BlobLayout::new(blob.encoding, &blob.metadata);
                         let charge = blob.allocated_bytes();
                         publication
                             .allocations
@@ -3231,8 +3318,9 @@ impl NativeStore {
                             layouts.get(&id.0)?.is_none() || pending.get(&id.0)?.is_some(),
                             "physical encoding already indexed for new CAS content"
                         );
+                        publication.reclamation.installed(id, blob.metadata.len());
                         self.inner.install_blob(blob, publication)?;
-                        layouts.insert(&id.0, encoding as u8)?;
+                        layouts.insert(&id.0, layout.record())?;
                         Some(charge)
                     } else {
                         None
@@ -3261,9 +3349,7 @@ impl NativeStore {
             if !existing_result {
                 blob_roots.insert(&id.0, root)?;
             }
-            if !existing_result || disposition != Attachment::Live {
-                publication.reclamation.blob(id);
-            }
+            publication.record_attachment(id, disposition, existing_result);
         }
         regret.finish()?;
         Self::account_attachments(write, added, pending_removed)
@@ -3314,8 +3400,18 @@ impl NativeStore {
                 }
                 ResultPin::Acquired(lease) => lease,
             };
-            if !self.blobs_present(lease.blobs())? {
-                return Ok(None);
+            {
+                let mut confirmed = lease
+                    .content
+                    .confirmed
+                    .lock()
+                    .map_err(|_| anyhow!("result closure lock poisoned"))?;
+                if !*confirmed {
+                    if !self.blobs_present(lease.blobs())? {
+                        return Ok(None);
+                    }
+                    *confirmed = true;
+                }
             }
             self.record_indexed_usage(space::UsageRoot::Result(lease.content.id))?;
             return Ok(Some(lease));
@@ -3532,6 +3628,7 @@ impl NativeStore {
             "missing result reverse reference"
         );
         if aliases.get(&result.0)?.next().transpose()?.is_some() {
+            changes.root(space::EvictionTarget::Result(result));
             return Ok((0, None));
         }
         let manifest = results
@@ -3557,13 +3654,13 @@ impl NativeStore {
         let mut allocations = allocation::Ledger::open(write)?;
         let mut unreferenced_logical_bytes = 0_u64;
         for (id, size) in blobs {
-            changes.blob(id);
             ensure!(
                 blob_roots.remove(&id.0, root)?,
                 "missing blob reverse reference"
             );
             if blob_roots.get(&id.0)?.next().transpose()?.is_none() {
                 let indexed_size = blob_table.remove(&id.0)?.context("missing indexed blob")?;
+                changes.membership(id, false);
                 ensure!(
                     indexed_size.value() == size,
                     "inconsistent indexed blob length"
@@ -3581,6 +3678,8 @@ impl NativeStore {
                 unreferenced_logical_bytes = unreferenced_logical_bytes
                     .checked_add(size)
                     .context("unreferenced size overflow")?;
+            } else {
+                changes.blob(id);
             }
         }
         if unreferenced_logical_bytes != 0 {
@@ -3690,7 +3789,6 @@ impl NativeStore {
             {
                 let mut pending = write.open_table(PENDING_DELETIONS)?;
                 let mut layouts = write.open_table(BLOB_LAYOUTS)?;
-                let mut attestations = write.open_table(integrity::ATTESTATIONS)?;
                 forget_blob_observations(&write, &completed)?;
                 let mut accounting = write.open_table(ACCOUNTING)?;
                 let mut allocations = allocation::Ledger::open(&write)?;
@@ -3724,7 +3822,6 @@ impl NativeStore {
                         layouts.remove(&id.0)?.is_some(),
                         "missing physical encoding for removed blob"
                     );
-                    attestations.remove(&id.0)?;
                 }
                 regret.prune(now, |id| {
                     Ok(self.inner.lock_pins()?.demand_observations(id))
@@ -3794,7 +3891,11 @@ impl NativeStore {
         Ok(CacheStats {
             actions: actions.len()?,
             results: results.len()?,
-            trees: read.open_table(TREES)?.len()?,
+            trees: read
+                .open_table(TREES)?
+                .len()?
+                .checked_add(read.open_table(SINGLETON_TREES)?.len()?)
+                .context("tree count overflow")?,
             blobs: blobs.len()?,
             logical_bytes: accounting
                 .get(LIVE_BYTES)?
@@ -3913,6 +4014,7 @@ struct ResultSnapshot {
 struct ResultContent {
     id: ResultId,
     manifest: ResultManifest,
+    confirmed: Mutex<bool>,
     data: LeasedContent,
 }
 
@@ -4010,22 +4112,25 @@ impl LeasedContent {
     /// # Errors
     /// Undeclared content, invalid payload or filesystem failure.
     pub fn open_file(&self, id: ContentId) -> Result<File> {
-        Ok(self.open_decoded(id)?.into_file())
+        Ok(self.open_physical(id)?.0)
     }
 
     /// Open the physical file together with its indexed representation.
     /// # Errors
     /// Undeclared content, invalid payload or filesystem failure.
     pub fn open_physical(&self, id: ContentId) -> Result<(File, BlobEncoding)> {
-        let (reader, encoding) = self.inner.open_declared(&self.blobs, id)?;
-        Ok((reader.into_file(), encoding))
+        let (file, layout, _) = self.inner.open_declared(&self.blobs, id)?;
+        Ok((file, layout.encoding))
     }
 
     /// Open a decoded reader whose descriptor survives eviction.
     /// # Errors
     /// Undeclared content, invalid payload or filesystem failure.
     pub fn open_decoded(&self, id: ContentId) -> Result<BlobReader> {
-        Ok(self.inner.open_declared(&self.blobs, id)?.0)
+        let (file, layout, size) = self.inner.open_declared(&self.blobs, id)?;
+        Ok(Inner::decode_opened(Some((file, layout)), size)?
+            .with_context(|| format!("invalid native store content {id:?}"))?
+            .0)
     }
 
     /// Open decoded content while retaining the borrowing lease's eviction pin.

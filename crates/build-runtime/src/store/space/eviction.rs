@@ -1,17 +1,19 @@
 //! Maintain reclamation candidates from committed ownership and observation deltas.
 //! Physical allocation is always counted once; the ranking is a heuristic,
 //! not an authorization to retire a leased or changed root.
-use std::collections::{BTreeMap, HashSet};
-use std::sync::{Mutex, PoisonError};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Mutex, PoisonError, TryLockError};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use redb::{Database, ReadTransaction, ReadableDatabase, WriteTransaction};
 
 use super::{EvictionObservation, EvictionTarget, Root, UsageRecord, UsageRoot, now_ms};
-use crate::{ContentId, store::NativeStore};
+use crate::{BlobResidency, ContentId, TreeId, store::NativeStore};
 
 mod index;
 use index::Graph;
+mod residency;
+use residency::{MembershipChanges, ResidencyCache};
 
 /// Estimated reclamation from a bounded root batch. Shared content is charged
 /// exactly once, and only if all of its owners are in the batch.
@@ -50,22 +52,25 @@ impl ReclamationDemand {
         observations: &[Option<UsageRecord>; 2],
         generation: Option<u64>,
     ) {
-        if observations[0].is_some() {
-            self.input = self.input.saturating_add(allocated);
-        }
-        if observations[1].is_some() {
-            self.delivery = self.delivery.saturating_add(allocated);
-        }
-        if observations.iter().any(Option::is_some) {
-            self.either = self.either.saturating_add(allocated);
-        }
-        if generation.is_some_and(|generation| {
-            observations
-                .iter()
-                .flatten()
-                .any(|record| record.demand_generation == generation)
-        }) {
-            self.current_generation = self.current_generation.saturating_add(allocated);
+        self.merge(Self::observed(
+            allocated,
+            observations[0].is_some(),
+            observations[1].is_some(),
+            generation.is_some_and(|generation| {
+                observations
+                    .iter()
+                    .flatten()
+                    .any(|record| record.demand_generation == generation)
+            }),
+        ));
+    }
+
+    const fn observed(allocated: u64, input: bool, delivery: bool, current: bool) -> Self {
+        Self {
+            input: if input { allocated } else { 0 },
+            delivery: if delivery { allocated } else { 0 },
+            either: if input || delivery { allocated } else { 0 },
+            current_generation: if current { allocated } else { 0 },
         }
     }
 
@@ -93,13 +98,23 @@ const MAX_CHANGES: usize = 262_144;
 
 #[derive(Default)]
 pub(in crate::store) struct ReclamationChanges {
-    blobs: HashSet<ContentId>,
+    blobs: HashMap<ContentId, Option<u64>>,
     roots: HashSet<EvictionTarget>,
+    membership: MembershipChanges,
 }
 
 impl ReclamationChanges {
     pub(in crate::store) fn blob(&mut self, id: ContentId) {
-        self.blobs.insert(id);
+        self.blobs.entry(id).or_insert(None);
+    }
+
+    pub(in crate::store) fn installed(&mut self, id: ContentId, stored: u64) {
+        self.blobs.insert(id, Some(stored));
+    }
+
+    pub(in crate::store) fn membership(&mut self, id: ContentId, present: bool) {
+        self.blob(id);
+        self.membership.record(id, present);
     }
 
     pub(in crate::store) fn root(&mut self, root: EvictionTarget) {
@@ -111,7 +126,13 @@ impl ReclamationChanges {
     }
 
     fn merge(&mut self, other: Self) {
-        self.blobs.extend(other.blobs);
+        for (id, stored) in other.blobs {
+            if let Some(stored) = stored {
+                self.installed(id, stored);
+            } else {
+                self.blob(id);
+            }
+        }
         self.roots.extend(other.roots);
     }
 
@@ -121,7 +142,16 @@ impl ReclamationChanges {
 }
 
 #[derive(Default)]
-pub(in crate::store) struct ReclamationJournal(Mutex<Option<ReclamationChanges>>);
+struct PendingChanges {
+    reclamation: Option<ReclamationChanges>,
+    membership: Option<MembershipChanges>,
+}
+
+#[derive(Default)]
+pub(in crate::store) struct ReclamationJournal {
+    pending: Mutex<PendingChanges>,
+    residency: Mutex<ResidencyCache>,
+}
 
 impl ReclamationJournal {
     /// Couple the index commit to the delta handoff. The journal lock is
@@ -130,21 +160,28 @@ impl ReclamationJournal {
     pub(in crate::store) fn commit(
         &self,
         write: WriteTransaction,
-        changes: ReclamationChanges,
+        mut changes: ReclamationChanges,
     ) -> Result<()> {
         if changes.is_empty() {
             write.commit()?;
             return Ok(());
         }
-        let mut pending = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         if let Err(error) = write.commit() {
-            *pending = None;
+            *pending = PendingChanges::default();
             return Err(error.into());
         }
-        if let Some(batch) = pending.as_mut() {
+        let membership = std::mem::take(&mut changes.membership);
+        if let Some(batch) = pending.membership.as_mut() {
+            batch.merge(membership);
+            if batch.len() > MAX_CHANGES {
+                pending.membership = None;
+            }
+        }
+        if let Some(batch) = pending.reclamation.as_mut() {
             batch.merge(changes);
             if batch.oversized() {
-                *pending = None;
+                pending.reclamation = None;
             }
         }
         drop(pending);
@@ -152,15 +189,59 @@ impl ReclamationJournal {
     }
 
     fn snapshot(&self, db: &Database) -> Result<(ReadTransaction, Option<ReclamationChanges>)> {
-        let mut pending = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         let read = db.begin_read()?;
-        let changes = pending.replace(ReclamationChanges::default());
+        let changes = pending.reclamation.replace(ReclamationChanges::default());
         drop(pending);
         Ok((read, changes))
     }
 
+    fn is_current(&self) -> bool {
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reclamation
+            .as_ref()
+            .is_some_and(ReclamationChanges::is_empty)
+    }
+
     fn invalidate(&self) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reclamation = None;
+    }
+
+    pub(in crate::store) fn residency(&self, db: &Database) -> Result<Option<BlobResidency>> {
+        let mut cache = self
+            .residency
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (read, changes) = {
+            let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+            if pending
+                .membership
+                .as_ref()
+                .is_some_and(MembershipChanges::is_empty)
+            {
+                drop(pending);
+                return Ok(cache.snapshot());
+            }
+            let read = db.begin_read()?;
+            let changes = pending.membership.replace(MembershipChanges::default());
+            drop(pending);
+            (read, changes)
+        };
+        let result = cache.refresh(&read, changes);
+        if result.is_err() {
+            *cache = ResidencyCache::default();
+            self.pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .membership = None;
+        }
+        drop(cache);
+        result
     }
 }
 
@@ -192,11 +273,70 @@ impl NativeStore {
     }
 
     pub(super) fn plan_evictions_for(&self, limit: usize, needed: u64) -> Result<EvictionPlan> {
+        self.with_reclamation_graph(false, |graph, _, now| {
+            graph.rebase(now)?;
+            graph.refresh_ranks()?;
+            Ok(graph.select(limit, needed))
+        })
+    }
+
+    pub(super) fn distribution_from_graph(&self) -> Result<crate::analytics::CacheDistribution> {
+        self.with_reclamation_graph(true, |graph, report, now| {
+            graph.distribution(report.context("missing analytics snapshot")?, now)
+        })
+    }
+
+    fn with_reclamation_graph<T>(
+        &self,
+        analytics: bool,
+        inspect: impl FnOnce(&mut Graph, Option<crate::analytics::CacheDistribution>, u64) -> Result<T>,
+    ) -> Result<T> {
         let mut index = self
             .inner
             .reclamation
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let result = self.inspect_reclamation_graph(&mut index, analytics, inspect);
+        drop(index);
+        result
+    }
+
+    // Healthy maintenance must not wait behind a cold analytics scan.
+    pub(super) fn retention_candidates(&self, limit: usize) -> Result<Vec<TreeId>> {
+        let mut index = match self.inner.reclamation.try_lock() {
+            Ok(index) => index,
+            Err(TryLockError::WouldBlock) => return Ok(Vec::new()),
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+        };
+        let result = if let Some(graph) = index.0.as_mut()
+            && self.inner.reclamation_changes.is_current()
+        {
+            self.select_retention_candidates(graph, limit)
+        } else {
+            self.inspect_reclamation_graph(&mut index, false, |graph, _, _| {
+                self.select_retention_candidates(graph, limit)
+            })
+        };
+        drop(index);
+        result
+    }
+
+    fn select_retention_candidates(&self, graph: &mut Graph, limit: usize) -> Result<Vec<TreeId>> {
+        if !graph.has_compaction_candidates() {
+            return Ok(Vec::new());
+        }
+        let pins = self.inner.lock_pins()?;
+        let candidates = graph.compaction_candidates(limit, |id| pins.trees.contains_key(&id));
+        drop(pins);
+        Ok(candidates)
+    }
+
+    fn inspect_reclamation_graph<T>(
+        &self,
+        index: &mut ReclamationIndex,
+        analytics: bool,
+        inspect: impl FnOnce(&mut Graph, Option<crate::analytics::CacheDistribution>, u64) -> Result<T>,
+    ) -> Result<T> {
         let result = (|| {
             let (read, changes) = self.inner.reclamation_changes.snapshot(&self.inner.db)?;
             let now = now_ms();
@@ -211,17 +351,24 @@ impl NativeStore {
                         true,
                     )
                 };
-            drop(read);
-            graph.observe_live(self, touched, reset)?;
-            graph.rebase(now)?;
-            graph.refresh_ranks()?;
-            Ok(graph.select(limit, needed))
+            let report = if analytics {
+                graph.observe_live(self, touched, reset)?;
+                graph.enable_analytics(&read)?;
+                let report =
+                    super::analytics::start_distribution(&read, self.inner.demand_generation)?;
+                drop(read);
+                Some(report)
+            } else {
+                drop(read);
+                graph.observe_live(self, touched, reset)?;
+                None
+            };
+            inspect(graph, report, now)
         })();
         if result.is_err() {
             index.0 = None;
             self.inner.reclamation_changes.invalidate();
         }
-        drop(index);
         result
     }
 

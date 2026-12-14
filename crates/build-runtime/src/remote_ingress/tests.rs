@@ -18,6 +18,7 @@ struct Transport {
     store: NativeStore,
     leases: OwnerLeases,
     pause: Mutex<Option<Operation>>,
+    offer_bodies: Mutex<Vec<(PeerId, bytes::Bytes)>>,
     replied: Notify,
     release: Notify,
 }
@@ -51,6 +52,18 @@ impl TreeIngressTransport for Transport {
         _query: Arc<PackageCatalogQuery>,
     ) -> PackageCatalogFuture<'_> {
         Box::pin(async { anyhow::bail!("unexpected package query") })
+    }
+
+    fn offer<'a>(&'a self, worker: PeerId, request: &'a TreeOfferRequest) -> TreeIngressFuture<'a> {
+        Box::pin(async move {
+            let body = request.encoded()?;
+            let decoded = sccache_binary_codec::encoding().decode(&body)?;
+            self.offer_bodies
+                .lock()
+                .map_err(|_| anyhow!("test offers poisoned"))?
+                .push((worker, body));
+            self.ingress(worker, decoded).await
+        })
     }
 
     fn ingress(&self, worker: PeerId, request: TreeIngressRequest) -> TreeIngressFuture<'_> {
@@ -103,6 +116,7 @@ fn fixture(
         store: store.clone(),
         leases: OwnerLeases::new(store, Duration::from_secs(10), 1024 * 1024)?,
         pause: Mutex::default(),
+        offer_bodies: Mutex::default(),
         replied: Notify::new(),
         release: Notify::new(),
     });
@@ -122,6 +136,48 @@ fn empty_tree() -> TreeManifest {
         root: TreeMetadata::COMPILER_DIRECTORY,
         entries: BTreeMap::new(),
     }
+}
+
+#[tokio::test]
+async fn failed_candidate_reuses_exact_offer_on_next_worker() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (offers, transport) = fixture(root.path(), Duration::from_secs(5))?;
+    let sender = PeerId::from_digest([3; 32]);
+    let unavailable = PeerId::from_digest([2; 32]);
+    let routes = RouteSet::new("127.0.0.1:12345".parse()?, []);
+    let manifest = empty_tree();
+    let verified = VerifiedOwnerManifest::new(manifest.clone())?;
+    let (admitted, entry) = offers
+        .create_offer(
+            sender,
+            verified,
+            vec![(unavailable, routes.clone()), (transport.worker, routes)],
+            None,
+            Arc::new(Arc::clone(&offers.sessions).try_acquire_owned()?),
+        )
+        .await?;
+    assert_eq!(admitted.worker, transport.worker);
+    assert_eq!(transport.ingress.refresh(admitted.ticket)?.id, admitted.id);
+    let bodies = transport
+        .offer_bodies
+        .lock()
+        .map_err(|_| anyhow!("test offers poisoned"))?;
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(bodies[0].0, unavailable);
+    assert_eq!(bodies[1].0, transport.worker);
+    assert_eq!(bodies[0].1.as_ptr(), bodies[1].1.as_ptr());
+    let expected = TreeIngressRequest::Offer {
+        ticket: admitted.ticket,
+        sender,
+        manifest: Arc::new(manifest),
+    };
+    assert_eq!(
+        sccache_binary_codec::encoding().decode::<TreeIngressRequest>(&bodies[1].1)?,
+        expected
+    );
+    drop(bodies);
+    drop(entry);
+    Ok(())
 }
 
 #[tokio::test]

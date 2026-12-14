@@ -21,7 +21,7 @@ use crate::{
         shared::installations::ManagedEnvironment,
     },
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
@@ -379,7 +379,9 @@ pub(in crate::compiler) fn native_target_environment(
             effective.push((name.clone(), value.clone()));
         }
     }
-    Ok(Some((ContentId(managed.id().0), effective)))
+    Ok(managed
+        .compiler_identity(executable)
+        .map(|identity| (identity, effective)))
 }
 
 /// The native target expansion is consumed as target flags, not as the
@@ -419,7 +421,11 @@ pub fn driver_fact_environment(
                 .into_iter()
                 .filter(|(name, _)| name != "SOURCE_DATE_EPOCH")
                 .collect();
-            return Ok(Some(ContentId(managed.id().0)));
+            return Ok(if shape.scalar {
+                managed.compiler_identity(executable)
+            } else {
+                Some(ContentId(managed.id().0))
+            });
         }
     }
     *environment = normalized.into_iter().collect();
@@ -666,9 +672,12 @@ impl DriverProbe {
         let output = if closed
             && self.shape.compiler_fact
             && self.shape.native_cpu
-            && let Some(managed) = &self.managed
+            && let Some(identity) = self
+                .managed
+                .as_ref()
+                .and_then(|managed| managed.compiler_identity(&self.executable))
         {
-            memo.run_immutable(&invocation, ContentId(managed.id().0))?
+            memo.run_immutable(&invocation, identity)?
         } else {
             memo.run_sync(&invocation)?
         };
@@ -829,7 +838,13 @@ impl DriverProbe {
             closed_environment(&self.environment)
         };
         let identity = if let Some(managed) = &self.managed {
-            ContentId(managed.id().0)
+            if self.shape.scalar {
+                managed
+                    .compiler_identity(&self.executable)
+                    .context("missing admitted driver identity")?
+            } else {
+                ContentId(managed.id().0)
+            }
         } else {
             self.client
                 .toolchain_digests
@@ -846,9 +861,11 @@ impl DriverProbe {
                 .unwrap_or(self.executable.as_os_str())
         };
         let key = sccache_binary_codec::encoding().digest(
-            b"sccache-global-c-driver-probe-v4\0",
+            b"sccache-global-c-driver-probe-v5\0",
             &(
-                self.client.policy.platform,
+                // Managed scalar facts depend on the admitted compiler, not worker placement.
+                (self.managed.is_none() || !self.shape.scalar)
+                    .then_some(self.client.policy.platform),
                 identity,
                 name.as_encoded_bytes(),
                 crate::compiler::invocation_argv0(self.executable.as_os_str()),
@@ -988,6 +1005,7 @@ impl DriverProbe {
             late_link: None,
             runtime_dependencies: RuntimeDependencies::Static,
             rust_argument_offset: None,
+            incremental_toolchain: None,
             early_outputs: BTreeSet::new(),
             working_inputs: BTreeSet::new(),
             working_producer: None,

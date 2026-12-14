@@ -20,6 +20,10 @@ use std::{
 mod images;
 mod layout;
 mod libraries;
+mod rust_identity;
+pub use rust_identity::RustIdentity;
+#[cfg(feature = "dist-server")]
+pub(in crate::server) mod rust;
 pub use layout::PreparedEnvironment;
 use libraries::Groups;
 pub use libraries::LibraryGroup;
@@ -50,6 +54,8 @@ pub struct Index {
 struct IndexedCompiler {
     driver: crate::build_runtime::CompilerDriver,
     executable: BlobRef,
+    semantic: crate::build_runtime::ContentId,
+    rust: Option<RustIdentity>,
 }
 
 fn regular_file(tree: &TreeManifest, path: &[u8]) -> Result<Option<BlobRef>> {
@@ -86,13 +92,38 @@ impl Index {
         compilers: BTreeMap<TreePath, crate::build_runtime::CompilerDriver>,
         libraries: BTreeMap<TreePath, LibraryGroup>,
         layout: Option<layout::ImageLayout>,
+        compiler_identities: &BTreeMap<TreePath, crate::build_runtime::ContentId>,
     ) -> Result<Self> {
         let compilers = compilers
             .into_iter()
             .map(|(path, driver)| {
                 let executable = regular_file(tree, &[b"/", path.as_bytes()].concat())?
                     .context("declared compiler missing from installation")?;
-                Ok((path, IndexedCompiler { driver, executable }))
+                let rust = if let crate::build_runtime::CompilerDriver::Rust { verbose_version } =
+                    &driver
+                {
+                    let host = verbose_version
+                        .lines()
+                        .find_map(|line| line.strip_prefix("host: "))
+                        .context("Rust descriptor missing host triple")?;
+                    Some(rust_identity::rust_identity(tree, &path, host, &targets)?)
+                } else {
+                    None
+                };
+                let semantic = rust
+                    .as_ref()
+                    .map(|rust| rust.compiler)
+                    .or_else(|| compiler_identities.get(&path).copied())
+                    .unwrap_or(crate::build_runtime::ContentId(id.0));
+                Ok((
+                    path,
+                    IndexedCompiler {
+                        driver,
+                        executable,
+                        semantic,
+                        rust,
+                    },
+                ))
             })
             .collect::<Result<_>>()?;
         Ok(Self {
@@ -192,6 +223,11 @@ pub(super) struct Mounted {
 enum InstallationSource {
     Mount(InstallationMount),
     #[cfg(feature = "dist-server")]
+    Rust {
+        mount: InstallationMount,
+        _directory: rust::MountDirectory,
+    },
+    #[cfg(feature = "dist-server")]
     Image {
         _root: File,
         lease: crate::build_runtime::TreeLease,
@@ -202,6 +238,8 @@ impl InstallationSource {
     fn lease(&self) -> &crate::build_runtime::TreeLease {
         match self {
             Self::Mount(mount) => mount.lease(),
+            #[cfg(feature = "dist-server")]
+            Self::Rust { mount, .. } => mount.lease(),
             #[cfg(feature = "dist-server")]
             Self::Image { lease, .. } => lease,
         }
@@ -281,9 +319,13 @@ impl Mounted {
             }),
             provider: ReferenceBlobProvider::new(move |blob| {
                 let (file, encoding) = mount.open(blob)?;
-                Ok(Box::new(crate::build_runtime::BlobReader::open(
-                    file, encoding,
-                )?))
+                Ok(if encoding == crate::build_runtime::BlobEncoding::Raw {
+                    crate::build_runtime::OpenedBlob::File(file)
+                } else {
+                    crate::build_runtime::OpenedBlob::Reader(Box::new(
+                        crate::build_runtime::BlobReader::open(file, encoding)?,
+                    ))
+                })
             }),
         }
     }
@@ -294,6 +336,8 @@ pub struct Installations {
     fixed: BTreeMap<Generation, Arc<Mounted>>,
     #[cfg(feature = "dist-server")]
     images: images::Images,
+    #[cfg(feature = "dist-server")]
+    pub(in crate::server) rust: rust::RustInstallations,
 }
 
 impl Installations {
@@ -358,7 +402,13 @@ impl Installations {
         compilers: BTreeMap<TreePath, crate::build_runtime::CompilerDriver>,
     ) -> Result<()> {
         let generation = identity(mount.root())?;
-        let mounted = Self::describe(InstallationSource::Mount(mount), targets, compilers, None)?;
+        let mounted = Self::describe(
+            InstallationSource::Mount(mount),
+            targets,
+            compilers,
+            None,
+            &BTreeMap::new(),
+        )?;
         ensure!(
             generations.insert(generation, mounted).is_none(),
             "duplicate installation generation"
@@ -372,6 +422,7 @@ impl Installations {
         targets: BTreeSet<String>,
         compilers: crate::build_runtime::CompilerDescriptors,
         image_store: Option<&crate::build_runtime::NativeStore>,
+        compiler_identities: &BTreeMap<TreePath, crate::build_runtime::ContentId>,
     ) -> Result<Arc<Mounted>> {
         let tree = source.lease().manifest();
         let mut groups = if image_store.is_some() {
@@ -394,6 +445,7 @@ impl Installations {
             compilers,
             std::mem::take(&mut groups.selections),
             layout,
+            compiler_identities,
         )?;
         let encoded = super::probe_artifact::encode(&index)?;
         let root = RetainedTreeMetadata::from_lease(source.lease());
@@ -432,7 +484,12 @@ impl Installations {
             return Ok(Some(Arc::clone(mounted)));
         }
         #[cfg(feature = "dist-server")]
-        return self.images.get(generation);
+        {
+            if let Some(mounted) = self.rust.get(generation)? {
+                return Ok(Some(mounted));
+            }
+            self.images.get(generation)
+        }
         #[cfg(not(feature = "dist-server"))]
         Ok(None)
     }
@@ -489,6 +546,7 @@ pub struct ManagedCompiler {
     pub root: std::path::PathBuf,
     pub driver: crate::build_runtime::CompilerDriver,
     pub digest: crate::build_runtime::ContentId,
+    pub(crate) rust: Option<RustIdentity>,
 }
 
 /// Select the descriptor by the actual immutable mount and invoked path.
@@ -521,14 +579,12 @@ pub fn compiler_descriptor(
         let verified = VerifiedRoot::new(root.to_owned(), file, proof)?;
         let relative = invoked.strip_prefix(root)?;
         let key = TreePath::new(relative.as_os_str().as_bytes().to_vec())?;
-        let driver = verified
+        let compiler = verified
             .proof
             .index
             .compilers
             .get(&key)
-            .context("compiler is not declared by its managed installation")?
-            .driver
-            .clone();
+            .context("compiler is not declared by its managed installation")?;
         let physical = physical
             .strip_prefix(root)
             .context("compiler escapes managed installation")?;
@@ -551,8 +607,9 @@ pub fn compiler_descriptor(
         return Ok(Some(ManagedCompiler {
             executable: invoked,
             root: root.to_owned(),
-            driver,
+            driver: compiler.driver.clone(),
             digest: blob.id,
+            rust: compiler.rust.clone(),
         }));
     }
     Ok(None)
@@ -616,6 +673,20 @@ impl ManagedEnvironment {
             .map(|compiler| &compiler.driver)
     }
 
+    /// Content identity of the provisioned implementation selected by this
+    /// driver role. Unlike the execution image, it excludes other packages.
+    pub(crate) fn compiler_identity(
+        &self,
+        executable: &Path,
+    ) -> Option<crate::build_runtime::ContentId> {
+        let relative = executable.strip_prefix("/").ok()?;
+        self.proof
+            .index
+            .compilers
+            .get(relative.as_os_str().as_encoded_bytes())
+            .map(|compiler| compiler.semantic)
+    }
+
     /// The invocation name, not the symlink's target basename, selects
     /// compiler grammar (gcc/g++, clang/clang++, etc.).
     pub fn compiler(&self, executable: &Path) -> Result<Option<ManagedCompiler>> {
@@ -637,6 +708,7 @@ impl ManagedEnvironment {
             root,
             driver: compiler.driver.clone(),
             digest: compiler.executable.id,
+            rust: compiler.rust.clone(),
         }))
     }
 

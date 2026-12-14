@@ -6,8 +6,8 @@ set -euo pipefail
 usage() {
     cat >&2 <<'EOF'
 Usage: sccache-runtime-profile manifest PROJECT_DIRECTORY
-       sccache-runtime-profile cargo-request BINARY PROJECT_DIRECTORY [CARGO_ARGS...]
        sccache-runtime-profile native-request BINARY MANIFEST SNAPSHOT [RUST_ARGS...]
+       sccache-runtime-profile run-native BINARY RUNTIME ATTEMPT -- RUNTIME_ARGS...
        sccache-runtime-profile canonical MANIFEST
        sccache-runtime-profile key MANIFEST
        sccache-runtime-profile ensure BASE_IMAGE_ID MANIFEST CATALOG_DIR SOCKET
@@ -23,18 +23,25 @@ EOF
 fail() { printf '%s\n' "$*" >&2; exit 65; }
 valid_image() { [[ $1 =~ ^sha256:[0-9a-f]{64}$ ]] || fail "Expected immutable image ID: $1"; }
 normalize() {
-    local manifest=$1 line name digest url extra canonical
+    local manifest=$1 line name digest url conversion extra canonical
     declare -A seen=()
     [[ -f $manifest && -r $manifest ]] || fail "Cannot read runtime package manifest: $manifest"
     while IFS= read -r line || [[ -n $line ]]; do
         line=${line%%#*}
-        read -r name digest url extra <<< "$line"
+        read -r name digest url conversion extra <<< "$line"
         [[ -n $name ]] || continue
         [[ $name =~ ^[a-z0-9][a-z0-9+.-]+$ ]] || fail "Invalid Debian package name in $manifest: $name"
         canonical=$name
-        if [[ -n $digest || -n $url || -n $extra ]]; then
+        if [[ -n $digest || -n $url || -n $conversion || -n $extra ]]; then
             [[ $digest =~ ^sha256:[0-9a-f]{64}$ && $url =~ ^https://[a-zA-Z0-9._~:/%+@=-]+\.deb$ && -z $extra ]] || fail "Invalid pinned Debian archive declaration in $manifest: $line"
             canonical="$name $digest $url"
+            if [[ -n $conversion ]]; then
+                local architecture=${conversion#cross:} source
+                [[ $conversion == cross:* && $architecture =~ ^[a-z0-9]+(-[a-z0-9]+)*$ && $name == *-"$architecture"-cross ]] || fail "Invalid cross archive declaration in $manifest: $line"
+                source=${name%-"$architecture"-cross}
+                [[ $source =~ ^[a-z0-9][a-z0-9+.-]+$ ]] || fail "Invalid source package name: $source"
+                canonical+=" $conversion"
+            fi
         fi
         [[ ! ${seen[$name]+present} || ${seen[$name]} == "$canonical" ]] || fail "Conflicting declarations for package $name"
         seen[$name]=$canonical
@@ -154,7 +161,7 @@ build_image() (
     trap 'rm -rf -- "$scratch"' EXIT
     printf '%s\n' "$request" > "$scratch/request"
     mkdir -- "$scratch/debs"
-    while read -r name digest url; do
+    while read -r name digest url _; do
         [[ -n $digest ]] || continue
         curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 3 --max-time 300 --output "$scratch/debs/$name.deb" "$url" >&2
         printf '%s  %s\n' "${digest#sha256:}" "$scratch/debs/$name.deb" | sha256sum -c - >&2
@@ -295,29 +302,23 @@ explicit_image() {
     printf '%s|%s\n' "$image" "${actual%%|*}"
 }
 
-# Collect a root declaration plus the actual Cargo dependency closure, then
+# Collect a root declaration plus the resolved native dependency closure, then
 # normalize once so incompatible pinned declarations fail rather than win by
 # order. The resolver prints declarations only, never runs build scripts.
 build_request() (
-    local selector=$1 binary=$2 manifest=$3 scratch
+    local binary=$1 manifest=$2 snapshot=$3 scratch
     shift 3
-    if [[ $selector == --cargo-runtime-packages ]]; then manifest=$("$0" manifest "$manifest"); fi
     scratch=$(mktemp)
     trap 'rm -f -- "$scratch"' EXIT
     if [[ -e $manifest || -L $manifest ]]; then cat -- "$manifest" > "$scratch"; fi
     printf '\n' >> "$scratch"
-    local snapshot_args=()
-    if [[ $selector == --native-runtime-packages ]]; then
-        snapshot_args=(--snapshot "$1")
-        shift
-    fi
-    "$binary" "$selector" "${snapshot_args[@]}" -- "$@" >> "$scratch"
+    "$binary" --native-runtime-packages --snapshot "$snapshot" -- "$@" >> "$scratch"
     normalize "$scratch"
 )
 
 case ${1:-} in
-    cargo-request) (($# >= 3)) || usage; build_request --cargo-runtime-packages "${@:2}" ;;
-    native-request) (($# >= 4)) || usage; build_request --native-runtime-packages "${@:2}" ;;
+    run-native) (($# >= 6)) || usage; exec "$2" --native-toolchain-run "${@:3}" ;;
+    native-request) (($# >= 4)) || usage; build_request "${@:2}" ;;
     manifest)
         [[ $# == 2 ]] || usage
         directory=$(realpath -e -- "$2")

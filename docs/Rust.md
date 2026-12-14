@@ -56,15 +56,19 @@ and path-sensitive coverage retain their execution layout.
 - Additional files consumed by a build can be declared in
   `[package.metadata.sccache]` using `inputs = ["path/to/file"]` (relative to
   the package manifest). Undeclared ambient filesystem contents are not
-  supplied to the compiler.
+  supplied to the compiler. Untracked environment inputs of direct compiler
+  extensions can likewise be declared with `environment = ["VARIABLE"]` in
+  that metadata. Ordinary `env!` and `option_env!` observations need no
+  declaration. Ambient orchestration variables are not implicit macro inputs.
 - Environment observations reported by rustc distinguish absent, empty and
   populated values. The managed canonical layout intentionally realizes
   Cargo build paths in the worker's stable filesystem namespace; the key
   describes those realized values, including the managed Clippy policy
   directory. The pinned Clippy driver tracks its configuration for Cargo's
   rebuild decisions independently of explicit source environment observations.
-  A frontend-only probe separates these roles for non-opaque compilations:
-  Cargo receives the original dep-info, while result identity uses effective
+  One frontend-only dependency probe separates these roles for non-opaque
+  compilations; driver bookkeeping is reconstructed for Cargo while result
+  identity uses effective
   lint arguments, driver mode and selected policy files. Disabled lint passes
   do not consume policy or workspace metadata. Explicit `clippy-driver --rustc`
   passthrough does not consume driver-only arguments or synthetic environment
@@ -100,23 +104,13 @@ and path-sensitive coverage retain their execution layout.
   observes dynamic loader inputs; their contents and paths remain inputs
   without forcing an unrelated Cargo intermediate lease into the result
   identity. Unmapped Unix inputs retain their symlink topology.
-- When active Clippy lints consume Cargo metadata, discover the actual
-  manifest graph with the effective compiler environment. Verify that Cargo
-  produces the same graph in a sparse, relocated filesystem namespace before
-  using relocated metadata identity. Compare all metadata fields, translating
-  only Cargo's typed paths and path package IDs; workspace-relative output
-  defaults can be recomputed at the relocated root. Hash the graph actually
-  realized by the projection. Metadata discovery has no procfs mount, so
-  masked procfs entries in rootful caller containers cannot prevent the
-  nested sandbox from starting. A seccomp filter seals namespace creation
-  without writing the caller's read-only /proc/sys. Worker compiler isolation
-  is unchanged.
-  If the projection cannot be verified (for
-  example, an absolute dependency path names the original checkout), retain
-  the literal graph and independently canonicalize compiler leases where
-  possible. Presence-only files do not contribute unrelated contents to
-  compiler identity; independently read files still contribute their bytes.
-  Different selected extern contents remain distinct compiler inputs.
+- Managed Clippy uses the stock driver and Cargo from the selected Rust
+  distribution. The frontend prepares the workspace-level Cargo metadata
+  inputs before dispatching lint actions. Only these actions receive Cargo,
+  the necessary workspace/cache inputs, and a private writable Cargo home.
+  Cargo resolves metadata offline on the worker; the native planner still
+  schedules compiler actions. Ordinary Rust compilation does not depend on
+  Cargo, including opaque procedural-macro actions.
 - Dep-info and artifact notifications are delivery metadata constructed at
   the caller for normalized Cargo invocations. A link-aware dependency query
   also supplies the compiler-selected linked output basenames, avoiding a
@@ -333,7 +327,7 @@ derives two advisory identities:
   revisions and rustc metadata disambiguators do not themselves create
   additional retained families.
 - The compatibility identity includes the toolchain tree, rustc metadata
-  disambiguators and the native Clippy metadata operand. A changed
+  disambiguators. A changed
   content-addressed lint projection replaces the old retention family head
   without restoring its incompatible seed. An incompatible predecessor is
   retired when a successful successor is published.
@@ -383,7 +377,7 @@ runtime receipt is revalidated against current external dependencies using
 that witness. An exact-result miss executes the current unmodified generated
 tree. No private serialization, filename or compiler revision qualification
 is involved. Byte-level intermediate reproducibility is not a cache contract.
-Patched native Clippy integration, dependency-change workloads and workload
+Stock Clippy integration, dependency-change workloads and workload
 speedup require further qualification.
 On a local compatible-head miss, the assigned worker can request a remote
 seed. The scheduler probes live workers for the compatible identity and

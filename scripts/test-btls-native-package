@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname -- "$0")/.."
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+mkdir "$scratch/lib"
+sha=$(scripts/btls-native-package revision)
+printf '%s\n' "$sha" > "$scratch/source-revision"
+printf 'declarations\n' > "$scratch/bindings.rs"
+printf '!<arch>\n' > "$scratch/lib/libssl.a"
+printf '!<arch>\n' > "$scratch/lib/libcrypto.a"
+cat > "$scratch/btls-native.json" <<'JSON'
+{"format":1,"contract":{"target":"x86_64-unknown-linux-gnu","static_cxx_runtime":true},"dynamic_runtime":null}
+JSON
+check() { scripts/btls-native-package check "$scratch" "${1:-x86_64-unknown-linux-gnu}"; }
+check
+if check aarch64-unknown-linux-gnu; then exit 1; fi
+printf '%040d\n' 0 > "$scratch/source-revision"
+if check; then exit 1; fi
+printf '%s\n' "$sha" > "$scratch/source-revision"
+rm "$scratch/bindings.rs"
+if check; then exit 1; fi
+printf 'declarations\n' > "$scratch/bindings.rs"
+rm "$scratch/lib/libcrypto.a"
+if check; then exit 1; fi

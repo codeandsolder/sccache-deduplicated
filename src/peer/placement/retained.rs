@@ -179,6 +179,25 @@ impl RecentResidency {
         self.retained.contains(id, bytes, now)
     }
 
+    pub(super) fn next_expiry(&self, now: Instant) -> Option<Instant> {
+        [&self.retained, &self.acquired]
+            .into_iter()
+            .filter_map(|tier| {
+                tier.expiry
+                    .iter()
+                    .find(|(at, _)| *at > now)
+                    .map(|(at, _)| *at)
+            })
+            .chain(
+                self.shared
+                    .expiry
+                    .iter()
+                    .find(|(at, _)| *at > now)
+                    .map(|(at, _)| *at),
+            )
+            .min()
+    }
+
     pub(crate) fn reap(&mut self, now: Instant) {
         for tier in [&mut self.retained, &mut self.acquired] {
             if tier

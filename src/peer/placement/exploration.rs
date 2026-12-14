@@ -2,13 +2,14 @@
 //! No probe payload, additional request, delayed start or cache warming.
 
 use super::NativeTransferPlan;
-use crate::peer::ServerDetails;
+use crate::peer::{ServerDetails, ServerRegistry};
 use sccache::{
     build_runtime::{Direction, DirectionSnapshot, Peer},
     dist::{NativeInputBlobs, NativeInputClosure, ServerId},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -23,7 +24,8 @@ type Question = (Direction, BTreeSet<Peer>);
 
 #[derive(Clone, Default)]
 pub struct Exploration {
-    attempts: BTreeMap<Question, Instant>,
+    attempts: Arc<BTreeMap<Question, Instant>>,
+    proposal: Option<(Question, Instant)>,
 }
 
 impl Exploration {
@@ -33,20 +35,43 @@ impl Exploration {
             .is_none_or(|&previous| now.saturating_duration_since(previous) >= COOLDOWN)
     }
 
+    pub(in crate::peer) fn snapshot(&self) -> Self {
+        Self {
+            attempts: Arc::clone(&self.attempts),
+            proposal: None,
+        }
+    }
+
+    pub(in crate::peer) fn proposal_available(&self, forecast: &Self, now: Instant) -> bool {
+        forecast
+            .proposal
+            .as_ref()
+            .is_none_or(|(question, _)| self.available(question, now))
+    }
+
+    pub(in crate::peer) fn commit(&mut self, forecast: Self) {
+        if let Some((question, now)) = forecast.proposal
+            && self.available(&question, now)
+        {
+            self.record(question, now);
+            self.proposal = None;
+        }
+    }
+
     fn record(&mut self, question: Question, now: Instant) {
-        self.attempts
-            .retain(|_, previous| now.saturating_duration_since(*previous) < COOLDOWN);
-        if self.attempts.len() >= MAX_ATTEMPTS
-            && !self.attempts.contains_key(&question)
-            && let Some(oldest) = self
-                .attempts
+        self.proposal = Some((question.clone(), now));
+        let attempts = Arc::make_mut(&mut self.attempts);
+        attempts.retain(|_, previous| now.saturating_duration_since(*previous) < COOLDOWN);
+        if attempts.len() >= MAX_ATTEMPTS
+            && !attempts.contains_key(&question)
+            && let Some(oldest) = attempts
                 .iter()
                 .min_by_key(|(_, timestamp)| **timestamp)
                 .map(|(key, _)| key.clone())
         {
-            self.attempts.remove(&oldest);
+            attempts.remove(&oldest);
         }
-        self.attempts.insert(question, now);
+        attempts.insert(question, now);
     }
 }
 
@@ -169,7 +194,7 @@ impl Opportunity {
 /// data is requested. Never idle an executor or postpone a transfer.
 pub fn choose_worker(
     candidates: &[(ServerId, f64)],
-    servers: &HashMap<ServerId, ServerDetails>,
+    servers: &ServerRegistry,
     requested: &NativeInputClosure,
     predictions: &BTreeMap<ServerId, super::PlacementEstimate>,
     plan: &NativeTransferPlan<'_>,

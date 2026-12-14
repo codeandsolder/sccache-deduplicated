@@ -1433,7 +1433,7 @@ mod server {
                                 .handle_alloc_native_job(
                                     &*requester,
                                     assignment,
-                                    &snapshot,
+                                    snapshot,
                                     packages,
                                 )
                                 .await?
@@ -1468,22 +1468,38 @@ mod server {
                                 assignment, &snapshot, &packages, witness, fraction,
                             )
                         },
-                        source_plan: move |blob, recipient, producer| {
+                        source_plan: move |blobs: &[(BlobRef, Option<ServerId>)], recipient| {
                             let requester = match recipient {
                                 crate::build_runtime::wire::BlobRecipient::Node(peer) => Some(peer),
                                 crate::build_runtime::wire::BlobRecipient::Scheduler => None,
                             };
                             let sources = source_handler
-                                .native_blob_sources(blob, requester, recipient, producer, None)?;
+                                .native_blob_source_batch(blobs, requester, recipient, None)?;
+                            let mut routes = std::collections::HashMap::new();
                             Ok(sources
                                 .into_iter()
-                                .filter_map(|source| {
-                                    let routes = source_routes.addresses(source.server).ok()?;
-                                    Some(crate::build_runtime::wire::BlobSource {
-                                        peer: source.server,
-                                        routes,
-                                        token: source.token,
-                                    })
+                                .zip(blobs)
+                                .map(|(sources, (blob, _))| {
+                                    let sources = sources
+                                        .into_iter()
+                                        .filter_map(|source| {
+                                            let addresses = routes
+                                                .entry(source.server)
+                                                .or_insert_with(|| {
+                                                    source_routes.addresses(source.server).ok()
+                                                })
+                                                .as_ref()?;
+                                            Some(crate::build_runtime::wire::BlobSource {
+                                                peer: source.server,
+                                                routes: addresses.clone(),
+                                                token: source.token,
+                                            })
+                                        })
+                                        .collect();
+                                    crate::build_runtime::wire::BlobSourcePlan {
+                                        blob: *blob,
+                                        sources,
+                                    }
                                 })
                                 .collect())
                         },
@@ -1829,14 +1845,14 @@ mod server {
                 else {
                     return Ok(None);
                 };
-                let mut plans = Vec::with_capacity(leased.blobs().len());
-                for (&id, &size) in leased.blobs() {
-                    if Instant::now() >= deadline || !leased.valid() {
-                        return Ok(None);
-                    }
-                    let blob = BlobRef { id, size };
-                    let sources = source_plan(blob, BlobRecipient::Node(target), Some(producer))?;
-                    plans.push(BlobSourcePlan { blob, sources });
+                let blobs = leased
+                    .blobs()
+                    .iter()
+                    .map(|(&id, &size)| (BlobRef { id, size }, Some(producer)))
+                    .collect::<Vec<_>>();
+                let plans = source_plan(&blobs, BlobRecipient::Node(target))?;
+                if Instant::now() >= deadline || !leased.valid() {
+                    return Ok(None);
                 }
                 Ok(Some((target, plans)))
             },
@@ -1898,6 +1914,23 @@ mod server {
                     Instant::now() + sccache_timing::timeouts().cluster_assignment(),
                 )
                 .await
+            })
+        }
+
+        fn offer<'a>(
+            &'a self,
+            worker: ServerId,
+            request: &'a crate::build_runtime::TreeOfferRequest,
+        ) -> crate::build_runtime::TreeIngressFuture<'a> {
+            Box::pin(async move {
+                self.worker_control_encoded(
+                    worker,
+                    "/api/v1/distserver/tree_ingress",
+                    request.encoded()?,
+                    Instant::now() + sccache_timing::timeouts().cluster_assignment(),
+                )
+                .await
+                .map_err(crate::dist::native::classify_worker_ingress_error)
             })
         }
 
@@ -2226,11 +2259,8 @@ mod server {
             let job_watch = register_job_watch(&credentials, &handler, &job_authorizer)?;
             let worker_leases = register_worker_leases(tls.mesh(), &handler)?;
             let scheduler_id = peer.scheduler_id();
-            let requester = Arc::new(ServerRequester {
-                routes,
-                peer: Arc::clone(&peer),
-            });
-            requester.routes.enable_roster_routes();
+            let (requester, receipt_ack) =
+                ServerRequester::register(tls.mesh(), Arc::clone(&peer), routes)?;
             let mesh_routes = Arc::clone(&requester.routes);
             let mesh_peer = Arc::clone(&peer);
             let mesh_advertised = advertised_routes.clone();
@@ -2286,7 +2316,7 @@ mod server {
                 }),
             )?;
             let runner = Box::pin(async move {
-                let _mesh_services = (job_watch, worker_leases);
+                let _mesh_services = (job_watch, worker_leases, receipt_ack);
                 tokio::select! {
                     result = server.run_async(stop.cancelled_owned(), Some(ListenerKind::Worker)) => result,
                     () = reporter.run() => Err(anyhow!("worker report publisher terminated")),
@@ -2394,27 +2424,191 @@ mod server {
         )
     }
 
+    type RegistrationWaiters = Mutex<
+        HashMap<crate::build_runtime::wire::Ticket, ([u8; 16], tokio::sync::oneshot::Sender<()>)>,
+    >;
+
+    struct ReceiptRegistration {
+        pending: Arc<RegistrationWaiters>,
+        id: crate::build_runtime::wire::Ticket,
+    }
+
+    impl Drop for ReceiptRegistration {
+        fn drop(&mut self) {
+            self.pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.id);
+        }
+    }
+
+    fn register_receipt_ack(
+        mesh: &Arc<sccache_cluster_identity::mesh::Mesh>,
+        scheduler: ServerId,
+        pending: Arc<RegistrationWaiters>,
+    ) -> Result<sccache_cluster_identity::mesh::ServiceRegistration> {
+        use crate::build_runtime::wire::{MESH_RECEIPT_REGISTERED, Ticket};
+        use sccache_cluster_identity::mesh::Lane;
+        mesh.register_connected(
+            MESH_RECEIPT_REGISTERED,
+            Lane::Control,
+            move |peer, link, body| {
+                let pending = Arc::clone(&pending);
+                async move {
+                    anyhow::ensure!(
+                        peer.role == Role::Scheduler && peer.id == scheduler,
+                        "receipt registration requires the configured scheduler"
+                    );
+                    let id: Ticket = sccache_cluster_identity::mesh::decode(&body)?;
+                    let mut waiters = pending
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    anyhow::ensure!(
+                        waiters
+                            .get(&id)
+                            .is_some_and(|(connection, _)| *connection == link.info().connection),
+                        "unknown receipt registration on this connection"
+                    );
+                    let (_, waiter) = waiters
+                        .remove(&id)
+                        .context("receipt registration cancelled")?;
+                    drop(waiters);
+                    waiter
+                        .send(())
+                        .map_err(|()| anyhow!("receipt registration cancelled"))?;
+                    Ok(Vec::new())
+                }
+            },
+        )
+    }
+
     struct ServerRequester {
+        registrations: Arc<RegistrationWaiters>,
         routes: Arc<ClusterRoutes>,
         peer: Arc<PeerCredentials>,
     }
 
+    impl ServerRequester {
+        fn register(
+            mesh: &Arc<sccache_cluster_identity::mesh::Mesh>,
+            peer: Arc<PeerCredentials>,
+            routes: Arc<ClusterRoutes>,
+        ) -> Result<(
+            Arc<Self>,
+            sccache_cluster_identity::mesh::ServiceRegistration,
+        )> {
+            let registrations = Arc::new(RegistrationWaiters::default());
+            let ack = register_receipt_ack(mesh, peer.scheduler_id(), Arc::clone(&registrations))?;
+            routes.enable_roster_routes();
+            Ok((
+                Arc::new(Self {
+                    registrations,
+                    routes,
+                    peer,
+                }),
+                ack,
+            ))
+        }
+    }
+
+    struct MeshReceiptSubscription {
+        link: Arc<sccache_cluster_identity::mesh::Link>,
+        id: crate::build_runtime::wire::Ticket,
+        closed: tokio_util::sync::CancellationToken,
+        _open: tokio_util::task::AbortOnDropHandle<()>,
+    }
+
+    impl MeshReceiptSubscription {
+        async fn call(&self, method: u16, body: Vec<u8>) -> Result<Vec<u8>> {
+            tokio::select! {
+                () = self.closed.cancelled() => anyhow::bail!("receipt subscription closed"),
+                reply = self.link.call(method, body) => reply,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl dist::ReceiptSubscription for MeshReceiptSubscription {
+        async fn update(&self, delta: crate::build_runtime::wire::ReceiptWatchDelta) -> Result<()> {
+            use crate::build_runtime::wire::{MESH_UPDATE_RECEIPTS, ReceiptWatchUpdate};
+            let request = ReceiptWatchUpdate {
+                subscription: self.id,
+                delta,
+            };
+            self.call(
+                MESH_UPDATE_RECEIPTS,
+                sccache_cluster_identity::mesh::encode(&request)?,
+            )
+            .await?;
+            Ok(())
+        }
+
+        async fn released(&self) -> Result<Vec<crate::build_runtime::wire::ReceiptClaim>> {
+            use crate::build_runtime::wire::MESH_RECEIPT_EVENTS;
+            let response = self
+                .call(
+                    MESH_RECEIPT_EVENTS,
+                    sccache_cluster_identity::mesh::encode(&self.id)?,
+                )
+                .await?;
+            sccache_cluster_identity::mesh::decode(&response)
+        }
+    }
+
     #[async_trait::async_trait]
     impl dist::ServerOutgoing for ServerRequester {
-        async fn watch_receipt_release(
+        async fn open_receipt_subscription(
             &self,
             claims: Vec<crate::build_runtime::wire::ReceiptClaim>,
-        ) -> Result<Vec<crate::build_runtime::wire::ReceiptClaim>> {
-            use crate::build_runtime::wire::MESH_WATCH_RECEIPTS;
+        ) -> Result<Box<dyn dist::ReceiptSubscription>> {
+            use crate::build_runtime::wire::{MESH_WATCH_RECEIPTS, ReceiptWatchOpen, Ticket};
             let scheduler = self.peer.scheduler_id();
             let routes = sccache_peer_identity::RouteSet::new(self.peer.scheduler_address(), []);
             let link = self
                 .routes
                 .mesh_link(scheduler, Role::Scheduler, &routes)
                 .await?;
-            let body = sccache_cluster_identity::mesh::encode(&claims)?;
-            let reply = link.call(MESH_WATCH_RECEIPTS, body).await?;
-            sccache_cluster_identity::mesh::decode(&reply)
+            let id = Ticket(rand::random());
+            let request = sccache_cluster_identity::mesh::encode(&ReceiptWatchOpen {
+                subscription: id,
+                claims,
+            })?;
+            let (registered, acknowledged) = tokio::sync::oneshot::channel();
+            {
+                let mut pending = self
+                    .registrations
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let std::collections::hash_map::Entry::Vacant(entry) = pending.entry(id) else {
+                    anyhow::bail!("duplicate receipt registration")
+                };
+                entry.insert((link.info().connection, registered));
+                drop(pending);
+            }
+            let registration = ReceiptRegistration {
+                pending: Arc::clone(&self.registrations),
+                id,
+            };
+            let closed = tokio_util::sync::CancellationToken::new();
+            let lifetime = closed.clone().drop_guard();
+            let open_link = Arc::clone(&link);
+            let open = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+                let _lifetime = lifetime;
+                if let Err(error) = open_link.call(MESH_WATCH_RECEIPTS, request).await {
+                    debug!("receipt subscription interrupted: {error:#}");
+                }
+            }));
+            tokio::select! {
+                () = closed.cancelled() => anyhow::bail!("receipt subscription closed before registration"),
+                result = tokio::time::timeout(sccache_timing::timeouts().cluster_control(), acknowledged) => result??,
+            }
+            drop(registration);
+            Ok(Box::new(MeshReceiptSubscription {
+                link,
+                id,
+                closed,
+                _open: open,
+            }))
         }
 
         async fn do_update_job_state(

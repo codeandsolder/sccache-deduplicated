@@ -72,6 +72,7 @@ fn assignment(marker: u8) -> Result<NativeAssignment> {
             late_link: None,
             runtime_dependencies: sccache_build::wire::RuntimeDependencies::Static,
             rust_argument_offset: None,
+            incremental_toolchain: None,
             early_outputs: std::collections::BTreeSet::new(),
             compiler_result: None,
             working_inputs: std::collections::BTreeSet::new(),
@@ -134,12 +135,30 @@ struct RecordingRequester {
     releases: tokio::sync::watch::Receiver<HashSet<JobId>>,
 }
 
+struct RecordingSubscription {
+    claims: Mutex<HashSet<ReceiptClaim>>,
+    releases: tokio::sync::watch::Receiver<HashSet<JobId>>,
+}
+
 #[async_trait::async_trait]
-impl ServerOutgoing for RecordingRequester {
-    async fn watch_receipt_release(&self, claims: Vec<ReceiptClaim>) -> Result<Vec<ReceiptClaim>> {
+impl sccache::dist::ReceiptSubscription for RecordingSubscription {
+    async fn update(&self, delta: sccache::build_runtime::wire::ReceiptWatchDelta) -> Result<()> {
+        let mut claims = self.claims.lock().unwrap();
+        for claim in delta.removed {
+            claims.remove(&claim);
+        }
+        claims.extend(delta.added);
+        drop(claims);
+        Ok(())
+    }
+
+    async fn released(&self) -> Result<Vec<ReceiptClaim>> {
         let mut changes = self.releases.clone();
         loop {
-            let released: Vec<_> = claims
+            let released: Vec<_> = self
+                .claims
+                .lock()
+                .unwrap()
                 .iter()
                 .copied()
                 .filter(|claim| changes.borrow().contains(&JobId(claim.job)))
@@ -149,6 +168,19 @@ impl ServerOutgoing for RecordingRequester {
             }
             changes.changed().await?;
         }
+    }
+}
+
+#[async_trait::async_trait]
+impl ServerOutgoing for RecordingRequester {
+    async fn open_receipt_subscription(
+        &self,
+        claims: Vec<ReceiptClaim>,
+    ) -> Result<Box<dyn sccache::dist::ReceiptSubscription>> {
+        Ok(Box::new(RecordingSubscription {
+            claims: Mutex::new(claims.into_iter().collect()),
+            releases: self.releases.clone(),
+        }))
     }
 
     async fn do_update_job_state(
@@ -165,8 +197,8 @@ fn active_jobs(dispatcher: &NativeDispatcher) -> Vec<JobId> {
     dispatcher
         .snapshot()
         .jobs
-        .into_iter()
-        .filter_map(|(id, job)| job.phase.active().then_some(id))
+        .iter()
+        .filter_map(|(&id, job)| job.phase.active().then_some(id))
         .collect()
 }
 
@@ -864,4 +896,77 @@ fn compound_execution_age_includes_preflight_and_all_sandbox_attempts() {
         reservation.progress(at(14)).phase_nanoseconds,
         1_000_000_000
     );
+}
+
+#[test]
+fn completion_reports_are_deadline_ordered_and_reconciliation_preserves_results() -> Result<()> {
+    let events = Arc::new(receipt_watch::Journal::default());
+    let mut reservations = Reservations::new(1024, 16 * 1024, events);
+    let (states, _state_receiver) = mpsc::channel();
+    let (_release, releases) = tokio::sync::watch::channel(HashSet::new());
+    let owner: Arc<dyn ServerOutgoing> = Arc::new(RecordingRequester { states, releases });
+    let started = Instant::now();
+    for number in 0..1024_u64 {
+        let id = JobId(number);
+        assert!(reservations.can_admit(1024));
+        reservations.active.insert(
+            id,
+            Reservation {
+                ticket: Ticket([0; 32]),
+                scheduler_incarnation: 1,
+                orphaned: false,
+                declaration: ContentId::of(b"result"),
+                accepted_at: started,
+                phase_since: started,
+                remaining: RemainingInputs::default(),
+                cancelled: CancellationToken::new(),
+                phase: NativeJobPhase::Executing,
+                changes: tokio::sync::watch::channel(NativeJobPhase::Executing).0,
+                trace: None,
+            },
+        );
+        reservations.complete(id, Terminal::Stored { failed: false }, Arc::clone(&owner));
+        if number < 1022 {
+            reservations.reconcile_reporter(id);
+        }
+    }
+    reservations.reset_report();
+    let now = Instant::now();
+    let (ready, _) = reservations.due_reports(now, 1);
+    let (first, generation, _) = ready.into_iter().next().context("missing oldest report")?;
+    assert_eq!(first, JobId(1022));
+    reservations.retry_report(first, generation, now);
+    let (ready, next) = reservations.due_reports(now, 2);
+    assert_eq!(
+        ready.iter().map(|(id, _, _)| *id).collect::<Vec<_>>(),
+        vec![JobId(1023)]
+    );
+    let retry = next.context("missing retry deadline")?;
+    assert!(retry > now);
+    reservations.reconcile_reporter(JobId(1023));
+    let delta = reservations
+        .take_delta(now, NativeQueueSnapshot::storage_only())
+        .context("missing mutation report")?;
+    assert!(delta.changed.is_empty());
+    assert_eq!(
+        delta.removed,
+        std::collections::BTreeSet::from([JobId(1023)])
+    );
+
+    let (ready, _) = reservations.due_reports(retry, 1);
+    assert_eq!(ready.first().context("missing retried report")?.0, first);
+    reservations.reconcile_reporter(first);
+    assert!(reservations.due_reports(retry, 2).0.is_empty());
+    assert!(reservations.progress(retry).next().is_none());
+    assert!(
+        reservations
+            .receipts
+            .get(&first)
+            .and_then(|entry| entry.result.as_ref())
+            .is_some()
+    );
+    assert_eq!(reservations.retire_incarnations(1, retry), 0);
+    assert_eq!(reservations.retire_incarnations(2, retry), 1024);
+    assert!(reservations.receipts.is_empty());
+    Ok(())
 }

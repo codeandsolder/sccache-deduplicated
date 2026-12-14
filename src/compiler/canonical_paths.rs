@@ -330,7 +330,6 @@ pub(super) enum RustEnvironmentPath {
     Home,
     ClippyConfig,
     CargoBuildDir,
-    Cargo,
     Rustc,
     Rustdoc,
     Other,
@@ -342,12 +341,12 @@ impl RustEnvironmentPath {
             Some("TMPDIR" | "TMP" | "TEMP" | "TEMPDIR") => Self::Temporary,
             Some("HOME") => Self::Home,
             Some("CLIPPY_CONF_DIR") => Self::ClippyConfig,
-            Some("CARGO") => Self::Cargo,
             Some("CARGO_BUILD_BUILD_DIR") => Self::CargoBuildDir,
             Some("RUSTC") => Self::Rustc,
             Some("RUSTDOC") => Self::Rustdoc,
             Some(
-                "CARGO_HOME"
+                "CARGO"
+                | "CARGO_HOME"
                 | "CARGO_INSTALL_ROOT"
                 | "CARGO_MANIFEST_DIR"
                 | "CARGO_MANIFEST_PATH"
@@ -587,16 +586,6 @@ impl CanonicalRustPaths {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     pub(super) const fn allow_literal_inputs(&mut self) {
         self.literal_inputs = true;
-    }
-
-    /// Keep physical Cargo graph names without relocating unrelated output
-    /// leases. Output-root inputs may retain individual literal placements.
-    #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    pub(super) fn preserve_workspace_namespace<'a>(
-        &mut self,
-        metadata_paths: impl IntoIterator<Item = &'a Path>,
-    ) -> bool {
-        self.preserve_observed_namespace(metadata_paths)
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -1211,17 +1200,6 @@ impl CanonicalRustPaths {
                 }
                 self.os_to_canonical(value)
             }
-            RustEnvironmentPath::Cargo => {
-                // Cargo may invoke procedural macros that call Cargo again. A
-                // site wrapper may not exist on the worker; use packaged Cargo.
-                let executable = if self.rust_root.join("bin/cargo.real").is_file() {
-                    "bin/cargo.real"
-                } else {
-                    "bin/cargo"
-                };
-                self.to_canonical(&self.rust_root.join(executable))
-                    .into_os_string()
-            }
             RustEnvironmentPath::Rustc => self
                 .to_canonical(&self.rust_root.join("bin/rustc"))
                 .into_os_string(),
@@ -1304,7 +1282,7 @@ mod tests {
             ("TEMPDIR", Kind::Temporary),
             ("HOME", Kind::Home),
             ("CLIPPY_CONF_DIR", Kind::ClippyConfig),
-            ("CARGO", Kind::Cargo),
+            ("CARGO", Kind::Ordinary),
             ("CARGO_BUILD_BUILD_DIR", Kind::CargoBuildDir),
             ("RUSTC", Kind::Rustc),
             ("RUSTDOC", Kind::Rustdoc),
@@ -2083,7 +2061,7 @@ mod tests {
         ];
         let mut roots = CanonicalRustPaths::from_env(&env, &workspace, &rust).unwrap();
         roots.normalize_generated_root(&env);
-        assert!(roots.preserve_workspace_namespace([
+        assert!(roots.preserve_observed_namespace([
             workspace.as_path(),
             manifest.as_path(),
             external_manifest.as_path()
@@ -2101,13 +2079,13 @@ mod tests {
         // only that namespace rather than losing the independent policy.
         let config = cargo.join("config.toml");
         std::fs::write(&config, b"fixture")?;
-        assert!(roots.preserve_workspace_namespace([config.as_path()]));
+        assert!(roots.preserve_observed_namespace([config.as_path()]));
         assert_eq!(roots.to_canonical(&config), config);
         assert_eq!(roots.to_canonical(&policy), PathBuf::from("/clippy-config"));
 
         let overlapping = lease.join("Cargo.toml");
         std::fs::write(&overlapping, b"fixture")?;
-        assert!(roots.preserve_workspace_namespace([overlapping.as_path()]));
+        assert!(roots.preserve_observed_namespace([overlapping.as_path()]));
         assert_eq!(roots.to_canonical(&overlapping), overlapping);
         assert_eq!(
             roots.to_canonical(&lease.join("debug/deps")),
@@ -2505,7 +2483,7 @@ mod tests {
         assert!(!paths.native_input_is_visible(&external.join("source")));
         assert!(!paths.native_input_is_visible(Path::new("/usr/nonexistent-sccache-fixture")));
 
-        assert!(paths.preserve_workspace_namespace([workspace.as_path(), external.as_path()]));
+        assert!(paths.preserve_observed_namespace([workspace.as_path(), external.as_path()]));
         assert!(paths.native_input_is_visible(&workspace.join("source")));
         assert!(paths.native_input_is_visible(&external.join("source")));
         assert!(paths.native_input_is_visible(&root.join("alias/source")));
@@ -2535,31 +2513,6 @@ mod tests {
             env_value(&canonical, "CARGO_TARGET_DIR"),
             Some(PathBuf::from("/target"))
         );
-    }
-
-    #[test_case::test_case("bin/cargo.real", "/usr/local/libexec/sentinelx-bin/cargo", "/rust/bin/cargo.real"; "managed real binary")]
-    #[test_case::test_case("bin/cargo", "/home/user/.cargo/bin/cargo", "/rust/bin/cargo"; "standard binary")]
-    fn canonicalizes_packaged_cargo(
-        packaged: &str,
-        caller: &str,
-        expected: &str,
-    ) -> anyhow::Result<()> {
-        let temp = tempfile::tempdir()?;
-        let rust_root = temp.path().join("rust");
-        std::fs::create_dir_all(rust_root.join("bin"))?;
-        std::fs::write(rust_root.join(packaged), b"cargo")?;
-
-        let env = vec![
-            ("SCCACHE_EXPERIMENTAL_CANONICAL_RUST".into(), "1".into()),
-            ("SCCACHE_CANONICAL_BUILD_ROOT".into(), "/work/a".into()),
-        ];
-        let roots = CanonicalRustPaths::from_env(&env, Path::new("/work/a"), &rust_root)
-            .ok_or_else(|| anyhow::anyhow!("canonical Rust paths unexpectedly disabled"))?;
-        assert_eq!(
-            roots.env_value_to_canonical(OsStr::new("CARGO"), OsStr::new(caller)),
-            OsString::from(expected)
-        );
-        Ok(())
     }
 
     #[cfg(target_os = "linux")]

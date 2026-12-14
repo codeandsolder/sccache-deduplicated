@@ -1,8 +1,10 @@
 //! The native Rust build frontend is linked into sccache itself. It resolves
 //! the workspace, holds one artifact lease and submits actual rustc requests.
 //! No external Cargo process, Cargo job queue or Cargo fingerprint database.
+mod clippy_metadata;
 mod destination;
 mod fix;
+mod managed_toolchain;
 mod metadata;
 
 use crate::{build_plan, commands::CompileSession, config::Config};
@@ -118,19 +120,23 @@ pub struct RustBuildArgs {
     rustc: Option<PathBuf>,
     #[arg(long, conflicts_with_all = ["rustc", "toolchain"])]
     toolchain_root: Option<PathBuf>,
+    #[arg(long, hide = true)]
+    managed_installation: Option<PathBuf>,
     #[arg(long)]
     import_root: Option<PathBuf>,
     #[arg(long)]
     offline: bool,
     #[arg(long)]
     locked: bool,
-    #[arg(short = 'j', long = "jobs", default_value = "64")]
-    max_in_flight: NonZeroUsize,
+    /// Ignored: the managed executor admits all ready work according to its capacity.
+    #[arg(short = 'j', long = "jobs", allow_hyphen_values = true)]
+    _jobs: Option<OsString>,
     /// Wait for complete libraries instead of pipelining immutable metadata.
     #[arg(long)]
     no_metadata_pipelining: bool,
-    #[arg(long, default_value = "16")]
-    source_jobs: NonZeroUsize,
+    /// Ignored: source acquisition concurrency is selected locally.
+    #[arg(long = "source-jobs", allow_hyphen_values = true)]
+    _source_jobs: Option<OsString>,
     #[arg(last = true)]
     pub trailing: Vec<OsString>,
 }
@@ -232,7 +238,9 @@ impl RustBuildArgs {
             dev_dependencies: self.dev_dependencies() || self.mode == Mode::Metadata,
             host: toolchain.host.clone(),
             target: toolchain.target.clone(),
-            source_jobs: self.source_jobs,
+            source_jobs: std::thread::available_parallelism()
+                .unwrap_or(NonZeroUsize::MIN)
+                .max(NonZeroUsize::MIN.saturating_add(15)),
         }
     }
 
@@ -479,6 +487,23 @@ fn project_directory(args: &RustBuildArgs, cwd: &Path) -> Result<PathBuf> {
     }
 }
 
+/// The planner exports its physical intermediate root to build scripts and
+/// test processes. Recursive native invocations own a new namespace; their
+/// publication target must not be inherited from the parent compiler lease.
+fn frontend_environment(
+    mut environment: std::collections::BTreeMap<OsString, OsString>,
+) -> std::collections::BTreeMap<OsString, OsString> {
+    if let Some(root) = environment.remove(OsStr::new("SCCACHE_CANONICAL_TARGET_ROOT")) {
+        for name in ["CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"] {
+            if environment.get(OsStr::new(name)) == Some(&root) {
+                environment.remove(OsStr::new(name));
+            }
+        }
+    }
+    environment.remove(OsStr::new("SCCACHE_CANONICAL_BUILD_ROOT"));
+    environment
+}
+
 fn execute(mut args: RustBuildArgs, purpose: Purpose, handoff: Option<PathBuf>) -> Result<i32> {
     args.normalize_fix()?;
     if args.frozen {
@@ -504,11 +529,11 @@ fn execute_once(
     }
 
     let cwd = std::env::current_dir()?;
-    let environment: std::collections::BTreeMap<_, _> = std::env::vars_os().collect();
+    let environment = frontend_environment(std::env::vars_os().collect());
     let import = import_root(args, &cwd, &environment);
     let WorkspaceSnapshot {
         workspace,
-        settings,
+        mut settings,
         inputs,
     } = WorkspaceSnapshot::discover(
         args.manifest_path.as_deref(),
@@ -528,7 +553,8 @@ fn execute_once(
         .target_dir
         .as_deref()
         .or_else(|| settings.target_dir())
-        .unwrap_or(&default_target);
+        .unwrap_or(&default_target)
+        .to_owned();
     if args.mode == Mode::Metadata {
         ensure!(
             args.format_version == 1,
@@ -537,25 +563,20 @@ fn execute_once(
         if args.no_deps {
             return metadata::write(&sccache_rust_build::workspace_metadata(
                 &workspace,
-                &cwd.join(target_root),
+                &cwd.join(&target_root),
                 &registries,
                 None,
             )?);
         }
     }
     if args.mode == Mode::Clean {
-        if let Some(output) = OutputDirectory::open(&cwd.join(target_root), &workspace, false)? {
+        if let Some(output) = OutputDirectory::open(&cwd.join(&target_root), &workspace, false)? {
             output.clean()?;
         }
         return Ok(0);
     }
-    let installation = args.toolchain_root.as_deref().or_else(|| {
-        if args.rustc.is_none() && args.toolchain.is_none() {
-            settings.toolchain_root()
-        } else {
-            None
-        }
-    });
+    let managed = managed_toolchain::select(args, &cwd, &settings, args.offline)?;
+    let installation = managed.as_ref().map(managed_toolchain::Installation::root);
     if args.mode == Mode::Fmt {
         return metadata::format_sources(
             &workspace,
@@ -575,6 +596,9 @@ fn execute_once(
             import,
         );
     }
+    if let Some(root) = installation {
+        managed_toolchain::configure_queries(&mut settings, root)?;
+    }
     let target = args
         .target
         .as_deref()
@@ -589,7 +613,7 @@ fn execute_once(
         registries,
         selected,
         import,
-        target_root: cwd.join(target_root),
+        target_root: cwd.join(&target_root),
         purpose,
         handoff,
         fixes,
@@ -602,10 +626,15 @@ fn selected_compiler(
     cwd: &Path,
     installation: Option<&Path>,
 ) -> Result<CompilerIdentity> {
-    installation.map_or_else(
-        || CompilerIdentity::discover(cwd, args.rustc.as_deref(), args.toolchain.as_deref()),
-        |root| CompilerIdentity::from_root(cwd, root),
-    )
+    if let Some(root) = installation {
+        CompilerIdentity::from_root(cwd, root)
+    } else {
+        let explicit = args
+            .rustc
+            .as_deref()
+            .context("managed Rust installation required")?;
+        CompilerIdentity::from_executable(cwd, explicit)
+    }
 }
 
 const RESOLUTION_FILE: &str = "resolution";
@@ -845,7 +874,7 @@ impl BuildRequest<'_> {
         }
         args.validate_targets(&graph)?;
         let plan_options = args.plan_options()?;
-        let selected_plan = Planner::select(
+        let mut selected_plan = Planner::select(
             &graph,
             workspace,
             settings,
@@ -857,6 +886,14 @@ impl BuildRequest<'_> {
         if runtime_request(purpose, &graph, &selected_plan, settings, &workspace.root)? {
             handoff.publish(&graph, &sources, &options, &toolchain.version, inputs)?;
             return Ok(0);
+        }
+        if args.mode == Mode::Clippy {
+            selected_plan.set_cargo_metadata(clippy_metadata::prepare(
+                workspace,
+                settings,
+                toolchain,
+                args.offline,
+            )?);
         }
         // Lowering writes compiler inputs and outputs into the retained
         // namespace. A planning-only request has already returned above.
@@ -1032,24 +1069,28 @@ fn execute_plan(
         graph.packages.len(),
         planner.len()
     );
-    build_plan::dispatch(readiness, args.max_in_flight, |index, artifact_ready| {
-        let node = planner
-            .prepare(index)
-            .with_context(|| format!("prepare build node {index}"))?;
-        if args.verbose > 0 {
-            eprintln!("{}", node.label);
-        }
-        let completion =
-            build_plan::execute_node(&session, &node, artifact_ready, |command, diagnostic| {
-                fixes.map_or(Ok(()), |fixes| fixes.observe(command, diagnostic))
-            })
-            .with_context(|| node.label.clone())?;
-        planner.complete(index, completion)
-    })?;
+    build_plan::dispatch(
+        readiness,
+        session.build_dispatch_capacity(),
+        |index, artifact_ready| {
+            let node = planner
+                .prepare(index)
+                .with_context(|| format!("prepare build node {index}"))?;
+            if args.verbose > 0 {
+                eprintln!("{}", node.label);
+            }
+            let completion =
+                build_plan::execute_node(&session, &node, artifact_ready, |command, diagnostic| {
+                    fixes.map_or(Ok(()), |fixes| fixes.observe(command, diagnostic))
+                })
+                .with_context(|| node.label.clone())?;
+            planner.complete(index, completion)
+        },
+    )?;
     Ok(0)
 }
 
-fn parse(mut args: Vec<OsString>, purpose: Purpose, handoff: Option<PathBuf>) -> Result<i32> {
+fn normalize_toolchain_prefix(mut args: Vec<OsString>) -> Vec<OsString> {
     if let Some(toolchain) = args
         .get(1)
         .and_then(|arg| arg.to_str())
@@ -1062,6 +1103,11 @@ fn parse(mut args: Vec<OsString>, purpose: Purpose, handoff: Option<PathBuf>) ->
             [OsString::from("--toolchain"), OsString::from(toolchain)],
         );
     }
+    args
+}
+
+fn parse(args: Vec<OsString>, purpose: Purpose, handoff: Option<PathBuf>) -> Result<i32> {
+    let args = normalize_toolchain_prefix(args);
     // Cargo accepts options both before and after the command. Clap handles
     // these identically; toolchain insertion must precede application args.
     match RustBuildArgs::try_parse_from(args) {
@@ -1106,6 +1152,7 @@ pub fn run_if_requested() -> Option<Result<i32>> {
     let mut args: Vec<_> = std::env::args_os().collect();
     let first = args.get(1)?.to_str()?;
     let purpose = match first {
+        "--native-toolchain-run" => return Some(managed_toolchain::run_runtime(&args[2..])),
         "--native-project-directory" => Purpose::ProjectDirectory,
         "--native-runtime-packages" => Purpose::RuntimePackages,
         "--native-rust" => Purpose::Execute,
@@ -1164,6 +1211,55 @@ pub fn run_if_requested() -> Option<Result<i32>> {
 mod tests {
     use super::*;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    #[test]
+    fn nested_frontend_ignores_only_inherited_compiler_coordinates() {
+        let input = |target: &str| {
+            std::collections::BTreeMap::from([
+                ("SCCACHE_CANONICAL_BUILD_ROOT".into(), "/project".into()),
+                (
+                    "SCCACHE_CANONICAL_TARGET_ROOT".into(),
+                    "/lease/intermediates".into(),
+                ),
+                (
+                    "CARGO_BUILD_BUILD_DIR".into(),
+                    "/lease/intermediates".into(),
+                ),
+                ("CARGO_TARGET_DIR".into(), target.into()),
+                ("CARGO_HOME".into(), "/registry".into()),
+            ])
+        };
+        let inherited = frontend_environment(input("/lease/intermediates"));
+        assert_eq!(
+            inherited,
+            std::collections::BTreeMap::from([("CARGO_HOME".into(), "/registry".into())])
+        );
+        let explicit = frontend_environment(input("/explicit"));
+        assert_eq!(
+            explicit.get(OsStr::new("CARGO_TARGET_DIR")),
+            Some(&OsString::from("/explicit"))
+        );
+    }
+
+    #[test]
+    fn caller_job_options_do_not_change_build_selection() -> Result<()> {
+        for options in [
+            vec!["-j1", "--source-jobs=1"],
+            vec!["--jobs=-1", "--source-jobs=128"],
+            vec!["--jobs", "0"],
+        ] {
+            let args = RustBuildArgs::try_parse_from(
+                ["sccache", "build", "--lib"].into_iter().chain(options),
+            )?;
+            let targets = args.plan_options()?.targets;
+            assert_eq!(targets.len(), 1);
+            assert!(matches!(
+                targets.get(&TargetKind::Library),
+                Some(TargetSelection::All)
+            ));
+        }
+        Ok(())
+    }
 
     #[test]
     fn project_directory_uses_only_frontend_manifest_selection() -> Result<()> {

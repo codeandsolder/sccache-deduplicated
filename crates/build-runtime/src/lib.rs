@@ -93,8 +93,9 @@ mod graph;
 pub use graph::{BuildDependency, BuildGraph};
 mod plan;
 pub use plan::{
-    ArtifactPublication, CompilerInputs, CompilerPlanRequest, CompilerSource, JOBSERVER_ENV,
-    PlanAction, PlanCompletion, PlanNode, RegistrySourceRef, ScriptCompletion, ScriptOutputs,
+    ArtifactPublication, CargoMetadataInputs, CompilerInputs, CompilerPlanRequest, CompilerSource,
+    JOBSERVER_ENV, PlanAction, PlanCompletion, PlanNode, RegistrySourceRef, ScriptCompletion,
+    ScriptOutputs,
 };
 mod blob_digest;
 mod identity;
@@ -232,7 +233,7 @@ mod remote_ingress;
 #[cfg(all(unix, feature = "store"))]
 pub use remote_ingress::{
     PackageCatalogFuture, PackageCatalogQuery, RemoteTreeOffers, TreeIngressFuture,
-    TreeIngressTransport,
+    TreeIngressTransport, TreeOfferRequest,
 };
 #[cfg(all(unix, feature = "store"))]
 mod transfer;

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exercise SSR, WASM hydration and SSE against the real scheduler binary.
+# Exercise browser WASM and SSE against the real scheduler binary.
 set -euo pipefail
 if (( $# != 3 )); then
     echo "usage: $0 <sccache binary | --fixture-only> <dashboard assets directory> <populated fixture binary>" >&2
@@ -96,7 +96,7 @@ js() {
     webdriver execute/sync "$(jq -n --arg script "$1" '{script: $script, args: []}')"
 }
 await_js() {
-    # Wait inside the real browser event loop. This allows SSE, hydration and
+    # Wait inside the real browser event loop. This allows SSE, mounting and
     # rendering to progress normally without round-tripping a WebDriver
     # request (and spawning curl/jq) for each poll. Preserve the 40s deadline.
     local script result timing
@@ -164,7 +164,7 @@ select_tab "Cache storage"
 await_js 'return document.querySelector("#cache-analytics")?.innerText.includes("Worker native CAS storage") && document.querySelector("#metrics") === null'
 select_tab Topology
 await_js 'return document.querySelector("#topology article")?.innerText.includes("Scheduler") === true && document.querySelector("#metrics") === null'
-# Enroll a real authenticated client after hydration; membership must arrive via SSE.
+# Enroll a real authenticated client after mounting; membership must arrive via SSE.
 scheduler_endpoint="$(sed -n 's/.*Scheduler listening for clients on \([^ ]*\).*/\1/p' "$root/scheduler.log" | tail -1)"
 test -n "$scheduler_endpoint"
 scheduler_id="$("$binary" --peer cluster-id --directory "$root/cluster")"
@@ -184,11 +184,11 @@ await_js 'return document.querySelector("#metrics").innerText.includes("60 s res
 js 'document.querySelector("main button").click(); return true' >/dev/null
 await_js 'return document.querySelector("main [role=status]").textContent.trim() === "Live"'
 # All updates came through SSE, not repeated snapshot RPCs.
-await_js 'return performance.getEntriesByType("resource").filter(x => x.name.includes("/api/snapshot")).length <= 1'
+await_js 'return performance.getEntriesByType("resource").filter(x => x.name.includes("/api/snapshot")).length === 0'
 echo "Real scheduler browser smoke test passed."
 fi
 
-# Use the production SSR/SSE router and optimized WASM with controlled,
+# Use the production HTTP/SSE router and optimized WASM with controlled,
 # populated projections and a real HTTP Prometheus-compatible fixture.
 (cd "$assets"; exec "$fixture" --ignored --exact dashboard_fixture_process --nocapture) > "$root/fixture.log" 2>&1 &
 fixture_pid=$!

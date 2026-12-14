@@ -7,7 +7,9 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::{BlobRef, ContentId, identity::typed_digest};
+#[cfg(all(target_os = "linux", any(feature = "store", feature = "mapping")))]
+use crate::identity::typed_digest;
+use crate::{BlobRef, ContentId};
 
 /// Identity of a complete tree, including its directory and inode metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -490,8 +492,17 @@ impl TreeManifest {
     /// # Errors
     /// Returns an error for an invalid tree or serialization failure.
     pub fn identity_and_blobs(&self) -> Result<(TreeId, BTreeMap<ContentId, u64>)> {
+        let (id, blobs, _) = self.identity_blobs_and_size()?;
+        Ok((id, blobs))
+    }
+
+    pub(crate) fn identity_blobs_and_size(
+        &self,
+    ) -> Result<(TreeId, BTreeMap<ContentId, u64>, u64)> {
         let blobs = self.blobs()?;
-        Ok((TreeId(typed_digest(b"sccache-tree-v1\0", self)?), blobs))
+        let (digest, size) =
+            sccache_binary_codec::encoding().digest_with_size(b"sccache-tree-v1\0", self)?;
+        Ok((TreeId(digest), blobs, size))
     }
 
     /// Index hardlink aliases in an existing manifest without resolving

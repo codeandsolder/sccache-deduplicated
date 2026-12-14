@@ -109,7 +109,7 @@ fn build_script_cfg_uses_effective_profile_not_compiler_debug_flag() -> Result<(
     let root = temp.path().canonicalize()?;
     fixture(&root)?;
     let mut settings = Settings::default();
-    let host = crate::CompilerIdentity::discover(&root, None, None)?
+    let host = crate::CompilerIdentity::test_toolchain(&root)?
         .platforms(None, &settings)?
         .host
         .triple;
@@ -132,7 +132,7 @@ fn build_script_cfg_uses_effective_profile_not_compiler_debug_flag() -> Result<(
         } else {
             toml::Table::new()
         };
-        let toolchain = crate::CompilerIdentity::discover(&root, None, None)?
+        let toolchain = crate::CompilerIdentity::test_toolchain(&root)?
             .platforms(Some(OsStr::new(target)), &settings)?;
         let graph = fixture_graph(&root, &workspace, &toolchain)?;
         let (planner, ready) = Planner::select(

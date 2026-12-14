@@ -226,6 +226,26 @@ impl Broker {
         Arc::clone(&self.probes)
     }
 
+    #[cfg(feature = "dist-server")]
+    pub(in crate::server) fn acquire_rust_toolchain(
+        &self,
+        client: &crate::compiler::NativeCompilerClient,
+        request: &crate::rust_toolchain::ReleaseRequest,
+        offline: bool,
+    ) -> Result<super::installations::rust::RustMountLease> {
+        let store = self
+            .probes
+            .artifact_store()
+            .context("managed toolchain CAS unavailable")?;
+        self.probes.installations.rust.acquire(
+            store,
+            &client.connect_http()?,
+            request,
+            offline,
+            std::time::Duration::from_secs(client.namespace_policy().renewal_interval_secs),
+        )
+    }
+
     pub(in crate::server) fn serve(&self, stream: UnixStream, scope: Scope) -> Result<()> {
         serve(
             stream,
@@ -889,7 +909,13 @@ impl MemoTransport {
                         .ok_or_else(|| {
                             anyhow::anyhow!("installation lease connection unavailable")
                         })?;
-                    Ok(Box::new(BlobReader::open(file, encoding)?))
+                    Ok(if encoding == BlobEncoding::Raw {
+                        crate::build_runtime::OpenedBlob::File(file)
+                    } else {
+                        crate::build_runtime::OpenedBlob::Reader(Box::new(BlobReader::open(
+                            file, encoding,
+                        )?))
+                    })
                 }),
             }
         }))

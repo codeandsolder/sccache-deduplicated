@@ -119,7 +119,9 @@ payloads remain on the existing bounded HTTP data plane; persistent peer
 connectivity does not by itself prove bulk transfer throughput. Execution
 credits are independent of terminal receipt storage and scheduler completion
 reporting. Terminal receipts are retained until acknowledged by the consumer
-or released by the scheduler's exact action-ticket ownership watch. A transport
+or released by the scheduler's exact action-ticket ownership watch. Each owner
+uses one connection-owned subscription with incremental membership and retained
+release events; unrelated changes do not restart existing observers. A transport
 error is not proof of release. Single-flight admission watches the exact
 producer generation through an authenticated reservation; reconnecting or
 canceling a waiter never transfers ownership of its producer. Each link has
@@ -504,10 +506,18 @@ Existing reservations are not cancelled simply because a worker reduces its
 advertised capacity. Available slots need not equal the fleet limit minus
 aggregate in-progress jobs.
 
-Placement takes a bounded snapshot of the worker queues, shared input
-closures, residency hints and learned costs. Transfer and pipeline forecasts
-run without holding the live worker registry or cost history locks.
-Competing allocations retain one asynchronous placement lane; before
+Placement shares immutable generations of worker queues, input closures,
+residency hints and learned costs. Phase ages are derived from observation
+timestamps when read. Transfer and pipeline forecasts run concurrently,
+without holding the live worker registry or cost history locks. Pending
+allocations queue by compatible platform and address-space requirements;
+only available capacity grants bounded forecast work. A separate bounded lane
+handles optional recomputation quotes. Workers journal changed reservation IDs
+and send sparse progress/credit updates; the scheduler maintains raw phase
+and effective occupancy counters, preserving unrelated phase origins. Queue
+replies reconcile only explicitly unowned changed jobs. Full heartbeat samples
+repair registration and ownership state after reconnect or revision gaps,
+and periodically reconcile all assignments. Before
 reserving a job, the scheduler rechecks the selected worker's incarnation,
 health, platform and current headroom, as well as maintenance and any
 recomputation deadline. Source and replica ranking likewise use advisory
@@ -726,8 +736,8 @@ is used. The dashboard remains scheduler-local and read-only.
 
 The optional `scheduler-dashboard` feature adds a read-only Axum listener
 inside the scheduler process. The UI follows rust-web-fullstack: Leptos 0.8
-SSR/WASM hydration, typed Rust server functions, scoped Stylance styles and
-Server-Sent Events. Model-only workspace builds do not require UI dependencies. All release roles
+browser-only WASM rendering, typed JSON HTTP endpoints, scoped Stylance styles and
+Server-Sent Events. The native scheduler serves a static generation-bound bootstrap and has no Leptos dependency. All release roles
 use the same dashboard-capable executable. The distributed wire protocol is unchanged.
 
 Build the native executable and browser assets independently from the same
@@ -737,7 +747,7 @@ revision and join them after both builds complete:
 rustup target add wasm32-unknown-unknown
 scripts/install-scheduler-dashboard-tools.sh target/dashboard-tools
 scripts/build-scheduler-dashboard.sh release target/dashboard-tools/wasm-bindgen target/dashboard-tools/stylance
-cargo build --locked --release --no-default-features --features dist-client,dist-server,direct-metrics,scheduler-dashboard --bin sccache
+cargo build --locked --release --no-default-features --features dist-client,dist-server,direct-metrics,scheduler-dashboard,btls-source-build --bin sccache
 scripts/package-scheduler-dashboard.sh target/release/sccache target/scheduler-dashboard/pkg target/sccache
 ```
 
@@ -772,8 +782,7 @@ invalid metrics URLs. Builds without the feature reject dashboard configuration.
 
 ### Live scheduler data
 
-The initial typed SSR snapshot hydrates once. `GET /api/events` then streams
-a full reset followed by ordered deltas. Worker and job rows are keyed by
+`GET /api/events` supplies the initial full reset followed by ordered deltas. There is no separate snapshot request. Worker and job rows are keyed by
 identity; unchanged rows are not retransmitted just to update their age.
 Scheduler mutations wake the sampler while a native SSE client is connected,
 coalesced to at most ten projections per second. Without viewers only the
@@ -936,3 +945,9 @@ checks the embedded generation before activation; no dashboard sidecar or
 asset-selection symlink is required. Rollout epoch 20 removes the old
 `dashboard.assets` setting through an explicit configuration migration;
 wire protocol and persistent CAS epoch are unchanged by this packaging change.
+
+Receipt ownership subscriptions acknowledge registration on the exact authenticated
+mesh connection, retain observers until the owning open RPC ends, and replay
+ordered bounded release batches until exact removals arrive. The worker's
+coalesced membership journal is bounded independently of disconnection time;
+overflow resubscribes from its authoritative live membership.

@@ -22,6 +22,11 @@ use std::str::FromStr;
 #[cfg(feature = "dist-server")]
 use crate::errors::{Error, Result};
 
+#[cfg(feature = "dist-server")]
+mod job_map;
+#[cfg(feature = "dist-server")]
+pub use job_map::JobMap;
+
 #[cfg(feature = "dist-client")]
 pub mod client_auth;
 #[cfg(any(feature = "dist-client", feature = "dist-server"))]
@@ -899,14 +904,28 @@ pub trait SchedulerOutgoing: Send + Sync {
 
 #[cfg(feature = "dist-server")]
 #[async_trait]
-pub trait ServerOutgoing: Send + Sync {
-    /// Wait for one or more exact terminal receipt owners to be released.
+pub trait ReceiptSubscription: Send + Sync {
+    /// Apply exact membership changes without replacing existing watches.
     /// # Errors
-    /// The subscription could not establish authoritative release evidence.
-    async fn watch_receipt_release(
+    /// The subscription is unavailable or the update was rejected.
+    async fn update(&self, delta: crate::build_runtime::wire::ReceiptWatchDelta) -> Result<()>;
+
+    /// Wait for authoritative releases, retained until removed from the subscription.
+    /// # Errors
+    /// The connection or subscription is unavailable.
+    async fn released(&self) -> Result<Vec<crate::build_runtime::wire::ReceiptClaim>>;
+}
+
+#[cfg(feature = "dist-server")]
+#[async_trait]
+pub trait ServerOutgoing: Send + Sync {
+    /// Open a connection-owned subscription for exact terminal receipt owners.
+    /// # Errors
+    /// The subscription transport could not be established.
+    async fn open_receipt_subscription(
         &self,
         claims: Vec<crate::build_runtime::wire::ReceiptClaim>,
-    ) -> Result<Vec<crate::build_runtime::wire::ReceiptClaim>>;
+    ) -> Result<Box<dyn ReceiptSubscription>>;
     // To Scheduler
     /// # Errors
     /// The scheduler could not accept or acknowledge the state update.
@@ -1002,7 +1021,26 @@ pub struct NativeQueueSnapshot {
     pub publication_slots: u32,
     /// Independent terminal-receipt budget remaining after local reservations.
     pub receipt_credits: u32,
-    pub jobs: std::collections::BTreeMap<JobId, NativeJobProgress>,
+    pub jobs: JobMap<NativeJobProgress>,
+}
+
+/// Changed reservations since the last captured report. A missing entry is
+/// an explicit removal; the header carries the current independent credits.
+#[cfg(feature = "dist-server")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeQueueDelta {
+    pub header: NativeQueueSnapshot,
+    pub changed: std::collections::BTreeMap<JobId, NativeJobProgress>,
+    pub removed: std::collections::BTreeSet<JobId>,
+}
+
+#[cfg(feature = "dist-server")]
+impl NativeQueueDelta {
+    /// An unchanged header and no affected jobs do not need a report.
+    #[must_use = "unchanged queue deltas can be omitted"]
+    pub fn empty(&self, previous: &NativeQueueSnapshot) -> bool {
+        self.changed.is_empty() && self.removed.is_empty() && &self.header == previous
+    }
 }
 
 #[cfg(feature = "dist-server")]
@@ -1019,7 +1057,21 @@ impl NativeQueueSnapshot {
             staging_slots: 0,
             publication_slots: 0,
             receipt_credits: 0,
-            jobs: std::collections::BTreeMap::new(),
+            jobs: JobMap::new(),
+        }
+    }
+
+    /// Capacity fields without the complete job inventory.
+    #[must_use = "header excludes the job inventory"]
+    pub const fn header(&self) -> Self {
+        Self {
+            capacity: self.capacity,
+            compiler_slots: self.compiler_slots,
+            compiler_active: self.compiler_active,
+            staging_slots: self.staging_slots,
+            publication_slots: self.publication_slots,
+            receipt_credits: self.receipt_credits,
+            jobs: JobMap::new(),
         }
     }
 
@@ -1164,7 +1216,7 @@ pub trait SchedulerIncoming: Send + Sync + 'static {
         self: std::sync::Arc<Self>,
         requester: &dyn SchedulerOutgoing,
         assignment: NativeAssignment,
-        network: &crate::build_runtime::NetworkSnapshot,
+        network: crate::build_runtime::NetworkSnapshot,
         packages: std::sync::Arc<crate::build_runtime::PackageCatalog>,
     ) -> ExtResult<AllocJobResult, Error>;
     /// Forecast a compatible alternate worker without reserving any job or
@@ -1188,17 +1240,16 @@ pub trait SchedulerIncoming: Send + Sync + 'static {
         blobs: &std::collections::BTreeMap<crate::build_runtime::ContentId, u64>,
         trusted: &std::collections::BTreeSet<ServerId>,
     ) -> ExtResult<Option<ServerId>, Error>;
-    /// Select likely sources for a missing exact blob without allocating a job.
+    /// Rank and authorize an ordered batch of exact blobs using shared fleet evidence.
     /// # Errors
     /// The scheduler could not access worker state or sign a source capability.
-    fn native_blob_sources(
+    fn native_blob_source_batch(
         &self,
-        blob: crate::build_runtime::BlobRef,
+        blobs: &[(crate::build_runtime::BlobRef, Option<ServerId>)],
         requester: Option<ServerId>,
         recipient: crate::build_runtime::wire::BlobRecipient,
-        producer: Option<ServerId>,
         recovery_network: Option<&crate::build_runtime::NetworkSnapshot>,
-    ) -> ExtResult<Vec<NativeBlobSource>, Error>;
+    ) -> ExtResult<Vec<Vec<NativeBlobSource>>, Error>;
     /// Record advisory producer residency for the current worker epoch.
     fn observe_native_lifecycle(
         &self,
@@ -1218,16 +1269,16 @@ pub trait SchedulerIncoming: Send + Sync + 'static {
         job_authorizer: Box<dyn JobAuthorizer>,
         capabilities: WorkerCapabilities,
     ) -> ExtResult<HeartbeatServerResult, Error>;
-    /// Apply a complete worker queue observation without replacing sampled
-    /// storage and throughput telemetry.
+    /// Apply only the changed worker reservations and acknowledge unknown
+    /// ownership among those entries. Full reconciliation uses a heartbeat.
     /// # Errors
-    /// Invalid queue or unavailable scheduler state.
-    fn handle_worker_queue(
+    /// Invalid delta or unavailable scheduler state.
+    fn handle_worker_queue_delta(
         &self,
         server_id: ServerId,
         nonce: &ServerNonce,
-        queue: NativeQueueSnapshot,
-    ) -> ExtResult<Option<HeartbeatServerResult>, Error>;
+        delta: NativeQueueDelta,
+    ) -> ExtResult<Option<Vec<JobId>>, Error>;
     /// Install the process-owned live transport before accepting registrations.
     /// # Errors
     /// The scheduler already owns another transport.
@@ -1313,10 +1364,12 @@ pub trait ServerIncoming: Send + Sync {
     /// Compiler slots in use, excluding jobs waiting for input or a slot.
     fn executing_jobs(&self) -> usize;
     fn capabilities(&self) -> WorkerCapabilities;
-    /// Queue changes are independent of slower external load and CAS samples.
-    fn native_queue(&self) -> NativeQueueSnapshot {
-        self.capabilities().native_placement.queue
-    }
+    /// Capture the full registration/reconciliation sample, atomically
+    /// establishing the starting point for subsequent mutation reports.
+    fn sample_worker_report(&self) -> WorkerCapabilities;
+
+    /// Consume coalesced job changes. None requests a new full baseline.
+    fn take_worker_queue_delta(&self) -> Option<NativeQueueDelta>;
     fn subscribe_worker_queue(&self) -> Option<tokio::sync::watch::Receiver<()>> {
         None
     }
@@ -1387,5 +1440,14 @@ pub trait ServerIncoming: Send + Sync {
         scheduler_incarnation: u64,
         assigned_job_ids: &[JobId],
         heartbeat_started_at: std::time::Instant,
+    ) -> ExtResult<usize, Error>;
+    /// Reconcile only the explicitly unowned reservations in a delta reply.
+    /// # Errors
+    /// Worker reservations could not be reconciled.
+    fn handle_reconcile_delta(
+        &self,
+        scheduler_incarnation: u64,
+        forgotten: &[JobId],
+        captured: std::time::Instant,
     ) -> ExtResult<usize, Error>;
 }

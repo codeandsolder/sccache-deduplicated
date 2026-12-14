@@ -1800,6 +1800,88 @@ fn residency_snapshot_tracks_live_outputs_across_eviction_and_restart() -> Resul
 }
 
 #[test]
+fn residency_tracks_owner_changes_and_pending_resurrection() -> Result<()> {
+    let dir = crate::store::immediate_allocation_tempdir()?;
+    let store = NativeStore::open(dir.path())?;
+    let data = b"shared inventory member";
+    let stage = store.stage(&data[..])?;
+    let blob = stage.reference();
+    let singleton = NativeStore::blob_retention_manifest(blob)?;
+    let first = store.publish_tree(&singleton, vec![stage])?;
+    let before = store.blob_residency()?.context("inventory missing")?;
+    let mut second_tree = singleton.clone();
+    second_tree.root.mode = 0o700;
+    let second = store.publish_tree(&second_tree, vec![])?;
+    assert_eq!(
+        store.blob_residency()?.context("inventory missing")?,
+        before
+    );
+    assert!(matches!(store.evict_tree(first)?, Eviction::Removed { .. }));
+    assert_eq!(
+        store.blob_residency()?.context("inventory missing")?,
+        before
+    );
+    // Retire the last owner and resurrect pending content before refreshing.
+    assert!(matches!(
+        store.evict_tree(second)?,
+        Eviction::Removed { .. }
+    ));
+    let restored = store.publish_tree(&singleton, vec![])?;
+    assert_eq!(
+        store.blob_residency()?.context("inventory missing")?,
+        before
+    );
+    assert!(matches!(
+        store.evict_tree(restored)?,
+        Eviction::Removed { .. }
+    ));
+    let empty = store.blob_residency()?.context("inventory missing")?;
+    assert!(!empty.may_contain(blob.id));
+    assert!(before.may_contain(blob.id));
+    // Resurrection after a refresh is an insertion, not a second owner.
+    store.publish_tree(&singleton, vec![])?;
+    assert!(
+        store
+            .blob_residency()?
+            .context("inventory missing")?
+            .may_contain(blob.id)
+    );
+    Ok(())
+}
+
+#[test]
+fn residency_remains_complete_through_capacity_changes() -> Result<()> {
+    let dir = crate::store::immediate_allocation_tempdir()?;
+    let store = NativeStore::open(dir.path())?;
+    let mut actions = Vec::new();
+    let mut ids = Vec::new();
+    for index in 0..96 {
+        let name = format!("residency member {index}");
+        actions.push(publish(&store, &name)?);
+        ids.push(ContentId::of(name.as_bytes()));
+        // Refresh on both sides of the initial capacity limit, with
+        // subsequent insertions applied to the new filter.
+        if [31, 63, 95].contains(&index) {
+            let snapshot = store.blob_residency()?.context("inventory missing")?;
+            assert!(ids.iter().all(|&id| snapshot.may_contain(id)));
+        }
+    }
+    for action in actions.drain(..80) {
+        assert!(matches!(store.evict(action)?, Eviction::Removed { .. }));
+    }
+    let snapshot = store.blob_residency()?.context("inventory missing")?;
+    assert!(ids[80..].iter().all(|&id| snapshot.may_contain(id)));
+    assert!(
+        ids[..80]
+            .iter()
+            .filter(|&&id| snapshot.may_contain(id))
+            .count()
+            < 5
+    );
+    Ok(())
+}
+
+#[test]
 fn observation_does_not_reclaim_or_wait_for_admission() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let store = NativeStore::open_managed(1, temp.path(), temp.path(), policy())?;
@@ -2384,6 +2466,68 @@ fn healthy_maintenance_prunes_only_redundant_singletons() -> Result<()> {
 }
 
 #[test]
+fn compaction_follows_new_coverage_and_released_pins_without_a_sweep_delay() -> Result<()> {
+    let temp = crate::store::immediate_allocation_tempdir()?;
+    let store = NativeStore::open(temp.path())?;
+    // Initialize the shared graph before any roots exist.
+    assert_eq!(store.compact_retention(8)?, 0);
+    let staged = store.stage(&b"new direct coverage"[..])?;
+    let singleton = NativeStore::blob_retention_manifest(staged.reference())?;
+    let synthetic = store.publish_tree(&singleton, vec![staged])?;
+    assert_eq!(store.compact_retention(8)?, 0);
+    let mut ordinary = singleton;
+    ordinary.root.mode = 0o700;
+    let durable = store.publish_tree(&ordinary, vec![])?;
+    let lease = store.lookup_tree(synthetic)?.context("missing singleton")?;
+    assert_eq!(store.compact_retention(8)?, 0);
+    drop(lease);
+    assert_eq!(store.compact_retention(8)?, 1);
+    assert!(store.lookup_tree(synthetic)?.is_none());
+    assert!(store.lookup_tree(durable)?.is_some());
+    assert_eq!(store.compact_retention(8)?, 0);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn compaction_excludes_coverage_that_becomes_incremental() -> Result<()> {
+    let temp = crate::store::immediate_allocation_tempdir()?;
+    let store = NativeStore::open(temp.path())?;
+    let staged = store.stage(&b"advisory coverage"[..])?;
+    let singleton = NativeStore::blob_retention_manifest(staged.reference())?;
+    let synthetic = store.publish_tree(&singleton, vec![staged])?;
+    let mut ordinary = singleton;
+    ordinary.root.mode = 0o700;
+    let durable = store.publish_tree(&ordinary, vec![])?;
+    let singleton_pin = store.lookup_tree(synthetic)?.context("missing singleton")?;
+    assert_eq!(store.compact_retention(8)?, 0);
+    let identity = crate::IncrementalIdentity {
+        family: ContentId::of(b"compaction family"),
+        disambiguator: ContentId::of(b"compaction crate"),
+    };
+    let tree = store
+        .lookup_tree(durable)?
+        .context("missing incremental tree")?;
+    store.remember_incremental(identity, store.begin_incremental()?, tree)?;
+    drop(singleton_pin);
+    // The same direct ownership remains, but advisory coverage is not durable.
+    assert_eq!(store.compact_retention(8)?, 0);
+    let head = store
+        .incremental_head(identity.family())?
+        .context("missing head")?;
+    let pin = store.lookup_tree(durable)?.context("missing head tree")?;
+    assert!(store.retire_incremental(identity.family(), head)?);
+    // Pending retirement must not be mistaken for durable coverage either.
+    assert_eq!(store.compact_retention(8)?, 0);
+    drop(pin);
+    store.reclaim_retired_incremental(8)?;
+    assert!(store.lookup_tree(durable)?.is_none());
+    assert!(store.lookup_tree(synthetic)?.is_some());
+    assert_eq!(store.compact_retention(8)?, 0);
+    Ok(())
+}
+
+#[test]
 fn compaction_and_group_eviction_respect_newly_acquired_leases() -> Result<()> {
     let temp = crate::store::immediate_allocation_tempdir()?;
     let store = NativeStore::open(temp.path())?;
@@ -2408,5 +2552,57 @@ fn compaction_and_group_eviction_respect_newly_acquired_leases() -> Result<()> {
         collected.allocated_bytes,
         plan.report.predicted_allocated_bytes
     );
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn partially_written_forecast_is_only_charged_for_remaining_capacity() -> Result<()> {
+    let dir = crate::store::immediate_allocation_tempdir()?;
+    let store = NativeStore::open_managed(1, dir.path(), dir.path(), policy())?;
+    let mut bytes = vec![0; 1 << 20];
+    blake3::Hasher::new().finalize_xof().fill(&mut bytes);
+    let blob = BlobRef {
+        id: ContentId::of(&bytes),
+        size: bytes.len() as u64,
+    };
+    let forecast = store.staging_forecast(blob.size, store.physical_encoding())?;
+    let mut stage = store.prepare_physical(blob, crate::BlobEncoding::Raw)?;
+    stage.feed(&bytes[..bytes.len() / 2])?;
+    let observed = super::super::allocation::bytes(&stage.file.metadata()?)?.min(forecast);
+    assert!(observed > 0);
+    {
+        let mut ledger = store
+            .inner
+            .space
+            .lock()
+            .map_err(|_| anyhow!("native space lock poisoned"))?;
+        let (_, credit) =
+            ledger.observe_writes(&store, store.available_bytes()?, forecast, u64::MAX)?;
+        let charged = ledger.charges.forecast;
+        drop(ledger);
+        assert_eq!(credit, observed);
+        assert_eq!(charged, forecast);
+    }
+    stage.feed(&bytes[bytes.len() / 2..])?;
+    let sealed = stage.finish()?;
+    assert_eq!(store.space_status()?.forecast_bytes, Some(0));
+    assert!(store.space_status()?.staged_bytes.unwrap_or_default() > 0);
+    let mut other = store.prepare_physical(blob, crate::BlobEncoding::Raw)?;
+    other.feed(&bytes[..bytes.len() / 2])?;
+    drop(other);
+    assert_eq!(store.space_status()?.forecast_bytes, Some(0));
+    {
+        let mut ledger = store
+            .inner
+            .space
+            .lock()
+            .map_err(|_| anyhow!("native space lock poisoned"))?;
+        let (_, credit) = ledger.observe_writes(&store, store.available_bytes()?, 0, u64::MAX)?;
+        drop(ledger);
+        assert_eq!(credit, 0);
+    }
+    drop(sealed);
+    assert_eq!(store.space_status()?.staged_bytes, Some(0));
     Ok(())
 }

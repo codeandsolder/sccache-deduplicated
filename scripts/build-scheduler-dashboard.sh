@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the SSR-compatible WASM and Stylance assets without invoking another
+# Build the browser WASM and Stylance assets without invoking another
 # Cargo build from build.rs or writing generated artifacts into the source tree.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -20,14 +20,14 @@ output_dir="$target_dir/scheduler-dashboard/pkg"
 versions=$(scripts/dashboard-tool-versions)
 read -r wasm_version css_version <<<"$versions"
 if [[ -z "$wasm_version" ]] || ! command -v "$bindgen" >/dev/null || [[ "$("$bindgen" --version)" != "wasm-bindgen $wasm_version" ]]; then
-    printf 'Install the matching hydration tool: cargo install wasm-bindgen-cli --version %s --locked\n' "$wasm_version" >&2
+    printf 'Install the matching browser tool: cargo install wasm-bindgen-cli --version %s --locked\n' "$wasm_version" >&2
     exit 1
 fi
 if [[ -z "$css_version" ]] || ! command -v "$stylance" >/dev/null || [[ "$("$stylance" --version)" != *" $css_version" ]]; then
     printf 'Install the matching stylesheet tool: cargo install stylance-cli --version %s --locked\n' "$css_version" >&2
     exit 1
 fi
-"${release_cargo[@]}" build --locked -p sccache-dashboard --no-default-features --features hydrate --profile "$profile" --target wasm32-unknown-unknown
+"${release_cargo[@]}" build --locked -p sccache-dashboard --no-default-features --features browser --profile "$profile" --target wasm32-unknown-unknown
 mkdir -p "$(dirname "$output_dir")"
 stage="$(mktemp -d "$(dirname "$output_dir")/pkg.XXXXXXXX")"
 trap 'rm -rf "$stage"; rm -f "$stage.sha256sums"' EXIT
