@@ -370,6 +370,7 @@ impl LinkInputs {
                         Some("PATH" | "COMPILER_PATH" | "LIBRARY_PATH" | "LD_LIBRARY_PATH")
                     )
             })
+            .map(|(name, value)| (name, value))
             .collect::<BTreeMap<_, _>>();
         let identity = ContentId(sccache_binary_codec::encoding().digest(
             b"declared-rust-link-v1",
