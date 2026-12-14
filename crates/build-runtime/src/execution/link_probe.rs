@@ -59,9 +59,6 @@ impl super::PreparedBuild {
     }
 
     fn link_operand_baseline(&self, path: &BuildPath) -> Result<Baseline> {
-        if !self.observed {
-            return Ok(Baseline::Untracked);
-        }
         let (point, view) = super::backing(&self.views, path)?;
         if !self
             .writable
@@ -189,11 +186,7 @@ impl<'a> LinkNamespace<'a> {
         };
         let before = fstat(&pinned)?;
         if FileType::from_raw_mode(before.st_mode) != FileType::RegularFile {
-            return Ok(if build.observed {
-                LinkProbeOutcome::Shadowed
-            } else {
-                LinkProbeOutcome::Missing
-            });
+            return Ok(LinkProbeOutcome::Shadowed);
         }
         let resolved = BuildPath::new(
             fs::read_link(descriptor_path(&pinned))?

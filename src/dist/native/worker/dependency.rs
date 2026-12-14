@@ -8,10 +8,10 @@ use crate::build_runtime::{
     wire::{
         ActionRequest, DependencyDecision, DependencyDemand, DependencyDiscovery,
         DependencyInputTransition, DependencyRequest, DependencyResolution, LinkContinuation,
-        LinkOutputs, LinkRequest, LinkResponse, RuntimeDependencies,
+        LinkOutputs, LinkRequest, LinkResponse,
     },
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use std::{collections::BTreeSet, sync::Arc, time::Instant};
 
 pub(super) type CompletedDiscovery = (ActionRequest, DependencyDiscovery);
@@ -60,18 +60,14 @@ impl<'a> DependencyExecution<'a> {
             sequence: u32::try_from(self.requests.len())?,
             request,
         };
-        log::debug!(target: "native_runtime_observation", "dependency request {}: {}", demand.sequence, match &demand.request {
-            DependencyRequest::Preflight => "preflight",
+        log::debug!(target: "native_link_continuation", "dependency request {}: {}", demand.sequence, match &demand.request {
             DependencyRequest::Link(_) => "link",
             DependencyRequest::LinkResponse(_) => "link_response",
-            DependencyRequest::Runtime(_) => "runtime",
-            DependencyRequest::EarlyArtifact(_) => "early_artifact",
-            DependencyRequest::Replay(_) | DependencyRequest::ReplayWorking(_) => "replay",
         });
         let resolution =
             crate::http_client::io_runtime()?.block_on(super::super::wait_for_worker_phase(
                 (self.deadline, self.check),
-                "runtime dependency resolution",
+                "linker dependency resolution",
                 self.lease.interrupted(),
                 Box::pin(self.request(&demand)),
             ))?;
@@ -83,29 +79,15 @@ impl<'a> DependencyExecution<'a> {
 
     async fn request(&mut self, demand: &DependencyDemand) -> Result<DependencyResolution> {
         let resolution = self.wait_resolution(demand).await?;
-        resolution.validate(
-            demand,
-            &self.root,
-            self.context.spec.root.id,
-            &self.outputs,
-            &LinkOutputs::new(),
-            false,
-        )?;
+        resolution.validate(demand, &self.root, &self.outputs)?;
         if self.outputs != resolution.outputs {
             self.context.spec.with_link_outputs(&resolution.outputs)?;
-        }
-        let verified = matches!(resolution.decision, DependencyDecision::Verified { .. });
-        if verified {
-            log::debug!(target: "native_runtime_observation", "worker verified continuation begin");
         }
         let existing = self.leases.iter().map(|lease| lease.id()).collect();
         if let DependencyInputTransition::Changed { active, added } =
             resolution.input_transition(&self.root, &self.initial_inputs, &existing)
         {
             self.stage_extension(&active, &added).await?;
-        }
-        if verified {
-            log::debug!(target: "native_runtime_observation", "worker verified continuation end");
         }
         Ok(resolution)
     }
@@ -187,7 +169,6 @@ impl<'a> DependencyExecution<'a> {
                             snapshots,
                         })))?;
                 }
-                _ => anyhow::bail!("linker request returned a different dependency decision"),
             }
         };
         execution.declare_outputs(&self.outputs, checkpoint)?;
@@ -207,27 +188,10 @@ impl<'a> DependencyExecution<'a> {
     }
 
     fn complete(self) -> Result<CompletedDiscovery> {
-        let discovery = DependencyDiscovery::from_execution(
-            self.requests,
-            &self.root,
-            self.context
-                .spec
-                .action_request()?
-                .working_producer
-                .as_ref(),
-            None,
-            |id| {
-                Ok(self
-                    .leases
-                    .iter()
-                    .find(|lease| lease.id() == id)
-                    .context("missing discovery input lease")?
-                    .manifest())
-            },
-        )?;
+        let discovery = DependencyDiscovery::from_execution(self.requests)?;
         let mut final_spec = self.context.spec.with_link_outputs(&self.outputs)?;
         final_spec.root = self.root;
-        final_spec.resolve_dependencies(None)?;
+        final_spec.resolve_dependencies()?;
         Ok((final_spec.action_request()?, discovery))
     }
 
@@ -236,10 +200,6 @@ impl<'a> DependencyExecution<'a> {
         observer: ExecutionObserver<'_, impl FnMut(ExecutionPhase)>,
     ) -> Result<(CapturedExecution, CompletedDiscovery)> {
         let spec = self.context.spec;
-        ensure!(
-            spec.runtime_dependencies == RuntimeDependencies::Static,
-            "compiler action must declare its inputs before execution"
-        );
         let config = spec
             .late_link
             .as_ref()

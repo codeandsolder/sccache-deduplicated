@@ -25,11 +25,10 @@ const RESOLUTION: ResolveFlags = ResolveFlags::BENEATH
 
 pub use crate::wire::LinkRequest;
 
-/// Linker exit status and diagnostics, or a provisional attempt restart.
+/// Linker exit status and diagnostics.
 ///
 /// The compiler remains responsible for its final status and output
-/// handling (including post-link processing). A restart cannot publish
-/// the current attempt.
+/// handling (including post-link processing).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinkReply {
     pub status: LinkExit,
@@ -42,9 +41,6 @@ pub struct LinkReply {
 pub enum LinkExit {
     Code(u8),
     Signal(u8),
-    /// Runtime discovery expanded the root. Do not execute a linker in
-    /// the old namespace; end the provisional compiler attempt instead.
-    Restart,
 }
 
 fn fields(bytes: &[u8]) -> Result<Vec<&[u8]>> {
@@ -300,7 +296,6 @@ impl PendingLink {
         match result.status {
             LinkExit::Code(code) => writeln!(fifo, "exit {code}")?,
             LinkExit::Signal(signal) => writeln!(fifo, "signal {signal}")?,
-            LinkExit::Restart => writeln!(fifo, "restart")?,
         }
         Ok(())
     }
