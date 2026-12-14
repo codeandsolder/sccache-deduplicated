@@ -13,3 +13,5 @@ Use a coordinated drained rollout and rollback. CAS and result identities
 remain unchanged.
 
 Schema-change: c7b74969eb5e7dc29328bd878992a581881f64843b4be3a6e99e5463190306e2
+
+Schema-change: 19803bd4d01c205383c8a296463691e0601c4ac29825915713ccb973d332b4ed
