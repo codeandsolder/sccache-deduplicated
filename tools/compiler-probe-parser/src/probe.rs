@@ -1,5 +1,5 @@
 use crate::options::{OptionCatalog, OptionObservation, OptionStatus};
-use crate::{Analysis, Evaluator, Language, Mode, Profile, State, named_children, parser, text};
+use crate::{Analysis, Evaluator, Language, Mode, Profile, State, named_children, parse, text};
 use serde::Serialize;
 use tree_sitter::Node;
 
@@ -109,7 +109,7 @@ fn trivial_function(node: Node<'_>, source: &str, profile: &Profile, language: L
 }
 
 fn trivial_translation_unit(source: &str, language: Language, profile: &Profile) -> bool {
-    let Some(tree) = parser(language).parse(source, None) else {
+    let Some(tree) = parse(language, source) else {
         return false;
     };
     let root = tree.root_node();
@@ -216,7 +216,7 @@ fn external_call_query(source: &str, language: Language, analysis: &Analysis) ->
         .map(|f| (f.line, f.answer))
         .collect();
     let projection = crate::syntax::project_known(source, &directives, &conditions);
-    let tree = parser(language).parse(&projection.source, None)?;
+    let tree = parse(language, &projection.source)?;
     let source = &projection.source;
     if tree.root_node().has_error() {
         return None;

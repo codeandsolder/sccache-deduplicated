@@ -195,9 +195,12 @@ struct Unit {
 }
 
 /// Produce a real ELF relocatable object, without invoking a compiler or
-/// assembler. Unknown or unsupported source/ABI semantics return None.
+/// assembler.
+///
+/// Unknown or unsupported source/ABI semantics return `None`.
 /// Link resolution is deliberately performed by the ordinary linker, not
 /// inferred from symbol name availability alone.
+#[must_use = "the artifact is absent when the source or ABI is unsupported"]
 pub fn synthesize(
     source: &str,
     language: Language,

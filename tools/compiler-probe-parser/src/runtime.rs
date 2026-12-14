@@ -1,6 +1,7 @@
 //! Evaluate deterministic hosted integer-output probes without executing them.
 use crate::{Evaluator, Language, Profile, State, named_children, text};
 use serde::Serialize;
+use std::fmt::Write as _;
 use tree_sitter::Node;
 
 #[derive(Clone, Debug, Serialize)]
@@ -20,7 +21,7 @@ pub fn literal_string(node: Node<'_>, source: &str) -> Option<String> {
         return None;
     }
     let literal = text(node, source).strip_prefix('"')?.strip_suffix('"')?;
-    let mut chars = literal.chars().peekable();
+    let mut chars = literal.chars();
     let mut result = String::new();
     while let Some(ch) = chars.next() {
         if ch != '\\' {
@@ -114,9 +115,9 @@ fn printf(format: &str, values: &[crate::Value], profile: &Profile) -> Option<St
         }
         match conversion {
             'd' | 'i' | 'u' => out.push_str(&value.decimal()),
-            'o' => out.push_str(&format!("{:o}", value.nonnegative()?)),
-            'x' => out.push_str(&format!("{:x}", value.nonnegative()?)),
-            'X' => out.push_str(&format!("{:X}", value.nonnegative()?)),
+            'o' => write!(out, "{:o}", value.nonnegative()?).ok()?,
+            'x' => write!(out, "{:x}", value.nonnegative()?).ok()?,
+            'X' => write!(out, "{:X}", value.nonnegative()?).ok()?,
             _ => return None,
         }
     }
@@ -183,7 +184,7 @@ pub fn evaluate_main(
             "return_statement" => {
                 let v = evaluator.eval(stmt.named_child(0)?, source, false)?;
                 let n = v.decimal().parse::<i128>().ok()?;
-                code = Some(n.rem_euclid(256) as u8);
+                code = Some(u8::try_from(n.rem_euclid(256)).ok()?);
             }
             "expression_statement" => {
                 let call = stmt.named_child(0)?;

@@ -41,6 +41,7 @@ pub enum OptionStatus {
 }
 
 impl OptionStatus {
+    #[must_use = "the result identifies fatal option errors"]
     pub const fn fatal(self) -> bool {
         matches!(self, Self::InvalidArgument | Self::UnknownOption)
     }
@@ -183,9 +184,10 @@ impl OptionCatalog {
 
     /// Parse compiler arguments (without the compiler executable). Results are
     /// driver option semantics, not an assertion that arbitrary source compiles.
-    pub fn inspect(&self, argv: &[String], language: Language) -> Vec<OptionObservation> {
+    #[must_use = "the observations describe the invocation options"]
+    pub fn inspect(&self, arguments: &[String], language: Language) -> Vec<OptionObservation> {
         let mut result = Vec::new();
-        let mut args = argv.iter();
+        let mut args = arguments.iter();
         while let Some(arg) = args.next() {
             if arg == "--" {
                 break;

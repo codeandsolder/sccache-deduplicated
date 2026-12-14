@@ -339,7 +339,7 @@ impl Lower<'_> {
             });
             if normalized != raw {
                 let wrapper = format!("int f(void){{return {normalized};}}");
-                let tree = parser(Language::C).parse(&wrapper, None)?;
+                let tree = parse(Language::C, &wrapper)?;
                 if tree.root_node().has_error() {
                     return None;
                 }

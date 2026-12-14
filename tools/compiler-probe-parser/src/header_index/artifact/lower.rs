@@ -6,7 +6,7 @@ use crate::{
     Evaluator, Language, Profile, TypeLayout,
     c_type::CType,
     header_index::{HeaderConfig, Local, Scan, children, decl_name},
-    parser, syntax, text,
+    parse, syntax, text,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use tree_sitter::Node;
@@ -182,7 +182,7 @@ pub(super) fn observed_unit(
         .collect();
     scan.state.macros.clear();
     let source = syntax::canonical_gnu_tokens(&active);
-    let tree = parser(Language::C).parse(&source, None)?;
+    let tree = parse(Language::C, &source)?;
     if tree.root_node().has_error() {
         return None;
     }

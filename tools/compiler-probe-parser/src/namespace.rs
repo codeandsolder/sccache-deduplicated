@@ -23,7 +23,9 @@ pub enum Lookup {
 }
 
 /// The caller must implement resolution in the compiler's input namespace,
-/// including symlinks, permissions, and negative lookups. A mutable namespace
+/// including symlinks, permissions, and negative lookups.
+///
+/// A mutable namespace
 /// requires the returned witness to be revalidated before publication.
 pub trait Namespace {
     fn lookup(&self, path: &Path) -> Lookup;

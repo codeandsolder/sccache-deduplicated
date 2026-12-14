@@ -911,28 +911,31 @@ fn bound_admission_checks_driver_options_and_namespace_witness() {
         source_path: Path::new("/work/probe.c"),
         options: &args,
     };
-    let out = bound.admit(request.clone(), &files).unwrap();
+    let out = bound.admit(request, &files).unwrap();
     assert_eq!(out.receipt.inputs.lookups.len(), 5);
     assert_eq!(
         out.receipt.inputs.lookups[Path::new("/virtual/first/absent.h")],
         Observation::Missing
     );
     assert!(out.receipt.validates(source, &files));
-    let again = bound.admit(request.clone(), &files).unwrap();
-    assert_eq!(out.receipt.identity(), again.receipt.identity());
+    let again = bound.admit(request, &files).unwrap();
+    assert_eq!(
+        out.receipt.identity().unwrap(),
+        again.receipt.identity().unwrap()
+    );
     assert_eq!(out.artifact.bytes, again.artifact.bytes);
     files.0.insert(
         "/virtual/first/absent.h".into(),
         ("/virtual/first/absent.h".into(), Arc::from("")),
     );
     assert!(!out.receipt.validates(source, &files));
-    assert!(bound.admit(request.clone(), &files).is_err());
+    assert!(bound.admit(request, &files).is_err());
     files.0.remove(Path::new("/virtual/first/absent.h"));
     assert!(matches!(
         bound.admit(
             Request {
                 generation: [0; 32],
-                ..request.clone()
+                ..request
             },
             &files
         ),
@@ -945,7 +948,7 @@ fn bound_admission_checks_driver_options_and_namespace_witness() {
             .admit(
                 Request {
                     options: &wrong,
-                    ..request.clone()
+                    ..request
                 },
                 &files
             )
@@ -956,7 +959,7 @@ fn bound_admission_checks_driver_options_and_namespace_witness() {
             .admit(
                 Request {
                     source: "int main(void){return __LINE__;}",
-                    ..request.clone()
+                    ..request
                 },
                 &files
             )
@@ -1223,7 +1226,7 @@ fn release_profile_derives_abi_search_and_effective_options_from_observations() 
         source_path: Path::new("/tmp/probe.c"),
         options: &[],
     };
-    let artifact = bound.admit(req.clone(), &Files).unwrap();
+    let artifact = bound.admit(req, &Files).unwrap();
     assert_eq!(artifact.receipt.inputs.lookups.len(), 3);
     assert!(
         bound

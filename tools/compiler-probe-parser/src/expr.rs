@@ -1,4 +1,4 @@
-use crate::{Language, Macro, Profile, State, TypeLayout, parser, text};
+use crate::{Language, Macro, Profile, State, TypeLayout, parse, text};
 use tree_sitter::Node;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,11 +13,11 @@ impl IntType {
         u128::MAX >> (128 - self.bits)
     }
 
-    fn max_signed(self) -> i128 {
-        (self.mask() >> 1) as i128
+    const fn max_signed(self) -> i128 {
+        i128::from_ne_bytes((self.mask() >> 1).to_ne_bytes())
     }
 
-    fn min_signed(self) -> i128 {
+    const fn min_signed(self) -> i128 {
         -self.max_signed() - 1
     }
 }
@@ -39,29 +39,30 @@ pub struct Value {
 }
 
 impl Value {
-    fn new(raw: u128, ty: IntType) -> Self {
+    const fn new(raw: u128, ty: IntType) -> Self {
         Self {
             raw: raw & ty.mask(),
             ty,
         }
     }
 
-    fn signed(self) -> i128 {
+    const fn signed(self) -> i128 {
         if self.ty.signed && self.raw & (1u128 << (self.ty.bits - 1)) != 0 {
-            (self.raw | !self.ty.mask()) as i128
+            i128::from_ne_bytes((self.raw | !self.ty.mask()).to_ne_bytes())
         } else {
-            self.raw as i128
+            i128::from_ne_bytes(self.raw.to_ne_bytes())
         }
     }
 
     fn fits_signed(value: i128, ty: IntType) -> Option<Self> {
-        (value >= ty.min_signed() && value <= ty.max_signed()).then(|| Self::new(value as u128, ty))
+        (value >= ty.min_signed() && value <= ty.max_signed())
+            .then(|| Self::new(u128::from_ne_bytes(value.to_ne_bytes()), ty))
     }
 
     fn convert(self, ty: IntType) -> Self {
         Self::new(
             if self.ty.signed {
-                self.signed() as u128
+                u128::from_ne_bytes(self.signed().to_ne_bytes())
             } else {
                 self.raw
             },
@@ -93,11 +94,11 @@ impl Value {
         self.convert(layout.int_type()?).integer_bits()
     }
 
-    pub(crate) const fn integer_bits(self) -> Option<u64> {
+    pub(crate) fn integer_bits(self) -> Option<u64> {
         if self.ty.bits > 64 {
             return None;
         }
-        Some(self.raw as u64)
+        u64::try_from(self.raw).ok()
     }
 
     pub(crate) fn promoted(self, int: TypeLayout) -> Option<Self> {
@@ -175,14 +176,14 @@ fn binary(op: &str, a: Value, b: Value, int: IntType) -> Option<Value> {
         return if op == ">>" {
             Some(Value::new(
                 if a.ty.signed {
-                    (a.signed() >> shift) as u128
+                    u128::from_ne_bytes((a.signed() >> shift).to_ne_bytes())
                 } else {
                     a.raw >> shift
                 },
                 a.ty,
             ))
         } else if a.ty.signed {
-            if a.negative() || a.raw > ((a.ty.max_signed() as u128) >> shift) {
+            if a.negative() || a.raw > ((a.ty.mask() >> 1) >> shift) {
                 None
             } else {
                 Some(Value::new(a.raw << shift, a.ty))
@@ -213,19 +214,19 @@ fn binary(op: &str, a: Value, b: Value, int: IntType) -> Option<Value> {
         "|" | "bitor" => Some(Value::new(a.raw | b.raw, ty)),
         "^" | "xor" => Some(Value::new(a.raw ^ b.raw, ty)),
         "+" | "-" | "*" | "/" | "%" if ty.signed => {
-            let (x, y) = (a.signed(), b.signed());
-            let n = match op {
-                "+" => x.checked_add(y),
-                "-" => x.checked_sub(y),
-                "*" => x.checked_mul(y),
-                "/" => x.checked_div(y),
-                _ => x.checked_rem(y),
+            let (lhs, rhs) = (a.signed(), b.signed());
+            let result = match op {
+                "+" => lhs.checked_add(rhs),
+                "-" => lhs.checked_sub(rhs),
+                "*" => lhs.checked_mul(rhs),
+                "/" => lhs.checked_div(rhs),
+                _ => lhs.checked_rem(rhs),
             }?;
             // INT_MIN % -1 is undefined even when host i128 could calculate it.
-            if matches!(op, "/" | "%") && x == ty.min_signed() && y == -1 {
+            if matches!(op, "/" | "%") && lhs == ty.min_signed() && rhs == -1 {
                 return None;
             }
-            Value::fits_signed(n, ty)
+            Value::fits_signed(result, ty)
         }
         "+" | "-" | "*" | "/" | "%" => {
             let n = match op {
@@ -241,11 +242,13 @@ fn binary(op: &str, a: Value, b: Value, int: IntType) -> Option<Value> {
     }
 }
 
+type HeaderLookup<'a> = dyn Fn(&str, bool, bool) -> Option<bool> + 'a;
+
 pub struct Evaluator<'a> {
     pub profile: &'a Profile,
     pub state: &'a State,
     pub language: Language,
-    pub header_lookup: Option<&'a dyn Fn(&str, bool, bool) -> Option<bool>>,
+    pub header_lookup: Option<&'a HeaderLookup<'a>>,
 }
 
 impl Evaluator<'_> {
@@ -377,11 +380,7 @@ impl Evaluator<'_> {
             } else {
                 self.integer(candidate)?
             };
-            let max = if ty.signed {
-                ty.max_signed() as u128
-            } else {
-                ty.mask()
-            };
+            let max = if ty.signed { ty.mask() >> 1 } else { ty.mask() };
             if n <= max {
                 return Some(Value::new(n, ty));
             }
@@ -405,11 +404,10 @@ impl Evaluator<'_> {
                             )
                         })
                 })?;
-                if let Some(decl) = node.child_by_field_name("declarator") {
-                    self.declarator_layout(decl, base, source)
-                } else {
-                    Some(base)
-                }
+                node.child_by_field_name("declarator")
+                    .map_or(Some(base), |decl| {
+                        self.declarator_layout(decl, base, source)
+                    })
             }
             "struct_specifier" | "union_specifier" | "enum_specifier" => {
                 let name = text(node.child_by_field_name("name")?, source);
@@ -445,11 +443,10 @@ impl Evaluator<'_> {
             "identifier" | "type_identifier" | "field_identifier" => Some(base),
             "pointer_declarator" | "abstract_pointer_declarator" => {
                 let pointer = self.profile.pointer?;
-                if let Some(inner) = node.child_by_field_name("declarator") {
-                    self.declarator_layout(inner, pointer, source)
-                } else {
-                    Some(pointer)
-                }
+                node.child_by_field_name("declarator")
+                    .map_or(Some(pointer), |inner| {
+                        self.declarator_layout(inner, pointer, source)
+                    })
             }
             "array_declarator" | "abstract_array_declarator" => {
                 let size = u32::try_from(
@@ -463,11 +460,10 @@ impl Evaluator<'_> {
                     signed: None,
                     rank: 0,
                 };
-                if let Some(inner) = node.child_by_field_name("declarator") {
-                    self.declarator_layout(inner, array, source)
-                } else {
-                    Some(array)
-                }
+                node.child_by_field_name("declarator")
+                    .map_or(Some(array), |inner| {
+                        self.declarator_layout(inner, array, source)
+                    })
             }
             "parenthesized_declarator" | "abstract_parenthesized_declarator" => {
                 self.declarator_layout(node.named_child(0)?, base, source)
@@ -525,7 +521,7 @@ impl Evaluator<'_> {
                 } else {
                     format!("int f(void) {{ return {body}; }}")
                 };
-                let tree = parser(self.language).parse(&wrapper, None)?;
+                let tree = parse(self.language, &wrapper)?;
                 if tree.root_node().has_error() {
                     return None;
                 }
@@ -547,9 +543,8 @@ impl Evaluator<'_> {
             }
             Some(Macro::Undefined) => pp.then(|| self.bool_value(false, true)).flatten(),
             Some(Macro::Function(_)) if pp => self.bool_value(false, true),
-            Some(Macro::Function(_) | Macro::Unknown) => None,
             None if pp && self.state.missing_macros_known => self.bool_value(false, true),
-            None => None,
+            Some(Macro::Function(_) | Macro::Unknown) | None => None,
         }
     }
 
@@ -631,7 +626,7 @@ impl Evaluator<'_> {
                 format!("int f(void) {{ return {normalized}; }}")
             };
             let input = crate::syntax::parser_input(&wrapper);
-            let tree = parser(self.language).parse(input.as_ref(), None)?;
+            let tree = parse(self.language, input.as_ref())?;
             if tree.root_node().has_error() {
                 return None;
             }
@@ -652,7 +647,7 @@ impl Evaluator<'_> {
         let expanded = crate::syntax::expand_preprocessor(source, self.state, self.profile)?;
         let wrapper = format!("int f(void) {{ return {expanded}; }}");
         let input = crate::syntax::parser_input(&wrapper);
-        let tree = parser(self.language).parse(input.as_ref(), None)?;
+        let tree = parse(self.language, input.as_ref())?;
         if tree.root_node().has_error() {
             return None;
         }

@@ -58,7 +58,7 @@ pub struct Profile {
     pub quote_dirs: Vec<PathBuf>,
     pub implicit_headers: Vec<String>,
     pub include_dirs_complete: bool,
-    /// Names of supported preprocessor feature operators, e.g. __has_include.
+    /// Names of supported preprocessor feature operators, e.g. `__has_include`.
     pub operators: BTreeMap<String, bool>,
     pub builtins: BTreeMap<String, bool>,
     pub attributes: BTreeMap<String, bool>,
@@ -72,6 +72,7 @@ pub struct Profile {
 
 impl Profile {
     /// An explicit ABI example, not a way to infer an arbitrary target from the host.
+    #[must_use = "the returned profile contains the specified ABI layouts"]
     pub fn lp64() -> Self {
         let mut profile = Self::default();
         for (names, size, align, signed, rank) in [

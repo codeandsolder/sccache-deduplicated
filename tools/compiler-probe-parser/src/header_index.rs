@@ -8,7 +8,7 @@ pub mod artifact;
 use crate::{
     Language, Macro, Profile, State, TypeLayout,
     expr::{Evaluator, Value},
-    named_children, parser, syntax, text,
+    named_children, parse, syntax, text,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -282,19 +282,17 @@ impl<'a> Scan<'a> {
         };
         let wrapper = format!("#if {arg}\n#endif\n");
         let input = syntax::parser_input(&wrapper);
-        let direct = parser(self.language)
-            .parse(input.as_ref(), None)
-            .and_then(|tree| {
-                let condition = tree
-                    .root_node()
-                    .named_child(0)?
-                    .child_by_field_name("condition")?;
-                if condition.has_error() {
-                    None
-                } else {
-                    evaluator.eval(condition, &wrapper, true).map(Value::truth)
-                }
-            });
+        let direct = parse(self.language, input.as_ref()).and_then(|tree| {
+            let condition = tree
+                .root_node()
+                .named_child(0)?
+                .child_by_field_name("condition")?;
+            if condition.has_error() {
+                None
+            } else {
+                evaluator.eval(condition, &wrapper, true).map(Value::truth)
+            }
+        });
         direct.or_else(|| evaluator.preprocessor_truth(arg))
     }
 
@@ -865,7 +863,7 @@ impl<'a> Scan<'a> {
             return;
         }
         let source = syntax::canonical_gnu_tokens(source);
-        let Some(tree) = parser(self.language).parse(&source, None) else {
+        let Some(tree) = parse(self.language, &source) else {
             self.problem("header parse cancelled");
             return;
         };
@@ -934,7 +932,7 @@ pub(crate) fn scan_headers(
     {
         // Runtime prediction is independent of link/artifact availability.
         // printf must actually have a declaration in the included headers.
-        if let Some(tree) = parser(language).parse(&active, None)
+        if let Some(tree) = parse(language, &active)
             && !tree.root_node().has_error()
             && let Some(runtime) = crate::runtime::evaluate_main(
                 tree.root_node(),
@@ -1484,7 +1482,7 @@ impl Scan<'_> {
         if self.language != Language::C || !self.inventory_complete() {
             return None;
         }
-        let tree = parser(self.language).parse(source, None)?;
+        let tree = parse(self.language, source)?;
         if tree.root_node().has_error() {
             return None;
         }

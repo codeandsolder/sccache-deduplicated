@@ -16,16 +16,16 @@ pub use model::{Analysis, Fact, Header, Language, Mode, Profile, TypeLayout};
 
 use expr::{Evaluator, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use tree_sitter::{Node, Parser};
+use tree_sitter::{Node, Parser, Tree};
 
-pub(crate) fn parser(language: Language) -> Parser {
+pub(crate) fn parse(language: Language, source: &str) -> Option<Tree> {
     let mut parser = Parser::new();
     let grammar = match language {
         Language::C => tree_sitter_c::LANGUAGE.into(),
         Language::Cpp => tree_sitter_cpp::LANGUAGE.into(),
     };
-    parser.set_language(&grammar).expect("bundled grammar ABI");
-    parser
+    parser.set_language(&grammar).ok()?;
+    parser.parse(source, None)
 }
 
 pub(crate) fn text<'s>(node: Node<'_>, source: &'s str) -> &'s str {
@@ -308,7 +308,9 @@ impl<'a> Analyzer<'a> {
     ) {
         self.fact(node, kind, subject, answer, conditional, required);
         if let Some(value) = value {
-            self.facts.last_mut().expect("just inserted").value = Some(value.decimal());
+            if let Some(fact) = self.facts.last_mut() {
+                fact.value = Some(value.decimal());
+            }
         }
     }
 
@@ -324,7 +326,9 @@ impl<'a> Analyzer<'a> {
                 false,
             );
             if let Some(value) = value {
-                self.facts.last_mut().expect("just inserted").value = Some(value.to_string());
+                if let Some(fact) = self.facts.last_mut() {
+                    fact.value = Some(value.to_string());
+                }
             }
             true
         } else {
@@ -450,7 +454,7 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    fn declaration(&mut self, node: Node<'_>, state: &mut State, is_typedef: bool) {
+    fn declaration(&self, node: Node<'_>, state: &mut State, is_typedef: bool) {
         let Some(base_node) = node.child_by_field_name("type") else {
             return;
         };
@@ -459,10 +463,10 @@ impl<'a> Analyzer<'a> {
             .children_by_field_name("declarator", &mut cursor)
             .collect::<Vec<_>>();
         // Some C++ definitions contain a declaration in an init-declarator.
-        if decls.is_empty() {
-            if let Some(decl) = node.child_by_field_name("declarator") {
-                decls.push(decl);
-            }
+        if decls.is_empty()
+            && let Some(decl) = node.child_by_field_name("declarator")
+        {
+            decls.push(decl);
         }
         for decl in decls {
             let Some(name) = declarator_name(decl, self.source) else {
@@ -798,13 +802,24 @@ fn syntax_errors(root: Node<'_>) -> usize {
 }
 
 /// Parse a C/C++ probe, interpret active preprocessor branches and lower
-/// recognized constructs to toolchain/ABI/sysroot queries. Unmodelled facts
+/// recognized constructs to toolchain/ABI/sysroot queries.
+///
+/// Unmodelled facts
 /// remain explicit rather than being mistaken for negative capabilities.
+#[must_use = "the analysis records facts and unresolved semantics"]
 pub fn analyze(source: &str, language: Language, mode: Mode, profile: &Profile) -> Analysis {
     let input = syntax::parser_input(source);
-    let tree = parser(language)
-        .parse(input.as_ref(), None)
-        .expect("no parser cancellation");
+    let unavailable = || Analysis {
+        syntax_errors: 1,
+        raw_syntax_errors: 1,
+        facts: Vec::new(),
+        rejected: false,
+        unresolved_conditions: 1,
+        mode,
+    };
+    let Some(tree) = parse(language, input.as_ref()) else {
+        return unavailable();
+    };
     let raw_errors = syntax_errors(tree.root_node());
     let directives = syntax::directives(source);
     let (facts, errors, unresolved_conditions) = if directives.is_empty() {
@@ -819,9 +834,9 @@ pub fn analyze(source: &str, language: Language, mode: Mode, profile: &Profile) 
         // intentionally ill-formed, then parse the definitely active code.
         let shadow = syntax::directive_shadow(source, &directives);
         let shadow_input = syntax::parser_input(&shadow);
-        let shadow_tree = parser(language)
-            .parse(shadow_input.as_ref(), None)
-            .expect("no parser cancellation");
+        let Some(shadow_tree) = parse(language, shadow_input.as_ref()) else {
+            return unavailable();
+        };
         let mut pp = Analyzer::new(profile, &shadow, language, mode);
         pp.record_macro_events = true;
         pp.visit(shadow_tree.root_node(), &mut State::new(profile), false);
@@ -834,9 +849,9 @@ pub fn analyze(source: &str, language: Language, mode: Mode, profile: &Profile) 
             .collect();
         let projection = syntax::project_known(source, &directives, &conditions);
         let projected_input = syntax::parser_input(&projection.source);
-        let projected_tree = parser(language)
-            .parse(projected_input.as_ref(), None)
-            .expect("no parser cancellation");
+        let Some(projected_tree) = parse(language, projected_input.as_ref()) else {
+            return unavailable();
+        };
         let mut code = Analyzer::new(profile, &projection.source, language, mode);
         code.macro_timeline = &pp.macro_events;
         let mut state = State::new(profile);

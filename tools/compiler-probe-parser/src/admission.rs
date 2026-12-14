@@ -29,7 +29,9 @@ pub struct DriverProfile {
 }
 
 /// Each context is a compiler-release assertion about the exact frontend
-/// option configuration. Dynamic -D/-U are applied independently, in order.
+/// option configuration.
+///
+/// Dynamic -D/-U are applied independently, in order.
 /// Source paths and output destinations are never context selectors.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -54,7 +56,9 @@ pub enum Decline {
 }
 
 /// Binds installed profile bytes to the immutable environment generation
-/// supplied by the caller. The profile does not contain its own digest or the
+/// supplied by the caller.
+///
+/// The profile does not contain its own digest or the
 /// enclosing tree digest (which would create a content-addressing cycle).
 pub struct BoundProfile {
     generation: [u8; 32],
@@ -62,7 +66,7 @@ pub struct BoundProfile {
     profile: DriverProfile,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Request<'a> {
     pub driver: [u8; 32],
     pub generation: [u8; 32],
@@ -91,12 +95,17 @@ pub struct Receipt {
 impl Receipt {
     /// This is a separate action domain from ordinary compiler output. Equal
     /// source-level semantics do not imply byte-identical GCC artifacts.
-    pub fn identity(&self) -> [u8; 32] {
-        let bytes = serde_json::to_vec(self).expect("serializable admission receipt");
-        *blake3::Hasher::new_derive_key("sccache static C artifact receipt v1")
-            .update(&bytes)
-            .finalize()
-            .as_bytes()
+    ///
+    /// # Errors
+    /// Returns an error if the receipt cannot be encoded as JSON.
+    pub fn identity(&self) -> Result<[u8; 32], serde_json::Error> {
+        let bytes = serde_json::to_vec(self)?;
+        Ok(
+            *blake3::Hasher::new_derive_key("sccache static C artifact receipt v1")
+                .update(&bytes)
+                .finalize()
+                .as_bytes(),
+        )
     }
 
     pub fn validates(&self, source: &str, namespace: &dyn Namespace) -> bool {
@@ -115,6 +124,10 @@ fn digest(bytes: &[u8]) -> [u8; 32] {
 }
 
 impl BoundProfile {
+    /// Decode an immutable installed profile.
+    ///
+    /// # Errors
+    /// Rejects inconsistent identities, malformed data or invalid contexts.
     pub fn decode(
         bytes: &[u8],
         expected_digest: [u8; 32],
@@ -189,6 +202,10 @@ impl BoundProfile {
         })
     }
 
+    /// Admit a source against the exact compiler environment.
+    ///
+    /// # Errors
+    /// Declines any unmodelled invocation, source, namespace or semantics.
     pub fn admit(
         &self,
         request: Request<'_>,
@@ -384,6 +401,7 @@ impl MacroOperation {
 }
 
 /// A cheap, source-independent filter before any profile/header I/O.
+#[must_use = "unsupported options require ordinary compilation"]
 pub fn supports_options(options: &[String]) -> bool {
     split_options(options).is_ok()
 }

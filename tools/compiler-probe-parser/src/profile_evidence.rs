@@ -17,7 +17,9 @@ use std::{
 pub const CAPTURE_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 /// All observations must come from the same installed compiler and option
-/// vector. Capture predefines before implicit includes; list those includes
+/// vector.
+///
+/// Capture predefines before implicit includes; list those includes
 /// independently, in actual frontend order. The release owns this assertion.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -276,6 +278,10 @@ fn abi(profile: &mut Profile) -> Result<Target, String> {
     Ok(target)
 }
 
+/// Produce an installed compiler profile from captured observations.
+///
+/// # Errors
+/// Rejects incomplete, inconsistent or unsupported observations.
 pub fn produce(driver: [u8; 32], evidence: Evidence) -> Result<DriverProfile, String> {
     if evidence.contexts.is_empty() {
         return Err(invalid("at least one captured context is required"));
@@ -405,6 +411,9 @@ pub fn produce(driver: [u8; 32], evidence: Evidence) -> Result<DriverProfile, St
 
 /// Decode the top-level implicit includes from GCC's ordinary empty-source
 /// line markers. Nested headers are processed by the same header resolver.
+///
+/// # Errors
+/// Rejects malformed or unbalanced markers and unexpected tokens.
 pub fn implicit_headers(preprocessed: &str) -> Result<Vec<String>, String> {
     let mut headers = Vec::new();
     let mut depth = 0usize;
@@ -455,6 +464,9 @@ pub fn implicit_headers(preprocessed: &str) -> Result<Vec<String>, String> {
 
 /// Capture only immutable metadata of the exact selected installed compiler.
 /// This mode is for release provisioning, not request-time probe handling.
+///
+/// # Errors
+/// Returns an error if a metadata query fails or its observations are invalid.
 pub fn capture(driver: &Path, contexts: Vec<Vec<String>>) -> Result<Evidence, String> {
     use std::process::Command;
     if contexts.is_empty() {

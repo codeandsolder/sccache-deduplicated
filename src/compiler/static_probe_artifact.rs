@@ -322,11 +322,12 @@ pub(super) fn synthesize(
             })
             && receipt.validates(source, &namespace)
     };
+    let identity = ContentId(receipt.identity()?);
     let Some(stdout) = stage_object(&output, &artifact.bytes, validate)? else {
         return Ok(None);
     };
     Ok(Some((
-        ContentId(receipt.identity()),
+        identity,
         Output {
             status: std::process::ExitStatus::from_raw(0),
             stdout,
