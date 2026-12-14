@@ -1166,6 +1166,7 @@ impl NativeCacheClient {
         let trace = inputs.trace_context();
         let mut waiting = ProducerWait::Idle;
         let mut reservation = super::admission::Reservation::open(self, self.timeout)?;
+        let mut reusable = false;
 
         loop {
             self.check_action()?;
@@ -1182,7 +1183,23 @@ impl NativeCacheClient {
                     BTreeSet::new()
                 },
             };
-            let admission = reservation.admit(trace, &spec, &query, &declared)?;
+            let admission = match reservation.admit(trace, &spec, &query, &declared) {
+                // A long origin-side replay can outlive an otherwise idle
+                // admission. An explicit expiry (not a transport failure)
+                // proves the old ticket cannot publish or own a compiler.
+                Err(error) if reusable && super::lease_revoked(&error) => {
+                    ensure!(
+                        declared.is_empty() && accepted_inputs.is_empty(),
+                        "replay reservation cannot hold input negotiation"
+                    );
+                    drop(reservation);
+                    reservation = super::admission::Reservation::open(self, remaining)?;
+                    reusable = false;
+                    continue;
+                }
+                reply => reply?,
+            };
+            reusable = false;
             accepted_inputs.extend(declared.keys().copied());
             declared.clear();
             let exact_miss = replaying && matches!(admission, NativeAdmission::LookupMiss);
@@ -1320,16 +1337,20 @@ impl NativeCacheClient {
                     )]);
                 }
             }
-            // Every candidate starts from the original declaration, and a
-            // resolved candidate has its own exact-result reservation.
+            // Discovery and lookup-only misses leave the original inert
+            // ticket available. Only a terminal hit/compile transfers it
+            // to a Pin; do not cancel/open between historical candidates.
             if spec.discovers_dependencies() {
                 inputs.reset_dependencies();
             }
             input_trees = spec.input_trees();
             declared.clear();
             accepted_inputs.clear();
-            drop(reservation);
-            reservation = super::admission::Reservation::open(self, self.timeout)?;
+            if reservation.available() {
+                reusable = true;
+            } else {
+                reservation = super::admission::Reservation::open(self, self.timeout)?;
+            }
         }
     }
 

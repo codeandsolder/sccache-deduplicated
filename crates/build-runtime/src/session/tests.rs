@@ -7978,32 +7978,58 @@ fn dependency_publication(observed: bool, add_tree: bool) -> Result<()> {
         NativeStatus::Compiling
     );
     assert_eq!(service.commit(ticket, worker)?, output);
-    let NativeAdmission::Discovery { bytes, .. } = service.admit(
+    // Metadata candidates and exact lookup misses must leave this single
+    // reservation inert. Neither the replay nor a cold candidate is a
+    // result-body lease; the same ticket eventually owns the exact hit.
+    let reader = test_peer(3);
+    let replay_ticket = service.open_admission(reader)?;
+    let candidate = run(service.sessions.admit(
+        replay_ticket,
+        reader,
         None,
         initial.clone(),
-        Publisher::Client,
-        ActionMode::Reuse,
+        ActionMode::Reuse.into(),
         BTreeMap::new(),
-    )?
-    else {
+    ))?;
+    let NativeAdmission::Discovery { bytes, .. } = candidate.into_reply() else {
         bail!("expected scheduler-owned replay metadata");
     };
     assert_eq!(bytes, discovery.encode()?);
     let discovery_key =
         DependencyDiscovery::fingerprint(initial_key.key()?, discovery_receipt.id()?).key()?;
     assert!(service.worker.lookup(discovery_key)?.is_none());
-    let NativeAdmission::Hit { ticket, manifest } = service.admit(
+    let mut missing = resolved.clone();
+    missing.fingerprint.components.insert(
+        "test/different-candidate".into(),
+        ContentId::of(b"different exact candidate"),
+    );
+    let mut lookup: crate::wire::AdmissionPolicy = ActionMode::Reuse.into();
+    lookup.lookup_only = true;
+    for _ in 0..2 {
+        let reply = run(service.sessions.admit(
+            replay_ticket,
+            reader,
+            None,
+            missing.clone(),
+            lookup.clone(),
+            BTreeMap::new(),
+        ))?;
+        assert_eq!(reply.reply(), &NativeAdmission::LookupMiss);
+    }
+    let reply = run(service.sessions.admit(
+        replay_ticket,
+        reader,
         None,
         resolved,
-        Publisher::Client,
-        ActionMode::Reuse,
+        lookup,
         BTreeMap::new(),
-    )?
-    else {
+    ))?;
+    let NativeAdmission::Hit { ticket, manifest } = reply.into_reply() else {
         bail!("expected independently cached final result");
     };
+    assert_eq!(ticket, replay_ticket);
     assert_eq!(manifest, output);
-    service.close(ticket, Publisher::Client)?;
+    service.cancel_admission(ticket, reader)?;
     drop(service);
     Ok(())
 }
