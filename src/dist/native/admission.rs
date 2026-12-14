@@ -35,6 +35,10 @@ impl<'a> Reservation<'a> {
         self.ticket.context("native admission already transferred")
     }
 
+    pub(super) const fn available(&self) -> bool {
+        self.ticket.is_some()
+    }
+
     pub(super) fn admit(
         &self,
         trace: Option<TraceContext>,
