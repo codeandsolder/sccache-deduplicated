@@ -853,7 +853,10 @@ async fn mixed_result_and_tree_publications_share_one_durable_transaction() -> R
     assert_eq!(store.stats()?.blobs, 1);
     assert_eq!(store.stats()?.actions, 2);
     assert_eq!(store.stats()?.results, 1);
-    assert_eq!(store.take_reservation_work().probes, 0);
+    // The duplicate action forces the conflicting request into a subsequent
+    // batch. It must observe the old result once; the initial batch installs
+    // its fresh content without any availability lookup.
+    assert_eq!(store.take_reservation_work().probes, 1);
     assert_eq!(store.evict(action("a").key()?)?, Eviction::Pinned);
     Ok(())
 }
