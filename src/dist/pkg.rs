@@ -275,6 +275,23 @@ mod toolchain_imp {
             Ok(())
         }
 
+        /// Include the loader configuration in the declared toolchain rather
+        /// than discovering it again after execution.
+        pub(crate) fn admit_loader_configuration(&mut self) -> Result<()> {
+            for path in std::mem::take(&mut self.runtime_bootstrap) {
+                match fs::metadata(&path) {
+                    Ok(metadata) if metadata.is_file() => self.add_file(path)?,
+                    Ok(_) => anyhow::bail!(
+                        "loader configuration is not a regular file: {}",
+                        path.display()
+                    ),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            Ok(())
+        }
+
         /// Publish the exact selected helper name in a private executable
         /// search directory. Names may be used by drivers as fallback
         /// searches, independently of their compiled-in absolute paths.

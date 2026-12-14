@@ -78,7 +78,7 @@ pub(super) struct SelectedToolchain {
 pub struct NativePackaging(CompilerInventory);
 
 enum CompilerInventory {
-    C(CInputsPackager, CToolchainPackager, CPackagingPolicy, bool),
+    C(CInputsPackager, CToolchainPackager, CPackagingPolicy),
     Rust(RustInputsPackager, RustToolchainPackager, RustResultPolicy),
     DirectDriver(MappedTree, NativeToolchain, DirectDriverStage),
 }
@@ -94,9 +94,8 @@ impl NativePackaging {
         inputs: CInputsPackager,
         toolchain: CToolchainPackager,
         policy: CPackagingPolicy,
-        observe: bool,
     ) -> Self {
-        Self(CompilerInventory::C(inputs, toolchain, policy, observe))
+        Self(CompilerInventory::C(inputs, toolchain, policy))
     }
 
     pub(super) const fn rust(
@@ -126,14 +125,13 @@ impl NativePackaging {
         matches!(
             self.0,
             CompilerInventory::DirectDriver(..)
-                | CompilerInventory::C(_, _, _, true)
                 | CompilerInventory::Rust(_, _, RustResultPolicy::Observed { .. })
         )
     }
 
     pub(super) fn discover_inputs(self) -> Result<(NativeInputPlan, DeferredToolchain)> {
         Ok(match self.0 {
-            CompilerInventory::C(inputs, toolchain, policy, _) => (
+            CompilerInventory::C(inputs, toolchain, policy) => (
                 inputs.native_mapping()?,
                 DeferredToolchain::C(toolchain, policy),
             ),
@@ -280,7 +278,8 @@ impl DeferredToolchain {
                     _ => command,
                 };
                 let selected = (!opaque && toolchain.supports_stage_planning()).then_some(physical);
-                let (builder, additional_code) = toolchain.package_builder(scope, selected)?;
+                let (mut builder, additional_code) = toolchain.package_builder(scope, selected)?;
+                builder.admit_loader_configuration()?;
                 let mut package = builder.into_native_toolchain()?;
                 // A driver can resolve a non-default argv[0] through PATH
                 // to find its installation and helper executables. Its

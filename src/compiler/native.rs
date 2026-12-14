@@ -1824,6 +1824,7 @@ fn prepare_toolchain(
     let _capture = TraceInterval::new(IntervalKind::ToolchainCapture);
     let opaque = packager.uses_opaque_scope() && opaque_compiler_extension(command, inputs);
     let preserves_environment = packager.preserves_environment();
+    let declared_c = matches!(&packager, super::packaging::DeferredToolchain::C(..));
     if let Some(native) = native
         && let Some(toolchain) =
             prepare_managed_toolchain(&packager, native, command, opaque, preserves_environment)?
@@ -1895,6 +1896,11 @@ fn prepare_toolchain(
         digest.update(&environment.id().0);
         digest.update(&prepared.id().0);
         Some(digest.finish())
+    } else if declared_c {
+        // Static C results must include the complete selected toolchain, not
+        // only its executables. Loader configuration and library topology
+        // are already present in this immutable tree.
+        Some(ContentId(prepared.id().0))
     } else {
         additional_stage_identity(prepared.manifest(), &additional_code)?
     };
@@ -6055,7 +6061,7 @@ mod tests {
         plan: impl Fn(&Path, &str, &[&str]) -> Result<CompilerPlan>,
     ) -> Result<()> {
         let a = plan(first, "first.o", &[])?;
-        let mut b = plan(second, "second.o", &[])?;
+        let b = plan(second, "second.o", &[])?;
         let initial = a.spec.action_request()?.action_fingerprint()?;
         let other = b.spec.action_request()?.action_fingerprint()?;
         assert_eq!(
@@ -6067,8 +6073,7 @@ mod tests {
             initial,
             changed.spec.action_request()?.action_fingerprint()?
         );
-        let (result, complete, _, discovery) =
-            execute_observed_fixture_with_discovery(&a, store, policy)?;
+        let result = execute_declared_once(&a, store, policy)?;
         assert_eq!(result.status().success(), success);
         let manifest = result
             .cacheable_result()
@@ -6083,18 +6088,7 @@ mod tests {
                 )
             })
             .collect::<Result<Vec<_>>>()?;
-        let fingerprint = complete.spec.action_request()?.action_fingerprint()?;
-        store.publish(&fingerprint, manifest, staged, ActionMode::Reuse)?;
-        let replay = cold_fixture_runtime_replay(discovery)?;
-        runtime_dependencies::restore_seed(&mut b, None, &replay.seed)?;
-        let decision = runtime_dependencies::resolve(&mut b, None, &replay.receipt)?;
-        let crate::build_runtime::wire::DependencyDecision::Verified { evidence, .. } = decision
-        else {
-            anyhow::bail!("same probe requires another dependency discovery");
-        };
-        b.spec.resolve_dependencies(Some(evidence))?;
-        let other = b.spec.action_request()?.action_fingerprint()?;
-        assert_eq!(fingerprint, other);
+        store.publish(&initial, manifest, staged, ActionMode::Reuse)?;
         let hit = store
             .lookup(other.key()?)?
             .context("second source directory missed")?;
@@ -6124,7 +6118,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires GCC and Linux Bubblewrap"]
-    fn native_tokenless_probe_reuses_verified_runtime_identity() -> Result<()> {
+    fn native_tokenless_probe_reuses_declared_identity() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
         let cwd = root.join("source");
@@ -6197,22 +6191,9 @@ mod tests {
         );
         let store = NativeStore::open(&root.join("cas"))?;
         let (result, verified, replay) = execute_cxx_cargo_plan(&first, &store, &root)?;
-        let mut replayed = second;
-        let replay = replay.context("expected runtime evidence for tokenless probe")?;
-        runtime_dependencies::restore_seed(&mut replayed, None, &replay.seed)?;
-        let decision = runtime_dependencies::resolve(&mut replayed, None, &replay.receipt)?;
-        let crate::build_runtime::wire::DependencyDecision::Verified { evidence, .. } = decision
-        else {
-            anyhow::bail!("equivalent tokenless probe requires rediscovery");
-        };
-        replayed.spec.resolve_dependencies(Some(evidence))?;
-        let other = replayed.spec.action_request()?.action_fingerprint()?;
-        assert_eq!(
-            verified,
-            other,
-            "different verified components: {:?}",
-            verified.differing_components(&other)
-        );
+        assert!(replay.is_none());
+        let other = second.spec.action_request()?.action_fingerprint()?;
+        assert_eq!(verified, other);
         let hit = store
             .lookup(other.key()?)?
             .context("equivalent tokenless probe missed")?;
@@ -6548,6 +6529,96 @@ mod tests {
         let mut report = String::new();
         first.open_blob(blob.id)?.read_to_string(&mut report)?;
         assert!(report.contains("../lib/main.o"), "{report}");
+        Ok(())
+    }
+
+    fn execute_declared_once(
+        plan: &CompilerPlan,
+        store: &NativeStore,
+        policy: &ExecutionPolicy,
+    ) -> Result<crate::build_runtime::CapturedExecution> {
+        let leases = plan
+            .inputs
+            .iter()
+            .map(|tree| tree.import(store).map(Arc::new))
+            .collect::<Result<Vec<_>>>()?;
+        let mut launches = 0;
+        let captured = execute(
+            &plan.spec,
+            store,
+            policy,
+            &leases,
+            None,
+            || Ok(()),
+            crate::build_runtime::ExecutionObserver {
+                phase: |phase| {
+                    if phase == crate::build_runtime::ExecutionPhase::Process {
+                        launches += 1;
+                    }
+                },
+                early: None,
+            },
+        )?;
+        assert_eq!(launches, 1, "cold compilation must execute once");
+        Ok(captured)
+    }
+
+    #[test]
+    #[ignore = "requires GCC, ldd and Linux Bubblewrap"]
+    fn native_c_header_probe_compiles_once_and_tracks_header_changes() -> Result<()> {
+        let fixture = CompilerPlanFixture::new()?;
+        let temp = tempfile::tempdir_in(fixture.root.path())?;
+        let cwd = temp.path().canonicalize()?;
+        std::fs::create_dir(cwd.join("include"))?;
+        std::fs::write(
+            cwd.join("conftest.c"),
+            b"#include <stdio.h>\n#include \"probe.h\"\nconst char probe[] = PAYLOAD;\n",
+        )?;
+        let args = ["-Iinclude", "-c", "conftest.c", "-o", "conftest.o"].map(OsString::from);
+        let environment = vec![("PATH".into(), "/usr/bin:/bin".into())];
+        let mut previous = None;
+        for payload in ["probe-first-payload", "probe-changed-payload"] {
+            std::fs::write(
+                cwd.join("include/probe.h"),
+                format!("#define PAYLOAD \"{payload}\"\n"),
+            )?;
+            let hash = hash_test_invocation(
+                &fixture.rt,
+                &fixture.creator,
+                Path::new("/usr/bin/gcc"),
+                &cwd,
+                &args,
+                &environment,
+                &fixture.config,
+            )?;
+            let (plan, _) =
+                plan_fixture_compilation(hash, &cwd, &fixture.config, false, &fixture.digests)?;
+            let key = plan.spec.action_request()?.action_fingerprint()?.key()?;
+            assert_ne!(previous, Some(key));
+            previous = Some(key);
+            let policy = ExecutionPolicy {
+                platform: plan.spec.platform,
+                bubblewrap: "/usr/bin/bwrap".into(),
+                scratch: fixture.root.path().to_owned(),
+                timeout: Duration::from_secs(60),
+                max_result_bytes: 64 * 1024 * 1024,
+                compiler_cgroup: None,
+            };
+            let result = execute_declared_once(&plan, &fixture.store, &policy)?;
+            let manifest = result.successful_result().context("header probe failed")?;
+            let Artifact::File { blob, .. } =
+                manifest.outputs.values().next().context("missing object")?
+            else {
+                anyhow::bail!("expected object file");
+            };
+            let mut object = Vec::new();
+            result.open_blob(blob.id)?.read_to_end(&mut object)?;
+            assert!(
+                object
+                    .windows(payload.len())
+                    .any(|bytes| bytes == payload.as_bytes())
+            );
+        }
         Ok(())
     }
 
