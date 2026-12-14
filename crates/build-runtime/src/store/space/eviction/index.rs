@@ -112,16 +112,16 @@ impl RootGroups {
         }
     }
 
-    fn remove(&mut self, id: &GroupId) {
+    fn remove(&mut self, id: GroupId) {
         match self {
             Self::Empty => {}
             Self::One(existing) => {
-                if existing == id {
+                if *existing == id {
                     *self = Self::Empty;
                 }
             }
             Self::Many(ids) => {
-                ids.remove(id);
+                ids.remove(&id);
                 if ids.len() == 1
                     && let Some(remaining) = ids.pop_first()
                 {
@@ -703,7 +703,7 @@ impl Graph {
                 .roots
                 .get_mut(&root)
                 .context("missing reclamation state: known root")?;
-            state.groups.remove(&blob.group);
+            state.groups.remove(blob.group);
             if state.groups.is_empty() {
                 if let Some(rank) = state.partial {
                     self.partial.remove(&(rank, root));
