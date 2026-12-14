@@ -150,7 +150,10 @@ impl Inputs {
         let Some(memo) = super::super::preparation::probe_memo() else {
             return project();
         };
-        let key = self.projection_key(cargo, cwd, environment, observed, paths, identities)?;
+        let Ok(key) = self.projection_key(cargo, cwd, environment, observed, paths, identities)
+        else {
+            return project();
+        };
         memo.memo_value(key, project)
     }
 
@@ -225,14 +228,14 @@ impl Inputs {
         observed: &HashSet<OsString>,
         paths: &CanonicalRustPaths,
     ) -> Result<Vec<u8>> {
-        let _interval = crate::server::activity::TraceInterval::new(
-            crate::server::activity::IntervalKind::CargoMetadataProjection,
-        );
         use crate::build_runtime::sandbox::SandboxInvocation;
         use crate::dist::{
             PathTransformer,
             pkg::{CompilerInputs, InputRole},
         };
+        let _interval = crate::server::activity::TraceInterval::new(
+            crate::server::activity::IntervalKind::CargoMetadataProjection,
+        );
 
         let original = self
             .metadata
