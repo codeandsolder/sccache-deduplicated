@@ -4,7 +4,18 @@ experimental = ["wrapper-scripts"]
 [scripts.wrapper.isolate-cache-daemon]
 # The hosted upstream compiler cache also exports its storage configuration.
 # Neither that daemon nor its retired cache settings belong to the test subject.
-command = ["env", "-u", "SCCACHE_SERVER_UDS", "-u", "SCCACHE_SERVER_PORT", "-u", "SCCACHE_DIR", "-u", "SCCACHE_CACHE_SIZE"]
+command = ["bash", "-c", '''
+set -e
+fixture="${RUNNER_TEMP:-}/garage-cas-experiment/fixture.json"
+if [[ ! -f "$fixture" ]]; then
+    exec env -u SCCACHE_SERVER_UDS -u SCCACHE_SERVER_PORT -u SCCACHE_DIR -u SCCACHE_CACHE_SIZE "$@"
+fi
+dir=$(mktemp -d /tmp/gcas.XXXXXXXX)
+trap 'rm -rf -- "$dir"' EXIT
+umask 077
+jq --arg prefix "test-${dir##*.}" '.prefix = $prefix' "$fixture" > "$dir/.sccache-garage.json"
+env -u SCCACHE_SERVER_UDS -u SCCACHE_SERVER_PORT -u SCCACHE_DIR -u SCCACHE_CACHE_SIZE TMPDIR="$dir" "$@"
+''', "garage-fixture"]
 target-runner = "within-wrapper"
 
 [profile.ci-isolated]

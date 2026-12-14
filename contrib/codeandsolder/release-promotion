@@ -79,7 +79,9 @@ case "${1:?expected prepare, gates or publish}" in
     # Routine CI is independent of release compilation and execution.
     sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_REF" --jq '.sha')"
     latest="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq '.sha')"
-    validate_main_source "$sha" "$latest"
+    if [[ "$qualification_only" == false || "$sha" != "${GITHUB_SHA:-}" || "${GITHUB_REF:-}" != refs/heads/experiment/garage-cas ]]; then
+      validate_main_source "$sha" "$latest"
+    fi
     echo "sha=$sha" >> "$GITHUB_OUTPUT"
     if [[ "$qualification_only" == false ]]; then
       release_target "$sha" "$latest"

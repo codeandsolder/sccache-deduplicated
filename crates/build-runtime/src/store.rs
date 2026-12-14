@@ -30,6 +30,8 @@ use super::{
 };
 
 mod allocation;
+#[cfg(target_os = "linux")]
+mod garage;
 mod integrity;
 #[cfg(target_os = "linux")]
 mod read_leases;
@@ -247,6 +249,8 @@ struct ActionRecord {
 /// Dropping it before publication discards the temporary file. Closed, owner-private paths
 /// keep descriptor use proportional to active transfers, not manifest size.
 pub struct StagedBlob {
+    #[cfg(target_os = "linux")]
+    garage_present: bool,
     path: TempPath,
     metadata: fs::Metadata,
     allocation: allocation::StageAllocation,
@@ -550,6 +554,8 @@ impl PhysicalStager {
             .stage(&metadata)
             .context(BlobDestinationError)?;
         let stage = StagedBlob {
+            #[cfg(target_os = "linux")]
+            garage_present: false,
             path: self.path,
             metadata,
             allocation,
@@ -848,6 +854,8 @@ impl Drop for RootLock {
 }
 
 struct Inner {
+    #[cfg(target_os = "linux")]
+    garage: Option<Arc<garage::Garage>>,
     root: PathBuf,
     db: Database,
     // Field drop order closes redb before releasing exclusive root ownership.
@@ -2187,6 +2195,8 @@ impl NativeStore {
         #[cfg(target_os = "linux")]
         let incremental_retirement_pending = AtomicBool::new(incremental::has_retired(&db)?);
         let inner = Arc::new(Inner {
+            #[cfg(target_os = "linux")]
+            garage: garage::Garage::configured(&root)?,
             root,
             db,
             _root_lock: root_lock,
@@ -2886,6 +2896,12 @@ impl NativeStore {
             );
             blob.validate_metadata(&fs::symlink_metadata(&blob.path)?)?;
         }
+        #[cfg(target_os = "linux")]
+        let staged = if let Some(garage) = &self.inner.garage {
+            garage.publish_staged(staged)?
+        } else {
+            staged
+        };
         let staged = staged
             .into_iter()
             .map(|blob| (blob.reference.id, blob))

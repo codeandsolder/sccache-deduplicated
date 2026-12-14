@@ -1045,6 +1045,8 @@ impl StageBudget {
         let allocation = store.inner.allocation_policy.stage(&metadata)?;
         let reservation = self.finish_verified(allocation.bytes())?;
         let mut stage = super::StagedBlob {
+            #[cfg(target_os = "linux")]
+            garage_present: false,
             path,
             metadata,
             allocation,
@@ -1134,6 +1136,8 @@ impl StageBudget {
         let metadata = file.as_file().metadata()?;
         let allocation = self.store.inner.allocation_policy.stage(&metadata)?;
         let stage = super::StagedBlob {
+            #[cfg(target_os = "linux")]
+            garage_present: false,
             path: file.into_temp_path(),
             metadata,
             allocation,

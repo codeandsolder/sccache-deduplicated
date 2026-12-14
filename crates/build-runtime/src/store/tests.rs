@@ -574,6 +574,8 @@ fn stage_raw(store: &NativeStore, content: &[u8]) -> Result<StagedBlob> {
     let reservation = space::StageBudget::new(store).finish_verified(allocation.bytes())?;
     reservation.admit(store, 0, true)?;
     Ok(StagedBlob {
+        #[cfg(target_os = "linux")]
+        garage_present: false,
         allocation,
         path: file.into_temp_path(),
         metadata,

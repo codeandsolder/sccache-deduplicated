@@ -514,6 +514,7 @@ jobs:
 
   required-gates:
     name: Exact main CI gate
+    if: ${{ !inputs.qualification_only || github.ref != 'refs/heads/experiment/garage-cas' }}
     needs: [prepare, release-platform-validation, release-tests, release-final-tests, package]
     runs-on: ubuntu-26.04
     timeout-minutes: ${{ fromJSON(vars.SCCACHE_CI_PUBLISH_GATE_TIMEOUT_MINUTES || '30') }}

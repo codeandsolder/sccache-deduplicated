@@ -200,6 +200,10 @@ jobs:
           bash "$policy/scripts/ci-install-ubuntu-packages.sh" --llvm-fixture 'clang-23=1:23.1.8~++20261201073802+07d1eed783f3-1~exp1~20261201193827.102'
           /usr/bin/clang-23 --version
 
+      - name: Provision isolated Garage CAS
+        shell: bash
+        run: bash scripts/ci-garage-fixture.sh
+
       - name: Run selected test tier without coverage collection
         shell: bash
         env:
