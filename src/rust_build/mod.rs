@@ -482,6 +482,23 @@ fn project_directory(args: &RustBuildArgs, cwd: &Path) -> Result<PathBuf> {
     }
 }
 
+/// The planner exports its physical intermediate root to build scripts and
+/// test processes. Recursive native invocations own a new namespace; their
+/// publication target must not be inherited from the parent compiler lease.
+fn frontend_environment(
+    mut environment: std::collections::BTreeMap<OsString, OsString>,
+) -> std::collections::BTreeMap<OsString, OsString> {
+    if let Some(root) = environment.remove(OsStr::new("SCCACHE_CANONICAL_TARGET_ROOT")) {
+        for name in ["CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"] {
+            if environment.get(OsStr::new(name)) == Some(&root) {
+                environment.remove(OsStr::new(name));
+            }
+        }
+    }
+    environment.remove(OsStr::new("SCCACHE_CANONICAL_BUILD_ROOT"));
+    environment
+}
+
 fn execute(mut args: RustBuildArgs, purpose: Purpose, handoff: Option<PathBuf>) -> Result<i32> {
     args.normalize_fix()?;
     if args.frozen {
@@ -507,7 +524,7 @@ fn execute_once(
     }
 
     let cwd = std::env::current_dir()?;
-    let environment: std::collections::BTreeMap<_, _> = std::env::vars_os().collect();
+    let environment = frontend_environment(std::env::vars_os().collect());
     let import = import_root(args, &cwd, &environment);
     let WorkspaceSnapshot {
         workspace,
@@ -1173,6 +1190,35 @@ pub fn run_if_requested() -> Option<Result<i32>> {
 mod tests {
     use super::*;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    #[test]
+    fn nested_frontend_ignores_only_inherited_compiler_coordinates() {
+        let input = |target: &str| {
+            std::collections::BTreeMap::from([
+                ("SCCACHE_CANONICAL_BUILD_ROOT".into(), "/project".into()),
+                (
+                    "SCCACHE_CANONICAL_TARGET_ROOT".into(),
+                    "/lease/intermediates".into(),
+                ),
+                (
+                    "CARGO_BUILD_BUILD_DIR".into(),
+                    "/lease/intermediates".into(),
+                ),
+                ("CARGO_TARGET_DIR".into(), target.into()),
+                ("CARGO_HOME".into(), "/registry".into()),
+            ])
+        };
+        let inherited = frontend_environment(input("/lease/intermediates"));
+        assert_eq!(
+            inherited,
+            std::collections::BTreeMap::from([("CARGO_HOME".into(), "/registry".into())])
+        );
+        let explicit = frontend_environment(input("/explicit"));
+        assert_eq!(
+            explicit.get(OsStr::new("CARGO_TARGET_DIR")),
+            Some(&OsString::from("/explicit"))
+        );
+    }
 
     #[test]
     fn project_directory_uses_only_frontend_manifest_selection() -> Result<()> {

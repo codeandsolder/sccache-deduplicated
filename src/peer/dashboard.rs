@@ -264,7 +264,8 @@ fn project_job(
         worker_id: worker.id.clone(),
         state,
         native_phase: progress.map(|progress| progress.phase),
-        native_phase_observed_ns: progress.map(|progress| progress.phase_nanoseconds),
+        native_phase_observed_ns: progress
+            .map(|progress| details.phase_age(job_id, progress, std::time::Instant::now())),
         assigned_at_ms: assigned_at.map(timestamp_ms),
         state_since_ms: state_since.map(timestamp_ms),
         remaining_input_bytes: progress.map(|progress| progress.remaining_input_bytes),

@@ -1085,6 +1085,14 @@ impl Drop for UncommittedFiles {
 }
 
 impl Publication {
+    fn record_attachment(&mut self, id: ContentId, disposition: Attachment, existing_result: bool) {
+        if matches!(disposition, Attachment::Resurrect | Attachment::Insert) {
+            self.reclamation.membership(id, true);
+        } else if !existing_result || disposition != Attachment::Live {
+            self.reclamation.blob(id);
+        }
+    }
+
     fn present(
         &mut self,
         inner: &Inner,
@@ -3208,6 +3216,7 @@ impl NativeStore {
                         .allocations
                         .push((id, blob.allocation.provisional().then_some(charge)));
                     let encoding = blob.encoding;
+                    publication.reclamation.installed(id, blob.metadata.len());
                     self.inner.install_blob(blob, publication)?;
                     layouts.insert(&id.0, encoding as u8)?;
                     allocations.transition(
@@ -3231,6 +3240,7 @@ impl NativeStore {
                             layouts.get(&id.0)?.is_none() || pending.get(&id.0)?.is_some(),
                             "physical encoding already indexed for new CAS content"
                         );
+                        publication.reclamation.installed(id, blob.metadata.len());
                         self.inner.install_blob(blob, publication)?;
                         layouts.insert(&id.0, encoding as u8)?;
                         Some(charge)
@@ -3261,9 +3271,7 @@ impl NativeStore {
             if !existing_result {
                 blob_roots.insert(&id.0, root)?;
             }
-            if !existing_result || disposition != Attachment::Live {
-                publication.reclamation.blob(id);
-            }
+            publication.record_attachment(id, disposition, existing_result);
         }
         regret.finish()?;
         Self::account_attachments(write, added, pending_removed)
@@ -3532,6 +3540,7 @@ impl NativeStore {
             "missing result reverse reference"
         );
         if aliases.get(&result.0)?.next().transpose()?.is_some() {
+            changes.root(space::EvictionTarget::Result(result));
             return Ok((0, None));
         }
         let manifest = results
@@ -3557,13 +3566,13 @@ impl NativeStore {
         let mut allocations = allocation::Ledger::open(write)?;
         let mut unreferenced_logical_bytes = 0_u64;
         for (id, size) in blobs {
-            changes.blob(id);
             ensure!(
                 blob_roots.remove(&id.0, root)?,
                 "missing blob reverse reference"
             );
             if blob_roots.get(&id.0)?.next().transpose()?.is_none() {
                 let indexed_size = blob_table.remove(&id.0)?.context("missing indexed blob")?;
+                changes.membership(id, false);
                 ensure!(
                     indexed_size.value() == size,
                     "inconsistent indexed blob length"
@@ -3581,6 +3590,8 @@ impl NativeStore {
                 unreferenced_logical_bytes = unreferenced_logical_bytes
                     .checked_add(size)
                     .context("unreferenced size overflow")?;
+            } else {
+                changes.blob(id);
             }
         }
         if unreferenced_logical_bytes != 0 {

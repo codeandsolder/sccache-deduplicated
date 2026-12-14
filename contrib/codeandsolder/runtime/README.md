@@ -74,7 +74,6 @@ From the repository to build:
 ```sh
 sccache-runtime --host-toolchain -- native-rust build --locked
 sccache-runtime --host-toolchain -- native-rust test --locked
-sccache-runtime -- sccache --cargo-all -- build --locked
 sccache-runtime -- sccache /usr/bin/clang -c source.c -o source.o
 ```
 
@@ -101,8 +100,7 @@ on the import cache remaining present. This directory is deleted with
 the runtime session, not a second persistent package cache. It reuses the resolved unit graph
 only when the lockfile, compiler cfg, dependency semantics and mutable
 workspace observations still match. No global Cargo package-cache lock
-is required. The ordinary Cargo launcher remains distinct during native
-frontend qualification; the native mode does not silently fall back to it.
+is required. No stock Cargo launcher participates in runtime discovery or execution.
 The runtime explicitly selects the native primary lease, so generated inputs
 and observable `OUT_DIR` use a stable absolute path in its private `/tmp`.
 Independent nested native invocations still allocate unique leases.
@@ -130,36 +128,23 @@ frontend selects the same policy automatically. The managed build still
 runs as the caller UID in a read-only image, with no Docker socket. This
 policy is for trusted managed builds only; ordinary sessions without leased
 intermediates retain Docker's default restrictions.
-The runtime explicitly selects the exclusive primary Cargo launcher. Its
-private /tmp has a stable primary intermediate directory for the outer
-stock Cargo invocation, selected by Cargo's own command-line configuration.
-Recursive stock Cargo and external Cargo subcommands inherit a
-workspace-hashed template inside the same lease. This avoids applying an
-ancestor-directory configuration to unrelated Cargo processes. An
-independent launcher that clears the inherited build-directory selection
-creates a separate unique lease, including inside the managed runtime.
-Concurrent runtimes own separate physical /tmp mounts; they do not share
-locks or files. Explicit caller-owned build directories are scoped by workspace and literal
-final target coordinate. Each compiling transaction replaces its Cargo
-freshness tree at the same path under a descendant-owned publication lock;
-the distributed compiler CAS supplies reuse, while the successful materialized
-tree remains available to the caller. Managed Cargo run/test/bench and fresh Nextest execution use a private
-final target for the lifetime of the invocation and its descendants; a
-different workspace cannot replace the final executable while a configured
-runner waits. Compile-only invocations (including --no-run) retain the
-selected final publication directory. Test harness exports and Nextest list
-retain their scoped build directory even when no explicit root was provided;
-the returned paths remain usable after the runtime exits. Nextest archive
-creation owns private inputs and publishes the archive. Prebuilt Nextest
-inputs retain their explicit locations. Execution leases also own and reclaim intermediate state;
-stable exclusive runtime paths permit compiler CAS reuse. Avoid concurrent
-mutation or cleanup of the same retained transaction. External subcommands and raw recursive Cargo own
-their additional target selection.
+The exclusive primary native frontend keeps its intermediate and final
+execution coordinates stable within an independently owned private /tmp.
+Nested native invocations use separate leases and resolve their own target
+selection. A compiler-internal inherited target root is not a public
+publication directory. Compile-only builds publish durable final artifacts;
+run and executing test commands retain private runtime inputs until the
+last descendant exits. Use an explicit destination bundle for execution
+outside the lease that needs retained generated data or dynamic libraries.
+Concurrent runtimes own separate physical mounts and do not share
+intermediate trees. Do not concurrently mutate an explicitly exported
+target while another process consumes its artifacts.
+
 The rootful build runtime is intended for trusted build work, not as a
 security boundary for untrusted code. It does not expose the Docker socket
 inside the container.
 
-The managed Cargo launcher uses the common runtime by default, mounting
+The managed Rust frontend uses the common runtime by default, mounting
 the original installed Rustup toolchain read-only. Native system packages
 and the compiler execution environment are supplied by the immutable
 image. CUDA, unusual cross-compilers and arbitrary host-only toolchains
@@ -186,7 +171,7 @@ profile and package metadata, not a per-invocation compiler version query.
 ## Native worker integration tests
 
 The leased-intermediate runtime supports nested worker namespaces. Run the
-actual integration test normally through the managed Cargo launcher:
+actual integration test normally through the managed Rust frontend:
 
 ```sh
 cargo test --locked -p sccache --no-default-features --features dist-tests \
@@ -212,7 +197,7 @@ contrib/codeandsolder/runtime/test-runtime sha256:FULL_IMAGE_ID /home/jan/benchm
 
 The test uses the real managed daemon, compiles C, C++ and a Rust library,
 records exact native action reports and artifact SHA256s, and exercises
-leased Cargo with a proc macro, C build script, linked debug and release
+a leased native graph with a proc macro, C build script, linked debug and release
 binaries, unit test and Clippy. The image build and fleet preparation both
 run `verify-image` on the exact resident digest to exercise the dependency
 tracer as an unprivileged user without host library mounts. A successful
@@ -254,24 +239,16 @@ poppler-utils
 ripgrep
 ```
 
-The managed Cargo launcher selects the repository containing an explicit
-`--manifest-path` or `-C` directory as well as ordinary in-tree builds. A
-non-Cargo command can select its declaration with `--project-dir DIR`.
+The managed Rust frontend selects the repository containing an explicit
+`--manifest-path` or the current project directory. A non-Rust command can
+select its declaration with `--project-dir DIR`.
 
-For normal Cargo compilation commands (build, check, test, run, bench,
-clippy, fix, doc, rustdoc and rustc, including built-in aliases), the selected
-nightly Cargo first emits its unit graph without executing build scripts.
-Only packages in that graph contribute declarations, including transitive
+The native resolver and planner select the active package closure, including
 path and Git dependencies, build dependencies and selected test dependencies.
-Cargo metadata supplies the package manifest paths for the graph's exact
-package IDs, initially using the invocation's feature selectors and the
-unit graph's host and target platforms. A broader feature inventory is
-queried only when Cargo metadata cannot describe the selected workspace
-member graph (metadata has no package selector). Neither inventory is
-itself the selection of packages. This discovery respects Cargo's
-locked/offline/frozen policy. It requires the selected nightly Cargo's
-unit-graph interface. Custom external commands
-without a Cargo unit graph still use the explicit project declaration.
+Runtime package discovery reads that graph without running build scripts.
+Only active packages contribute declarations; the same resolution snapshot
+and locked/offline/frozen policy govern execution. A non-Rust command uses
+the explicit project declaration.
 
 A package can also declare native dependencies directly in Cargo.toml:
 
@@ -287,9 +264,8 @@ our metadata (initially yeslogic-fontconfig-sys 6.x, including dlopen).
 The canonical union rejects conflicting pinned package declarations.
 
 Caller-selected tools, such as a cross-target runner, need not be package
-dependencies. For managed Cargo's build-graph commands, add their immutable
-runtime dependencies to the ordinary Cargo configuration (including
-`--config` overrides):
+dependencies. Declare immutable runtime requirements and the runner in
+the project's ordinary `.cargo/config.toml`:
 
 ```toml
 [sccache-runtime]
@@ -299,25 +275,13 @@ packages = ["qemu-user"]
 runner = ["/usr/bin/qemu-aarch64"]
 ```
 
-For a one-off invocation without modifying the project:
+Use the toolchain/linker appropriate for the target. The native frontend
+executes the configured runner with the actual invocation-owned executable,
+original arguments and package working directory. Host system libraries
+are not imported; declare the package providing the runner or bind a project
+executable with its runtime dependencies declared.
 
-```sh
-cargo --config 'sccache-runtime.packages=["qemu-user"]' \
-    --config 'target.aarch64-unknown-linux-musl.runner=["/usr/bin/qemu-aarch64"]' \
-    test --locked --target aarch64-unknown-linux-musl
-```
-
-Use the toolchain/linker appropriate for the target. Stock Cargo merges the
-configuration and executes the original runner with its original arguments
-and package working directory; the runtime and retained intermediate
-filesystem remain live throughout execution. A runner installed only on the
-host's system paths is not available in the immutable image. Declare the
-package providing it (or use an executable in an existing bound project or
-home directory with its runtime dependencies declared). There is no host
-execution fallback or import of host system libraries. The native frontend
-also honors the configuration-file package declarations.
-
-Nested Cargo processes may use any subset of the enclosing immutable
+Nested native builds may use any subset of the enclosing immutable
 request. A missing package is reported explicitly, rather than installing
 packages during a build or silently using host libraries. Missing/empty
 declarations use the shared base. Nonempty requests select a verified
@@ -403,11 +367,11 @@ acceptance, run the declared tools in the immutable profile with
 `--offline`, then run normal managed Cargo tests on each host using the
 registered profile.
 
-The native-primary script qualifies stable generated paths and isolated sessions. The older stable-Cargo and Cargo-fix scripts explicitly invoke the legacy launcher as separate qualification fixtures pending retirement:
+The native-primary and native-execution scripts qualify stable generated paths, nested builds, configured runners and isolated execution ownership:
 
 ```sh
-contrib/codeandsolder/runtime/test-stable-cargo sha256:FULL_IMAGE_ID /home/jan/benchmarks/runtime-stable-cargo
-contrib/codeandsolder/runtime/test-native-fix sha256:FULL_IMAGE_ID /home/jan/benchmarks/runtime-cargo-fix
+contrib/codeandsolder/runtime/test-native-execution sha256:FULL_IMAGE_ID /home/jan/benchmarks/runtime-native-execution
+contrib/codeandsolder/runtime/test-native-fix sha256:FULL_IMAGE_ID /home/jan/benchmarks/runtime-native-fix
 contrib/codeandsolder/runtime/test-native-primary sha256:FULL_IMAGE_ID /home/jan/benchmarks/runtime-native-primary
 ```
 

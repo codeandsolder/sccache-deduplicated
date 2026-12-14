@@ -5169,7 +5169,7 @@ fn configure_cargo_fixture_command(command: &mut Command, root: &Path) -> Result
     Ok(())
 }
 
-/// Exercise the actual launcher, Cargo fingerprints, an intermediate Rust
+/// Exercise the native frontend, an intermediate Rust
 /// library, the broker, a scheduler cache hit and final executable delivery.
 fn cargo_leased_intermediates_recreate_target(
     service: &LocalService,
@@ -5215,7 +5215,7 @@ fn cargo_leased_intermediates_recreate_target(
         let mut command = service.command(executable::sccache());
         command
             .current_dir(&workspace)
-            .args(["--cargo-final", "--", "build", "--offline", "-j", "2"])
+            .args(["--native-rust", "--", "build", "--offline", "-j", "2"])
             .env("SCCACHE_CONF", &direct_config)
             .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
             .env("RUSTC_WRAPPER", executable::sccache())
@@ -5227,7 +5227,7 @@ fn cargo_leased_intermediates_recreate_target(
         let output = command.output()?;
         ensure!(
             output.status.success(),
-            "Cargo leased build {round} failed: {}",
+            "Native leased build {round} failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
         // The workspace may be on a non-executable data mount. Run the
@@ -5267,7 +5267,7 @@ fn cargo_leased_intermediates_recreate_target(
         }
         previous_stats = stats;
         previous_traffic = traffic;
-        // Force Cargo to consult the action cache again with a fresh
+        // Force the frontend to consult the action cache again with a fresh
         // intermediate tree, keeping the workspace and compiler inputs.
         fs::remove_dir_all(workspace.join("target"))?;
     }
@@ -5357,8 +5357,8 @@ fn report_cargo_chain_profile(
 
 /// Run the actual producer/consumer graph without the unrelated mixed-graph tests.
 #[test]
-#[ignore = "requires Linux FUSE, stock Cargo and an isolated distributed test fleet"]
-fn cargo_fresh_producer_chain_reuses_verified_outputs() -> Result<()> {
+#[ignore = "requires Linux FUSE and an isolated distributed test fleet"]
+fn native_fresh_producer_chain_reuses_verified_outputs() -> Result<()> {
     for parent in [Path::new("/tmp"), Path::new("/dev/shm")] {
         if !parent.is_dir() {
             continue;
@@ -5409,13 +5409,69 @@ fn cargo_fresh_producer_chain_reuses_verified_outputs() -> Result<()> {
     Ok(())
 }
 
+fn prepare_overlapping_native_leases(root: &Path) -> Result<()> {
+    for role in ["left", "right"] {
+        let workspace = root.join(role);
+        fs::create_dir_all(workspace.join("src"))?;
+        fs::create_dir_all(workspace.join("dep/src"))?;
+        fs::write(
+            workspace.join("Cargo.toml"),
+            "[package]\nname='lease-consumer'\nversion='0.1.0'\nedition='2024'\n[dependencies]\nlease-dep={path='dep'}\n[build-dependencies]\nlease-dep={path='dep'}\n",
+        )?;
+        fs::write(
+            workspace.join("dep/Cargo.toml"),
+            "[package]\nname='lease-dep'\nversion='0.1.0'\nedition='2024'\n",
+        )?;
+        fs::write(
+            workspace.join("dep/src/lib.rs"),
+            "pub fn answer() -> u32 { 42 }",
+        )?;
+        fs::write(
+            workspace.join("src/main.rs"),
+            "fn main() { assert_eq!(lease_dep::answer(), 42); }",
+        )?;
+        fs::write(
+            workspace.join("build.rs"),
+            r#"use std::{env, fs, path::{Path, PathBuf}, time::{Duration, Instant}};
+fn retained(root: &Path) -> Option<PathBuf> {
+    for entry in fs::read_dir(root).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_dir() {
+            if let Some(path) = retained(&entry.path()) { return Some(path); }
+        } else if entry.file_name().to_string_lossy().starts_with("liblease_dep-")
+            && entry.path().extension().is_some_and(|ext| ext == "rlib") {
+            return Some(entry.path());
+        }
+    }
+    None
+}
+fn main() {
+    assert_eq!(lease_dep::answer(), 42);
+    let path = retained(Path::new(&env::var_os("CARGO_TARGET_DIR").unwrap())).unwrap();
+    let role = env::current_dir().unwrap();
+    let root = role.parent().unwrap();
+    let role = role.file_name().unwrap().to_str().unwrap();
+    fs::write(root.join(format!("{role}.ready.tmp")), path.as_os_str().as_encoded_bytes()).unwrap();
+    fs::rename(root.join(format!("{role}.ready.tmp")), root.join(format!("{role}.ready"))).unwrap();
+    let start = Instant::now();
+    while !root.join(format!("{role}.release")).exists() {
+        assert!(start.elapsed() < Duration::from_secs(180));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+"#,
+        )?;
+    }
+    Ok(())
+}
+
 /// Retained results must survive both an idle owner connection and the
-/// completion of an independent concurrent Cargo invocation.
+/// completion of an independent concurrent native build.
 #[test]
-#[ignore = "requires Linux FUSE, stock Cargo and an isolated distributed test fleet"]
-fn cargo_intermediate_leases_survive_idle_and_overlapping_builds() -> Result<()> {
+#[ignore = "requires Linux FUSE and an isolated distributed test fleet"]
+fn native_intermediate_leases_survive_idle_and_overlapping_builds() -> Result<()> {
     use sccache::build_runtime::{PinnedInput, intermediate_fs::intermediate_reference};
-    use std::{num::NonZeroU64, os::unix::fs::PermissionsExt};
+    use std::num::NonZeroU64;
 
     let temp = tempfile::Builder::new()
         .prefix("native-lease-")
@@ -5435,45 +5491,15 @@ fn cargo_intermediate_leases_survive_idle_and_overlapping_builds() -> Result<()>
     )?;
     let config = root.join("direct.toml");
     fs::write(&config, "client_side_mode = false\n")?;
-    fs::write(root.join("producer.rs"), "pub fn answer() -> u32 { 42 }\n")?;
-    fs::write(
-        root.join("consumer.rs"),
-        "pub fn answer() -> u32 { lease_dep::answer() }\n",
-    )?;
-    let launcher = root.join("linker-launchers/cargo-lease-fixture");
-    fs::write(
-        &launcher,
-        r#"#!/bin/sh
-set -eu
-role="$2"
-root="$3"
-out="${CARGO_BUILD_BUILD_DIR%/*}/fixture"
-mkdir -p "$out"
-compiler="$(rustup which rustc)"
-"$RUSTC_WRAPPER" "$compiler" --edition=2024 --crate-name lease_dep --crate-type rlib --emit=metadata,dep-info --out-dir "$out" "$root/producer.rs"
-printf '%s\n' "$out/liblease_dep.rmeta" > "$root/$role.ready.tmp"
-mv "$root/$role.ready.tmp" "$root/$role.ready"
-# Bound the barrier even if the test driver fails before releasing it.
-attempts=0
-while [ ! -f "$root/$role.release" ]; do
-    attempts=$((attempts + 1))
-    [ "$attempts" -lt 1800 ] || exit 70
-    sleep 0.1
-done
-"$RUSTC_WRAPPER" "$compiler" --edition=2024 --crate-name lease_consumer --crate-type rlib --emit=metadata,dep-info --extern "lease_dep=$out/liblease_dep.rmeta" --out-dir "$out" "$root/consumer.rs"
-test -s "$out/liblease_consumer.rmeta"
-"#,
-    )?;
-    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755))?;
+    prepare_overlapping_native_leases(&root)?;
 
     let spawn = |role: &str| -> Result<Process> {
         let log = root.join(format!("{role}.log"));
         let output = File::create(&log)?;
         let mut command = service.command(executable::sccache());
         command
-            .current_dir(&root)
-            .args(["--cargo-final", "--", "lease-fixture", role])
-            .arg(&root)
+            .current_dir(root.join(role))
+            .args(["--native-rust", "--", "build", "--offline"])
             .env("SCCACHE_CONF", &config)
             .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
             .env("RUSTC_WRAPPER", executable::sccache())
@@ -6277,55 +6303,17 @@ fn run_mixed_cargo(
     workspace: &Path,
     root: &Path,
     target: &Path,
-    mode: &str,
-    build_directory: Option<&Path>,
     subcommands: &[&str],
 ) -> Result<()> {
     for &subcommand in subcommands {
-        let start = Instant::now();
-        let mut command = service.command(executable::sccache());
-        command
-            .current_dir(workspace)
-            .args([mode, "--", subcommand])
-            .env("SCCACHE_CONF", root.join("direct.toml"))
-            .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
-            .env("RUSTC_WRAPPER", executable::sccache())
-            .env("CARGO_TARGET_DIR", target)
-            .env("TMPDIR", root);
-        if subcommand == "nextest" {
-            command.args([
-                "run",
-                "--offline",
-                "--build-jobs",
-                "2",
-                "--test-threads",
-                "2",
-                "--no-tests",
-                "fail",
-                "--status-level",
-                "pass",
-                "--color",
-                "never",
-            ]);
-        } else {
-            command.args(["--offline", "-j", "2"]);
-        }
-        if let Some(directory) = build_directory {
-            command.arg("--config").arg(format!(
-                "build.build-dir={}",
-                serde_json::to_string(directory)?
-            ));
-        }
-        configure_cargo_fixture_command(&mut command, root)?;
-        let output = command.output()?;
-        eprintln!(
-            "mixed Cargo {mode} {subcommand} ({}) elapsed {:.2?}",
-            target.display(),
-            start.elapsed()
-        );
+        let output = native_fixture_command(service, workspace, root)?
+            .args(["--native-rust", "--", subcommand, "--offline"])
+            .arg("--target-dir")
+            .arg(target)
+            .output()?;
         ensure!(
             output.status.success(),
-            "mixed Cargo {mode} {subcommand} failed for {}: {}\n{}",
+            "mixed native {subcommand} failed for {}: {}\n{}",
             target.display(),
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
@@ -6334,14 +6322,6 @@ fn run_mixed_cargo(
             ensure!(
                 String::from_utf8_lossy(&output.stdout).contains("1 passed"),
                 "native-linked unit test was not executed"
-            );
-        } else if subcommand == "nextest" {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            ensure!(
-                stderr
-                    .lines()
-                    .any(|line| line.contains("PASS") && line.contains("actual_native_link")),
-                "nextest did not execute the native-linked unit test: {stderr}"
             );
         }
     }
@@ -6358,28 +6338,10 @@ fn run_parallel_warm_cargo(service: &LocalService, workspace: &Path, root: &Path
     // Exercise both test frontends across those sessions rather than running
     // both frontends on both targets and rebuilding the same test graph twice.
     thread::scope(|scope| -> Result<()> {
-        let left = scope.spawn(|| {
-            run_mixed_cargo(
-                service,
-                workspace,
-                root,
-                &warm_left,
-                "--cargo-final",
-                None,
-                &["build", "test"],
-            )
-        });
-        let right = scope.spawn(|| {
-            run_mixed_cargo(
-                service,
-                workspace,
-                root,
-                &warm_right,
-                "--cargo-final",
-                None,
-                &["build", "nextest"],
-            )
-        });
+        let left = scope
+            .spawn(|| run_mixed_cargo(service, workspace, root, &warm_left, &["build", "test"]));
+        let right = scope
+            .spawn(|| run_mixed_cargo(service, workspace, root, &warm_right, &["build", "test"]));
         let left = left
             .join()
             .map_err(|_| anyhow::anyhow!("left Cargo session panicked"))?;
@@ -6398,15 +6360,7 @@ fn run_cold_mixed_cargo(
     cold_target: &Path,
     provenance: &Path,
 ) -> Result<cargo_traffic::Traffic> {
-    run_mixed_cargo(
-        service,
-        workspace,
-        root,
-        cold_target,
-        "--cargo-final",
-        None,
-        &["build"],
-    )?;
+    run_mixed_cargo(service, workspace, root, cold_target, &["build"])?;
     let cold_build_traffic = cargo_traffic::Traffic::read(root)?;
     cold_build_traffic.report("cold build", &cargo_traffic::Traffic::default());
     cargo_traffic::verify_retained_dependency(
@@ -6414,26 +6368,15 @@ fn run_cold_mixed_cargo(
         &cold_target.join("debug/leased-mixed-app"),
         &cold_build_traffic,
     )?;
-    run_mixed_cargo(
-        service,
-        workspace,
-        root,
-        cold_target,
-        "--cargo-final",
-        None,
-        // The parallel warm session exercises Nextest against this graph;
-        // the full-export session exercises it again. A third execution
-        // here cannot establish a distinct reuse or lease contract.
-        &["test"],
-    )?;
+    run_mixed_cargo(service, workspace, root, cold_target, &["test"])?;
     let cold_traffic = cargo_traffic::Traffic::read(root)?;
     cold_traffic.report("cold test", &cold_build_traffic);
     Ok(cold_traffic)
 }
 
 #[test]
-#[ignore = "requires Linux FUSE, stock Cargo, GCC, ar and an isolated distributed test fleet"]
-fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
+#[ignore = "requires Linux FUSE, GCC, ar and an isolated distributed test fleet"]
+fn native_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
     let temp = tempfile::Builder::new()
         .prefix("native-mixed-cargo-")
         .tempdir_in("/tmp")?;
@@ -6472,41 +6415,7 @@ fn cargo_leased_intermediates_support_parallel_mixed_graphs() -> Result<()> {
         &root.join("node.log"),
     )?;
     verify_expired_cargo_leases(&root)?;
-    // The full-export mode uses ordinary persistent Cargo build directories
-    // and must consume the same compiler graph without a FUSE session.
-    let all_target = root.join("all");
-    let all_intermediates = root.join("all-intermediates");
-    run_mixed_cargo(
-        &service,
-        &workspace,
-        &root,
-        &all_target,
-        "--cargo-all",
-        Some(&all_intermediates),
-        &["build", "test", "nextest"],
-    )?;
-    assert!(all_intermediates.is_dir());
-    assert_eq!(
-        fs::read(all_target.join("debug/leased-mixed-app"))?,
-        fs::read(cold_target.join("debug/leased-mixed-app"))?
-    );
-    let all = service.stats()?;
-    cargo_traffic::Traffic::read(&root)?.report("full export", &warm_traffic);
-    assert_eq!(all.dist_errors, 0);
-    assert!(all.cache_hits.all() > warm.cache_hits.all());
-    cargo_traffic::ExecutionEvidence::read(&provenance)?.verify_reuse(
-        &warm_evidence,
-        executions(&all) - executions(&warm),
-        &root.join("node.log"),
-    )?;
-
-    verify_explicit_cargo_build_directory(
-        &service,
-        &workspace,
-        &root,
-        &all_target,
-        &all_intermediates,
-    )?;
+    verify_native_compile_only_export(&service, &workspace, &root)?;
     assert_eq!(service.stats()?.dist_errors, 0);
     let start = Instant::now();
     cargo_leased_intermediates_recreate_target(&service, &root, &root, None)?;
@@ -16275,69 +16184,48 @@ fn verify_catalog_namespace(
     Ok(())
 }
 
-fn verify_explicit_cargo_build_directory(
+fn verify_native_compile_only_export(
     service: &LocalService,
     workspace: &Path,
     root: &Path,
-    all_target: &Path,
-    all_intermediates: &Path,
 ) -> Result<()> {
-    // A compile-only CI transaction uses the same durable final target and
-    // publication root via two selection mechanisms. Materialized
-    // intermediates are replaced; the compiler CAS supplies reuse.
-    let run = |cli: bool| -> Result<std::process::Output> {
-        let mut command = service.command(executable::sccache());
-        command
-            .current_dir(workspace)
+    let target = root.join("compile-only");
+    let run = || -> Result<()> {
+        let output = native_fixture_command(service, workspace, root)?
             .args([
-                if cli { "--cargo-all" } else { "--cargo-final" },
+                "--native-rust",
                 "--",
                 "test",
                 "--no-run",
                 "--offline",
-                "-j",
-                "2",
-                "--message-format=json",
+                "--target-dir",
             ])
-            .env("SCCACHE_CONF", root.join("direct.toml"))
-            .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
-            .env("RUSTC_WRAPPER", executable::sccache())
-            .env("CARGO_TARGET_DIR", all_target)
-            .env("TMPDIR", root);
-        if cli {
-            command.arg("--config").arg(format!(
-                "build.build-dir={}",
-                serde_json::to_string(all_intermediates)?
-            ));
-        } else {
-            command.env("CARGO_BUILD_BUILD_DIR", all_intermediates);
-        }
-        configure_cargo_fixture_command(&mut command, root)?;
-        let result = command.output()?;
+            .arg(&target)
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "native compile-only export failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    };
+    run()?;
+    let before = service.stats()?;
+    let binaries =
+        fs::read_dir(target.join("debug/tests"))?.collect::<std::io::Result<Vec<_>>>()?;
+    ensure!(!binaries.is_empty(), "no published test executable");
+    for binary in &binaries {
+        let result = Command::new(binary.path())
+            .current_dir(workspace)
+            .output()?;
         ensure!(
             result.status.success(),
-            "retained-directory compile-only test failed: {}\n{}",
-            String::from_utf8_lossy(&result.stdout),
+            "retained harness failed: {}",
             String::from_utf8_lossy(&result.stderr)
         );
-        Ok(result)
-    };
-    run(true)?;
-    let before = service.stats()?;
-    let result = run(false)?;
-    let stdout = String::from_utf8_lossy(&result.stdout);
-    let artifacts: Vec<_> = stdout
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter(|artifact| artifact["reason"] == "compiler-artifact")
-        .collect();
-    ensure!(
-        !artifacts.is_empty()
-            && artifacts
-                .iter()
-                .all(|artifact| artifact["fresh"].as_bool() == Some(false)),
-        "publication incorrectly trusted Cargo freshness: {artifacts:?}"
-    );
+    }
+    fs::remove_dir_all(&target)?;
+    run()?;
     let after = service.stats()?;
     assert_eq!(after.dist_compiles, before.dist_compiles);
     assert!(after.cache_hits.all() > before.cache_hits.all());

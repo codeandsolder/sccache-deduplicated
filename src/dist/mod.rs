@@ -899,14 +899,28 @@ pub trait SchedulerOutgoing: Send + Sync {
 
 #[cfg(feature = "dist-server")]
 #[async_trait]
-pub trait ServerOutgoing: Send + Sync {
-    /// Wait for one or more exact terminal receipt owners to be released.
+pub trait ReceiptSubscription: Send + Sync {
+    /// Apply exact membership changes without replacing existing watches.
     /// # Errors
-    /// The subscription could not establish authoritative release evidence.
-    async fn watch_receipt_release(
+    /// The subscription is unavailable or the update was rejected.
+    async fn update(&self, delta: crate::build_runtime::wire::ReceiptWatchDelta) -> Result<()>;
+
+    /// Wait for authoritative releases, retained until removed from the subscription.
+    /// # Errors
+    /// The connection or subscription is unavailable.
+    async fn released(&self) -> Result<Vec<crate::build_runtime::wire::ReceiptClaim>>;
+}
+
+#[cfg(feature = "dist-server")]
+#[async_trait]
+pub trait ServerOutgoing: Send + Sync {
+    /// Open a connection-owned subscription for exact terminal receipt owners.
+    /// # Errors
+    /// The subscription transport could not be established.
+    async fn open_receipt_subscription(
         &self,
         claims: Vec<crate::build_runtime::wire::ReceiptClaim>,
-    ) -> Result<Vec<crate::build_runtime::wire::ReceiptClaim>>;
+    ) -> Result<Box<dyn ReceiptSubscription>>;
     // To Scheduler
     /// # Errors
     /// The scheduler could not accept or acknowledge the state update.
@@ -1164,7 +1178,7 @@ pub trait SchedulerIncoming: Send + Sync + 'static {
         self: std::sync::Arc<Self>,
         requester: &dyn SchedulerOutgoing,
         assignment: NativeAssignment,
-        network: &crate::build_runtime::NetworkSnapshot,
+        network: crate::build_runtime::NetworkSnapshot,
         packages: std::sync::Arc<crate::build_runtime::PackageCatalog>,
     ) -> ExtResult<AllocJobResult, Error>;
     /// Forecast a compatible alternate worker without reserving any job or
