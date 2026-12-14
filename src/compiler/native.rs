@@ -329,6 +329,52 @@ impl NativePreparation {
             .map(|_| ContentId(environment.id().0)))
     }
 
+    pub(super) async fn qualify_static_probe(
+        &self,
+        executable: &Path,
+        cwd: &Path,
+        args: &super::c::ParsedArguments,
+        source: &super::static_probe::Source,
+        environment: &[(std::ffi::OsString, std::ffi::OsString)],
+        pool: &tokio::runtime::Handle,
+    ) -> Result<bool> {
+        if !source.closed {
+            // Exact stdin replay retains the ordinary runtime closure.
+            return Ok(true);
+        }
+        #[cfg(all(
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        {
+            let client = Arc::clone(&self.client);
+            let executable = executable.to_owned();
+            let cwd = cwd.to_owned();
+            let query = super::static_probe::macro_query(args);
+            let environment = environment.iter().cloned().collect();
+            let bytes = Arc::clone(&source.bytes);
+            return super::preparation::blocking(pool, move || {
+                let Some(fact) =
+                    client.installed_driver_fact(&executable, &cwd, &query, &environment, None)?
+                else {
+                    return Ok(false);
+                };
+                Ok(fact.status.success()
+                    && fact.stderr.is_empty()
+                    && super::static_probe::macros_are_closed(&bytes, &fact.stdout))
+            })
+            .await?;
+        }
+        #[cfg(not(all(
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        {
+            let _ = (executable, cwd, args, environment, pool);
+            Ok(false)
+        }
+    }
+
     pub(super) fn prepare_toolchain_mapping(
         &self,
         mut mapping: MappedTree,
@@ -4524,6 +4570,7 @@ pub(super) async fn compile(
     let scratch_directories = compilation.native_scratch_directories();
     let caller_outputs = compilation.native_caller_outputs();
     let delivery = compilation.native_delivery_messages();
+    let diagnostic_source = compilation.native_diagnostic_source();
     let (mode, &key) = identity;
     crate::server::activity::phase(crate::server::activity::Phase::PlanCompile);
     let mut transformer = dist::PathTransformer::new();
@@ -4661,7 +4708,12 @@ pub(super) async fn compile(
     if let Some(artifact) = stdout_artifact {
         artifact.deliver(&mut result.output, pool).await?;
     }
-    Ok(deliver_compiler_messages(result.output, delivery))
+    let mut output = deliver_compiler_messages(result.output, delivery);
+    if let Some((logical, original)) = diagnostic_source {
+        output.stderr =
+            super::static_probe::restore_diagnostics(output.stderr, &logical, &original);
+    }
+    Ok(output)
 }
 
 #[cfg(all(test, feature = "native-store"))]
