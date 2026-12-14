@@ -8,7 +8,7 @@ use sccache::{
     dist::{NativeQueueSnapshot, ReceiptSubscription, ServerOutgoing},
 };
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -32,7 +32,7 @@ pub(super) struct Event {
 struct Membership {
     live: HashSet<ReceiptClaim>,
     // None means the incremental baseline has been superseded by churn.
-    pending: Option<BTreeMap<(bool, ReceiptClaim), ()>>,
+    pending: Option<BTreeSet<(bool, ReceiptClaim)>>,
 }
 
 impl Membership {
@@ -45,8 +45,8 @@ impl Membership {
         if let Some(pending) = &mut self.pending {
             // Retire old claims before admitting new ones, including at the
             // exact subscription capacity limit.
-            if pending.remove(&(!added, claim)).is_none() {
-                pending.insert((added, claim), ());
+            if !pending.remove(&(!added, claim)) {
+                pending.insert((added, claim));
             }
             if pending.len() > MAX_JOURNAL {
                 self.pending = None;
@@ -55,7 +55,7 @@ impl Membership {
     }
 
     fn snapshot(&mut self) -> Vec<ReceiptClaim> {
-        self.pending = Some(BTreeMap::new());
+        self.pending = Some(BTreeSet::new());
         self.live.iter().copied().collect()
     }
 
@@ -71,7 +71,7 @@ impl Membership {
         }
         let mut delta = ReceiptWatchDelta::default();
         for _ in 0..MAX_RECEIPT_EVENT_BATCH {
-            let Some(((added, claim), ())) = pending.pop_first() else {
+            let Some((added, claim)) = pending.pop_first() else {
                 break;
             };
             if added {
