@@ -304,7 +304,7 @@ pub struct Installations {
     #[cfg(feature = "dist-server")]
     images: images::Images,
     #[cfg(feature = "dist-server")]
-    pub(crate) rust: rust::RustInstallations,
+    pub(in crate::server) rust: rust::RustInstallations,
 }
 
 impl Installations {
