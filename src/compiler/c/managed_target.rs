@@ -64,13 +64,15 @@ fn project(arguments: &[OsString]) -> Result<Option<Projection>> {
         ArgsIter::new(arguments.iter().cloned(), (gcc::ARGS, clang::ARGS)).with_double_dashes()
     {
         let arg = arg?;
-        if let Argument::Raw(path) = &arg {
-            if path != "--" && path != "-" && path != "/dev/null" {
-                let name = coordinate(&format!("input{}", inputs.len()), path);
-                inputs.push(PathBuf::from(&name));
-                projected.push(name);
-                continue;
-            }
+        if let Argument::Raw(path) = &arg
+            && path != "--"
+            && path != "-"
+            && path != "/dev/null"
+        {
+            let name = coordinate(&format!("input{}", inputs.len()), path);
+            inputs.push(PathBuf::from(&name));
+            projected.push(name);
+            continue;
         }
         match arg.get_data() {
             Some(ArgData::Output(path)) => {
