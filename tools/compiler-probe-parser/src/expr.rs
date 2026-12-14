@@ -141,7 +141,7 @@ impl Value {
     }
 }
 
-fn usual(a: Value, b: Value, int: IntType) -> (Value, Value) {
+const fn usual(a: Value, b: Value, int: IntType) -> (Value, Value) {
     let a = a.promote(int);
     let b = b.promote(int);
     let (a_ty, b_ty) = (a.ty, b.ty);
