@@ -604,8 +604,8 @@ fn managed_compound_driver_uses_installed_tools_and_captures_external_ones() -> 
             .into_iter()
             .collect(),
         gcc_lto: None,
-        search: Default::default(),
-        response_files: Default::default(),
+        search: closure::LinkerSearch::default(),
+        response_files: BTreeMap::new(),
         compilation: compile::CompileGraph {
             inputs: BTreeSet::from([root.join("main.c")]),
             generated: BTreeSet::from([root.join("main.o")]),
@@ -615,7 +615,7 @@ fn managed_compound_driver_uses_installed_tools_and_captures_external_ones() -> 
                 .collect(),
             ..Default::default()
         },
-        discovery: Default::default(),
+        discovery: crate::compiler::discovery::DiscoveryPaths::default(),
     };
     let closure = closure::LinkClosure::default();
     let covered = |driver: &driver::DriverPlan,
