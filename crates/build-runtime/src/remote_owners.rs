@@ -5,7 +5,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -254,6 +254,7 @@ pub struct RemoteOwnerGroup {
     window: Mutex<Option<LeaseWindow>>,
     runtime: tokio::runtime::Handle,
     release_on_drop: AtomicBool,
+    result_search: OnceLock<Arc<ResultSearch>>,
 }
 
 impl RemoteOwnerGroup {
@@ -275,6 +276,7 @@ impl RemoteOwnerGroup {
             window: Mutex::new(None),
             runtime,
             release_on_drop: AtomicBool::new(true),
+            result_search: OnceLock::new(),
         });
         let lease = owner.acquire_object(manifest, true).await?;
         if lease.is_some() {
@@ -563,6 +565,29 @@ impl<M: OwnerManifest> RemoteLease<M> {
     }
 }
 
+// A weak index follows the lifetime of active searches and actual remote
+// pins. Neither successful nor negative availability keeps a group alive.
+type ResultSearches = Mutex<BTreeMap<ResultId, Weak<ResultSearch>>>;
+
+struct ResultSearch {
+    id: ResultId,
+    index: Weak<ResultSearches>,
+    owner: tokio::sync::Mutex<Weak<RemoteOwnerGroup>>,
+}
+
+impl Drop for ResultSearch {
+    fn drop(&mut self) {
+        if let Some(index) = self.index.upgrade()
+            && let Ok(mut searches) = index.lock()
+            && searches
+                .get(&self.id)
+                .is_some_and(|slot| std::ptr::eq(slot.as_ptr(), self))
+        {
+            searches.remove(&self.id);
+        }
+    }
+}
+
 /// Shared metadata-only owner discovery for all immutable manifest types.
 ///
 /// # Examples
@@ -621,6 +646,7 @@ pub struct OwnerDirectory {
     transport: Arc<dyn OwnerLeaseTransport>,
     hedge_delay: Duration,
     max_parallel_probes: usize,
+    result_searches: Arc<ResultSearches>,
 }
 
 /// Exhaustive negative observations from one exact owner search. A live
@@ -668,7 +694,59 @@ impl OwnerDirectory {
             transport,
             hedge_delay,
             max_parallel_probes,
+            result_searches: Arc::default(),
         })
+    }
+
+    fn result_search(&self, id: ResultId) -> Result<Arc<ResultSearch>> {
+        let mut searches = self
+            .result_searches
+            .lock()
+            .map_err(|_| anyhow!("result owner search index poisoned"))?;
+        if let Some(search) = searches.get(&id).and_then(Weak::upgrade) {
+            return Ok(search);
+        }
+        let search = Arc::new(ResultSearch {
+            id,
+            index: Arc::downgrade(&self.result_searches),
+            owner: tokio::sync::Mutex::new(Weak::new()),
+        });
+        searches.insert(id, Arc::downgrade(&search));
+        Ok(search)
+    }
+
+    /// Coalesce concurrent searches for the same verified immutable result.
+    /// Each delivery retains its own lease handle; only the underlying remote
+    /// pin is shared. An unavailable or expired owner is never retained.
+    ///
+    /// # Errors
+    /// Owner search or transport failure.
+    pub(crate) async fn discover_result(
+        &self,
+        preferred: Option<PeerId>,
+        manifest: &Arc<VerifiedOwnerManifest<ResultManifest>>,
+    ) -> Result<OwnerDiscovery<ResultManifest>> {
+        let search = self.result_search(manifest.id())?;
+        let mut cached = search.owner.lock().await;
+        if let Some(owner) = cached.upgrade()
+            && owner.valid()
+            && self.transport.live_workers()?.contains(&owner.worker())
+        {
+            return Ok(OwnerDiscovery::Hit(RemoteLease {
+                owner,
+                manifest: Arc::clone(manifest),
+            }));
+        }
+        let discovered = self.discover(preferred, manifest).await?;
+        if let OwnerDiscovery::Hit(lease) = &discovered {
+            lease
+                .owner
+                .result_search
+                .get_or_init(|| Arc::clone(&search));
+            *cached = Arc::downgrade(&lease.owner);
+        }
+        drop(cached);
+        Ok(discovered)
     }
 
     /// Discover and pin one complete exact owner, preferring the last known
@@ -794,6 +872,7 @@ mod tests {
     struct LocalWorker {
         peer: PeerId,
         service: OwnerLeases,
+        opens: AtomicUsize,
         renewals: AtomicUsize,
         released: tokio::sync::Notify,
         // A response delay can exceed its entire advertised lease lifetime.
@@ -808,6 +887,9 @@ mod tests {
             Box::pin(async move {
                 ensure!(worker == self.peer, "wrong test worker");
                 let open = matches!(request, OwnerLeaseRequest::Acquire { create: true, .. });
+                if open {
+                    self.opens.fetch_add(1, Ordering::Relaxed);
+                }
                 let release = matches!(request, OwnerLeaseRequest::Release { .. });
                 if matches!(request, OwnerLeaseRequest::Renew { .. }) {
                     self.renewals.fetch_add(1, Ordering::Relaxed);
@@ -832,6 +914,7 @@ mod tests {
         Ok(Arc::new(LocalWorker {
             peer: PeerId::from_digest([1; 32]),
             service: OwnerLeases::new(store, lifetime, 4096)?,
+            opens: AtomicUsize::new(0),
             renewals: AtomicUsize::new(0),
             released: tokio::sync::Notify::new(),
             delay_open,
@@ -893,6 +976,63 @@ mod tests {
                 }
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_result_deliveries_share_one_remote_pin_and_recover_after_loss() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let store = NativeStore::open(dir.path())?;
+        let (action, manifest) = publish(&store, "shared", b"object")?;
+        let verified = VerifiedOwnerManifest::new(manifest.clone())?;
+        let worker = worker(
+            store.clone(),
+            Duration::from_secs(60),
+            Duration::from_millis(10),
+        )?;
+        let owners = OwnerDirectory::new(worker.clone(), Duration::from_millis(5), 1)?;
+        let acquire = || owners.discover_result(Some(worker.peer), &verified);
+        let (first, second, third) = tokio::join!(acquire(), acquire(), acquire());
+        let first = first?.into_lease().context("missing first result")?;
+        let second = second?.into_lease().context("missing second result")?;
+        let third = third?.into_lease().context("missing third result")?;
+        assert_eq!(worker.opens.load(Ordering::Relaxed), 1);
+        assert!(Arc::ptr_eq(&first.group(), &second.group()));
+        assert!(Arc::ptr_eq(&second.group(), &third.group()));
+        drop(first);
+        assert!(second.valid() && third.valid());
+        let lost = second.group();
+        worker
+            .service
+            .handle(OwnerLeaseRequest::Release { group: lost.ticket })?;
+        assert!(lost.renew().await.is_err());
+        assert!(!third.valid());
+        let replacement = acquire()
+            .await?
+            .into_lease()
+            .context("missing replacement")?;
+        assert_eq!(worker.opens.load(Ordering::Relaxed), 2);
+        assert!(!Arc::ptr_eq(&lost, &replacement.group()));
+        drop(lost);
+        drop(second);
+        drop(third);
+        store.evict(action.key()?)?;
+        store.collect_garbage(32)?;
+        let blob = manifest.outputs["obj"].test_file_blob();
+        assert!(store.open_available_physical(blob)?.is_some());
+        drop(replacement);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                worker.released.notified().await;
+                store.collect_garbage(32)?;
+                if store.open_available_physical(blob)?.is_none() {
+                    break Ok::<_, anyhow::Error>(());
+                }
+            }
+        })
+        .await??;
+        assert!(acquire().await?.into_lease().is_none());
         Ok(())
     }
 

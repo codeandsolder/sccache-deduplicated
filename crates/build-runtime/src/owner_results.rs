@@ -508,7 +508,7 @@ impl OwnerResults {
     ) -> Result<OwnerLookup> {
         let lease = match self
             .owners
-            .discover(Some(receipt.producer), &receipt.manifest)
+            .discover_result(Some(receipt.producer), &receipt.manifest)
             .await?
         {
             OwnerDiscovery::Hit(lease) => lease,
