@@ -397,8 +397,7 @@ impl Cache {
 
     /// Reclaim idle decoded scratch before evicting durable CAS content.
     pub fn drop_idle(&self) -> Result<()> {
-        let mut state = lock(&self.state)?;
-        state.evict_for(u64::MAX, u64::MAX);
+        lock(&self.state)?.evict_for(u64::MAX, u64::MAX);
         Ok(())
     }
 
