@@ -235,7 +235,7 @@ impl DemandTotals {
     }
 }
 
-fn demand_key(entry: UsageRecord) -> (u64, u64, u64) {
+const fn demand_key(entry: UsageRecord) -> (u64, u64, u64) {
     (entry.hits, entry.last_used_ms, entry.demand_generation)
 }
 
