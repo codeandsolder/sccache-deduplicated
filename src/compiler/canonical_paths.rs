@@ -345,7 +345,8 @@ impl RustEnvironmentPath {
             Some("RUSTC") => Self::Rustc,
             Some("RUSTDOC") => Self::Rustdoc,
             Some(
-                "CARGO_HOME"
+                "CARGO"
+                | "CARGO_HOME"
                 | "CARGO_INSTALL_ROOT"
                 | "CARGO_MANIFEST_DIR"
                 | "CARGO_MANIFEST_PATH"
@@ -1281,7 +1282,7 @@ mod tests {
             ("TEMPDIR", Kind::Temporary),
             ("HOME", Kind::Home),
             ("CLIPPY_CONF_DIR", Kind::ClippyConfig),
-            ("CARGO", Kind::Other),
+            ("CARGO", Kind::Ordinary),
             ("CARGO_BUILD_BUILD_DIR", Kind::CargoBuildDir),
             ("RUSTC", Kind::Rustc),
             ("RUSTDOC", Kind::Rustdoc),

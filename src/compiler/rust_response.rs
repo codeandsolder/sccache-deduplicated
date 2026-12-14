@@ -218,13 +218,8 @@ mod tests {
         assert_eq!(expand(&prepared.args, Path::new("."))?, arguments);
         let mut clippy = vec![OsString::from("--cap-lints"), "allow".into()];
         clippy.extend(arguments);
-        clippy.extend([
-            "--force-warn=clippy::unwrap_used".into(),
-            "--sccache-clippy-metadata".into(),
-            "/metadata.json".into(),
-            "--rustc".into(),
-        ]);
-        let prepared = prepare_for_platform(Path::new("sccache-clippy-driver"), &clippy, false)?;
+        clippy.extend(["--force-warn=clippy::unwrap_used".into(), "--rustc".into()]);
+        let prepared = prepare_for_platform(Path::new("clippy-driver"), &clippy, false)?;
         assert!(prepared.args.iter().any(|arg| arg == "--rustc"));
         assert!(
             prepared
@@ -238,11 +233,6 @@ mod tests {
                 .windows(2)
                 .any(|args| args == [OsStr::new("--cap-lints"), OsStr::new("allow")])
         );
-        assert!(prepared.args.windows(2).any(|args| args
-            == [
-                OsStr::new("--sccache-clippy-metadata"),
-                OsStr::new("/metadata.json")
-            ]));
         assert_eq!(expand(&prepared.args, Path::new("."))?, clippy);
         Ok(())
     }

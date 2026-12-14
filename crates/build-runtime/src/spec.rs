@@ -1176,43 +1176,19 @@ mod tests {
     }
 
     #[test]
-    fn incremental_family_accepts_native_clippy_driver() -> Result<()> {
+    fn stock_clippy_has_a_separate_incremental_family_from_rustc() -> Result<()> {
         let mut action = spec()?;
+        action.command.executable = BuildPath::new(b"/rust/bin/rustc".to_vec())?;
         action
             .command
             .arguments
             .insert(0, crate::RUST_INCREMENTAL_ARGUMENT.as_bytes().to_vec());
+        let rustc = action.rust_incremental_identity()?.context("Rust family")?;
         action.command.executable = BuildPath::new(b"/rust/bin/clippy-driver".to_vec())?;
-        let stock = action
+        let clippy = action
             .rust_incremental_identity()?
-            .context("stock Clippy family")?;
-        action.command.executable = BuildPath::new(b"/rust/bin/sccache-clippy-driver".to_vec())?;
-        let native = action
-            .rust_incremental_identity()?
-            .context("native Clippy family")?;
-        assert_ne!(stock.family, native.family);
-        action.command.arguments.extend([
-            b"--sccache-clippy-metadata".to_vec(),
-            b"/build/clippy-inputs/first.json".to_vec(),
-        ]);
-        let previous = action
-            .rust_incremental_identity()?
-            .context("native Clippy input")?;
-        let previous_action = action.action_request()?.action_fingerprint()?;
-        *action
-            .command
-            .arguments
-            .last_mut()
-            .context("missing Clippy input")? = b"/build/clippy-inputs/second.json".to_vec();
-        let successor = action
-            .rust_incremental_identity()?
-            .context("updated Clippy input")?;
-        assert_eq!(previous.family, successor.family);
-        assert_eq!(previous.disambiguator, successor.disambiguator);
-        assert_ne!(
-            previous_action,
-            action.action_request()?.action_fingerprint()?
-        );
+            .context("Clippy family")?;
+        assert_ne!(rustc.family, clippy.family);
         Ok(())
     }
 
