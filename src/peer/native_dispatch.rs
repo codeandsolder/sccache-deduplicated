@@ -2,7 +2,7 @@
 //! stages; ready jobs retain their inputs without owning a compiler thread.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
+    collections::{HashMap, HashSet, hash_map::Entry},
     num::NonZeroUsize,
     sync::{
         Arc, Mutex, PoisonError,
