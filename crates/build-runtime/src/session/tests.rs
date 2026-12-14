@@ -865,7 +865,13 @@ fn verify_recompute_assignment(
     );
     let placement = dispatch.placement_inputs();
     assert!(Arc::ptr_eq(quoted, placement));
-    assert_eq!(placement.blobs.as_ref(), expected_blobs);
+    assert_eq!(
+        placement.totals(),
+        (
+            expected_blobs.values().sum::<u64>(),
+            expected_blobs.len() as u64
+        )
+    );
     assert_eq!(placement.trees.len(), 1);
     assert_eq!(placement.trees[0].as_ref(), expected_blobs);
     assert_eq!(snapshot(), expected_counts);
@@ -881,7 +887,7 @@ fn verify_recompute_assignment(
         };
         assert!(Arc::ptr_eq(quoted, retry.placement_inputs()));
         assert_eq!(snapshot(), expected_counts);
-        assert_eq!(counts.placement_entries.load(Relaxed), expected_blobs.len());
+        assert_eq!(counts.placement_entries.load(Relaxed), 0);
         drop(retry);
     }
     let assigned = ScheduleReply::Assigned(WorkerAllocation {
@@ -1681,7 +1687,7 @@ impl NativeSessions {
         requester: crate::PeerId,
         selection: DeliverySelection,
         allocate: impl FnOnce(
-            &BTreeMap<ContentId, u64>,
+            &PlacementInputs,
             &[Arc<BTreeMap<ContentId, u64>>],
         ) -> Result<ScheduleReply>,
     ) -> Result<ScheduleReply> {
@@ -1690,11 +1696,19 @@ impl NativeSessions {
             SchedulePreparation::Replay(reply) => Ok(reply),
             SchedulePreparation::Dispatch(reservation) => {
                 let placement = reservation.placement_inputs();
-                let reply = allocate(&placement.blobs, &placement.trees)?;
+                let reply = allocate(placement, &placement.trees)?;
                 reservation.finish(reply)
             }
         }
     }
+}
+
+fn full_placement_blobs(placement: &PlacementInputs) -> Arc<BTreeMap<ContentId, u64>> {
+    Arc::new(
+        crate::merge_blob_maps(placement.trees.iter().map(AsRef::as_ref))
+            .map(|(&id, &size)| (id, size))
+            .collect(),
+    )
 }
 
 type PlacementFixture = (
@@ -1782,10 +1796,17 @@ fn placement_retries_preserve_overlapping_input_tree_closures() -> Result<()> {
         bail!("expected placement reservation");
     };
     let placement = Arc::clone(reservation.placement_inputs());
-    assert_eq!(placement.blobs.as_ref(), &expected);
+    assert_eq!(full_placement_blobs(&placement).as_ref(), &expected);
+    assert_eq!(
+        placement.totals(),
+        (expected.values().sum::<u64>(), expected.len() as u64)
+    );
     assert_eq!(placement.trees.len(), 2);
     assert!(placement.trees.iter().all(|tree| tree.len() == 4096));
-    let encoded = placement.query.encoded()?;
+    assert!(placement.query.get().is_none());
+    let encoded = placement
+        .package_query(&full_placement_blobs(&placement))
+        .encoded()?;
     assert_eq!(
         sccache_binary_codec::decode::<Vec<BlobRef>>(&encoded, encoded.len() as u64)?,
         expected
@@ -1826,7 +1847,7 @@ fn placement_retries_preserve_overlapping_input_tree_closures() -> Result<()> {
     };
     assert!(Arc::ptr_eq(&placement, reservation.placement_inputs()));
     assert_eq!(reservation.finish(assigned.clone())?, assigned);
-    // The successful dispatch no longer needs the large flattened union.
+    // Successful dispatch releases the retained placement preparation.
     assert_eq!(Arc::strong_count(&placement), 1);
     let publisher = Publisher::Worker {
         peer: test_peer(1),
@@ -1841,7 +1862,7 @@ fn placement_retries_preserve_overlapping_input_tree_closures() -> Result<()> {
         service.prepare_schedule(ticket, &request, test_peer(9), selection())?,
         SchedulePreparation::Replay(reply) if reply == assigned
     ));
-    assert_eq!(preparation_counts(&service), (1, 8192));
+    assert_eq!(preparation_counts(&service), (1, 4096));
     service.close(ticket, Publisher::Client)?;
     drop(service);
     Ok(())
@@ -1870,10 +1891,14 @@ fn verify_placement_retry_failures(
         };
         assert!(Arc::ptr_eq(placement, reservation.placement_inputs()));
         assert_eq!(
-            reservation.placement_inputs().query.encoded()?.as_ptr(),
+            reservation
+                .placement_inputs()
+                .package_query(&full_placement_blobs(placement))
+                .encoded()?
+                .as_ptr(),
             encoded.as_ptr()
         );
-        assert_eq!(preparation_counts(service), (1, 8192));
+        assert_eq!(preparation_counts(service), (1, 4096));
         if attempt == 0 {
             drop(reservation);
         } else {
@@ -1893,13 +1918,13 @@ fn verify_placement_retry_failures(
             test_peer(9),
             selection(),
             |blobs, trees| {
-                assert!(std::ptr::eq(blobs, placement.blobs.as_ref()));
+                assert!(std::ptr::eq(blobs, placement.as_ref()));
                 assert!(std::ptr::eq(trees, placement.trees.as_ref()));
                 Err(error)
             },
         );
         assert!(result.is_err());
-        assert_eq!(preparation_counts(service), (1, 8192));
+        assert_eq!(preparation_counts(service), (1, 4096));
     }
     let mut changed = request.clone();
     changed.root.id = TreeId([0; 32]);
@@ -1983,14 +2008,13 @@ fn placement_new_input_declaration_builds_a_new_union() -> Result<()> {
     };
     let placement = reservation.placement_inputs();
     assert!(!Arc::ptr_eq(&original, placement));
-    assert_eq!(placement.blobs.len(), 4096);
+    assert_eq!(placement.totals().1, 4096);
     assert!(
-        placement
-            .blobs
+        full_placement_blobs(placement)
             .iter()
             .all(|(id, size)| expected.get(id) == Some(size))
     );
-    assert_eq!(preparation_counts(&service), (2, 12288));
+    assert_eq!(preparation_counts(&service), (2, 4096));
     drop(reservation);
     service.close(ticket, Publisher::Client)?;
     drop(service);
@@ -2892,7 +2916,8 @@ fn placement_package_discovery_is_fresh_across_retries() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let service = service(directory.path())?;
     let bytes = b"package payload".repeat(4096);
-    let tree = input_tree(&[("payload", &bytes)])?;
+    let other = b"unrelated archive payload";
+    let tree = input_tree(&[("payload", &bytes), ("other", other)])?;
     let id = tree.id()?;
     let mut request = request()?;
     request.root = ExecutionRoot {
@@ -2917,25 +2942,48 @@ fn placement_package_discovery_is_fresh_across_retries() -> Result<()> {
     };
     let preparation = Arc::clone(first.placement_inputs());
     assert_eq!(
-        run(service.placement_package_catalog(&preparation))
+        run(service.placement_package_catalog(&preparation, &full_placement_blobs(&preparation)))
             .archives()
             .count(),
         0
     );
     drop(first);
     let (_package, archive) = import_fixture_package(&service.worker, &bytes)?;
+    let (_other, other_archive) = import_fixture_package(&service.worker, other)?;
     let SchedulePreparation::Dispatch(retry) =
         service.prepare_schedule(ticket, &request, test_peer(9), selection())?
     else {
         bail!("expected retry");
     };
     assert!(Arc::ptr_eq(&preparation, retry.placement_inputs()));
-    assert!(
-        run(service.placement_package_catalog(retry.placement_inputs()))
+    let missing = Arc::new(BTreeMap::from([(
+        ContentId::of(&bytes),
+        u64::try_from(bytes.len())?,
+    )]));
+    let selected = run(service.placement_package_catalog(retry.placement_inputs(), &missing));
+    assert_eq!(
+        selected
             .archives()
-            .any(|offer| offer.blob == archive)
+            .map(|offer| offer.blob.id)
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([archive.id])
     );
-    assert_eq!(preparation_counts(&service), (1, 1));
+    let all = run(service.placement_package_catalog(
+        retry.placement_inputs(),
+        &full_placement_blobs(&preparation),
+    ));
+    assert_eq!(
+        all.archives()
+            .map(|offer| offer.blob.id)
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([archive.id, other_archive.id])
+    );
+    assert!(
+        run(service
+            .placement_package_catalog(retry.placement_inputs(), &Arc::new(BTreeMap::new()),))
+        .is_empty()
+    );
+    assert_eq!(preparation_counts(&service), (1, 0));
     drop(retry);
     service.close(ticket, Publisher::Client)?;
     drop(service);
@@ -8229,6 +8277,73 @@ async fn publish_negotiated_result(
     service.begin(ticket, worker, output.clone())?;
     assert_eq!(service.sessions.commit_async(ticket, worker).await?, output);
     Ok(output)
+}
+
+#[tokio::test]
+async fn exact_replay_lookup_never_negotiates_inputs_and_observes_publication() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path())?;
+    let (request, trees) = negotiation_request()?;
+    let owner = test_peer(3);
+    let reader = test_peer(4);
+    let lookup = async |ticket| {
+        let mut policy: crate::wire::AdmissionPolicy = ActionMode::Reuse.into();
+        policy.lookup_only = true;
+        service
+            .sessions
+            .admit(
+                ticket,
+                reader,
+                None,
+                request.clone(),
+                policy,
+                BTreeMap::new(),
+            )
+            .await
+    };
+    let available = service.session_slots.available_permits();
+    let first = service.open_admission(reader)?;
+    let miss = lookup(first).await?;
+    assert_eq!(miss.reply(), &NativeAdmission::LookupMiss);
+    assert_eq!(miss.reason(), AdmissionReason::LookupMiss);
+    assert_eq!(negotiation_usage(&service), 0);
+    assert_eq!(service.session_slots.available_permits(), available);
+    service.cancel_admission(first, reader)?;
+    let producer = service.open_admission(owner)?;
+    assert_eq!(
+        admit_negotiation(
+            &service,
+            producer,
+            owner,
+            &request,
+            ActionMode::Reuse,
+            trees
+        )
+        .await?
+        .reply(),
+        &NativeAdmission::Compile { ticket: producer }
+    );
+    let waiting = service.open_admission(reader)?;
+    let NativeAdmission::InFlight { generation, .. } = lookup(waiting).await?.into_reply() else {
+        bail!("lookup must observe the actual existing producer");
+    };
+    let output = publish_negotiated_result(&service, producer, b"published object").await?;
+    service
+        .wait_admission(
+            reader,
+            crate::wire::AdmissionWatch {
+                ticket: waiting,
+                generation,
+            },
+        )
+        .await?;
+    let hit = lookup(waiting).await?;
+    assert!(matches!(hit.reply(), NativeAdmission::Hit { manifest, .. } if manifest == &output));
+    assert_eq!(negotiation_usage(&service), 0);
+    service.cancel_admission(waiting, reader)?;
+    service.cancel_admission(producer, owner)?;
+    drop(service);
+    Ok(())
 }
 
 #[tokio::test]

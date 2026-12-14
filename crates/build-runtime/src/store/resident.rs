@@ -11,81 +11,29 @@ use std::{
 use anyhow::{Context, Result, anyhow, ensure};
 
 use super::{
-    NativeStore, UploadReservation,
+    NativeStore,
     trees::{MountedTree, ReadOnlyView, TreeLease, plan_overlays},
 };
-use crate::{BlobRef, ContentId, ExecutionRoot, TreeId};
+use crate::{ContentId, ExecutionRoot, TreeId};
 
-/// The resident portion of an admitted input closure.
-///
-/// Complete trees protect all their blobs; the remaining partial closure has its
-/// own reservation until the worker has acquired the missing trees.
-pub struct ResidentInputs {
-    trees: BTreeMap<TreeId, Arc<TreeLease>>,
-    blobs: UploadReservation,
-    demand: crate::analytics::InputResidency,
-}
-
-impl ResidentInputs {
-    #[must_use = "missing inputs must be acquired before execution"]
-    pub fn missing(&self) -> &[BlobRef] {
-        self.blobs.missing()
-    }
-
-    /// Exact initial distinct-content residency, before any input transfer.
-    #[must_use = "the initial observation measures distinct-content residency"]
-    pub const fn demand(&self) -> crate::analytics::InputResidency {
-        self.demand
-    }
-
-    /// Return the already pinned immutable tree without another store lookup.
-    #[must_use = "the resident lease pins verified input content"]
-    pub fn tree(&self, id: TreeId) -> Option<Arc<TreeLease>> {
-        self.trees.get(&id).cloned()
-    }
-}
+mod demand;
 
 impl NativeStore {
-    /// Pin complete resident trees and reserve only the input blobs not
-    /// already covered by those leases. No redundant disk probe or
-    /// per-blob pin is needed for a verified immutable tree.
+    /// Pin complete resident input trees. Missing trees acquire their own
+    /// verified manifests and exact missing content through the tree flight.
     /// # Errors
-    /// Returns an error for inconsistent lengths or store failure.
-    pub fn reserve_resident_inputs(
+    /// Invalid resident metadata or store access failure.
+    pub fn reserve_resident_trees(
         &self,
         trees: impl IntoIterator<Item = TreeId>,
-        mut uncovered: BTreeMap<ContentId, u64>,
-    ) -> Result<ResidentInputs> {
-        let requested_objects = u64::try_from(uncovered.len())?;
-        let requested_bytes = uncovered.values().copied().map(u128::from).sum();
+    ) -> Result<BTreeMap<TreeId, Arc<TreeLease>>> {
         let mut leases = BTreeMap::new();
         for id in trees {
             if let Some(tree) = self.lookup_shared_tree(id)? {
-                for (id, &size) in tree.blobs() {
-                    if let Some(expected) = uncovered.remove(id) {
-                        ensure!(size == expected, "inconsistent admitted content length");
-                    }
-                }
                 leases.insert(id, tree);
             }
         }
-        let blobs = self.reserve_blobs(&uncovered)?;
-        let missing_objects = u64::try_from(blobs.missing().len())?;
-        let missing_bytes = blobs
-            .missing()
-            .iter()
-            .map(|blob| u128::from(blob.size))
-            .sum();
-        Ok(ResidentInputs {
-            trees: leases,
-            blobs,
-            demand: crate::analytics::InputResidency {
-                requested_objects,
-                requested_bytes,
-                missing_objects,
-                missing_bytes,
-            },
-        })
+        Ok(leases)
     }
 
     /// Observe a completed foreground staging closure, once per distinct
@@ -97,6 +45,7 @@ impl NativeStore {
         &self,
         trees: impl IntoIterator<Item = &'a TreeLease>,
     ) -> Result<()> {
+        self.flush_input_demand()?;
         self.observe_input_closure(trees, |pins, id, observed, generation| {
             pins.touch_blob(id, super::space::DemandKind::Input, observed, generation);
         })
@@ -110,7 +59,19 @@ impl NativeStore {
         &self,
         trees: impl IntoIterator<Item = &'a TreeLease>,
     ) -> Result<()> {
-        self.observe_input_closure(trees, super::Pins::touch_successful_input)
+        self.flush_input_demand()?;
+        let mut unseen = Vec::new();
+        for tree in trees {
+            ensure!(tree.belongs_to(self), "foreign input demand lease");
+            if !tree.successful_input_observed() {
+                unseen.push(tree);
+            }
+        }
+        self.observe_input_closure(unseen.iter().copied(), super::Pins::touch_successful_input)?;
+        for tree in unseen {
+            tree.mark_successful_input();
+        }
+        Ok(())
     }
 
     fn observe_input_closure<'a>(
@@ -118,13 +79,15 @@ impl NativeStore {
         trees: impl IntoIterator<Item = &'a TreeLease>,
         observe: impl Fn(&mut super::Pins, ContentId, u64, u64),
     ) -> Result<()> {
-        let mut ids = std::collections::BTreeSet::new();
-        for tree in trees {
-            ensure!(tree.belongs_to(self), "foreign input demand lease");
-            ids.extend(tree.blobs().keys().copied());
-        }
+        let maps = trees
+            .into_iter()
+            .map(|tree| {
+                ensure!(tree.belongs_to(self), "foreign input demand lease");
+                Ok(tree.blobs())
+            })
+            .collect::<Result<Vec<_>>>()?;
         let observed = super::space::now_ms();
-        let mut ids = ids.into_iter().peekable();
+        let mut ids = crate::merge_blob_maps(maps).map(|(&id, _)| id).peekable();
         while ids.peek().is_some() {
             let mut pins = self.inner.lock_pins()?;
             for id in ids.by_ref().take(256) {
@@ -191,6 +154,7 @@ pub(super) struct ResidentRuntime {
     recipes: WeakMemo<ContentId, TreeLease>,
     views: WeakMemo<TreeId, ReadOnlyView>,
     retained: Mutex<ViewCache>,
+    demand: demand::DemandQueue,
 }
 
 impl ResidentRuntime {
@@ -368,45 +332,49 @@ mod tests {
     }
 
     #[test]
-    fn assignment_reserves_only_blobs_not_covered_by_complete_trees() -> Result<()> {
+    fn assignment_pins_resident_trees_without_fetching_missing_declarations() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let source = directory.path().join("source");
         fs::create_dir(&source)?;
-        let bytes = b"resident input";
-        fs::write(source.join("input"), bytes)?;
+        fs::write(source.join("input"), b"resident input")?;
         let store = NativeStore::open(&directory.path().join("store"))?;
         let lease = store.capture_tree(&source)?;
         let id = lease.id();
-        let blob = ContentId::of(bytes);
-        let missing = ContentId::of(b"missing");
-        let length = u64::try_from(bytes.len())?;
-        let inputs = BTreeMap::from([(blob, length), (missing, 7)]);
-        let pins = store.reserve_resident_inputs([id], inputs)?;
-        assert_eq!(
-            pins.demand(),
-            crate::analytics::InputResidency {
-                requested_objects: 2,
-                requested_bytes: u128::from(length) + 7,
-                missing_objects: 1,
-                missing_bytes: 7,
-            }
-        );
-        assert_eq!(
-            pins.missing(),
-            &[BlobRef {
-                id: missing,
-                size: 7
-            }]
-        );
-        assert!(
-            store
-                .reserve_resident_inputs([id], BTreeMap::from([(blob, length + 1)]))
-                .is_err()
-        );
+        let missing = TreeId(ContentId::of(b"missing tree").0);
+        let pins = store.reserve_resident_trees([id, missing])?;
+        assert_eq!(pins.len(), 1);
+        assert!(pins.contains_key(&id));
+        assert!(!pins.contains_key(&missing));
         drop(lease);
         assert_eq!(store.evict_tree(id)?, Eviction::Pinned);
         drop(pins);
         assert!(matches!(store.evict_tree(id)?, Eviction::Removed { .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn overlapping_resident_trees_preserve_exact_demand() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = NativeStore::open(directory.path())?;
+        let make_tree = |name: &str, unique: &[u8]| -> Result<_> {
+            let path = tempfile::tempdir()?;
+            fs::write(path.path().join("shared"), b"common SDK input")?;
+            fs::write(path.path().join(name), unique)?;
+            store.capture_tree(path.path())
+        };
+        let a = make_tree("a", b"first")?;
+        let b = make_tree("b", b"second")?;
+        let a = store.lookup_shared_tree(a.id())?.context("resident a")?;
+        let b = store.lookup_shared_tree(b.id())?.context("resident b")?;
+        let pins = store.reserve_resident_trees([a.id(), b.id()])?;
+        assert_eq!(pins.len(), 2);
+        for _ in 0..3 {
+            store.record_input_demand([a.as_ref(), b.as_ref(), a.as_ref()])?;
+            store.record_successful_input_demand([a.as_ref(), b.as_ref()])?;
+        }
+        let distribution = store.cache_distribution()?;
+        assert_eq!(distribution.input_demand.in_epoch.objects, 3);
+        assert_eq!(distribution.input_demand.in_epoch.touches, 9);
         Ok(())
     }
 
@@ -494,7 +462,7 @@ mod tests {
 #[cfg(test)]
 mod demand_tests {
     use super::*;
-    use crate::{ActionFingerprint, ActionMode, Artifact, Eviction, ResultManifest};
+    use crate::{ActionFingerprint, ActionMode, Artifact, BlobRef, Eviction, ResultManifest};
 
     #[test]
     fn demand_is_distinct_from_publication_and_survives_restart_until_gc() -> Result<()> {

@@ -84,16 +84,6 @@ pub struct CacheBucket {
     pub weight: CacheWeight,
 }
 
-/// Distinct content requested by one foreground assignment, before transfer.
-/// Includes blobs resident under an unrelated tree or result, not just tree hits.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct InputResidency {
-    pub requested_objects: u64,
-    pub requested_bytes: u128,
-    pub missing_objects: u64,
-    pub missing_bytes: u128,
-}
-
 /// A distinct content observation population, independent of root accesses.
 /// The epoch weights count each currently resident content identity once.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

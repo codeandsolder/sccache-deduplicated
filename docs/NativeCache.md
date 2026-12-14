@@ -638,15 +638,23 @@ The retained-reused cohort is the distinct union of local and delivery demand.
 Demand age and frequency survive restart and pending-GC resurrection, but
 are removed when the content is collected. A persistent activation generation
 marks result identity transitions (including rollback) and the first tracking
-installation independently of wall time. Content admission generation allows
+installation independently of wall time. Worker foreground and successful
+execution demand is queued in observation order, with bounded admission
+and retained leases. Each batch traverses shared immutable input trees
+once and merges per-action membership before updating distinct-content
+counters. Usage checkpoints, maintenance and distribution samples flush
+the preceding observations; orderly store shutdown drains the queue. Content admission generation allows
 the sampler to distinguish currently retained old bytes from newly admitted
 bytes; collected and later re-admitted IDs enter the new cohort.
 
 When trace collection is enabled, workers export:
-- `native_input_residency`: distinct requested and initially missing objects
-  and logical bytes for each assigned closure, with its action key and result
-  epoch. Missing bytes are an initial local-residency observation, not network
-  transfer totals.
+- `native_input_resolution`: distinct requested objects and logical bytes,
+  and the portion not yet covered by complete pinned resident trees when
+  staging begins, with action key and result epoch. This is an upper bound
+  on the actual missing content: partially resident cold trees are resolved
+  through their own validated manifests, without sending a redundant
+  flattened blob declaration with every assignment. Per-tree acquisition
+  still measures exact missing content before transfer.
 - `native_cas_retention`: existing periodic cache sample, including unique
   live allocation, shared allocation, effective root references, demand
   activation generation, old retained allocation, separate local-input and

@@ -1773,8 +1773,6 @@ impl Drop for Inner {
 
 #[cfg(target_os = "linux")]
 mod resident;
-#[cfg(target_os = "linux")]
-pub use resident::ResidentInputs;
 
 /// Single-owner, durable action index and content-addressed file storage.
 /// Blocking storage operations belong on an I/O executor rather than the
@@ -3745,6 +3743,11 @@ impl LeasedContent {
     #[must_use = "use the pinned content map"]
     pub fn blobs(&self) -> &BTreeMap<ContentId, u64> {
         &self.blobs
+    }
+
+    #[cfg(all(target_os = "linux", feature = "mapping"))]
+    pub(crate) fn shared_blobs(&self) -> Arc<BTreeMap<ContentId, u64>> {
+        Arc::clone(&self.blobs)
     }
 
     /// Open a physical file whose descriptor survives eviction.
