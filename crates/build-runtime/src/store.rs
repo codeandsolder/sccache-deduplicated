@@ -314,6 +314,7 @@ pub struct StagedBlob {
     reference: BlobRef,
     encoding: BlobEncoding,
     owner: Arc<Inner>,
+    write: Option<Arc<space::WriteForecast>>,
     reservation: space::StagingReservation,
 }
 
@@ -420,6 +421,7 @@ pub struct PhysicalStager {
     file: Arc<File>,
     path: TempPath,
     written: u64,
+    write: Option<Arc<space::WriteForecast>>,
     reservation: space::StagingReservation,
     shared_reservation: bool,
     state: PhysicalStageState,
@@ -618,6 +620,7 @@ impl PhysicalStager {
             encoding: self.store.physical_encoding(),
             owner: Arc::clone(&self.store.inner),
             reservation: self.reservation,
+            write: self.write,
         };
         if !self.shared_reservation {
             stage
@@ -648,10 +651,11 @@ impl StagedBlob {
     }
 
     pub(crate) fn reconcile_shared_reservation(&self, store: &NativeStore) -> Result<()> {
-        self.reservation.reconcile(
+        self.reservation.reconcile_write(
             store,
             store.staging_forecast(self.reference.size, self.encoding)?,
             self.allocated_bytes(),
+            self.write.as_deref(),
         )
     }
 
@@ -2647,6 +2651,10 @@ impl NativeStore {
         reservation: space::StagingReservation,
     ) -> Result<PhysicalStager> {
         let (file, path) = NamedTempFile::new_in(self.inner.root.join("staging"))?.into_parts();
+        let write = self.track_staging_write(
+            &path,
+            self.staging_forecast(expected.size, self.physical_encoding())?,
+        )?;
         let mut written = 0;
         let ingest = blob_codec::BlobIngest::new(
             &mut StagingWriter {
@@ -2664,6 +2672,7 @@ impl NativeStore {
             written,
             reservation,
             shared_reservation: true,
+            write,
             state: PhysicalStageState::Receiving(Box::new(ingest)),
             encoded: Vec::new(),
             expected,

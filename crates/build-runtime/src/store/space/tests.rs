@@ -2410,3 +2410,52 @@ fn compaction_and_group_eviction_respect_newly_acquired_leases() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn partially_written_forecast_is_only_charged_for_remaining_capacity() -> Result<()> {
+    let dir = crate::store::immediate_allocation_tempdir()?;
+    let store = NativeStore::open_managed(1, dir.path(), dir.path(), policy())?;
+    let mut bytes = vec![0; 1 << 20];
+    blake3::Hasher::new().finalize_xof().fill(&mut bytes);
+    let blob = BlobRef {
+        id: ContentId::of(&bytes),
+        size: bytes.len() as u64,
+    };
+    let forecast = store.staging_forecast(blob.size, store.physical_encoding())?;
+    let mut stage = store.prepare_physical(blob, crate::BlobEncoding::Raw)?;
+    stage.feed(&bytes[..bytes.len() / 2])?;
+    let observed = super::super::allocation::bytes(&stage.file.metadata()?)?.min(forecast);
+    assert!(observed > 0);
+    {
+        let mut state = store
+            .inner
+            .space
+            .lock()
+            .map_err(|_| anyhow!("native space lock poisoned"))?;
+        let (_, credit) =
+            state.observe_writes(&store, store.available_bytes()?, forecast, u64::MAX)?;
+        assert_eq!(credit, observed);
+        assert_eq!(state.charges.forecast, forecast);
+    }
+    stage.feed(&bytes[bytes.len() / 2..])?;
+    let sealed = stage.finish()?;
+    assert_eq!(store.space_status()?.forecast_bytes, Some(0));
+    assert!(store.space_status()?.staged_bytes.unwrap_or_default() > 0);
+    let mut other = store.prepare_physical(blob, crate::BlobEncoding::Raw)?;
+    other.feed(&bytes[..bytes.len() / 2])?;
+    drop(other);
+    assert_eq!(store.space_status()?.forecast_bytes, Some(0));
+    {
+        let mut state = store
+            .inner
+            .space
+            .lock()
+            .map_err(|_| anyhow!("native space lock poisoned"))?;
+        let (_, credit) = state.observe_writes(&store, store.available_bytes()?, 0, u64::MAX)?;
+        assert_eq!(credit, 0);
+    }
+    drop(sealed);
+    assert_eq!(store.space_status()?.staged_bytes, Some(0));
+    Ok(())
+}

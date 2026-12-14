@@ -559,6 +559,7 @@ fn stage_raw(store: &NativeStore, content: &[u8]) -> Result<StagedBlob> {
         encoding: BlobEncoding::Raw,
         owner: Arc::clone(&store.inner),
         reservation,
+        write: None,
     })
 }
 

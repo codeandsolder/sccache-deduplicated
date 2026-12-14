@@ -716,6 +716,7 @@ impl ArchiveStager {
         budget.grow_for_blob(length.maximum(), crate::BlobEncoding::Raw)?;
         let (file, path) =
             tempfile::NamedTempFile::new_in(store.inner.root.join("staging"))?.into_parts();
+        budget.track_file(&path)?;
         Ok(Self {
             store: store.clone(),
             file: Arc::new(file),
