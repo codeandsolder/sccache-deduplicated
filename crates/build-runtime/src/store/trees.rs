@@ -459,7 +459,7 @@ impl NativeStore {
         let (id, blobs) = manifest.identity_and_blobs_with_links(&mut links)?;
         #[cfg(not(target_os = "linux"))]
         let (id, blobs) = manifest.identity_and_blobs()?;
-        Ok(TreeLease {
+        Ok(TreeLease::new(TreeState {
             data: LeasedContent {
                 inner: Arc::clone(&self.inner),
                 blobs: Arc::new(blobs),
@@ -472,7 +472,7 @@ impl NativeStore {
             successful_input: std::sync::atomic::AtomicBool::new(false),
             #[cfg(target_os = "linux")]
             hardlinks: std::sync::OnceLock::from(links),
-        })
+        }))
     }
 
     pub(super) fn lease_prepared_tree(
@@ -481,27 +481,8 @@ impl NativeStore {
         manifest: Arc<TreeManifest>,
         blobs: Arc<BTreeMap<ContentId, u64>>,
     ) -> Result<TreeLease> {
-        let mut pins = self.inner.lock_pins()?;
-        pins.pin_tree(id)?;
-        pins.touch(UsageRoot::Tree(id));
-        drop(pins);
-        Ok(TreeLease {
-            data: LeasedContent {
-                inner: Arc::clone(&self.inner),
-                blobs,
-            },
-            id,
-            manifest,
-            pins: vec![TreePin {
-                inner: Arc::clone(&self.inner),
-                id,
-            }],
-            constituents: Vec::new(),
-            #[cfg(target_os = "linux")]
-            successful_input: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(target_os = "linux")]
-            hardlinks: std::sync::OnceLock::new(),
-        })
+        let pin = self.pin_indexed_tree(id, self.inner.lock_pins()?)?;
+        self.remember_tree_value(TreeLease::indexed(pin, manifest, blobs))
     }
 
     /// Pin a tree while its files are consumed.
@@ -509,6 +490,10 @@ impl NativeStore {
     /// # Errors
     /// Returns an error for invalid metadata, missing content or storage failure.
     pub fn lookup_tree(&self, id: TreeId) -> Result<Option<TreeLease>> {
+        if let Some(lease) = self.live_tree_value(id)? {
+            self.inner.lock_pins()?.touch(UsageRoot::Tree(id));
+            return Ok(Some(lease));
+        }
         let pins = self.inner.lock_pins()?;
         let read = self.inner.db.begin_read()?;
         self.lookup_tree_in(id, &read, pins)
@@ -520,6 +505,14 @@ impl NativeStore {
         &self,
         tree: &VerifiedOwnerManifest<TreeManifest>,
     ) -> Result<Option<TreeLease>> {
+        if let Some(lease) = self.live_tree_value(tree.id())? {
+            ensure!(
+                lease.manifest() == tree.manifest(),
+                "conflicting native tree"
+            );
+            self.inner.lock_pins()?.touch(UsageRoot::Tree(tree.id()));
+            return Ok(Some(lease));
+        }
         let pins = self.inner.lock_pins()?;
         let read = self.inner.db.begin_read()?;
         Self::lookup_tree_record_in(tree.id(), &read, pins, |encoded, pins| {
@@ -535,26 +528,25 @@ impl NativeStore {
     ) -> Result<Option<TreeLease>> {
         let id = tree.id();
         let pin = self.pin_indexed_tree(id, pins)?;
-        let stored = self.decode_tree_declaration(encoded)?;
-        ensure!(stored == *tree.manifest(), "conflicting native tree");
-        if !tree.blobs().is_empty() && !self.blobs_present(tree.blobs())? {
-            return Ok(None);
+        let lease = self.shared_tree_value(id, || {
+            let stored = self.decode_tree_declaration(encoded)?;
+            ensure!(stored == *tree.manifest(), "conflicting native tree");
+            if !self.blobs_present(tree.blobs())? {
+                return Ok(None);
+            }
+            Ok(Some(TreeLease::indexed(
+                pin,
+                tree.shared_manifest(),
+                tree.shared_blobs(),
+            )))
+        })?;
+        if let Some(lease) = &lease {
+            ensure!(
+                lease.manifest() == tree.manifest(),
+                "conflicting native tree"
+            );
         }
-        self.inner.lock_pins()?.touch(UsageRoot::Tree(id));
-        Ok(Some(TreeLease {
-            data: LeasedContent {
-                inner: Arc::clone(&self.inner),
-                blobs: tree.shared_blobs(),
-            },
-            id,
-            manifest: tree.shared_manifest(),
-            pins: vec![pin],
-            constituents: Vec::new(),
-            #[cfg(target_os = "linux")]
-            successful_input: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(target_os = "linux")]
-            hardlinks: std::sync::OnceLock::new(),
-        }))
+        Ok(lease)
     }
 
     // Package identity and its tree must be resolved from one index
@@ -610,22 +602,24 @@ impl NativeStore {
         encoded: &[u8],
         pins: MutexGuard<'_, Pins>,
     ) -> Result<Option<TreeLease>> {
-        Ok(self
-            .pin_verified_tree_record(id, encoded, pins, None)?
-            .map(|record| TreeLease {
-                data: LeasedContent {
-                    inner: Arc::clone(&self.inner),
-                    blobs: Arc::new(record.blobs),
-                },
-                id,
-                manifest: Arc::new(record.manifest),
-                pins: vec![record.pin],
-                constituents: Vec::new(),
-                #[cfg(target_os = "linux")]
-                successful_input: std::sync::atomic::AtomicBool::new(false),
-                #[cfg(target_os = "linux")]
-                hardlinks: std::sync::OnceLock::new(),
-            }))
+        let pin = self.pin_indexed_tree(id, pins)?;
+        self.shared_tree_value(id, || {
+            let manifest = self.decode_tree_declaration(encoded)?;
+            let (actual, blobs) = manifest.identity_and_blobs()?;
+            #[cfg(test)]
+            self.inner
+                .reservation_observation
+                .tree_verification(manifest.entries.len(), blobs.len());
+            ensure!(actual == id, "invalid indexed tree");
+            if !self.blobs_present(&blobs)? {
+                return Ok(None);
+            }
+            Ok(Some(TreeLease::indexed(
+                pin,
+                Arc::new(manifest),
+                Arc::new(blobs),
+            )))
+        })
     }
 
     // Only owner acquisition may supply an already retained closure. Return
@@ -638,36 +632,34 @@ impl NativeStore {
         pins: MutexGuard<'_, Pins>,
         required: &BTreeMap<ContentId, u64>,
     ) -> Result<Option<TreePin>> {
-        Ok(self
-            .pin_verified_tree_record(id, encoded, pins, Some(required))?
-            .map(|record| record.pin))
-    }
-
-    fn pin_verified_tree_record(
-        &self,
-        id: TreeId,
-        encoded: &[u8],
-        pins: MutexGuard<'_, Pins>,
-        required: Option<&BTreeMap<ContentId, u64>>,
-    ) -> Result<Option<PinnedTreeRecord>> {
-        let record = self.pin_tree_record(id, encoded, pins)?;
-        let blobs = &record.blobs;
-        let required = if let Some(required) = required {
+        let pin = self.pin_indexed_tree(id, pins)?;
+        if let Some(lease) = self.live_tree_value(id)? {
+            ensure!(
+                required
+                    .iter()
+                    .all(|(id, size)| lease.blobs().get(id) == Some(size)),
+                "owner package closure does not match indexed tree"
+            );
+        } else {
+            let manifest = self.decode_tree_declaration(encoded)?;
+            let (actual, blobs) = manifest.identity_and_blobs()?;
+            #[cfg(test)]
+            self.inner
+                .reservation_observation
+                .tree_verification(manifest.entries.len(), blobs.len());
+            ensure!(actual == id, "invalid indexed tree");
             ensure!(
                 required
                     .iter()
                     .all(|(id, size)| blobs.get(id) == Some(size)),
                 "owner package closure does not match indexed tree"
             );
-            required
-        } else {
-            blobs
-        };
-        if !required.is_empty() && !self.blobs_present(required)? {
-            return Ok(None);
+            if !self.blobs_present(required)? {
+                return Ok(None);
+            }
         }
         self.inner.lock_pins()?.touch(UsageRoot::Tree(id));
-        Ok(Some(record))
+        Ok(Some(pin))
     }
 
     /// Retain the source declaration for a destination that will verify
@@ -791,12 +783,17 @@ impl NativeStore {
 /// assert_eq!(actual, b"object");
 /// # Ok::<(), anyhow::Error>(())
 /// ```
+#[derive(Clone)]
 pub struct TreeLease {
+    state: Arc<TreeState>,
+}
+
+struct TreeState {
     data: LeasedContent,
     id: TreeId,
     manifest: Arc<TreeManifest>,
     pins: Vec<TreePin>,
-    constituents: Vec<Arc<Self>>,
+    constituents: Vec<Arc<TreeLease>>,
     #[cfg(target_os = "linux")]
     successful_input: std::sync::atomic::AtomicBool,
     #[cfg(target_os = "linux")]
@@ -804,56 +801,90 @@ pub struct TreeLease {
 }
 
 impl TreeLease {
+    fn new(state: TreeState) -> Self {
+        Self {
+            state: Arc::new(state),
+        }
+    }
+
+    fn indexed(
+        pin: TreePin,
+        manifest: Arc<TreeManifest>,
+        blobs: Arc<BTreeMap<ContentId, u64>>,
+    ) -> Self {
+        Self::new(TreeState {
+            data: LeasedContent {
+                inner: Arc::clone(&pin.inner),
+                blobs,
+            },
+            id: pin.id,
+            manifest,
+            pins: vec![pin],
+            constituents: Vec::new(),
+            #[cfg(target_os = "linux")]
+            successful_input: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(target_os = "linux")]
+            hardlinks: std::sync::OnceLock::new(),
+        })
+    }
+
     // Successful demand is idempotent while this lease pins the entire
     // immutable closure. A new residency lifetime gets a new lease.
     #[cfg(target_os = "linux")]
     pub(super) fn successful_input_observed(&self) -> bool {
-        self.successful_input
+        self.state
+            .successful_input
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
     #[cfg(target_os = "linux")]
     pub(super) fn mark_successful_input(&self) {
-        self.successful_input
+        self.state
+            .successful_input
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
     #[cfg(target_os = "linux")]
     fn hardlinks(&self) -> &BTreeMap<crate::TreePath, Vec<crate::TreePath>> {
-        self.hardlinks
-            .get_or_init(|| self.manifest.hardlink_index())
+        self.state
+            .hardlinks
+            .get_or_init(|| self.state.manifest.hardlink_index())
     }
 
     pub(crate) fn belongs_to(&self, store: &NativeStore) -> bool {
-        Arc::ptr_eq(&self.data.inner, &store.inner)
+        Arc::ptr_eq(&self.state.data.inner, &store.inner)
     }
 
     /// Whether this lease owns a pin on its own indexed identity.
     #[must_use = "distinguishes indexed input trees from composed roots"]
     pub fn is_indexed(&self) -> bool {
-        self.pins.iter().any(|pin| pin.id == self.id)
+        self.state.pins.iter().any(|pin| pin.id == self.state.id)
     }
 
     /// Whether this lease retains the specified indexed tree.
     #[must_use = "indicates whether eviction must wait for this lease"]
     pub fn holds_tree(&self, id: TreeId) -> bool {
-        self.pins.iter().any(|pin| pin.id == id)
-            || self.constituents.iter().any(|lease| lease.holds_tree(id))
+        self.state.pins.iter().any(|pin| pin.id == id)
+            || self
+                .state
+                .constituents
+                .iter()
+                .any(|lease| lease.holds_tree(id))
     }
 
     #[must_use = "the identifier names the leased tree"]
-    pub const fn id(&self) -> TreeId {
-        self.id
+    pub fn id(&self) -> TreeId {
+        self.state.id
     }
 
     #[must_use = "the manifest describes the leased tree"]
     pub fn manifest(&self) -> &TreeManifest {
-        &self.manifest
+        &self.state.manifest
     }
 
     #[cfg(all(target_os = "linux", feature = "mapping"))]
     pub(crate) fn shared_manifest(&self) -> Arc<TreeManifest> {
-        Arc::clone(&self.manifest)
+        Arc::clone(&self.state.manifest)
     }
 }
 
@@ -861,7 +892,7 @@ impl std::ops::Deref for TreeLease {
     type Target = LeasedContent;
 
     fn deref(&self) -> &Self::Target {
-        &self.data
+        &self.state.data
     }
 }
 

@@ -226,6 +226,11 @@ impl<'a> PreparedResult<'a> {
             .context("missing prepared result snapshot")?;
         pins.touch(UsageRoot::Result(self.result));
         drop(pins);
+        *lease
+            .content
+            .confirmed
+            .lock()
+            .map_err(|_| anyhow::anyhow!("result closure lock poisoned"))? = true;
         Ok(lease)
     }
 }

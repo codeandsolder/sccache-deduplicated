@@ -963,11 +963,10 @@ async fn concurrent_tree_acquisition_shares_transfer_and_resident_lease() -> Res
     let resident = store
         .lookup_shared_tree(id)?
         .context("missing resident lease")?;
-    assert!(
-        leases
-            .iter()
-            .all(|(lease, _)| Arc::ptr_eq(lease, &resident))
-    );
+    assert!(leases.iter().all(
+        |(lease, _)| std::ptr::eq(lease.manifest(), resident.manifest())
+            && std::ptr::eq(lease.blobs(), resident.blobs())
+    ));
     drop(leases);
     assert_eq!(store.evict_tree(id)?, Eviction::Pinned);
     drop(resident);

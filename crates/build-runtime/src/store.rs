@@ -804,6 +804,7 @@ impl Pins {
             let content = Arc::new(ResultContent {
                 id: result,
                 manifest: snapshot.manifest,
+                confirmed: Mutex::new(false),
                 data: LeasedContent {
                     inner: Arc::clone(inner),
                     blobs: Arc::new(snapshot.blobs),
@@ -1451,6 +1452,11 @@ impl Inner {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error.into()),
         }
+    }
+
+    fn reference_present(&self, blob: BlobRef) -> Result<bool> {
+        let read = self.db.begin_read()?;
+        self.blob_present(&read.open_table(BLOB_LAYOUTS)?, blob.id, blob.size)
     }
 
     fn open_reference_if_present(
@@ -3375,8 +3381,18 @@ impl NativeStore {
                 }
                 ResultPin::Acquired(lease) => lease,
             };
-            if !self.blobs_present(lease.blobs())? {
-                return Ok(None);
+            {
+                let mut confirmed = lease
+                    .content
+                    .confirmed
+                    .lock()
+                    .map_err(|_| anyhow!("result closure lock poisoned"))?;
+                if !*confirmed {
+                    if !self.blobs_present(lease.blobs())? {
+                        return Ok(None);
+                    }
+                    *confirmed = true;
+                }
             }
             self.record_indexed_usage(space::UsageRoot::Result(lease.content.id))?;
             return Ok(Some(lease));
@@ -3972,6 +3988,7 @@ struct ResultSnapshot {
 struct ResultContent {
     id: ResultId,
     manifest: ResultManifest,
+    confirmed: Mutex<bool>,
     data: LeasedContent,
 }
 

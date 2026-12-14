@@ -129,9 +129,10 @@ fn fresh_published_content_is_immediately_reusable_across_hardlinks() -> Result<
         assert_eq!(bytes, original);
     }
     rewrite_resident_payload(&alias, &vec![b'b'; original.len()])?;
-    assert!(store.lookup(fingerprint.key()?)?.is_none());
     assert!(producer.open_blob(blob.id).is_err());
     assert!(consumer.open_blob(blob.id).is_err());
+    drop(producer);
+    assert!(store.lookup(fingerprint.key()?)?.is_none());
     Ok(())
 }
 
@@ -1839,11 +1840,11 @@ fn same_length_resident_corruption_is_a_repairable_miss_for_all_encodings() -> R
             store.publish_tree_pinned(&NativeStore::blob_retention_manifest(blob)?, Vec::new())?;
         let path = store.inner.physical_blob_path(blob.id, encoding);
         rewrite_resident_payload(&path, &physical)?;
-        assert!(store.lookup(fingerprint.key()?)?.is_none());
-        assert!(store.lookup_tree(tree.id())?.is_none());
         assert!(store.open_available_physical(blob)?.is_none());
         assert!(lease.open_blob(blob.id).is_err());
         assert!(tree.open_physical(blob.id).is_err());
+        drop(lease);
+        assert!(store.lookup(fingerprint.key()?)?.is_none());
         #[cfg(target_os = "linux")]
         {
             let scratch = crate::store::immediate_allocation_tempdir()?;

@@ -385,7 +385,7 @@ impl NativeStore {
             let Some(archive) = record.archive else {
                 return Ok(None);
             };
-            if self.inner.open_reference_if_present(archive)?.is_none() {
+            if !self.inner.reference_present(archive)? {
                 return Ok(None);
             }
         }

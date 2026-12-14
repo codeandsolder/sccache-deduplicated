@@ -1087,7 +1087,8 @@ mod tests {
             let Phase::Ready(warm) = &session.phase else {
                 anyhow::bail!("resident input should be ready");
             };
-            let same = Arc::ptr_eq(warm, &lease);
+            let same = std::ptr::eq(warm.manifest(), lease.manifest())
+                && std::ptr::eq(warm.blobs(), lease.blobs());
             drop(session);
             assert!(same);
         }

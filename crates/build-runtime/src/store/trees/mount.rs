@@ -116,7 +116,7 @@ impl FileBacking {
         if !reader.is_encoded() {
             return Ok(Self::Raw(reader.into_file()));
         }
-        let cache = &lease.data.inner.decoded_spools;
+        let cache = &lease.state.data.inner.decoded_spools;
         match cache.open_blocking(blob, &reader) {
             Ok(spool) => Ok(Self::Decoded(spool)),
             Err(error)
