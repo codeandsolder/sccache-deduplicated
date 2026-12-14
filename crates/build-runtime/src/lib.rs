@@ -169,7 +169,9 @@ pub use identity::{
     ActionFingerprint, ActionKey, ActionMode, Artifact, BlobIntegrityError, BlobRef, ContentId,
     LocalUploadError, OutputKind, ResultId, ResultManifest, validate_blob_subset,
 };
-pub use tree::{TreeEntry, TreeId, TreeManifest, TreeMetadata, TreePath, TreeTimestamp};
+pub use tree::{
+    TreeEntry, TreeId, TreeManifest, TreeMetadata, TreePartition, TreePath, TreeTimestamp,
+};
 
 #[cfg(feature = "store")]
 mod blob_codec;

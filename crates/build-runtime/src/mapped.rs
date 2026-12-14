@@ -165,9 +165,9 @@ impl MappedTree {
     /// Omit inputs already present at their unchanged coordinates in the
     /// immutable environment. The environment is an independent root layer.
     /// Generated replacements and relocated sources remain explicit inputs.
-    pub fn omit_environment(&mut self, environment: &TreeManifest) {
+    pub fn omit_environment<'a>(&mut self, entry: impl Fn(&[u8]) -> Option<&'a TreeEntry>) {
         self.entries.retain(|destination, source| {
-            let Some(entry) = environment.entries.get(destination) else {
+            let Some(entry) = entry(destination.as_bytes()) else {
                 return true;
             };
             !match (&*source, entry) {
@@ -1022,7 +1022,7 @@ impl RetainedTreeMetadata {
     }
 
     #[must_use = "the manifest describes the indexed generation"]
-    pub const fn manifest(&self) -> &TreeManifest {
+    pub fn manifest(&self) -> &TreeManifest {
         &self.manifest
     }
 
@@ -1363,8 +1363,8 @@ impl PreparedTree {
             );
             return Ok(RetainedTreeMetadata {
                 id,
-                manifest,
-                blobs,
+                manifest: Arc::new(manifest),
+                blobs: Arc::new(blobs),
             }
             .prepare(provider));
         }
@@ -1653,7 +1653,7 @@ mod tests {
             physical,
             MappedMetadata::Preserve,
         )?;
-        inputs.omit_environment(base.manifest());
+        inputs.omit_environment(|path| base.manifest().entries.get(path));
         let inputs = inputs.prepare()?;
         assert!(
             !inputs

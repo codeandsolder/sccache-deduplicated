@@ -789,15 +789,8 @@ pub struct TreeLease {
 impl TreeLease {
     #[cfg(target_os = "linux")]
     fn hardlinks(&self) -> &BTreeMap<crate::TreePath, Vec<crate::TreePath>> {
-        self.hardlinks.get_or_init(|| {
-            let mut links = BTreeMap::<_, Vec<_>>::new();
-            for (path, entry) in &self.manifest.entries {
-                if let crate::TreeEntry::Hardlink(target) = entry {
-                    links.entry(target.clone()).or_default().push(path.clone());
-                }
-            }
-            links
-        })
+        self.hardlinks
+            .get_or_init(|| self.manifest.hardlink_index())
     }
 
     pub(crate) fn belongs_to(&self, store: &NativeStore) -> bool {

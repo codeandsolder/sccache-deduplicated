@@ -7512,15 +7512,12 @@ impl RustToolchainPackager {
         environment: &crate::server::shared::installations::ManagedEnvironment,
     ) -> Result<bool> {
         use std::os::unix::ffi::OsStrExt;
-        let tree = environment.tree()?;
+        let layout = environment.layout()?;
         for dependency in self.dlltool_files.iter().chain(&self.declared_inputs) {
             let Ok(path) = dependency.strip_prefix("/") else {
                 return Ok(false);
             };
-            if !tree
-                .manifest()
-                .entries
-                .contains_key(path.as_os_str().as_bytes())
+            if layout.entry(path.as_os_str().as_bytes()).is_none()
                 && environment.file(dependency)?.is_none()
             {
                 return Ok(false);

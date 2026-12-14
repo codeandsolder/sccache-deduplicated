@@ -82,22 +82,39 @@ impl SelectedDriver {
     pub(super) fn verify_toolchain(
         &self,
         manifests: &[&TreeManifest],
+        environment: Option<&crate::server::shared::installations::PreparedEnvironment>,
         executable: &[u8],
     ) -> Result<()> {
         self.verify_live()?;
-        let path = resolve_file(manifests, Path::new(OsStr::from_bytes(executable)))?;
-        let mut entry = manifests
+        let path = resolve_file(
+            manifests,
+            environment,
+            Path::new(OsStr::from_bytes(executable)),
+        )?;
+        let digest = if let Some(entry) = manifests
             .iter()
             .find_map(|manifest| manifest.entries.get(&path))
-            .context("selected compiler missing from prepared toolchain")?;
-        if let TreeEntry::Hardlink(target) = entry {
-            entry = manifests
-                .iter()
-                .find_map(|manifest| manifest.entries.get(target))
-                .context("selected compiler hardlink missing from prepared toolchain")?;
-        }
+        {
+            let entry = match entry {
+                TreeEntry::Hardlink(target) => manifests
+                    .iter()
+                    .find_map(|manifest| manifest.entries.get(target))
+                    .context("selected compiler hardlink missing from prepared toolchain")?,
+                entry => entry,
+            };
+            match entry {
+                TreeEntry::File { blob, .. } => Some(blob.id),
+                _ => None,
+            }
+        } else if let Some(environment) = environment {
+            environment
+                .file(&Path::new("/").join(OsStr::from_bytes(path.as_bytes())))?
+                .map(|blob| blob.id)
+        } else {
+            None
+        };
         ensure!(
-            matches!(entry, TreeEntry::File { blob, .. } if blob.id == self.digest),
+            digest == Some(self.digest),
             "prepared compiler differs from the kernel-selected image"
         );
         Ok(())
@@ -107,7 +124,11 @@ impl SelectedDriver {
 /// Follow the prepared namespace's symlinks, including symlinked parent
 /// directories. Host canonicalization alone does not identify a packaged
 /// executable. The manifest has already validated hardlink targets.
-fn resolve_file(manifests: &[&TreeManifest], executable: &Path) -> Result<TreePath> {
+fn resolve_file(
+    manifests: &[&TreeManifest],
+    environment: Option<&crate::server::shared::installations::PreparedEnvironment>,
+    executable: &Path,
+) -> Result<TreePath> {
     fn components(path: &Path) -> VecDeque<OsString> {
         path.components()
             .filter_map(|component| match component {
@@ -134,6 +155,7 @@ fn resolve_file(manifests: &[&TreeManifest], executable: &Path) -> Result<TreePa
         let entry = manifests
             .iter()
             .find_map(|manifest| manifest.entries.get(&path))
+            .or_else(|| environment.and_then(|image| image.entry(path.as_bytes())))
             .context("missing selected compiler path component")?;
         if let TreeEntry::Symlink { target, .. } = entry {
             links += 1;
@@ -326,7 +348,7 @@ mod tests {
         };
         manifest.validate()?;
         assert_eq!(
-            resolve_file(&[&manifest], Path::new("/bin/cc"))?,
+            resolve_file(&[&manifest], None, Path::new("/bin/cc"))?,
             TreePath::new(b"opt/bin/gcc".to_vec())?
         );
         Ok(())

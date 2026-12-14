@@ -5,7 +5,7 @@ mod budget;
 
 use budget::{Budget, Guard};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::io::{Read, Write};
+use std::io::{BufReader, Read, Write};
 
 pub use postcard::Error;
 pub type Result<T> = std::result::Result<T, Error>;
@@ -127,6 +127,11 @@ impl Codec {
             return Err(Error::DeserializeBadEncoding);
         }
         let budget = Budget::new(length, true);
+        // Postcard reads scalar bytes individually. Bound read-ahead to the
+        // frame, but amortize underlying reads and decompression over blocks.
+        let capacity =
+            usize::try_from(length.min(64 * 1024)).map_err(|_| Error::DeserializeBadEncoding)?;
+        let reader = BufReader::with_capacity(capacity, reader.take(length));
         let mut decoder = postcard::Deserializer::from_flavor(OwnedReader {
             reader,
             remaining: length,
@@ -499,6 +504,44 @@ mod tests {
             codec
                 .decode_from::<Vec<Option<[u64; 32]>>>(bytes.as_slice(), bytes.len() as u64)
                 .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_metadata_amortizes_underlying_reads_without_crossing_frames() -> Result<()> {
+        struct Counted<'a> {
+            bytes: &'a [u8],
+            reads: usize,
+        }
+
+        impl Read for Counted<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                self.reads += 1;
+                self.bytes.read(buffer)
+            }
+        }
+
+        let codec = encoding();
+        let value = (0..4096_u32)
+            .map(|index| (format!("usr/lib/compiler/{index}/header.h"), vec![index; 8]))
+            .collect::<BTreeMap<_, _>>();
+        let mut bytes = codec.encode(&value)?;
+        let length = bytes.len() as u64;
+        bytes.extend_from_slice(b"next frame");
+        let mut reader = Counted {
+            bytes: &bytes,
+            reads: 0,
+        };
+        let decoded: BTreeMap<String, Vec<u32>> = codec.decode_from(&mut reader, length)?;
+        assert_eq!(decoded, value);
+        assert_eq!(reader.bytes, b"next frame");
+        // Even with a real metadata-shaped map, read calls scale with the
+        // encoded byte blocks rather than the number of decoded scalars.
+        assert!(
+            reader.reads
+                <= usize::try_from(length.div_ceil(4096))
+                    .map_err(|_| Error::DeserializeBadEncoding)?
         );
         Ok(())
     }

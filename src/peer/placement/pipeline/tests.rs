@@ -263,6 +263,44 @@ fn native_pipeline_waits_for_staging_slots_and_reuses_future_content() {
 }
 
 #[test]
+fn shared_tree_forecast_preserves_overlapping_transfer_dependencies() {
+    let mut placement = placement();
+    placement.queue.staging_slots = 4;
+    let shared = ContentId::of(b"shared sdk");
+    let other = ContentId::of(b"other sdk object");
+    let unique = ContentId::of(b"unique source");
+    let common = NativeInputBlobs::from([(shared, 100), (other, 100)]);
+    let mut assigned = phase_assignments(
+        &mut placement,
+        &common,
+        [
+            (JobId(1), NativeJobPhase::Staging),
+            (JobId(2), NativeJobPhase::Queued),
+        ],
+    );
+    placement.queue.jobs.insert(
+        JobId(1),
+        progress(NativeJobPhase::Staging, Duration::ZERO, 200),
+    );
+    placement.queue.jobs.remove(&JobId(2));
+    let common_inputs = assigned[&JobId(1)].inputs.clone();
+    assigned.get_mut(&JobId(2)).unwrap().inputs = common_inputs;
+    let requested = NativeInputBlobs::from([(shared, 100), (unique, 100)]);
+    let with_shared = start(&placement, &assigned, &requested, 4.0);
+    // The shared closure and a distinct manifest with identical content
+    // must produce exactly the same transfer and execution forecast.
+    assigned.get_mut(&JobId(2)).unwrap().inputs = common.clone().into();
+    assert_eq!(with_shared, start(&placement, &assigned, &requested, 4.0));
+    // The shared transfer is paid once, then the candidate's unique
+    // bytes are staged. An unrelated warm request can pass the transfers.
+    assert_eq!(with_shared, 4.0);
+    assert_eq!(
+        start(&placement, &assigned, &NativeInputBlobs::new(), 4.0),
+        1.0
+    );
+}
+
+#[test]
 fn native_pipeline_predicts_publication_backpressure_separately() {
     let mut placement = placement();
     placement.queue.publication_slots = 1;

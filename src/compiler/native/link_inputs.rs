@@ -1381,8 +1381,10 @@ impl LinkInputs {
         capture: &super::link_capture::CapturedInvocation,
         environment: &BTreeMap<OsString, OsString>,
         ordinary_inputs: &dyn Fn() -> bool,
+        source: Option<compile::SourceObservation>,
     ) -> (Option<PathBuf>, Option<compile::ProjectedSource>) {
-        let source = observe_compound_source(driver, closure, capture, environment);
+        let source =
+            source.or_else(|| observe_compound_source(driver, closure, capture, environment));
         let Some(root) = self.relative_link_root(
             driver,
             closure,
@@ -1750,6 +1752,16 @@ impl LinkInputs {
         // ordinary driver execution does not retain orchestration variables.
         let mut environment =
             execution_environment(capture, &tools, preserve_search || driver.opaque_driver);
+        let project_source = relocate_relative.is_some()
+            && driver.native_elf_linker
+            && !driver.opaque_driver
+            && !closure.information_exit;
+        let source = driver.compilation.resolve_pending_source(
+            &driver.executable,
+            &self.physical(&capture.cwd)?,
+            &environment,
+            project_source,
+        )?;
         let (mut relative_root, compound) = relocate_relative.map_or((None, None), |_| {
             self.select_driver_coordinates(
                 &mut driver,
@@ -1757,6 +1769,7 @@ impl LinkInputs {
                 capture,
                 &environment,
                 &ordinary_inputs,
+                source,
             )
         });
         let generated = |path: &Path| {
