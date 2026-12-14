@@ -279,7 +279,8 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
         // discards its output is a source query irrespective of the name,
         // size, or content of the translation unit. Regular artifact-bearing
         // source compiles keep the ordinary compiler pipeline.
-        shape.source_action = syntax_only || shape.stdin || discard_output;
+        shape.source_action =
+            syntax_only || shape.stdin || discard_output || (shape.closed && null_source);
         if !shape.compile
             || !simple
             || output_count > 1
@@ -438,6 +439,7 @@ pub fn driver_fact_environment(
 pub struct DriverProbe {
     client: Arc<NativeCompilerClient>,
     executable: PathBuf,
+    kind: CCompilerKind,
     cwd: PathBuf,
     args: Vec<OsString>,
     environment: Vec<(OsString, OsString)>,
@@ -493,6 +495,7 @@ impl NativeCompilerClient {
         let probe = DriverProbe {
             client: Arc::clone(self),
             executable: executable.to_owned(),
+            kind,
             cwd: cwd.to_owned(),
             args: arguments.to_vec(),
             environment: environment
@@ -606,8 +609,7 @@ impl NativeCompilerClient {
         }
         let environment = c_driver_environment::link_environment(args, environment.to_vec(), false);
         if shape.compile
-            && (managed.is_none()
-                || shape.native_cpu
+            && (shape.native_cpu
                 || (!shape.source_action
                     && environment
                         .iter()
@@ -624,6 +626,7 @@ impl NativeCompilerClient {
         Ok(Some(DriverProbe {
             client: Arc::clone(self),
             executable,
+            kind,
             cwd,
             args,
             environment,
@@ -669,7 +672,7 @@ impl DriverProbe {
         if global {
             return self.run_global(stdin, report);
         }
-        if self.shape.source_action && self.managed.is_some() && !self.shape.native_cpu {
+        if self.shape.source_action && !self.shape.native_cpu {
             return self.run_observed(stdin);
         }
         let environment = if closed
@@ -735,17 +738,27 @@ impl DriverProbe {
                 }
             }
         }
-        // The managed base is supplied as its existing immutable layer by
-        // prepare_toolchain. Source queries need no separate package or
-        // compiler discovery, just their explicitly supplied inputs.
-        let packaging = crate::compiler::NativePackaging::direct_driver(
-            sources.into_native_mapping()?,
+        // A provisioned base already supplies its compiler. Other toolchains
+        // use the ordinary C package inventory, not a second selection policy.
+        let toolchain = if self.managed.is_some() {
             crate::dist::pkg::NativeToolchain {
                 mapping: MappedTree::new(TreeMetadata::COMPILER_DIRECTORY),
                 search: None,
                 coordinates: crate::dist::PathLayout::default(),
                 runtime_bootstrap: BTreeSet::new(),
-            },
+            }
+        } else {
+            c::CToolchainPackager::probe_package(
+                self.executable.clone(),
+                self.kind,
+                self.cwd.clone(),
+                self.environment.clone(),
+                self.args.clone(),
+            )?
+        };
+        let packaging = crate::compiler::NativePackaging::direct_driver(
+            sources.into_native_mapping()?,
+            toolchain,
             crate::compiler::packaging::DirectDriverStage::Compile,
         );
         let text = |value: OsString| {

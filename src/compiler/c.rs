@@ -4999,6 +4999,30 @@ impl CToolchainPackager {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 impl CToolchainPackager {
+    /// Reuse the normal C toolchain inventory for source-bearing driver
+    /// probes outside the provisioned immutable environment. The driver
+    /// lookup and ELF selection memos are shared with ordinary compiles.
+    pub(super) fn probe_package(
+        executable: PathBuf,
+        kind: CCompilerKind,
+        cwd: PathBuf,
+        env_vars: Vec<(OsString, OsString)>,
+        driver_args: Vec<OsString>,
+    ) -> Result<pkg::NativeToolchain> {
+        let packager = Self {
+            executable,
+            kind,
+            cwd,
+            env_vars,
+            driver_args,
+            known_executables: None,
+        };
+        packager
+            .package_builder(CToolchainScope::Full, None)?
+            .0
+            .into_native_toolchain()
+    }
+
     pub(super) fn supports_stage_planning(&self) -> bool {
         matches!(self.kind, CCompilerKind::Gcc | CCompilerKind::Clang)
             && !self
