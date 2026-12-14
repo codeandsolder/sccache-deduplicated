@@ -2572,15 +2572,17 @@ fn partially_written_forecast_is_only_charged_for_remaining_capacity() -> Result
     let observed = super::super::allocation::bytes(&stage.file.metadata()?)?.min(forecast);
     assert!(observed > 0);
     {
-        let mut state = store
+        let mut ledger = store
             .inner
             .space
             .lock()
             .map_err(|_| anyhow!("native space lock poisoned"))?;
         let (_, credit) =
-            state.observe_writes(&store, store.available_bytes()?, forecast, u64::MAX)?;
+            ledger.observe_writes(&store, store.available_bytes()?, forecast, u64::MAX)?;
+        let charged = ledger.charges.forecast;
+        drop(ledger);
         assert_eq!(credit, observed);
-        assert_eq!(state.charges.forecast, forecast);
+        assert_eq!(charged, forecast);
     }
     stage.feed(&bytes[bytes.len() / 2..])?;
     let sealed = stage.finish()?;
@@ -2591,12 +2593,13 @@ fn partially_written_forecast_is_only_charged_for_remaining_capacity() -> Result
     drop(other);
     assert_eq!(store.space_status()?.forecast_bytes, Some(0));
     {
-        let mut state = store
+        let mut ledger = store
             .inner
             .space
             .lock()
             .map_err(|_| anyhow!("native space lock poisoned"))?;
-        let (_, credit) = state.observe_writes(&store, store.available_bytes()?, 0, u64::MAX)?;
+        let (_, credit) = ledger.observe_writes(&store, store.available_bytes()?, 0, u64::MAX)?;
+        drop(ledger);
         assert_eq!(credit, 0);
     }
     drop(sealed);
