@@ -151,3 +151,127 @@ impl PreparedImageLayout {
         Ok((layers, mounts))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::build_runtime::{
+        BlobRef, ContentId, MappedTree, ReferenceBlobProvider, RetainedTreeMetadata, TreeManifest,
+        TreeMetadata, TreeRecipe,
+        runtime_receipt::{
+            ObservedPath,
+            namespace::{ManifestNamespace, ManifestObject, NamespaceLookup},
+        },
+    };
+
+    #[test]
+    fn independent_components_remain_mounts_when_another_component_has_dynamic_inputs() -> Result<()>
+    {
+        let metadata = TreeMetadata::COMPILER_DIRECTORY;
+        let path = |bytes: &[u8]| TreePath::new(bytes.to_vec());
+        let blob = BlobRef {
+            id: ContentId::of(b"system"),
+            size: 6,
+        };
+        let file = TreeEntry::File {
+            blob,
+            metadata: TreeMetadata::compiler_file(0o644),
+        };
+        let mut entries = BTreeMap::new();
+        for name in [
+            b"usr".as_slice(),
+            b"usr/lib",
+            b"usr/include",
+            b"usr/share",
+            b"bin",
+            b"usr/local",
+        ] {
+            entries.insert(path(name)?, TreeEntry::Directory(metadata));
+        }
+        for directory in ["usr/lib", "usr/include", "usr/share", "usr/local"] {
+            for number in 0..128 {
+                entries.insert(
+                    path(format!("{directory}/file-{number}").as_bytes())?,
+                    file.clone(),
+                );
+            }
+        }
+        entries.insert(
+            path(b"bin/tool")?,
+            TreeEntry::Symlink {
+                target: b"/usr/lib/file-0".to_vec(),
+                modified: metadata.modified,
+            },
+        );
+        let generation = TreeManifest {
+            root: metadata,
+            entries,
+        };
+        let provider = ReferenceBlobProvider::new(|_| {
+            anyhow::bail!("component preparation must not open blob data")
+        });
+        let full = RetainedTreeMetadata::new(generation.clone())?.prepare(&provider);
+        let mut groups = super::super::libraries::Groups::default();
+        let layout = ImageLayout::publish(&generation, &mut groups)?;
+        let prepare =
+            |id| -> Result<_> { Ok(groups.get(&id)?.manifest.clone().prepare(&provider)) };
+        let layout = PreparedImageLayout {
+            generation: full.id(),
+            residual: prepare(layout.residual)?,
+            components: layout
+                .components
+                .into_iter()
+                .map(|(path, id)| Ok((path, prepare(id)?)))
+                .collect::<Result<_>>()?,
+        };
+        let mut dynamic = MappedTree::new(metadata);
+        dynamic.add_bytes(
+            path(b"usr/include/generated.h")?,
+            b"header".to_vec(),
+            TreeMetadata::compiler_file(0o644),
+        )?;
+        let source = dynamic.prepare()?;
+        let mut inputs = vec![full, source.clone()];
+        let (layers, mounts) = layout.apply(
+            &mut inputs,
+            &BTreeSet::from([BuildPath::new(b"/usr/share/output".to_vec())?]),
+        )?;
+        assert_eq!(inputs[1].id(), source.id());
+        assert_eq!(
+            mounts.keys().map(BuildPath::as_bytes).collect::<Vec<_>>(),
+            [b"/usr/lib".as_slice()]
+        );
+        let recipe = TreeRecipe {
+            directories: metadata,
+            layers,
+            hardlinks: BTreeSet::new(),
+        };
+        let root = recipe.compose_prepared(&inputs)?;
+        assert!(!root.entries.contains_key(b"usr/lib/file-0".as_slice()));
+        assert!(root.entries.contains_key(b"usr/include/file-0".as_slice()));
+        assert!(
+            root.entries
+                .contains_key(b"usr/include/generated.h".as_slice())
+        );
+        assert!(root.entries.contains_key(b"usr/share/file-0".as_slice()));
+        assert!(root.entries.contains_key(b"usr/local/file-0".as_slice()));
+        let mounted = mounts
+            .into_iter()
+            .map(|(path, id)| {
+                Ok((
+                    path,
+                    inputs
+                        .iter()
+                        .find(|tree| tree.id() == id)
+                        .context("missing component")?
+                        .manifest(),
+                ))
+            })
+            .collect::<Result<_>>()?;
+        let namespace = ManifestNamespace::new(&root, mounted)?;
+        assert!(
+            matches!(namespace.resolve(&ObservedPath::new(b"/bin/tool".to_vec())?, true)?, NamespaceLookup::Present { object: ManifestObject::Entry(TreeEntry::File { blob: found, .. }), .. } if *found == blob)
+        );
+        Ok(())
+    }
+}
