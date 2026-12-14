@@ -36,7 +36,11 @@ pub enum OwnerAdmission {
 /// A lookup-only replay candidate never acquires compiler ownership.
 pub enum ExactProbe {
     Available(OwnerAdmission),
-    Missing(Option<(ResultId, OwnerMissEvidence)>),
+    Missing {
+        owner: Option<(ResultId, OwnerMissEvidence)>,
+        absence: Option<crate::store::AbsenceWitness>,
+        repeated: bool,
+    },
 }
 
 impl RecomputeWitness {
@@ -246,7 +250,11 @@ impl OwnerResults {
     /// Look up a reconstructed exact action without reserving a compiler.
     /// If an actual producer is active, wait for that producer instead of
     /// discarding a candidate which may shortly become a hit.
-    pub(crate) async fn probe_exact(&self, key: ActionKey) -> Result<ExactProbe> {
+    pub(crate) async fn probe_exact(
+        &self,
+        key: ActionKey,
+        previous: Option<crate::store::AbsenceWitness>,
+    ) -> Result<ExactProbe> {
         let prior = self.flights.observe_exact(key)?;
         if let Some(observation) = &prior
             && observation.confirmed_miss
@@ -255,20 +263,38 @@ impl OwnerResults {
                 observation.clone(),
             )));
         }
-        let missing = match self.lookup(key).await? {
-            OwnerLookup::Hit(lease) => {
-                return Ok(ExactProbe::Available(OwnerAdmission::Hit(lease)));
-            }
-            OwnerLookup::MissingReceipt => None,
-            OwnerLookup::Unavailable { previous, evidence } => Some((previous, evidence)),
+        let (missing, absence, repeated) = if let Some(witness) =
+            previous.filter(crate::store::AbsenceWitness::current)
+        {
+            (None, Some(witness), true)
+        } else {
+            let catalog = Arc::clone(&self.catalog);
+            let (receipt, absence) =
+                tokio::task::spawn_blocking(move || catalog.replay_receipt(key)).await??;
+            let missing = if let Some(receipt) = receipt {
+                match self.acquire_receipt(key, receipt).await? {
+                    OwnerLookup::Hit(lease) => {
+                        return Ok(ExactProbe::Available(OwnerAdmission::Hit(lease)));
+                    }
+                    OwnerLookup::MissingReceipt => None,
+                    OwnerLookup::Unavailable { previous, evidence } => Some((previous, evidence)),
+                }
+            } else {
+                None
+            };
+            (missing, absence, false)
         };
-        // A producer may have arrived during owner discovery. Even an
-        // already-finished observation is useful: the caller immediately
-        // retries against its publication without negotiating any inputs.
+        // A producer can appear while a historical candidate is being
+        // checked. Waiting for the actual flight takes precedence over
+        // reusing a negative catalog observation.
         if let Some(observation) = self.flights.observe_exact(key)?.or(prior) {
             return Ok(ExactProbe::Available(OwnerAdmission::InFlight(observation)));
         }
-        Ok(ExactProbe::Missing(missing))
+        Ok(ExactProbe::Missing {
+            owner: missing,
+            absence,
+            repeated,
+        })
     }
 
     /// The discovery group and its exact final results share ordinary

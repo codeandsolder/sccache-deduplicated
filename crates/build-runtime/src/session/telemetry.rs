@@ -18,6 +18,7 @@ pub enum AdmissionReason {
     InFlight,
     MissingInputs,
     LookupMiss,
+    RepeatedLookupMiss,
     Discovery,
 }
 
@@ -32,6 +33,7 @@ impl AdmissionReason {
             Self::InFlight => "in_flight",
             Self::MissingInputs => "missing_inputs",
             Self::LookupMiss => "lookup_miss",
+            Self::RepeatedLookupMiss => "repeated_lookup_miss",
             Self::Discovery => "discovery",
         }
     }
@@ -57,7 +59,8 @@ impl AdmissionCounters {
                 AdmissionReason::Compile(
                     CompileReason::MissingReceipt | CompileReason::OwnerUnavailable,
                 )
-                | AdmissionReason::LookupMiss,
+                | AdmissionReason::LookupMiss
+                | AdmissionReason::RepeatedLookupMiss,
             ) => &self.misses,
             Ok(AdmissionReason::InFlight) => &self.in_flight,
             Ok(AdmissionReason::MissingInputs) => &self.missing_inputs,
