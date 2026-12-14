@@ -245,6 +245,8 @@ struct StageDemand {
     bytes: u128,
 }
 
+type TreeDependencies = (usize, Arc<[usize]>);
+
 #[derive(Default)]
 struct InputGraph {
     blobs: HashMap<ContentId, usize>,
@@ -257,7 +259,7 @@ impl InputGraph {
         residency: &WorkerResidency<'_>,
         inputs: impl Iterator<Item = Arc<NativeInputBlobs>>,
         index: usize,
-    ) -> (StageDemand, Vec<(usize, Arc<[usize]>)>) {
+    ) -> (StageDemand, Vec<TreeDependencies>) {
         let mut demand = StageDemand::default();
         let mut trees = Vec::new();
         for tree in inputs {
@@ -796,15 +798,15 @@ impl<'a> PreparedPipeline<'a> {
         existing: Option<&ExistingServices>,
     ) -> Self {
         let graph = WorkerGraph::for_forecast(forecast);
-        let owned;
-        let existing = if let Some(existing) =
-            existing.filter(|existing| Arc::ptr_eq(&existing.graph, &graph))
-        {
-            existing
-        } else {
-            owned = ExistingServices::new(forecast, rates, direct);
-            &owned
-        };
+        let (existing, mut traffic) = existing
+            .filter(|existing| Arc::ptr_eq(&existing.graph, &graph))
+            .map_or_else(
+                || {
+                    let built = ExistingServices::new(forecast, rates, direct);
+                    (built.services, built.traffic)
+                },
+                |existing| (Arc::clone(&existing.services), existing.traffic),
+            );
         let residency = WorkerResidency::for_forecast(forecast);
         let (candidate, _) = graph.inputs.demand(
             &residency,
@@ -820,12 +822,11 @@ impl<'a> PreparedPipeline<'a> {
             rates,
             direct,
         );
-        let mut traffic = existing.traffic;
         traffic.extend(service.delivery.traffic);
         Self {
             forecast,
             graph,
-            existing: Arc::clone(&existing.services),
+            existing,
             candidate,
             service,
             traffic,

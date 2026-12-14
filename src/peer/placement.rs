@@ -694,7 +694,7 @@ impl<'a> NativeTransferPlan<'a> {
 
     // With no shared paths or direct-source evidence, another worker's
     // reservation does not affect an unchanged candidate's placement cost.
-    pub(super) fn independent_candidates(&self) -> bool {
+    pub(super) const fn independent_candidates(&self) -> bool {
         self.receiver.is_none() && self.send.shared.is_empty() && self.direct_inputs.is_empty()
     }
 
