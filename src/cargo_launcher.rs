@@ -789,11 +789,11 @@ impl BuildNamespace {
         crate::build_runtime::intermediate_fs::RegistryPublisher,
     )> {
         let content = self.content()?;
-        let mut mounted = self
+        let mut guard = self
             .mounted
             .lock()
             .map_err(|_| anyhow::anyhow!("build namespace lock poisoned"))?;
-        let mounted = mounted.as_mut().context("missing intermediate mount")?;
+        let mounted = guard.as_mut().context("missing intermediate mount")?;
         if mounted.registry.is_none() {
             let root = self.scratch.process.path.join("registry-sources");
             fs::create_dir(&root)?;
@@ -804,6 +804,7 @@ impl BuildNamespace {
             .as_ref()
             .context("missing registry mount")?
             .publisher();
+        drop(guard);
         Ok((content, publisher))
     }
 }

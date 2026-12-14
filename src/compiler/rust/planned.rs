@@ -2,12 +2,23 @@
 //! dependency-discovery compilation. The worker's observed execution is the
 //! authority for additional filesystem dependencies.
 
-use super::*;
-use crate::build_runtime::CompilerPlanRequest;
+use super::ArgData::{LinkPath, OutDir, OutputFile};
+use super::{
+    ArgData, ArgLinkPath, Argument, ArtifactDescriptor, CanonicalRustPaths, Context, HashResult,
+    IncrementalMode, NativeEligibility, Result, RustCompilation, RustDelivery, RustHasher,
+    RustLinkMode, operands,
+};
+use crate::build_runtime::{CompilerPlanRequest, ContentId};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    ffi::{OsStr, OsString},
+    path::PathBuf,
+};
 
 impl RustHasher {
     #[expect(
         clippy::too_many_arguments,
+        clippy::too_many_lines,
         reason = "lower the already resolved compiler invocation and graph declaration together"
     )]
     pub(super) fn lower_planned(
@@ -187,8 +198,19 @@ impl RustHasher {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{
+        CompilerArguments, CompilerHasher, DiscoveryIntent, GenerateHashKeyContext,
+        NativeLinkPolicy, bail, dist, parse_arguments, relocate_planned_dep_info,
+    };
     use super::*;
-    use crate::build_runtime::BuildPath;
+    use crate::{
+        build_runtime::BuildPath,
+        config::{Config, HTTPUrl, NativeClientConfig},
+        jobserver::Client,
+        mock_command::{CommandCreatorSync, MockCommandCreator},
+        session::CompilationSession,
+    };
+    use std::{path::Path, sync::Arc};
 
     #[test]
     fn planned_lowering_uses_declared_artifacts_and_worker_dependencies() -> Result<()> {
@@ -240,12 +262,6 @@ mod tests {
         };
         // A compiler spawn here is an error: all compiler information needed
         // for this host rlib was already supplied by the frontend and hasher.
-        use crate::{
-            config::{Config, HTTPUrl, NativeClientConfig},
-            jobserver::Client,
-            mock_command::MockCommandCreator,
-            session::CompilationSession,
-        };
         let endpoint = HTTPUrl::from_url(url::Url::parse("http://127.0.0.1:1/")?);
         let mut config = Config::default();
         config.dist.scheduler_url = Some(endpoint.clone());
@@ -262,7 +278,7 @@ mod tests {
             },
             config.dist.scheduler_url.clone(),
             &[],
-            config.compiler_aliases.clone(),
+            config.compiler_aliases,
         );
         let preparation = super::super::super::native::NativePreparation::new(Arc::new(client))
             .with_plan(Some(declaration));
@@ -273,7 +289,7 @@ mod tests {
         let hash = runtime.block_on(hasher.generate_hash_key(GenerateHashKeyContext {
             intent: DiscoveryIntent::Native(preparation),
             creator: &creator,
-            cwd: source.clone(),
+            cwd: source,
             env_vars: vec![("USER_VALUE".into(), "literal".into())],
             pool: runtime.handle(),
             session: CompilationSession::for_test(),
@@ -284,7 +300,7 @@ mod tests {
             .map(|output| output.path)
             .collect::<BTreeSet<_>>();
         assert_eq!(actual, BTreeSet::from([output, dep_info]));
-        assert!(hash.compilation.native_caller_outputs().is_empty());
+        assert_eq!(hash.compilation.native_caller_outputs(), [] as [PathBuf; 0]);
         let command = hash
             .compilation
             .generate_native_command(&mut dist::PathTransformer::new())?;

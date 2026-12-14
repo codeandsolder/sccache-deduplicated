@@ -167,6 +167,7 @@ impl NativeResultSession {
                 // Distinct upstream archives can normalize to the same tree.
                 // Keep each exact receipt, not just its portable content ID.
                 retained.insert(package.receipt, Arc::clone(&package));
+                drop(retained);
                 return Ok(Some(package));
             }
         }

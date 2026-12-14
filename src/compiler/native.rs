@@ -231,7 +231,7 @@ impl NativePreparation {
             Endpoint::Direct(endpoint) => {
                 let group = endpoint
                     .intermediates
-                    .get(unsafe { libc::geteuid() }, reference.session)?;
+                    .get(rustix::process::geteuid().as_raw(), reference.session)?;
                 let package = group.retained_package(reference.receipt)?;
                 let provider = ReferenceBlobProvider::retained(reference.session, move |blob| {
                     Ok(Box::new(group.read(blob)?))
@@ -2073,6 +2073,10 @@ struct CachedRuntimeNamespace {
 }
 
 #[derive(Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent execution and artifact delivery policies"
+)]
 struct CompilerPlan {
     runtime_namespace: Option<CachedRuntimeNamespace>,
     live_link_inputs: Option<Arc<link_inputs::LinkInputs>>,
@@ -3346,8 +3350,7 @@ impl CompilerPlan {
             &command,
             observes_runtime,
             (toolchain.tree, toolchain.installed),
-            inputs,
-            registry,
+            (inputs, registry),
         )?;
         let compiler_result = prepare_compiler_identity(
             compiler_result,
@@ -3414,8 +3417,7 @@ fn prepare_execution_layout(
     command: &crate::build_runtime::CommandSpec,
     observes_runtime: bool,
     (toolchain, installed): (PreparedTree, Vec<PreparedTree>),
-    inputs: PreparedTree,
-    registry: Option<(PreparedTree, TreeLayer)>,
+    (inputs, registry): (PreparedTree, Option<(PreparedTree, TreeLayer)>),
 ) -> Result<(
     Vec<PreparedTree>,
     crate::build_runtime::ExecutionRoot,
@@ -4065,13 +4067,13 @@ struct PlannedDepInfo<'a> {
 
 impl PlannedDepInfo<'_> {
     fn publish(&self, text: &str) -> Result<()> {
+        use std::io::Write;
         let text = super::rust::relocate_planned_dep_info(
             text,
             self.plan,
             &self.transformer,
             self.omit_target,
         )?;
-        use std::io::Write;
         sccache_atomic_file::replace(self.path, sccache_atomic_file::Durability::Atomic, |file| {
             file.write_all(text.as_bytes()).map_err(Into::into)
         })?;

@@ -155,6 +155,10 @@ impl NativeTransfer {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keep the intermediate transfer state machine and its ownership transitions together"
+    )]
     async fn handle_intermediate(
         &mut self,
         request: TransferRequest,

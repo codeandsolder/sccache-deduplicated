@@ -250,6 +250,13 @@ struct RustDelivery {
 
 /// A struct on which to hang a `Compilation` impl.
 #[derive(Debug, Clone)]
+#[cfg_attr(
+    all(feature = "dist-client", target_os = "linux"),
+    expect(
+        clippy::struct_excessive_bools,
+        reason = "independent input, incremental, output and delivery policies"
+    )
+)]
 pub struct RustCompilation {
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     planned: bool,

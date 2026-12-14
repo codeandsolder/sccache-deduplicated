@@ -1880,7 +1880,7 @@ where
         let cmd = compile.args;
         let cwd: PathBuf = compile.cwd.into();
         let mut env_vars = compile.env_vars;
-        let planned = compile.planned;
+        let planned = compile.planned.map(|plan| *plan);
         if let Some(plan) = &planned {
             plan.validate(&crate::build_runtime::BuildPath::new(
                 cwd.as_os_str().as_encoded_bytes().to_vec(),

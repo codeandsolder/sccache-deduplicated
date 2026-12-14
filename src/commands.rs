@@ -481,7 +481,7 @@ where
         cwd: cwd.as_ref().to_owned().into(),
         args: args.iter().map(|a| a.as_ref().to_owned()).collect(),
         env_vars,
-        planned,
+        planned: planned.map(Box::new),
     });
     trace!("request_compile: {req:?}");
     let mut response = conn
@@ -814,7 +814,7 @@ where
         cwd: invocation.cwd.as_os_str().to_owned(),
         args: invocation.cmdline.clone(),
         env_vars: invocation.env_vars.clone(),
-        planned: invocation.planned.clone(),
+        planned: invocation.planned.clone().map(Box::new),
     };
     let observer = crate::client::CompileObserver::connect(&get_addr(), &(&compile).into())?;
     let creator = C::new(jobserver);

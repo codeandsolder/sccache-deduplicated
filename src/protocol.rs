@@ -441,7 +441,7 @@ pub struct Compile {
     /// The environment variables present when the compiler was executed, as (var, val).
     pub env_vars: Vec<(OsString, OsString)>,
     /// Typed native frontend declaration; absent for external compiler callers.
-    pub planned: Option<crate::build_runtime::CompilerPlanRequest>,
+    pub planned: Option<Box<crate::build_runtime::CompilerPlanRequest>>,
 }
 
 impl std::fmt::Debug for Compile {
@@ -537,16 +537,17 @@ mod tests {
     #[test]
     fn planned_compiler_request_survives_ipc_without_a_manifest() -> anyhow::Result<()> {
         use crate::build_runtime::{BuildPath, CompilerPlanRequest};
+        use std::collections::BTreeSet;
         let path = |bytes: &[u8]| BuildPath::new(bytes.to_vec());
         let plan = CompilerPlanRequest {
             source: path(b"/source")?,
             registry: None,
-            artifacts: [path(b"/target/dependency.rmeta")?].into_iter().collect(),
-            artifact_directories: [path(b"/target")?].into_iter().collect(),
+            artifacts: BTreeSet::from([path(b"/target/dependency.rmeta")?]),
+            artifact_directories: BTreeSet::from([path(b"/target")?]),
             generated: Some(path(b"/generated")?),
             dep_info: Some(path(b"/target/app.d")?),
-            outputs: [path(b"/target/app.rlib")?].into_iter().collect(),
-            early_outputs: Default::default(),
+            outputs: BTreeSet::from([path(b"/target/app.rlib")?]),
+            early_outputs: BTreeSet::new(),
         };
         plan.validate(&path(b"/source")?)?;
         let request = Request::Compile(Compile {
@@ -555,14 +556,14 @@ mod tests {
             cwd: "/source".into(),
             args: vec!["lib.rs".into()],
             env_vars: Vec::new(),
-            planned: Some(plan.clone()),
+            planned: Some(Box::new(plan.clone())),
         });
         let bytes = crate::ipc::encode(&request)?;
         assert!(bytes.len() < 1024);
         let Request::Compile(decoded) = crate::ipc::decode(&bytes)? else {
             anyhow::bail!("unexpected request");
         };
-        assert_eq!(decoded.planned, Some(plan));
+        assert_eq!(decoded.planned.as_deref(), Some(&plan));
         Ok(())
     }
 
