@@ -173,6 +173,7 @@ impl SessionLimits {
 type TreeBlobClosure = Arc<BTreeMap<ContentId, u64>>;
 
 type InputManifest = VerifiedOwnerManifest<TreeManifest>;
+type VerifiedResult = VerifiedOwnerManifest<ResultManifest>;
 
 #[cfg(test)]
 #[derive(Default)]
@@ -342,7 +343,7 @@ struct PendingAction {
     inputs_staged: bool,
     demands: Option<backfill::ActionDemands>,
     unavailable: BTreeSet<(TreeId, ContentId)>,
-    result: Option<ResultManifest>,
+    result: Option<Arc<VerifiedResult>>,
     early: early::EarlyPublications,
 }
 
@@ -448,7 +449,7 @@ enum Phase {
     Admitting(admission::AdmissionState),
     TreeOpening(Option<tokio::sync::oneshot::Sender<()>>),
     Pending(Box<PendingAction>),
-    Publishing(Option<ResultManifest>),
+    Publishing(Option<Arc<VerifiedResult>>),
     Ready(Ready),
     Failed,
 }
@@ -564,7 +565,37 @@ struct Session {
 }
 
 impl Session {
-    fn negotiated_result(&self) -> Option<&ResultManifest> {
+    /// An authenticated duplicate declaration is compared to the accepted
+    /// immutable manifest, not validated and hashed again.
+    fn matches_result_declaration(&self, manifest: &ResultManifest) -> Result<bool> {
+        let (previous, changed) = match &self.phase {
+            Phase::Pending(action) => {
+                let Some(previous) = &action.result else {
+                    return Ok(false);
+                };
+                (
+                    previous.manifest(),
+                    "result manifest changed after negotiation",
+                )
+            }
+            Phase::Publishing(Some(previous)) => (
+                previous.manifest(),
+                "result manifest changed during publication",
+            ),
+            Phase::Ready(Ready::Result(lease)) => {
+                ensure!(lease.valid(), NativeLeaseRejected::Expired);
+                (
+                    lease.manifest(),
+                    "result already committed with different manifest",
+                )
+            }
+            _ => bail!("native session is not accepting a result"),
+        };
+        ensure!(previous == manifest, "{changed}");
+        Ok(true)
+    }
+
+    fn negotiated_result(&self) -> Option<&Arc<VerifiedResult>> {
         // Only delegated worker actions have a negotiated result preview.
         self.allocation.as_ref()?;
         match &self.phase {
@@ -1682,13 +1713,16 @@ impl NativeSessions {
 
     // The closure must come from this exact validated manifest, either at
     // untrusted worker ingestion or from a verified immutable owner lease.
-    fn validate_result_limits(
-        &self,
-        manifest: &ResultManifest,
-        blobs: &BTreeMap<ContentId, u64>,
-    ) -> Result<u64> {
-        self.limits.check_blobs(Kind::Action, blobs)?;
-        let logical_bytes = manifest.logical_bytes()?;
+    fn validate_result_limits(&self, verified: &VerifiedResult) -> Result<u64> {
+        ensure!(
+            verified.blobs().len() <= self.limits.max_result_blobs,
+            "native manifest blob limit exceeded"
+        );
+        ensure!(
+            verified.distinct_bytes() <= self.limits.max_result_bytes,
+            "native manifest byte limit exceeded"
+        );
+        let logical_bytes = verified.logical_bytes();
         ensure!(
             logical_bytes <= self.limits.max_result_bytes,
             "native result logical byte limit exceeded"
@@ -1711,44 +1745,35 @@ impl NativeSessions {
             matches!(publisher, Publisher::Worker { .. }),
             "native action execution requires a scheduler-assigned worker"
         );
-        self.validate_result_limits(&manifest, &manifest.blobs()?)?;
         let session = self.get(ticket)?;
         let mut state = Self::lock(&session)?;
         self.authorize(&mut state, publisher)?;
-        match &mut state.phase {
-            Phase::Pending(pending) => {
-                let action = &mut **pending;
-                action.request.validate_output_contract(&manifest)?;
+        if !state.matches_result_declaration(&manifest)? {
+            // Validate and hash a new declaration outside the session lock.
+            // A concurrent duplicate or publication can win while we verify.
+            drop(state);
+            let verified = VerifiedResult::new(manifest)?;
+            self.validate_result_limits(&verified)?;
+            state = Self::lock(&session)?;
+            self.authorize(&mut state, publisher)?;
+            if !state.matches_result_declaration(verified.manifest())? {
+                let Phase::Pending(action) = &mut state.phase else {
+                    bail!("native session is not accepting a result");
+                };
+                action
+                    .request
+                    .validate_output_contract(verified.manifest())?;
                 if let Some(dependency) = &action.dependency {
                     ensure!(
                         dependency.discovery.is_some() && action.inputs_staged,
                         "dependency continuation has not completed"
                     );
                 }
-                action.early.validate_result(&manifest)?;
-                if let Some(previous) = &action.result {
-                    ensure!(
-                        previous == &manifest,
-                        "result manifest changed after negotiation"
-                    );
-                } else {
-                    action.result = Some(manifest);
-                    action.early.changed();
-                    state.changes.send_replace(());
-                }
+                action.early.validate_result(verified.manifest())?;
+                action.result = Some(verified);
+                action.early.changed();
+                state.changes.send_replace(());
             }
-            Phase::Publishing(Some(previous)) => ensure!(
-                previous == &manifest,
-                "result manifest changed during publication"
-            ),
-            Phase::Ready(Ready::Result(lease)) => {
-                ensure!(lease.valid(), NativeLeaseRejected::Expired);
-                ensure!(
-                    lease.manifest() == &manifest,
-                    "result already committed with different manifest"
-                );
-            }
-            _ => bail!("native session is not accepting a result"),
         }
         let children = state.deliveries.take().collect::<Vec<_>>();
         drop(state);
@@ -2462,7 +2487,7 @@ impl NativeSessions {
             Phase::Pending(_) | Phase::Publishing(_) if preview => state
                 .negotiated_result()
                 .map_or(NativeStatus::Compiling, |manifest| {
-                    NativeStatus::Negotiated(manifest.clone())
+                    NativeStatus::Negotiated(manifest.manifest().clone())
                 }),
             Phase::Pending(_) | Phase::Publishing(_) => NativeStatus::Compiling,
             Phase::Ready(Ready::Result(lease)) => {
@@ -2627,7 +2652,7 @@ impl NativeSessions {
                     .negotiated_result()
                     .context("native delivery not ready")?;
                 ensure!(
-                    declared(&preview.blobs()?),
+                    declared(preview.blobs()),
                     "undeclared negotiated result source"
                 );
                 drop(state);
@@ -3068,20 +3093,10 @@ impl NativeSessions {
             requester == allocation.requester,
             "native delivery requester differs from allocation"
         );
-        let selected = lease
-            .manifest()
-            .selected_blobs(&allocation.selection.outputs)?;
-        let selected_size = selected
-            .values()
-            .copied()
-            .try_fold(0_u64, u64::checked_add)
-            .context("selected size overflow")?;
-        let declared = lease.manifest().blobs()?;
-        let size = declared
-            .values()
-            .copied()
-            .try_fold(0_u64, u64::checked_add)
-            .context("result size overflow")?;
+        let verified = lease.verified_manifest();
+        let (selected_count, selected_size) =
+            verified.selected_content(&allocation.selection.outputs);
+        let size = verified.distinct_bytes();
         let bytes = observation
             .direct_bytes
             .checked_add(observation.local_bytes)
@@ -3089,7 +3104,7 @@ impl NativeSessions {
         ensure!(
             bytes <= observation.selected_bytes
                 && observation.selected_bytes == selected_size
-                && observation.unique_blobs <= u64::try_from(selected.len())?
+                && observation.unique_blobs <= u64::try_from(selected_count)?
                 && (observation.unique_blobs != 0 || bytes == 0),
             "delivery exceeds result manifest"
         );

@@ -497,15 +497,16 @@ fn decoded_download(
     let result_blob = {
         let state = NativeSessions::lock(&session)?;
         let blob = if state.kind == Kind::Action {
-            let manifest = match &state.phase {
-                Phase::Ready(Ready::Result(lease)) => lease.manifest(),
+            let blobs = match &state.phase {
+                Phase::Ready(Ready::Result(lease)) => lease.blobs(),
                 _ => state
                     .negotiated_result()
-                    .context("missing result preview")?,
+                    .context("missing result preview")?
+                    .blobs(),
             };
             Some(BlobRef {
                 id,
-                size: *manifest.blobs()?.get(&id).context("undeclared blob")?,
+                size: *blobs.get(&id).context("undeclared blob")?,
             })
         } else {
             None
@@ -1477,7 +1478,11 @@ fn verified_hit_still_enforces_logical_materialization_limit() -> Result<()> {
         else {
             bail!("expected owner compile permit");
         };
-        drop(permit.publish(test_peer(1), output).await?);
+        drop(
+            permit
+                .publish(test_peer(1), VerifiedResult::new(output)?)
+                .await?,
+        );
         Ok::<_, anyhow::Error>(())
     })?;
     let result = service.admit(
@@ -2106,6 +2111,166 @@ fn worker_replacement_revokes_only_exact_unfinished_allocations() -> Result<()> 
         },
     )?;
     assert_eq!(service.status(replacement)?, NativeStatus::Ready(result));
+    Ok(())
+}
+
+fn negotiated_tree_fixture(bytes: [&[u8]; 3]) -> Result<(ResultManifest, [BlobRef; 3])> {
+    let blobs = bytes.map(|data| BlobRef {
+        id: ContentId::of(data),
+        size: data.len() as u64,
+    });
+    let mut tree = empty_root();
+    for index in 0..512 {
+        tree.entries.insert(
+            crate::TreePath::new(format!("file-{index:04}").into_bytes())?,
+            crate::TreeEntry::File {
+                blob: blobs[index % 2],
+                metadata: TreeMetadata::compiler_file(0o644),
+            },
+        );
+    }
+    let result = ResultManifest {
+        exit_code: 0,
+        outputs: BTreeMap::from([
+            ("obj".into(), Artifact::Tree(tree)),
+            (
+                "extra".into(),
+                Artifact::File {
+                    blob: blobs[2],
+                    mode: None,
+                },
+            ),
+        ]),
+        stdout: Some(blobs[0]),
+        stderr: None,
+    };
+    Ok((result, blobs))
+}
+
+fn admit_tree_result(service: &TestService) -> Result<(Ticket, Publisher)> {
+    let mut request = request()?;
+    request
+        .required_outputs
+        .insert("obj".into(), crate::OutputKind::Tree);
+    request
+        .optional_outputs
+        .insert("extra".into(), crate::OutputKind::File);
+    let NativeAdmission::Compile { ticket } = service.admit(
+        None,
+        request.clone(),
+        Publisher::Client,
+        ActionMode::Reuse,
+        BTreeMap::new(),
+    )?
+    else {
+        bail!("expected compilation");
+    };
+    let worker = test_peer(1);
+    service.schedule(ticket, &request, test_peer(9), selection(), |_, _| {
+        Ok(ScheduleReply::Assigned(WorkerAllocation {
+            worker_name: None,
+            peer: worker,
+            routes: sccache_peer_identity::RouteSet::new("127.0.0.1:10501".parse()?, []),
+            job: 42,
+            auth: "proof".into(),
+        }))
+    })?;
+    let publisher = Publisher::Worker {
+        peer: worker,
+        job: 42,
+    };
+    Ok((ticket, publisher))
+}
+
+#[test]
+fn negotiated_tree_result_shares_validated_metadata_through_commit() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let service = service_with_limits(
+        dir.path(),
+        1024 * 1024,
+        SessionLimits {
+            max_result_bytes: 4096,
+            ..test_session_limits()
+        },
+    )?;
+    let (ticket, publisher) = admit_tree_result(&service)?;
+    let Publisher::Worker { peer: worker, .. } = publisher else {
+        bail!("expected worker");
+    };
+    let bytes = [b"a".as_slice(), b"b", b"ccc"];
+    let (result, blobs) = negotiated_tree_fixture(bytes)?;
+    let parts = [
+        (blobs[0], bytes[0]),
+        (blobs[1], bytes[1]),
+        (blobs[2], bytes[2]),
+    ];
+    service.begin(ticket, publisher, result.clone())?;
+    let session = service.get(ticket)?;
+    let preview = Arc::clone(
+        NativeSessions::lock(&session)?
+            .negotiated_result()
+            .context("missing negotiated result")?,
+    );
+    assert_eq!(preview.logical_bytes(), 516);
+    assert_eq!(preview.distinct_bytes(), 5);
+    assert_eq!(preview.selected_content(&selection().outputs), (2, 2));
+    service.begin(ticket, publisher, result.clone())?;
+    assert!(Arc::ptr_eq(
+        &preview,
+        NativeSessions::lock(&session)?
+            .negotiated_result()
+            .context("duplicate declaration lost preview")?
+    ));
+    for blob in blobs {
+        assert_eq!(
+            service.authorize_blob_sources(ticket, Publisher::Client, &[blob])?,
+            vec![Some(worker)]
+        );
+    }
+    assert!(
+        service
+            .authorize_blob_sources(
+                ticket,
+                Publisher::Client,
+                &[BlobRef {
+                    size: 2,
+                    ..blobs[0]
+                }]
+            )
+            .is_err()
+    );
+    let mut changed = result.clone();
+    changed.stderr = Some(blobs[1]);
+    assert!(service.begin(ticket, publisher, changed).is_err());
+    service.publish_worker(ticket, &result, &parts)?;
+    assert_eq!(service.commit(ticket, publisher)?, result);
+    assert_eq!(service.commit(ticket, publisher)?, result);
+    let verified = {
+        let state = NativeSessions::lock(&session)?;
+        let Phase::Ready(Ready::Result(lease)) = &state.phase else {
+            bail!("result not committed");
+        };
+        let verified = lease.verified_manifest();
+        drop(state);
+        verified
+    };
+    assert!(Arc::ptr_eq(&preview, &verified));
+    let observation = ClientDeliveryObservation {
+        selected_bytes: 2,
+        direct_bytes: 2,
+        unique_blobs: 2,
+        ..Default::default()
+    };
+    let receipt = service
+        .record_client_delivery(ticket, test_peer(9), observation)?
+        .context("missing delivery receipt")?;
+    assert_eq!(receipt.result_bytes, 5);
+    assert!(
+        service
+            .record_client_delivery(ticket, test_peer(9), observation)?
+            .is_none()
+    );
+    drop(service);
     Ok(())
 }
 

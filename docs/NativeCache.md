@@ -2442,6 +2442,13 @@ second cache daemon, full exported tar file or compiler invocation per
 compilation is needed. Mutable project data and session account/host
 configuration are not part of this image generation.
 
+Runtime result identity binds the complete environment generation once and
+projects only observed names not already covered by that generation.
+Directory observations inside immutable image directories use the admitted
+membership rather than enumerating the caller installed files again.
+Launcher-injected account files, site wrappers and project bind directories
+remain ordinary runtime inputs.
+
 A declared native action can specify `"environment_root": "/path/to/managed-mount"`
 to use this tree as its read-only sandbox root layer. Its usual project
 mounts, explicit output and scratch directories, and stdin remain separate

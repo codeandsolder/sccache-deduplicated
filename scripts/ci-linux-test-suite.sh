@@ -71,6 +71,7 @@ case "$tier" in
       compiler::rust::test::target_facts_reuse_across_crates_and_workspaces
       compiler::rust::test::root_metadata_reuses_content_across_roots_and_stdin
       compiler::rust::outputs::tests::exact_output_contract_retains_names_and_tracks_source_changes
+      compiler::rust::workspace::tests::verifies_metadata_projection_and_rejects_missing_absolute_input
       discovery::cancellation_stops_detached_descendants_after_pipes_close
       discovery::cancelled_discovery_does_not_launch_a_process
       discovery::capture_only_preserves_eof_output_and_status_without_observations

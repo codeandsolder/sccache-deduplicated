@@ -21,6 +21,17 @@ pub struct TreeLayer {
     pub destination: Option<TreePath>,
 }
 
+impl TreeLayer {
+    /// Whether this layer contributes the complete tree at the root.
+    #[must_use = "identifies a complete immutable base"]
+    pub fn is_complete_base(&self, id: TreeId) -> bool {
+        self.tree == id
+            && self.kind == TreeLayerKind::Immutable
+            && self.source.is_none()
+            && self.destination.is_none()
+    }
+}
+
 /// Provenance of a layer within the action's immutable namespace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TreeLayerKind {
