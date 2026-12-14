@@ -282,6 +282,7 @@ impl<'a> StagingTimeline<'a> {
         &mut self,
         inputs: Option<impl Iterator<Item = &'a NativeInputBlobs>>,
         progress: Option<&NativeJobProgress>,
+        age: u64,
         catalog: Option<&PackageCatalog>,
         overhead: Duration,
         local_write_rate: Option<u64>,
@@ -357,7 +358,7 @@ impl<'a> StagingTimeline<'a> {
         let setup = if bytes == 0
             && progress.is_some_and(|progress| progress.phase == NativeJobPhase::Staging)
         {
-            remaining(overhead, progress)
+            remaining(overhead, age)
         } else {
             overhead
         };
@@ -383,6 +384,7 @@ struct Pending<'a> {
     id: JobId,
     inputs: Option<&'a AssignedNative>,
     progress: Option<&'a NativeJobProgress>,
+    age: u64,
 }
 
 impl Pending<'_> {
@@ -397,21 +399,15 @@ impl Pending<'_> {
             NativeJobPhase::Queued => 1,
             _ => 2,
         };
-        (
-            phase,
-            Reverse(self.progress.map_or(0, |job| job.phase_nanoseconds)),
-            self.id,
-        )
+        (phase, Reverse(self.age), self.id)
     }
 }
 
-fn remaining(service: Duration, progress: Option<&NativeJobProgress>) -> Duration {
+fn remaining(service: Duration, age: u64) -> Duration {
     // A job that outlived the average is not already finished. Keep a
     // residual service estimate until the worker reports a phase change.
     service
-        .saturating_sub(Duration::from_nanos(
-            progress.map_or(0, |job| job.phase_nanoseconds),
-        ))
+        .saturating_sub(Duration::from_nanos(age))
         .max(service / 4)
 }
 
@@ -437,14 +433,11 @@ struct QueueArrival {
 }
 
 impl QueueArrival {
-    fn observed(job: Pending<'_>) -> Self {
+    const fn observed(job: Pending<'_>) -> Self {
         Self {
             ready_at: Duration::ZERO,
             candidate: false,
-            age: Reverse(
-                job.progress
-                    .map_or(0, |progress| progress.phase_nanoseconds),
-            ),
+            age: Reverse(job.age),
             id: job.id,
         }
     }
@@ -499,7 +492,7 @@ impl Pipeline {
         match job.phase() {
             NativeJobPhase::Publishing => {
                 self.publication
-                    .reserve(Duration::ZERO, remaining(output, job.progress));
+                    .reserve(Duration::ZERO, remaining(output, job.age));
             }
             NativeJobPhase::AwaitingPublication => {
                 self.publish.push((QueueArrival::observed(job), output));
@@ -507,7 +500,7 @@ impl Pipeline {
             NativeJobPhase::Executing => {
                 let done = self
                     .compiler
-                    .reserve(Duration::ZERO, remaining(execution, job.progress));
+                    .reserve(Duration::ZERO, remaining(execution, job.age));
                 self.publish
                     .push((QueueArrival::forecast(done, false, job.id), output));
             }
@@ -560,7 +553,11 @@ pub(super) struct PipelineForecast {
     pub traffic: InputTraffic,
 }
 
-fn pending_jobs<'a>(assigned: &'a Assignments, placement: &'a NativePlacement) -> Vec<Pending<'a>> {
+fn pending_jobs<'a>(
+    assigned: &'a Assignments,
+    placement: &'a NativePlacement,
+    observed: Option<(&super::super::ServerDetails, std::time::Instant)>,
+) -> Vec<Pending<'a>> {
     let mut pending: Vec<_> = placement
         .queue
         .jobs
@@ -569,6 +566,9 @@ fn pending_jobs<'a>(assigned: &'a Assignments, placement: &'a NativePlacement) -
             id,
             inputs: assigned.get(&id),
             progress: Some(progress),
+            age: observed.map_or(progress.phase_nanoseconds, |(worker, now)| {
+                worker.phase_age(id, progress, now)
+            }),
         })
         .collect();
     pending.extend(
@@ -579,6 +579,7 @@ fn pending_jobs<'a>(assigned: &'a Assignments, placement: &'a NativePlacement) -
                 id,
                 inputs: Some(inputs),
                 progress: None,
+                age: 0,
             }),
     );
     pending
@@ -597,8 +598,9 @@ pub(super) fn publication_forecast(
         placement,
         recent,
         cost,
+        observed,
     } = forecast;
-    let mut pending = pending_jobs(assigned, placement);
+    let mut pending = pending_jobs(assigned, placement, observed);
     let native_running = pending
         .iter()
         .filter(|job| job.phase() == NativeJobPhase::Executing)
@@ -648,6 +650,7 @@ pub(super) fn publication_forecast(
             job.inputs
                 .map(|job| sccache::dist::NativeInputClosure::distinct_trees([&job.inputs])),
             job.progress,
+            job.age,
             job.inputs.and_then(|job| job.packages.as_deref()),
             job.inputs
                 .and_then(|job| job.cost)
@@ -668,6 +671,7 @@ pub(super) fn publication_forecast(
             requested,
         ])),
         None,
+        0,
         catalog,
         cost.phase.staging(),
         rates.local,

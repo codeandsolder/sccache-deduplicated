@@ -213,7 +213,6 @@ struct Shared {
     queue: Arc<ExecutionQueue>,
     reservations: Mutex<Reservations>,
     completion_changed: tokio::sync::Notify,
-    receipt_changes: [tokio::sync::watch::Sender<()>; receipt_watch::SHARDS],
     queue_changed: tokio::sync::watch::Sender<()>,
     capacity: usize,
 }
@@ -275,7 +274,6 @@ impl Shared {
         if let Some(entry) = completed {
             entry.changes.send_replace(NativeJobPhase::Terminal);
             self.completion_changed.notify_one();
-            self.receipt_changes[receipt_watch::shard(job.id)].send_replace(());
             self.queue_changed.send_replace(());
             if let Some(trace) = entry.trace {
                 trace.finish(failed, outcome);
@@ -707,12 +705,16 @@ impl NativeDispatcher {
             "native dispatcher reservation or compiler limit out of range"
         );
         let worker_result_limit = worker.max_result_bytes();
+        let (receipt_changes, receipt_events) = tokio::sync::mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
             worker,
             queue,
-            reservations: Mutex::new(Reservations::new(capacity, worker_result_limit)),
+            reservations: Mutex::new(Reservations::new(
+                capacity,
+                worker_result_limit,
+                receipt_changes,
+            )),
             completion_changed: tokio::sync::Notify::new(),
-            receipt_changes: std::array::from_fn(|_| tokio::sync::watch::channel(()).0),
             queue_changed: tokio::sync::watch::channel(()).0,
             capacity,
         });
@@ -726,7 +728,8 @@ impl NativeDispatcher {
         let placement_task = spawn_placement_sampler(runtime, &shared, maintenance_stop.clone());
         let completion_stop = CancellationToken::new();
         let completion_task = spawn_completion_reporter(runtime, &shared, completion_stop.clone());
-        let receipt_task = receipt_watch::spawn(runtime, &shared, completion_stop.clone());
+        let receipt_task =
+            receipt_watch::spawn(runtime, &shared, receipt_events, completion_stop.clone());
         Ok(Self {
             shared,
             compute,
@@ -902,11 +905,6 @@ impl NativeDispatcher {
         let retired = reservations.retire_incarnations(scheduler_incarnation, cutoff);
         let reconciled = reservations.reconcile_reporters(known, cutoff);
         drop(reservations);
-        if retired != 0 {
-            for changed in &self.shared.receipt_changes {
-                changed.send_replace(());
-            }
-        }
         if reconciled || retired != 0 {
             self.shared.queue_changed.send_replace(());
         }

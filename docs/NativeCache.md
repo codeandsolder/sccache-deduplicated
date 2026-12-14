@@ -526,7 +526,25 @@ Bubblewrap or an execution scratch directory. A newly empty storage peer
 requires content placement before it can serve objects.
 
 The native store uses one transactional index, lease/GC implementation, and
-usage-aware eviction policy on every storage peer. The
+usage-aware eviction policy on every storage peer. The advertised Bloom
+filter is derived from committed live-membership deltas; owner aliases,
+allocation settlement and usage checkpoints do not rebuild it. Local
+four-bit counters with exact overflow handling permit deletion without false
+negatives from collisions. Immutable heartbeat bitmaps are reused until
+their bits change; the filter is reconstructed only on resize, initial
+observation, or a bounded journal reset. The wire representation is unchanged.
+
+Periodic cache-distribution reports use the same in-memory ownership groups
+and committed mutation journal as eviction. Stored lengths come from staged
+inode metadata on publication (or one metadata observation when recovering
+an existing graph), and physical allocations come from the authoritative
+allocation ledger. Static size counts and foreground/delivery demand
+timestamp cohorts are updated only for changed content. The report combines
+root access counts, alias counts and age distributions per ownership group,
+without rewalking durable reverse references or acquiring the pin mutex for
+each blob. Actual ages are derived from absolute observation timestamps when
+sampled, so idle content ages without background per-object expiry work.
+Explicit integrity/recovery checks remain separate. The
 optional resident watermarks count allocated blocks (st_blocks × 512) of distinct
 live and pending-GC inodes, not logical content lengths. For a quota-managed dataset,
 filesystem free-space watermarks additionally account for metadata, temporary files,

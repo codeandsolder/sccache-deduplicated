@@ -12,8 +12,11 @@ use anyhow::{Context, Result, ensure};
 use redb::{ReadTransaction, ReadableMultimapTable, ReadableTable};
 
 use super::{EvictionPlan, ReclamationChanges, ReclamationDemand, ReclamationPlan};
+
+mod analytics;
 use crate::{
-    ContentId, ResultId, TreeId,
+    BlobRef, ContentId, ResultId, TreeId,
+    analytics::CacheWeight,
     store::{
         BLOB_ROOTS, BLOBS, DEMAND_GENERATION_KEY, NativeStore, PACKAGES, RESULT_ACTIONS, RESULTS,
         SINGLETON_TREES, STORE_EPOCH, TREE_PACKAGES, TREES, encoding,
@@ -21,6 +24,7 @@ use crate::{
         space::{DemandKind, EvictionTarget, UsageRecord, UsageRoot, retention_value},
     },
 };
+use analytics::{Measurement, Measurements, SizeBins, Totals};
 
 type GroupId = usize;
 type Owners = Arc<[EvictionTarget]>;
@@ -51,6 +55,7 @@ fn score(non_advisory: bool, utility: u128, allocated: u64, last_used: u64) -> S
 
 struct RootState {
     groups: BTreeSet<GroupId>,
+    references: u64,
     singleton: bool,
     kind: RootKind,
     usage: Option<UsageRecord>,
@@ -65,6 +70,7 @@ struct BlobState {
     group: GroupId,
     size: u64,
     allocated: u64,
+    measurement: Option<Measurement>,
     demand: [Option<UsageRecord>; 2],
     pinned: bool,
     value: u128,
@@ -84,6 +90,13 @@ struct GroupStats {
     logical: u64,
     allocated: u64,
     unpinned: u64,
+    unpinned_logical: u64,
+    unpinned_unmeasured: usize,
+    stored: u64,
+    measured_objects: u64,
+    measured_logical: u64,
+    measured_allocated: u64,
+    sizes: SizeBins,
     demand: ReclamationDemand,
     demand_value: u128,
 }
@@ -93,7 +106,23 @@ impl GroupStats {
         self.count += 1;
         self.logical += blob.size;
         self.allocated += blob.allocated;
+        if let Some(measurement) = blob.measurement {
+            self.sizes.add(blob.size);
+            if let Some(stored) = measurement.stored {
+                self.stored += stored;
+                self.measured_objects += 1;
+                self.measured_logical += blob.size;
+                self.measured_allocated += blob.allocated;
+            }
+        }
+        self.add_eligible(blob, generation);
+    }
+
+    fn add_eligible(&mut self, blob: BlobState, generation: Option<u64>) {
         if !blob.pinned {
+            self.unpinned_logical += blob.size;
+            self.unpinned_unmeasured +=
+                usize::from(blob.measurement.is_some_and(|entry| entry.stored.is_none()));
             self.unpinned += blob.allocated;
             self.demand.merge(blob.observation(generation));
             self.demand_value += blob.value;
@@ -104,10 +133,38 @@ impl GroupStats {
         self.count -= 1;
         self.logical -= blob.size;
         self.allocated -= blob.allocated;
+        if let Some(measurement) = blob.measurement {
+            self.sizes.remove(blob.size);
+            if let Some(stored) = measurement.stored {
+                self.stored -= stored;
+                self.measured_objects -= 1;
+                self.measured_logical -= blob.size;
+                self.measured_allocated -= blob.allocated;
+            }
+        }
+        self.remove_eligible(blob, generation);
+    }
+
+    fn remove_eligible(&mut self, blob: BlobState, generation: Option<u64>) {
         if !blob.pinned {
+            self.unpinned_logical -= blob.size;
+            self.unpinned_unmeasured -=
+                usize::from(blob.measurement.is_some_and(|entry| entry.stored.is_none()));
             self.unpinned -= blob.allocated;
             self.demand.subtract(blob.observation(generation));
             self.demand_value -= blob.value;
+        }
+    }
+
+    fn weight(&self) -> CacheWeight {
+        CacheWeight {
+            objects: self.count as u64,
+            logical_bytes: self.logical,
+            stored_bytes: self.stored,
+            allocated_bytes: self.measured_allocated,
+            measured_objects: self.measured_objects,
+            measured_logical_bytes: self.measured_logical,
+            ..Default::default()
         }
     }
 }
@@ -144,6 +201,7 @@ pub(super) struct Graph {
     partial: BTreeSet<(Score, EvictionTarget)>,
     by_size: BTreeMap<usize, u64>,
     pinned_allocated: u64,
+    analytics: Option<Totals>,
 }
 
 fn kind(read: &ReadTransaction, root: EvictionTarget, singleton: bool) -> Result<RootKind> {
@@ -167,6 +225,15 @@ fn kind(read: &ReadTransaction, root: EvictionTarget, singleton: bool) -> Result
         return Ok(RootKind::Singleton);
     }
     Ok(RootKind::Ordinary)
+}
+
+fn reference_count(read: &ReadTransaction, root: EvictionTarget) -> Result<u64> {
+    match root {
+        EvictionTarget::Result(id) => {
+            Ok(read.open_multimap_table(RESULT_ACTIONS)?.get(&id.0)?.len())
+        }
+        EvictionTarget::Tree(_) => Ok(1),
+    }
 }
 
 // Every physical owner resolves to one eviction root. Package originals and
@@ -270,6 +337,7 @@ impl Graph {
             partial: BTreeSet::new(),
             by_size: BTreeMap::new(),
             pinned_allocated: 0,
+            analytics: None,
         })
     }
 
@@ -288,7 +356,14 @@ impl Graph {
             let size = size.value();
             let allocated = next_at(&mut allocations, &id.0)?.value();
             let roots = resolver.owners(next_at(&mut references, &id.0)?)?;
-            graph.insert_blob(read, id, size, allocated, roots, &mut touched)?;
+            graph.insert_blob(
+                read,
+                BlobRef { id, size },
+                allocated,
+                roots,
+                None,
+                &mut touched,
+            )?;
         }
         Ok(graph)
     }
@@ -297,6 +372,7 @@ impl Graph {
         &mut self,
         read: &ReadTransaction,
         mut changes: ReclamationChanges,
+        store: &NativeStore,
     ) -> Result<ReclamationChanges> {
         if changes.is_empty() {
             return Ok(changes);
@@ -306,14 +382,41 @@ impl Graph {
         let allocation = crate::store::allocation::allocated(read)?;
         let mut resolver = OwnerReader::new(read)?;
         let mut touched = ReclamationChanges::default();
-        for id in changes.blobs.drain() {
+        let measurements = self
+            .analytics
+            .as_ref()
+            .map(|_| Measurements::new(read, store))
+            .transpose()?;
+        for (id, installed) in changes.blobs.drain() {
             if let Some(size) = blobs.get(&id.0)? {
                 let roots = resolver.owners(owners.get(&id.0)?)?;
                 let allocated = allocation
                     .get(&id.0)?
                     .context("missing indexed allocation")?
                     .value();
-                self.insert_blob(read, id, size.value(), allocated, roots, &mut touched)?;
+                let measurement = if let Some(measurements) = &measurements {
+                    if installed.is_none()
+                        && let Some(previous) =
+                            self.blobs.get(&id).and_then(|blob| blob.measurement)
+                    {
+                        Some(previous)
+                    } else {
+                        Some(measurements.measure(id, installed)?)
+                    }
+                } else {
+                    None
+                };
+                self.insert_blob(
+                    read,
+                    BlobRef {
+                        id,
+                        size: size.value(),
+                    },
+                    allocated,
+                    roots,
+                    measurement,
+                    &mut touched,
+                )?;
             } else {
                 self.remove_blob(id)?;
             }
@@ -322,6 +425,7 @@ impl Graph {
         for root in changes.roots {
             if let Some(state) = self.roots.get_mut(&root) {
                 state.kind = kind(read, root, state.singleton)?;
+                state.references = reference_count(read, root)?;
                 self.dirty_roots.insert(root);
             }
             touched.root(root);
@@ -332,16 +436,18 @@ impl Graph {
     fn insert_blob(
         &mut self,
         read: &ReadTransaction,
-        id: ContentId,
-        size: u64,
+        reference: BlobRef,
         allocated: u64,
         roots: Vec<EvictionTarget>,
+        measurement: Option<Measurement>,
         touched: &mut ReclamationChanges,
     ) -> Result<()> {
+        let BlobRef { id, size } = reference;
         if let Some(old) = self.blobs.get_mut(&id)
             && self.groups[&old.group].owners.as_ref() == roots.as_slice()
         {
-            if old.allocated != allocated || old.size != size {
+            if old.allocated != allocated || old.size != size || old.measurement != measurement {
+                let previous = *old;
                 let group = self
                     .groups
                     .get_mut(&old.group)
@@ -349,72 +455,31 @@ impl Graph {
                 group.stats.remove(*old, self.generation);
                 old.size = size;
                 old.allocated = allocated;
+                old.measurement = measurement;
+                if let Some(totals) = self.analytics.as_mut() {
+                    totals.replace(previous, *old, self.generation);
+                }
                 old.value = demand_value(old.demand, size, self.anchor);
                 group.stats.add(*old, self.generation);
                 self.dirty_groups.insert(old.group);
             }
             return Ok(());
         }
+        let previous = self.blobs.get(&id).copied();
         self.remove_blob(id)?;
-        let group = if let Some(&group) = self.owner_groups.get(roots.as_slice()) {
-            group
-        } else {
-            let group = self.next_group;
-            self.next_group = self
-                .next_group
-                .checked_add(1)
-                .context("eviction group identity overflow")?;
-            let owners: Owners = roots.into();
-            for &root in owners.iter() {
-                if let std::collections::hash_map::Entry::Vacant(entry) = self.roots.entry(root) {
-                    // Tree identity is immutable. Derive singleton classification
-                    // once per root, not once per blob on every pressure pass.
-                    let singleton = match root {
-                        EvictionTarget::Tree(tree) => {
-                            read.open_table(SINGLETON_TREES)?.get(&tree.0)?.is_some()
-                        }
-                        EvictionTarget::Result(_) => false,
-                    };
-                    entry.insert(RootState {
-                        groups: BTreeSet::new(),
-                        singleton,
-                        kind: kind(read, root, singleton)?,
-                        usage: None,
-                        pinned: false,
-                        utility: 0,
-                        last_used: 0,
-                        partial: None,
-                    });
-                    touched.root(root);
-                }
-                self.roots
-                    .get_mut(&root)
-                    .context("missing reclamation state: inserted root")?
-                    .groups
-                    .insert(group);
-            }
-            self.owner_groups.insert(Arc::clone(&owners), group);
-            self.groups.insert(
-                group,
-                Group {
-                    owners,
-                    stats: GroupStats::default(),
-                    blocked: false,
-                    reported_pinned: 0,
-                    reported_eligible: 0,
-                    rank: None,
-                },
-            );
-            group
-        };
+        let group = self.ensure_group(read, roots, touched)?;
         let blob = BlobState {
             group,
             size,
             allocated,
-            demand: [None; 2],
-            pinned: false,
-            value: 0,
+            measurement,
+            demand: previous.map_or([None; 2], |blob| blob.demand),
+            pinned: previous.is_some_and(|blob| blob.pinned),
+            value: previous.map_or(0, |blob| blob.value),
         };
+        if let Some(totals) = self.analytics.as_mut() {
+            totals.add(blob, self.generation);
+        }
         self.groups
             .get_mut(&group)
             .context("missing reclamation state: known group")?
@@ -425,10 +490,72 @@ impl Graph {
         Ok(())
     }
 
+    fn ensure_group(
+        &mut self,
+        read: &ReadTransaction,
+        roots: Vec<EvictionTarget>,
+        touched: &mut ReclamationChanges,
+    ) -> Result<GroupId> {
+        if let Some(&group) = self.owner_groups.get(roots.as_slice()) {
+            return Ok(group);
+        }
+        let group = self.next_group;
+        self.next_group = self
+            .next_group
+            .checked_add(1)
+            .context("eviction group identity overflow")?;
+        let owners: Owners = roots.into();
+        for &root in owners.iter() {
+            if let std::collections::hash_map::Entry::Vacant(entry) = self.roots.entry(root) {
+                // Tree identity is immutable. Derive singleton classification
+                // once per root, not once per blob on every pressure pass.
+                let singleton = match root {
+                    EvictionTarget::Tree(tree) => {
+                        read.open_table(SINGLETON_TREES)?.get(&tree.0)?.is_some()
+                    }
+                    EvictionTarget::Result(_) => false,
+                };
+                entry.insert(RootState {
+                    groups: BTreeSet::new(),
+                    references: reference_count(read, root)?,
+                    singleton,
+                    kind: kind(read, root, singleton)?,
+                    usage: None,
+                    pinned: false,
+                    utility: 0,
+                    last_used: 0,
+                    partial: None,
+                });
+                touched.root(root);
+            }
+            self.roots
+                .get_mut(&root)
+                .context("missing reclamation state: inserted root")?
+                .groups
+                .insert(group);
+        }
+        self.owner_groups.insert(Arc::clone(&owners), group);
+        self.groups.insert(
+            group,
+            Group {
+                owners,
+                stats: GroupStats::default(),
+                blocked: false,
+                reported_pinned: 0,
+                reported_eligible: 0,
+                rank: None,
+            },
+        );
+        Ok(group)
+    }
+
     fn remove_blob(&mut self, id: ContentId) -> Result<()> {
         let Some(blob) = self.blobs.remove(&id) else {
             return Ok(());
         };
+        if let Some(totals) = self.analytics.as_mut() {
+            totals.remove(blob, self.generation);
+        }
         let group = self
             .groups
             .get_mut(&blob.group)
@@ -505,17 +632,21 @@ impl Graph {
         demand: [Option<UsageRecord>; 2],
         pinned: bool,
     ) -> Result<()> {
-        if let Some(blob) = self.blobs.get_mut(&id)
-            && update_blob(
+        if let Some(blob) = self.blobs.get_mut(&id) {
+            let previous = *blob;
+            if update_blob(
                 blob,
                 demand,
                 pinned,
                 self.anchor,
                 self.generation,
                 &mut self.groups,
-            )?
-        {
-            self.dirty_groups.insert(blob.group);
+            )? {
+                self.dirty_groups.insert(blob.group);
+                if let Some(totals) = self.analytics.as_mut() {
+                    totals.replace(previous, *blob, self.generation);
+                }
+            }
         }
         Ok(())
     }
@@ -535,6 +666,7 @@ impl Graph {
         pinned_roots: &HashSet<EvictionTarget>,
     ) -> Result<()> {
         for (&id, blob) in &mut self.blobs {
+            let previous = *blob;
             let demand = DemandKind::ALL.map(|kind| usage.get(&UsageRoot::Blob(id, kind)).copied());
             if update_blob(
                 blob,
@@ -545,6 +677,9 @@ impl Graph {
                 &mut self.groups,
             )? {
                 self.dirty_groups.insert(blob.group);
+                if let Some(totals) = self.analytics.as_mut() {
+                    totals.replace(previous, *blob, self.generation);
+                }
             }
         }
         for (&root, state) in &mut self.roots {
@@ -595,7 +730,7 @@ impl Graph {
         // Ranking, graph updates and database lookups happen outside it.
         let blobs = touched
             .blobs
-            .into_iter()
+            .into_keys()
             .filter(|id| self.blobs.contains_key(id))
             .map(|id| {
                 (
@@ -849,11 +984,11 @@ fn update_blob(
     let group = groups
         .get_mut(&blob.group)
         .context("missing observed blob group")?;
-    group.stats.remove(*blob, generation);
+    group.stats.remove_eligible(*blob, generation);
     blob.demand = demand;
     blob.pinned = pinned;
     blob.value = value;
-    group.stats.add(*blob, generation);
+    group.stats.add_eligible(*blob, generation);
     Ok(true)
 }
 

@@ -2,7 +2,7 @@
 //! Retained content is metered in allocated filesystem blocks. Staging
 //! reservations are prospective capacity, not stored content measurements.
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     io::{self, Read},
     sync::{
         Arc, OnceLock, TryLockError, Weak,
@@ -13,15 +13,12 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, ensure};
 
-use redb::{ReadableDatabase, ReadableMultimapTable, ReadableTable};
+use redb::{ReadableDatabase, ReadableTable};
 use serde::{Deserialize, Serialize};
 
 #[cfg(test)]
-use super::Eviction;
-use super::{
-    BLOB_ROOTS, Inner, NativeStore, PACKAGES, RESULT_ACTIONS, RESULTS, TREES, encoding,
-    packages::PackageRecord, persist_usage,
-};
+use super::{Eviction, encoding};
+use super::{Inner, NativeStore, RESULTS, TREES, persist_usage};
 use crate::{ActionKey, BlobRef, ContentId, ResultId, SpacePolicy, TreeId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -518,21 +515,13 @@ impl NativeStore {
         Ok(budget)
     }
 
-    /// Build a bounded residency summary from a consistent live-blob index snapshot.
+    /// Return a bounded residency summary of committed live membership.
+    /// Unchanged snapshots are shared; ordinary updates apply only membership
+    /// deltas, with full reconstruction on resize or journal overflow.
     /// # Errors
     /// Returns an error for index failure.
     pub fn blob_residency(&self) -> Result<Option<crate::BlobResidency>> {
-        use redb::ReadableTableMetadata;
-        let read = self.inner.db.begin_read()?;
-        let blobs = read.open_table(super::BLOBS)?;
-        let Some(mut summary) = crate::BlobResidency::for_count(blobs.len()?) else {
-            return Ok(None);
-        };
-        for entry in blobs.iter()? {
-            let (id, _) = entry?;
-            summary.insert(ContentId(*id.value()));
-        }
-        Ok(Some(summary))
+        self.inner.reclamation_changes.residency(&self.inner.db)
     }
 
     /// Credit a proven access only if the corresponding immutable root is

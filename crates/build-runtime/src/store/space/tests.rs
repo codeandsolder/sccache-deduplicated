@@ -1800,6 +1800,88 @@ fn residency_snapshot_tracks_live_outputs_across_eviction_and_restart() -> Resul
 }
 
 #[test]
+fn residency_tracks_owner_changes_and_pending_resurrection() -> Result<()> {
+    let dir = crate::store::immediate_allocation_tempdir()?;
+    let store = NativeStore::open(dir.path())?;
+    let data = b"shared inventory member";
+    let stage = store.stage(&data[..])?;
+    let blob = stage.reference();
+    let singleton = NativeStore::blob_retention_manifest(blob)?;
+    let first = store.publish_tree(&singleton, vec![stage])?;
+    let before = store.blob_residency()?.context("inventory missing")?;
+    let mut second_tree = singleton.clone();
+    second_tree.root.mode = 0o700;
+    let second = store.publish_tree(&second_tree, vec![])?;
+    assert_eq!(
+        store.blob_residency()?.context("inventory missing")?,
+        before
+    );
+    assert!(matches!(store.evict_tree(first)?, Eviction::Removed { .. }));
+    assert_eq!(
+        store.blob_residency()?.context("inventory missing")?,
+        before
+    );
+    // Retire the last owner and resurrect pending content before refreshing.
+    assert!(matches!(
+        store.evict_tree(second)?,
+        Eviction::Removed { .. }
+    ));
+    let restored = store.publish_tree(&singleton, vec![])?;
+    assert_eq!(
+        store.blob_residency()?.context("inventory missing")?,
+        before
+    );
+    assert!(matches!(
+        store.evict_tree(restored)?,
+        Eviction::Removed { .. }
+    ));
+    let empty = store.blob_residency()?.context("inventory missing")?;
+    assert!(!empty.may_contain(blob.id));
+    assert!(before.may_contain(blob.id));
+    // Resurrection after a refresh is an insertion, not a second owner.
+    store.publish_tree(&singleton, vec![])?;
+    assert!(
+        store
+            .blob_residency()?
+            .context("inventory missing")?
+            .may_contain(blob.id)
+    );
+    Ok(())
+}
+
+#[test]
+fn residency_remains_complete_through_capacity_changes() -> Result<()> {
+    let dir = crate::store::immediate_allocation_tempdir()?;
+    let store = NativeStore::open(dir.path())?;
+    let mut actions = Vec::new();
+    let mut ids = Vec::new();
+    for index in 0..96 {
+        let name = format!("residency member {index}");
+        actions.push(publish(&store, &name)?);
+        ids.push(ContentId::of(name.as_bytes()));
+        // Refresh on both sides of the initial capacity limit, with
+        // subsequent insertions applied to the new filter.
+        if [31, 63, 95].contains(&index) {
+            let snapshot = store.blob_residency()?.context("inventory missing")?;
+            assert!(ids.iter().all(|&id| snapshot.may_contain(id)));
+        }
+    }
+    for action in actions.drain(..80) {
+        assert!(matches!(store.evict(action)?, Eviction::Removed { .. }));
+    }
+    let snapshot = store.blob_residency()?.context("inventory missing")?;
+    assert!(ids[80..].iter().all(|&id| snapshot.may_contain(id)));
+    assert!(
+        ids[..80]
+            .iter()
+            .filter(|&&id| snapshot.may_contain(id))
+            .count()
+            < 5
+    );
+    Ok(())
+}
+
+#[test]
 fn observation_does_not_reclaim_or_wait_for_admission() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let store = NativeStore::open_managed(1, temp.path(), temp.path(), policy())?;
