@@ -41,10 +41,13 @@ impl Measurements {
         // Committed physical lengths already belong to the immutable index.
         // Reopening every inode on analytics initialization cannot add a
         // useful size measurement; repairs update the same layout transaction.
-        let stored = Some(match installed {
+        let length = match installed {
             Some(length) => length,
             None => Inner::indexed_layout(&self.layouts, id)?.physical_len,
-        });
+        };
+        // Missing files encountered during layout migration have no measured
+        // physical length. Do not turn the invalid-record sentinel into bytes.
+        let stored = (length != u64::MAX).then_some(length);
         Ok(Measurement {
             stored,
             birth: self.birth.get(&id.0)?.map_or(0, |value| value.value()),
