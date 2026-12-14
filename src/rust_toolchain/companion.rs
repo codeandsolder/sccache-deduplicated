@@ -1,5 +1,7 @@
 //! Package a previously qualified native Clippy bundle as a Rust installer
-//! component. The archive is bound to the exact official compiler archive,
+//! component.
+//!
+//! The archive is bound to the exact official compiler archive,
 //! not to a mutable channel or the installed Rustup inventory.
 use super::{Channel, read_metadata};
 use crate::{
