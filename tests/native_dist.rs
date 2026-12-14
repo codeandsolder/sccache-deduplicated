@@ -4007,7 +4007,7 @@ fn run_rust_link_argument_audit(
             "-Copt-level=2",
         ])?,
     );
-    assert_eq!(first.len(), 2, "expected split codegen and link: {first:?}");
+    assert_eq!(first.len(), 1, "expected one compiler action: {first:?}");
     assert!(first.iter().all(|(_, source)| source == "worker"));
     assert_eq!(
         second,
@@ -4015,7 +4015,7 @@ fn run_rust_link_argument_audit(
             .into_iter()
             .map(|(key, _)| (key, "hit".into()))
             .collect::<Vec<_>>(),
-        "both stages must reuse the canonical result"
+        "the linked result must reuse the canonical key"
     );
     assert_eq!(bytes, reused);
     let (changed, changed_bytes) = compile(&[
@@ -8692,7 +8692,7 @@ fn build_extern_fixture(fixture: &DirectCompilerFixture<'_>, name: &str, value: 
     Ok(())
 }
 
-/// A changed unused explicit dependency must not invalidate Rust codegen.
+/// A changed unused explicit dependency must not invalidate the linked Rust result.
 /// The final link consumes the exact selected archive, even after relocation.
 fn native_rust_unused_extern_replay(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
     let cwd = fixture.cwd;
@@ -8735,15 +8735,13 @@ fn native_rust_unused_extern_replay(fixture: &DirectCompilerFixture<'_>) -> Resu
     let second = compile()?;
     let a = action_reports(&first)?;
     let b = action_reports(&second)?;
-    assert_eq!(a.len(), 2, "cold split link: {a:?}");
-    assert_eq!(b.len(), 2, "warm split link: {b:?}");
-    assert_eq!(a[0].0, b[0].0, "unused extern invalidated codegen");
-    assert_eq!(b[0].1, "hit");
+    assert_eq!(a.len(), 1, "cold linked action: {a:?}");
+    assert_eq!(b.len(), 1, "warm linked action: {b:?}");
     assert_eq!(
-        a.last().context("link action")?.0,
-        b.last().context("link action")?.0
+        a[0].0, b[0].0,
+        "unused extern invalidated the linked result"
     );
-    assert_eq!(b.last().context("link action")?.1, "hit");
+    assert_eq!(b[0].1, "hit");
     assert_eq!(initial, fs::read(&binary)?);
     assert!(String::from_utf8_lossy(&second.stderr).contains("extern crate `unused` is unused"));
     build_extern_fixture(fixture, "used", 43)?;
@@ -8779,7 +8777,7 @@ fn verify_extern_relocation(
         })
         .collect::<Vec<_>>();
     let compile = || fixture.run(&fixture.rustc, &relocated, None);
-    // The old .rlink cannot be replayed: it names a path which no longer exists.
+    // The relocated binding must select the same archive, not its former path.
     let moved = action_reports(&compile()?)?;
     assert_ne!(previous_key, moved[0].0);
     let binary = cwd.join("out/consumer");
@@ -10535,14 +10533,10 @@ fn native_rust_kbuild_host_link_contract() -> Result<()> {
                 let cold = fixture.service.stats()?;
                 let compiled = cold.dist_compiles.values().sum::<usize>()
                     - before.dist_compiles.values().sum::<usize>();
-                if bootstrap.is_none() {
-                    assert_eq!(
-                        compiled, 1,
-                        "stable host link must codegen and link in one distributed action"
-                    );
-                } else {
-                    assert!(compiled > 0);
-                }
+                assert_eq!(
+                    compiled, 1,
+                    "host link must codegen and link in one distributed action"
+                );
                 let first = fs::read(&binary)?;
                 let first_dep = fs::read(&dep)?;
                 assert!(
@@ -10875,8 +10869,8 @@ fn verify_kbuild_sibling_link_roots(fixture: &DirectCompilerFixture<'_>) -> Resu
 }
 
 /// The actual linker selects these outputs, not rustc's file-names query.
-/// Exercise both the staged and live linker, and restore every file from
-/// the same verified action after deletion.
+/// Restore every linker companion from a single cached action after deletion,
+/// regardless of the compiler bootstrap permission.
 fn native_rust_linker_companion_contract(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
     fs::write(
         fixture.cwd.join("aux.c"),
@@ -10897,7 +10891,7 @@ fn native_rust_linker_companion_contract(fixture: &DirectCompilerFixture<'_>) ->
     );
     let archive_bytes =
         fs::read(fixture.cwd.join("libaux_fixture.a")).context("read fixture archive")?;
-    for (mode, bootstrap) in [("split", "1"), ("whole", "-1")] {
+    for (mode, bootstrap) in [("bootstrap-enabled", "1"), ("bootstrap-disabled", "-1")] {
         verify_elf_companion_mode(fixture, &archive_bytes, mode, bootstrap)?;
     }
     Ok(())
@@ -10960,7 +10954,7 @@ fn verify_elf_companion_mode(
         .sum::<usize>();
     let result = run().with_context(|| format!("{mode}: compile/link"))?;
     let reports = action_reports(&result)?;
-    let expected = if mode == "split" { 2 } else { 1 };
+    let expected = 1;
     assert_eq!(reports.len(), expected, "{mode}: {reports:?}");
     let after = fixture
         .service
@@ -11113,7 +11107,7 @@ fn native_rust_linker_companions() -> Result<()> {
 /// partial executable or turn a retry into a distinct planning job.
 fn native_rust_live_link_failure(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
     fs::write(fixture.cwd.join("failure.rs"), b"unsafe extern \"C\" { fn missing_live_link_symbol(); } fn main() { unsafe { missing_live_link_symbol() } }")?;
-    for (mode, bootstrap, jobs) in [("split", "1", 2), ("whole", "-1", 1)] {
+    for (mode, bootstrap) in [("bootstrap-enabled", "1"), ("bootstrap-disabled", "-1")] {
         let output = fixture.cwd.join(mode);
         fs::create_dir(&output)?;
         let binary = output.join("program");
@@ -11155,7 +11149,7 @@ fn native_rust_live_link_failure(fixture: &DirectCompilerFixture<'_>) -> Result<
         let after = native_worker_assignments(fixture.root)?;
         assert_eq!(
             after.difference(&before).count(),
-            jobs,
+            1,
             "{mode}: failed link scheduler jobs"
         );
         let failed = run()?;
@@ -13851,7 +13845,7 @@ fn preprocessing_query_contract(fixture: &DirectCompilerFixture<'_>) -> Result<(
 
 /// GCC's SDK specs select libraries through the caller environment, not
 /// through explicit Rust -L arguments. The selected archive must remain a
-/// link input in both modes, while split codegen remains reusable.
+/// link input regardless of bootstrap permission.
 fn native_rust_sdk_driver_search_environment(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
     let cwd = fixture.cwd;
     let gcc = Path::new("/usr/bin/gcc");
@@ -14755,9 +14749,9 @@ pub fn marker(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
         command.env("LLVM_PROFILE_FILE", &first);
     })?;
     assert!(!String::from_utf8_lossy(&result.stderr).contains("LLVM Profile Error"));
-    // A linked result may report codegen/link stages; compare the complete
-    // cache-key sequence, not a guessed single output action.
+    // Coverage instrumentation does not require separate codegen and link actions.
     let first_reports = action_reports(&result)?;
+    assert_eq!(first_reports.len(), 1);
     fs::remove_file(cwd.join("profile_consumer"))?;
     let result = fixture.run_configured(compiler, &args, None, |command| {
         command.env("LLVM_PROFILE_FILE", &second);
