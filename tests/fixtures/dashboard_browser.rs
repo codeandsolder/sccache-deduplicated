@@ -383,7 +383,7 @@ fn metrics(State(fixture): State<Fixture>, Query(range): Query<Range>) -> Ready<
 }
 
 // A LogsQL-shaped fixture exercises the actual typed proxy, server functions,
-// SSR hydration and browser query/filter handling without a running database.
+// Browser mounting and query/filter handling without a running database.
 const START: u64 = 1_795_788_000_000_000_000;
 
 fn trace_root(context: TraceContext) -> Value {

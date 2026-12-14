@@ -736,8 +736,8 @@ is used. The dashboard remains scheduler-local and read-only.
 
 The optional `scheduler-dashboard` feature adds a read-only Axum listener
 inside the scheduler process. The UI follows rust-web-fullstack: Leptos 0.8
-SSR/WASM hydration, typed Rust server functions, scoped Stylance styles and
-Server-Sent Events. Model-only workspace builds do not require UI dependencies. All release roles
+browser-only WASM rendering, typed JSON HTTP endpoints, scoped Stylance styles and
+Server-Sent Events. The native scheduler serves a static generation-bound bootstrap and has no Leptos dependency. All release roles
 use the same dashboard-capable executable. The distributed wire protocol is unchanged.
 
 Build the native executable and browser assets independently from the same
@@ -782,8 +782,7 @@ invalid metrics URLs. Builds without the feature reject dashboard configuration.
 
 ### Live scheduler data
 
-The initial typed SSR snapshot hydrates once. `GET /api/events` then streams
-a full reset followed by ordered deltas. Worker and job rows are keyed by
+`GET /api/events` supplies the initial full reset followed by ordered deltas. There is no separate snapshot request. Worker and job rows are keyed by
 identity; unchanged rows are not retransmitted just to update their age.
 Scheduler mutations wake the sampler while a native SSE client is connected,
 coalesced to at most ten projections per second. Without viewers only the

@@ -1,4 +1,4 @@
-//! Typed request latency query and timeline data shared by SSR and WASM.
+//! Typed request latency query and timeline data shared by server and browser.
 
 use serde::{Deserialize, Serialize};
 
