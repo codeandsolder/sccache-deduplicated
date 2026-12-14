@@ -102,8 +102,8 @@ const ENABLED_FEATURES_HELP: &str = concat!(
     "                      --cargo-primary -- [Cargo arguments] (exclusive managed runtime)\n",
     "                      --cargo-all -- [Cargo arguments] (normal Cargo retention)\n",
     "  Destination artifacts: cargo --destination-artifacts NEW_DIRECTORY build|test ...\n",
-    "  --cargo-destination-list DIRECTORY\n",
-    "  --cargo-destination-exec DIRECTORY INDEX (--host|--require-device PATH...) [--cwd DIR] -- [arguments]\n\n",
+    "  --native-destination-list DIRECTORY\n",
+    "  --native-destination-exec DIRECTORY INDEX (--host|--require-device PATH...) [--cwd DIR] -- [arguments]\n\n",
     "Peer services and administration: --peer --help (requires dist-server)\n",
     "Execution storage: native CAS"
 );

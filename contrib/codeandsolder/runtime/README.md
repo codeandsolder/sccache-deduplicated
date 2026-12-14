@@ -67,13 +67,13 @@ supported.
 From the repository to build:
 
 ```sh
-sccache-runtime --leased-intermediates -- cargo build --locked
-sccache-runtime --leased-intermediates -- cargo test --locked
+sccache-runtime --host-toolchain -- native-rust build --locked
+sccache-runtime --host-toolchain -- native-rust test --locked
 sccache-runtime -- sccache --cargo-all -- build --locked
 sccache-runtime -- sccache /usr/bin/clang -c source.c -o source.o
 ```
 
-The native Rust frontend has a separate qualification entrypoint:
+The native Rust frontend is the managed Rust entrypoint:
 
 ```sh
 sccache-runtime --host-toolchain --leased-intermediates -- native-rust build --locked
@@ -381,9 +381,7 @@ acceptance, run the declared tools in the immutable profile with
 `--offline`, then run normal managed Cargo tests on each host using the
 registered profile.
 
-To verify the stable Cargo directory contract against the real managed
-daemon, including literal generated paths, nested stock Cargo and parallel
-independent runtime sessions:
+The native-primary script qualifies stable generated paths and isolated sessions. The older stable-Cargo and Cargo-fix scripts explicitly invoke the legacy launcher as separate qualification fixtures pending retirement:
 
 ```sh
 contrib/codeandsolder/runtime/test-stable-cargo sha256:FULL_IMAGE_ID /home/jan/benchmarks/runtime-stable-cargo
@@ -405,7 +403,7 @@ receipts for both Rust and Clippy.
 
 ### Explicit destination-host execution
 
-Ordinary managed Cargo runs and tests execute in the immutable image with
+Ordinary managed native Rust runs and tests execute in the immutable image with
 private device and temporary-file namespaces. Use this mode for software
 validation. A host GPU, accelerator, serial device or other native runtime
 dependency is not implicitly made available to compilation.
@@ -415,8 +413,8 @@ caller-owned directory outside the runtime's private `/tmp`:
 
 ```sh
 cargo --destination-artifacts "$HOME/build/my-project-native" build --locked --example gpu_probe
-sccache --cargo-destination-list "$HOME/build/my-project-native"
-sccache --cargo-destination-exec "$HOME/build/my-project-native" 0     --require-device /dev/dri/renderD128 -- output.png
+sccache --native-destination-list "$HOME/build/my-project-native"
+sccache --native-destination-exec "$HOME/build/my-project-native" 0     --require-device /dev/dri/renderD128 -- output.png
 ```
 
 For integration tests, use `cargo --destination-artifacts DIR test --locked
@@ -426,12 +424,11 @@ execution inherits the destination host's environment, system libraries and
 devices. The runner reports the required device's kernel identity and checks
 access; an application which can select a software adapter must still assert
 its actual selected adapter. Use `--host` explicitly when no specific device
-is required. The default working directory is the original build directory
-for run artifacts and package directory for test builds; `--cwd DIR` overrides
+is required. The default working directory is the selected package directory; `--cwd DIR` overrides
 it. The selected executable replaces the runner process, preserving its
 arguments, streams, signals and exit status.
 
-The destination directory deliberately retains the Cargo-owned build and
+The destination directory deliberately retains the native build and
 target trees, including generated data and executables referenced through
 absolute `OUT_DIR` and `CARGO_BIN_EXE_*` paths. It does not import host system
 libraries or devices into the managed build. The manifest identifies the
@@ -441,7 +438,7 @@ generated output data. Changing identified files or moving the directory
 invalidates execution. Do not treat caller-supplied host files or system
 libraries as immutable build outputs. Delete the explicitly owned directory
 when it is no longer needed. Failed or restarted builds do not publish partial
-bundles; ordinary Cargo retains the existing leased-intermediate behavior.
+bundles; ordinary native builds retain the existing leased-intermediate behavior.
 
 Real acceptance on a GPU host and a host without render devices:
 

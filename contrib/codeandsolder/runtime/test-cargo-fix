@@ -51,7 +51,7 @@ run() {
     (
         cd "$workspace"
         "$here/run" --image "$image" --project-dir "$workspace" --host-toolchain \
-            --leased-intermediates --report-actions -- cargo "+$toolchain" "$@"
+            --leased-intermediates --report-actions -- sccache --cargo-primary -- "+$toolchain" "$@"
     ) > "$root/$label.log" 2>&1 || { cat "$root/$label.log" >&2; return 1; }
     # The primary fix proxy emits its final compiler diagnostics after it
     # applies suggestions. A dependency-only receipt cannot satisfy this.

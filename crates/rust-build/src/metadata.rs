@@ -15,7 +15,7 @@ pub use model::{
 
 use crate::{DependencyKind, Graph, Manifest, Registries, Sources, TargetKind, Workspace};
 use anyhow::{Context, Result, ensure};
-use model::package_id;
+pub use model::package_id;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -79,19 +79,23 @@ impl PackagePaths<'_> {
     }
 }
 
+pub fn target_kind(target: &crate::Target) -> Vec<String> {
+    match target.kind {
+        TargetKind::Library => target.crate_types.clone(),
+        TargetKind::Binary => vec!["bin".into()],
+        TargetKind::Example => vec!["example".into()],
+        TargetKind::Test => vec!["test".into()],
+        TargetKind::Bench => vec!["bench".into()],
+        TargetKind::BuildScript => vec!["custom-build".into()],
+    }
+}
+
 fn target_metadata(manifest: &Manifest, paths: &PackagePaths<'_>) -> Result<Vec<TargetMetadata>> {
     manifest
         .targets
         .iter()
         .map(|target| {
-            let kind = match target.kind {
-                TargetKind::Library => target.crate_types.clone(),
-                TargetKind::Binary => vec!["bin".into()],
-                TargetKind::Example => vec!["example".into()],
-                TargetKind::Test => vec!["test".into()],
-                TargetKind::Bench => vec!["bench".into()],
-                TargetKind::BuildScript => vec!["custom-build".into()],
-            };
+            let kind = target_kind(target);
             let (src_path, source_path) = paths.relative(&target.source)?;
             Ok(TargetMetadata {
                 name: target.name.clone(),
