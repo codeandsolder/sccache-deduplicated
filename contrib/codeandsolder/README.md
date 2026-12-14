@@ -62,8 +62,6 @@ The live paths are:
 /usr/local/bin/cargo
 /usr/local/bin/rustup
 /usr/local/libexec/sccache-client
-/usr/local/libexec/sccache-fix-rustc -> sccache-client
-/usr/local/libexec/sccache-fix-clippy -> sccache-client
 /usr/local/bin/sccache -> ../libexec/sccache-client
 /usr/local/libexec/sccache-cmake-launcher
 /etc/sccache/wrapper.conf
