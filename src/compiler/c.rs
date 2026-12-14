@@ -465,21 +465,27 @@ fn verify_gcc_frontend_state(
         let query = |flags: &[OsString]| -> Result<Vec<u8>> {
             // -Q is a driver option; cc1 itself prints effective values
             // when not passed -quiet. Help exits before preprocessing/codegen.
-            let mut command = process::Command::new(frontend);
-            command
-                .arg("-")
-                .args(flags)
-                .args([
-                    "--help=target",
-                    "--help=params",
-                    "--help=undocumented",
-                    "-o",
-                    "/dev/null",
-                ])
-                .current_dir(cwd)
-                .env_clear()
-                .envs(environment.iter().cloned());
-            let output = super::compiler_query::capture_bounded(command, cwd, None)?;
+            let arguments = std::iter::once(OsString::from("-"))
+                .chain(flags.iter().cloned())
+                .chain(
+                    [
+                        "--help=target",
+                        "--help=params",
+                        "--help=undocumented",
+                        "-o",
+                        "/dev/null",
+                    ]
+                    .map(OsString::from),
+                )
+                .collect();
+            let output = super::compiler_query::run_sync(
+                frontend,
+                cwd,
+                environment.iter().cloned(),
+                arguments,
+                None,
+                super::compiler_query::Reuse::InstalledInformation,
+            )?;
             ensure!(
                 output.status.success() && !output.stdout.is_empty(),
                 "GCC effective target query failed: {}",
