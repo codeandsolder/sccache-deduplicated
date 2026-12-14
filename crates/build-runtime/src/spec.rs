@@ -1702,7 +1702,13 @@ mod tests {
         let mut second = initial.clone();
         second.root.id = TreeId([9; 32]);
         second.root.recipe.layers[0].tree = TreeId([12; 32]);
-        assert_ne!(key(&initial)?, key(&second)?);
+        // Different speculative roots must consult the same discovery
+        // history. Their exact worker declarations still differ.
+        assert_eq!(key(&initial)?, key(&second)?);
+        assert_ne!(
+            initial.action_request()?.declaration_digest()?,
+            second.action_request()?.declaration_digest()?
+        );
         let evidence = ContentId::of(b"same verified namespace");
         initial.resolve_dependencies(Some(evidence))?;
         second.resolve_dependencies(Some(evidence))?;

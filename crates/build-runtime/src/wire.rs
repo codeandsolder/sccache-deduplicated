@@ -503,15 +503,15 @@ impl ActionRequest {
                 .all(|layer| self.input_trees.contains(&layer.tree)),
             "native root recipe references an undeclared input"
         );
-        // An observed execution uses the exact root for admission and
-        // attempt approval. A completed receipt instead binds the
-        // selected namespace, including metadata and negative witnesses.
+        // Runtime discovery groups are indexed by the command and output
+        // contract, not the speculative root. Every candidate is replayed
+        // against the current caller and admitted under its verified closure.
+        // Exact roots remain in allocation declarations and attempt approval.
+        // Only a static execution has no receipt with which to refine its
+        // input identity.
         if !opaque
             && self.result_fingerprint.is_none()
-            && !matches!(
-                self.runtime_dependencies,
-                RuntimeDependencies::Verified { .. }
-            )
+            && self.runtime_dependencies == RuntimeDependencies::Static
         {
             ensure!(
                 fingerprint
