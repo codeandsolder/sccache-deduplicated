@@ -36,7 +36,7 @@ impl<'a> Layout<'a> {
                 Some(ArgData::CodeGen(option))
                     if super::super::option_is(&option.key, "extra-filename") =>
                 {
-                    extra = option.value.as_deref().unwrap_or_default()
+                    extra = option.value.as_deref().unwrap_or_default();
                 }
                 _ => {}
             }
@@ -46,7 +46,7 @@ impl<'a> Layout<'a> {
         }
         let directory = output_file.map_or_else(
             || parsed.output_dir.clone(),
-            |file| file.parent().unwrap_or(Path::new("")).to_owned(),
+            |file| file.parent().unwrap_or_else(|| Path::new("")).to_owned(),
         );
         let single =
             output_file.filter(|_| emits.values().filter(|path| path.is_none()).count() <= 1);
@@ -68,9 +68,9 @@ impl<'a> Layout<'a> {
         target: Option<&LinkTargetSpec>,
         exact: bool,
     ) -> Option<BTreeSet<PathBuf>> {
-        let stem = self
-            .output_file
-            .map_or(configured_name.unwrap_or(input_stem), |file| {
+        let stem = self.output_file.map_or_else(
+            || configured_name.unwrap_or(input_stem),
+            |file| {
                 if file == Path::new("-") {
                     ""
                 } else {
@@ -78,7 +78,8 @@ impl<'a> Layout<'a> {
                         .and_then(|stem| stem.to_str())
                         .unwrap_or_default()
                 }
-            });
+            },
+        );
         let metadata_name = configured_name.map_or_else(|| stem.replace('-', "_"), str::to_owned);
         let mut paths = BTreeSet::new();
         for (&kind, &explicit) in &self.emits {
