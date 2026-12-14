@@ -122,6 +122,39 @@ impl Invocation {
         }
     }
 
+    /// Discover source dependencies with the actual effective frontend flags,
+    /// without injecting driver bookkeeping into source observations.
+    pub(super) fn source_probe(&self, arguments: &mut Vec<OsString>) {
+        if self.mode != Mode::Rustc {
+            arguments.insert(0, "--rustc".into());
+            arguments.extend(self.arguments.iter().cloned());
+        }
+    }
+
+    /// The pinned driver registers these dependencies for Cargo even when
+    /// the program itself never observes them.
+    pub(super) fn driver_dependencies(
+        &self,
+        environment: &[(OsString, OsString)],
+    ) -> super::EnvDependencies {
+        if self.mode == Mode::Rustc {
+            return Vec::new();
+        }
+        let names = ["CLIPPY_ARGS", "CLIPPY_CONF_DIR"];
+        names
+            .into_iter()
+            .filter(|name| *name == "CLIPPY_ARGS" || self.enabled())
+            .map(|name| {
+                let value = environment
+                    .iter()
+                    .rev()
+                    .find(|(key, _)| key == name)
+                    .map(|(_, value)| value.clone());
+                (name.into(), value)
+            })
+            .collect()
+    }
+
     /// The compiler does not list response files in dep-info. They are
     /// nevertheless inputs to the effective driver argument sequence.
     pub(super) fn response_inputs(

@@ -15492,7 +15492,7 @@ fn compile_clippy_workspace_lease(
                 .current_dir(workspace)
                 .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
                 .env("SCCACHE_CANONICAL_BUILD_ROOT", workspace)
-                .env("CARGO_TARGET_DIR", lease)
+                .env_remove("CARGO_TARGET_DIR")
                 .env("CARGO_MANIFEST_DIR", workspace)
                 .env("CARGO_MANIFEST_PATH", workspace.join("Cargo.toml"))
                 .env("CARGO", fixture.root.join("nonexistent-cargo"))

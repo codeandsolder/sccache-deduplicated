@@ -884,6 +884,39 @@ fn unescape_dep_env(s: &str) -> String {
     out
 }
 
+/// Add driver bookkeeping to caller dep-info without conflating it with
+/// observations of the Rust program's environment.
+fn append_driver_dep_info(
+    text: &mut String,
+    source: &EnvDependencies,
+    driver: &EnvDependencies,
+) -> Result<()> {
+    for (name, value) in driver {
+        if source.iter().any(|(key, _)| key == name) {
+            continue;
+        }
+        let escape = |value: &OsStr| -> Result<String> {
+            Ok(value
+                .to_str()
+                .context("non-UTF8 Clippy dependency")?
+                .replace('\\', "\\\\")
+                .replace('\n', "\\n")
+                .replace('\r', "\\r"))
+        };
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str("# env-dep:");
+        text.push_str(&escape(name)?);
+        if let Some(value) = value {
+            text.push('=');
+            text.push_str(&escape(value)?);
+        }
+        text.push('\n');
+    }
+    Ok(())
+}
+
 /// Derive the real compilation's dep-info from the dep-info-only prepass.
 ///
 /// The prepass target is temporary and must never be cached or copied verbatim.
@@ -4626,13 +4659,18 @@ where
                 || !self.parsed_args.crate_link_paths.is_empty();
             let trace_reads =
                 native_discovery && (known_opaque || !binary_dependencies || may_load_externs);
+            let mut probe_arguments = filtered_arguments.clone();
+            let source_clippy = clippy_invocation.as_ref().filter(|_| !known_opaque);
+            if let Some(invocation) = source_clippy {
+                invocation.source_probe(&mut probe_arguments);
+            }
             let (
                 ParsedDepFile {
                     files: mut source_files,
                     observed_files,
                     absolute_prerequisites,
                     mut env_deps,
-                    text: dep_info_text,
+                    text: mut dep_info_text,
                     linked_outputs,
                 },
                 libraries,
@@ -4647,7 +4685,7 @@ where
                     creator,
                     crate_name: &self.parsed_args.crate_name,
                     executable: &self.executable,
-                    arguments: &filtered_arguments,
+                    arguments: &probe_arguments,
                     cwd: &cwd,
                     env_vars: &env_vars,
                     pool,
@@ -4685,6 +4723,17 @@ where
                     .filter(|path| path.is_dir())
                     .cloned(),
             );
+            if let Some(invocation) = source_clippy {
+                let driver = invocation.driver_dependencies(&env_vars);
+                append_driver_dep_info(&mut dep_info_text, &env_deps, &driver)?;
+                // Without a qualified policy snapshot the configuration path
+                // itself still participates in the execution identity.
+                let unqualified = driver
+                    .into_iter()
+                    .filter(|(name, _)| name == "CLIPPY_CONF_DIR" && clippy_policy.is_none())
+                    .collect();
+                merge_declared_rust_environment(&mut env_deps, &mut observed, unqualified);
+            }
             if native_discovery && opaque {
                 merge_declared_rust_environment(
                     &mut env_deps,
@@ -4692,9 +4741,6 @@ where
                     opaque_environment_dependencies(&env_vars),
                 );
             }
-            // Driver-added Clippy environment records can also be genuine
-            // source observations. Keep them instead of running rustc again
-            // in passthrough mode to distinguish the two.
             merge_declared_rust_environment(&mut env_deps, &mut observed, declared_environment);
             #[cfg(feature = "dist-client")]
             let binary_inputs = if precise_dependencies {
