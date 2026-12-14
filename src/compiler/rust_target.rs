@@ -11,16 +11,21 @@ use crate::mock_command::CommandCreatorSync;
 
 const TARGET_PATH: &str = "RUST_TARGET_PATH";
 
-/// The linker-facing fields of rustc's resolved target specification.
+/// The linker and output-naming fields of rustc's resolved target specification.
 /// Deserialize the compiler's catalog directly into these compact records;
 /// unneeded target options never enter the retained metadata.
-#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub(super) struct LinkTargetSpec {
     pub linker: Option<String>,
     pub linker_flavor: Option<String>,
     pub os: Option<String>,
     pub arch: Option<String>,
+    pub dll_prefix: Option<String>,
+    pub dll_suffix: Option<String>,
+    pub staticlib_prefix: Option<String>,
+    pub staticlib_suffix: Option<String>,
+    pub exe_suffix: Option<String>,
 }
 
 pub(super) enum ResolvedTarget {

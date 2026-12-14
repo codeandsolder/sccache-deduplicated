@@ -3327,22 +3327,42 @@ fn trace_rust_single_execution_pair(
         ),
     )?;
     let extern_arg = format!("trace_identity={}/libtrace_identity.so", target.display());
-    let artifact = target.join("trace_linked");
+    for (name, stable) in [("trace_linked", false), ("trace_stable_linked", true)] {
+        trace_rust_linked_result_pair(root, &target, &extern_arg, name, stable, command)?;
+        verify_rust_single_execution_traces(collector, name)?;
+    }
+    Ok(())
+}
+
+fn trace_rust_linked_result_pair(
+    root: &Path,
+    target: &Path,
+    extern_arg: &str,
+    crate_name: &str,
+    stable: bool,
+    command: impl Fn(&[&str]) -> Command,
+) -> Result<()> {
+    let artifact = target.join(crate_name);
+    let out_dir = target.to_str().context("output directory")?;
     let mut previous = None;
     for outcome in ["worker", "hit"] {
         let before = native_worker_assignments(root)?;
-        let result = command(&[
+        let mut invocation = command(&[
             "--edition=2024",
-            "--crate-name=trace_linked",
+            "--crate-name",
+            crate_name,
             "--crate-type=bin",
             "--emit=link,dep-info",
             "--out-dir",
             out_dir,
             "--extern",
-            &extern_arg,
+            extern_arg,
             "main.rs",
-        ])
-        .output()?;
+        ]);
+        if stable {
+            invocation.env("RUSTC_BOOTSTRAP", "-1");
+        }
+        let result = invocation.output()?;
         ensure!(
             result.status.success(),
             "linked Rust request failed: {}",
@@ -3368,14 +3388,14 @@ fn trace_rust_single_execution_pair(
         previous = Some((reports[0].0.clone(), bytes));
         fs::remove_file(&artifact)?;
     }
-    verify_rust_single_execution_traces(collector)
+    Ok(())
 }
 
-fn verify_rust_single_execution_traces(collector: &TraceCollector) -> Result<()> {
+fn verify_rust_single_execution_traces(collector: &TraceCollector, crate_name: &str) -> Result<()> {
     let linked = |span: &opentelemetry_proto::tonic::trace::v1::Span, outcome: &str| {
         span.name == "compile"
             && span.parent_span_id.is_empty()
-            && trace_attribute(span, "sccache.output").as_deref() == Some("trace_linked")
+            && trace_attribute(span, "sccache.output").as_deref() == Some(crate_name)
             && trace_attribute(span, "sccache.outcome").as_deref() == Some(outcome)
     };
     let spans = collector.collect(|spans| {
