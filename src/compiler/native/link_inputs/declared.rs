@@ -95,8 +95,10 @@ impl LinkInputs {
             return Ok(Fragment::default());
         };
         let options = crate::compiler::rust::native_link_discovery(arguments)?;
-        let mut fragment = Fragment::default();
-        fragment.native_search = options.native_search;
+        let mut fragment = Fragment {
+            native_search: options.native_search,
+            ..Fragment::default()
+        };
         fragment
             .search
             .extend(fragment.native_search.iter().cloned());
