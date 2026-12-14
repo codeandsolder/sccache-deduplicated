@@ -112,11 +112,17 @@ enum FileBacking {
 }
 
 impl FileBacking {
-    fn open(lease: &TreeLease, blob: BlobRef, reader: BlobReader) -> Result<Self> {
+    fn open(lease: &TreeLease, blob: BlobRef) -> Result<Self> {
+        // A completed spool owns admitted immutable bytes independently
+        // of the physical representation in the durable store.
+        let cache = &lease.data.inner.decoded_spools;
+        if let Some(spool) = cache.ready(blob)? {
+            return Ok(Self::Decoded(spool));
+        }
+        let reader = lease.open_decoded(blob.id)?;
         if !reader.is_encoded() {
             return Ok(Self::Raw(reader.into_file()));
         }
-        let cache = &lease.data.inner.decoded_spools;
         match cache.open_blocking(blob, &reader) {
             Ok(spool) => Ok(Self::Decoded(spool)),
             Err(error)
@@ -273,9 +279,9 @@ impl VirtualFs {
         blob: BlobRef,
         reply: &ReplyOpen,
     ) -> Result<Arc<OpenedBacking>> {
-        // Even a decoded cache hit must refer to an available, verified
-        // physical CAS object. Never hide a missing or corrupted source.
-        let reader = self.lease.open_decoded(blob.id)?;
+        // A live backing owns the admitted immutable content and the
+        // kernel registration. Reopening its pathname would prove nothing
+        // about the descriptor actually serving this inode.
         let mut opened = node
             .opened
             .lock()
@@ -283,7 +289,7 @@ impl VirtualFs {
         if let Some(backing) = opened.upgrade() {
             return Ok(backing);
         }
-        let data = FileBacking::open(&self.lease, blob, reader)?;
+        let data = FileBacking::open(&self.lease, blob)?;
         let passthrough = if self.passthrough {
             if let Some(file) = data.file()? {
                 match reply.open_backing(file) {
@@ -1654,6 +1660,42 @@ mod tests {
         worker.join().expect("eviction worker panicked");
         assert!(matches!(result??, Eviction::Removed { .. }));
         assert!(!root.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn completed_decoded_backing_is_independent_of_source_path() -> Result<()> {
+        let temp = crate::store::immediate_allocation_tempdir()?;
+        let store = NativeStore::open(&temp.path().join("store"))?;
+        let bytes = b"shared immutable backing".repeat(4096);
+        let stage = store.stage(bytes.as_slice())?;
+        let blob = stage.reference();
+        let tree =
+            store.publish_tree_pinned(&NativeStore::blob_retention_manifest(blob)?, vec![stage])?;
+        let first = FileBacking::open(&tree, blob)?;
+        let source = store.inner.encoded_blob_path(blob.id);
+        let moved = temp.path().join("moved-source");
+        // The already admitted decoded bytes remain available to a second
+        // execution view, even when the source name is unavailable.
+        fs::rename(&source, &moved)?;
+        let reopened = FileBacking::open(&tree, blob);
+        fs::rename(&moved, &source)?;
+        let reopened = reopened?;
+        assert_eq!(
+            reopened.read(blob.size, 0, u32::try_from(blob.size)?)?,
+            bytes
+        );
+        let first_inode = first
+            .file()?
+            .context("missing first backing")?
+            .metadata()?
+            .ino();
+        let second_inode = reopened
+            .file()?
+            .context("missing reopened backing")?
+            .metadata()?
+            .ino();
+        assert_eq!(first_inode, second_inode);
         Ok(())
     }
 
