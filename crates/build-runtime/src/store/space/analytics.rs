@@ -113,6 +113,59 @@ mod tests {
     use std::{collections::BTreeMap, io::Cursor};
 
     #[test]
+    fn demand_histograms_follow_observations_and_retirement() -> Result<()> {
+        use crate::store::space::DemandKind;
+        let temp = crate::store::immediate_allocation_tempdir()?;
+        let store = NativeStore::open(temp.path())?;
+        let staged = store.stage(Cursor::new(b"observed bytes"))?;
+        let blob = staged.reference();
+        let stored_bytes = staged.metadata.len();
+        let allocated_bytes = staged.allocated_bytes();
+        let tree = NativeStore::blob_retention_manifest(blob)?;
+        let id = store.publish_tree(&tree, vec![staged])?;
+        let initial = store.cache_distribution()?;
+        assert_eq!(initial.total.stored_bytes, stored_bytes);
+        assert_eq!(initial.total.allocated_bytes, allocated_bytes);
+        assert_eq!(initial.input_demand.in_epoch.objects, 0);
+        let generation = store.inner.demand_generation;
+        {
+            let mut pins = store.inner.lock_pins()?;
+            pins.touch_blob(
+                blob.id,
+                DemandKind::Input,
+                now_ms().saturating_sub(7_200_000),
+                generation,
+            );
+        }
+        let older = store.cache_distribution()?;
+        assert_eq!(older.input_demand.in_epoch.objects, 1);
+        assert_eq!(older.input_demand.in_epoch.touches, 1);
+        assert_eq!(older.input_demand.age_seconds[0].upper, Some(86_400));
+        {
+            let mut pins = store.inner.lock_pins()?;
+            pins.touch_blob(blob.id, DemandKind::Input, now_ms(), generation);
+            pins.touch_blob(blob.id, DemandKind::Delivery, now_ms(), generation);
+        }
+        let latest = store.cache_distribution()?;
+        assert_eq!(latest.input_demand.in_epoch.touches, 2);
+        assert_eq!(latest.delivery_demand.in_epoch.touches, 1);
+        assert_eq!(latest.input_demand.age_seconds.len(), 1);
+        assert_eq!(latest.input_demand.age_seconds[0].upper, Some(3600));
+        assert_eq!(latest.total, initial.total);
+        assert!(matches!(store.evict_tree(id)?, Eviction::Removed { .. }));
+        let empty = store.cache_distribution()?;
+        assert_eq!(empty.total.objects, 0);
+        assert_eq!(empty.input_demand.in_epoch.objects, 0);
+        assert_eq!(empty.delivery_demand.in_epoch.objects, 0);
+        assert!(empty.input_demand.age_seconds.is_empty());
+        // Pending bytes remain physically resident until garbage collection.
+        assert_eq!(empty.resident_allocated_bytes, allocated_bytes);
+        store.collect_garbage(16)?;
+        assert_eq!(store.cache_distribution()?.resident_allocated_bytes, 0);
+        Ok(())
+    }
+
+    #[test]
     fn shared_result_is_counted_once_with_all_action_touches() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let store = NativeStore::open(temp.path())?;

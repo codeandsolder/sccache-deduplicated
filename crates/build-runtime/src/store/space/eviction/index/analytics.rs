@@ -281,10 +281,51 @@ impl Totals {
         if old.size != new.size
             || old.allocated != new.allocated
             || old.measurement != new.measurement
-            || old.demand.map(demand_key) != new.demand.map(demand_key)
         {
             self.remove(old, generation);
             self.add(new, generation);
+            return;
+        }
+        let generation = generation.unwrap_or_default();
+        let retained = old
+            .measurement
+            .is_some_and(|entry| entry.birth < generation);
+        let weight = weight(old);
+        // A demand touch does not change size, allocation, or the other
+        // population. Update only the changed cohort and union membership.
+        for (index, population) in [&mut self.input, &mut self.delivery]
+            .into_iter()
+            .enumerate()
+        {
+            if demand_key(old.demand[index]) != demand_key(new.demand[index]) {
+                population.update(
+                    &weight,
+                    old.demand[index],
+                    retained,
+                    generation,
+                    Change::Remove,
+                );
+                population.update(
+                    &weight,
+                    new.demand[index],
+                    retained,
+                    generation,
+                    Change::Add,
+                );
+            }
+        }
+        if retained {
+            let current = |blob: BlobState| {
+                blob.demand
+                    .iter()
+                    .flatten()
+                    .any(|entry| entry.demand_generation == generation)
+            };
+            match (current(old), current(new)) {
+                (false, true) => self.reused.add(&weight),
+                (true, false) => self.reused.subtract(&weight),
+                _ => {}
+            }
         }
     }
 
