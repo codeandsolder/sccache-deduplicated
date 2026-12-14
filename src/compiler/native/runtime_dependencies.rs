@@ -65,18 +65,13 @@ pub(super) fn declare_temp(
     // This is a new private namespace, not a mount hiding caller files.
     // Refuse collisions with any admitted input or output.
     ensure!(
-        inputs.iter().all(|tree| {
-            !tree.entries.keys().any(|entry| {
-                entry == &relative
-                    || entry
-                        .as_bytes()
-                        .strip_prefix(relative.as_bytes())
-                        .is_some_and(|tail| tail.starts_with(b"/"))
-            })
-        }) && outputs
-            .values()
-            .all(|output| !output.path.within(TEMP_DIRECTORY.as_bytes())
-                && !temp.within(output.path.as_bytes())),
+        inputs
+            .iter()
+            .all(|tree| !tree.contains_path_or_descendant(&relative))
+            && outputs
+                .values()
+                .all(|output| !output.path.within(TEMP_DIRECTORY.as_bytes())
+                    && !temp.within(output.path.as_bytes())),
         "reserved runtime temporary directory overlaps admitted inputs or outputs"
     );
     layout.add_directory(relative)?;

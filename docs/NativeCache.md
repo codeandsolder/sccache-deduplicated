@@ -2431,7 +2431,12 @@ registers the configured base and each approved derived image under
 registration read-only at `/run/sccache-environment`; the shared daemon
 imports the image's static compiler filesystem directly into CAS on first
 use, publishes its compiler role table, and records the resulting tree ID.
-Subsequent builds and daemon restarts reuse the resident tree. If it has
+Subsequent builds and daemon restarts reuse the resident tree.
+The daemon publishes the resolved compiler identities and indexed blob
+closure once per admitted generation. Compiler selection reads only the
+role table; an executor needing the full tree reuses its sealed indexed
+metadata and a single immutable content provider instead of revalidating,
+rehashing, or building a provider vector for every installed file. If it has
 been evicted, the same image is imported again. No manual registration,
 second cache daemon, full exported tar file or compiler invocation per
 compilation is needed. Mutable project data and session account/host
