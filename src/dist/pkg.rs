@@ -68,7 +68,6 @@ pub struct NativeToolchain {
     pub mapping: crate::build_runtime::MappedTree,
     pub search: Option<NativeSearchEnvironment>,
     pub(crate) coordinates: super::PathLayout,
-    pub(crate) runtime_bootstrap: std::collections::BTreeSet<PathBuf>,
 }
 
 #[cfg(target_os = "linux")]
@@ -91,7 +90,6 @@ pub struct NativeInputPlan {
     pub link_metadata: std::collections::BTreeSet<crate::build_runtime::TreePath>,
     pub link_archives: std::collections::BTreeSet<crate::build_runtime::TreePath>,
     pub source_prefix_maps: Option<SourcePrefixMaps>,
-    pub compiler_projected_dirs: std::collections::BTreeSet<crate::build_runtime::BuildPath>,
 }
 
 #[cfg(all(
@@ -340,12 +338,11 @@ mod toolchain_imp {
         ) -> Result<super::NativeToolchain> {
             let search = self.native_search.take();
             let coordinates = self.roots.runtime_layout()?;
-            let runtime_bootstrap = std::mem::take(&mut self.runtime_bootstrap);
+            self.admit_loader_configuration()?;
             Ok(super::NativeToolchain {
                 mapping: self.into_native_mapping_with(reference)?,
                 search,
                 coordinates,
-                runtime_bootstrap,
             })
         }
 
@@ -533,24 +530,6 @@ mod toolchain_imp {
                 .values()
                 .filter(|file| file.generated.is_none())
                 .map(|file| file.source.resolved.as_path())
-        }
-
-        /// The exact regular-file placements for selected physical inputs.
-        /// Generated replacements have already chosen a different content role.
-        pub(crate) fn selected_native_files(
-            &self,
-            selected: &BTreeSet<PathBuf>,
-        ) -> Result<BTreeSet<crate::build_runtime::TreePath>> {
-            use std::os::unix::ffi::OsStrExt;
-            self.file_set
-                .iter()
-                .filter(|(_, file)| {
-                    file.generated.is_none() && selected.contains(&file.source.resolved)
-                })
-                .map(|(destination, _)| {
-                    crate::build_runtime::TreePath::new(destination.as_os_str().as_bytes().to_vec())
-                })
-                .collect()
         }
 
         /// Convert discovered toolchain paths directly into native CAS inputs.

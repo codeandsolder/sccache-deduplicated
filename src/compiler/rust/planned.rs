@@ -399,7 +399,6 @@ mod tests {
             .map(|output| output.path)
             .collect::<BTreeSet<_>>();
         assert_eq!(actual, BTreeSet::from([output, dep_info]));
-        assert_eq!(hash.compilation.native_caller_outputs(), [] as [PathBuf; 0]);
         let command = hash
             .compilation
             .generate_native_command(&mut dist::PathTransformer::new())?;

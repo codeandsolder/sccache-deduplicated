@@ -1215,8 +1215,7 @@ impl CanonicalRustPaths {
         for root in self.roots.iter() {
             for alias in &root.aliases {
                 #[cfg(all(feature = "dist-client", target_os = "linux"))]
-                transformer
-                    .add_replannable_root_mapping(alias.clone(), &root.canonical.to_string_lossy());
+                transformer.add_root_mapping(alias.clone(), &root.canonical.to_string_lossy());
                 #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
                 transformer.add_root_mapping(alias.clone(), &root.canonical.to_string_lossy());
             }

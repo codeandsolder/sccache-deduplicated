@@ -231,7 +231,6 @@ pub struct ParsedArguments {
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 #[derive(Debug, Clone, Default)]
 struct RustDelivery {
-    dep_info: Option<PathBuf>,
     discovery: Vec<u8>,
     success: Vec<u8>,
 }
@@ -2120,13 +2119,7 @@ fn omit_dep_info_target(arguments: &[Argument<ArgData>]) -> bool {
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 impl RustDelivery {
     fn new(parsed: &ParsedArguments, outputs: &[String], artifacts: bool) -> Result<Self> {
-        let mut delivery = Self {
-            dep_info: parsed
-                .dep_info
-                .as_ref()
-                .map(|name| parsed.output_dir.join(name)),
-            ..Self::default()
-        };
+        let mut delivery = Self::default();
         if !artifacts {
             return Ok(delivery);
         }
@@ -6084,10 +6077,10 @@ impl Compilation for RustCompilation {
         }
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         if self.standalone_source_projection {
-            path_transformer.add_replannable_root_mapping(self.cwd.clone(), STANDALONE_SOURCE_ROOT);
+            path_transformer.add_root_mapping(self.cwd.clone(), STANDALONE_SOURCE_ROOT);
             let resolved = self.cwd.canonicalize()?;
             if resolved != self.cwd {
-                path_transformer.add_replannable_root_mapping(resolved, STANDALONE_SOURCE_ROOT);
+                path_transformer.add_root_mapping(resolved, STANDALONE_SOURCE_ROOT);
             }
         }
         let mut arguments = self.native_arguments(path_transformer)?;
@@ -6110,11 +6103,6 @@ impl Compilation for RustCompilation {
                 .as_dist_abs(&self.cwd)
                 .context("Rust compiler cwd has no worker mapping")?,
         })
-    }
-
-    #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    fn native_caller_outputs(&self) -> Vec<PathBuf> {
-        self.delivery.dep_info.iter().cloned().collect()
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
@@ -7000,7 +6988,7 @@ impl RustInputsPackager {
             plan.directory(&directory)?;
         }
         for directory in projected_dependency_dirs {
-            plan.compiler_projected_directory(&directory)?;
+            plan.directory(&directory)?;
         }
         Ok(plan)
     }

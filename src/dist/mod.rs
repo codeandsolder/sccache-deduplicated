@@ -101,8 +101,6 @@ mod path_transform {
     pub struct PathLayout {
         roots: Arc<RootTable<String>>,
         literal_roots: Arc<Vec<PathBuf>>,
-        #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        replannable_roots: Arc<Vec<PathBuf>>,
     }
 
     #[derive(Debug)]
@@ -128,17 +126,6 @@ mod path_transform {
 
         pub fn add_root_mapping(&mut self, local_root: PathBuf, dist_root: &str) {
             self.layout.add(local_root, dist_root);
-        }
-
-        /// Mark a compiler coordinate that can be replanned when actual
-        /// execution observes a conflicting literal caller path.
-        #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        pub(crate) fn add_replannable_root_mapping(&mut self, local: PathBuf, logical: &str) {
-            self.add_root_mapping(local.clone(), logical);
-            let projections = Arc::make_mut(&mut self.layout.replannable_roots);
-            if !projections.contains(&local) {
-                projections.push(local);
-            }
         }
 
         /// Preserve a subtree's physical spelling and topology, even
@@ -328,40 +315,6 @@ mod path_transform {
         }
 
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        pub(crate) fn replannable_root_moves(&self, physical: &Path) -> bool {
-            self.replannable_roots
-                .iter()
-                .any(|root| physical.starts_with(root))
-                && self.runtime_logical_path(physical) != physical
-        }
-
-        #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        pub(crate) fn projection_parent_conflict(
-            &self,
-            from: &Path,
-            to: &Path,
-            fixed: impl Fn(usize) -> bool,
-        ) -> Option<PathBuf> {
-            self.runtime_candidates(from)
-                .into_iter()
-                .find_map(|(depth, physical)| {
-                    (self.replannable_root_moves(&physical)
-                        && physical
-                            .parent()
-                            .is_none_or(|parent| self.runtime_logical_path(parent) != to)
-                        && !fixed(depth))
-                    .then_some(physical)
-                })
-        }
-
-        #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        pub(crate) fn has_replannable_roots(&self) -> bool {
-            self.replannable_roots
-                .iter()
-                .any(|root| self.replannable_root_moves(root))
-        }
-
-        #[cfg(all(feature = "dist-client", target_os = "linux"))]
         pub(crate) fn runtime_synthetic_ancestor(&self, path: &Path) -> bool {
             self.roots.iter().any(|(_, logical)| {
                 let root = Path::new(logical);
@@ -439,33 +392,6 @@ mod path_transform {
             };
             Some(dist_path)
         }
-    }
-
-    #[cfg(all(test, feature = "dist-client", target_os = "linux"))]
-    #[test]
-    fn source_projection_checks_parent_geometry_and_literal_names() {
-        let mut transformer = PathTransformer::new();
-        transformer.add_replannable_root_mapping(PathBuf::from("/checkout/project"), "/project");
-        transformer.add_replannable_root_mapping(
-            PathBuf::from("/checkout/project/subdir"),
-            "/project/subdir",
-        );
-        let layout = transformer.into_layout();
-        assert_eq!(
-            layout.projection_parent_conflict(
-                Path::new("/project/subdir"),
-                Path::new("/project"),
-                |_| false
-            ),
-            None
-        );
-        assert_eq!(
-            layout.projection_parent_conflict(Path::new("/project"), Path::new("/"), |_| false),
-            Some(PathBuf::from("/checkout/project"))
-        );
-        assert!(layout.replannable_root_moves(Path::new("/checkout/project/source.rs")));
-        assert!(!layout.replannable_root_moves(Path::new("/checkout/unrelated.rs")));
-        assert!(!layout.replannable_root_moves(Path::new("/project/source.rs")));
     }
 
     #[cfg(windows)]

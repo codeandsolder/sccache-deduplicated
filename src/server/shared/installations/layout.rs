@@ -19,7 +19,6 @@ pub(super) struct ImageLayout {
 /// Shared immutable image metadata. The residual and independent components
 /// are the namespace index as well as the actual action inputs.
 pub struct PreparedEnvironment {
-    generation: TreeId,
     residual: PreparedTree,
     components: BTreeMap<TreePath, PreparedTree>,
 }
@@ -96,7 +95,6 @@ impl ImageLayout {
             "missing image components"
         );
         Ok(PreparedEnvironment {
-            generation: proof.index.tree,
             residual,
             components,
         })
@@ -122,14 +120,9 @@ fn sealed_directory(path: &TreePath) -> bool {
 impl PreparedEnvironment {
     pub(crate) const fn whole(tree: PreparedTree) -> Self {
         Self {
-            generation: tree.id(),
             residual: tree,
             components: BTreeMap::new(),
         }
-    }
-
-    pub const fn id(&self) -> TreeId {
-        self.generation
     }
 
     pub const fn residual(&self) -> &PreparedTree {
@@ -139,11 +132,7 @@ impl PreparedEnvironment {
     fn location<'a, 'p>(
         &'a self,
         path: &'p [u8],
-    ) -> (
-        &'a crate::build_runtime::TreeManifest,
-        &'p [u8],
-        Option<&'p [u8]>,
-    ) {
+    ) -> (&'a crate::build_runtime::TreeManifest, &'p [u8]) {
         for (index, _) in path
             .iter()
             .enumerate()
@@ -152,33 +141,16 @@ impl PreparedEnvironment {
         {
             let prefix = &path[..index];
             if let Some(component) = self.components.get(prefix) {
-                return (component.manifest(), &path[index + 1..], Some(prefix));
+                return (component.manifest(), &path[index + 1..]);
             }
         }
-        (self.residual.manifest(), path, None)
+        (self.residual.manifest(), path)
     }
 
     /// Access original names without materializing a flattened image.
     pub fn entry(&self, path: &[u8]) -> Option<&TreeEntry> {
-        let (tree, relative, _) = self.location(path);
+        let (tree, relative) = self.location(path);
         tree.entries.get(relative)
-    }
-
-    /// Compare a root-relative composed entry with its original image
-    /// identity, including hardlink targets relative to a component root.
-    pub fn matches_entry(&self, path: &TreePath, entry: &TreeEntry) -> bool {
-        let (tree, relative, prefix) = self.location(path.as_bytes());
-        match (entry, tree.entries.get(relative), prefix) {
-            (TreeEntry::Directory(_), Some(TreeEntry::Directory(_)), _) => true,
-            (TreeEntry::Hardlink(target), Some(TreeEntry::Hardlink(original)), Some(prefix)) => {
-                target
-                    .as_bytes()
-                    .strip_prefix(prefix)
-                    .and_then(|tail| tail.strip_prefix(b"/"))
-                    == Some(original.as_bytes())
-            }
-            (entry, original, _) => original == Some(entry),
-        }
     }
 
     /// Resolve literal symlinks across the complete image without assembling
@@ -202,7 +174,7 @@ impl PreparedEnvironment {
                         self.residual.manifest().root,
                     )));
                 }
-                let (tree, relative, _) = self.location(relative);
+                let (tree, relative) = self.location(relative);
                 let Some(entry) = tree.entries.get(relative) else {
                     return Ok(None);
                 };
@@ -416,12 +388,10 @@ mod tests {
         let provider = ReferenceBlobProvider::new(|_| {
             anyhow::bail!("component preparation must not open blob data")
         });
-        let id = generation.id()?;
         let mut groups = super::super::libraries::Groups::default();
         let layout = ImageLayout::publish(generation, &mut groups)?;
         let prepare = |id| -> Result<_> { Ok(groups.get(&id)?.manifest.prepare(&provider)) };
         Ok(PreparedEnvironment {
-            generation: id,
             residual: prepare(layout.residual)?,
             components: layout
                 .components
@@ -435,25 +405,10 @@ mod tests {
     fn original_image_paths_resolve_from_components_without_full_tree() -> Result<()> {
         let (generation, blob) = sample_generation()?;
         let layout = prepared_generation(&generation)?;
-        assert_eq!(layout.id(), generation.id()?);
         for path in ["/bin/tool", "/usr/lib/file-0", "/usr/lib/tool-alias"] {
             assert_eq!(layout.file(std::path::Path::new(path))?, Some(blob));
         }
         assert_eq!(layout.file(std::path::Path::new("/usr/lib/missing"))?, None);
-        let alias = TreePath::new(b"usr/lib/tool-alias".to_vec())?;
-        assert!(
-            layout.matches_entry(
-                &alias,
-                generation
-                    .entries
-                    .get(&alias)
-                    .context("missing fixture alias")?
-            )
-        );
-        assert!(!layout.matches_entry(
-            &alias,
-            &TreeEntry::Hardlink(TreePath::new(b"usr/lib/file-1".to_vec())?)
-        ));
         Ok(())
     }
 
