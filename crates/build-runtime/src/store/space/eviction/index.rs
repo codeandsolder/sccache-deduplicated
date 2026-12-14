@@ -13,10 +13,10 @@ use redb::{ReadTransaction, ReadableMultimapTable, ReadableTable};
 
 use super::{EvictionPlan, ReclamationChanges, ReclamationDemand, ReclamationPlan};
 use crate::{
-    BlobRef, ContentId, ResultId, TreeId,
+    ContentId, ResultId, TreeId,
     store::{
         BLOB_ROOTS, BLOBS, DEMAND_GENERATION_KEY, NativeStore, PACKAGES, RESULT_ACTIONS, RESULTS,
-        STORE_EPOCH, TREE_PACKAGES, TREES, encoding,
+        SINGLETON_TREES, STORE_EPOCH, TREE_PACKAGES, TREES, encoding,
         packages::PackageRecord,
         space::{DemandKind, EvictionTarget, UsageRecord, UsageRoot, retention_value},
     },
@@ -175,6 +175,7 @@ fn kind(read: &ReadTransaction, root: EvictionTarget, singleton: bool) -> Result
 struct OwnerReader {
     results: redb::ReadOnlyTable<&'static [u8; 32], &'static [u8]>,
     trees: redb::ReadOnlyTable<&'static [u8; 32], &'static [u8]>,
+    singletons: redb::ReadOnlyTable<&'static [u8; 32], (&'static [u8; 32], u64)>,
     packages: redb::ReadOnlyTable<&'static [u8; 32], &'static [u8]>,
     aliases: redb::ReadOnlyMultimapTable<&'static [u8; 32], &'static [u8; 32]>,
     cache: HashMap<[u8; 32], EvictionTarget>,
@@ -185,6 +186,7 @@ impl OwnerReader {
         Ok(Self {
             results: read.open_table(RESULTS)?,
             trees: read.open_table(TREES)?,
+            singletons: read.open_table(SINGLETON_TREES)?,
             packages: read.open_table(PACKAGES)?,
             aliases: read.open_multimap_table(RESULT_ACTIONS)?,
             cache: HashMap::new(),
@@ -201,7 +203,7 @@ impl OwnerReader {
                 "missing native result alias"
             );
             EvictionTarget::Result(ResultId(id))
-        } else if self.trees.get(&id)?.is_some() {
+        } else if self.trees.get(&id)?.is_some() || self.singletons.get(&id)?.is_some() {
             EvictionTarget::Tree(TreeId(id))
         } else {
             let record = self
@@ -369,8 +371,7 @@ impl Graph {
                     // once per root, not once per blob on every pressure pass.
                     let singleton = match root {
                         EvictionTarget::Tree(tree) => {
-                            NativeStore::blob_retention_manifest(BlobRef { id, size })?.id()?
-                                == tree
+                            read.open_table(SINGLETON_TREES)?.get(&tree.0)?.is_some()
                         }
                         EvictionTarget::Result(_) => false,
                     };

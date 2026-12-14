@@ -163,6 +163,7 @@ impl NativeStore {
         let results = read.open_table(RESULTS)?;
         let aliases = read.open_multimap_table(RESULT_ACTIONS)?;
         let trees = read.open_table(TREES)?;
+        let singletons = read.open_table(crate::store::SINGLETON_TREES)?;
         let packages = read.open_table(PACKAGES)?;
         let observed = now_ms();
         let mut report = start_distribution(&read, self.inner.demand_generation)?;
@@ -188,7 +189,7 @@ impl NativeStore {
                             })
                             .collect();
                     }
-                    if trees.get(&owner.0)?.is_some() {
+                    if trees.get(&owner.0)?.is_some() || singletons.get(&owner.0)?.is_some() {
                         return Ok(vec![(
                             UsageRoot::Tree(TreeId(owner.0)),
                             Root::Tree(TreeId(owner.0)),

@@ -16,19 +16,20 @@ use redb::{ReadTransaction, ReadableDatabase, ReadableMultimapTable, ReadableTab
 use super::{Root, UsageRoot};
 use crate::{
     BlobRef, ContentId, TreeId,
-    store::{BLOB_ROOTS, BLOBS, NativeStore, TREE_PACKAGES, TREES},
+    store::{BLOB_ROOTS, NativeStore, SINGLETON_TREES, TREE_PACKAGES, TREES},
 };
 
 const SWEEP_INTERVAL: Duration = Duration::from_secs(300);
 
 #[derive(Default)]
 pub(in crate::store) struct RetentionSweep {
-    cursor: Option<ContentId>,
+    cursor: Option<TreeId>,
     completed: Option<Instant>,
 }
 
 struct RetentionIndex {
     trees: redb::ReadOnlyTable<&'static [u8; 32], &'static [u8]>,
+    singletons: redb::ReadOnlyTable<&'static [u8; 32], (&'static [u8; 32], u64)>,
     packages: redb::ReadOnlyMultimapTable<&'static [u8; 32], &'static [u8; 32]>,
     owners: redb::ReadOnlyMultimapTable<&'static [u8; 32], &'static [u8; 32]>,
     #[cfg(target_os = "linux")]
@@ -41,6 +42,7 @@ impl RetentionIndex {
     fn new(read: &ReadTransaction) -> Result<Self> {
         Ok(Self {
             trees: read.open_table(TREES)?,
+            singletons: read.open_table(SINGLETON_TREES)?,
             packages: read.open_multimap_table(TREE_PACKAGES)?,
             owners: read.open_multimap_table(BLOB_ROOTS)?,
             #[cfg(target_os = "linux")]
@@ -61,7 +63,7 @@ impl RetentionIndex {
     }
 
     fn redundant(&self, blob: BlobRef, singleton: TreeId) -> Result<bool> {
-        if self.trees.get(&singleton.0)?.is_none()
+        if self.singletons.get(&singleton.0)?.is_none()
             || !self.packages.get(&singleton.0)?.is_empty()
             || self.is_incremental(&singleton.0)?
         {
@@ -106,12 +108,11 @@ impl NativeStore {
         let scan_limit = limit.saturating_mul(8);
         let read = self.inner.db.begin_read()?;
         let index = RetentionIndex::new(&read)?;
-        let blobs = read.open_table(BLOBS)?;
         let lower = sweep
             .cursor
             .as_ref()
             .map_or(Bound::Unbounded, |id| Bound::Excluded(&id.0));
-        let mut entries = blobs.range((lower, Bound::Unbounded))?;
+        let mut entries = index.singletons.range((lower, Bound::Unbounded))?;
         let mut next = sweep.cursor;
         let mut completed = false;
         let mut candidates = Vec::new();
@@ -120,13 +121,14 @@ impl NativeStore {
                 completed = true;
                 break;
             };
-            let (id, size) = entry?;
+            let (id, reference) = entry?;
+            let singleton = TreeId(*id.value());
+            let (digest, size) = reference.value();
             let blob = BlobRef {
-                id: ContentId(*id.value()),
-                size: size.value(),
+                id: ContentId(*digest),
+                size,
             };
-            next = Some(blob.id);
-            let singleton = Self::blob_retention_manifest(blob)?.id()?;
+            next = Some(singleton);
             if index.redundant(blob, singleton)? {
                 candidates.push((blob, singleton));
                 if candidates.len() == limit {
@@ -135,7 +137,6 @@ impl NativeStore {
             }
         }
         drop(entries);
-        drop(blobs);
         drop(index);
         drop(read);
         let mut removed = 0;

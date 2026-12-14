@@ -470,7 +470,13 @@ impl NativeStore {
         let read = self.inner.db.begin_read()?;
         let exists = match root {
             UsageRoot::Result(id) => read.open_table(RESULTS)?.get(&id.0)?.is_some(),
-            UsageRoot::Tree(id) => read.open_table(TREES)?.get(&id.0)?.is_some(),
+            UsageRoot::Tree(id) => {
+                read.open_table(TREES)?.get(&id.0)?.is_some()
+                    || read
+                        .open_table(super::SINGLETON_TREES)?
+                        .get(&id.0)?
+                        .is_some()
+            }
             UsageRoot::Blob(id, _) => {
                 // Pending content can still serve an authorized reader. Its
                 // record survives resurrection but is retired with GC.

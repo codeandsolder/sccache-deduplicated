@@ -6,12 +6,12 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 
-use redb::{ReadTransaction, ReadableDatabase, ReadableTable, WriteTransaction};
+use redb::{ReadTransaction, ReadableDatabase, ReadableTable, TableHandle, WriteTransaction};
 
 use super::packages::PackagePublication;
 use super::{
-    Eviction, Inner, LeasedContent, NativeStore, Pins, Publication, StagedBlob, TREES,
-    UploadReservation, encoding,
+    Eviction, Inner, LeasedContent, NativeStore, Pins, Publication, SINGLETON_TREES, StagedBlob,
+    TREES, UploadReservation, encoding,
     space::{Root, UsageRoot},
 };
 use crate::{BlobRef, ContentId, TreeId, TreeManifest, TreeRecipe, VerifiedOwnerManifest};
@@ -108,7 +108,13 @@ impl<'a> PreparedTree<'a> {
         publication: &mut Publication,
     ) -> Result<bool> {
         let trees = read.open_table(TREES)?;
-        let exists = tree_exists(store, &trees, self.id, self.manifest.as_ref())?;
+        let exists = tree_exists(
+            store,
+            &trees,
+            &read.open_table(SINGLETON_TREES)?,
+            self.id,
+            self.manifest.as_ref(),
+        )?;
         let complete =
             store.preflight_blobs(read, &self.blobs, &self.staged, exists, publication)?;
         Ok(exists && complete)
@@ -135,17 +141,128 @@ impl<'a> PreparedTree<'a> {
     }
 }
 
+// A single record is authoritative in exactly one of the two tables.
+// No full synthetic filesystem declaration is stored for a singleton.
+pub(super) enum TreeRecord<'a> {
+    Manifest(redb::AccessGuard<'a, &'static [u8]>),
+    Retained(BlobRef),
+}
+
+impl TreeRecord<'_> {
+    fn manifest(&self) -> Result<TreeManifest> {
+        match self {
+            Self::Manifest(bytes) => Ok(encoding().decode(bytes.value())?),
+            Self::Retained(blob) => NativeStore::blob_retention_manifest(*blob),
+        }
+    }
+
+    fn matches(&self, manifest: &TreeManifest) -> Result<bool> {
+        match self {
+            Self::Retained(blob) => Ok(singleton_blob(manifest) == Some(*blob)),
+            Self::Manifest(bytes) => {
+                Ok(encoding().decode::<TreeManifest>(bytes.value())? == *manifest)
+            }
+        }
+    }
+}
+
+fn singleton_blob(manifest: &TreeManifest) -> Option<BlobRef> {
+    let modified = crate::TreeTimestamp {
+        seconds: 0,
+        nanoseconds: 0,
+    };
+    if manifest.entries.len() != 1
+        || manifest.root
+            != (crate::TreeMetadata {
+                mode: 0o755,
+                modified,
+            })
+    {
+        return None;
+    }
+    match manifest.entries.get(b"blob".as_slice())? {
+        crate::TreeEntry::File { blob, metadata }
+            if *metadata
+                == (crate::TreeMetadata {
+                    mode: 0o444,
+                    modified,
+                }) =>
+        {
+            Some(*blob)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn tree_record<'a>(
+    trees: &'a impl ReadableTable<&'static [u8; 32], &'static [u8]>,
+    singletons: &impl ReadableTable<&'static [u8; 32], (&'static [u8; 32], u64)>,
+    id: TreeId,
+) -> Result<Option<TreeRecord<'a>>> {
+    if let Some(record) = trees.get(&id.0)? {
+        return Ok(Some(TreeRecord::Manifest(record)));
+    }
+    Ok(singletons.get(&id.0)?.map(|record| {
+        let (digest, size) = record.value();
+        TreeRecord::Retained(BlobRef {
+            id: ContentId(*digest),
+            size,
+        })
+    }))
+}
+
+pub(super) fn initialize_records(write: &WriteTransaction) -> Result<()> {
+    // Migrate only old canonical singleton declarations once. Ordinary
+    // manifests keep their encoding and their existing index rows.
+    let initialized = write
+        .list_tables()?
+        .any(|table| table.name() == SINGLETON_TREES.name());
+    let mut trees = write.open_table(TREES)?;
+    let mut singletons = write.open_table(SINGLETON_TREES)?;
+    if initialized {
+        return Ok(());
+    }
+    let largest = NativeStore::blob_retention_manifest(BlobRef {
+        id: ContentId([0; 32]),
+        size: u64::MAX,
+    })?;
+    let max_size = usize::try_from(encoding().encoded_size(&largest)?)?;
+    let mut converted = Vec::new();
+    for row in trees.iter()? {
+        let (id, value) = row?;
+        if value.value().len() <= max_size {
+            let manifest: TreeManifest = encoding().decode(value.value())?;
+            if let Some(blob) = singleton_blob(&manifest) {
+                ensure!(
+                    manifest.id()?.0 == *id.value(),
+                    "invalid singleton tree identity"
+                );
+                converted.push((*id.value(), blob));
+            }
+        }
+    }
+    for (tree, blob) in converted {
+        singletons.insert(&tree, (&blob.id.0, blob.size))?;
+        trees.remove(&tree)?;
+    }
+    Ok(())
+}
+
 fn tree_exists(
     store: &NativeStore,
     trees: &impl ReadableTable<&'static [u8; 32], &'static [u8]>,
+    singletons: &impl ReadableTable<&'static [u8; 32], (&'static [u8; 32], u64)>,
     id: TreeId,
     manifest: &TreeManifest,
 ) -> Result<bool> {
-    let Some(stored) = trees.get(&id.0)? else {
+    let Some(stored) = tree_record(trees, singletons, id)? else {
         return Ok(false);
     };
-    let stored = store.decode_tree_declaration(stored.value())?;
-    ensure!(stored == *manifest, "conflicting native tree");
+    let matches = match &stored {
+        TreeRecord::Manifest(_) => store.decode_tree_declaration(&stored)? == *manifest,
+        TreeRecord::Retained(_) => stored.matches(manifest)?,
+    };
+    ensure!(matches, "conflicting native tree");
     Ok(true)
 }
 
@@ -176,8 +293,8 @@ impl NativeStore {
             reason = "Store-local verification work accounting is test-only"
         )
     )]
-    fn decode_tree_declaration(&self, encoded: &[u8]) -> Result<TreeManifest> {
-        let manifest: TreeManifest = encoding().decode(encoded)?;
+    fn decode_tree_declaration(&self, record: &TreeRecord<'_>) -> Result<TreeManifest> {
+        let manifest = record.manifest()?;
         #[cfg(test)]
         self.inner
             .reservation_observation
@@ -394,10 +511,15 @@ impl NativeStore {
         publication: &mut Publication,
     ) -> Result<()> {
         let mut trees = write.open_table(TREES)?;
-        let exists = tree_exists(self, &trees, id, manifest)?;
+        let mut singletons = write.open_table(SINGLETON_TREES)?;
+        let exists = tree_exists(self, &trees, &singletons, id, manifest)?;
         self.attach_blobs(write, &id.0, blobs, staged, exists, publication)?;
         if !exists {
-            trees.insert(&id.0, encoding().encode(manifest)?.as_slice())?;
+            if let Some(blob) = singleton_blob(manifest) {
+                singletons.insert(&id.0, (&blob.id.0, blob.size))?;
+            } else {
+                trees.insert(&id.0, encoding().encode(manifest)?.as_slice())?;
+            }
         }
         Ok(())
     }
@@ -507,7 +629,8 @@ impl NativeStore {
     ) -> Result<Option<TreeLease>> {
         if let Some(lease) = self.live_tree_value(tree.id())? {
             ensure!(
-                lease.manifest() == tree.manifest(),
+                std::ptr::eq(lease.manifest(), tree.manifest())
+                    || lease.manifest() == tree.manifest(),
                 "conflicting native tree"
             );
             self.inner.lock_pins()?.touch(UsageRoot::Tree(tree.id()));
@@ -523,14 +646,19 @@ impl NativeStore {
     fn lease_verified_tree_record(
         &self,
         tree: &VerifiedOwnerManifest<TreeManifest>,
-        encoded: &[u8],
+        record: TreeRecord<'_>,
         pins: MutexGuard<'_, Pins>,
     ) -> Result<Option<TreeLease>> {
         let id = tree.id();
         let pin = self.pin_indexed_tree(id, pins)?;
         let lease = self.shared_tree_value(id, || {
-            let stored = self.decode_tree_declaration(encoded)?;
-            ensure!(stored == *tree.manifest(), "conflicting native tree");
+            ensure!(record.matches(tree.manifest())?, "conflicting native tree");
+            #[cfg(test)]
+            if matches!(record, TreeRecord::Manifest(_)) {
+                self.inner
+                    .reservation_observation
+                    .tree_decode(tree.manifest().entries.len());
+            }
             if !self.blobs_present(tree.blobs())? {
                 return Ok(None);
             }
@@ -542,7 +670,8 @@ impl NativeStore {
         })?;
         if let Some(lease) = &lease {
             ensure!(
-                lease.manifest() == tree.manifest(),
+                std::ptr::eq(lease.manifest(), tree.manifest())
+                    || lease.manifest() == tree.manifest(),
                 "conflicting native tree"
             );
         }
@@ -566,16 +695,17 @@ impl NativeStore {
         id: TreeId,
         read: &ReadTransaction,
         pins: MutexGuard<'_, Pins>,
-        lease: impl FnOnce(&[u8], MutexGuard<'_, Pins>) -> Result<Option<T>>,
+        lease: impl FnOnce(TreeRecord<'_>, MutexGuard<'_, Pins>) -> Result<Option<T>>,
     ) -> Result<Option<T>> {
         if pins.evicting.contains(&Root::Tree(id)) {
             return Ok(None);
         }
         let trees = read.open_table(TREES)?;
-        let Some(record) = trees.get(&id.0)? else {
+        let singletons = read.open_table(SINGLETON_TREES)?;
+        let Some(record) = tree_record(&trees, &singletons, id)? else {
             return Ok(None);
         };
-        lease(record.value(), pins)
+        lease(record, pins)
     }
 
     // The caller has resolved the indexed root and checked eviction under
@@ -599,12 +729,12 @@ impl NativeStore {
     pub(super) fn lease_indexed_tree_record(
         &self,
         id: TreeId,
-        encoded: &[u8],
+        record: TreeRecord<'_>,
         pins: MutexGuard<'_, Pins>,
     ) -> Result<Option<TreeLease>> {
         let pin = self.pin_indexed_tree(id, pins)?;
         self.shared_tree_value(id, || {
-            let manifest = self.decode_tree_declaration(encoded)?;
+            let manifest = self.decode_tree_declaration(&record)?;
             let (actual, blobs) = manifest.identity_and_blobs()?;
             #[cfg(test)]
             self.inner
@@ -628,7 +758,7 @@ impl NativeStore {
     pub(super) fn pin_owner_tree_record(
         &self,
         id: TreeId,
-        encoded: &[u8],
+        record: TreeRecord<'_>,
         pins: MutexGuard<'_, Pins>,
         required: &BTreeMap<ContentId, u64>,
     ) -> Result<Option<TreePin>> {
@@ -641,7 +771,7 @@ impl NativeStore {
                 "owner package closure does not match indexed tree"
             );
         } else {
-            let manifest = self.decode_tree_declaration(encoded)?;
+            let manifest = self.decode_tree_declaration(&record)?;
             let (actual, blobs) = manifest.identity_and_blobs()?;
             #[cfg(test)]
             self.inner
@@ -675,13 +805,13 @@ impl NativeStore {
     fn pin_tree_record(
         &self,
         id: TreeId,
-        encoded: &[u8],
+        record: TreeRecord<'_>,
         pins: MutexGuard<'_, Pins>,
     ) -> Result<PinnedTreeRecord> {
         // Pin before validating the manifest and files, without retaining
         // the shared pin mutex during filesystem or digest work.
         let pin = self.pin_indexed_tree(id, pins)?;
-        let manifest = self.decode_tree_declaration(encoded)?;
+        let manifest = self.decode_tree_declaration(&record)?;
         let (actual, blobs) = manifest.identity_and_blobs()?;
         #[cfg(test)]
         self.inner
@@ -738,13 +868,20 @@ impl NativeStore {
         changes: &mut super::space::ReclamationChanges,
     ) -> Result<Option<u64>> {
         let bytes = {
-            let mut trees = write.open_table(TREES)?;
-            let Some(record) = trees.remove(&id.0)? else {
-                return Ok(None);
+            let mut singletons = write.open_table(SINGLETON_TREES)?;
+            let contents = if let Some(record) = singletons.remove(&id.0)? {
+                let (digest, size) = record.value();
+                BTreeMap::from([(ContentId(*digest), size)])
+            } else {
+                let mut trees = write.open_table(TREES)?;
+                let Some(record) = trees.remove(&id.0)? else {
+                    return Ok(None);
+                };
+                let manifest: TreeManifest = encoding().decode(record.value())?;
+                let (actual, contents) = manifest.identity_and_blobs()?;
+                ensure!(actual == id, "invalid indexed tree");
+                contents
             };
-            let manifest: TreeManifest = encoding().decode(record.value())?;
-            let (actual, contents) = manifest.identity_and_blobs()?;
-            ensure!(actual == id, "invalid indexed tree");
             let archive_bytes = Self::evict_tree_packages(write, id, &contents, changes)?;
             archive_bytes
                 .checked_add(Self::detach_blobs(write, &id.0, contents, changes)?)

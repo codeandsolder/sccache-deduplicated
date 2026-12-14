@@ -58,6 +58,10 @@ const BLOB_PACKAGES: MultimapTableDefinition<'static, &[u8; 32], &[u8; 32]> =
 const TREE_PACKAGES: MultimapTableDefinition<'static, &[u8; 32], &[u8; 32]> =
     MultimapTableDefinition::new("tree_packages_v1");
 const TREES: TableDefinition<'static, &[u8; 32], &[u8]> = TableDefinition::new("trees_v1");
+// A canonical one-file retention root requires only its blob reference.
+// Its public TreeId and ownership semantics are unchanged.
+const SINGLETON_TREES: TableDefinition<'static, &[u8; 32], (&[u8; 32], u64)> =
+    TableDefinition::new("singleton_trees_v1");
 const BLOBS: TableDefinition<'static, &[u8; 32], u64> = TableDefinition::new("blobs_v1");
 const USAGE: TableDefinition<'static, &[u8; 33], &[u8]> = TableDefinition::new("usage_v2");
 // Advisory policy observations are independent of content, result identity,
@@ -2257,7 +2261,7 @@ impl NativeStore {
         #[cfg(target_os = "linux")]
         incremental::initialize(&write)?;
         write.open_table(RESULTS)?;
-        write.open_table(TREES)?;
+        trees::initialize_records(&write)?;
         write.open_table(PACKAGES)?;
         write.open_table(PACKAGE_ORIGINS)?;
         write.open_multimap_table(TREE_PACKAGES)?;
@@ -3869,7 +3873,11 @@ impl NativeStore {
         Ok(CacheStats {
             actions: actions.len()?,
             results: results.len()?,
-            trees: read.open_table(TREES)?.len()?,
+            trees: read
+                .open_table(TREES)?
+                .len()?
+                .checked_add(read.open_table(SINGLETON_TREES)?.len()?)
+                .context("tree count overflow")?,
             blobs: blobs.len()?,
             logical_bytes: accounting
                 .get(LIVE_BYTES)?
