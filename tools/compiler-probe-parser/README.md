@@ -75,3 +75,27 @@ happen before staged output delivery, and ordinary unadmitted requests keep
 their existing native planner. No release profile is installed by these
 research commits. The runtime adapter and compound-link integration still
 need integrated validation before deployment.
+
+## Typed scalar code generation
+
+The source lowering now includes typed integer/pointer expressions, scalar
+local frame slots, definite initialization across branches, assignments,
+external symbol addresses and indirect loads, dynamic call arguments,
+conditional and short-circuit evaluation, and early returns. The backend
+shares one IR across x86-64 and AArch64. Canonical C specifier normalization
+and scoped typedef cast disambiguation are shared by the parser/layout path.
+Constant unreachable code does not introduce link dependencies.
+
+Validation on the 696 valid recorded Meson invocations: every previously
+unresolved case now has a generated object (22/22). Combined experimental
+coverage is 696/696; 370/382 successful compile/link records emit objects
+(204/216 compile, 166/166 link). No semantic regression or mismatch.
+26/26 Rust tests, 40/40 new native/QEMU executable cases, 10/10 earlier
+behavior cases, 14/14 previously unresolved link replays, six additional
+recorded compile probes linked and executed successfully, including
+wide-character input/output and EOF. All four actual managed GCC profile
+fixtures emit objects without synthetic type aliases. Replay 25.86 seconds.
+
+These are explicit evaluator artifact-contract results, not full production
+admission rates. The parallel capability handler owns integration; no
+dispatcher or profile-provisioning changes were made in this round.
