@@ -78,14 +78,13 @@ impl RustHasher {
             inputs.extend(policy.files);
             policy.directories
         });
-        let mut observed_dirs = if plan.registry.is_some() {
+        if plan.registry.is_some() {
             inputs.retain(|p| !p.starts_with(plan.source.as_path()));
-            Vec::new()
         } else {
             let (files, directories) = declared_source_tree(plan, &cwd, &env_vars)?;
             inputs.extend(files);
-            directories
-        };
+            observed_dirs.extend(directories);
+        }
         if let Some(paths) = canonical_paths.as_mut() {
             paths.allow_literal_inputs();
             let mut relocated = arguments.clone();
@@ -425,6 +424,7 @@ mod tests {
         let declaration = CompilerPlanRequest {
             source: path(&source)?,
             registry: None,
+            cargo_metadata: None,
             artifacts: BTreeSet::new(),
             artifact_directories: BTreeSet::from([path(&target)?]),
             generated: None,

@@ -468,6 +468,36 @@ async fn normalized_dependency_query<T: CommandCreatorSync>(
     .await?
 }
 
+fn prepare_dependency_probe<T>(
+    request: &RustDepInfoRequest<'_, T>,
+) -> Result<(Arc<tempfile::TempDir>, PathBuf, Vec<OsString>)> {
+    let temp_dir = if let Some(exact) = &request.exact_probe {
+        Arc::clone(&exact.scratch)
+    } else {
+        Arc::new(
+            tempfile::Builder::new()
+                .prefix("sccache")
+                .tempdir()
+                .context("Failed to create temp dir")?,
+        )
+    };
+    let dep_file = temp_dir.path().join("deps.d");
+    let spawn_arguments = if request.exact_probe.is_some() {
+        let mut arguments = request.arguments.to_vec();
+        if request.probe.expands_libraries() {
+            let position = arguments
+                .iter()
+                .position(|arg| arg == "--")
+                .unwrap_or(arguments.len());
+            arguments.insert(position, "-Zunpretty=expanded".into());
+        }
+        arguments
+    } else {
+        dependency_probe_arguments(request.arguments, temp_dir.path(), &dep_file, request.probe)
+    };
+    Ok((temp_dir, dep_file, spawn_arguments))
+}
+
 /// Run `rustc --emit=dep-info` to discover source files and env-deps.
 ///
 /// The raw dep-info is retained so the caller can derive the real compilation's
@@ -483,41 +513,18 @@ where
         creator,
         crate_name,
         executable,
-        arguments,
+        arguments: _,
         cwd,
         env_vars,
         pool,
         probe,
         link_names,
-        ref exact_probe,
+        exact_probe: _,
         trace_reads,
         normalize_metadata,
     } = request;
     let start = time::Instant::now();
-    let temp_dir = if let Some(exact) = exact_probe {
-        Arc::clone(&exact.scratch)
-    } else {
-        Arc::new(
-            tempfile::Builder::new()
-                .prefix("sccache")
-                .tempdir()
-                .context("Failed to create temp dir")?,
-        )
-    };
-    let dep_file = temp_dir.path().join("deps.d");
-    let spawn_arguments = if exact_probe.is_some() {
-        let mut arguments = arguments.to_vec();
-        if probe.expands_libraries() {
-            let position = arguments
-                .iter()
-                .position(|arg| arg == "--")
-                .unwrap_or(arguments.len());
-            arguments.insert(position, "-Zunpretty=expanded".into());
-        }
-        arguments
-    } else {
-        dependency_probe_arguments(arguments, temp_dir.path(), &dep_file, probe)
-    };
+    let (temp_dir, dep_file, spawn_arguments) = prepare_dependency_probe(&request)?;
     let prepared = super::rust_response::prepare(executable, &spawn_arguments)?;
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
     let compiler_interval = crate::server::activity::TraceInterval::new(
