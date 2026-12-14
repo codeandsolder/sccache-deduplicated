@@ -142,15 +142,19 @@ impl IpcSession {
     }
 
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    pub(crate) fn native_policy(&self) -> Result<&crate::protocol::NativeNamespacePolicy> {
+        self.handshake
+            .native
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("native scheduler configuration required"))
+    }
+
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
     pub(crate) async fn run_declared_action(
         &self,
         submission: crate::dist::native::broker::ActionSubmission,
     ) -> Result<crate::dist::native::NativeBuildResult> {
-        let policy = self
-            .handshake
-            .native
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("native scheduler configuration required"))?;
+        let policy = self.native_policy()?.clone();
         crate::dist::native::broker::run_action(
             self.conn(),
             self.handshake.transfer_chunk_bytes,

@@ -128,6 +128,28 @@ impl PreparedEnvironment {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn partition_fixture(
+        generation: &crate::build_runtime::TreeManifest,
+    ) -> Result<Self> {
+        let provider = crate::build_runtime::ReferenceBlobProvider::new(|_| {
+            anyhow::bail!("component preparation must not open blob data")
+        });
+        let id = generation.id()?;
+        let mut groups = super::libraries::Groups::default();
+        let layout = ImageLayout::publish(generation, &mut groups)?;
+        let prepare = |id| -> Result<_> { Ok(groups.get(&id)?.manifest.prepare(&provider)) };
+        Ok(Self {
+            generation: id,
+            residual: prepare(layout.residual)?,
+            components: layout
+                .components
+                .into_iter()
+                .map(|(path, id)| Ok((path, prepare(id)?)))
+                .collect::<Result<_>>()?,
+        })
+    }
+
     pub const fn id(&self) -> TreeId {
         self.generation
     }
@@ -184,6 +206,15 @@ impl PreparedEnvironment {
     /// Resolve literal symlinks across the complete image without assembling
     /// or validating another manifest. Hardlinks remain component-local.
     pub fn file(&self, path: &std::path::Path) -> Result<Option<crate::build_runtime::BlobRef>> {
+        Ok(self.file_location(path)?.map(|(_, blob)| blob))
+    }
+
+    /// The resolved coordinate matters when an action relocates a subtree.
+    /// Both the original spelling and the target must remain in the image.
+    pub(crate) fn file_location(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<Option<(BuildPath, crate::build_runtime::BlobRef)>> {
         use crate::build_runtime::runtime_receipt::{
             ObservedPath,
             namespace::{ManifestObject, NamespaceLookup, ResolutionPolicy, resolve_path},
@@ -218,9 +249,9 @@ impl PreparedEnvironment {
         )?;
         Ok(match resolved {
             NamespaceLookup::Present {
+                path,
                 object: ManifestObject::Entry(TreeEntry::File { blob, .. }),
-                ..
-            } => Some(*blob),
+            } => Some((path, *blob)),
             _ => None,
         })
     }
@@ -279,8 +310,7 @@ impl PreparedEnvironment {
 mod tests {
     use super::*;
     use crate::build_runtime::{
-        BlobRef, ContentId, MappedTree, ReferenceBlobProvider, TreeManifest, TreeMetadata,
-        TreeRecipe,
+        BlobRef, ContentId, MappedTree, TreeManifest, TreeMetadata, TreeRecipe,
         runtime_receipt::{
             ObservedPath,
             namespace::{ManifestNamespace, ManifestObject, NamespaceLookup},
@@ -411,29 +441,10 @@ mod tests {
         Ok(())
     }
 
-    fn prepared_generation(generation: &TreeManifest) -> Result<PreparedEnvironment> {
-        let provider = ReferenceBlobProvider::new(|_| {
-            anyhow::bail!("component preparation must not open blob data")
-        });
-        let id = generation.id()?;
-        let mut groups = super::super::libraries::Groups::default();
-        let layout = ImageLayout::publish(generation, &mut groups)?;
-        let prepare = |id| -> Result<_> { Ok(groups.get(&id)?.manifest.prepare(&provider)) };
-        Ok(PreparedEnvironment {
-            generation: id,
-            residual: prepare(layout.residual)?,
-            components: layout
-                .components
-                .into_iter()
-                .map(|(path, id)| Ok((path, prepare(id)?)))
-                .collect::<Result<_>>()?,
-        })
-    }
-
     #[test]
     fn original_image_paths_resolve_from_components_without_full_tree() -> Result<()> {
         let (generation, blob) = sample_generation()?;
-        let layout = prepared_generation(&generation)?;
+        let layout = PreparedEnvironment::partition_fixture(&generation)?;
         assert_eq!(layout.id(), generation.id()?);
         for path in ["/bin/tool", "/usr/lib/file-0", "/usr/lib/tool-alias"] {
             assert_eq!(layout.file(std::path::Path::new(path))?, Some(blob));
@@ -462,7 +473,7 @@ mod tests {
         let (generation, blob) = sample_generation()?;
         let metadata = generation.root;
         let path = |bytes: &[u8]| TreePath::new(bytes.to_vec());
-        let layout = prepared_generation(&generation)?;
+        let layout = PreparedEnvironment::partition_fixture(&generation)?;
         let mut dynamic = MappedTree::new(metadata);
         dynamic.add_bytes(
             path(b"usr/include/generated.h")?,
