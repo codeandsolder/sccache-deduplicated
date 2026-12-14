@@ -63,10 +63,7 @@ mod input_roles;
 mod operands;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 mod planned;
-use input_roles::{
-    RustInputRoles, extern_bindings, extern_operands, hash_rust_extern_bindings,
-    split_link_coordinate_identity,
-};
+use input_roles::{RustInputRoles, extern_bindings, extern_operands, hash_rust_extern_bindings};
 #[cfg(all(
     feature = "dist-client",
     target_os = "linux",
@@ -317,7 +314,7 @@ static ALLOWED_EMIT: LazyLock<HashSet<&'static str>> =
     LazyLock::new(|| ["link", "metadata", "dep-info"].iter().copied().collect());
 
 /// Version number for cache key.
-const CACHE_VERSION: &[u8] = b"30";
+const CACHE_VERSION: &[u8] = b"31";
 
 #[derive(Clone, Copy)]
 enum DependencyProbe {
@@ -1681,108 +1678,21 @@ fn explicit_cwd_remap(arguments: &[Argument<ArgData>]) -> Option<&str> {
     })
 }
 
-/// Ordered source-map prefixes used by the compiler's actual execution.
-/// The automatic cwd map precedes user maps; rustc appends the explicit
-/// unstable cwd map last and searches all entries in reverse order.
-struct RustPathRemapping {
-    prefixes: Vec<(PathBuf, PathBuf)>,
-}
-
-impl RustPathRemapping {
-    fn new(
-        cwd: &Path,
-        arguments: &[Argument<ArgData>],
-        canonical: Option<&CanonicalRustPaths>,
-        automatic: bool,
-    ) -> Self {
-        let mut prefixes = Vec::new();
-        if automatic {
-            prefixes.push((cwd.to_owned(), PathBuf::from(NATIVE_REMAPPED_CWD)));
-        }
-        for arg in arguments {
-            if let Argument::WithValue("--remap-path-prefix", PassThrough(value), _) = arg
-                && let Some((from, to)) = operands::remap_prefix(value)
-            {
-                let from = canonical.map_or_else(
-                    || PathBuf::from(from),
-                    |paths| PathBuf::from(paths.os_to_canonical(from)),
-                );
-                prefixes.push((from, PathBuf::from(to)));
-            }
-        }
-        if let Some(prefix) = explicit_cwd_remap(arguments) {
-            prefixes.push((cwd.to_owned(), PathBuf::from(prefix)));
-        }
-        Self { prefixes }
-    }
-
-    fn map<'a>(&'a self, path: &'a Path) -> Cow<'a, Path> {
-        for (from, to) in self.prefixes.iter().rev() {
-            if let Ok(rest) = path.strip_prefix(from) {
-                return if rest.as_os_str().is_empty() {
-                    Cow::Borrowed(to)
-                } else {
-                    Cow::Owned(to.join(rest))
-                };
-            }
-        }
-        Cow::Borrowed(path)
-    }
-}
-
-/// Determine the actual source-map working directory, not the physical
-/// checkout prefix hidden by the compiler's full remapping scope.
-fn native_cwd_identity(
-    cwd: &Path,
-    arguments: &[Argument<ArgData>],
-    canonical: Option<&CanonicalRustPaths>,
-) -> PathBuf {
-    if !native_normalizes_cwd(arguments) {
-        return cwd.to_owned();
-    }
-    RustPathRemapping::new(
-        cwd,
-        arguments,
-        canonical,
-        !native_coverage_enabled(arguments),
-    )
-    .map(cwd)
-    .into_owned()
-}
-
-/// Bind all discovered files to their observed execution coordinates.
-/// For a physical-layout native invocation with full automatic remapping,
-/// preserve the path relative to cwd and its effective embedded absolute
-/// spelling. Do not retain an arbitrary checkout prefix or collapse distinct
-/// relative locations that an explicit remap happens to map to one name.
+/// Bind selected sources by relative logical name and content. Remap
+/// destinations and absolute worktree prefixes are not result inputs.
 fn hash_observable_source_records(
     digest: &mut CompilerKeyHasher,
     records: &[(PathBuf, ContentId)],
     cwd: &Path,
-    remapping: Option<&RustPathRemapping>,
 ) {
-    let mut identities = records
+    let identities = records
         .iter()
-        .map(|(path, hash)| {
-            if let Some(remapping) = remapping
-                && let Ok(relative) = path.strip_prefix(cwd)
-            {
-                (true, relative, remapping.map(path), hash)
-            } else {
-                (false, path.as_path(), Cow::Borrowed(path.as_path()), hash)
-            }
-        })
-        .collect::<Vec<_>>();
-    identities.sort_unstable();
-    identities.dedup();
-    digest.delimiter(b"rust-observable-source-bindings-v2");
+        .map(|(path, hash)| (path.strip_prefix(cwd).unwrap_or(path), hash))
+        .collect::<BTreeSet<_>>();
+    digest.delimiter(b"rust-source-bindings-v3");
     digest.update(&(identities.len() as u128).to_le_bytes());
-    for (relative, path, mapped, hash) in identities {
-        digest.update(&[u8::from(relative)]);
+    for (path, hash) in identities {
         super::c::hash_length_prefixed(digest, path.as_os_str().as_encoded_bytes());
-        if relative {
-            super::c::hash_length_prefixed(digest, mapped.as_os_str().as_encoded_bytes());
-        }
         super::c::hash_length_prefixed(digest, hash.as_bytes());
     }
 }
@@ -4003,7 +3913,7 @@ where
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         let managed_generation = native
-            .map(|preparation| preparation.managed_compiler(&self.executable))
+            .map(|preparation| preparation.managed_compiler_identity(&self.executable))
             .transpose()?
             .flatten();
         #[cfg(all(
@@ -4014,14 +3924,7 @@ where
         let compiler_shlibs_digests: Cow<'_, [ContentId]> = if let Some(generation) =
             managed_generation
         {
-            let environment = native
-                .context("managed Rust environment")?
-                .managed_environment()?
-                .context("managed Rust environment")?;
-            let compiler = environment
-                .compiler(&self.executable)?
-                .context("managed Rust compiler")?;
-            Cow::Owned(vec![generation, compiler.digest])
+            Cow::Owned(vec![generation])
         } else if let Some(native) = &native
             && (native.planned().is_none()
                 || self.parsed_args.crate_name.is_empty()
@@ -5404,17 +5307,6 @@ where
             &abs_externs,
             &extern_hashes,
         )?;
-        let split_link_coordinates = (self.parsed_args.link_mode == RustLinkMode::Split)
-            .then(|| {
-                split_link_coordinate_identity(
-                    (&source_files, &source_hashes),
-                    &extern_operands,
-                    &effective_arguments,
-                    &cwd,
-                    canonical_paths.as_ref(),
-                )
-            })
-            .transpose()?;
         let source_records = canonical_source_key_records(
             &source_files,
             source_hashes,
@@ -5445,9 +5337,6 @@ where
         // Hash inputs:
         // 1. A version
         m.update(CACHE_VERSION);
-        if self.parsed_args.incremental == IncrementalMode::WorkerPrivate {
-            m.delimiter(b"rustc-incremental-v1");
-        }
         if let Some(stdin) = &self.stdin {
             m.audit_field("sccache.key.stdin");
             m.delimiter(stdin);
@@ -5506,49 +5395,10 @@ where
         // 6. The digests of the native archives actually consumed by rustc.
         // 7. The digest of the content of the target json file specified via `--target` (if any).
         m.audit_field("sccache.key.sources");
-        let coverage = native_discovery && native_coverage_enabled(&effective_arguments);
-        if opaque || coverage || self.parsed_args.link_mode == RustLinkMode::Split {
-            // These result contracts already bind execution coordinates.
-            hash_rust_input_group(
-                &mut m,
-                b"rust-sources-v2",
-                source_records.iter().map(|(_, hash)| hash),
-            );
-        } else {
-            let execution_cwd = canonical_paths
-                .as_ref()
-                .map_or_else(|| cwd.clone(), |paths| paths.canonical_cwd(&cwd));
-            let remapping = (native_discovery
-                && execution_cwd == cwd
-                && !self.parsed_args.exact_outputs
-                && native_normalizes_cwd(&effective_arguments))
-            .then(|| {
-                RustPathRemapping::new(
-                    &execution_cwd,
-                    &effective_arguments,
-                    canonical_paths.as_ref(),
-                    true,
-                )
-            });
-            hash_observable_source_records(
-                &mut m,
-                &source_records,
-                &execution_cwd,
-                remapping.as_ref(),
-            );
-        }
-        if opaque || coverage {
-            m.delimiter(if coverage {
-                b"native-coverage-source-observations-v1"
-            } else {
-                b"native-opaque-source-observations-v1"
-            });
-            m.update(&(source_records.len() as u128).to_le_bytes());
-            for (path, hash) in &source_records {
-                super::c::hash_length_prefixed(&mut m, path.as_os_str().as_encoded_bytes());
-                super::c::hash_length_prefixed(&mut m, hash.as_bytes());
-            }
-        }
+        let source_root = canonical_paths
+            .as_ref()
+            .map_or_else(|| cwd.clone(), |paths| paths.canonical_cwd(&cwd));
+        hash_observable_source_records(&mut m, &source_records, &source_root);
         m.audit_field("sccache.key.observed_directories");
         if !observed_dirs.is_empty() {
             let directories = observed_dirs
@@ -5567,11 +5417,6 @@ where
         }
         m.audit_field("sccache.key.extern_bindings");
         hash_rust_extern_bindings(&mut m, &extern_bindings);
-        if let Some(coordinates) = split_link_coordinates {
-            m.audit_field("sccache.key.link_coordinates");
-            m.delimiter(b"rust-split-link-coordinates-v3");
-            m.delimiter(coordinates.as_bytes());
-        }
         m.audit_field("sccache.key.static_libraries");
         // A split codegen action consumes only archives that are actually
         // bundled into compiler artifacts. Direct linker archives belong to
@@ -5696,27 +5541,8 @@ where
                 value.hash(&mut HashToDigest { digest: &mut m });
             }
         }
-        // 9. The cwd of the compile. This will wind up in the rlib.
-        let hash_cwd = canonical_paths
-            .as_ref()
-            .map_or_else(|| cwd.clone(), |canonical| canonical.canonical_cwd(&cwd));
-        m.audit_field("sccache.key.cwd");
-        if native_discovery {
-            if opaque {
-                m.delimiter(b"native-opaque-process-cwd-v1");
-                hash_cwd.hash(&mut HashToDigest { digest: &mut m });
-            }
-            let effective_cwd = if self.parsed_args.exact_outputs {
-                hash_cwd
-            } else {
-                native_cwd_identity(&hash_cwd, &effective_arguments, canonical_paths.as_ref())
-            };
-            if effective_cwd != Path::new(NATIVE_REMAPPED_CWD) {
-                effective_cwd.hash(&mut HashToDigest { digest: &mut m });
-            }
-        } else {
-            hash_cwd.hash(&mut HashToDigest { digest: &mut m });
-        }
+        // A physical checkout is not part of the compilation identity.
+        // Relative inputs and actual selected content are bound above.
         // The driver and shared-library contents already identify the
         // compiler. Its version banner is discovery data, not another input.
 
@@ -12545,122 +12371,6 @@ version='2.0.0'
     }
 
     #[test]
-    fn split_link_coordinates_bind_observed_paths_and_extern_names() -> Result<()> {
-        let cwd = Path::new("/work");
-        let paths = ["liba.rlib", "libb.rlib", "unused.rlib"].map(|name| cwd.join(name));
-        let hashes = [
-            Some(ContentId::of(b"same")),
-            Some(ContentId::of(b"same")),
-            None,
-        ];
-        let args = |names: [&str; 3]| {
-            names
-                .into_iter()
-                .zip(&paths)
-                .map(|(name, path)| {
-                    Argument::WithValue(
-                        "--extern",
-                        ArgData::Extern(ArgAssignment {
-                            key: name.into(),
-                            value: Some(path.clone()),
-                        }),
-                        ArgDisposition::Separated,
-                    )
-                })
-                .collect::<Vec<_>>()
-        };
-        let observed = [cwd.join("transitive.rlib")];
-        let observed_hashes = [ContentId::of(b"transitive")];
-        let key = |observed: &[PathBuf], paths: &[PathBuf], args: &[Argument<ArgData>]| {
-            split_link_coordinate_identity(
-                (observed, &observed_hashes),
-                &extern_operands(args, cwd, paths, &hashes)?,
-                args,
-                cwd,
-                None,
-            )
-        };
-        let original = args(["a", "b", "unused"]);
-        let baseline = key(&observed, &paths, &original)?;
-        assert_ne!(
-            baseline,
-            key(&observed, &paths, &args(["b", "a", "unused"]))?
-        );
-        assert_ne!(
-            baseline,
-            key(&[cwd.join("different.rlib")], &paths, &original)?
-        );
-        let mut unused_renamed = original;
-        let mut renamed_paths = paths;
-        renamed_paths[2] = cwd.join("unused-new.rlib");
-        if let Argument::WithValue(_, ArgData::Extern(extern_arg), _) = &mut unused_renamed[2] {
-            extern_arg.value = Some(renamed_paths[2].clone());
-        }
-        assert_eq!(baseline, key(&observed, &renamed_paths, &unused_renamed)?);
-        Ok(())
-    }
-
-    #[test]
-    fn split_link_coordinates_preserve_relative_output_context() -> Result<()> {
-        let key = |cwd: &str, output: &str| {
-            let args = [Argument::WithValue(
-                "--out-dir",
-                ArgData::OutDir(PathBuf::from(output)),
-                ArgDisposition::Separated,
-            )];
-            split_link_coordinate_identity((&[], &[]), &[], &args, Path::new(cwd), None)
-        };
-        let original = key("/work", "out")?;
-        assert_ne!(original, key("/work/sub", "../out")?);
-        assert_ne!(original, key("/work", "/work/out")?);
-        assert_eq!(original, key("/work", "out")?);
-        Ok(())
-    }
-
-    #[test]
-    fn split_link_coordinates_reuse_canonical_worktree_roots() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let key = |checkout: &str| -> Result<ContentId> {
-            let root = temp.path().join(checkout);
-            let target = root.join("target");
-            fs::create_dir_all(target.join("debug/deps"))?;
-            fs::write(
-                root.join("Cargo.toml"),
-                "[package]\nname='fixture'\nversion='0.1.0'\n",
-            )?;
-            fs::write(target.join("CACHEDIR.TAG"), "cache")?;
-            let env = vec![
-                ("SCCACHE_EXPERIMENTAL_CANONICAL_RUST".into(), "1".into()),
-                ("CARGO_TARGET_DIR".into(), target.as_os_str().to_owned()),
-            ];
-            let paths = CanonicalRustPaths::from_env(&env, &root, Path::new("/rust-toolchain"))
-                .context("missing canonical roots")?;
-            let dependency = target.join("debug/deps/libdep.rlib");
-            let args = [Argument::WithValue(
-                "--extern",
-                ArgData::Extern(ArgAssignment {
-                    key: "dep".into(),
-                    value: Some(dependency.clone()),
-                }),
-                ArgDisposition::Separated,
-            )];
-            let externs = [dependency.clone()];
-            let hashes = [Some(ContentId::of(b"dependency"))];
-            let observed = [root.join("src/main.rs"), dependency];
-            let observed_hashes = [ContentId::of(b"source"), ContentId::of(b"dependency")];
-            split_link_coordinate_identity(
-                (&observed, &observed_hashes),
-                &extern_operands(&args, &root, &externs, &hashes)?,
-                &args,
-                &root,
-                Some(&paths),
-            )
-        };
-        assert_eq!(key("first")?, key("second")?);
-        Ok(())
-    }
-
-    #[test]
     fn rust_pathless_externs_preserve_search_operands() -> Result<()> {
         let extern_arg = ArgAssignment::<PathBuf>::process("proc_macro".into())?;
         assert_eq!(extern_arg.value, None);
@@ -13377,134 +13087,29 @@ version='2.0.0'
     }
 
     #[test]
-    fn native_coverage_cwd_retains_source_identity() {
-        let parsed = parses!(
-            "--crate-name",
-            "foo",
-            "--crate-type",
-            "lib",
-            "src/lib.rs",
-            "--emit=link",
-            "--out-dir",
-            "/out",
-            "-Cinstrument-coverage"
-        );
-        let mut args = parsed.arguments;
-        for cwd in [
-            "/build",
-            "/build/nested/member",
-            "/cargo/registry/src/index/pkg-1.0.0",
-        ] {
-            assert_eq!(
-                native_cwd_identity(Path::new(cwd), &args, None),
-                Path::new(cwd)
-            );
-        }
-        let override_mapping = Argument::WithValue(
-            "--remap-path-prefix",
-            PassThrough("/build=/explicit".into()),
-            ArgDisposition::Separated,
-        );
-        args.push(override_mapping);
-        assert_eq!(
-            native_cwd_identity(Path::new("/build/nested/member"), &args, None),
-            Path::new("/explicit/nested/member")
-        );
-        args.push(Argument::WithValue(
-            "-C",
-            CodeGen(ArgAssignment {
-                key: "instrument_coverage".into(),
-                value: Some("off".into()),
-            }),
-            ArgDisposition::Separated,
-        ));
-        assert_eq!(
-            native_cwd_identity(
-                Path::new("/cargo/registry/src/index/pkg-1.0.0"),
-                &args,
-                None
-            ),
-            Path::new(NATIVE_REMAPPED_CWD)
-        );
-    }
-
-    #[test]
-    fn observable_source_bindings_preserve_paths_without_checkout_prefixes() {
-        let identity = |root: &str, module: &str, args: &[Argument<ArgData>], remap: bool| {
+    fn selected_source_bindings_share_worktrees_but_not_changed_inputs() {
+        let identity = |root: &str, module: &str, bytes: &[u8]| {
             let cwd = Path::new(root);
             let records = [
                 (cwd.join("lib.rs"), ContentId::of(b"root")),
-                (cwd.join(module), ContentId::of(b"child")),
+                (cwd.join(module), ContentId::of(bytes)),
                 (PathBuf::from("/rust/core.rmeta"), ContentId::of(b"core")),
             ];
-            let remapping = remap.then(|| RustPathRemapping::new(cwd, args, None, true));
             let mut digest = CompilerKeyHasher::new();
-            hash_observable_source_records(&mut digest, &records, cwd, remapping.as_ref());
+            hash_observable_source_records(&mut digest, &records, cwd);
             digest.finish()
         };
         assert_eq!(
-            identity("/a", "foo.rs", &[], true),
-            identity("/z", "foo.rs", &[], true)
+            identity("/checkout-a", "foo.rs", b"child"),
+            identity("/checkout-b", "foo.rs", b"child")
         );
         assert_ne!(
-            identity("/a", "foo.rs", &[], true),
-            identity("/a", "foo/mod.rs", &[], true)
+            identity("/checkout-a", "foo.rs", b"child"),
+            identity("/checkout-a", "foo/mod.rs", b"child")
         );
         assert_ne!(
-            identity("/a", "foo.rs", &[], false),
-            identity("/z", "foo.rs", &[], false)
-        );
-        let maps = [Argument::WithValue(
-            "--remap-path-prefix",
-            PassThrough("/a/foo.rs=/specific".into()),
-            ArgDisposition::Separated,
-        )];
-        assert_ne!(
-            identity("/a", "foo.rs", &maps, true),
-            identity("/z", "foo.rs", &maps, true)
-        );
-    }
-
-    #[test]
-    fn native_cwd_identity_respects_effective_remap_precedence() {
-        let parsed = parses!(
-            "--crate-name",
-            "foo",
-            "--crate-type",
-            "lib",
-            "src/lib.rs",
-            "--emit=link",
-            "--out-dir",
-            "/out",
-            "--remap-path-prefix=/one=/custom",
-            "--remap-path-prefix=/one/sub=/override"
-        );
-        let identity = |cwd: &str| native_cwd_identity(Path::new(cwd), &parsed.arguments, None);
-        assert_eq!(identity("/two"), Path::new(NATIVE_REMAPPED_CWD));
-        assert_eq!(identity("/one"), Path::new("/custom"));
-        assert_eq!(identity("/one/sub"), Path::new("/override"));
-        assert_eq!(identity("/one/sibling"), Path::new("/custom/sibling"));
-        let mut args = parsed.arguments;
-        args.push(Argument::WithValue(
-            "-Z",
-            Unstable(ArgAssignment {
-                key: "remap_cwd_prefix".into(),
-                value: Some("/explicit".into()),
-            }),
-            ArgDisposition::Separated,
-        ));
-        assert_eq!(
-            native_cwd_identity(Path::new("/one"), &args, None),
-            Path::new("/explicit")
-        );
-        args.push(Argument::WithValue(
-            "--remap-path-scope",
-            PassThrough("diagnostics".into()),
-            ArgDisposition::Separated,
-        ));
-        assert_eq!(
-            native_cwd_identity(Path::new("/one"), &args, None),
-            Path::new("/one")
+            identity("/checkout-a", "foo.rs", b"child"),
+            identity("/checkout-a", "foo.rs", b"changed")
         );
     }
 

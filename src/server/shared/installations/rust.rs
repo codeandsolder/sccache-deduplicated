@@ -195,6 +195,7 @@ impl RustInstallations {
             targets,
             compilers,
             None,
+            &std::collections::BTreeMap::new(),
         )?;
         state
             .mounts

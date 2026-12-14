@@ -16355,6 +16355,7 @@ fn assembler_fixture_spec(
         late_link: None,
         runtime_dependencies: sccache::build_runtime::wire::RuntimeDependencies::Static,
         rust_argument_offset: None,
+        incremental_toolchain: None,
         early_outputs: std::collections::BTreeSet::new(),
         compiler_result: None,
         working_inputs: std::collections::BTreeSet::default(),

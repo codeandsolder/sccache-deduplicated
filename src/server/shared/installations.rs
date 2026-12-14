@@ -52,6 +52,7 @@ pub struct Index {
 struct IndexedCompiler {
     driver: crate::build_runtime::CompilerDriver,
     executable: BlobRef,
+    semantic: crate::build_runtime::ContentId,
 }
 
 fn regular_file(tree: &TreeManifest, path: &[u8]) -> Result<Option<BlobRef>> {
@@ -88,13 +89,25 @@ impl Index {
         compilers: BTreeMap<TreePath, crate::build_runtime::CompilerDriver>,
         libraries: BTreeMap<TreePath, LibraryGroup>,
         layout: Option<layout::ImageLayout>,
+        compiler_identities: &BTreeMap<TreePath, crate::build_runtime::ContentId>,
     ) -> Result<Self> {
         let compilers = compilers
             .into_iter()
             .map(|(path, driver)| {
                 let executable = regular_file(tree, &[b"/", path.as_bytes()].concat())?
                     .context("declared compiler missing from installation")?;
-                Ok((path, IndexedCompiler { driver, executable }))
+                let semantic = compiler_identities
+                    .get(&path)
+                    .copied()
+                    .unwrap_or(crate::build_runtime::ContentId(id.0));
+                Ok((
+                    path,
+                    IndexedCompiler {
+                        driver,
+                        executable,
+                        semantic,
+                    },
+                ))
             })
             .collect::<Result<_>>()?;
         Ok(Self {
@@ -373,7 +386,13 @@ impl Installations {
         compilers: BTreeMap<TreePath, crate::build_runtime::CompilerDriver>,
     ) -> Result<()> {
         let generation = identity(mount.root())?;
-        let mounted = Self::describe(InstallationSource::Mount(mount), targets, compilers, None)?;
+        let mounted = Self::describe(
+            InstallationSource::Mount(mount),
+            targets,
+            compilers,
+            None,
+            &BTreeMap::new(),
+        )?;
         ensure!(
             generations.insert(generation, mounted).is_none(),
             "duplicate installation generation"
@@ -387,6 +406,7 @@ impl Installations {
         targets: BTreeSet<String>,
         compilers: crate::build_runtime::CompilerDescriptors,
         image_store: Option<&crate::build_runtime::NativeStore>,
+        compiler_identities: &BTreeMap<TreePath, crate::build_runtime::ContentId>,
     ) -> Result<Arc<Mounted>> {
         let tree = source.lease().manifest();
         let mut groups = if image_store.is_some() {
@@ -409,6 +429,7 @@ impl Installations {
             compilers,
             std::mem::take(&mut groups.selections),
             layout,
+            compiler_identities,
         )?;
         let encoded = super::probe_artifact::encode(&index)?;
         let root = RetainedTreeMetadata::from_lease(source.lease());
@@ -634,6 +655,20 @@ impl ManagedEnvironment {
             .compilers
             .get(relative.as_os_str().as_encoded_bytes())
             .map(|compiler| &compiler.driver)
+    }
+
+    /// Content identity of the provisioned implementation selected by this
+    /// driver role. Unlike the execution image, it excludes other packages.
+    pub(crate) fn compiler_identity(
+        &self,
+        executable: &Path,
+    ) -> Option<crate::build_runtime::ContentId> {
+        let relative = executable.strip_prefix("/").ok()?;
+        self.proof
+            .index
+            .compilers
+            .get(relative.as_os_str().as_encoded_bytes())
+            .map(|compiler| compiler.semantic)
     }
 
     /// The invocation name, not the symlink's target basename, selects

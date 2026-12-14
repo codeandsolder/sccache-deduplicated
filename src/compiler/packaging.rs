@@ -243,6 +243,8 @@ impl DeferredToolchain {
                     | CPackagingPolicy::Preprocessed
                     | CPackagingPolicy::ProjectedPreprocessed(_)
                     | CPackagingPolicy::SourceReplay
+                    | CPackagingPolicy::RawProbe
+                    | CPackagingPolicy::ProjectedSourceReplay(_)
             ) | Self::Rust(
                 _,
                 RustResultPolicy::Semantic | RustResultPolicy::Observed { semantic: true }

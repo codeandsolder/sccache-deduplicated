@@ -988,6 +988,7 @@ impl DriverProbe {
             late_link: None,
             runtime_dependencies: RuntimeDependencies::Static,
             rust_argument_offset: None,
+            incremental_toolchain: None,
             early_outputs: BTreeSet::new(),
             working_inputs: BTreeSet::new(),
             working_producer: None,

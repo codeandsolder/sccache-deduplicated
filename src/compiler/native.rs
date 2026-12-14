@@ -318,6 +318,13 @@ impl NativePreparation {
             .map(|_| ContentId(environment.id().0)))
     }
 
+    /// The selected implementation, not the complete execution image.
+    pub(super) fn managed_compiler_identity(&self, executable: &Path) -> Result<Option<ContentId>> {
+        Ok(self
+            .managed_environment()?
+            .and_then(|environment| environment.compiler_identity(executable)))
+    }
+
     pub(super) async fn qualify_static_probe(
         &self,
         executable: &Path,
@@ -1728,6 +1735,7 @@ struct PreparedToolchain {
     installed: Vec<PreparedTree>,
     runtime_bootstrap: BTreeSet<PathBuf>,
     additional_identity: Option<ContentId>,
+    incremental_identity: ContentId,
     coordinates: dist::PathLayout,
 }
 
@@ -1800,7 +1808,11 @@ fn prepare_managed_toolchain(
             environment: Some(layout),
             installed: Vec::new(),
             runtime_bootstrap: BTreeSet::new(),
-            additional_identity: Some(ContentId(environment.id().0)),
+            // The frontend already binds the selected provisioned implementation.
+            additional_identity: None,
+            incremental_identity: environment
+                .compiler_identity(executable)
+                .context("missing admitted compiler identity")?,
             coordinates: dist::PathLayout::default(),
         }));
     }
@@ -1824,6 +1836,7 @@ fn prepare_toolchain(
         return Ok(toolchain);
     }
     let start = Instant::now();
+    let packager_is_rust = packager.is_rust();
     let super::packaging::SelectedToolchain {
         package,
         preprocessed_c,
@@ -1880,9 +1893,17 @@ fn prepare_toolchain(
         "native toolchain preparation took {:.3}s",
         start.elapsed().as_secs_f64()
     );
-    let additional_identity = if let Some(environment) = environment {
-        // The fixed base includes all its compiler stages; supplemental
-        // stage code remains bound by the exact prepared root.
+    let mut implementation = crate::util::CompilerKeyHasher::new();
+    implementation.delimiter(b"native-selected-toolchain-v1");
+    implementation.update(&prepared.id().0);
+    for component in &installed {
+        implementation.update(&component.id().0);
+    }
+    let incremental_identity = implementation.finish();
+    let additional_identity = if environment.is_some() && packager_is_rust {
+        Some(incremental_identity)
+    } else if let Some(environment) = environment {
+        // A non-managed driver may still use the base's compiler stages.
         let mut digest = crate::util::CompilerKeyHasher::new();
         digest.delimiter(b"native-managed-environment-v1");
         digest.update(&environment.id().0);
@@ -1896,6 +1917,7 @@ fn prepare_toolchain(
         tree: prepared,
         installed,
         additional_identity,
+        incremental_identity,
         coordinates: package.coordinates,
         runtime_bootstrap: package.runtime_bootstrap,
     })
@@ -3607,7 +3629,7 @@ impl CompilerPlan {
             late_link: None,
             runtime_dependencies: runtime_dependencies::policy(observes_runtime),
             rust_argument_offset,
-
+            incremental_toolchain: rust_argument_offset.map(|_| toolchain.incremental_identity),
             early_outputs: std::collections::BTreeSet::new(),
             compiler_result,
             working_inputs: BTreeSet::new(),

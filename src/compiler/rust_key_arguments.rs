@@ -296,7 +296,31 @@ pub(super) fn normalize(arguments: &[ArgumentPair], target: Option<&OsStr>) -> V
     let mut fields = CodegenFields::default();
     for (flag, value) in arguments {
         match flag.to_str() {
-            Some("--extern" | "-L" | "--out-dir" | "--target") => continue,
+            Some(
+                "--extern"
+                | "-L"
+                | "--out-dir"
+                | "--target"
+                | "--remap-path-prefix"
+                | "--remap-path-scope",
+            ) => continue,
+            Some("-Z")
+                if value
+                    .as_deref()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|value| {
+                        let name = value.split_once('=').map_or(value, |(name, _)| name);
+                        matches!(
+                            name,
+                            "remap-cwd-prefix"
+                                | "remap_cwd_prefix"
+                                | "translate-remapped-path-to-local-path"
+                                | "simulate-remapped-rust-src-base"
+                        )
+                    }) =>
+            {
+                continue;
+            }
             Some("-O") => {
                 short_opt = true;
                 continue;
