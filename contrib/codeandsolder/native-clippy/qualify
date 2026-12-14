@@ -14,8 +14,9 @@ sysroot=$("$rustc" --print=sysroot)
 [[ $("$sysroot/bin/sccache-clippy-driver" --sccache-clippy-metadata-version) == sccache-clippy-metadata-v1 ]]
 mkdir -- "$3"
 evidence=$(realpath -e -- "$3")
-workspace=$(mktemp -d "$evidence/workspace.XXXXXXXX")
-trap 'rm -rf -- "$workspace"' EXIT
+scratch=$(mktemp -d "$evidence/workspaces.XXXXXXXX")
+trap 'rm -rf -- "$scratch"' EXIT
+workspace="$scratch/initial"
 mkdir -p "$workspace/alpha/src" "$workspace/beta/src"
 cat > "$workspace/Cargo.toml" <<'TOML'
 [workspace]
@@ -32,7 +33,10 @@ publish = false
 TOML
     printf 'pub fn value() -> u32 { 42 }\n' > "$workspace/$package/src/lib.rs"
 done
-printf '\n[features]\nno-qualification-feature = []\n' >> "$workspace/beta/Cargo.toml"
+sed -i 's/publish = false/publish = true/' "$workspace/beta/Cargo.toml"
+printf 'readme = "README.md"\nlicense-file = "LICENSE.txt"\n\n[features]\nno-qualification-feature = []\n' >> "$workspace/beta/Cargo.toml"
+printf 'initial readme\n' > "$workspace/beta/README.md"
+printf 'initial license\n' > "$workspace/beta/LICENSE.txt"
 # This tiny fixture has no external registry dependencies. Generate its lock
 # through the candidate itself, then execute all compiler actions in the
 # managed runtime using the existing shared daemon. The daemon must be
@@ -47,9 +51,10 @@ lint() {
     local log=$1; shift
     (cd "$workspace"; /usr/bin/time -f 'elapsed=%e' sccache-runtime --project-dir "$workspace" --host-toolchain --leased-intermediates --report-actions -- native-rust clippy --locked --offline -p native-clippy-qualification-alpha --toolchain "$toolchain" -- "$@") > "$evidence/$log.log" 2>&1
 }
-lint cold -Wclippy::negative_feature_names
+lint cold -Wclippy::negative_feature_names -Wclippy::cargo_common_metadata
 rg -q 'no-qualification-feature' "$evidence/cold.log"
-lint warm -Wclippy::negative_feature_names
+rg -Fq 'package `native-clippy-qualification-beta` is missing `package.description` metadata' "$evidence/cold.log"
+lint warm -Wclippy::negative_feature_names -Wclippy::cargo_common_metadata
 rg -q 'no-qualification-feature' "$evidence/warm.log"
 action() {
     awk -v mode=reuse -f "$script_dir/../native-action-report.awk" "$evidence/$1.log"
@@ -57,6 +62,24 @@ action() {
 cold=$(action cold)
 warm=$(action warm)
 [[ $warm == "${cold%% *} hit" ]]
+# The inactive member's implementation and documentation contents are not
+# lint facts. Neither an unrelated target nor relocating the complete
+# workspace may change the selected action's diagnostics or result key.
+printf 'pub fn value() -> u32 { 43 }\n' > "$workspace/beta/src/lib.rs"
+printf 'edited readme\n' > "$workspace/beta/README.md"
+printf 'edited license\n' > "$workspace/beta/LICENSE.txt"
+printf 'fn main() {}\n' > "$workspace/beta/src/main.rs"
+lint unrelated -Wclippy::negative_feature_names -Wclippy::cargo_common_metadata
+[[ $(action unrelated) == "${cold%% *} hit" ]]
+relocated="$scratch/second/deeper"
+mkdir -p "$relocated"
+cp -a -- "$workspace/Cargo.toml" "$workspace/Cargo.lock" "$workspace/alpha" "$workspace/beta" "$relocated/"
+workspace=$relocated
+lint relocated -Wclippy::negative_feature_names -Wclippy::cargo_common_metadata
+[[ $(action relocated) == "${cold%% *} hit" ]]
+rg -q 'no-qualification-feature' "$evidence/relocated.log"
+rg -Fq 'package `native-clippy-qualification-beta` is missing `package.description` metadata' "$evidence/relocated.log"
+
 if lint denied -Dclippy::negative_feature_names; then
     echo 'negative feature lint unexpectedly succeeded under deny' >&2; exit 1
 fi
@@ -64,14 +87,14 @@ rg -q 'no-qualification-feature' "$evidence/denied.log"
 # Only an unselected sibling manifest changes. The selected crate's source,
 # manifest, flags, and dependency graph are unchanged. The native lint view
 # must invalidate the previous cached diagnostics.
-sed -i 's/no-qualification-feature/qualification-feature/' "$workspace/beta/Cargo.toml"
-lint changed -Wclippy::negative_feature_names
+sed -i -e 's/no-qualification-feature/qualification-feature/' -e '/^publish = true/a description = "Sibling package"' "$workspace/beta/Cargo.toml"
+lint changed -Wclippy::negative_feature_names -Wclippy::cargo_common_metadata
 changed=$(action changed)
 [[ ${changed%% *} != "${cold%% *}" ]]
-lint changed-warm -Wclippy::negative_feature_names
+lint changed-warm -Wclippy::negative_feature_names -Wclippy::cargo_common_metadata
 [[ $(action changed-warm) == "${changed%% *} hit" ]]
-lint changed-deny -Dclippy::negative_feature_names
-if rg -q 'no-qualification-feature|native Clippy requires resolved workspace metadata|could not read cargo metadata' "$evidence/changed.log" "$evidence/changed-warm.log" "$evidence/changed-deny.log"; then
+lint changed-deny -Dclippy::negative_feature_names -Wclippy::cargo_common_metadata
+if rg -q 'no-qualification-feature|package `native-clippy-qualification-beta` is missing `package.description` metadata|native Clippy requires resolved workspace metadata|could not read cargo metadata' "$evidence/changed.log" "$evidence/changed-warm.log" "$evidence/changed-deny.log"; then
     echo 'stale or missing native metadata diagnostics' >&2; exit 1
 fi
 printf 'Native Clippy qualification passed; logs: %s\n' "$evidence"
