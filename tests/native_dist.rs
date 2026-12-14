@@ -11704,7 +11704,7 @@ fn build_opaque_lease_dependencies(
         ("middle.rs", "pub fn answer() -> u32 { leaf::answer() }"),
         (
             "identity.rs",
-            "extern crate proc_macro; #[proc_macro] pub fn identity(x: proc_macro::TokenStream) -> proc_macro::TokenStream { x }",
+            "extern crate proc_macro; #[proc_macro] pub fn identity(x: proc_macro::TokenStream) -> proc_macro::TokenStream { x } #[proc_macro] pub fn declared_value(_: proc_macro::TokenStream) -> proc_macro::TokenStream { std::env::var(\"SCCACHE_MACRO_INPUT\").unwrap().parse().unwrap() }",
         ),
         (
             "consumer.rs",
@@ -11755,6 +11755,7 @@ fn build_opaque_lease_dependencies(
 fn compile_opaque_lease_consumer(
     fixture: &DirectCompilerFixture<'_>,
     directory: &Path,
+    value: &str,
 ) -> Result<((String, String), Vec<u8>)> {
     let middle = format!("middle={}", directory.join("libmiddle.rmeta").display());
     let identity = format!("identity={}", directory.join("libidentity.so").display());
@@ -11778,14 +11779,17 @@ fn compile_opaque_lease_consumer(
             "consumer.rs",
         ],
         None,
-        |cmd| {
-            // The output operand identifies the marked lease. Keep the
-            // compiler-visible environment identical: an arbitrary proc macro
-            // could observe CARGO_TARGET_DIR even without an env-dep record.
-            cmd.env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
-                .env_remove("CARGO_TARGET_DIR");
+        |command| {
+            command
+                .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
+                .env("CARGO_TARGET_DIR", directory)
+                .env("CARGO_MANIFEST_PATH", fixture.cwd.join("Cargo.toml"))
+                .env("SCCACHE_MACRO_INPUT", value)
+                .env("UNRELATED_ORCHESTRATION", directory);
         },
     )?;
+    let dep_info = fs::read_to_string(directory.join("consumer.d"))?;
+    assert!(dep_info.contains(&format!("# env-dep:SCCACHE_MACRO_INPUT={value}")));
     Ok((
         action_report(&result)?,
         fs::read(directory.join("libconsumer.rmeta"))?,
@@ -12440,6 +12444,14 @@ fn native_rust_opaque_lease_relocation_contract(fixture: &DirectCompilerFixture<
         fs::write(directory.join("CACHEDIR.TAG"), b"")?;
     }
     build_opaque_lease_dependencies(fixture, &first)?;
+    fs::write(
+        fixture.cwd.join("Cargo.toml"),
+        "[package]\nname = 'consumer'\nversion = '0.1.0'\n[package.metadata.sccache]\nenvironment = ['SCCACHE_MACRO_INPUT']\n[workspace]\n",
+    )?;
+    fs::write(
+        fixture.cwd.join("consumer.rs"),
+        "pub fn answer() -> u32 { identity::identity!(middle::answer()) } pub const DECLARED: u32 = identity::declared_value!();",
+    )?;
     // Equivalent leases need the same observable directory membership.
     // The macro shares rustc's process: an arbitrary extension can consume
     // names returned by getdents even when it opens none of their files.
@@ -12453,22 +12465,31 @@ fn native_rust_opaque_lease_relocation_contract(fixture: &DirectCompilerFixture<
     }
     fs::write(first.join("unrelated"), b"original")?;
     fs::write(second.join("unrelated"), b"modified")?;
-    let ((first_key, source), first_bytes) = compile_opaque_lease_consumer(fixture, &first)?;
+    let ((first_key, source), first_bytes) = compile_opaque_lease_consumer(fixture, &first, "42")?;
     assert_eq!(source, "worker");
-    let ((second_key, source), second_bytes) = compile_opaque_lease_consumer(fixture, &second)?;
+    let ((second_key, source), second_bytes) =
+        compile_opaque_lease_consumer(fixture, &second, "42")?;
     assert_eq!(source, "hit");
     assert_eq!(first_key, second_key);
     assert_eq!(first_bytes, second_bytes);
+
+    let ((changed_value_key, source), changed_value_bytes) =
+        compile_opaque_lease_consumer(fixture, &second, "43")?;
+    assert_eq!(source, "worker");
+    assert_ne!(first_key, changed_value_key);
+    assert_ne!(first_bytes, changed_value_bytes);
 
     // This directory is actually enumerated by a process that includes
     // arbitrary extension code. A disappeared name invalidates the old
     // receipt even if this particular extension returns the same tokens.
     fs::remove_file(second.join("libleaf.rlib"))?;
-    let ((changed_key, origin), unchanged_bytes) = compile_opaque_lease_consumer(fixture, &second)?;
+    let ((changed_key, origin), unchanged_bytes) =
+        compile_opaque_lease_consumer(fixture, &second, "42")?;
     assert_eq!(origin, "worker");
     assert_ne!(first_key, changed_key);
     assert_eq!(first_bytes, unchanged_bytes);
-    let ((replayed_key, origin), replayed_bytes) = compile_opaque_lease_consumer(fixture, &second)?;
+    let ((replayed_key, origin), replayed_bytes) =
+        compile_opaque_lease_consumer(fixture, &second, "42")?;
     assert_eq!((replayed_key, origin), (changed_key, "hit".into()));
     assert_eq!(first_bytes, replayed_bytes);
     Ok(())
@@ -15492,7 +15513,7 @@ fn compile_clippy_workspace_lease(
                 .current_dir(workspace)
                 .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
                 .env("SCCACHE_CANONICAL_BUILD_ROOT", workspace)
-                .env_remove("CARGO_TARGET_DIR")
+                .env("CARGO_TARGET_DIR", lease)
                 .env("CARGO_MANIFEST_DIR", workspace)
                 .env("CARGO_MANIFEST_PATH", workspace.join("Cargo.toml"))
                 .env("CARGO", fixture.root.join("nonexistent-cargo"))
