@@ -3811,6 +3811,34 @@ fn run_environment_audit(
     Ok(())
 }
 
+fn compile_rust_argument_audit(
+    service: &LocalService,
+    directory: &Path,
+    rustc: &Path,
+    config: &Path,
+    (name, kind): (&str, &str),
+    flags: &[&str],
+) -> Result<std::process::Output> {
+    Ok(service
+        .command(executable::sccache())
+        .arg(rustc)
+        .args([
+            "--crate-name",
+            name,
+            "--crate-type",
+            kind,
+            "--edition=2024",
+            "--out-dir",
+            "build",
+        ])
+        .arg(format!("{name}.rs"))
+        .args(flags)
+        .current_dir(directory)
+        .env("SCCACHE_CONF", config)
+        .env("SCCACHE_LOG", "sccache::native_action=info")
+        .output()?)
+}
+
 fn run_rust_argument_audit(
     service: &LocalService,
     directory: &Path,
@@ -3822,24 +3850,14 @@ fn run_rust_argument_audit(
         b"#[cfg(feature=\"a\")] pub fn answer(x: u32) -> u32 { x + 1 }\n",
     )?;
     let compile = |flags: &[&str]| -> Result<((String, String), Vec<u8>)> {
-        let output = service
-            .command(executable::sccache())
-            .arg(rustc)
-            .args([
-                "--crate-name",
-                "arg_audit",
-                "--crate-type",
-                "rlib",
-                "--edition=2024",
-                "--out-dir",
-                "build",
-                "arg_audit.rs",
-            ])
-            .args(flags)
-            .current_dir(directory)
-            .env("SCCACHE_CONF", config)
-            .env("SCCACHE_LOG", "sccache::native_action=info")
-            .output()?;
+        let output = compile_rust_argument_audit(
+            service,
+            directory,
+            rustc,
+            config,
+            ("arg_audit", "rlib"),
+            flags,
+        )?;
         Ok((
             action_report(&output)?,
             fs::read(directory.join("build/libarg_audit.rlib"))?,
@@ -3896,6 +3914,73 @@ fn run_rust_argument_audit(
     Ok(())
 }
 
+fn run_rust_link_argument_audit(
+    service: &LocalService,
+    directory: &Path,
+    rustc: &Path,
+    config: &Path,
+) -> Result<()> {
+    fs::write(
+        directory.join("link_arg_audit.rs"),
+        b"fn main() { if cfg!(feature = \"a\") { println!(\"a\"); } }\n",
+    )?;
+    let compile = |flags: &[&str]| -> Result<(Vec<(String, String)>, Vec<u8>)> {
+        let output = compile_rust_argument_audit(
+            service,
+            directory,
+            rustc,
+            config,
+            ("link_arg_audit", "bin"),
+            flags,
+        )?;
+        ensure!(
+            output.status.success(),
+            "linked compiler failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok((
+            action_reports(&output)?,
+            fs::read(directory.join("build/link_arg_audit"))?,
+        ))
+    };
+    let ((first, bytes), (second, reused)) = (
+        compile(&[
+            "-Copt-level=2",
+            "--cfg=feature=\"a\"",
+            "--cfg=other",
+            "--check-cfg=cfg(feature,values(\"a\",\"b\"))",
+        ])?,
+        compile(&[
+            "--cfg=other",
+            "--check-cfg=cfg(feature,values(\"b\"))",
+            "-Copt-level=1",
+            "--cfg=feature=\"a\"",
+            "--check-cfg=cfg(feature,values(\"a\"))",
+            "-Copt-level=2",
+        ])?,
+    );
+    assert_eq!(first.len(), 2, "expected split codegen and link: {first:?}");
+    assert!(first.iter().all(|(_, source)| source == "worker"));
+    assert_eq!(
+        second,
+        first
+            .into_iter()
+            .map(|(key, _)| (key, "hit".into()))
+            .collect::<Vec<_>>(),
+        "both stages must reuse the canonical result"
+    );
+    assert_eq!(bytes, reused);
+    let (changed, changed_bytes) = compile(&[
+        "-Copt-level=2",
+        "--cfg=feature=\"b\"",
+        "--cfg=other",
+        "--check-cfg=cfg(feature,values(\"a\",\"b\"))",
+    ])?;
+    assert!(changed.iter().any(|(_, source)| source == "worker"));
+    assert_ne!(bytes, changed_bytes);
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires Linux Bubblewrap and Rust toolchain"]
 fn native_rust_argument_contract() -> Result<()> {
@@ -3909,7 +3994,9 @@ fn native_rust_argument_contract() -> Result<()> {
     fs::create_dir_all(directory.join("build"))?;
     let config = root.join("direct.toml");
     fs::write(&config, "client_side_mode = false\n")?;
-    run_rust_argument_audit(&service, &directory, &compiler()?, &config)?;
+    let rustc = compiler()?;
+    run_rust_argument_audit(&service, &directory, &rustc, &config)?;
+    run_rust_link_argument_audit(&service, &directory, &rustc, &config)?;
     service.stop()?;
     fleet.finish()?;
     Ok(())
