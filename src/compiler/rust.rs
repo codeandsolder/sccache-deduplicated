@@ -5153,17 +5153,51 @@ where
                 &self.parsed_args.crate_name,
                 true,
             );
+            #[cfg(all(
+                target_env = "gnu",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            let identities = workspace_inputs
+                .files
+                .iter()
+                .map(|path| {
+                    let position = source_files.binary_search(path).map_err(|_| {
+                        anyhow::anyhow!("missing workspace input identity: {}", path.display())
+                    })?;
+                    Ok((path.clone(), source_hashes[position]))
+                })
+                .collect::<Result<Vec<_>>>()?;
             let verify = |candidate: CanonicalRustPaths| {
                 let graph = workspace_inputs.clone();
                 let directory = cwd.clone();
                 let cargo = cargo.clone();
                 let environment = environment.clone();
                 let observed = env_dep_names.clone();
+                #[cfg(all(
+                    target_env = "gnu",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                ))]
+                let identities = identities.clone();
                 async move {
-                    let _interval = crate::server::activity::TraceInterval::new(
-                        crate::server::activity::IntervalKind::CargoMetadataProjection,
-                    );
                     super::preparation::blocking(pool, move || {
+                        #[cfg(all(
+                            target_env = "gnu",
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        ))]
+                        {
+                            graph.memoized_projection(
+                                &cargo,
+                                &directory,
+                                &environment,
+                                &observed,
+                                &candidate,
+                                &identities,
+                            )
+                        }
+                        #[cfg(not(all(
+                            target_env = "gnu",
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        )))]
                         graph.verify_projection(
                             &cargo,
                             &directory,
