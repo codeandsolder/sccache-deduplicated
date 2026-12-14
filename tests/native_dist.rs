@@ -4176,7 +4176,11 @@ fn native_driver_probe_replay() -> Result<()> {
             .env("GITHUB_RUN_ID", job)
             .env(
                 "SOURCE_DATE_EPOCH",
-                if job == "second" { "123" } else { "0" },
+                if matches!(job, "second" | "second.o") {
+                    "1700000000"
+                } else {
+                    "0"
+                },
             )
             .output()?)
     };
@@ -4205,9 +4209,17 @@ fn native_driver_probe_replay() -> Result<()> {
 
     fs::write(
         directory.join("feature.c"),
-        b"#include \"feature.h\"\n_Static_assert(VALUE == 1, \"unavailable\");\n",
+        b"#include \"feature.h\"\n_Static_assert(VALUE == 1, \"unavailable\");\nconst char *stamp = __DATE__;\n",
     )?;
     fs::write(directory.join("feature.h"), b"#define VALUE 1\n")?;
+    let preprocess = |job| query(&directory, job, &["-E", "-P", "feature.c"]);
+    let first = preprocess("first")?;
+    let second = preprocess("second")?;
+    assert_eq!(
+        action_report(&second)?,
+        (action_report(&first)?.0, "hit".into())
+    );
+    assert_eq!(first.stdout, second.stdout);
     let check = || {
         query(
             &directory,

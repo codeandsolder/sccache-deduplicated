@@ -1594,7 +1594,11 @@ compiler_version=__VERSION__
             .any(|(name, value)| name == "CCC_OVERRIDE_OPTIONS" && !value.is_empty())
         && super::c::validate_automatic_c_toolchain(&resolved_executable, &env).is_ok()
     {
-        super::c_driver_environment::link_environment(&probe_arguments, env.clone(), false)
+        let mut effective =
+            super::c_driver_environment::link_environment(&probe_arguments, env.clone(), false);
+        // The vendor-identification source contains no clock macros.
+        effective.retain(|(name, _)| name != "SOURCE_DATE_EPOCH");
+        effective
     } else {
         env.clone()
     };

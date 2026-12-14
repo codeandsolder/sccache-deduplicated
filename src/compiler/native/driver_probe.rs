@@ -48,7 +48,6 @@ struct QueryShape {
     scalar: bool,
     native_cpu: bool,
     compile: bool,
-    source_action: bool,
     caller_query: bool,
 }
 
@@ -79,7 +78,6 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
         scalar: false,
         native_cpu: false,
         compile: false,
-        source_action: false,
         caller_query: false,
     };
     let mut preprocess = false;
@@ -283,18 +281,17 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
     }
     if driver_query {
         shape.compile = false;
-        shape.source_action = preprocess && !dry_run;
     } else {
         // A syntax check, a stdin compile, or a compile that explicitly
         // discards its output is a source query irrespective of the name,
         // size, or content of the translation unit. Regular artifact-bearing
         // source compiles keep the ordinary compiler pipeline.
-        shape.source_action =
+        let source_query =
             syntax_only || shape.stdin || discard_output || (shape.closed && null_source);
         if !shape.compile
             || output_count > 1
             || (output_count != 1 && !syntax_only)
-            || !(shape.source_action || (shape.closed && null_source))
+            || !source_query
         {
             return None;
         }
@@ -397,15 +394,13 @@ fn closed_environment(environment: &[(OsString, OsString)]) -> Vec<(OsString, Os
         ("TZ".into(), "UTC".into()),
         ("TMPDIR".into(), "/tmp".into()),
     ]);
-    let epoch = environment
+    if let Some((name, value)) = environment
         .iter()
         .rev()
         .find(|(name, _)| name == "SOURCE_DATE_EPOCH")
-        .map(|(_, value)| value.as_os_str());
-    env.insert(
-        "SOURCE_DATE_EPOCH".into(),
-        c_driver_environment::normalize_epoch(epoch),
-    );
+    {
+        env.insert(name.clone(), value.clone());
+    }
     env.into_iter().collect()
 }
 
@@ -440,7 +435,10 @@ pub fn driver_fact_environment(
                 .iter()
                 .any(|(name, value)| caller_override(name, value))
         {
-            *environment = closed_environment(&normalized).into_iter().collect();
+            *environment = closed_environment(&normalized)
+                .into_iter()
+                .filter(|(name, _)| name != "SOURCE_DATE_EPOCH")
+                .collect();
             return Ok(Some(ContentId(managed.id().0)));
         }
     }
@@ -613,14 +611,19 @@ impl NativeCompilerClient {
         {
             return Ok(None);
         }
-        let environment = c_driver_environment::link_environment(args, environment.to_vec(), false);
-        if shape.compile
-            && (shape.native_cpu
-                || (!shape.source_action
-                    && environment
-                        .iter()
-                        .any(|(name, value)| caller_override(name, value))))
-        {
+        let epoch = environment
+            .iter()
+            .rev()
+            .find(|(name, _)| name == "SOURCE_DATE_EPOCH")
+            .cloned();
+        let mut environment =
+            c_driver_environment::link_environment(args, environment.to_vec(), false);
+        // Match ordinary GNU source replay: use the real caller clock on
+        // a miss, but never let it fragment a reusable result.
+        environment.retain(|(name, _)| name != "SOURCE_DATE_EPOCH");
+        environment.extend(epoch);
+        environment.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        if shape.compile && shape.native_cpu {
             return Ok(None);
         }
         let mut args = args.to_vec();
@@ -687,7 +690,7 @@ impl DriverProbe {
             && self.shape.compiler_fact
             && self.shape.native_cpu
         {
-            closed_environment(&self.environment)
+            closed_environment(&[])
         } else {
             self.environment.clone()
         };
@@ -844,6 +847,9 @@ impl DriverProbe {
         if self.managed.is_none() {
             plan.probe_bootstrap = Some(self.kind);
         }
+        plan.spec
+            .unkeyed_environment
+            .insert(b"SOURCE_DATE_EPOCH".to_vec());
         plan.configure_delivery(stdin, false)?;
         let (result, key) = self.pool.block_on(Arc::clone(&self.client).execute(
             plan,
@@ -895,16 +901,13 @@ impl DriverProbe {
                 .unwrap_or(self.executable.as_os_str())
         };
         let key = sccache_binary_codec::encoding().digest(
-            b"sccache-global-c-driver-probe-v2\0",
+            b"sccache-global-c-driver-probe-v3\0",
             &(
                 self.client.policy.platform,
                 identity,
                 name.as_encoded_bytes(),
                 crate::compiler::invocation_argv0(self.executable.as_os_str()),
                 &self.args,
-                env.iter()
-                    .find(|(name, _)| name == "SOURCE_DATE_EPOCH")
-                    .map(|(_, value)| value),
                 &stdin,
             ),
         )?;
@@ -1045,7 +1048,7 @@ impl DriverProbe {
             command,
             mounts: BTreeMap::new(),
             outputs,
-            unkeyed_environment: BTreeSet::new(),
+            unkeyed_environment: BTreeSet::from([b"SOURCE_DATE_EPOCH".to_vec()]),
             late_link: None,
             runtime_dependencies: RuntimeDependencies::Static,
             rust_argument_offset: None,
@@ -1134,26 +1137,10 @@ fn driver_facts_and_caller_queries_have_distinct_scopes() {
         .compile
     );
     assert!(shape(&["-c", "real.c", "-o", "a.o"]).is_none());
-    assert!(
-        shape(&["-fsyntax-only", "-I", "headers", "feature.c"])
-            .unwrap()
-            .source_action
-    );
-    assert!(
-        shape(&["-c", "feature.c", "-o", "/dev/null"])
-            .unwrap()
-            .source_action
-    );
-    assert!(
-        shape(&["-c", "-x", "c", "-", "-o", "feature.o"])
-            .unwrap()
-            .source_action
-    );
-    assert!(
-        shape(&["-E", "-I", "headers", "feature.c"])
-            .unwrap()
-            .source_action
-    );
+    assert!(shape(&["-fsyntax-only", "-I", "headers", "feature.c"]).is_some());
+    assert!(shape(&["-c", "feature.c", "-o", "/dev/null"]).is_some());
+    assert!(shape(&["-c", "-x", "c", "-", "-o", "feature.o"]).is_some());
+    assert!(shape(&["-E", "-I", "headers", "feature.c"]).is_some());
 
     assert!(shape(&["-c", "-x", "c", "/dev/null", "-MF", "dep", "-o", "a.o"]).is_none());
     assert!(
