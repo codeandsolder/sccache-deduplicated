@@ -1088,12 +1088,7 @@ mod tests {
         assert_ne!(key(&a)?, key(&changed)?);
         changed = b.clone();
         changed.root.recipe.layers[0].tree = TreeId([6; 32]);
-        changed.root.id = TreeId([7; 32]);
-        assert_eq!(key(&a)?, key(&changed)?);
-        assert_ne!(
-            request_a.declaration_digest()?,
-            changed.action_request()?.declaration_digest()?
-        );
+        assert_ne!(key(&a)?, key(&changed)?);
         changed = b.clone();
         changed
             .command
