@@ -56,15 +56,19 @@ and path-sensitive coverage retain their execution layout.
 - Additional files consumed by a build can be declared in
   `[package.metadata.sccache]` using `inputs = ["path/to/file"]` (relative to
   the package manifest). Undeclared ambient filesystem contents are not
-  supplied to the compiler.
+  supplied to the compiler. Untracked environment inputs of direct compiler
+  extensions can likewise be declared with `environment = ["VARIABLE"]` in
+  that metadata. Ordinary `env!` and `option_env!` observations need no
+  declaration. Ambient orchestration variables are not implicit macro inputs.
 - Environment observations reported by rustc distinguish absent, empty and
   populated values. The managed canonical layout intentionally realizes
   Cargo build paths in the worker's stable filesystem namespace; the key
   describes those realized values, including the managed Clippy policy
   directory. The pinned Clippy driver tracks its configuration for Cargo's
   rebuild decisions independently of explicit source environment observations.
-  A frontend-only probe separates these roles for non-opaque compilations:
-  Cargo receives the original dep-info, while result identity uses effective
+  One frontend-only dependency probe separates these roles for non-opaque
+  compilations; driver bookkeeping is reconstructed for Cargo while result
+  identity uses effective
   lint arguments, driver mode and selected policy files. Disabled lint passes
   do not consume policy or workspace metadata. Explicit `clippy-driver --rustc`
   passthrough does not consume driver-only arguments or synthetic environment
