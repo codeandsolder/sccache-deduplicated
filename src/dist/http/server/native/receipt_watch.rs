@@ -117,13 +117,13 @@ impl Hub {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             let _ = changed.as_mut().enable();
-            if let Some(subscription) = self
+            let subscription = self
                 .subscriptions
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .get(&key)
-                .cloned()
-            {
+                .cloned();
+            if let Some(subscription) = subscription {
                 return subscription;
             }
             changed.await;
@@ -247,12 +247,14 @@ where
                 }
             }
             update = updates.recv() => {
-                let Some((delta, ack)) = update else { return Ok(()) };
+                let Some((delta, ack)) = update else { break };
                 claims.update(subscription, delta, &observe)?;
                 let _ = ack.send(());
             }
         }
     }
+    drop(claims);
+    Ok(())
 }
 
 pub(super) fn register(
