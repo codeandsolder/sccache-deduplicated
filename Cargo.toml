@@ -270,3 +270,6 @@ cargo-util-schemas = { git = "https://github.com/codeandsolder/cargo-patches.git
 archspec = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/cpu-discovery-deps" }
 sysctl = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/cpu-discovery-deps" }
 clang-sys = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/clang-runtime-loading" }
+prost-derive = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/syn3-native-derives" }
+num_enum_derive = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/syn3-native-derives" }
+zerocopy-derive = { git = "https://github.com/codeandsolder/cargo-patches.git", branch = "generated/syn3-native-derives" }
