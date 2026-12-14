@@ -50,6 +50,15 @@ struct QueryShape {
     compile: bool,
 }
 
+fn searches_caller(flag: &[u8]) -> bool {
+    flag.starts_with(b"-print-prog-name")
+        || flag.starts_with(b"-print-file-name")
+        || matches!(
+            flag,
+            b"-print-search-dirs" | b"-print-libgcc-file-name" | b"-print-runtime-dir"
+        )
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "one traversal of the parsed driver grammar determines operands and effects"
@@ -98,10 +107,10 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
             }
             b"-dumpmachine" | b"-dumpversion" | b"-dumpfullversion" => scalar = true,
             b"--version" if kind == CCompilerKind::Gcc => scalar = true,
-            b"--version" | b"-v" | b"-V" | b"-version" | b"-qversion" => {
-                shape.compiler_fact = false;
-            }
-            value if value.starts_with(b"-print-") && !value.starts_with(b"-print-multi-") => {
+            // Search results are facts about the caller's installation and
+            // search paths. Other built-in driver queries use the normalized
+            // managed environment and can be shared across clients.
+            value if searches_caller(value) => {
                 shape.compiler_fact = false;
             }
             _ => {}
@@ -167,11 +176,18 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
                     | b"-dumpversion"
                     | b"-dumpfullversion"
                     | b"--version"
+                    | b"-v"
+                    | b"-V"
+                    | b"-version"
+                    | b"-qversion"
                     | b"--help"
+                    | b"--target"
+                    | b"-target"
                     | b"-Q"
             )
             || flag.starts_with(b"--help=")
-            || flag.starts_with(b"-print-multi-");
+            || (flag.starts_with(b"-print-") && !searches_caller(flag))
+            || flag.starts_with(b"--target=");
         match arg.get_data() {
             Some(ArgData::StdinInput) => shape.stdin = true,
             Some(ArgData::Output(path)) if !driver_query => {
@@ -359,9 +375,13 @@ pub fn native_target_environment(
     memo: &crate::compiler::probe_memo::ProbeMemo,
     executable: &Path,
     args: &[OsString],
-    environment: Vec<(OsString, OsString)>,
-) -> Result<(Option<ContentId>, Vec<(OsString, OsString)>)> {
-    let environment = c_driver_environment::link_environment(args, environment, false);
+    environment: &mut BTreeMap<OsString, OsString>,
+) -> Result<Option<ContentId>> {
+    let normalized = c_driver_environment::link_environment(
+        args,
+        std::mem::take(environment).into_iter().collect(),
+        false,
+    );
     if let Some(managed) = memo.managed_environment()? {
         let kind = match managed.driver(executable) {
             Some(crate::build_runtime::CompilerDriver::Gcc { .. }) => Some(CCompilerKind::Gcc),
@@ -371,17 +391,16 @@ pub fn native_target_environment(
         if let Some(shape) = kind.and_then(|kind| query_shape(kind, args))
             && shape.closed
             && shape.native_cpu
-            && !environment
+            && !normalized
                 .iter()
                 .any(|(name, value)| caller_override(name, value))
         {
-            return Ok((
-                Some(ContentId(managed.id().0)),
-                closed_environment(&environment),
-            ));
+            *environment = closed_environment(&normalized).into_iter().collect();
+            return Ok(Some(ContentId(managed.id().0)));
         }
     }
-    Ok((None, environment))
+    *environment = normalized.into_iter().collect();
+    Ok(None)
 }
 
 pub struct DriverProbe {

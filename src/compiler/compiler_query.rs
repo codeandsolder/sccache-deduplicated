@@ -139,13 +139,12 @@ pub(super) fn run_sync(
                     installed_information_reuse(&memo, executable, &mut environment)?
                 }
                 Reuse::NativeTarget => {
-                    let (identity, effective) = super::native::native_target_environment(
+                    let identity = super::native::native_target_environment(
                         &memo,
                         executable,
                         &arguments,
-                        environment.into_iter().collect(),
+                        &mut environment,
                     )?;
-                    environment = effective.into_iter().collect();
                     identity.map_or(Reuse::Verified, Reuse::Immutable)
                 }
                 _ => reuse,
