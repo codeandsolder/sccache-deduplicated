@@ -1,0 +1,8 @@
+# GCC 16.2.0 and glibc 2.44-4; signed Debian snapshot 20261213T120000Z.
+gcc-arm-linux-gnueabihf
+g++-arm-linux-gnueabihf
+linux-libc-dev-armhf-cross
+libc6-armhf-cross sha256:610477745a27e9a0deee2ea0161c3958e89d45bc7ca437e1a2dda068cd4dc25d https://snapshot.debian.org/archive/debian/20261213T120000Z/pool/main/g/glibc/libc6_2.44-4_armhf.deb cross:armhf
+libc6-dev-armhf-cross sha256:69911d9728e200e94c10837c509c49fd1db8e0a82ee3b18c53b928cc9ef814a9 https://snapshot.debian.org/archive/debian/20261213T120000Z/pool/main/g/glibc/libc6-dev_2.44-4_armhf.deb cross:armhf
+libc-dev-bin-armhf-cross sha256:92987c4dfdd178cc77426141e5fb3276fd4e19e247d06b26d085aadb51ae9aaf https://snapshot.debian.org/archive/debian/20261213T120000Z/pool/main/g/glibc/libc-dev-bin_2.44-4_armhf.deb cross:armhf
+libc-gconv-modules-extra-armhf-cross sha256:c5bd70f12fa1e55b1af38cd4799108a44abf0387932fabb643be275d83c269e0 https://snapshot.debian.org/archive/debian/20261213T120000Z/pool/main/g/glibc/libc-gconv-modules-extra_2.44-4_armhf.deb cross:armhf

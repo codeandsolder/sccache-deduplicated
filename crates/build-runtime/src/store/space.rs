@@ -876,16 +876,20 @@ impl UsageRecord {
 /// anchor. A result uses measured execution cost; a source/tree uses a
 /// transfer prior (5ms setup plus 100MiB/s). Actual allocated bytes are the
 /// denominator in the planner, independent of logical/transfer size.
-fn retention_value(usage: Option<UsageRecord>, logical: u64, anchor: u64) -> u128 {
-    let Some(usage) = usage else { return 0 };
-    let cost = if usage.regeneration_ms != 0 {
-        usage.regeneration_ms
+fn retention_value(
+    heat: u64,
+    last_used_ms: u64,
+    regeneration_ms: u64,
+    logical: u64,
+    anchor: u64,
+) -> u128 {
+    let cost = if regeneration_ms != 0 {
+        regeneration_ms
     } else {
         5_u64.saturating_add(logical.div_ceil(100 * 1024))
     };
-    let value = u128::from(usage.recent_hits_q16) * u128::from(cost);
-    let offset =
-        i128::from(usage.last_used_ms / HEAT_BUCKET_MS * HEAT_BUCKET_MS) - i128::from(anchor);
+    let value = u128::from(heat) * u128::from(cost);
+    let offset = i128::from(last_used_ms / HEAT_BUCKET_MS * HEAT_BUCKET_MS) - i128::from(anchor);
     let half = i128::from(REUSE_HALF_LIFE_MS);
     let exponent = offset.div_euclid(half);
     if exponent < -120 {
@@ -903,10 +907,6 @@ fn retention_value(usage: Option<UsageRecord>, logical: u64, anchor: u64) -> u12
     } else {
         weighted >> exponent.unsigned_abs()
     }
-}
-
-fn reuse_utility(usage: Option<&UsageRecord>, bytes: u64, now: u64) -> u64 {
-    u64::try_from(retention_value(usage.copied(), bytes, now) >> 16).unwrap_or(u64::MAX)
 }
 
 impl super::Pins {

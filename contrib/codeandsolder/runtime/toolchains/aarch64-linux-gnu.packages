@@ -1,0 +1,8 @@
+# GCC 16.2.0 and glibc 2.44-4; signed Debian snapshot 20261213T120000Z.
+gcc-aarch64-linux-gnu
+g++-aarch64-linux-gnu
+linux-libc-dev-arm64-cross
+libc6-arm64-cross sha256:bc2d9ce6c15c2ef692030abb7b3bca47ceb34a174b717171941cbccc41745c2d https://snapshot.debian.org/archive/debian/20261213T120000Z/pool/main/g/glibc/libc6_2.44-4_arm64.deb cross:arm64
+libc6-dev-arm64-cross sha256:906df34f74b23b48b639ed4b742832ad4f260aa15faee06cfe5e968006c84891 https://snapshot.debian.org/archive/debian/20261213T120000Z/pool/main/g/glibc/libc6-dev_2.44-4_arm64.deb cross:arm64
+libc-dev-bin-arm64-cross sha256:fe7515f00c5b12019492e8dc94d890fbbb3ba36ce7f8a9586fb4571cfda07f1b https://snapshot.debian.org/archive/debian/20261213T120000Z/pool/main/g/glibc/libc-dev-bin_2.44-4_arm64.deb cross:arm64
+libc-gconv-modules-extra-arm64-cross sha256:a7b536c0d81b63612ef2c40ca4ce19bf89a5638d19ee2f34ea53c85d2382e907 https://snapshot.debian.org/archive/debian/20261213T120000Z/pool/main/g/glibc/libc-gconv-modules-extra_2.44-4_arm64.deb cross:arm64

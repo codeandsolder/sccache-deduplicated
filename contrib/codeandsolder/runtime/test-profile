@@ -84,6 +84,18 @@ for invalid in "tool $digest http://example.com/tool.deb" "tool sha256:bad $url"
     printf '%s\n' "$invalid" > "$root/invalid"
     reject 65 "$profile" key "$root/invalid"
 done
+# Cross conversion is an explicit part of the immutable request identity.
+printf 'libc6-arm64-cross %s %s cross:arm64\n' "$digest" "$url" > "$root/cross"
+printf '  libc6-arm64-cross %s %s cross:arm64 # pinned\n' "$digest" "$url" > "$root/cross-equivalent"
+[[ $("$profile" key "$root/cross") == "$("$profile" key "$root/cross-equivalent")" ]]
+printf 'libc6-arm64-cross %s %s\n' "$digest" "$url" > "$root/cross-ordinary"
+[[ $("$profile" key "$root/cross") != "$("$profile" key "$root/cross-ordinary")" ]]
+for conversion in cross:armhf cross:../arm64 cross:arm64:bad 'cross:arm64 extra' convert:arm64; do
+    printf 'libc6-arm64-cross %s %s %s\n' "$digest" "$url" "$conversion" > "$root/invalid"
+    reject 65 "$profile" key "$root/invalid"
+done
+cat "$root/cross" "$root/cross-ordinary" > "$root/invalid"
+reject 65 "$profile" key "$root/invalid"
 ln -s "$root/absent" "$root/broken-link"
 reject 65 "$profile" select "$base" "$root/broken-link" "$catalog"
 reject 65 "$profile" register "$base" "$manifest" "$wrong" "$catalog"

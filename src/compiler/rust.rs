@@ -42,7 +42,6 @@ use serde::Serialize;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env::consts::DLL_EXTENSION;
-use std::env::consts::EXE_SUFFIX;
 use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::hash::Hash;
@@ -76,8 +75,6 @@ use input_roles::{
 ))]
 mod installed;
 mod outputs;
-#[cfg(all(feature = "dist-client", target_os = "linux"))]
-mod workspace;
 
 use crate::errors::{Context, Result, anyhow, bail};
 
@@ -101,16 +98,6 @@ fn clippy_config_inputs(directory: &Path) -> Vec<PathBuf> {
 
 /// Directory in the sysroot containing binary to which rustc is linked.
 const BINS_DIR: &str = "bin";
-
-fn rust_dist_cargo_executable(sysroot: &Path) -> Option<PathBuf> {
-    let bin = sysroot.join(BINS_DIR);
-    let real_cargo = bin.join(format!("cargo.real{EXE_SUFFIX}"));
-    if real_cargo.is_file() {
-        return Some(real_cargo);
-    }
-    let cargo = bin.join(format!("cargo{EXE_SUFFIX}"));
-    cargo.is_file().then_some(cargo)
-}
 
 /// Directory in the sysroot containing shared libraries to which rustc is linked.
 #[cfg(not(windows))]
@@ -1231,7 +1218,6 @@ fn rust_execution_variable(name: &OsStr, clippy: bool) -> bool {
                 | "LD_LIBRARY_PATH"
                 | "SOURCE_DATE_EPOCH"
                 | "RUST_TARGET_PATH"
-                | "CARGO"
                 | "CARGO_MANIFEST_DIR"
                 | "CARGO_MANIFEST_PATH"
                 | "CARGO_PKG_NAME"
@@ -4379,22 +4365,22 @@ where
             .map(cargo_manifest_declared_inputs)
             .transpose()?
             .unwrap_or_default();
-        let clippy_metadata =
+        if let Some(path) =
             effective_arguments
                 .iter()
                 .find_map(|argument| match argument.get_data() {
                     Some(ClippyMetadata(path)) => Some(cwd.join(path)),
                     _ => None,
-                });
-        if let Some(path) = &clippy_metadata {
+                })
+        {
             anyhow::ensure!(
-                fs::metadata(path)?.is_file(),
+                fs::metadata(&path)?.is_file(),
                 "native Clippy metadata is not a regular file"
             );
             // The input is authoritative even when a dep-info-only probe
             // never reaches Clippy's late lint pass. Hash and package it as
             // an independent input, not a filesystem observation heuristic.
-            declared_inputs.push(path.clone());
+            declared_inputs.push(path);
         }
 
         let has_dynamic_extern = self
@@ -4654,35 +4640,6 @@ where
                     link_archives.retain(mutable);
                 }
             }
-            #[cfg(all(feature = "dist-client", target_os = "linux"))]
-            let workspace_inputs = if native_discovery
-                && is_clippy_driver(&self.executable)
-                && clippy_enabled
-                && clippy_metadata.is_none()
-                && cargo_manifest.is_some()
-                && let Some(cargo) = rust_dist_cargo_executable(&self.sysroot)
-            {
-                let cwd = cwd.clone();
-                let environment = compiler_execution_environment(
-                    &env_vars,
-                    &observed,
-                    &self.parsed_args.crate_name,
-                    true,
-                );
-                let _interval = crate::server::activity::TraceInterval::new(
-                    crate::server::activity::IntervalKind::CargoMetadataDiscovery,
-                );
-                super::preparation::blocking(pool, move || {
-                    workspace::discover(&cargo, &cwd, environment)
-                })
-                .await??
-            } else {
-                workspace::Inputs::default()
-            };
-            #[cfg(all(feature = "dist-client", target_os = "linux"))]
-            {
-                source_files.extend(workspace_inputs.files.iter().cloned());
-            }
             source_files.extend(declared_inputs.iter().cloned());
             source_files.sort();
             source_files.dedup();
@@ -4696,8 +4653,6 @@ where
             };
             #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
             let source_hashes = hash_all(&source_files, &source_hashes_pool).await?;
-            #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
-            let workspace_inputs = ();
             Ok((
                 source_files,
                 source_hashes,
@@ -4707,7 +4662,6 @@ where
                 opaque,
                 libraries,
                 observed_dirs,
-                workspace_inputs,
                 linked_outputs,
                 link_metadata,
                 link_archives,
@@ -4834,7 +4788,6 @@ where
                 opaque,
                 libraries,
                 observed_dirs,
-                workspace_inputs,
                 linked_outputs,
                 link_metadata,
                 link_archives,
@@ -4897,13 +4850,7 @@ where
             .context("missing rustc output names")?;
 
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
-        let _ = (workspace_inputs, link_metadata, link_archives);
-        #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let mut observed_dirs = observed_dirs;
-        #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let workspace_presence = workspace_inputs.presence_paths.as_slice();
-        #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
-        let workspace_presence: &[PathBuf] = &[];
+        let _ = (link_metadata, link_archives);
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         if native_discovery && let Some(paths) = canonical_paths.as_mut() {
             paths.allow_literal_inputs();
@@ -5004,23 +4951,6 @@ where
             canonical_paths = None;
         }
 
-        #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let generated_files = {
-            let mut generated_files = generated_files;
-            workspace_inputs.add_presence_files(
-                &mut generated_files,
-                source_files
-                    .iter()
-                    .chain(&abs_externs)
-                    .chain(&abs_staticlibs)
-                    .chain(&archive_lookup_paths)
-                    .chain(&archive_members)
-                    .chain(&target_json_files)
-                    .chain(&declared_inputs),
-            )?;
-            generated_files
-        };
-
         let input_roles = precise_dependencies
             .then(|| {
                 RustInputRoles::new(
@@ -5054,7 +4984,7 @@ where
 
         // All constraints only remove relocation roots or add literal
         // placements. Re-evaluate the independent consumers until the same
-        // namespace satisfies all of them, before projecting Cargo metadata.
+        // namespace satisfies all of them.
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let constraint_inputs = source_files
             .iter()
@@ -5072,8 +5002,6 @@ where
                     .iter()
                     .filter(|path| path.is_dir()),
             )
-            .chain(&workspace_inputs.presence_paths)
-            .chain(&workspace_inputs.directories)
             .chain(clippy_policy.iter().flat_map(|policy| &policy.directories))
             .map(PathBuf::as_path)
             .collect::<Vec<_>>();
@@ -5131,109 +5059,6 @@ where
             && !constrain_layout(paths)
         {
             canonical_paths = None;
-        }
-        #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let workspace_projection = if !workspace_inputs.is_empty()
-            && let Some(paths) = canonical_paths.as_mut()
-        {
-            let cargo = rust_dist_cargo_executable(&self.sysroot)
-                .context("missing Cargo workspace metadata executable")?;
-            let environment = compiler_execution_environment(
-                &env_vars,
-                &env_dep_names,
-                &self.parsed_args.crate_name,
-                true,
-            );
-            #[cfg(all(
-                target_env = "gnu",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
-            let identities = workspace_inputs
-                .files
-                .iter()
-                .map(|path| {
-                    let position = source_files.binary_search(path).map_err(|_| {
-                        anyhow::anyhow!("missing workspace input identity: {}", path.display())
-                    })?;
-                    Ok((path.clone(), source_hashes[position]))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let verify = |candidate: CanonicalRustPaths| {
-                let graph = workspace_inputs.clone();
-                let directory = cwd.clone();
-                let cargo = cargo.clone();
-                let environment = environment.clone();
-                let observed = env_dep_names.clone();
-                #[cfg(all(
-                    target_env = "gnu",
-                    any(target_arch = "x86_64", target_arch = "aarch64")
-                ))]
-                let identities = identities.clone();
-                async move {
-                    super::preparation::blocking(pool, move || {
-                        #[cfg(all(
-                            target_env = "gnu",
-                            any(target_arch = "x86_64", target_arch = "aarch64")
-                        ))]
-                        {
-                            graph.memoized_projection(
-                                &cargo,
-                                &directory,
-                                &environment,
-                                &observed,
-                                &candidate,
-                                &identities,
-                            )
-                        }
-                        #[cfg(not(all(
-                            target_env = "gnu",
-                            any(target_arch = "x86_64", target_arch = "aarch64")
-                        )))]
-                        graph.verify_projection(
-                            &cargo,
-                            &directory,
-                            &environment,
-                            &observed,
-                            &candidate,
-                        )
-                    })
-                    .await
-                    .map(|result| {
-                        result
-                            .map_err(|error| {
-                                debug!("Cargo workspace projection rejected: {error:#}");
-                                error
-                            })
-                            .ok()
-                    })
-                }
-            };
-            let mut verified = verify(paths.clone()).await?;
-            if verified.is_none() {
-                let previous = paths.clone();
-                if paths.preserve_workspace_namespace(
-                    std::iter::once(cwd.as_path()).chain(workspace_inputs.physical_paths()),
-                ) && constrain_layout(paths)
-                    && *paths != previous
-                {
-                    verified = verify(paths.clone()).await?;
-                }
-                if verified.is_none() {
-                    canonical_paths = None;
-                }
-            }
-            verified
-        } else {
-            None
-        };
-        #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        if let Some(paths) = canonical_paths
-            .as_ref()
-            .filter(|_| workspace_projection.is_some())
-        {
-            observed_dirs.extend(workspace_inputs.projected_directories(paths).cloned());
-        } else {
-            observed_dirs.extend(workspace_inputs.directories.iter().cloned());
         }
         if !native_discovery
             && canonical_paths.as_ref().is_some_and(|paths| {
@@ -5339,10 +5164,6 @@ where
             }
         }
 
-        #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        if workspace_projection.is_some() && canonical_paths.is_none() {
-            observed_dirs.extend(workspace_inputs.directories.iter().cloned());
-        }
         let artifacts = native_discovery
             && !self.parsed_args.exact_outputs
             && normalize_native_delivery_arguments(&mut effective_arguments);
@@ -5558,17 +5379,6 @@ where
             for path in directories {
                 super::c::hash_length_prefixed(&mut m, path.as_os_str().as_encoded_bytes());
             }
-        }
-        #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        {
-            m.audit_field("sccache.key.workspace_metadata");
-            workspace_inputs.hash_identity(
-                &mut m,
-                canonical_paths.as_ref(),
-                workspace_projection
-                    .as_deref()
-                    .filter(|_| canonical_paths.is_some()),
-            )?;
         }
         m.audit_field("sccache.key.extern_bindings");
         hash_rust_extern_bindings(&mut m, &extern_bindings);
@@ -5843,7 +5653,6 @@ where
 
         let inputs = source_files
             .iter()
-            .chain(workspace_presence)
             .chain(abs_externs.iter())
             .chain(abs_staticlibs.iter())
             .chain(archive_lookup_paths.iter())
@@ -5948,7 +5757,6 @@ where
             retained.extend(link_archives.iter().cloned());
             let codegen_only = source_files
                 .iter()
-                .chain(workspace_presence)
                 .chain(&abs_externs)
                 .filter(|path| !retained.contains(*path))
                 .cloned()
@@ -6300,7 +6108,6 @@ impl Compilation for RustCompilation {
         self: Box<Self>,
         path_transformer: dist::PathTransformer,
     ) -> Result<NativePackaging> {
-        self.validate_toolchain()?;
         let policy = self.result_policy;
         let virtual_source_locations =
             !is_clippy_driver(&self.executable) && virtual_source_locations(&self.arguments);
@@ -6402,22 +6209,6 @@ impl Compilation for RustCompilation {
             path: v.path.clone(),
             optional: v.optional,
         }))
-    }
-}
-
-#[cfg(all(feature = "dist-client", target_os = "linux"))]
-impl RustCompilation {
-    fn validate_toolchain(&self) -> Result<()> {
-        anyhow::ensure!(
-            !self
-                .env_vars
-                .iter()
-                .any(|(key, _)| key == OsStr::new("CARGO"))
-                || rust_dist_cargo_executable(&self.sysroot).is_some(),
-            "native Rust toolchain lacks the Cargo executable required by CARGO in {}",
-            self.sysroot.display()
-        );
-        Ok(())
     }
 }
 
@@ -7199,13 +6990,8 @@ impl RustRuntimeSearch {
         use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
         let rustc = sysroot.join(BINS_DIR).join("rustc");
-        let cargo = (is_clippy_driver(&self.executable)
-            && self.environment.iter().any(|(name, _)| name == "CARGO"))
-        .then(|| rust_dist_cargo_executable(sysroot))
-        .flatten();
         let executables = std::iter::once(rustc)
             .chain(std::iter::once(self.executable.clone()))
-            .chain(cargo)
             .collect::<Vec<_>>();
         if opaque || self.preserve_libraries {
             for executable in executables {
@@ -7554,20 +7340,13 @@ impl RustToolchainPackager {
             scope == RustToolchainScope::Opaque,
         )?;
         if scope == RustToolchainScope::Opaque {
-            for executable in [
-                rust_dist_cargo_executable(&self.sysroot),
-                Some(self.sysroot.join(BINS_DIR).join("rustdoc")),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                if executable.is_file() {
-                    builder.add_executable_and_deps(
-                        executable,
-                        &self.runtime.environment,
-                        &self.runtime.cwd,
-                    )?;
-                }
+            let rustdoc = self.sysroot.join(BINS_DIR).join("rustdoc");
+            if rustdoc.is_file() {
+                builder.add_executable_and_deps(
+                    rustdoc,
+                    &self.runtime.environment,
+                    &self.runtime.cwd,
+                )?;
             }
         }
         for dependency in &self.declared_inputs {
@@ -7794,10 +7573,12 @@ fn test_native_rust_toolchain_ignores_only_installation_ledger() -> Result<()> {
     );
     fs::remove_dir_all(rustlib.join("rustc-src"))?;
 
-    for path in [b"rust/bin/cargo".as_slice(), b"rust/bin/rustdoc".as_slice()] {
-        assert!(!compiler.manifest().entries.contains_key(path));
-        assert!(opaque.manifest().entries.contains_key(path));
-    }
+    verify_rust_toolchain_executables(&compiler, &opaque);
+    // Updating or installing Cargo cannot change the compiler package.
+    fs::copy("/bin/false", bins.join("cargo"))?;
+    fs::copy("/bin/true", bins.join("cargo.real"))?;
+    assert_eq!(compiler.id(), tree(RustToolchainScope::Compiler)?.id());
+    assert_eq!(opaque.id(), tree(RustToolchainScope::Opaque)?.id());
     fs::write(bins.join("unrelated-tool"), b"unused")?;
     fs::write(rustlib.join("manifest-unrelated-tool"), b"unused")?;
     assert_eq!(compiler.id(), tree(RustToolchainScope::Compiler)?.id());
@@ -7816,6 +7597,35 @@ fn test_native_rust_toolchain_ignores_only_installation_ledger() -> Result<()> {
     fs::write(std.join("libstd.rlib"), b"changed std")?;
     assert_ne!(compiler.id(), tree(RustToolchainScope::Compiler)?.id());
     Ok(())
+}
+
+#[cfg(all(
+    test,
+    feature = "dist-client",
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn verify_rust_toolchain_executables(
+    compiler: &crate::build_runtime::PreparedTree,
+    opaque: &crate::build_runtime::PreparedTree,
+) {
+    for tree in [compiler, opaque] {
+        for executable in [b"rust/bin/cargo".as_slice(), b"rust/bin/cargo.real"] {
+            assert!(!tree.manifest().entries.contains_key(executable));
+        }
+    }
+    assert!(
+        !compiler
+            .manifest()
+            .entries
+            .contains_key(b"rust/bin/rustdoc".as_slice())
+    );
+    assert!(
+        opaque
+            .manifest()
+            .entries
+            .contains_key(b"rust/bin/rustdoc".as_slice())
+    );
 }
 
 #[cfg(test)]
@@ -11984,208 +11794,28 @@ const _: () = {{
     }
 
     #[test]
-    #[cfg(feature = "dist-client")]
-    fn test_rust_dist_cargo_executable_falls_back_to_cargo() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let bin = temp.path().join(BINS_DIR);
-        fs::create_dir_all(&bin)?;
-        let cargo = bin.join(format!("cargo{EXE_SUFFIX}"));
-        fs::write(&cargo, b"cargo")?;
-        assert_eq!(rust_dist_cargo_executable(temp.path()), Some(cargo));
-        Ok(())
-    }
-
-    #[test]
-    #[cfg(feature = "dist-client")]
-    fn test_noncanonical_dist_rewrites_cargo_to_packaged_sysroot_binary() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let sysroot = temp.path().join("sysroot");
-        let cargo = sysroot.join(BINS_DIR).join(format!("cargo{EXE_SUFFIX}"));
-        let real_cargo = sysroot
-            .join(BINS_DIR)
-            .join(format!("cargo.real{EXE_SUFFIX}"));
-        fs::create_dir_all(cargo.parent().context("Cargo path has no parent")?)?;
-        fs::write(&cargo, b"site-wrapper")?;
-        fs::write(&real_cargo, b"cargo")?;
-        assert_ne!(cargo, real_cargo);
-
-        let parsed = match parse_arguments(
-            &[
-                OsString::from("foo.rs"),
-                OsString::from("--emit"),
-                OsString::from("link"),
-                OsString::from("--crate-name"),
-                OsString::from("foo"),
-                OsString::from("--crate-type"),
-                OsString::from("lib"),
-                OsString::from("--out-dir"),
-                OsString::from("out"),
-            ],
-            temp.path(),
-            NativeLinkPolicy::Unsupported,
-        ) {
-            CompilerArguments::Ok(parsed) => parsed,
-            other => bail!("unexpected parse result: {other:?}"),
-        };
-
-        let compilation = RustCompilation {
-            #[cfg(all(feature = "dist-client", target_os = "linux"))]
-            planned: false,
-            #[cfg(all(feature = "dist-client", target_os = "linux"))]
-            incremental: false,
-            #[cfg(all(feature = "dist-client", target_os = "linux"))]
-            standalone_source_projection: false,
-            #[cfg(all(feature = "dist-client", target_os = "linux"))]
-            private_output_directory: None,
-            #[cfg(all(feature = "dist-client", target_os = "linux"))]
-            result_policy: crate::compiler::packaging::RustResultPolicy::Semantic,
-            #[cfg(all(feature = "dist-client", target_os = "linux"))]
-            projected_dependency_dirs: BTreeSet::new(),
-            stdin: None,
-            exact_outputs: false,
-            #[cfg(feature = "dist-client")]
-            generated_files: BTreeMap::new(),
-            #[cfg(all(feature = "dist-client", target_os = "linux"))]
-            delivery: RustDelivery::default(),
-            executable: sysroot.join(BINS_DIR).join("rustc"),
-            host: "x86_64-unknown-linux-gnu".to_owned(),
-            #[cfg(feature = "dist-client")]
-            target: "x86_64-unknown-linux-gnu".to_owned(),
-            sysroot: sysroot.clone(),
-
-            arguments: parsed.arguments,
-            inputs: vec![temp.path().join("foo.rs")],
-            outputs: HashMap::new(),
-            crate_link_paths: vec![],
-            #[cfg(feature = "dist-client")]
-            clippy_policy_dirs: Vec::new(),
-            #[cfg(feature = "dist-client")]
-            observed_dirs: Vec::new(),
-            #[cfg(feature = "dist-client")]
-            crate_name: "foo".to_owned(),
-            #[cfg(feature = "dist-client")]
-            cwd: temp.path().to_owned(),
-            env_vars: vec![(
-                OsString::from("CARGO"),
-                OsString::from("/usr/local/libexec/cargo-site-wrapper"),
-            )],
-            env_dep_names: HashSet::new(),
-            eligibility: NativeEligibility::Ready,
-            #[cfg(feature = "dist-client")]
-            dlltool_files: Vec::new(),
-            #[cfg(feature = "dist-client")]
-            dlltool_search_dirs: Vec::new(),
-            canonical_paths: None,
-            #[cfg(all(feature = "dist-client", target_os = "linux"))]
-            native_link: None,
-        };
-
-        let mut transformer = dist::PathTransformer::new();
-        let dist_command = <RustCompilation as Compilation>::generate_native_command(
-            &compilation,
-            &mut transformer,
-        )?;
-
-        let cargo_value = dist_command
-            .env_vars
-            .iter()
-            .find_map(|(name, value)| (name == "CARGO").then_some(value));
-        let expected_cargo = transformer
-            .as_dist(&real_cargo)
-            .context("sysroot real Cargo path is not distributable")?;
-        assert_eq!(
-            cargo_value.map(String::as_str),
-            Some(expected_cargo.as_str())
-        );
-        Ok(())
-    }
-
-    #[test]
-    #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    fn test_noncanonical_dist_without_packaged_cargo_rejects_toolchain() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let sysroot = temp.path().join("sysroot");
-        fs::create_dir_all(sysroot.join(BINS_DIR))?;
-
-        let parsed = match parse_arguments(
-            &[
-                OsString::from("foo.rs"),
-                OsString::from("--emit"),
-                OsString::from("link"),
-                OsString::from("--crate-name"),
-                OsString::from("foo"),
-                OsString::from("--crate-type"),
-                OsString::from("lib"),
-                OsString::from("--out-dir"),
-                OsString::from("out"),
-            ],
-            temp.path(),
-            NativeLinkPolicy::Unsupported,
-        ) {
-            CompilerArguments::Ok(parsed) => parsed,
-            other => bail!("unexpected parse result: {other:?}"),
-        };
-
-        let compilation = RustCompilation {
-            #[cfg(all(feature = "dist-client", target_os = "linux"))]
-            planned: false,
-            #[cfg(all(feature = "dist-client", target_os = "linux"))]
-            incremental: false,
-            #[cfg(all(feature = "dist-client", target_os = "linux"))]
-            standalone_source_projection: false,
-            #[cfg(all(feature = "dist-client", target_os = "linux"))]
-            private_output_directory: None,
-            #[cfg(all(feature = "dist-client", target_os = "linux"))]
-            result_policy: crate::compiler::packaging::RustResultPolicy::Semantic,
-            #[cfg(all(feature = "dist-client", target_os = "linux"))]
-            projected_dependency_dirs: BTreeSet::new(),
-            stdin: None,
-            exact_outputs: false,
-            #[cfg(feature = "dist-client")]
-            generated_files: BTreeMap::new(),
-            #[cfg(all(feature = "dist-client", target_os = "linux"))]
-            delivery: RustDelivery::default(),
-            executable: sysroot.join(BINS_DIR).join("rustc"),
-            host: "x86_64-unknown-linux-gnu".to_owned(),
-            #[cfg(feature = "dist-client")]
-            target: "x86_64-unknown-linux-gnu".to_owned(),
-            sysroot,
-
-            arguments: parsed.arguments,
-            inputs: vec![temp.path().join("foo.rs")],
-            outputs: HashMap::new(),
-            crate_link_paths: vec![],
-            #[cfg(feature = "dist-client")]
-            clippy_policy_dirs: Vec::new(),
-            #[cfg(feature = "dist-client")]
-            observed_dirs: Vec::new(),
-            #[cfg(feature = "dist-client")]
-            crate_name: "foo".to_owned(),
-            #[cfg(feature = "dist-client")]
-            cwd: temp.path().to_owned(),
-            env_vars: vec![(
-                OsString::from("CARGO"),
-                OsString::from("/usr/local/libexec/cargo-site-wrapper"),
-            )],
-            env_dep_names: HashSet::new(),
-            eligibility: NativeEligibility::Ready,
-            #[cfg(feature = "dist-client")]
-            dlltool_files: Vec::new(),
-            #[cfg(feature = "dist-client")]
-            dlltool_search_dirs: Vec::new(),
-            canonical_paths: None,
-            #[cfg(all(feature = "dist-client", target_os = "linux"))]
-            native_link: None,
-        };
-
-        let mut transformer = dist::PathTransformer::new();
-        compilation.generate_native_command(&mut transformer)?;
-        let error = Box::new(compilation)
-            .into_native_packaging(transformer)
-            .err()
-            .context("missing Cargo must reject the native toolchain")?;
-        assert!(error.to_string().contains("lacks the Cargo executable"));
-        Ok(())
+    fn cargo_is_not_a_compiler_runtime_requirement() {
+        let caller = vec![
+            ("CARGO".into(), "/outer/native-frontend".into()),
+            ("CARGO_MANIFEST_DIR".into(), "/project".into()),
+        ];
+        for clippy in [false, true] {
+            let unobserved =
+                compiler_execution_environment(&caller, &HashSet::new(), "fixture", clippy);
+            assert!(!unobserved.iter().any(|(name, _)| name == "CARGO"));
+            assert!(
+                unobserved
+                    .iter()
+                    .any(|(name, _)| name == "CARGO_MANIFEST_DIR")
+            );
+            let observed = compiler_execution_environment(
+                &caller,
+                &HashSet::from(["CARGO".into()]),
+                "fixture",
+                clippy,
+            );
+            assert!(observed.contains(&caller[0]));
+        }
     }
 
     #[test]

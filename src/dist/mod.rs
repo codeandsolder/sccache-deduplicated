@@ -1019,6 +1019,25 @@ pub struct NativeQueueSnapshot {
     pub jobs: std::collections::BTreeMap<JobId, NativeJobProgress>,
 }
 
+/// Changed reservations since the last captured report. A missing entry is
+/// an explicit removal; the header carries the current independent credits.
+#[cfg(feature = "dist-server")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeQueueDelta {
+    pub header: NativeQueueSnapshot,
+    pub changed: std::collections::BTreeMap<JobId, NativeJobProgress>,
+    pub removed: std::collections::BTreeSet<JobId>,
+}
+
+#[cfg(feature = "dist-server")]
+impl NativeQueueDelta {
+    /// An unchanged header and no affected jobs do not need a report.
+    #[must_use = "unchanged queue deltas can be omitted"]
+    pub fn empty(&self, previous: &NativeQueueSnapshot) -> bool {
+        self.changed.is_empty() && self.removed.is_empty() && &self.header == previous
+    }
+}
+
 #[cfg(feature = "dist-server")]
 impl NativeQueueSnapshot {
     pub const MAX_CAPACITY: u32 = 65_536;
@@ -1033,6 +1052,20 @@ impl NativeQueueSnapshot {
             staging_slots: 0,
             publication_slots: 0,
             receipt_credits: 0,
+            jobs: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// Capacity fields without the complete job inventory.
+    #[must_use = "header excludes the job inventory"]
+    pub const fn header(&self) -> Self {
+        Self {
+            capacity: self.capacity,
+            compiler_slots: self.compiler_slots,
+            compiler_active: self.compiler_active,
+            staging_slots: self.staging_slots,
+            publication_slots: self.publication_slots,
+            receipt_credits: self.receipt_credits,
             jobs: std::collections::BTreeMap::new(),
         }
     }
@@ -1232,16 +1265,16 @@ pub trait SchedulerIncoming: Send + Sync + 'static {
         job_authorizer: Box<dyn JobAuthorizer>,
         capabilities: WorkerCapabilities,
     ) -> ExtResult<HeartbeatServerResult, Error>;
-    /// Apply a complete worker queue observation without replacing sampled
-    /// storage and throughput telemetry.
+    /// Apply only the changed worker reservations and acknowledge unknown
+    /// ownership among those entries. Full reconciliation uses a heartbeat.
     /// # Errors
-    /// Invalid queue or unavailable scheduler state.
-    fn handle_worker_queue(
+    /// Invalid delta or unavailable scheduler state.
+    fn handle_worker_queue_delta(
         &self,
         server_id: ServerId,
         nonce: &ServerNonce,
-        queue: NativeQueueSnapshot,
-    ) -> ExtResult<Option<HeartbeatServerResult>, Error>;
+        delta: NativeQueueDelta,
+    ) -> ExtResult<Option<Vec<JobId>>, Error>;
     /// Install the process-owned live transport before accepting registrations.
     /// # Errors
     /// The scheduler already owns another transport.
@@ -1327,10 +1360,12 @@ pub trait ServerIncoming: Send + Sync {
     /// Compiler slots in use, excluding jobs waiting for input or a slot.
     fn executing_jobs(&self) -> usize;
     fn capabilities(&self) -> WorkerCapabilities;
-    /// Queue changes are independent of slower external load and CAS samples.
-    fn native_queue(&self) -> NativeQueueSnapshot {
-        self.capabilities().native_placement.queue
-    }
+    /// Capture the full registration/reconciliation sample, atomically
+    /// establishing the starting point for subsequent mutation reports.
+    fn sample_worker_report(&self) -> WorkerCapabilities;
+
+    /// Consume coalesced job changes. None requests a new full baseline.
+    fn take_worker_queue_delta(&self) -> Option<NativeQueueDelta>;
     fn subscribe_worker_queue(&self) -> Option<tokio::sync::watch::Receiver<()>> {
         None
     }
@@ -1401,5 +1436,14 @@ pub trait ServerIncoming: Send + Sync {
         scheduler_incarnation: u64,
         assigned_job_ids: &[JobId],
         heartbeat_started_at: std::time::Instant,
+    ) -> ExtResult<usize, Error>;
+    /// Reconcile only the explicitly unowned reservations in a delta reply.
+    /// # Errors
+    /// Worker reservations could not be reconciled.
+    fn handle_reconcile_delta(
+        &self,
+        scheduler_incarnation: u64,
+        forgotten: &[JobId],
+        captured: std::time::Instant,
     ) -> ExtResult<usize, Error>;
 }

@@ -4,8 +4,8 @@ use super::{
     ClusterListener, LoadAwareCapacity, PeerCredentials, SchedulerRequester, ServerRequester,
 };
 use crate::dist::{
-    HeartbeatServerResult, NativePlacement, NativeQueueSnapshot, SchedulerIncoming, ServerId,
-    ServerIncoming, ServerNonce, WorkerCapabilities,
+    HeartbeatServerResult, JobId, NativePlacement, NativeQueueDelta, NativeQueueSnapshot,
+    SchedulerIncoming, ServerId, ServerIncoming, ServerNonce, WorkerCapabilities,
 };
 use anyhow::{Context, Result};
 use sccache_cluster_identity::{
@@ -21,9 +21,7 @@ use std::{
 };
 use tokio::sync::watch;
 
-mod queue;
 mod receive;
-use queue::QueuePatch;
 pub(super) use receive::register;
 
 const REPORT: u16 = 8;
@@ -44,7 +42,7 @@ struct Sample {
 #[derive(Serialize, Deserialize)]
 enum Payload {
     Sample(Box<Sample>),
-    Queue(QueuePatch),
+    Queue { base: u64, delta: NativeQueueDelta },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -55,15 +53,21 @@ struct Update {
 }
 
 #[derive(Serialize, Deserialize)]
+enum Reconciliation {
+    Full(HeartbeatServerResult),
+    Delta(Vec<JobId>),
+}
+
+#[derive(Serialize, Deserialize)]
 struct Reply {
     scheduler_incarnation: u64,
-    result: Option<HeartbeatServerResult>,
+    result: Option<Reconciliation>,
 }
 
 struct Baseline {
     revision: u64,
-    captured: Instant,
-    queue: NativeQueueSnapshot,
+    scheduler_incarnation: u64,
+    header: NativeQueueSnapshot,
 }
 
 pub(super) struct Publisher<S> {
@@ -141,21 +145,24 @@ impl<S: ServerIncoming> Publisher<S> {
                 changes.borrow_and_update();
             }
             let captured = Instant::now();
-            let (payload, queue) = if sample {
+            let (payload, header) = if sample {
                 self.sample(capacity)
-            } else {
-                let queue = self.handler.native_queue();
+            } else if let Some(delta) = self.handler.take_worker_queue_delta() {
                 let previous = baseline.as_ref().context("missing worker queue baseline")?;
-                let patch = QueuePatch::between(
-                    previous.revision,
-                    &previous.queue,
-                    &queue,
-                    captured.saturating_duration_since(previous.captured),
-                );
-                if patch.empty(&previous.queue) {
+                if delta.empty(&previous.header) {
                     continue;
                 }
-                (Payload::Queue(patch), queue)
+                let header = delta.header.header();
+                (
+                    Payload::Queue {
+                        base: previous.revision,
+                        delta,
+                    },
+                    header,
+                )
+            } else {
+                // Journal overflow: establish a new baseline on this link.
+                self.sample(capacity)
             };
             *revision = revision
                 .checked_add(1)
@@ -186,15 +193,33 @@ impl<S: ServerIncoming> Publisher<S> {
                 *ready = true;
                 became_ready
             });
-            self.handler.handle_reconcile_assignments(
-                scheduler_incarnation,
-                &result.assigned_job_ids,
-                captured,
-            )?;
+            match result {
+                Reconciliation::Full(result) => {
+                    self.handler.handle_reconcile_assignments(
+                        scheduler_incarnation,
+                        &result.assigned_job_ids,
+                        captured,
+                    )?;
+                }
+                Reconciliation::Delta(forgotten) => {
+                    if baseline.as_ref().is_none_or(|previous| {
+                        previous.scheduler_incarnation != scheduler_incarnation
+                    }) {
+                        baseline = None;
+                        samples.reset_immediately();
+                        continue;
+                    }
+                    self.handler.handle_reconcile_delta(
+                        scheduler_incarnation,
+                        &forgotten,
+                        captured,
+                    )?;
+                }
+            }
             baseline = Some(Baseline {
                 revision: *revision,
-                captured,
-                queue,
+                scheduler_incarnation,
+                header,
             });
         }
     }
@@ -228,7 +253,7 @@ impl<S: ServerIncoming> Publisher<S> {
             native_platform,
             nonrandomized_address_space,
             native_placement,
-        } = self.handler.capabilities();
+        } = self.handler.sample_worker_report();
         let cpu_capacity = if native_platform.is_some() {
             capacity
                 .advertised_cpus(self.handler.executing_jobs())
@@ -236,7 +261,7 @@ impl<S: ServerIncoming> Publisher<S> {
         } else {
             0.0
         };
-        let queue = native_placement.queue.clone();
+        let header = native_placement.queue.header();
         let sample = Sample {
             jwt_key: self.jwt_key.clone(),
             cpu_capacity,
@@ -251,7 +276,7 @@ impl<S: ServerIncoming> Publisher<S> {
             worker_name: self.worker_name.clone(),
             incremental_pending: self.handler.tree_ingress().has_incremental_announcements(),
         };
-        (Payload::Sample(Box::new(sample)), queue)
+        (Payload::Sample(Box::new(sample)), header)
     }
 }
 

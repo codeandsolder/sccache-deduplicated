@@ -896,3 +896,76 @@ fn compound_execution_age_includes_preflight_and_all_sandbox_attempts() {
         1_000_000_000
     );
 }
+
+#[test]
+fn completion_reports_are_deadline_ordered_and_reconciliation_preserves_results() -> Result<()> {
+    let (events, _event_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let mut reservations = Reservations::new(1024, 16 * 1024, events);
+    let (states, _state_receiver) = mpsc::channel();
+    let (_release, releases) = tokio::sync::watch::channel(HashSet::new());
+    let owner: Arc<dyn ServerOutgoing> = Arc::new(RecordingRequester { states, releases });
+    let started = Instant::now();
+    for number in 0..1024_u64 {
+        let id = JobId(number);
+        assert!(reservations.can_admit(1024));
+        reservations.active.insert(
+            id,
+            Reservation {
+                ticket: Ticket([0; 32]),
+                scheduler_incarnation: 1,
+                orphaned: false,
+                declaration: ContentId::of(b"result"),
+                accepted_at: started,
+                phase_since: started,
+                remaining: RemainingInputs::default(),
+                cancelled: CancellationToken::new(),
+                phase: NativeJobPhase::Executing,
+                changes: tokio::sync::watch::channel(NativeJobPhase::Executing).0,
+                trace: None,
+            },
+        );
+        reservations.complete(id, Terminal::Stored { failed: false }, Arc::clone(&owner));
+        if number < 1022 {
+            reservations.reconcile_reporter(id);
+        }
+    }
+    reservations.reset_report();
+    let now = Instant::now();
+    let (ready, _) = reservations.due_reports(now, 1);
+    let (first, generation, _) = ready.into_iter().next().context("missing oldest report")?;
+    assert_eq!(first, JobId(1022));
+    reservations.retry_report(first, generation, now);
+    let (ready, next) = reservations.due_reports(now, 2);
+    assert_eq!(
+        ready.iter().map(|(id, _, _)| *id).collect::<Vec<_>>(),
+        vec![JobId(1023)]
+    );
+    let retry = next.context("missing retry deadline")?;
+    assert!(retry > now);
+    reservations.reconcile_reporter(JobId(1023));
+    let delta = reservations
+        .take_delta(now, NativeQueueSnapshot::storage_only())
+        .context("missing mutation report")?;
+    assert!(delta.changed.is_empty());
+    assert_eq!(
+        delta.removed,
+        std::collections::BTreeSet::from([JobId(1023)])
+    );
+
+    let (ready, _) = reservations.due_reports(retry, 1);
+    assert_eq!(ready.first().context("missing retried report")?.0, first);
+    reservations.reconcile_reporter(first);
+    assert!(reservations.due_reports(retry, 2).0.is_empty());
+    assert!(reservations.progress(retry).next().is_none());
+    assert!(
+        reservations
+            .receipts
+            .get(&first)
+            .and_then(|entry| entry.result.as_ref())
+            .is_some()
+    );
+    assert_eq!(reservations.retire_incarnations(1, retry), 0);
+    assert_eq!(reservations.retire_incarnations(2, retry), 1024);
+    assert!(reservations.receipts.is_empty());
+    Ok(())
+}
