@@ -379,6 +379,41 @@ fn prepare(
     ))
 }
 
+fn admitted_environment(
+    base: &Path,
+    root: Option<&Path>,
+    memos: Option<&crate::server::shared::digests::MemoTransport>,
+) -> Result<Option<std::sync::Arc<crate::server::shared::installations::PreparedEnvironment>>> {
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    let environment = root
+        .map(|root| {
+            let root = base.join(root).canonicalize()?;
+            let memos = memos.context("managed environment requires the installation broker")?;
+            crate::server::shared::installations::ManagedEnvironment::select(&root, |descriptor| {
+                memos.installation(descriptor)
+            })?
+            .context("managed environment is not admitted")?
+            .layout()
+        })
+        .transpose()?;
+    #[cfg(not(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    let environment = {
+        let _ = memos;
+        ensure!(
+            root.is_none(),
+            "managed environment requires a supported GNU Linux architecture"
+        );
+        None::<std::sync::Arc<crate::server::shared::installations::PreparedEnvironment>>
+    };
+    Ok(environment)
+}
+
 /// Prepare and deliver a command in the caller's filesystem, using only the
 /// authenticated private broker on shared deployments.
 pub async fn execute(
@@ -404,38 +439,11 @@ pub async fn execute(
         let path = path.canonicalize()?;
         let declaration: Declaration = serde_json::from_reader(File::open(&path)?)?;
         let base = path.parent().context("missing manifest parent")?;
-        #[cfg(all(
-            target_env = "gnu",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
-        let environment = declaration
-            .environment_root
-            .as_ref()
-            .map(|root| {
-                let root = base.join(root).canonicalize()?;
-                let memos = memos
-                    .as_ref()
-                    .context("managed environment requires the installation broker")?;
-                crate::server::shared::installations::ManagedEnvironment::select(
-                    &root,
-                    |descriptor| memos.installation(descriptor),
-                )?
-                .context("managed environment is not admitted")?
-                .layout()
-            })
-            .transpose()?;
-        #[cfg(not(all(
-            target_env = "gnu",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        )))]
-        let environment = {
-            let _ = memos;
-            ensure!(
-                declaration.environment_root.is_none(),
-                "managed environment requires a supported GNU Linux architecture"
-            );
-            None::<std::sync::Arc<crate::server::shared::installations::PreparedEnvironment>>
-        };
+        let environment = admitted_environment(
+            base,
+            declaration.environment_root.as_deref(),
+            memos.as_ref(),
+        )?;
         prepare(
             declaration,
             base,
