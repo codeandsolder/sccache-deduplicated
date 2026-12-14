@@ -140,8 +140,7 @@ jobs:
           # This runs before Rust setup on the oldest release runner image.
           # The exact-source metadata reader requires ripgrep.
           if ! command -v rg >/dev/null; then
-            sudo apt-get update -qq
-            sudo apt-get install -y --no-install-recommends ripgrep
+            scripts/ci-install-ubuntu-packages.sh ripgrep
           fi
           # Read from the checked-out source revision, never from the
           # current workflow revision for a separately pinned release.
@@ -243,8 +242,7 @@ jobs:
           # This runs before Rust setup on the oldest release runner image.
           # The exact-source metadata reader requires ripgrep.
           if ! command -v rg >/dev/null; then
-            sudo apt-get update -qq
-            sudo apt-get install -y --no-install-recommends ripgrep
+            scripts/ci-install-ubuntu-packages.sh ripgrep
           fi
           # Read from the checked-out source revision, never from the
           # current workflow revision for a separately pinned release.
@@ -371,8 +369,7 @@ jobs:
           # This runs before Rust setup on the oldest release runner image.
           # The exact-source metadata reader requires ripgrep.
           if ! command -v rg >/dev/null; then
-            sudo apt-get update -qq
-            sudo apt-get install -y --no-install-recommends ripgrep
+            scripts/ci-install-ubuntu-packages.sh ripgrep
           fi
           # Read from the checked-out source revision, never from the
           # current workflow revision for a separately pinned release.
@@ -471,8 +468,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends ripgrep binutils
+          packages=()
+          command -v rg >/dev/null || packages+=(ripgrep)
+          if ! command -v readelf >/dev/null || ! command -v objcopy >/dev/null; then
+            packages+=(binutils)
+          fi
+          if (( ${#packages[@]} )); then
+            scripts/ci-install-ubuntu-packages.sh "${packages[@]}"
+          fi
           chmod 0755 dist/sccache-native
           mkdir -p "$RUNNER_TEMP/native-release-home"
           generation="$(env -i "PATH=$PATH" "HOME=$RUNNER_TEMP/native-release-home" scripts/package-scheduler-dashboard.sh \
@@ -558,7 +561,7 @@ jobs:
         run: |
           set -euo pipefail
           sha256sum --strict -c dist/SHA256SUMS
-          command -v rg >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends ripgrep; }
+          command -v rg >/dev/null || scripts/ci-install-ubuntu-packages.sh ripgrep
 
       - name: Publish immutable release
         shell: bash
