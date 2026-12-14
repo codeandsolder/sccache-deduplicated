@@ -21,7 +21,10 @@ use crate::{
         BLOB_ROOTS, BLOBS, DEMAND_GENERATION_KEY, NativeStore, PACKAGES, RESULT_ACTIONS, RESULTS,
         STORE_EPOCH, TREE_PACKAGES, TREES, encoding,
         packages::PackageRecord,
-        space::{DemandKind, EvictionTarget, UsageRecord, UsageRoot, retention_value},
+        space::{
+            DemandKind, EvictionTarget, UsageRecord, UsageRoot, retention::RetentionIndex,
+            retention_value,
+        },
     },
 };
 use analytics::{Measurement, Measurements, SizeBins, Totals};
@@ -195,6 +198,9 @@ pub(super) struct Graph {
     next_group: GroupId,
     dirty_groups: HashSet<GroupId>,
     dirty_roots: HashSet<EvictionTarget>,
+    compaction_dirty: HashSet<TreeId>,
+    compaction: BTreeSet<TreeId>,
+    compaction_cursor: Option<TreeId>,
     // Size buckets let a small eviction batch skip all oversized groups,
     // even if those groups would otherwise dominate the priority queue.
     ranked: BTreeMap<usize, BTreeSet<(Score, GroupId)>>,
@@ -331,6 +337,9 @@ impl Graph {
             next_group: 0,
             dirty_groups: HashSet::new(),
             dirty_roots: HashSet::new(),
+            compaction_dirty: HashSet::new(),
+            compaction: BTreeSet::new(),
+            compaction_cursor: None,
             ranked: BTreeMap::new(),
             partial: BTreeSet::new(),
             by_size: BTreeMap::new(),
@@ -363,6 +372,7 @@ impl Graph {
                 &mut touched,
             )?;
         }
+        graph.refresh_compaction(read)?;
         Ok(graph)
     }
 
@@ -385,7 +395,11 @@ impl Graph {
             .as_ref()
             .map(|_| Measurements::new(read, store))
             .transpose()?;
+        let mut affected_groups = HashSet::new();
         for (id, installed) in changes.blobs.drain() {
+            if let Some(previous) = self.blobs.get(&id) {
+                affected_groups.insert(previous.group);
+            }
             if let Some(size) = blobs.get(&id.0)? {
                 let roots = resolver.owners(owners.get(&id.0)?)?;
                 let allocated = allocation
@@ -415,6 +429,9 @@ impl Graph {
                     measurement,
                     &mut touched,
                 )?;
+                if let Some(current) = self.blobs.get(&id) {
+                    affected_groups.insert(current.group);
+                }
             } else {
                 self.remove_blob(id)?;
             }
@@ -425,9 +442,18 @@ impl Graph {
                 state.kind = kind(read, root, state.singleton)?;
                 state.references = reference_count(read, root)?;
                 self.dirty_roots.insert(root);
+                if matches!(root, EvictionTarget::Tree(_)) {
+                    affected_groups.extend(state.groups.iter().copied());
+                }
             }
             touched.root(root);
         }
+        for id in affected_groups {
+            if let Some(group) = self.groups.get(&id) {
+                Self::mark_compaction(&group.owners, &self.roots, &mut self.compaction_dirty);
+            }
+        }
+        self.refresh_compaction(read)?;
         Ok(touched)
     }
 
@@ -534,6 +560,7 @@ impl Graph {
                 .groups
                 .insert(group);
         }
+        Self::mark_compaction(&owners, &self.roots, &mut self.compaction_dirty);
         self.owner_groups.insert(Arc::clone(&owners), group);
         self.groups.insert(
             group,
@@ -569,6 +596,7 @@ impl Graph {
             .groups
             .remove(&blob.group)
             .context("missing reclamation state: known group")?;
+        Self::mark_compaction(&group.owners, &self.roots, &mut self.compaction_dirty);
         self.owner_groups.remove(&group.owners);
         self.remove_rank(blob.group, &group);
         self.update_report(
@@ -596,6 +624,93 @@ impl Graph {
             }
         }
         Ok(())
+    }
+
+    fn mark_compaction(
+        owners: &[EvictionTarget],
+        roots: &HashMap<EvictionTarget, RootState>,
+        dirty: &mut HashSet<TreeId>,
+    ) {
+        // Only canonical singleton roots can become redundant. A group
+        // with no second tree cannot provide the necessary direct coverage.
+        if owners
+            .iter()
+            .filter(|root| matches!(root, EvictionTarget::Tree(_)))
+            .take(2)
+            .count()
+            < 2
+        {
+            return;
+        }
+        for &root in owners {
+            if let EvictionTarget::Tree(id) = root
+                && roots[&root].singleton
+            {
+                dirty.insert(id);
+            }
+        }
+    }
+
+    fn refresh_compaction(&mut self, read: &ReadTransaction) -> Result<()> {
+        if self.compaction_dirty.is_empty() {
+            return Ok(());
+        }
+        let index = RetentionIndex::new(read)?;
+        for id in self.compaction_dirty.drain() {
+            let eligible = self
+                .roots
+                .get(&EvictionTarget::Tree(id))
+                .is_some_and(|state| {
+                    state.kind == RootKind::Singleton
+                        && state.groups.iter().any(|group| {
+                            self.groups[group].owners.iter().any(|owner| {
+                        matches!(owner, EvictionTarget::Tree(other) if *other != id)
+                    })
+                        })
+                });
+            if eligible && index.redundant(id)? {
+                self.compaction.insert(id);
+            } else {
+                self.compaction.remove(&id);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) const fn has_compaction_candidates(&self) -> bool {
+        !self.compaction.is_empty()
+    }
+
+    pub(super) fn compaction_candidates(
+        &mut self,
+        limit: usize,
+        mut pinned: impl FnMut(TreeId) -> bool,
+    ) -> Vec<TreeId> {
+        let cursor = self.compaction_cursor;
+        let lower = cursor.map_or(Unbounded, Excluded);
+        let mut candidates = Vec::new();
+        let scan_limit = limit.saturating_mul(8).min(self.compaction.len());
+        // Rotate through the bounded candidate set so pinned candidates
+        // cannot starve the rest. No five-minute suppression of new work.
+        for &id in self
+            .compaction
+            .range((lower, Unbounded))
+            .chain(
+                self.compaction
+                    .range(..)
+                    .take_while(|id| cursor.is_some_and(|cursor| **id <= cursor)),
+            )
+            .take(scan_limit)
+        {
+            self.compaction_cursor = Some(id);
+            if !pinned(id) {
+                candidates.push(id);
+                if candidates.len() == limit {
+                    break;
+                }
+            }
+        }
+        candidates
     }
 
     fn update_report(
