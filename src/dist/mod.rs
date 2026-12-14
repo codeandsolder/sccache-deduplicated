@@ -22,6 +22,11 @@ use std::str::FromStr;
 #[cfg(feature = "dist-server")]
 use crate::errors::{Error, Result};
 
+#[cfg(feature = "dist-server")]
+mod job_map;
+#[cfg(feature = "dist-server")]
+pub use job_map::JobMap;
+
 #[cfg(feature = "dist-client")]
 pub mod client_auth;
 #[cfg(any(feature = "dist-client", feature = "dist-server"))]
@@ -1016,7 +1021,7 @@ pub struct NativeQueueSnapshot {
     pub publication_slots: u32,
     /// Independent terminal-receipt budget remaining after local reservations.
     pub receipt_credits: u32,
-    pub jobs: std::collections::BTreeMap<JobId, NativeJobProgress>,
+    pub jobs: JobMap<NativeJobProgress>,
 }
 
 /// Changed reservations since the last captured report. A missing entry is
@@ -1052,7 +1057,7 @@ impl NativeQueueSnapshot {
             staging_slots: 0,
             publication_slots: 0,
             receipt_credits: 0,
-            jobs: std::collections::BTreeMap::new(),
+            jobs: JobMap::new(),
         }
     }
 
@@ -1066,7 +1071,7 @@ impl NativeQueueSnapshot {
             staging_slots: self.staging_slots,
             publication_slots: self.publication_slots,
             receipt_credits: self.receipt_credits,
-            jobs: std::collections::BTreeMap::new(),
+            jobs: JobMap::new(),
         }
     }
 

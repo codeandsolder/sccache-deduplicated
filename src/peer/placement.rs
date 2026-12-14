@@ -695,7 +695,7 @@ impl<'a> NativeTransferPlan<'a> {
     // With no shared paths or direct-source evidence, another worker's
     // reservation does not affect an unchanged candidate's placement cost.
     pub(super) fn independent_candidates(&self) -> bool {
-        self.send.shared.is_empty() && self.direct_inputs.is_empty()
+        self.receiver.is_none() && self.send.shared.is_empty() && self.direct_inputs.is_empty()
     }
 
     pub(super) const fn with_remote_fraction(mut self, fraction: u64) -> Self {
@@ -871,13 +871,10 @@ pub fn native_estimate(
         forecast.observed = Some((worker, plan.observed_at));
     }
     let WorkerForecast {
-        assigned,
         placement,
-        recent,
         cost: action,
         ..
     } = forecast;
-    let bytes = pipeline::missing_input_bytes(assigned, placement, recent, requested);
     let mut rates = DeliveryRates::new(
         &plan.send,
         plan.path_peer(peer, Direction::Send),
@@ -903,6 +900,7 @@ pub fn native_estimate(
         direct,
         plan.existing.get(&peer.principal()),
     );
+    let bytes = prepared.missing_input_union_bytes();
     let (network, externality) = plan.input_completion(peer, prepared.traffic);
     let unconstrained = prepared.traffic.wire_time.as_secs_f64();
     if unconstrained > 0.0 {

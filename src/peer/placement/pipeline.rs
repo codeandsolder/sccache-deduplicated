@@ -18,7 +18,7 @@ use super::{
     duration,
 };
 
-pub(super) type Assignments = HashMap<JobId, AssignedNative>;
+pub(super) type Assignments = sccache::dist::JobMap<AssignedNative>;
 
 // A reservation absent from the latest heartbeat remains live until a
 // terminal observation or explicit retirement. Every demand calculation
@@ -172,6 +172,7 @@ impl<'a> WorkerResidency<'a> {
 
 /// A cold request competes with the live queued content union. A wholly
 /// resident request requires no transfer and does not inherit that backlog.
+#[cfg(test)]
 pub(super) fn missing_input_bytes(
     assigned: &Assignments,
     placement: &NativePlacement,
@@ -241,6 +242,7 @@ impl Slots {
 struct StageDemand {
     dependencies: Vec<usize>,
     new: NativeInputBlobs,
+    bytes: u128,
 }
 
 #[derive(Default)]
@@ -290,6 +292,7 @@ impl InputGraph {
         }
         demand.dependencies.sort_unstable();
         demand.dependencies.dedup();
+        demand.bytes = demand.new.values().map(|&size| u128::from(size)).sum();
         (demand, trees)
     }
 
@@ -315,6 +318,7 @@ pub(in crate::peer) struct WorkerGraph {
     inputs: InputGraph,
     expires: Option<Instant>,
     captured: Instant,
+    missing_bytes: u128,
 }
 
 impl WorkerGraph {
@@ -329,7 +333,7 @@ impl WorkerGraph {
             .collect::<Vec<_>>();
         staging.sort_unstable_by_key(|job| job.priority());
         let mut inputs = InputGraph::default();
-        let staging = staging
+        let staging: Vec<_> = staging
             .into_iter()
             .enumerate()
             .map(|(index, job)| {
@@ -341,7 +345,9 @@ impl WorkerGraph {
                 (job.id, inputs.append(&residency, trees, index))
             })
             .collect();
+        let missing_bytes = staging.iter().map(|(_, demand)| demand.bytes).sum();
         Self {
+            missing_bytes,
             pending: pending
                 .into_iter()
                 .filter(|job| !job.staging())
@@ -394,11 +400,7 @@ impl StageService {
         if let Some(rate) = rates.local {
             rates.raw = rate;
         }
-        let exact_bytes = demand
-            .new
-            .values()
-            .map(|&size| u128::from(size))
-            .sum::<u128>();
+        let exact_bytes = demand.bytes;
         let exact_requests = u64::try_from(demand.new.len()).unwrap_or(u64::MAX);
         let (bytes, requests) = progress.map_or((exact_bytes, exact_requests), |progress| {
             let bytes = u128::from(progress.remaining_input_bytes);
@@ -539,13 +541,13 @@ impl<'a> Pending<'a> {
         }
     }
 
-    fn priority(self) -> (u8, Reverse<u64>, JobId) {
+    fn priority(self) -> (u8, bool, Reverse<u64>, JobId) {
         let phase = match self.phase() {
             NativeJobPhase::Staging => 0,
             NativeJobPhase::Queued => 1,
             _ => 2,
         };
-        (phase, Reverse(self.age), self.id)
+        (phase, self.progress.is_none(), Reverse(self.age), self.id)
     }
 }
 
@@ -827,6 +829,14 @@ impl<'a> PreparedPipeline<'a> {
             candidate,
             service,
             traffic,
+        }
+    }
+
+    pub(super) fn missing_input_union_bytes(&self) -> u128 {
+        if self.candidate.new.is_empty() && self.candidate.dependencies.is_empty() {
+            0
+        } else {
+            self.candidate.bytes + self.graph.missing_bytes
         }
     }
 

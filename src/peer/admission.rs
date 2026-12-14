@@ -207,10 +207,10 @@ impl Queue {
     }
 
     pub(super) fn pump(&mut self, servers: &mut ServerRegistry, draining: bool) {
+        self.capacity.refresh(servers);
         if self.waiting.is_empty() {
             return;
         }
-        self.capacity.refresh(servers);
         let capacity = &self.capacity.platforms;
         self.waiting.retain(|key, waiters| {
             if draining
@@ -259,10 +259,6 @@ impl Queue {
             }
         }
     }
-
-    pub(super) const fn waiting(&self) -> bool {
-        !self.waiting.is_empty()
-    }
 }
 
 pub(super) struct Grant {
@@ -286,11 +282,9 @@ impl Drop for Grant {
 
 impl Scheduler {
     pub(super) fn pump_admission(&self, admission: &mut Queue) {
-        if admission.waiting() {
-            let mut servers = self.servers.lock().unwrap_or_else(PoisonError::into_inner);
-            admission.pump(&mut servers, self.is_draining());
-            drop(servers);
-        }
+        let mut servers = self.servers.lock().unwrap_or_else(PoisonError::into_inner);
+        admission.pump(&mut servers, self.is_draining());
+        drop(servers);
     }
 
     pub(super) fn capacity_changed(&self) {

@@ -1177,7 +1177,7 @@ impl CompletedJobAcks {
     ) {
         use sccache::build_runtime::wire::NativeJobPhase;
         self.prune(now);
-        for (id, progress) in &mut queue.jobs {
+        for (id, progress) in queue.jobs.iter_mut() {
             if let Some(&(server, completed)) = self.recent.get(id)
                 && server == owner
                 && placement::Milestone::reached(NativeJobPhase::Terminal, completed)
@@ -1320,16 +1320,16 @@ impl std::ops::Index<&ServerId> for ServerRegistry {
 #[derive(Clone)]
 struct ServerDetails {
     // Native input closures are reserved with the assignment, even before transfer.
-    jobs_assigned: HashMap<JobId, placement::AssignedNative>,
+    jobs_assigned: dist::JobMap<placement::AssignedNative>,
     // Reservations for assignment RPCs still in flight. Once assigned,
     // the state and unclaimed timeout are owned exclusively by JobDetail.
-    jobs_assigning: HashMap<JobId, Instant>,
+    jobs_assigning: dist::JobMap<Instant>,
     reservation_version: u64,
     last_seen: Instant,
     // Wire ages are relative to the heartbeat. Locally observed transitions
     // have their own origin; advancing one job never rewrites another job.
     queue_clock: Instant,
-    phase_origins: HashMap<JobId, Instant>,
+    phase_origins: dist::JobMap<Instant>,
     confirmed_inputs: Arc<std::sync::OnceLock<Arc<placement::pipeline::ConfirmedInputs>>>,
     forecast_graph: Arc<Mutex<Option<Arc<placement::pipeline::WorkerGraph>>>>,
     queue_observation: queue_observation::Observation,
@@ -1444,7 +1444,7 @@ impl ServerDetails {
     fn apply_milestones(&mut self, now: Instant) {
         self.phase_origins.clear();
         let queue = &mut self.capabilities.native_placement.queue;
-        for (&id, job) in &mut self.jobs_assigned {
+        for (&id, job) in self.jobs_assigned.iter_mut() {
             if let Some(milestone) = job.milestone {
                 milestone.apply(queue, id, now);
             }
@@ -1807,6 +1807,7 @@ struct CandidateSet {
 }
 
 struct PreparedPlacement {
+    independent: bool,
     snapshot: ServerRegistry,
     server_id: ServerId,
     nonce: ServerNonce,
@@ -1892,7 +1893,8 @@ fn collect_candidates(
         };
         let cached = previous
             .filter(|previous| {
-                transfer_plan.independent_candidates()
+                previous.independent
+                    && transfer_plan.independent_candidates()
                     && servers.same_worker(&previous.snapshot, &server_id)
             })
             .and_then(|previous| previous.candidates.predictions.get(&server_id))
@@ -2100,6 +2102,7 @@ impl Scheduler {
             candidates,
             estimated_result_bytes,
             exploration,
+            independent: transfer_plan.independent_candidates(),
             snapshot,
         }))
     }
@@ -2157,6 +2160,7 @@ impl Scheduler {
             estimated_result_bytes,
             exploration,
             snapshot,
+            independent: _,
         } = prepared;
         let (server_id, class, estimated_result_bytes) =
             (*server_id, *class, *estimated_result_bytes);
@@ -3171,7 +3175,7 @@ impl SchedulerIncoming for Scheduler {
             ServerDetails {
                 last_seen: now,
                 queue_clock: now,
-                phase_origins: HashMap::new(),
+                phase_origins: dist::JobMap::new(),
                 confirmed_inputs: Arc::default(),
                 forecast_graph: Arc::default(),
                 queue_observation: queue_observation::Observation::from_report(
@@ -3182,8 +3186,8 @@ impl SchedulerIncoming for Scheduler {
                     .get()
                     .map(|mesh| (server_id, Arc::clone(mesh))),
                 last_error: None,
-                jobs_assigned: HashMap::new(),
-                jobs_assigning: HashMap::new(),
+                jobs_assigned: dist::JobMap::new(),
+                jobs_assigning: dist::JobMap::new(),
                 reservation_version: 0,
                 cpu_capacity,
                 server_nonce,
@@ -3655,6 +3659,48 @@ mod scheduler_tests {
         Ok(())
     }
 
+    #[test]
+    fn competing_forecasts_reprice_instead_of_overbooking_the_same_worker() -> Result<()> {
+        let scheduler = Scheduler::new();
+        for index in [1, 2] {
+            scheduler.handle_heartbeat_server(
+                ServerId::from_digest([index; 32]),
+                ServerNonce::new(),
+                1.0,
+                &[],
+                Box::new(TestJobAuthorizer),
+                fixture_queue_capabilities(test_platform()),
+            )?;
+        }
+        let assignment = native_test_assignment(test_platform(), BTreeMap::new())?;
+        let network = NetworkSnapshot::default();
+        let packages = Arc::default();
+        let forecast = |previous| {
+            scheduler
+                .forecast_job(&assignment, &network, &packages, Instant::now(), previous)?
+                .map_err(|_| anyhow::anyhow!("no placement capacity"))
+        };
+        let first = forecast(None)?;
+        let competing = forecast(None)?;
+        assert_eq!(first.server_id, competing.server_id);
+        let committed = scheduler
+            .commit_placement(&assignment, &packages, &first)?
+            .context("first reservation")?;
+        assert!(
+            scheduler
+                .commit_placement(&assignment, &packages, &competing)?
+                .is_none()
+        );
+        let fresh = forecast(Some(&competing))?;
+        assert_ne!(fresh.server_id, committed.server_id);
+        assert!(
+            scheduler
+                .commit_placement(&assignment, &packages, &fresh)?
+                .is_some()
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn recompute_dispatch_reprices_exact_target_without_queueing() -> Result<()> {
         use sccache::build_runtime::{ContentId, wire::RecomputeConstraint};
@@ -3943,11 +3989,11 @@ mod scheduler_tests {
         let mut slow = fast.clone();
         slow.timing.transfer.download_bytes_per_second = 1_000_000;
         let inputs = BTreeMap::from([(a, 100_000_000), (b, 1_000_000)]);
-        let empty = HashMap::new();
+        let empty = dist::JobMap::new();
         let network = NetworkSnapshot::default();
         let plan = NativeTransferPlan::new(&network, &ServerRegistry::default(), None, None, None);
         let peer = Peer::Node(ServerId::from_digest([1; 32]));
-        let eta = |capacity, assigned: &HashMap<_, _>, placement: &dist::NativePlacement| {
+        let eta = |capacity, assigned: &dist::JobMap<_>, placement: &dist::NativePlacement| {
             native_estimate(
                 placement::WorkerForecast {
                     observed: None,
@@ -3968,7 +4014,7 @@ mod scheduler_tests {
         filter.insert(a);
         slow.residency = Some(filter);
         assert!(eta(4.0, &empty, &slow) < eta(4.0, &empty, &fast));
-        let queued = HashMap::from([
+        let queued = dist::JobMap::from([
             (
                 JobId(1),
                 placement::AssignedNative {
@@ -4853,7 +4899,11 @@ mod scheduler_tests {
         );
         let delta = dist::NativeQueueDelta {
             header: queue.header(),
-            changed: queue.jobs,
+            changed: queue
+                .jobs
+                .iter()
+                .map(|(&id, &progress)| (id, progress))
+                .collect(),
             removed: std::collections::BTreeSet::new(),
         };
         assert!(
@@ -6121,7 +6171,15 @@ mod scheduler_tests {
             .get_mut(&owner)
             .unwrap()
             .last_seen = expired;
+        let before = scheduler.servers.lock().unwrap().clone();
         scheduler.observe_native_lifecycle(owner, ids[0], dist::NativeLifecycleEvent::Renewed);
+        assert!(
+            scheduler
+                .servers
+                .lock()
+                .unwrap()
+                .same_worker(&before, &owner)
+        );
         scheduler.observe_native_lifecycle(other, ids[1], dist::NativeLifecycleEvent::Renewed);
         let status = scheduler.handle_status()?;
         assert_eq!(status.in_progress, 1);
