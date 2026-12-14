@@ -244,7 +244,7 @@ impl<'a> StagingTimeline<'a> {
             new,
             trees,
         } = self.demand(inputs.into_iter().flatten());
-        let exact_bytes = new.values().map(|&size| u128::from(size)).sum();
+        let exact_bytes = new.values().map(|&size| u128::from(size)).sum::<u128>();
         let exact_requests = u64::try_from(new.len()).unwrap_or(u64::MAX);
         let mut bytes = exact_bytes;
         let mut requests = exact_requests;
