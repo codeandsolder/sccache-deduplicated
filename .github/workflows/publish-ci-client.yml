@@ -250,7 +250,7 @@ jobs:
       - name: Install pinned Nextest
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
-          tool: cargo-nextest@0.9.152
+          tool: cargo-nextest@0.9.154
 
       - name: Download shared BTLS native package
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
