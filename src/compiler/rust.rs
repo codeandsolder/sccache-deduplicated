@@ -543,9 +543,11 @@ where
                 let (output, paths, temp_dir) =
                     normalized_dependency_query(&request, prepared, temp_dir).await?;
                 let output = crate::util::successful_output(output)?;
-                let observations = trace_reads
-                    .then_some((paths.files, paths.directories, paths.enumerated_directories))
-                    .unwrap_or_default();
+                let observations = if trace_reads {
+                    (paths.files, paths.directories, paths.enumerated_directories)
+                } else {
+                    (BTreeSet::new(), BTreeSet::new(), BTreeSet::new())
+                };
                 (output, observations, temp_dir)
             }
             #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
@@ -11722,6 +11724,26 @@ const _: () = {{
     }
 
     #[cfg(target_os = "linux")]
+    fn clippy_fixture_arguments(build: &Path) -> Result<ParsedArguments> {
+        let arguments = [
+            "foo.rs",
+            "--emit",
+            "metadata",
+            "--crate-name",
+            "foo",
+            "--crate-type",
+            "lib",
+            "--out-dir",
+            "out",
+        ]
+        .map(OsString::from);
+        match parse_arguments(&arguments, build, NativeLinkPolicy::Unsupported) {
+            CompilerArguments::Ok(parsed) => Ok(parsed),
+            other => bail!("unexpected parse result: {other:?}"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     fn cached_clippy_fixture(root: &Path) -> Result<(RustCompilation, PathBuf)> {
         let build = root.join("project");
         let sysroot = root.join("toolchain");
@@ -11739,25 +11761,7 @@ const _: () = {{
         let rustc = bin.join(format!("rustc{}", std::env::consts::EXE_SUFFIX));
         fs::write(&clippy, b"clippy-driver")?;
         fs::write(&rustc, b"rustc")?;
-        let parsed = match parse_arguments(
-            &[
-                "foo.rs",
-                "--emit",
-                "metadata",
-                "--crate-name",
-                "foo",
-                "--crate-type",
-                "lib",
-                "--out-dir",
-                "out",
-            ]
-            .map(OsString::from),
-            &build,
-            NativeLinkPolicy::Unsupported,
-        ) {
-            CompilerArguments::Ok(parsed) => parsed,
-            other => bail!("unexpected parse result: {other:?}"),
-        };
+        let parsed = clippy_fixture_arguments(&build)?;
         let env = vec![
             ("SCCACHE_EXPERIMENTAL_CANONICAL_RUST".into(), "1".into()),
             (

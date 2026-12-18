@@ -7,7 +7,7 @@ use crate::{
     dist::pkg,
     server::shared::installations::PreparedEnvironment,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
@@ -327,7 +327,9 @@ fn declared_tools(
             .into_iter()
             .chain(tools.iter().cloned())
         {
-            builder.add_file(path)?;
+            builder
+                .add_file(path.clone())
+                .with_context(|| format!("stage Rust SDK file {}", path.display()))?;
         }
     }
     Ok(sdk)
@@ -471,11 +473,15 @@ impl LinkInputs {
         let Some(target) = &self.rust_target else {
             return Ok(None);
         };
-        let mut fragment = self.declared_fragment(arguments)?;
-        let tools = tool_paths(self, target, &fragment)?;
+        let mut fragment = self
+            .declared_fragment(arguments)
+            .context("resolve Rust linker arguments and response files")?;
+        let tools =
+            tool_paths(self, target, &fragment).context("locate declared Rust linker tools")?;
         let mut builder = self.package_builder();
         let managed = native.managed_environment()?;
-        let sdk = declared_tools(native, target, &tools, managed.as_deref(), &mut builder)?;
+        let sdk = declared_tools(native, target, &tools, managed.as_deref(), &mut builder)
+            .context("prepare Rust link SDK and tool aliases")?;
         self.declare_environment_paths(&mut fragment);
         for root in &fragment.sdk_roots {
             capture_sdk_root(&mut builder, &self.physical(root)?)?;
@@ -484,14 +490,19 @@ impl LinkInputs {
             .as_ref()
             .map(|environment| environment.layout())
             .transpose()?;
-        self.capture_declared_closure(target, &mut fragment, &mut builder, layout.as_deref())?;
-        let mut files = self.capture_declared_files(
-            &mut builder,
-            layout.as_deref(),
-            fragment.files,
-            fragment.responses,
-        )?;
-        let tree = native.prepare_toolchain_mapping(builder.into_native_mapping()?)?;
+        self.capture_declared_closure(target, &mut fragment, &mut builder, layout.as_deref())
+            .context("resolve declared Rust native-library closure")?;
+        let mut files = self
+            .capture_declared_files(
+                &mut builder,
+                layout.as_deref(),
+                fragment.files,
+                fragment.responses,
+            )
+            .context("capture declared Rust linker files")?;
+        let tree = native
+            .prepare_toolchain_mapping(builder.into_native_mapping()?)
+            .context("prepare declared Rust linker tree")?;
         // Bind declared native input names and bytes; directory timestamps and
         // the complete image identity do not partition Rust result reuse.
         files.extend(
