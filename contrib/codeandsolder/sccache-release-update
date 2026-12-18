@@ -670,6 +670,74 @@ replace_peer_config() (
 )
 
 
+# The operator may pair an exact transition with release-matched host
+# launchers. Placements are fixed; the root-owned manifest carries only
+# component names and the two exact byte digests, never commands or paths.
+declare -A launcher_paths=(
+    [cargo]=/usr/local/bin/cargo [rustup]=/usr/local/bin/rustup
+    [sccache]=/usr/local/bin/sccache [client]=/usr/local/libexec/sccache-client
+    [runtime]=/usr/local/bin/sccache-runtime [profile]=/usr/local/bin/sccache-runtime-profile
+    [image]=/etc/sccache/runtime-image
+)
+
+prepare_launchers() {
+    local snapshot=$1 stage="$STATE_DIR/launcher-generations/$source_sha" record key old new extra dest mode
+    [[ -e "$stage" || -L "$stage" ]] || return 0
+    [[ -n "$fleet_role" && -n "$protocol_transition" && -n "$selected_tag" &&
+       "$selected_tag" == "sccache-ci-$source_sha" ]] || return 1
+    [[ -d "$stage" && ! -L "$stage" && ! -L "$STATE_DIR/launcher-generations" && $(stat -c %u:%a "$stage") == 0:700 &&
+       -f "$stage/manifest" && ! -L "$stage/manifest" && $(stat -c %u:%a "$stage/manifest") == 0:600 ]] || return 1
+    install -d -m 0700 "$snapshot/launchers" || return 1
+    while IFS= read -r record || [[ -n "$record" ]]; do
+        read -r key old new extra <<< "$record"
+        [[ "$key" =~ ^(cargo|rustup|sccache|client|runtime|profile|image)$ &&
+           "$old" =~ ^[0-9a-f]{64}$ && "$new" =~ ^[0-9a-f]{64}$ && -z "$extra" ]] || return 1
+        dest=${launcher_paths[$key]}; mode=755
+        if [[ "$key" == image ]]; then mode=644; fi
+        [[ ! -e "$snapshot/launchers/$key.old" && -f "$dest" && ! -L "$dest" &&
+           $(stat -c %u:%g:%a "$dest") == "0:0:$mode" && $(sha256_file "$dest") == "$old" &&
+           -f "$stage/$key" && ! -L "$stage/$key" && $(stat -c %u:%a "$stage/$key") == 0:600 ]] || return 1
+        if [[ "$key" == image ]]; then
+            [[ $(<"$dest") =~ ^sha256:[0-9a-f]{64}$ && $(<"$stage/$key") =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+        fi
+        cp -a -- "$dest" "$snapshot/launchers/$key.old" || return 1
+        cp -a -- "$dest" "$snapshot/launchers/$key.new" || return 1
+        cat -- "$stage/$key" > "$snapshot/launchers/$key.new" || return 1
+        [[ $(sha256_file "$snapshot/launchers/$key.old") == "$old" &&
+           $(sha256_file "$snapshot/launchers/$key.new") == "$new" ]] || return 1
+    done < "$stage/manifest"
+    # Cargo, both routers, and the runtime/profile form one managed entrypoint.
+    # An unprovisioned rustup or an existing router symlink is never replaced.
+    for key in cargo client runtime profile; do [[ -f "$snapshot/launchers/$key.old" ]] || return 1; done
+    if [[ -L "${launcher_paths[sccache]}" ]]; then
+        [[ "$(readlink -f -- "${launcher_paths[sccache]}")" == "${launcher_paths[client]}" ]] || return 1
+    else
+        [[ -f "$snapshot/launchers/sccache.old" ]] || return 1
+    fi
+    if [[ -e "${launcher_paths[rustup]}" || -L "${launcher_paths[rustup]}" ]]; then
+        [[ -f "$snapshot/launchers/rustup.old" ]] || return 1
+    fi
+}
+
+# Recovery is idempotent and only touches exact preimages/candidates.
+# An unrelated live edit leaves admission closed rather than overwriting it.
+switch_launchers() {
+    local snapshot=$1 side=$2 other=old key dest expected previous mode
+    [[ -d "$snapshot/launchers" ]] || return 0
+    [[ "$side" == new ]] || other=new
+    for key in "${!launcher_paths[@]}"; do
+        dest=${launcher_paths[$key]}
+        mode=755; if [[ "$key" == image ]]; then mode=644; fi
+        expected="$snapshot/launchers/$key.$side"
+        previous="$snapshot/launchers/$key.$other"
+        [[ -e "$expected" ]] || continue
+        [[ -f "$dest" && ! -L "$dest" && $(stat -c %u:%g:%a "$dest") == "0:0:$mode" ]] || return 1
+        cmp -s -- "$expected" "$dest" && continue
+        cmp -s -- "$previous" "$dest" || return 1
+        replace_peer_config "$expected" "$dest" || return 1
+    done
+}
+
 # Protocol 22 unified enrollment identities; protocol 26 changed the registry codec.
 # Derive paths from candidate-validated configurations, not a second TOML parser.
 # Capture the registry only after the fleet-wide STOP barrier; the running
@@ -1001,6 +1069,10 @@ recover_participant() {
         while IFS= read -r staged; do rm -f -- "$staged" || return 1; done < <(jq -r '.staged[]' "$plan")
     fi
 
+    if [[ -n "$snapshot" && -d "$snapshot/launchers" ]]; then
+        [[ "$snapshot" == "$STATE_DIR/backups/"* ]] || return 1
+        if [[ "$fleet_decision" == abort ]]; then switch_launchers "$snapshot" old || return 1; else switch_launchers "$snapshot" new || return 1; fi
+    fi
     if [[ -n "$expected" ]]; then
         [[ $(sha256_file "$LIVE") == "$expected" ]] || return 1
     fi
@@ -1885,6 +1957,7 @@ if [[ -n "$current_dist_protocol" ]]; then
     prepare_enrollment_migration "$backup_dir"
     prepare_scheduler_catalog_snapshot "$backup_dir"
 fi
+prepare_launchers "$backup_dir"
 mkdir "$backup_dir/candidate-state"
 "$native_metadata" state-publish "$backup_dir/candidate-state" "$release_dir" "$tag" "$published_at" "$candidate_sha" "$rollout_epoch"
 if [[ -n "$fleet_role" ]]; then
@@ -1936,6 +2009,7 @@ for role in "${prepared_configs[@]}"; do
     mv -Tf -- "${staged_configs[$role]}" "$config_path"
     sync "$(dirname -- "$config_path")"
 done
+switch_launchers "$backup_dir" new
 binary_touched=1
 mv -Tf "$LIVE.new" "$LIVE"
 sync "$(dirname "$LIVE")"

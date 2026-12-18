@@ -70,6 +70,28 @@ The live paths are:
 
 Install atomically as root after validating these repository copies. The fix workspace aliases select the corresponding router mode; the managed runtime binds the installed router under both names directly. Install the tracked `wrapper.conf` as the host-specific configuration (change endpoint/service settings explicitly on TCP-only hosts). Do not install the new wrapper until the matching binary supports no-autostart. Keep the prior live files as timestamped backups; binary rollouts are handled by the tracked `sccache-release-update`.
 
+### Matched launchers in a wire transition
+
+The fleet updater can fence the reviewed managed launchers together with the
+binary, retaining the original bytes and permissions in its ordinary transaction
+snapshot. On each participating host an operator can provision a root-owned
+0700 directory under the updater’s state directory, `launcher-generations/<exact source SHA>`.
+Its root-owned 0600 `manifest` has one record per existing placement:
+`COMPONENT OLD_SHA256 NEW_SHA256`. Files named for the components are root-owned
+0600 candidate bytes verified from that release's immutable Git tree. Components
+are `cargo`, `client`, `sccache` (omit when it already links to `client`),
+`runtime`, `profile`, and `rustup` only if already provisioned. The optional
+`image` entry atomically switches an **existing** `/etc/sccache/runtime-image`
+pin: qualify the exact resident image first, including its managed acceptance;
+never provision a new runtime role or remove the previous image during cutover.
+No file names from the manifest are executed or used as paths.
+
+A stage is admitted only by an exact-tag coordinated wire transition. Preparation
+checks the entire set before READY. The unchanged old set stays live until the
+fleet has stopped. Activation and recovery pair the reviewed files with the binary
+before services reopen; an unexpected live edit blocks recovery rather than
+overwriting it. Host-specific endpoint and service configuration stays untouched.
+
 ## Generation-aware update provisioning
 
 Configure `scheduler_recovery_state = "/run/sccache-shared/scheduler-state"`
