@@ -415,17 +415,13 @@ impl StageService {
         });
         let cost = placement.timing.transfer;
         let delivery = if bytes == exact_bytes && requests == exact_requests {
-            if catalog.is_none() && direct.is_none() {
-                Delivery::raw(bytes, requests, cost, rates)
+            if let Some((catalog, limits)) = catalog
+                .zip(placement.package_limits)
+                .filter(|(catalog, limits)| !catalog.is_empty() && limits.valid())
+            {
+                Delivery::with_packages(demand.new.clone(), catalog, limits, cost, rates, direct)
             } else {
-                Delivery::plan(
-                    demand.new.clone(),
-                    catalog,
-                    placement.package_limits,
-                    cost,
-                    rates,
-                    direct,
-                )
+                Delivery::raw_with_peers(&demand.new, bytes, cost, rates, direct)
             }
         } else {
             Delivery::raw(bytes, requests, cost, rates)

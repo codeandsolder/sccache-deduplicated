@@ -611,7 +611,8 @@ fn native_pipeline_charges_warm_preparation_and_publication_without_uploads() {
 #[test]
 fn direct_input_is_not_charged_to_scheduler_shared_link() {
     let mut placement = placement();
-    placement.timing.transfer.raw_request_nanoseconds = 0;
+    placement.timing.transfer.raw_request_nanoseconds = 50_000_000;
+    placement.timing.transfer.raw_parallelism = 1;
     let assigned = Assignments::default();
     let recent = RecentResidency::default();
     let direct_id = ContentId::of(b"resident on peer");
@@ -635,15 +636,24 @@ fn direct_input_is_not_charged_to_scheduler_shared_link() {
         contention: 2.0,
         local: None,
     };
-    let direct = DirectInputs::from([(direct_id, 10_000)]);
-    let result = publication_forecast(forecast, &requested, None, rates, Some(&direct));
-    assert_eq!(result.traffic.wire_bytes, 1000);
-    assert_eq!(result.traffic.direct_bytes, 1000);
-    assert_eq!(result.traffic.wire_time, Duration::from_secs(1));
-    assert_eq!(result.traffic.direct_time, Duration::from_millis(100));
     let baseline = publication_forecast(forecast, &requested, None, rates, None);
     assert_eq!(baseline.traffic.wire_bytes, 2000);
-    assert!(result.inputs_ready_at < baseline.inputs_ready_at);
+    let unrelated = ContentId::of(b"another queued stage");
+    for direct in [
+        DirectInputs::from([(direct_id, 10_000)]),
+        DirectInputs::from([(direct_id, 10_000), (cold_id, 1000), (unrelated, 20_000)]),
+    ] {
+        let result = publication_forecast(forecast, &requested, None, rates, Some(&direct));
+        assert_eq!(result.traffic.wire_bytes, 1000);
+        assert_eq!(result.traffic.direct_bytes, 1000);
+        assert_eq!(result.traffic.wire_time, Duration::from_secs(1));
+        assert_eq!(result.traffic.direct_time, Duration::from_millis(100));
+        // Moving one blob off the contended link saves 2 s minus its 100 ms
+        // peer transfer, but both inputs still incur raw request processing.
+        let saved = Duration::from_secs_f64(baseline.inputs_ready_at)
+            - Duration::from_secs_f64(result.inputs_ready_at);
+        assert_eq!(saved, Duration::from_millis(1900));
+    }
 }
 
 #[test]
