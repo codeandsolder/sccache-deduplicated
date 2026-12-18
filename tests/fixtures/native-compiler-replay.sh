@@ -66,12 +66,16 @@ run_replayed() (
 # would test the same behavior without exercising additional catalog entries.
 if [ "$4" = catalog ]; then
     unset SCCACHE_RECACHE
-    rm -f build/libprobe.rlib build/probe.d build/consumer
+    # The preceding run_replayed call removed both primary and depfile.
+    # This proc-macro graph observes the output/search directory listing.
+    # Leave exactly the same members so only installation attestation varies.
+    rm -f build/libprobe.rlib build/probe.d build/consumer build/consumer.d
     run_cached hit "$1" "$3" --crate-name probe --crate-type rlib --edition=2024 --emit=link,dep-info --out-dir build probe.rs
     cmp rust-reference.rlib build/libprobe.rlib >&2
     test -s build/probe.d
     run_cached hit "$1" "$3" --crate-name consumer --crate-type bin --edition=2024 --emit=link,dep-info --extern intermediate=build/libintermediate.rlib -Ldependency=build consumer.rs --out-dir build
     test "$(build/consumer)" = "$PWD"
+    test -s build/consumer.d
     exit 0
 fi
 started=$(date +%s)
