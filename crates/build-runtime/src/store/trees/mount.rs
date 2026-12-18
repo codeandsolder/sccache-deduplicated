@@ -1846,7 +1846,7 @@ mod tests {
         fs::create_dir(&source)?;
         let member = source.join("members-only");
         fs::write(&member, [])?;
-        fs::set_permissions(&member, fs::Permissions::from_mode(0))?;
+        fs::set_permissions(&member, fs::Permissions::from_mode(0o000))?;
         copy_directory(&source, &target, &mut BTreeMap::new(), &mut || Ok(()))?;
         let metadata = fs::symlink_metadata(target.join("members-only"))?;
         assert!(metadata.is_file());

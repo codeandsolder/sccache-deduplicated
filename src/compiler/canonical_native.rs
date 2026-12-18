@@ -1038,7 +1038,7 @@ fn assembler_may_observe_map(bytes: &[u8]) -> bool {
         .any(|pair| pair[0] == b'\\' && matches!(pair[1], b'0'..=b'7' | b'x' | b'u' | b'U'))
 }
 
-fn compiler_major(version: Option<&str>) -> Option<u32> {
+pub(super) fn compiler_major(version: Option<&str>) -> Option<u32> {
     version?
         .trim_start_matches(|c: char| !c.is_ascii_digit())
         .split(|c: char| !c.is_ascii_digit())

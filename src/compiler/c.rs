@@ -2311,6 +2311,7 @@ where
         if let Some(preparation) = &native
             && let Some((mut reduced, source)) = super::static_probe::tokenless_probe(
                 self.compiler.kind(),
+                self.compiler.version().as_deref(),
                 &parsed_args,
                 &cwd,
                 self.stdin.as_ref(),

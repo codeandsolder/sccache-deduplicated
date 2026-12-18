@@ -195,6 +195,7 @@ pub(super) fn capture(
 /// the normal path; there is no speculative compile or second preprocessor.
 pub(super) fn tokenless_probe(
     kind: CCompilerKind,
+    version: Option<&str>,
     args: &ParsedArguments,
     cwd: &Path,
     stdin: Option<&Arc<[u8]>>,
@@ -226,7 +227,12 @@ pub(super) fn tokenless_probe(
     // still reach the compiler verbatim.
     for arg in args.common_args.iter().chain(&args.preprocessor_args) {
         let flag = arg.to_str()?;
-        if flag != "-Werror" && !inactive_tokenless_option(kind, flag) {
+        // No switch statement can exist in a tokenless unit. Do not mask an
+        // unsupported warning on old or unidentified compilers.
+        let fallthrough = flag == "-Wimplicit-fallthrough"
+            && super::canonical_native::compiler_major(version)
+                .is_some_and(|major| major >= if kind == CCompilerKind::Gcc { 7 } else { 4 });
+        if flag != "-Werror" && !fallthrough && !inactive_tokenless_option(kind, flag) {
             return None;
         }
     }

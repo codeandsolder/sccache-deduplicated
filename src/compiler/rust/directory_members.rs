@@ -122,7 +122,7 @@ pub(super) fn stage(
                 path,
                 Vec::new(),
                 TreeMetadata {
-                    mode: 0,
+                    mode: 0o000,
                     modified: TreeTimestamp::COMPILER,
                 },
             )?,
