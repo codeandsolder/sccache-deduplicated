@@ -588,14 +588,7 @@ where
         // Keep observations separate until the dependency roles are known.
         parsed.observed_files = observed_files;
         let libraries = if probe.expands_libraries() {
-            #[cfg(all(feature = "dist-client", target_os = "linux"))]
-            parsed
-                .files
-                .extend(super::rust_native_library::expanded_assembly_inputs(
-                    &discovery.stdout,
-                    &cwd,
-                )?);
-            super::rust_native_library::expanded_libraries(&discovery.stdout)?
+            expanded_native_inputs(&mut parsed, &discovery.stdout, &cwd)?
         } else {
             Vec::new()
         };
@@ -612,6 +605,20 @@ where
         drop(temp_dir);
         (parsed, libraries, observed_dirs)
     })
+}
+
+fn expanded_native_inputs(
+    _parsed: &mut ParsedDepFile,
+    source: &[u8],
+    _cwd: &Path,
+) -> Result<Vec<Library>> {
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    _parsed
+        .files
+        .extend(super::rust_native_library::expanded_assembly_inputs(
+            source, _cwd,
+        )?);
+    super::rust_native_library::expanded_libraries(source)
 }
 
 type EnvDependencies = Vec<(OsString, Option<OsString>)>;
