@@ -1895,7 +1895,22 @@ fn source_replay_identity(
         let identity = match entry {
             TreeEntry::Directory(_) => continue,
             TreeEntry::File { blob, metadata } => (0u8, blob.id.0.to_vec(), metadata.mode),
-            TreeEntry::Symlink { target, .. } => (1, canonical(target), 0),
+            TreeEntry::Symlink { target, .. } => {
+                let logical = canonical(target);
+                // A physical lookup alias points at the same projected file.
+                // Binding it again would make caller placement another input.
+                if logical == path
+                    && target.strip_prefix(b"/").is_some_and(|target| {
+                        matches!(
+                            manifest.entries.get(target),
+                            Some(TreeEntry::File { .. } | TreeEntry::Hardlink(_))
+                        )
+                    })
+                {
+                    continue;
+                }
+                (1, logical, 0)
+            }
             TreeEntry::Hardlink(target) => (
                 2,
                 canonical(&[b"/".as_slice(), target.as_bytes()].concat()),
@@ -1935,13 +1950,20 @@ fn original_source_identity_canonicalizes_actual_snapshot_paths() -> Result<()> 
             root: TreeMetadata::COMPILER_DIRECTORY,
             entries: BTreeMap::from([
                 (
-                    TreePath::new(format!("{root}/source.c").into_bytes())?,
+                    TreePath::new(b"canonical/source.c".to_vec())?,
                     TreeEntry::File {
                         blob: BlobRef {
                             id: ContentId::of(data),
                             size: u64::try_from(data.len())?,
                         },
                         metadata,
+                    },
+                ),
+                (
+                    TreePath::new(format!("{root}/source.c").into_bytes())?,
+                    TreeEntry::Symlink {
+                        target: b"/canonical/source.c".to_vec(),
+                        modified: TreeMetadata::COMPILER_DIRECTORY.modified,
                     },
                 ),
                 (
@@ -3623,9 +3645,18 @@ mod tests {
             )?;
         }
         verify_caller_dep_info(&cwd, &args, rust)?;
+        let program = (rust && whole_link && args.iter().any(|arg| arg == "bin"))
+            .then(|| cwd.join("build/input-stage"));
+        if let Some(program) = &program {
+            let run = process::Command::new(program).output()?;
+            ensure!(
+                run.status.success() && run.stdout == b"49\n",
+                "managed executable did not use fixture_dep"
+            );
+        }
         let reference_command =
             reference_compile(executable, &cwd, &args, &environment, rust, whole_link)?;
-        compare_fixture_outputs(&plan, &result, &reference_command)?;
+        compare_fixture_outputs(&plan, &result, &reference_command, program.as_deref())?;
         assert!(!cwd.join("unexpected-archive-cache").exists());
         Ok(())
     }
@@ -3822,10 +3853,44 @@ mod tests {
         Ok(reference_command)
     }
 
+    fn loaded_image(bytes: &[u8]) -> Result<BTreeMap<String, (u64, u64, ContentId)>> {
+        use object::{Object, ObjectSection, SectionFlags};
+        let file = object::File::parse(bytes)?;
+        let mut sections = BTreeMap::new();
+        for section in file.sections() {
+            if matches!(section.flags(), SectionFlags::Elf { sh_flags, .. } if sh_flags.contains(object::elf::SHF_ALLOC))
+                && section.name()? != ".note.gnu.build-id"
+            {
+                sections.insert(
+                    section.name()?.to_owned(),
+                    (
+                        section.address(),
+                        section.size(),
+                        ContentId::of(section.data()?),
+                    ),
+                );
+            }
+        }
+        ensure!(!sections.is_empty(), "expected allocated ELF sections");
+        Ok(sections)
+    }
+
+    fn elf_producer(bytes: &[u8]) -> Result<String> {
+        use object::{Object, ObjectSection};
+        let elf = object::File::parse(bytes)?;
+        let comments = elf
+            .section_by_name(".comment")
+            .map(|s| s.data())
+            .transpose()?
+            .unwrap_or(&[]);
+        Ok(String::from_utf8_lossy(comments).replace('\0', "; "))
+    }
+
     fn compare_fixture_outputs(
         plan: &CompilerPlan,
         result: &crate::build_runtime::CapturedExecution,
         reference_command: &process::Command,
+        tested_program: Option<&Path>,
     ) -> Result<()> {
         let manifest = result
             .successful_result()
@@ -3836,7 +3901,26 @@ mod tests {
                 anyhow::bail!("expected file output");
             };
             result.open_blob(blob.id)?.read_to_end(&mut bytes)?;
-            let expected = std::fs::read(&plan.destinations[name])?;
+            let destination = &plan.destinations[name];
+            let expected = std::fs::read(destination)?;
+            if tested_program == Some(destination.as_path()) && bytes != expected {
+                // The caller and worker can have different debug and symbol tables.
+                // Compare every loaded section except the derived linker build ID.
+                let worker = loaded_image(&bytes)?;
+                let oracle = loaded_image(&expected)?;
+                let differing: BTreeSet<_> = worker
+                    .keys()
+                    .chain(oracle.keys())
+                    .filter(|name| worker.get(*name) != oracle.get(*name))
+                    .collect();
+                ensure!(
+                    differing.is_empty(),
+                    "executable load image differs in {differing:?}; worker producer: {}; reference producer: {}",
+                    elf_producer(&bytes)?,
+                    elf_producer(&expected)?
+                );
+                continue;
+            }
             if bytes != expected
                 && Path::new(name)
                     .extension()
@@ -4530,7 +4614,7 @@ mod tests {
             .args(&args)
             .output()?;
         ensure!(oracle.status.success(), "reference link failed");
-        compare_fixture_outputs(&left, &left_result, &process::Command::new(&compiler))?;
+        compare_fixture_outputs(&left, &left_result, &process::Command::new(&compiler), None)?;
 
         // A literal external absolute operand is still independently planned.
         for base in [&first, &second] {

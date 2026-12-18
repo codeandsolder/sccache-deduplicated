@@ -221,6 +221,24 @@ impl ExecutionProjection {
         }
     }
 
+    /// Serialized module/PCH inputs have an explicit relocation contract.
+    /// Ordinary source may instead use its original absolute lookup spelling.
+    pub(in crate::compiler) fn preserve_lookup(&self, path: &Path) -> bool {
+        self.ast_base.is_none() && self.maps.iter().any(|map| path.starts_with(&map.physical))
+    }
+
+    pub(in crate::compiler) fn lookup_maps(&self) -> crate::dist::pkg::SourcePrefixMaps {
+        self.maps
+            .iter()
+            .map(|map| {
+                (
+                    format!("{}/", map.physical.trim_end_matches('/')).into_bytes(),
+                    format!("{}/", map.canonical.trim_end_matches('/')).into_bytes(),
+                )
+            })
+            .collect()
+    }
+
     fn path(&self, path: &Path) -> Option<String> {
         if path.is_absolute() {
             for map in self.maps.iter().rev() {
@@ -466,13 +484,16 @@ impl ExecutionProjection {
         Ok(result)
     }
 
-    pub(in crate::compiler) fn command(&self, command: &mut NativeCommand) -> Result<()> {
+    fn command_arguments(
+        &self,
+        arguments: &[String],
+        elide_generated: bool,
+    ) -> Result<Vec<String>> {
         // cc1 forwarding is a separate argument grammar; transform its
         // typed operands without treating arbitrary -D strings as paths.
-        let elide_generated = self.generated_maps_are_redundant(command)?;
         let mut result = Vec::new();
         let mut driver = Vec::new();
-        let mut iter = command.arguments.iter().peekable();
+        let mut iter = arguments.iter().peekable();
         while let Some(token) = iter.next() {
             if token != "-Xclang" {
                 driver.push(token.clone());
@@ -489,7 +510,31 @@ impl ExecutionProjection {
             }
         }
         result.extend(self.arguments(&driver, elide_generated)?);
-        command.arguments = result;
+        Ok(result)
+    }
+
+    pub(in crate::compiler) fn ast_key_arguments(
+        &self,
+        arguments: &[OsString],
+    ) -> Result<Vec<OsString>> {
+        let arguments = arguments
+            .iter()
+            .map(|arg| {
+                arg.to_str()
+                    .context("invalid projected AST argument")
+                    .map(str::to_owned)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(self
+            .command_arguments(&arguments, false)?
+            .into_iter()
+            .map(OsString::from)
+            .collect())
+    }
+
+    pub(in crate::compiler) fn command(&self, command: &mut NativeCommand) -> Result<()> {
+        let elide_generated = self.generated_maps_are_redundant(command)?;
+        command.arguments = self.command_arguments(&command.arguments, elide_generated)?;
         for (name, value) in &mut command.env_vars {
             if matches!(
                 name.as_str(),
@@ -748,6 +793,41 @@ fn possible_names(name: &[u8], maps: &[(&[u8], &[u8])]) -> std::collections::BTr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projected_ast_key_distinguishes_cc1_paths_from_literals() -> Result<()> {
+        let paths = NativeSourcePaths {
+            kind: CCompilerKind::Clang,
+            language: crate::compiler::Language::C,
+            maps: vec![PrefixMap {
+                physical: "/checkout".into(),
+                canonical: "/logical".into(),
+            }],
+            debug_only: true,
+            explicit_prefix_maps: true,
+            ast_base: Some(AstCoordinateBase::Sysroot),
+        };
+        let args = [
+            "-Xclang",
+            "-isysroot",
+            "-Xclang",
+            "/checkout",
+            "-DNAME=/checkout",
+        ]
+        .map(OsString::from);
+        assert_eq!(
+            ExecutionProjection::new(&paths).ast_key_arguments(&args)?,
+            [
+                "-Xclang",
+                "-isysroot",
+                "-Xclang",
+                "/logical",
+                "-DNAME=/checkout"
+            ]
+            .map(OsString::from)
+        );
+        Ok(())
+    }
 
     #[test]
     fn relative_source_projection_preserves_sibling_geometry() -> Result<()> {

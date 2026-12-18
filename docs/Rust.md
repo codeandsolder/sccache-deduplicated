@@ -53,6 +53,11 @@ and path-sensitive coverage retain their execution layout.
   inputs. Explicit extern paths and name-only extern search operands retain
   their distinct meanings. Unselected files in dependency search directories
   are not copied merely because they exist.
+- With stable rustc, a dependency-only query cannot expand source-level
+  `#[link]` attributes. When bundling archives into rlibs/staticlibs, the
+  fallback admits the first `.a` or `.lib` of each name found in explicit
+  native search paths. It does not hash shadowed files or scan recursively.
+  Qualified nightly invocations retain exact compiler-expanded selection.
 - Additional files consumed by a build can be declared in
   `[package.metadata.sccache]` using `inputs = ["path/to/file"]` (relative to
   the package manifest). Undeclared ambient filesystem contents are not
