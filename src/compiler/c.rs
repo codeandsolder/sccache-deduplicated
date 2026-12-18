@@ -7191,9 +7191,18 @@ ASSEMBLE("nop");
         assert!(!contains_inline_assembler_file_directive(
             br#"const char *str = R"raw(asm(".incbin \"blob.bin\""))raw";"#
         ));
-        assert!(
+        fs::write(directory.path().join("1"), b"one")?;
+        assert_eq!(
             inline_assembler_file_dependencies(
                 br#"asm(".incbin \"%c0\"" : : "i"(1));"#,
+                directory.path(),
+                &[]
+            )?,
+            [directory.path().join("1")]
+        );
+        assert!(
+            inline_assembler_file_dependencies(
+                br#"asm(".incbin \"%c0\"" : : "i"(sizeof(int))); "#,
                 directory.path(),
                 &[]
             )
