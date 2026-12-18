@@ -174,6 +174,40 @@ impl<'a> ModuleAction<'a> {
         }
     }
 
+    fn prior_cmis(&self, dependencies: &[u8], cwd: &Path) -> Result<BTreeSet<PathBuf>> {
+        let mut result = BTreeSet::new();
+        for name in prior_module_imports(dependencies)? {
+            for mapper in &self.mappers {
+                let path = match mapper {
+                    Mapper::Builtin => {
+                        let name = name.to_string_lossy().replace(':', "-");
+                        cwd.join("gcm.cache").join(format!("{name}.gcm"))
+                    }
+                    Mapper::File(file) => {
+                        let text = std::fs::read_to_string(cwd.join(file))?;
+                        let mut root = cwd.to_owned();
+                        let mut selected = None;
+                        for line in text.lines() {
+                            if let Some((key, path)) = line.trim().split_once(char::is_whitespace) {
+                                if key == "$root" {
+                                    root = cwd.join(path.trim_start());
+                                } else if key == name.as_os_str() {
+                                    selected = Some(path.trim_start());
+                                }
+                            }
+                        }
+                        let Some(path) = selected else { continue };
+                        root.join(path)
+                    }
+                };
+                if path.is_file() {
+                    result.insert(path);
+                }
+            }
+        }
+        Ok(result)
+    }
+
     pub(super) fn record(
         &self,
         dependencies: &[u8],
@@ -188,11 +222,22 @@ impl<'a> ModuleAction<'a> {
                 graph.inputs.insert(cwd.join(file));
             }
         }
+        // A multi-source -M probe names imports but does not open their
+        // CMIs. Resolve only the external imports; a provider earlier in
+        // the same driver invocation supplies its own new CMI.
+        let prior_cmis = if self.metadata_phase() == MetadataPhase::Plan {
+            let paths = self.prior_cmis(dependencies, cwd)?;
+            graph.inputs.extend(paths.iter().cloned());
+            paths
+        } else {
+            BTreeSet::new()
+        };
         if self.writes_cmi {
             for path in cmi_outputs(dependencies)? {
                 coordinates.insert(path.clone());
                 let path = cwd.join(path);
-                let prior_read = opened_files.contains(&path)
+                let prior_read = prior_cmis.contains(&path)
+                    || opened_files.contains(&path)
                     || path.canonicalize().is_ok_and(|resolved| {
                         opened_files
                             .iter()
@@ -217,6 +262,44 @@ impl<'a> ModuleAction<'a> {
 /// are not filesystem inputs.
 fn make_words(bytes: &[u8]) -> Result<BTreeSet<PathBuf>> {
     super::make_dependencies(&[DEP_TARGET.as_bytes(), b": ", bytes, b"\n"].concat())
+}
+
+/// GCC emits the logical imports on a primary target rule, followed by
+/// the unit's own provider rule. Preserve that order: an old CMI is an
+/// input only if it is read before its replacement is produced.
+fn prior_module_imports(bytes: &[u8]) -> Result<BTreeSet<PathBuf>> {
+    let mut produced = BTreeSet::new();
+    let mut prior = BTreeSet::new();
+    let mut line = Vec::new();
+    for piece in bytes.split(|byte| *byte == b'\n') {
+        if let Some(prefix) = piece.strip_suffix(b"\\") {
+            line.extend_from_slice(prefix);
+            line.push(b' ');
+            continue;
+        }
+        line.extend_from_slice(piece);
+        if let Some(split) = memchr::memmem::find(&line, b": ") {
+            let (left, right) = line.split_at(split);
+            if left.starts_with(DEP_TARGET.as_bytes()) {
+                for input in make_words(&right[2..])? {
+                    if input.extension().is_some_and(|ext| ext == "c++-module") {
+                        let name = input.with_extension("");
+                        if !produced.contains(&name) {
+                            prior.insert(name);
+                        }
+                    }
+                }
+            } else if left.ends_with(b".c++-module") || left.ends_with(b".c++-header-unit") {
+                for name in make_words(left)? {
+                    if name.extension().is_some_and(|ext| ext == "c++-module") {
+                        produced.insert(name.with_extension(""));
+                    }
+                }
+            }
+        }
+        line.clear();
+    }
+    Ok(prior)
 }
 
 fn cmi_outputs(bytes: &[u8]) -> Result<BTreeSet<PathBuf>> {
