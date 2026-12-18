@@ -3085,6 +3085,25 @@ where
                 })
                 .await;
         }
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        if let Some(native) = &native
+            && self.compiler.kind() == CCompilerKind::Gcc
+        {
+            // A pragma naming a PCH is not its content. Bind the actual
+            // referenced artifact using the same invocation digest memo
+            // that will subsequently prepare the worker input tree.
+            let paths = super::canonical_native::gcc_pch_references(&preprocessor_output)?
+                .into_iter()
+                .map(|path| cwd.join(path))
+                .filter(|path| !parsed_args.extra_hash_files.contains(path))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            if !paths.is_empty() {
+                extra_hashes.extend(native.hash_files(&paths, pool).await?);
+                parsed_args.extra_hash_files.extend(paths);
+            }
+        }
         if matches!(
             self.compiler.kind(),
             CCompilerKind::Gcc | CCompilerKind::Clang
@@ -3447,8 +3466,17 @@ where
             SourceReplay {
                 paths,
                 stdin: self.stdin.clone(),
-                prefix_maps: (projection.is_none() && !source_projection_required)
-                    .then_some(prefix_maps),
+                // AST queries do not flatten imported definitions into
+                // their token stream. A projected reader or producer must
+                // retain the actual source snapshot identity as well.
+                // Its tree is already in canonical execution coordinates.
+                prefix_maps: if projection.is_some()
+                    && source_query != super::gcc::SourceQuery::Preprocessor
+                {
+                    Some(Vec::new())
+                } else {
+                    (projection.is_none() && !source_projection_required).then_some(prefix_maps)
+                },
                 projection,
             }
         });
