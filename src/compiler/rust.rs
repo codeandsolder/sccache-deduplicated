@@ -4394,7 +4394,8 @@ where
                         // Coverage encodes executable source lookup paths,
                         // not incidental DWARF strings. A linked test with
                         // dep-info needs the same roots as its covered rlibs.
-                        || native_discovery && native_coverage_enabled(&effective_arguments)
+                        || native_discovery && (self.parsed_args.link_mode == RustLinkMode::Whole
+                            || native_coverage_enabled(&effective_arguments))
                         || native_discovery
                             && !self.parsed_args.emit.contains("dep-info")
                             && self.parsed_args.link_mode == RustLinkMode::None)
