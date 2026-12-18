@@ -6,7 +6,10 @@ use super::{
 };
 use anyhow::{Result, ensure};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, fs, io::Write as _, path::Path, process::Command};
+use std::{
+    collections::BTreeMap, fs, io::Write as _, os::unix::process::CommandExt, path::Path,
+    process::Command,
+};
 
 const PRIVATE_MARKER: &str = "/run/sccache-shared/managed-rust-test";
 const CHANNEL: &str = "nightly-2026-12-10";
@@ -68,7 +71,7 @@ fn isolated_root_fixture() -> Result<()> {
     let subject = expose(executable::sccache(), "sccache")?;
     let status = Command::new("sudo")
         .args(["-n", "unshare", "--mount", "--propagation", "private", "sh", "-ec"])
-        .arg("mount -t tmpfs -o mode=0755 tmpfs /run; mkdir /run/sccache-shared; touch /run/sccache-shared/managed-rust-test; export NEXTEST_BIN_EXE_sccache=\"$1\"; exec \"$2\" --exact managed_rust::native_managed_release_acquisition_and_offline_reuse --ignored --nocapture")
+        .arg("mount -t tmpfs -o mode=0755 tmpfs /run; mkdir /run/sccache-shared; umask 0027; mkdir /run/sccache-shared/toolchains; touch /run/sccache-shared/managed-rust-test; export NEXTEST_BIN_EXE_sccache=\"$1\"; exec \"$2\" --exact managed_rust::native_managed_release_acquisition_and_offline_reuse --ignored --nocapture")
         .arg("fixture")
         .arg(subject)
         .arg(test)
@@ -77,6 +80,22 @@ fn isolated_root_fixture() -> Result<()> {
         status.success(),
         "isolated managed release fixture failed: {status}"
     );
+    Ok(())
+}
+
+fn verify_unprivileged_mount_access() -> Result<()> {
+    // Real clients are not the root daemon. An existing 0750 mount parent
+    // must allow lookup by exact generation, without disclosing the listing.
+    let allowed = |access| {
+        Command::new("/usr/bin/test")
+            .args([access, "/run/sccache-shared/toolchains"])
+            .gid(65534)
+            .uid(65534)
+            .status()
+    };
+    assert!(allowed("-x")?.success());
+    assert!(!allowed("-r")?.success());
+    assert!(!allowed("-w")?.success());
     Ok(())
 }
 
@@ -155,6 +174,7 @@ fn native_managed_release_acquisition_and_offline_reuse() -> Result<()> {
         3,
         "one release manifest and two component archives"
     );
+    verify_unprivileged_mount_access()?;
     let lock = workspace.join("Cargo.lock");
     let expected = fs::read(&lock)?;
     fs::remove_file(&lock)?;

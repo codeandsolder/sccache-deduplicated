@@ -12,7 +12,7 @@ use std::{
     collections::BTreeMap,
     fs,
     num::NonZeroUsize,
-    os::unix::fs::DirBuilderExt,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, SystemTime},
@@ -92,13 +92,29 @@ fn trusted_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn create_directory(path: &Path) -> Result<()> {
-    match fs::DirBuilder::new().mode(0o755).create(path) {
+fn create_directory(path: &Path, mode: u32) -> Result<()> {
+    match fs::DirBuilder::new().mode(mode).create(path) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error.into()),
     }
     trusted_directory(path)
+}
+
+/// A public read-only installation is unusable by clients if the daemon's
+/// private umask removed search permission on the common mount parent.
+/// Grant traversal only; do not make directory listings or store data public.
+fn create_mount_parent(path: &Path) -> Result<()> {
+    create_directory(path, 0o711)?;
+    let parent = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)?;
+    let mode = parent.metadata()?.permissions().mode();
+    if mode & 0o111 != 0o111 {
+        parent.set_permissions(fs::Permissions::from_mode(mode | 0o111))?;
+    }
+    Ok(())
 }
 
 fn selection_path(store: &NativeStore, request: &ReleaseRequest) -> Result<PathBuf> {
@@ -167,8 +183,8 @@ impl RustInstallations {
             });
         }
         state.prune();
-        create_directory(Path::new(MOUNT_ROOT))?;
-        create_directory(&root)?;
+        create_mount_parent(Path::new(MOUNT_ROOT))?;
+        create_directory(&root, 0o755)?;
         let directory = MountDirectory(root.clone());
         let Some(TreeEntry::File { blob, .. }) = lease
             .manifest()
