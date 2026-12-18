@@ -2489,7 +2489,11 @@ impl NeededSearch {
     }
 }
 
-fn expand_runtime_path(path: &Path, parent: &Path, identity: Option<Identity>) -> PathBuf {
+pub(super) fn expand_runtime_path(
+    path: &Path,
+    parent: &Path,
+    identity: Option<Identity>,
+) -> PathBuf {
     let origin = parent
         .parent()
         .unwrap_or_else(|| Path::new("/"))
