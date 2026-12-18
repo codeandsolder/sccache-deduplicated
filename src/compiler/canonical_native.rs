@@ -1481,7 +1481,7 @@ mod tests {
     #[cfg(feature = "dist-client")]
     #[test]
     fn gcc_pch_references_select_artifacts_not_source_literals() -> anyhow::Result<()> {
-        let source = br###"# 1 "input.cc"
+        let source = br#"# 1 "input.cc"
 const char *example = R"tag(
 #pragma GCC pch_preprocess "not-a-pch.gch"
 )tag";
@@ -1490,7 +1490,7 @@ const char *example = R"tag(
 */
 #pragma GCC pch_preprocess "../include/pch.h.gch/selected"
 #pragma GCC pch_preprocess "other path.gch"
-"###;
+"#;
         assert_eq!(
             gcc_pch_references(source)?,
             [
