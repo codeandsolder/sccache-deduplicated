@@ -4304,7 +4304,9 @@ where
             // Source capture can read retained registry content through a
             // synchronous provider. Keep all planned lowering off the reactor.
             return super::preparation::blocking(pool, move || {
-                let plan = native.planned().context("missing planned compiler action")?;
+                let plan = native
+                    .planned()
+                    .context("missing planned compiler action")?;
                 hasher.lower_planned(
                     (plan, &native),
                     cwd,
