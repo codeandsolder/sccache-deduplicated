@@ -3611,9 +3611,32 @@ mod tests {
             &fixture.config,
         )?;
         let rust = executable.file_name() == Some(std::ffi::OsStr::new("rustc"));
-        let plan =
+        let mut plan =
             plan_fixture_compilation(hashed, &cwd, &fixture.config, whole_link, &fixture.digests)?;
+        let binary = whole_link && args.iter().any(|arg| arg == "bin");
+        if binary {
+            plan.spec.command.environment.insert(
+                b"RUSTC_LOG".to_vec(),
+                b"rustc_codegen_ssa::back::link=info".to_vec(),
+            );
+            let manifest = plan.spec.root.recipe.compose_prepared(&plan.inputs)?;
+            for path in manifest.entries.keys().filter(|p| {
+                p.as_bytes().ends_with(b"/ld.lld")
+                    || p.as_bytes().ends_with(b"/rust-lld")
+                    || p.as_bytes().ends_with(b"/collect2")
+            }) {
+                eprintln!(
+                    "declared linker: {}",
+                    String::from_utf8_lossy(path.as_bytes())
+                );
+            }
+        }
         let result = execute_fixture_plan(&plan, &fixture.store, &cwd)?;
+        if binary && let Some(blob) = result.diagnostics().1 {
+            let mut diagnostic = String::new();
+            result.open_blob(blob.id)?.read_to_string(&mut diagnostic)?;
+            eprintln!("worker linker diagnostic: {diagnostic}");
+        }
         if whole_link {
             publish_fixture_files(&plan, &result)?;
             verify_static_fixture_selection(
