@@ -664,6 +664,14 @@ unchanged
 sed -i 's/^cache_epoch=18$/cache_epoch=17/' "$wire_build"
 (cd "$root/cache/$tag"; sha256sum sccache-linux-x86_64-v2 build.txt > SHA256SUMS)
 
+# The participant may inspect resident OCI IDs, never pull/build an image.
+cat > "$root/bin/docker" <<'MOCK'
+#!/bin/bash
+[[ $# == 5 && $1 == image && $2 == inspect && $3 == --format && $4 == '{{.Id}}' ]] || exit 1
+[[ $5 == "sha256:$(printf '%064d' 1)" || $5 == "sha256:$(printf '%064d' 2)" ]] || exit 1
+printf '%s\n' "$5"
+MOCK
+chmod +x "$root/bin/docker"
 # The operator's matched launcher set is a fixed list of existing placements.
 # Every case below uses the real participant cutover and recovery paths.
 declare -A fixture_launchers=([cargo]=/usr/local/bin/cargo [runtime]=/usr/local/bin/sccache-runtime
@@ -696,7 +704,11 @@ check_launchers() {
         if [[ "$expected" == new ]]; then source="$stage/$key"; fi
         cmp -- "$source" "${fixture_launchers[$key]}" || return 1
     done
-    [[ -L /usr/local/bin/sccache && ! -e /usr/local/bin/rustup ]]
+    if [[ -n ${fixture_launchers[sccache]:-} ]]; then
+        [[ ! -L /usr/local/bin/sccache && -f /usr/local/bin/rustup ]] || return 1
+    else
+        [[ -L /usr/local/bin/sccache && ! -e /usr/local/bin/rustup ]] || return 1
+    fi
 }
 
 test_launcher_set=1
@@ -718,6 +730,20 @@ for case in 'abort stopped' 'abort activated' 'commit activated'; do
     reset_generation
     touch "$root/services/"{sccache-local.service,sccache-dist-worker.service,sccache-dist-scheduler.service,sccache-dist-worker-watchdog.timer}
     read -r decision last_phase <<< "$case"
+    if [[ "$decision" == commit ]]; then
+        # The deployed Asus/Acer layout has two regular router copies plus rustup.
+        # Cold-storage/WSL's absent optional launcher must not be added.
+        rm /usr/local/bin/sccache
+        fixture_launchers[sccache]=/usr/local/bin/sccache
+        fixture_launchers[rustup]=/usr/local/bin/rustup
+        for key in sccache rustup; do
+            dest=${fixture_launchers[$key]}
+            cp -a -- "$root/old-launcher-client" "$dest"
+            cp -a -- "$dest" "$root/old-launcher-$key"
+            cp -a -- "$stage/client" "$stage/$key"
+            printf '%s %s %s\n' "$key" "$(sha256sum "$dest" | cut -d' ' -f1)" "$(sha256sum "$stage/$key" | cut -d' ' -f1)" >> "$stage/manifest"
+        done
+    fi
     wire_disconnect "$decision" "$last_phase" > "$root/wire-$decision-$last_phase.log" 2>&1 || { cat "$root/wire-$decision-$last_phase.log" >&2; exit 1; }
     [[ $(readlink /var/lib/sccache-dashboard/current) == legacy ]]
     [[ $(cat /var/lib/sccache-dashboard/current/index.html) == 'legacy dashboard bytes' ]]

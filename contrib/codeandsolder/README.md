@@ -80,10 +80,11 @@ Its root-owned 0600 `manifest` has one record per existing placement:
 `COMPONENT OLD_SHA256 NEW_SHA256`. Files named for the components are root-owned
 0600 candidate bytes verified from that release's immutable Git tree. Components
 are `cargo`, `client`, `sccache` (omit when it already links to `client`),
-`runtime`, `profile`, and `rustup` only if already provisioned. The optional
-`image` entry atomically switches an **existing** `/etc/sccache/runtime-image`
-pin together with its already-installed profile `broker` and profile Dockerfile
-`recipe`. Qualify the exact resident image first, including its managed acceptance;
+`runtime`, `profile`, and `rustup` only if already provisioned. On an existing Cargo runtime host, include the
+`image` entry for `/etc/sccache/runtime-image`, its installed profile `broker`
+and profile Dockerfile `recipe`; a digest may remain unchanged. The participant
+checks both images are resident, without building or pulling. Qualify the exact
+candidate image first, including its managed acceptance;
 never provision a new runtime role or remove the previous image during cutover.
 No file names from the manifest are executed or used as paths.
 

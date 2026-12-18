@@ -699,7 +699,11 @@ prepare_launchers() {
            $(stat -c %u:%g:%a "$dest") == "0:0:$mode" && $(sha256_file "$dest") == "$old" &&
            -f "$stage/$key" && ! -L "$stage/$key" && $(stat -c %u:%a "$stage/$key") == 0:600 ]] || return 1
         if [[ "$key" == image ]]; then
-            [[ $(<"$dest") =~ ^sha256:[0-9a-f]{64}$ && $(<"$stage/$key") =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+            local image_id
+            for image_id in "$(<"$dest")" "$(<"$stage/$key")"; do
+                [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ &&
+                   $(docker image inspect --format '{{.Id}}' "$image_id") == "$image_id" ]] || return 1
+            done
         fi
         cp -a -- "$dest" "$snapshot/launchers/$key.old" || return 1
         cp -a -- "$dest" "$snapshot/launchers/$key.new" || return 1
@@ -715,8 +719,9 @@ prepare_launchers() {
     else
         [[ -f "$snapshot/launchers/sccache.old" ]] && cmp -s -- "$snapshot/launchers/sccache.new" "$snapshot/launchers/client.new" || return 1
     fi
-    if [[ -e "$snapshot/launchers/image.old" ]]; then
-        [[ -f "$snapshot/launchers/broker.old" && -f "$snapshot/launchers/recipe.old" ]] || return 1
+    if [[ -e "${launcher_paths[image]}" || -L "${launcher_paths[image]}" ]]; then
+        [[ -f "$snapshot/launchers/image.old" && -f "$snapshot/launchers/broker.old" &&
+           -f "$snapshot/launchers/recipe.old" ]] || return 1
     fi
     if [[ -e "${launcher_paths[rustup]}" || -L "${launcher_paths[rustup]}" ]]; then
         [[ -f "$snapshot/launchers/rustup.old" ]] || return 1
