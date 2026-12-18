@@ -2179,6 +2179,60 @@ where
         Ok(())
     }
 
+    #[cfg(all(
+        feature = "dist-client",
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    async fn try_static_probe(
+        &mut self,
+        context: &GenerateHashKeyContext<'_, T>,
+    ) -> Result<Option<(ContentId, process::Output)>> {
+        use super::static_probe_artifact::{Candidate, synthesize};
+        if self.compiler.kind() != CCompilerKind::Gcc {
+            return Ok(None);
+        }
+        let Some(candidate) = Candidate::from_parsed(&self.parsed_args, &self.original_arguments)
+        else {
+            return Ok(None);
+        };
+        #[cfg(not(test))]
+        let DiscoveryIntent::Native(native) = &context.intent;
+        #[cfg(test)]
+        let DiscoveryIntent::Native(native) = &context.intent else {
+            return Ok(None);
+        };
+        let Some(managed) = native.managed_environment()? else {
+            return Ok(None);
+        };
+        let executable = self.executable.clone();
+        let digest = self.executable_digest;
+        let cwd = context.cwd.clone();
+        let stdin = self.stdin.clone();
+        let environment = context.env_vars.clone();
+        super::preparation::blocking(context.pool, move || {
+            // Profile or input observation problems decline the optimization.
+            // No output is published until staging and witness validation succeed.
+            match synthesize(
+                &managed,
+                &executable,
+                digest,
+                &cwd,
+                &candidate,
+                stdin.as_deref(),
+                &environment,
+            ) {
+                Ok(result) => Ok(result),
+                Err(error) => {
+                    debug!("static object admission unavailable: {error:#}");
+                    Ok(None)
+                }
+            }
+        })
+        .await?
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "cache-key construction is an ordered pipeline; keeping hashing and preprocessing decisions contiguous makes key changes auditable"
@@ -6223,6 +6277,7 @@ mod test {
                     stdin: None,
                     executable: compiler_path.clone(),
                     executable_digest: ContentId::of(b"same-compiler"),
+
                     compiler: compiler.clone(),
                 };
                 let hash = runtime.block_on(

@@ -294,6 +294,7 @@ impl PerLanguageCount {
 
 impl ServerStats {
     pub(super) fn validate_delta(&self) -> Result<()> {
+        self.static_probes.validate_delta()?;
         self.cache_hits.validate_delta()?;
         self.cache_misses.validate_delta()?;
         self.cache_errors.validate_delta()?;
@@ -347,6 +348,7 @@ impl ServerStats {
         self.compile_fails = self.compile_fails.saturating_add(rhs.compile_fails);
         self.dist_errors = self.dist_errors.saturating_add(rhs.dist_errors);
         self.cache_errors.add_delta(&rhs.cache_errors);
+        self.static_probes.add_delta(&rhs.static_probes);
         self.cache_hits.add_delta(&rhs.cache_hits);
         self.cache_misses.add_delta(&rhs.cache_misses);
         for (target, source) in [

@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Produce profile metadata from the exact selected runtime image, then
+# create an immutable image layer containing only the validated profiles.
+set -euo pipefail
+[[ $# == 4 ]] || {
+    echo 'Usage: add-probe-profiles INPUT_IMAGE PROFILE_PRODUCER CONTEXTS_JSON OUTPUT_IMAGE' >&2
+    exit 64
+}
+input=$1
+producer=$(realpath -- "$2")
+contexts=$(realpath -- "$3")
+output=$4
+[[ -x $producer && -f $contexts ]]
+here=$(dirname -- "$(realpath -- "$0")")
+before=$(docker image inspect --format '{{.Id}}' "$input")
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+docker run --rm --network none --read-only --tmpfs /tmp \
+    --user "$(id -u):$(id -g)" \
+    --mount "type=bind,src=$producer,dst=/profile-producer,readonly" \
+    --mount "type=bind,src=$contexts,dst=/contexts.json,readonly" \
+    --mount "type=bind,src=$scratch,dst=/profiles" \
+    --entrypoint /profile-producer "$before" \
+    --capture-driver-profile /usr/bin/gcc /contexts.json /profiles >&2
+[[ $(docker image inspect --format '{{.Id}}' "$input") == "$before" ]]
+docker build --pull=false --provenance=false --sbom=false \
+    --build-arg "BASE=$input" -f "$here/Dockerfile.profiles" \
+    -t "$output" "$scratch"
+image=$(docker image inspect --format '{{.Id}}' "$output")
+"$here/verify-image" "$image"
+printf '%s\n' "$image"

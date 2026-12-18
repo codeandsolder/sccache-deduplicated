@@ -34,6 +34,24 @@ package; they can only add dependencies.
 contrib/codeandsolder/runtime/build-image local/sccache-runtime:stable
 ```
 
+To provision explicitly qualified compiler-free C probe contexts, build the
+`compiler-probe-parser` tool using the ordinary managed compiler cache,
+then add profiles to the exact completed runtime image:
+
+```sh
+contrib/codeandsolder/runtime/add-probe-profiles \
+    "local/sccache-runtime:$channel" \
+    /path/to/managed/compiler-probe-parser \
+    contrib/codeandsolder/runtime/probe-contexts.json \
+    "local/sccache-runtime:$channel-probes"
+```
+
+The capture executes compiler metadata queries only, once for each listed
+option context; it does not compile capability test programs. The output
+image is separately content-addressed. Only explicit quiet C requests that
+match an installed profile can receive static objects; other requests use
+the existing native compiler cache.
+
 Copy the exact image to other hosts using an authenticated registry or
 `docker image save --platform linux/amd64` and `docker image load`.
 Compare the resulting full platform image ID before using it. Do not use
