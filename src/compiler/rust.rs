@@ -4993,7 +4993,11 @@ where
         };
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         if let Some(paths) = canonical_paths.as_mut()
-            && !paths.preserve_literal_namespaces(literal_prerequisites.iter().copied())
+            && ((!native_discovery
+                && literal_prerequisites
+                    .iter()
+                    .any(|path| !paths.root_is_known(path)))
+                || !paths.preserve_literal_namespaces(literal_prerequisites.iter().copied()))
         {
             canonical_paths = None;
         }
