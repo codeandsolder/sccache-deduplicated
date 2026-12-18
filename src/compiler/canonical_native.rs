@@ -1797,7 +1797,7 @@ const char *raw = u8R"raw(
             )
             .ok_or_else(|| anyhow::anyhow!("coverage coordinate mapping missing"))?;
             let maps = paths.compiler_options().collect::<Vec<_>>();
-            assert!(!maps.is_empty());
+            assert_ne!(maps, [] as [std::ffi::OsString; 0]);
             args.common_args.extend(maps);
             assert!(relocatable_gcov(CCompilerKind::Gcc, Some("15.2.0"), &args));
         }
