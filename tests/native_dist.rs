@@ -9375,6 +9375,12 @@ int onload(void *unused) {
         let (shadowed, origin) = compile("deferred-shadow")?;
         assert_ne!(changed, shadowed);
         assert_eq!(origin, "worker");
+        assert_eq!(
+            compile("deferred-shadow")?,
+            (shadowed.clone(), "hit".into())
+        );
+        // The second directory's bytes are no longer in the selected closure.
+        build_library("second", "shadowed-library-irrelevant")?;
         assert_eq!(compile("deferred-shadow")?, (shadowed, "hit".into()));
         Ok(())
     })

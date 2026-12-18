@@ -298,7 +298,13 @@ impl NativeSourcePaths {
                 .strip_prefix("-ffile-prefix-map=")
                 .or_else(|| text.strip_prefix("-fdebug-prefix-map="))
             {
-                if serialized_state(args) != SerializedState::Ir && !gcc_pch {
+                // A debug-only caller map can be projected for an ordinary
+                // object without changing program-visible source names. Keep
+                // the caller's destination; do not generate a competing map.
+                let ordinary_debug = text.starts_with("-fdebug-prefix-map=")
+                    && serialized_state(args) == SerializedState::None
+                    && !args.profile_generate;
+                if !ordinary_debug && serialized_state(args) != SerializedState::Ir && !gcc_pch {
                     return None;
                 }
                 paths.explicit_prefix_maps = true;
