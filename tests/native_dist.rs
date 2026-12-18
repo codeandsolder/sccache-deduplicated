@@ -5176,7 +5176,10 @@ fn native_compiler_cli_direct_and_networkless_namespace() -> Result<()> {
     assert!(!root.join("unexpected-archive-cache").exists());
 
     let start = Instant::now();
-    verify_catalog_namespace(&service, &root, &rustc, &private, &visible)?;
+    if let Err(error) = verify_catalog_namespace(&service, &root, &rustc, &private, &visible) {
+        report_preceding_consumer(&output.stderr);
+        return Err(error);
+    }
     eprintln!(
         "catalog-backed namespace replay elapsed {:.2?}",
         start.elapsed()
@@ -5195,6 +5198,23 @@ fn native_compiler_cli_direct_and_networkless_namespace() -> Result<()> {
     let (scheduler, worker) = fleet.finish()?;
     assert_eq!(scheduler.entries, worker.actions);
     Ok(())
+}
+
+fn report_preceding_consumer(stderr: &[u8]) {
+    // Keep evidence for the same caller and immutable checkout, rather
+    // than comparing against the unrelated ordinary daemon invocation.
+    let previous = String::from_utf8_lossy(stderr);
+    for line in previous
+        .lines()
+        .filter(|line| line.contains("TRACE native_source_entries"))
+    {
+        eprintln!("preceding inventory: {line}");
+    }
+    for pair in previous.lines().collect::<Vec<_>>().windows(2) {
+        if pair[1].contains("TRACE native_command_arguments") && pair[1].contains("\"consumer\"") {
+            eprintln!("preceding consumer: {}", pair[0]);
+        }
+    }
 }
 
 fn report_namespace_replay_failure(root: &Path, direct_reports: &str) -> Result<()> {

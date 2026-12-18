@@ -1282,6 +1282,15 @@ fn record_native_command(plan: &CompilerPlan) -> Result<crate::build_runtime::Ac
         fingerprint.components,
         plan.inputs.iter().map(PreparedTree::id).collect::<Vec<_>>()
     );
+    // Detailed per-input evidence is opt-in. The normal cache path only
+    // records layer IDs; do not walk entries unless explicitly tracing.
+    if log::log_enabled!(target: "native_source_entries", log::Level::Trace)
+        && let Some(source) = plan.inputs.get(1)
+    {
+        for (path, entry) in &source.manifest().entries {
+            trace!(target: "native_source_entries", "source entry {}: {entry:?}", String::from_utf8_lossy(path.as_bytes()));
+        }
+    }
     record_native_argument_evidence(plan, key);
     let command = &plan.spec.command;
     trace!(target: "native_command_arguments", "Native action {key:?}: cwd={:?} argv={:?}", command.cwd, command.arguments.iter().map(|arg| String::from_utf8_lossy(arg)).collect::<Vec<_>>());
