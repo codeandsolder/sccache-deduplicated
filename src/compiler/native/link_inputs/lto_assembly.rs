@@ -60,16 +60,19 @@ fn member<'a, R: ReadRef<'a>>(data: R, result: &mut BTreeSet<Vec<u8>>) -> Result
         if symbol.starts_with(b".") {
             continue;
         }
+        ensure!(
+            section.size() <= 512 * 1024 * 1024,
+            "GCC LTO function section exceeds metadata limit"
+        );
         let bytes = section.data()?;
         let paths = if bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
-            function_strings(
-                zstd::stream::read::Decoder::new(bytes)?,
-                file.is_little_endian(),
-            )?
+            let mut decoder = zstd::stream::read::Decoder::new(bytes)?;
+            decoder.window_log_max(27)?;
+            function_strings(decoder, file.is_little_endian())?
         } else if bytes.first().is_some_and(|b| b & 0x0f == 8)
             && bytes
                 .get(..2)
-                .is_some_and(|b| u16::from_be_bytes([b[0], b[1]]) % 31 == 0)
+                .is_some_and(|b| u16::from_be_bytes([b[0], b[1]]).is_multiple_of(31))
         {
             function_strings(
                 flate2::read::ZlibDecoder::new(bytes),
@@ -188,4 +191,37 @@ pub(super) fn inputs(
         }
     }
     Ok(selected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Result, function_strings};
+
+    #[test]
+    fn exact_string_table_and_truncation() -> Result<()> {
+        let data = b".incbin \"payload-%c0.bin\"\0";
+        let length = u32::try_from(data.len())?;
+        for little in [true, false] {
+            let word = |n: u32| {
+                if little {
+                    n.to_le_bytes()
+                } else {
+                    n.to_be_bytes()
+                }
+            };
+            let mut section: Vec<_> = [word(3), word(length), word(2)].concat();
+            section.extend_from_slice(b"12345");
+            section.extend_from_slice(data);
+            assert_eq!(
+                function_strings(section.as_slice(), little)?,
+                [b"payload-%c0.bin".to_vec()]
+            );
+            section.pop();
+            assert!(function_strings(section.as_slice(), little).is_err());
+            assert!(function_strings(&section[..11], little).is_err());
+            section[4..8].copy_from_slice(&word(u32::MAX));
+            assert!(function_strings(section.as_slice(), little).is_err());
+        }
+        Ok(())
+    }
 }
