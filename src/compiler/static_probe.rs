@@ -189,6 +189,189 @@ pub(super) fn capture(
     })
 }
 
+/// A literal tokenless probe has no declarations, functions or macro use.
+/// Freeze its original bytes, and execute the same reduced driver options
+/// we key. Unknown options, diagnostics, targets and source extensions keep
+/// the normal path; there is no speculative compile or second preprocessor.
+pub(super) fn tokenless_probe(
+    kind: CCompilerKind,
+    args: &ParsedArguments,
+    cwd: &Path,
+    stdin: Option<&Arc<[u8]>>,
+    environment: &[(OsString, OsString)],
+) -> Option<(ParsedArguments, Source)> {
+    if !matches!(kind, CCompilerKind::Clang | CCompilerKind::Gcc)
+        || !matches!(args.language, Language::C | Language::Cxx)
+        || args.compilation_flag != "-c"
+        || args.outputs.len() != 1
+        || args.outputs.get("obj").is_none_or(|o| o.optional)
+        || args.depfile.is_some()
+        || !args.dependency_args.is_empty()
+        || !args.extra_dist_files.is_empty()
+        || !args.extra_hash_files.is_empty()
+        || !args.named_module_files.is_empty()
+        || !args.arch_args.is_empty()
+        || !args.unhashed_args.is_empty()
+        || args.uses_external_assembler
+        || args.profile_generate
+        || stdin.is_some()
+        || !args.common_args.iter().any(|a| a == "-Werror")
+        || !ordinary_environment(environment)
+        || !super::canonical_native::project_coordinate(cwd)
+    {
+        return None;
+    }
+    // A forced include or an unrecognised flag must not be discarded. In
+    // particular, -Werror=empty-translation-unit and invalid numeric options
+    // still reach the compiler verbatim.
+    for arg in args.common_args.iter().chain(&args.preprocessor_args) {
+        let flag = arg.to_str()?;
+        if flag != "-Werror" && !inactive_tokenless_option(kind, flag) {
+            return None;
+        }
+    }
+    let bytes = if args.input == Path::new("/dev/null") {
+        super::discovery::sandbox_null_input(&args.input)
+            .ok()?
+            .then(|| Arc::from([]))?
+    } else {
+        if args.input == Path::new("-") || args.input.file_name()?.to_str().is_none() {
+            return None;
+        }
+        let source = cwd.join(&args.input);
+        let (source_bytes, meta) = read_regular_bytes(&source, MAX_SOURCE)?;
+        if let Ok(out) = fs::metadata(cwd.join(&args.outputs.get("obj")?.path))
+            && out.ino() == meta.ino()
+            && out.dev() == meta.dev()
+        {
+            return None;
+        }
+        Arc::from(source_bytes)
+    };
+    if !comment_only(&bytes) {
+        return None;
+    }
+    let mut normalized = args.clone();
+    normalized.common_args = vec!["-Werror".into()];
+    normalized.preprocessor_args.clear();
+    if !closed_arguments(&normalized, environment) {
+        return None;
+    }
+    Some((
+        normalized,
+        Source {
+            bytes,
+            original: args.input.clone(),
+            closed: true,
+        },
+    ))
+}
+
+fn inactive_tokenless_option(kind: CCompilerKind, flag: &str) -> bool {
+    if matches!(
+        flag,
+        "-Wall"
+            | "-Wextra"
+            | "-fstack-protector"
+            | "-fstack-protector-strong"
+            | "-fno-stack-protector"
+            | "-fstrict-overflow"
+            | "-fno-strict-overflow"
+    ) {
+        return true;
+    }
+    if let Some(name) = flag.strip_prefix("-fno-builtin-") {
+        return !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_');
+    }
+    if let Some(map) = flag.strip_prefix("-fmacro-prefix-map=") {
+        return map
+            .split_once('=')
+            .is_some_and(|(from, _)| !from.is_empty());
+    }
+    if kind == CCompilerKind::Clang {
+        return flag == "-Wno-unused-command-line-argument";
+    }
+    if flag == "-fconserve-stack" {
+        return true;
+    }
+    if let Some(threshold) = flag
+        .strip_prefix("-Wframe-larger-than=")
+        .or_else(|| flag.strip_prefix("-Wvla-larger-than="))
+    {
+        return threshold.parse::<i32>().is_ok_and(|n| n >= 0);
+    }
+    if let Some(bounds) = flag.strip_prefix("-fpatchable-function-entry=") {
+        let (count, offset) = bounds.split_once(',').unwrap_or((bounds, "0"));
+        return count
+            .parse::<u16>()
+            .ok()
+            .zip(offset.parse::<u16>().ok())
+            .is_some_and(|(n, m)| m <= n);
+    }
+    false
+}
+
+fn comment_only(mut bytes: &[u8]) -> bool {
+    // Translation-phase escapes/trigraphs or nested comments can produce
+    // diagnostics even in a source that would otherwise be empty.
+    if !bytes.is_ascii()
+        || bytes.contains(&0)
+        || bytes.contains(&b'\\')
+        || bytes.windows(2).any(|p| p == b"??")
+    {
+        return false;
+    }
+    loop {
+        bytes = bytes.trim_ascii_start();
+        if bytes.is_empty() {
+            return true;
+        }
+        if let Some(comment) = bytes.strip_prefix(b"/*") {
+            let Some(end) = memchr::memmem::find(comment, b"*/") else {
+                return false;
+            };
+            if memchr::memmem::find(&comment[..end], b"/*").is_some() {
+                return false;
+            }
+            bytes = &comment[end + 2..];
+        } else if let Some(comment) = bytes.strip_prefix(b"//") {
+            bytes = &comment[memchr::memchr(b'\n', comment).unwrap_or(comment.len())..];
+        } else {
+            return false;
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn tokenless_source_and_numeric_option_boundaries() {
+    for source in [b"".as_slice(), b"\n /* no tokens */ \n// nothing\n"] {
+        assert!(comment_only(source));
+    }
+    for source in [
+        b"#include \"x\"".as_slice(),
+        b"/* unterminated",
+        b"/* nested /* */",
+        b"/*\\\n*/",
+        b"//x??/\nint x;",
+        b"int x;",
+    ] {
+        assert!(!comment_only(source));
+    }
+    for flag in [
+        "-Werror=empty-translation-unit",
+        "-Wunknown-cache-probe-test",
+        "-fpatchable-function-entry=1,2",
+        "-Wframe-larger-than=invalid",
+    ] {
+        assert!(!inactive_tokenless_option(CCompilerKind::Gcc, flag));
+    }
+    assert!(inactive_tokenless_option(
+        CCompilerKind::Gcc,
+        "-fpatchable-function-entry=4,2"
+    ));
+}
+
 fn ordinary_options(args: &ParsedArguments) -> bool {
     use super::{
         args::{ArgsIter, Argument},
