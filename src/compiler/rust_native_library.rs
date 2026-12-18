@@ -362,7 +362,25 @@ pub(super) fn mentions_global_assembly(bytes: &[u8]) -> bool {
 /// as a builtin macro. Skip source macro definitions; only active, expanded
 /// templates describe real assembler file reads.
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
-pub(super) fn expanded_global_assembly(output: &[u8]) -> Result<Vec<Vec<u8>>> {
+pub(super) fn expanded_assembly_inputs(
+    output: &[u8],
+    cwd: &std::path::Path,
+) -> Result<std::collections::BTreeSet<std::path::PathBuf>> {
+    let mut paths = std::collections::BTreeSet::new();
+    for assembly in expanded_global_assembly(output)? {
+        paths.extend(super::c::declared_assembler_inputs(
+            &assembly,
+            true,
+            cwd,
+            &[],
+            &std::collections::BTreeSet::new(),
+        )?);
+    }
+    Ok(paths)
+}
+
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+fn expanded_global_assembly(output: &[u8]) -> Result<Vec<Vec<u8>>> {
     if !mentions_global_assembly(output) {
         return Ok(Vec::new());
     }
