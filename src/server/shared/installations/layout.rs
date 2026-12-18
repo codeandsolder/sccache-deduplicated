@@ -224,6 +224,30 @@ impl PreparedEnvironment {
         })
     }
 
+    // The exported immutable image contains no transient runtime mounts.
+    // Declare their empty destinations without importing host contents or
+    // invalidating a generation already admitted to CAS.
+    fn declare_worker_mounts(&self, inputs: &mut Vec<PreparedTree>) -> Result<()> {
+        use crate::build_runtime::{MappedTree, TreeMetadata};
+        let mut skeleton = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
+        let mut needed = false;
+        for path in [b"tmp".as_slice(), b"proc", b"dev"] {
+            let entry = self.entry(path).or_else(|| {
+                inputs
+                    .iter()
+                    .find_map(|input| input.manifest().entries.get(path))
+            });
+            if entry.is_none() {
+                skeleton.add_directory(TreePath::new(path.to_vec())?)?;
+                needed = true;
+            }
+        }
+        if needed {
+            inputs.push(skeleton.prepare()?);
+        }
+        Ok(())
+    }
+
     /// Mount independent components directly; compose only components
     /// intersecting actual dynamic inputs or private output/scratch coordinates.
     pub fn apply(
@@ -234,6 +258,7 @@ impl PreparedEnvironment {
         if !inputs.iter().any(|tree| tree.id() == self.residual.id()) {
             inputs.push(self.residual.clone());
         }
+        self.declare_worker_mounts(inputs)?;
         let root_inputs = inputs.len();
         let mut layers = inputs
             .iter()
@@ -407,6 +432,31 @@ mod tests {
         assert_eq!(full.manifest(), &generation);
         let full_descriptor = mounted.library_files(&[id])?;
         assert!(mounted.encoded().metadata()?.len() < full_descriptor[0].metadata()?.len() / 4);
+        Ok(())
+    }
+
+    #[test]
+    fn managed_image_probe_declares_empty_worker_mount_destinations() -> Result<()> {
+        let (generation, _) = sample_generation()?;
+        let image = PreparedEnvironment::partition_fixture(&generation)?;
+        let mut inputs = Vec::new(); // managed scalar probe skips the host toolchain builder
+        let (layers, mounts) = image.apply(&mut inputs, &BTreeSet::new())?;
+        let root = TreeRecipe {
+            directories: generation.root,
+            layers,
+            hardlinks: BTreeSet::new(),
+        }
+        .compose_prepared(&inputs)?;
+        for path in [b"tmp".as_slice(), b"proc", b"dev"] {
+            let relative = TreePath::new(path.to_vec())?;
+            assert!(matches!(
+                root.entries.get(&relative),
+                Some(TreeEntry::Directory(_))
+            ));
+            assert!(!root.contains_descendant(&relative));
+            assert!(!generation.contains_path_or_descendant(&relative));
+            assert!(!mounts.contains_key(&BuildPath::new([b"/", path].concat())?));
+        }
         Ok(())
     }
 
