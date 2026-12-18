@@ -4,10 +4,14 @@
 use super::{
     Fleet, LocalService, OriginalUpstream, executable, package_limits, rust_installer_fixture,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap, fs, io::Write as _, os::unix::process::CommandExt, path::Path,
+    collections::BTreeMap,
+    fs,
+    io::Write as _,
+    os::unix::{fs::PermissionsExt as _, process::CommandExt},
+    path::Path,
     process::Command,
 };
 
@@ -71,7 +75,7 @@ fn isolated_root_fixture() -> Result<()> {
     let subject = expose(executable::sccache(), "sccache")?;
     let status = Command::new("sudo")
         .args(["-n", "unshare", "--mount", "--propagation", "private", "sh", "-ec"])
-        .arg("mount -t tmpfs -o mode=0755 tmpfs /run; mkdir /run/sccache-shared; umask 0027; mkdir /run/sccache-shared/toolchains; touch /run/sccache-shared/managed-rust-test; export NEXTEST_BIN_EXE_sccache=\"$1\"; exec \"$2\" --exact managed_rust::native_managed_release_acquisition_and_offline_reuse --ignored --nocapture")
+        .arg("mount -t tmpfs -o mode=0755 tmpfs /run; mkdir /run/sccache-shared; umask 0027; mkdir /run/sccache-shared/toolchains; touch /run/sccache-shared/managed-rust-test; umask 022; mkdir -m 0755 /run/sccache-managed-ci-bin; install -o root -g root -m 0755 \"$1\" /run/sccache-managed-ci-bin/sccache; export NEXTEST_BIN_EXE_sccache=/run/sccache-managed-ci-bin/sccache; exec \"$2\" --exact managed_rust::native_managed_release_acquisition_and_offline_reuse --ignored --nocapture")
         .arg("fixture")
         .arg(subject)
         .arg(test)
@@ -96,6 +100,68 @@ fn verify_unprivileged_mount_access() -> Result<()> {
     assert!(allowed("-x")?.success());
     assert!(!allowed("-r")?.success());
     assert!(!allowed("-w")?.success());
+    Ok(())
+}
+
+#[cfg(all(
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn verify_shared_planner(
+    service: &LocalService,
+    workspace: &Path,
+    uid: u32,
+    gid: u32,
+) -> Result<()> {
+    assert_ne!(uid, 0);
+    let output = service
+        .command(std::env::current_exe()?)
+        .current_dir(workspace)
+        .uid(uid)
+        .gid(gid)
+        .env("SCCACHE_CI_NONROOT_PLANNER", "1")
+        .args([
+            "--ignored",
+            "--exact",
+            "managed_rust::shared_planner_nonroot_child",
+            "--nocapture",
+        ])
+        .output()
+        .context("start unprivileged shared planner subprocess")?;
+    ensure!(
+        output.status.success(),
+        "real non-root leased planner: {} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    ensure!(
+        String::from_utf8_lossy(&output.stdout).contains("leased-planner-ready"),
+        "non-root planner witness did not execute"
+    );
+    Ok(())
+}
+
+#[cfg(not(all(
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+fn verify_shared_planner(_: &LocalService, _: &Path, _: u32, _: u32) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(all(
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+#[ignore = "subprocess of the privileged isolated managed release fixture"]
+fn shared_planner_nonroot_child() -> Result<()> {
+    if std::env::var_os("SCCACHE_CI_NONROOT_PLANNER").is_none() {
+        return Ok(());
+    }
+    assert!(!rustix::process::geteuid().is_root());
+    sccache::qualify_leased_planner(CHANNEL.into())?;
+    println!("leased-planner-ready");
     Ok(())
 }
 
@@ -126,8 +192,11 @@ fn native_managed_release_acquisition_and_offline_reuse() -> Result<()> {
     }
     let temporary = tempfile::Builder::new()
         .prefix("native-managed-release-")
-        .tempdir_in("/tmp")?;
+        .tempdir_in("/run")?;
     let root = temporary.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o755))?;
+    let uid: u32 = std::env::var("SUDO_UID")?.parse()?;
+    let gid: u32 = std::env::var("SUDO_GID")?.parse()?;
     let upstream = OriginalUpstream::start(distribution()?)?;
     let repositories = BTreeMap::from([(
         "rust".into(),
@@ -144,7 +213,14 @@ fn native_managed_release_acquisition_and_offline_reuse() -> Result<()> {
         super::CompilerAliases::default(),
         None,
         super::ConnectionLimits::default(),
-        |origin| {
+        |node| {
+            node.submission.config.shared_daemon = Some(sccache::config::SharedDaemonConfig {
+                socket_gid: gid,
+                allowed_uids: [0, uid].into_iter().collect(),
+                max_executors: None,
+                max_preparations: None,
+            });
+            let origin = &mut node.worker.native_worker;
             origin.package_import = Some(package_limits(true));
             // The submission node has no Rust upstream. Only the enrolled
             // remote worker can access official distribution metadata.
@@ -158,14 +234,16 @@ fn native_managed_release_acquisition_and_offline_reuse() -> Result<()> {
         "[package]\nname='release-witness'\nversion='0.1.0'\nedition='2024'\n",
     )?;
     fs::write(workspace.join("src/lib.rs"), "pub fn witness() {}\n")?;
-    let cold = generate_lockfile(&service, &workspace, true)?;
+    let cold = generate_lockfile(&service, &workspace, true)
+        .context("invoke cold shared lockfile fixture")?;
     assert!(!cold.status.success());
     assert!(
         String::from_utf8_lossy(&cold.stderr)
             .contains("Rust release manifest not cached for offline use")
     );
     assert_eq!(upstream.count(), 0);
-    let online = generate_lockfile(&service, &workspace, false)?;
+    let online = generate_lockfile(&service, &workspace, false)
+        .context("invoke managed release acquisition")?;
     ensure!(
         online.status.success(),
         "managed release acquisition: {}",
@@ -177,6 +255,7 @@ fn native_managed_release_acquisition_and_offline_reuse() -> Result<()> {
         "one release manifest and two component archives"
     );
     verify_unprivileged_mount_access()?;
+    verify_shared_planner(&service, &workspace, uid, gid)?;
     let lock = workspace.join("Cargo.lock");
     let expected = fs::read(&lock)?;
     fs::remove_file(&lock)?;

@@ -5,6 +5,12 @@ mod clippy_metadata;
 mod destination;
 mod fix;
 mod managed_toolchain;
+#[cfg(all(
+    feature = "dist-tests",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub use managed_toolchain::qualify_leased_planner;
 mod metadata;
 
 use crate::{build_plan, commands::CompileSession, config::Config};

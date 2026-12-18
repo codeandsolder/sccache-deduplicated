@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Hosted integration fixture only: exercise the actual approved OCI compiler
+# image through the same authenticated Unix socket as a real managed runner.
+set -euo pipefail
+[[ $# == 3 && $1 == /run/sccache-shared-test.* && $2 =~ ^[1-9][0-9]*$ && $3 =~ ^[0-9]+$ && $EUID == 0 ]] || exit 64
+root=$1; uid=$2; gid=$3
+[[ -S $root/service.sock && -x $root/sccache && -d $root/root-private && -d $root/user-private ]] || exit 64
+here=$(dirname -- "$(realpath -- "$0")")
+site=/etc/sccache
+# This is a disposable CI machine, never a live user's configuration.
+[[ ! -e $site && ! -L $site ]] || { echo "refusing to use an existing sccache site" >&2; exit 78; }
+tag="local/sccache-ci-v2:${root##*.}"
+mkdir -m 0755 "$site"
+cleanup() {
+    local status=$?
+    docker image rm "$tag" >/dev/null 2>&1 || :
+    rm -rf -- "$site"
+    exit "$status"
+}
+trap cleanup EXIT
+
+"$here/build-image" "$tag" >"$root/root-private/v2-build.log"
+image=$(tail -1 "$root/root-private/v2-build.log")
+[[ $image =~ ^sha256:[0-9a-f]{64}$ ]]
+printf '%s\n' local > "$site/runtime-profile-authority"
+printf '%s\n' "$image" > "$site/runtime-image"
+selected=$(printf 'environment %s\n' "$image" |
+    "$here/sccache-runtime-profile-service" socket "$site" "$here/sccache-runtime-profile" "$site/runtime-profiles" 2>&1)
+[[ $selected == "$image" ]]
+environment="$site/runtime-environments/${image#sha256:}"
+[[ -d $environment && $(<"$environment/image") == "$image" ]]
+compile() {
+    local destination="$root/user-private/v2-$1"
+    install -d -o "$uid" -g "$gid" -m 0755 "$destination"
+    printf '%s\n' '#include <stdint.h>' 'uint64_t resident_shared_v2_fixture(uint64_t x) { return x * 78013; }' > "$destination/probe.c"
+    [[ ! -e $destination/probe.o ]]
+    docker run --rm --pull never --network none --read-only \
+        --security-opt seccomp=unconfined --security-opt systempaths=unconfined \
+        --user "$uid:$gid" --workdir /work \
+        --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
+        --mount "type=bind,src=$destination,dst=/work" \
+        --mount "type=bind,src=$environment,dst=/run/sccache-environment,readonly" \
+        --mount "type=bind,src=$root/service.sock,dst=/run/test-daemon.sock" \
+        --mount "type=bind,src=$root/client.toml,dst=/run/test-client.toml,readonly" \
+        --mount "type=bind,src=$root/sccache,dst=/usr/local/bin/sccache,readonly" \
+        --env SCCACHE_CONF=/run/test-client.toml --env SCCACHE_SERVER_UDS=/run/test-daemon.sock \
+        --env SCCACHE_START_SERVER=0 --env SCCACHE_NO_AUTO_START_SERVER=1 \
+        --env SCCACHE_LOG=sccache::native_action=info \
+        --entrypoint /usr/local/bin/sccache "$image" /usr/bin/gcc -c probe.c -o probe.o \
+        >"$root/root-private/v2-$1.log" 2>&1
+    [[ -s $destination/probe.o && $(stat -c '%u:%g' "$destination/probe.o") == "$uid:$gid" ]]
+}
+compile cold
+test -s "$environment/tree"
+test -s "$environment/.sccache-compilers"
+compile warm
+parser="$here/../native-action-report.awk"
+read -r key origin < <(awk -v mode=reuse -v exact_source=1 -f "$parser" "$root/root-private/v2-cold.log")
+[[ $origin == worker ]]
+[[ $(awk -v mode=reuse -v exact_source=1 -f "$parser" "$root/root-private/v2-warm.log") == "$key hit" ]]
+cmp "$root/user-private/v2-cold/probe.o" "$root/user-private/v2-warm/probe.o"
+printf 'registered V2 cold worker and fresh-output warm hit: %s\n' "$key"

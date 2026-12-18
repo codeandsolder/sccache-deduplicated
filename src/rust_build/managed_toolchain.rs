@@ -149,6 +149,29 @@ pub(super) fn configure_queries(settings: &mut Settings, installation: &Path) ->
     Ok(())
 }
 
+/// Witness the exact production lease and planner handshake in hosted CI.
+/// No compiler or fixture code is executed and the managed lease stays live.
+/// # Errors
+/// The configured daemon rejects acquisition, handshake, or root admission.
+#[cfg(all(
+    feature = "dist-tests",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub fn qualify_leased_planner(channel: String) -> Result<()> {
+    let lease = acquire(
+        ReleaseRequest {
+            channel,
+            host: host(),
+            components: BTreeSet::new(),
+            targets: BTreeSet::new(),
+        },
+        true,
+    )?;
+    let mut settings = Settings::load(&std::env::current_dir()?, None)?;
+    configure_queries(&mut settings, lease.root())
+}
+
 fn acquire(request: ReleaseRequest, offline: bool) -> Result<Installation> {
     let mut connection = connect_to_server(&crate::commands::get_addr())
         .context("connect to managed Rust toolchain daemon")?;
