@@ -1653,7 +1653,7 @@ fn dependency_forwarding_only(kind: CCompilerKind, forwarded: &[(OsString, bool)
 
 // Driver version probes may include target selectors but must not contain
 // input files, stdin, forwarded options or options with unrelated operands.
-fn is_version_probe(args: &[OsString]) -> bool {
+pub(super) fn is_version_probe(args: &[OsString]) -> bool {
     let mut args = args.iter();
     let mut version = false;
     while let Some(arg) = args.next() {
