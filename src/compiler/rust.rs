@@ -589,16 +589,12 @@ where
         parsed.observed_files = observed_files;
         let libraries = if probe.expands_libraries() {
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
-            for assembly in super::rust_native_library::expanded_global_assembly(&discovery.stdout)?
-            {
-                parsed.files.extend(super::c::declared_assembler_inputs(
-                    &assembly,
-                    true,
+            parsed
+                .files
+                .extend(super::rust_native_library::expanded_assembly_inputs(
+                    &discovery.stdout,
                     &cwd,
-                    &[],
-                    &BTreeSet::new(),
                 )?);
-            }
             super::rust_native_library::expanded_libraries(&discovery.stdout)?
         } else {
             Vec::new()

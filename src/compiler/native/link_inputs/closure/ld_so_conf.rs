@@ -1,4 +1,4 @@
-//! GNU ld uses its sysroot's loader configuration for transitive DT_NEEDED,
+//! GNU ld uses its sysroot's loader configuration for transitive `DT_NEEDED`,
 //! not for ordinary -l operands. Snapshot only the matched config files; the
 //! ELF resolver still selects and stages individual libraries in search order.
 use super::{BTreeMap, BTreeSet, Context, Path, PathBuf, Result, ensure};
@@ -117,9 +117,8 @@ fn matching_configs(
         pattern = pattern.replace("**", "*");
     }
     let pattern = format!(
-        "{}/{}",
-        glob::Pattern::escape(directory.to_str().context("non-UTF8 config directory")?),
-        pattern
+        "{}/{pattern}",
+        glob::Pattern::escape(directory.to_str().context("non-UTF8 config directory")?)
     );
     let options = glob::MatchOptions {
         case_sensitive: true,
