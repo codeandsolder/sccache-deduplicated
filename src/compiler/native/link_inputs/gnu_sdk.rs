@@ -11,7 +11,12 @@ use std::{
 
 fn runtime_file(name: &OsStr) -> bool {
     let bytes = name.as_bytes();
-    if bytes.starts_with(b"ld-linux-") || bytes == b"collect2" || bytes == b"liblto_plugin.so" {
+    // GCC supplies its wrapper path to the LLVM linker even when the final
+    // link contains only native objects; a missing wrapper becomes an empty
+    // -plugin-opt= argument which the stock linker correctly rejects.
+    if bytes.starts_with(b"ld-linux-")
+        || matches!(bytes, b"collect2" | b"lto-wrapper" | b"liblto_plugin.so")
+    {
         return true;
     }
     if bytes.ends_with(b".o")
