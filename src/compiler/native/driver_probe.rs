@@ -845,7 +845,7 @@ impl DriverProbe {
                 }
             }
         }
-        if self.shape.source_query && !closed {
+        if self.shape.source_query && (!closed || self.managed.is_none()) {
             let kind = self
                 .kind
                 .context("missing C compiler family for source query")?;

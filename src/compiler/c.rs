@@ -4642,7 +4642,7 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
                 CPackagingPolicy::ExactSourceReplay
             }
         } else if matches!(self.source, CSourceInput::Probe(_)) {
-            CPackagingPolicy::RawProbe
+            CPackagingPolicy::RawProbe(super::static_probe::macro_query(&self.parsed_args))
         } else if matches!(
             self.compiler.kind(),
             CCompilerKind::Gcc | CCompilerKind::Clang
@@ -5328,6 +5328,42 @@ impl CToolchainPackager {
             helpers: selected,
             planned,
         })
+    }
+
+    /// Discover implicit frontend files for a closed source replay when
+    /// there is no managed compiler image. This is a preprocessing-only
+    /// query; the original worker compilation still produces the result.
+    pub(super) fn add_probe_inputs(
+        &self,
+        builder: &mut pkg::ToolchainPackageBuilder,
+        query: &[OsString],
+    ) -> Result<()> {
+        let private = tempfile::Builder::new()
+            .prefix("sccache-probe-inputs-")
+            .tempdir()?;
+        let (_, paths) = super::source_preprocessing::Query {
+            executable: &self.executable,
+            arguments: query,
+            cwd: Path::new("/"),
+            environment: &self.env_vars.iter().cloned().collect(),
+            private: private.path(),
+            excluded: &BTreeSet::new(),
+            stdin: None,
+            phase: crate::server::activity::IntervalKind::CPreprocessor,
+            depfile: None,
+        }
+        .run(None)?;
+        for directory in paths.directories {
+            if directory != Path::new("/") && directory.is_dir() {
+                builder.add_dir(&directory)?;
+            }
+        }
+        for file in paths.files {
+            if file != Path::new("/dev/null") && file.is_file() {
+                builder.add_file(file)?;
+            }
+        }
+        Ok(())
     }
 
     fn add_driver_files(
