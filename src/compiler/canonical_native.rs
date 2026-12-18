@@ -279,7 +279,11 @@ impl NativeSourcePaths {
             kind,
             language: args.language,
             maps: Vec::new(),
-            debug_only: gcc_pch,
+            // Coverage records have caller-side source and runtime filename
+            // consumers. Keep the ordinary source spellings until the typed
+            // coverage delivery can restore them. A generated file-prefix map
+            // would also disable relocatable_gcov's caller-option admission.
+            debug_only: gcc_pch || args.profile_generate,
             explicit_prefix_maps: false,
             ast_base: gcc_pch.then_some(AstCoordinateBase::GccRelativeSource),
         };
@@ -1767,6 +1771,37 @@ const char *raw = u8R"raw(
             NativeSourcePaths::native_line_marker_identity(first),
             NativeSourcePaths::native_line_marker_identity(changed)
         );
+    }
+
+    #[test]
+    fn coverage_coordinate_maps_keep_typed_delivery_available() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let cwd = root.path().canonicalize()?;
+        fs::write(cwd.join("unit.c"), b"int f(void) { return 7; }")?;
+        for option in [
+            "--coverage",
+            "-fprofile-arcs",
+            "-ftest-coverage",
+            "-fprofile-generate",
+        ] {
+            let mut args = ParsedArguments::test_compile("unit.c", "unit.o", Language::C);
+            args.profile_generate = true;
+            args.common_args.push(option.into());
+            assert!(relocatable_gcov(CCompilerKind::Gcc, Some("15.2.0"), &args));
+            let paths = NativeSourcePaths::discover_native(
+                &[],
+                CCompilerKind::Gcc,
+                Some("15.2.0"),
+                &args,
+                &cwd,
+            )
+            .ok_or_else(|| anyhow::anyhow!("coverage coordinate mapping missing"))?;
+            let maps = paths.compiler_options().collect::<Vec<_>>();
+            assert_ne!(maps, [] as [std::ffi::OsString; 0]);
+            args.common_args.extend(maps);
+            assert!(relocatable_gcov(CCompilerKind::Gcc, Some("15.2.0"), &args));
+        }
+        Ok(())
     }
 
     #[test]

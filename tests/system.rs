@@ -1623,7 +1623,10 @@ fn test_system_native_output_contracts() -> anyhow::Result<()> {
             "relocated compiler diagnostics",
             verify_native_relocated_diagnostics,
         ),
-        ("unmapped builtin file names", verify_unmapped_builtin_file),
+        (
+            "canonical builtin file names",
+            verify_canonical_builtin_file,
+        ),
         (
             "serialized compiler source coordinates",
             verify_native_serialized_coordinates,
@@ -2572,7 +2575,7 @@ fn test_system_native_multiline_driver_arguments() -> anyhow::Result<()> {
     })])
 }
 
-fn verify_unmapped_builtin_file(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
+fn verify_canonical_builtin_file(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
     let case = fixture.case()?;
     for compiler in ["gcc", "clang"] {
         let compiler = which(compiler)?;
@@ -2592,18 +2595,18 @@ fn verify_unmapped_builtin_file(fixture: &mut WarmDistFixture) -> anyhow::Result
                 .assert()
                 .success();
             let object = fs::read(cwd.join("source.o"))?;
-            let physical = input.as_os_str().as_encoded_bytes();
+            let canonical = b"/__sccache/native/build/source.c";
             assert!(
                 object
-                    .windows(physical.len())
-                    .any(|bytes| bytes == physical)
+                    .windows(canonical.len())
+                    .any(|bytes| bytes == canonical)
             );
             objects.push(object);
         }
-        assert_ne!(objects[0], objects[1]);
+        assert_eq!(objects[0], objects[1]);
         get_stats(|info| {
-            assert_eq!(2, info.stats.cache_misses.all());
-            assert_eq!(0, info.stats.cache_hits.all());
+            assert_eq!(1, info.stats.cache_misses.all());
+            assert_eq!(1, info.stats.cache_hits.all());
         });
     }
     Ok(())
@@ -3296,12 +3299,12 @@ int main(void) {
         assert_eq!(objects[0], objects[1]);
         assert_eq!(objects[1], objects[2]);
         assert_ne!(objects[2], objects[3]);
-        verify_ir_unmapped_builtin(&compiler, case.root.path())?;
+        verify_ir_canonical_builtin(&compiler, case.root.path())?;
     }
     Ok(())
 }
 
-fn verify_ir_unmapped_builtin(compiler: &Path, root: &Path) -> anyhow::Result<()> {
+fn verify_ir_canonical_builtin(compiler: &Path, root: &Path) -> anyhow::Result<()> {
     zero_stats();
     for name in ["unmapped-ir-a", "unmapped-ir-b"] {
         let cwd = root.join(name);
@@ -3322,11 +3325,16 @@ fn verify_ir_unmapped_builtin(compiler: &Path, root: &Path) -> anyhow::Result<()
             .args(["-o", "unit.o"])
             .assert()
             .success();
-        link_ir_oracle(compiler, &cwd, 0, Some(&input));
+        link_ir_oracle(
+            compiler,
+            &cwd,
+            0,
+            Some(Path::new("/__sccache/native/build/unit.c")),
+        );
     }
     get_stats(|info| {
-        assert_eq!(2, info.stats.cache_misses.all());
-        assert_eq!(0, info.stats.cache_hits.all());
+        assert_eq!(1, info.stats.cache_misses.all());
+        assert_eq!(1, info.stats.cache_hits.all());
     });
     Ok(())
 }
