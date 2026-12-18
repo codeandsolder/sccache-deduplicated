@@ -1675,7 +1675,7 @@ fn test_system_native_rust_parallelism() -> anyhow::Result<()> {
 fn verify_rust_parallelism(fixture: &mut WarmDistFixture) -> anyhow::Result<()> {
     let case = fixture.case()?;
     let cwd = case.root.path();
-    let compiler = which("rustc")?;
+    let compiler = harness::fixture_rustc()?;
     let mut source = File::create(cwd.join("parallel.rs"))?;
     writeln!(source, "pub struct A; impl A {{")?;
     for index in 0..32 {

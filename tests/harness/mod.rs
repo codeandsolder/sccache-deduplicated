@@ -35,6 +35,14 @@ pub const CUSTOM_SERVER_TOKEN_ENV: &str = "SCCACHE_TEST_CUSTOM_SERVER_TOKEN";
 
 #[cfg(feature = "dist-server")]
 mod seed;
+
+/// Select the exact Rust compiler admitted to the warm fixture input store.
+/// # Errors
+/// Returns an error if the prepared fixture seed cannot be read.
+#[cfg(feature = "dist-server")]
+pub fn fixture_rustc() -> anyhow::Result<PathBuf> {
+    Ok(seed::read_seed()?.rustc)
+}
 // Per-fixture endpoints avoid touching the managed build cache or other
 // distributed test processes on the host.
 #[cfg(all(unix, feature = "dist-server"))]

@@ -1021,6 +1021,7 @@ edition = "2021"
         .current_dir(&project)
         .args(["build", "--offline"])
         .env("RUSTC_WRAPPER", harness::sccache_path())
+        .env("RUSTC", harness::fixture_rustc()?)
         .env("CARGO_TARGET_DIR", "target")
         .env("SCCACHE_CONF", &case.config)
         .env("SCCACHE_CACHED_CONF", &case.cached_config)
@@ -1098,6 +1099,7 @@ fn main() {
             .args(["run", "--quiet", "--"])
             .arg(&project)
             .env("RUSTC_WRAPPER", harness::sccache_path())
+            .env("RUSTC", harness::fixture_rustc()?)
             .env("SCCACHE_CONF", cfg_path)
             .env("SCCACHE_CACHED_CONF", cached_cfg)
             .env(
@@ -1344,7 +1346,7 @@ unsafe extern "system" { fn GetTickCount() -> u32; }
 pub fn ticks() -> u32 { unsafe { GetTickCount() } }
 "#,
     );
-    let compiler = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let compiler = harness::fixture_rustc()?;
     let output = root.join("libraw.rlib");
     let compile = |explicit: bool| {
         let mut command = sccache_command();
@@ -1421,7 +1423,7 @@ use proc_macro::TokenStream;
 #[proc_macro] pub fn identity(input: TokenStream) -> TokenStream { input }
 ",
     );
-    let compiler = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let compiler = harness::fixture_rustc()?;
     let cases: &[(&str, &[&str])] = &[
         ("executable", &["--crate-type", "bin"]),
         ("implicit", &[]),
@@ -1519,7 +1521,7 @@ fn dist_rust_dependency_chain(
         "--emit=metadata,dep-info"
     };
     prepare_dependency_chain(&source, &target)?;
-    let compiler = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let compiler = harness::fixture_rustc()?;
     for name in ["first", "second", "third"] {
         let metadata = target.join(format!("lib{name}-regression.{extension}"));
         let predecessor = match name {
@@ -1674,7 +1676,7 @@ fn rust_cargo_split_root_proc_macro(fixture: &mut WarmDistFixture) -> Result<()>
         write_source(&dir, "Cargo.toml", manifest);
         write_source(&dir, "src/lib.rs", source);
     }
-    let compiler = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let compiler = harness::fixture_rustc()?;
     let version = std::process::Command::new(&compiler).arg("-vV").output()?;
     assert!(version.status.success());
     let version = String::from_utf8(version.stdout)?;
@@ -1693,6 +1695,7 @@ fn rust_cargo_split_root_proc_macro(fixture: &mut WarmDistFixture) -> Result<()>
             .arg("--target-dir")
             .arg(&target)
             .env("RUSTC_WRAPPER", harness::sccache_path())
+            .env("RUSTC", harness::fixture_rustc()?)
             .env("SCCACHE_CONF", cfg_path)
             .env("SCCACHE_CACHED_CONF", cached_cfg)
             .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
