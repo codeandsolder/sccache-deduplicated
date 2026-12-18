@@ -224,7 +224,15 @@ fn installed_sdk_files(
     tools: &BTreeSet<PathBuf>,
 ) -> Result<Vec<PathBuf>> {
     let database = PathBuf::from("/var/lib/dpkg/status");
-    let digest = native.installed_file_digests(&[database])?[0].id;
+    if !database.try_exists()? {
+        // Minimal caller images can supply the native compiler and sysroot
+        // without exposing a host package database. Use only visible entries.
+        return super::gnu_sdk::base_files();
+    }
+    let digest = native
+        .installed_file_digests(&[database])
+        .context("read installed Debian SDK database")?[0]
+        .id;
     let key =
         sccache_binary_codec::encoding().digest(b"rust-native-debian-sdk-v2", &(digest, tools))?;
     native.installed_tree_memo().memo_value(key, || {

@@ -15,6 +15,11 @@ mod declared;
 pub(super) use declared::DeclaredLink;
 mod driver;
 mod elf;
+#[cfg(all(
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod gnu_sdk;
 mod plugin_search;
 pub(super) mod relocation;
 
