@@ -659,19 +659,34 @@ impl CoffInputs {
     }
 }
 
-// Only explicit destinations are needed for the writable-directory plan.
-// Default names are located beside the primary compiler output.
-pub(super) fn explicit_output_paths(
+pub(super) fn declared_paths(
     words: Vec<OsString>,
     reproduce: Option<&Path>,
-) -> Result<BTreeSet<PathBuf>> {
+) -> Result<super::DeclaredPaths> {
     let mut plan = CoffInputs::parse(words)?;
     plan.select_reproduction(reproduce);
-    Ok(plan
-        .outputs
-        .into_values()
-        .chain(plan.pdb.destination)
-        .collect())
+    let mut files: BTreeSet<_> = plan
+        .files
+        .into_iter()
+        .chain(plan.direct_files)
+        .chain(plan.definition)
+        .chain(plan.native_definition)
+        .chain(plan.pdb.sources())
+        .collect();
+    files.extend(
+        plan.default_libraries
+            .into_iter()
+            .filter(|path| path.components().count() > 1),
+    );
+    Ok(super::DeclaredPaths {
+        files,
+        search: plan.search.into_iter().collect(),
+        outputs: plan
+            .outputs
+            .into_values()
+            .chain(plan.pdb.destination)
+            .collect(),
+    })
 }
 
 pub(super) fn ignores_environment(words: &[OsString]) -> Result<bool> {
@@ -777,7 +792,7 @@ impl Resolver<'_> {
             self.file_state,
             self.physical,
         )? {
-            InputPresence::Shadowed | InputPresence::Missing => Ok(RecordedInput::Absent),
+            InputPresence::Missing => Ok(RecordedInput::Absent),
             InputPresence::Generated => {
                 self.closure.paths.opaque = true;
                 self.possible_exports = true;
@@ -860,16 +875,6 @@ pub(super) fn discover(
     let mut closure = LinkClosure::default();
     plan.read_definitions(cwd, read_contents, &mut budget, &mut closure.snapshots)?;
     let search = plan.search_paths(cwd, configuration, physical, &mut closure)?;
-    // Direct names and the initial cwd candidate of positional files do
-    // not depend on archive extraction or ordered fallback searches.
-    super::preflight_paths(
-        cwd,
-        plan.direct_files
-            .iter()
-            .chain(&plan.files)
-            .map(PathBuf::as_path),
-        file_state,
-    )?;
     let mut resolver = Resolver {
         observed: configuration.missing == super::MissingInputPolicy::Observed,
         cwd,

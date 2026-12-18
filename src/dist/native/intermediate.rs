@@ -132,27 +132,6 @@ impl Read for RetainedSource {
     }
 }
 
-/// Authorize late retained inputs without locking an active action exchange.
-pub(crate) fn authorize_blobs(
-    session: Ticket,
-    blobs: &[crate::build_runtime::BlobRef],
-) -> Result<()> {
-    let mut connection = connection()?;
-    for batch in blobs.chunks(crate::protocol::MAX_INTERMEDIATE_AUTHORIZATION_BLOBS) {
-        ensure!(
-            matches!(
-                connection.transfer(TransferRequest::IntermediateAuthorize {
-                    session,
-                    blobs: batch.to_vec(),
-                })?,
-                TransferReply::Ack
-            ),
-            "unexpected intermediate authorization response"
-        );
-    }
-    Ok(())
-}
-
 /// Verified content provider for one private build namespace.
 pub struct Content {
     session: Ticket,
@@ -428,32 +407,6 @@ impl Destinations {
         }
         Ok(result)
     }
-    /// Late companions are ordinary named files. They use the verified
-    /// eager stream even inside a private FUSE namespace, avoiding a new
-    /// retention lease after the action has already been admitted.
-    pub(super) fn with_eager_companions(
-        &self,
-        companions: BTreeMap<String, PathBuf>,
-    ) -> Result<Self> {
-        let mut eager = self.eager.clone();
-        for (name, path) in companions {
-            ensure!(
-                !self.lazy.contains_key(&name) && eager.insert(name, path).is_none(),
-                "late linker companion overlaps delivery"
-            );
-        }
-        Ok(Self {
-            eager,
-            lazy: self.lazy.clone(),
-            installed: Mutex::new(
-                self.installed
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("early output map poisoned"))?
-                    .clone(),
-            ),
-        })
-    }
-
     pub(super) fn sessions(&self) -> BTreeSet<Ticket> {
         self.lazy.values().map(|(_, session)| *session).collect()
     }

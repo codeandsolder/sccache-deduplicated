@@ -170,8 +170,8 @@ pub use spec::{
 mod tree;
 pub mod wire;
 pub use identity::{
-    ActionFingerprint, ActionKey, ActionMode, Artifact, BlobIntegrityError, BlobRef, ContentId,
-    LocalUploadError, OutputKind, ResultId, ResultManifest, validate_blob_subset,
+    ActionFingerprint, ActionKey, ActionMode, Artifact, BlobIntegrityError, BlobRef, CapturedBytes,
+    ContentId, LocalUploadError, OutputKind, ResultId, ResultManifest, validate_blob_subset,
 };
 pub use tree::{
     TreeEntry, TreeId, TreeManifest, TreeMetadata, TreePartition, TreePath, TreeTimestamp,
@@ -275,8 +275,7 @@ pub mod sandbox;
 #[cfg(all(target_os = "linux", feature = "store"))]
 pub use execution::{
     CapturedExecution, CompilerCgroup, EarlyArtifact, EarlyArtifactObserver, ExecutionObserver,
-    ExecutionPhase, ExecutionPolicy, ExecutionTimings, LinkExecution, LinkExit, LinkReply,
-    LinkRequest, LiveLinker, acquire_execution_inputs, execute, execute_with_linker,
+    ExecutionPhase, ExecutionPolicy, ExecutionTimings, acquire_execution_inputs, execute,
     runtime_response_tree,
 };
 

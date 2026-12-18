@@ -1230,58 +1230,6 @@ impl ObservationSession {
         })
     }
 
-    /// Update the admitted topology under the same pathname permit as the
-    /// late-input installation.
-    pub(crate) fn extend_root(&self, next: &crate::TreeManifest) -> Result<()> {
-        let mut data = self
-            .shared
-            .lock()
-            .map_err(|_| anyhow::anyhow!("runtime observation lock poisoned"))?;
-        if let Some(live) = &mut data.live {
-            live.extend_root(next)?;
-        }
-        drop(data);
-        Ok(())
-    }
-
-    pub(crate) fn path_permit(&self) -> Result<PathPermit> {
-        self.gate.acquire()
-    }
-
-    /// The caller holds the pathname permit while inspecting and replaying
-    /// the namespace. Reserved blocking opens have not completed yet and
-    /// cannot change pathname topology.
-    #[cfg(feature = "mapping")]
-    pub(crate) fn shadowed_link_operands(
-        &self,
-        missing: &BTreeSet<ObservedPath>,
-    ) -> Result<BTreeSet<ObservedPath>> {
-        let data = self
-            .shared
-            .lock()
-            .map_err(|_| anyhow::anyhow!("runtime receipt lock poisoned"))?;
-        data.live
-            .as_ref()
-            .context("missing live namespace")?
-            .shadowed_link_operands(missing)
-    }
-
-    /// Record a successful worker-owned creation before releasing the
-    /// waiting compiler. Such mutations are outside the traced process tree.
-    pub(crate) fn created_node(&self, path: &BuildPath, mode: u32) -> Result<()> {
-        Receipt::new(self).record(&RuntimeObservation::Mutation {
-            path: ObservedPath::new(path.as_bytes().to_vec())?,
-            target: None,
-            kind: MutationKind::CreateNode { mode },
-            kernel_entries: BTreeMap::new(),
-            outcome: LookupOutcome::Success {
-                resolved: None,
-                link: None,
-                opened: None,
-            },
-        })
-    }
-
     /// Consume evidence only after every observed process has finished.
     ///
     /// # Errors

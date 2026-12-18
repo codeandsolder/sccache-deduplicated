@@ -100,7 +100,7 @@ pub enum Response {
 /// Maximum application payload in a transfer frame. The framing envelope
 /// stays well below the default 8 MiB IPC frame limit.
 pub const TRANSFER_CHUNK_BYTES: usize = 1024 * 1024;
-pub const NAMESPACE_PROTOCOL_VERSION: u32 = 53;
+pub const NAMESPACE_PROTOCOL_VERSION: u32 = 55;
 /// Bound authorization work and metadata per local IPC frame.
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 pub const MAX_INTERMEDIATE_AUTHORIZATION_BLOBS: usize = 256;
@@ -577,6 +577,8 @@ mod tests {
         let plan = CompilerPlanRequest {
             source: path(b"/source")?,
             registry: None,
+            environment_inputs: BTreeSet::new(),
+
             cargo_metadata: Some(CargoMetadataInputs {
                 cargo_home: path(b"/cargo")?,
                 files: BTreeSet::from([path(b"/source/Cargo.toml")?]),

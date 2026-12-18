@@ -78,13 +78,13 @@ jobs:
           esac
           rm "$archive"
       - name: Setup independent upstream compiler cache
-        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@366daa3cd9126c4c532ad4e43ac52eb538a96b69 # ci-release
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@4350560ea8ef6ebdb7f0230178e44563e12838be # ci-release
         with:
           rust-toolchain: ${{ steps.rust.outputs.name }}
           transfer-cache: false
-      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
-          tool: cargo-nextest@0.9.152
+          tool: cargo-nextest@0.9.154
       - name: Prepare identical native prerequisites
         shell: bash
         run: bash scripts/ci-prepare-linux-tests.sh --routine
@@ -136,7 +136,7 @@ jobs:
             -E 'test(=native_runtime_loader_bootstrap_executes_once) | test(=native_driver_wrapper_contracts)'
       - name: Finalize mandatory upstream compiler cache
         if: always()
-        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@366daa3cd9126c4c532ad4e43ac52eb538a96b69 # ci-release
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@4350560ea8ef6ebdb7f0230178e44563e12838be # ci-release
       - name: Preserve only the selected baseline state
         if: inputs.phase == 'prime'
         shell: bash

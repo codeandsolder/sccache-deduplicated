@@ -31,19 +31,3 @@ pub fn publish(
     store.publish(&fingerprint, &manifest, vec![stage], ActionMode::Refresh)?;
     Ok((fingerprint, manifest))
 }
-
-/// Valid distinct discovery receipts without an actual compiler process.
-pub fn discovery(marker: &[u8]) -> Result<crate::wire::DependencyDiscovery> {
-    use crate::{
-        BuildPath,
-        wire::{DependencyDiscovery, LinkRequest},
-    };
-    Ok(DependencyDiscovery(vec![LinkRequest {
-        arguments: vec![marker.to_vec()],
-        cwd: BuildPath::new(b"/work".to_vec())?,
-        environment: BTreeMap::new(),
-        responses: BTreeMap::new(),
-        snapshots: BTreeMap::new(),
-        existing_paths: BTreeMap::new(),
-    }]))
-}

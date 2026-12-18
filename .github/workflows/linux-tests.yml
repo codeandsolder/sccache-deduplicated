@@ -75,15 +75,15 @@ jobs:
         shell: bash
         run: echo "SCCACHE_SERVER_UDS=$RUNNER_TEMP/ci-compiler-sccache.sock" >> "$GITHUB_ENV"
       - name: Setup mandatory sccache
-        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@366daa3cd9126c4c532ad4e43ac52eb538a96b69 # ci-release
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@4350560ea8ef6ebdb7f0230178e44563e12838be # ci-release
         with:
           rust-toolchain: ${{ steps.rust.outputs.name }}
           cache-scope: sccache-native-tests
           transfer-cache: ${{ !startsWith(inputs.tier, 'release-') }}
       - name: Install pinned Nextest
-        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
-          tool: cargo-nextest@0.9.152
+          tool: cargo-nextest@0.9.154
       - name: Prepare test prerequisites
         shell: bash
         env:
@@ -197,7 +197,11 @@ jobs:
           echo 'deb [signed-by=/usr/share/keyrings/sccache-llvm-fixture.asc] https://apt.llvm.org/resolute/ llvm-toolchain-resolute-23 main' | sudo tee /etc/apt/sources.list.d/sccache-llvm-fixture.list
           policy=.
           if [[ -d .release-policy ]]; then policy=.release-policy; fi
-          bash "$policy/scripts/ci-install-ubuntu-packages.sh" --llvm-fixture 'clang-23=1:23.1.8~++20261201073802+07d1eed783f3-1~exp1~20261201193827.102'
+          # apt.llvm.org rotates snapshot builds within each major series.
+          # Qualify the current Clang 23 writer with the behavioral PCH test
+          # rather than requiring a snapshot that the feed no longer serves.
+          bash "$policy/scripts/ci-install-ubuntu-packages.sh" --llvm-fixture clang-23
+          dpkg-query -W -f='Clang qualification fixture: ${Version}\n' clang-23
           /usr/bin/clang-23 --version
 
       - name: Run selected test tier without coverage collection
@@ -235,4 +239,4 @@ jobs:
           bash .release-policy/scripts/ci-linux-test-suite.sh smoke "$RUNNER_TEMP/release-test-inputs/dist/sccache-linux-x86_64-v2"
       - name: Finalize mandatory sccache
         if: always()
-        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@366daa3cd9126c4c532ad4e43ac52eb538a96b69 # ci-release
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@4350560ea8ef6ebdb7f0230178e44563e12838be # ci-release

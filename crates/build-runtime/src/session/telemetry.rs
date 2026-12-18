@@ -17,9 +17,6 @@ pub enum AdmissionReason {
     Compile(CompileReason),
     InFlight,
     MissingInputs,
-    LookupMiss,
-    RepeatedLookupMiss,
-    Discovery,
 }
 
 impl AdmissionReason {
@@ -32,9 +29,6 @@ impl AdmissionReason {
             Self::Compile(CompileReason::Refresh) => "refresh",
             Self::InFlight => "in_flight",
             Self::MissingInputs => "missing_inputs",
-            Self::LookupMiss => "lookup_miss",
-            Self::RepeatedLookupMiss => "repeated_lookup_miss",
-            Self::Discovery => "discovery",
         }
     }
 }
@@ -53,15 +47,11 @@ pub(super) struct AdmissionCounters {
 impl AdmissionCounters {
     pub(super) fn record(&self, result: std::result::Result<AdmissionReason, &anyhow::Error>) {
         let counter = match result {
-            Ok(AdmissionReason::Hit | AdmissionReason::Discovery) => &self.hits,
+            Ok(AdmissionReason::Hit) => &self.hits,
             Ok(AdmissionReason::Compile(CompileReason::Refresh)) => &self.refreshes,
-            Ok(
-                AdmissionReason::Compile(
-                    CompileReason::MissingReceipt | CompileReason::OwnerUnavailable,
-                )
-                | AdmissionReason::LookupMiss
-                | AdmissionReason::RepeatedLookupMiss,
-            ) => &self.misses,
+            Ok(AdmissionReason::Compile(
+                CompileReason::MissingReceipt | CompileReason::OwnerUnavailable,
+            )) => &self.misses,
             Ok(AdmissionReason::InFlight) => &self.in_flight,
             Ok(AdmissionReason::MissingInputs) => &self.missing_inputs,
             Err(error) if error.is::<super::NativeServiceBusy>() => &self.busy,

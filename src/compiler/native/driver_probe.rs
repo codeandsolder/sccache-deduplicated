@@ -888,7 +888,7 @@ impl DriverProbe {
             &self.cwd,
             (Vec::new(), Vec::new()),
             transformer,
-            packaging,
+            (packaging, None),
             (
                 self.client.policy.platform,
                 &ContentId::of(b"native-source-query-v1"),
@@ -901,7 +901,6 @@ impl DriverProbe {
         plan.configure_delivery(stdin, false)?;
         let (result, key) = self.pool.block_on(Arc::clone(&self.client).execute(
             plan,
-            Arc::clone(&native.observed),
             self.mode,
             BTreeSet::new(),
             &self.pool,
@@ -1138,7 +1137,6 @@ impl DriverProbe {
             mounts,
             outputs,
             unkeyed_environment: BTreeSet::from([b"SOURCE_DATE_EPOCH".to_vec()]),
-            late_link: None,
             incremental_auxiliary: None,
             rust_argument_offset: None,
             incremental_toolchain: None,
@@ -1155,7 +1153,6 @@ impl DriverProbe {
         };
         let result = self.pool.block_on(Arc::clone(&self.client).execute_action(
             broker::ActionSubmission {
-                dependency_resolver: None,
                 spec,
                 mode: self.mode,
                 inputs,

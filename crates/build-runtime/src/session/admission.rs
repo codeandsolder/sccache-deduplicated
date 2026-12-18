@@ -34,7 +34,6 @@ pub(super) struct AdmissionState {
     attempt: Option<oneshot::Sender<()>>,
     negotiation: Option<Box<Negotiation>>,
     deadline: Option<Instant>,
-    replay_absences: BTreeMap<ActionKey, crate::store::AbsenceWitness>,
 }
 
 impl AdmissionState {
@@ -199,43 +198,6 @@ impl Claim {
         self.negotiation_deadline
             .and_then(|deadline| deadline.checked_sub(self.negotiation_timeout))
             .map(|started| started.elapsed())
-    }
-
-    fn replay_absence(&self, key: ActionKey) -> Result<Option<crate::store::AbsenceWitness>> {
-        let mut state = NativeSessions::lock(&self.session)?;
-        Self::ensure_active(&state)?;
-        let Phase::Admitting(admission) = &mut state.phase else {
-            unreachable!("active claim requires admission");
-        };
-        let witness = admission.replay_absences.remove(&key);
-        drop(state);
-        Ok(witness)
-    }
-
-    fn retain_replay_absence(
-        &self,
-        key: ActionKey,
-        witness: crate::store::AbsenceWitness,
-    ) -> Result<()> {
-        const MAX_REPLAY_ABSENCES: usize = 256;
-        let mut state = NativeSessions::lock(&self.session)?;
-        Self::ensure_active(&state)?;
-        let Phase::Admitting(admission) = &mut state.phase else {
-            unreachable!("active claim requires admission");
-        };
-        // Reservation-scoped memory, independently bounded from metadata
-        // negotiation. Dropping a witness only causes another real lookup.
-        if admission.replay_absences.len() >= MAX_REPLAY_ABSENCES {
-            admission
-                .replay_absences
-                .retain(|_, witness| witness.current());
-            if admission.replay_absences.len() >= MAX_REPLAY_ABSENCES {
-                admission.replay_absences.pop_first();
-            }
-        }
-        admission.replay_absences.insert(key, witness);
-        drop(state);
-        Ok(())
     }
 
     fn observe(&self, observation: crate::FlightObservation) -> Result<()> {
@@ -463,10 +425,6 @@ impl NativeSessions {
             .await
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one admission transaction owns result lookup, lease publication and compiler negotiation"
-    )]
     async fn admit_inner(
         self: &Arc<Self>,
         claim: &Claim,
@@ -485,56 +443,7 @@ impl NativeSessions {
         }
         let fingerprint = request.action_fingerprint()?;
         let key = fingerprint.key()?;
-        let discovers = request.discovers_dependencies();
-        ensure!(
-            discovers || policy.rejected_discoveries.is_empty(),
-            "resolved admission cannot exclude discovery receipts"
-        );
-        let admission = if policy.lookup_only {
-            ensure!(
-                !discovers && policy.mode == crate::ActionMode::Reuse && declared.is_empty(),
-                "lookup-only admission requires a resolved reuse request without input declarations"
-            );
-            match self
-                .results
-                .probe_exact(key, claim.replay_absence(key)?)
-                .await?
-            {
-                crate::owner_results::ExactProbe::Available(admission) => admission,
-                crate::owner_results::ExactProbe::Missing {
-                    owner,
-                    absence,
-                    repeated,
-                } => {
-                    if let Some(witness) = absence {
-                        claim.retain_replay_absence(key, witness)?;
-                    }
-                    let owner = owner.map(|(previous, evidence)| {
-                        AdmissionOwnerEvidence::Unavailable { previous, evidence }
-                    });
-                    return Ok(AdmissionDecision {
-                        action: key,
-                        reply: NativeAdmission::LookupMiss,
-                        reason: if repeated {
-                            AdmissionReason::RepeatedLookupMiss
-                        } else {
-                            AdmissionReason::LookupMiss
-                        },
-                        owner,
-                        negotiation_elapsed: None,
-                    });
-                }
-            }
-        } else {
-            self.results
-                .admit_selected(
-                    trace,
-                    fingerprint,
-                    policy.mode,
-                    discovers.then_some(&policy.rejected_discoveries),
-                )
-                .await?
-        };
+        let admission = self.results.admit(trace, fingerprint, policy.mode).await?;
         let (reply, reason, owner) = match admission {
             OwnerAdmission::InFlight(observation) => {
                 let reply = NativeAdmission::InFlight {
@@ -548,7 +457,6 @@ impl NativeSessions {
                 // Owner discovery already verified the full immutable
                 // manifest and its closure. Only the request's contract and
                 // session resource limits remain to be checked here.
-                ensure!(!discovers, "unresolved request returned exact result");
                 request.validate_output_contract(lease.manifest())?;
                 let logical_bytes = self.validate_result_limits(&lease.verified_manifest())?;
                 ensure!(lease.valid(), NativeLeaseRejected::Expired);
@@ -571,17 +479,6 @@ impl NativeSessions {
                     },
                     AdmissionReason::Hit,
                     Some(owner),
-                )
-            }
-            OwnerAdmission::Discovery { generation, bytes } => {
-                ensure!(
-                    discovers && policy.mode == crate::ActionMode::Reuse && declared.is_empty(),
-                    "unexpected discovery metadata admission"
-                );
-                (
-                    NativeAdmission::Discovery { generation, bytes },
-                    AdmissionReason::Discovery,
-                    None,
                 )
             }
             OwnerAdmission::Compile(mut permit) => {
@@ -645,8 +542,7 @@ impl NativeSessions {
                     added.push(id);
                 })?;
             if missing.is_empty() {
-                let inputs =
-                    sessions.validate_action_inputs(&request, partial.inputs, false, |_| Ok(()))?;
+                let inputs = sessions.validate_action_inputs(&request, partial.inputs)?;
                 let mut charge = partial.charge;
                 let capacity = match Arc::clone(&sessions.session_slots).try_acquire_owned() {
                     Ok(capacity) => Some(capacity),
@@ -932,18 +828,7 @@ fn negotiation_bytes(
                     .early_outputs
                     .len()
                     .saturating_mul(2 * size_of::<String>()),
-            )
-            .saturating_add(
-                policy
-                    .rejected_discoveries
-                    .len()
-                    .saturating_mul(2 * size_of::<u64>()),
-            )
-            .saturating_add(request.late_link.as_ref().map_or(0, |link| {
-                link.relay_arguments
-                    .len()
-                    .saturating_mul(2 * size_of::<Vec<u8>>())
-            }));
+            );
         usize::try_from(sccache_binary_codec::encoding().encoded_size(&(request, policy))?)?
             .saturating_mul(2)
             .saturating_add(nodes)
@@ -972,9 +857,6 @@ fn pending_action(
     prepared_placement: Option<Arc<PlacementInputs>>,
 ) -> Phase {
     Phase::Pending(Box::new(PendingAction {
-        dependency: request
-            .discovers_dependencies()
-            .then(|| super::dependency::DependencyState::new(&request)),
         recompute,
         request,
         permit,

@@ -641,7 +641,7 @@ fn generic_selection_uses_function_prototype_structure() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().to_owned();
     std::fs::write(root.join("api.h"), "typedef unsigned long size_t;\ntypedef int (*compare_t)(const void *, const void *, void *);\nextern void sort(void *, size_t, size_t, compare_t, void *);\n").unwrap();
-    profile.include_dirs.push(root.clone());
+    profile.include_dirs.push(root);
     profile.header_index = Some(HeaderConfig {
         complete_predefines: true,
         ..HeaderConfig::default()

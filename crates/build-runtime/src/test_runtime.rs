@@ -164,7 +164,6 @@ pub struct TestAttempt {
 /// #     incremental_auxiliary: None,
 /// #     rust_argument_offset: None,
 /// #     incremental_toolchain: None,
-/// #     late_link: None,
 /// #     early_outputs: std::collections::BTreeSet::new(),
 /// #     compiler_result: None, working_inputs: BTreeSet::new(), scratch: BTreeSet::new(),
 /// #     platform: ContentId::of(b"example-runtime-v1"),

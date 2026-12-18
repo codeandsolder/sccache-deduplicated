@@ -25,7 +25,7 @@ use sccache::{
 /// Discover actual compiler installations, not the checkout or its build
 /// outputs. Only installed compiler binaries and libraries are retained.
 /// The receiver still discovers its own exact tree and checks content IDs.
-fn toolchain_inputs() -> Result<ToolchainPackageBuilder> {
+fn toolchain_inputs(sysroot: &Path) -> Result<ToolchainPackageBuilder> {
     let mut builder = ToolchainPackageBuilder::new();
     for compiler in ["gcc", "g++", "clang", "clang++", "cc", "c++"] {
         let Ok(path) = which::which(compiler) else {
@@ -63,12 +63,6 @@ fn toolchain_inputs() -> Result<ToolchainPackageBuilder> {
         }
     }
 
-    // Rustup's proxy is not the selected compiler. Its real sysroot includes
-    // the host LLVM/rustc DSOs and every installed target's standard libraries.
-    let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-    let output = Command::new(rustc).args(["--print", "sysroot"]).output()?;
-    ensure!(output.status.success(), "discover installed Rust sysroot");
-    let sysroot = PathBuf::from(String::from_utf8(output.stdout)?.trim()).canonicalize()?;
     for name in ["rustc", "clippy-driver"] {
         let path = sysroot.join("bin").join(name);
         if path.is_file() {
@@ -100,14 +94,53 @@ fn toolchain_inputs() -> Result<ToolchainPackageBuilder> {
     Ok(builder)
 }
 
-fn prepare(seed: &Path) -> Result<TreeId> {
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct FixtureSeed {
+    tree: TreeId,
+    pub rustc: PathBuf,
+}
+
+fn discover_rustc() -> Result<PathBuf> {
+    // Rustup's proxy is not the selected compiler. Its real sysroot includes
+    // the host LLVM/rustc DSOs and every installed target's standard libraries.
+    let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let output = Command::new(rustc).args(["--print", "sysroot"]).output()?;
+    ensure!(output.status.success(), "discover installed Rust sysroot");
+    let sysroot = PathBuf::from(String::from_utf8(output.stdout)?.trim()).canonicalize()?;
+    let rustc = sysroot.join("bin/rustc");
+    ensure!(rustc.is_file(), "seed compiler is missing");
+    Ok(rustc)
+}
+
+fn seed_name() -> String {
+    format!("fixture-toolchain-inputs-v2-{CACHE_EPOCH}")
+}
+
+/// The exact executable whose bytes were admitted to the shared input seed.
+/// Native workspace tests select it explicitly, never a release alias or
+/// Rustup proxy. Managed release acquisition has its own integration test.
+pub fn read_seed() -> Result<FixtureSeed> {
+    let marker = fixture_directory()?.join(seed_name()).join("ready.json");
+    let seed: FixtureSeed = serde_json::from_reader(File::open(marker)?)?;
+    ensure!(seed.rustc.is_file(), "seed compiler disappeared");
+    Ok(seed)
+}
+
+fn prepare(seed: &Path) -> Result<FixtureSeed> {
     let start = Instant::now();
     if seed.exists() {
         fs::remove_dir_all(seed)?;
     }
     fs::create_dir_all(seed)?;
     let store = NativeStore::open(&seed.join("store"))?;
-    let mapping = toolchain_inputs()?.into_native_mapping()?.prepare()?;
+    let rustc = discover_rustc()?;
+    let sysroot = rustc
+        .parent()
+        .and_then(Path::parent)
+        .context("missing seed sysroot")?;
+    let mapping = toolchain_inputs(sysroot)?
+        .into_native_mapping()?
+        .prepare()?;
     let lease = mapping.import(&store)?;
     let id = lease.id();
     let (catalog, report) = InstallationCatalog::from_prepared(&mapping)?;
@@ -132,9 +165,10 @@ fn prepare(seed: &Path) -> Result<TreeId> {
     // A killed preparation has no ready marker. The next lock owner rebuilds
     // it instead of treating a partial store as the reusable inventory.
     let mut marker = tempfile::NamedTempFile::new_in(seed)?;
-    serde_json::to_writer(&mut marker, &id)?;
+    let selection = FixtureSeed { tree: id, rustc };
+    serde_json::to_writer(&mut marker, &selection)?;
     marker.persist(seed.join("ready.json"))?;
-    Ok(id)
+    Ok(selection)
 }
 
 fn fixture_directory() -> Result<PathBuf> {
@@ -301,7 +335,7 @@ pub fn zero_core_node(
 /// fixture, including callers that run inside a mount namespace.
 pub fn copy_catalog(fixture: &Path) -> Result<PathBuf> {
     let source = fixture_directory()?
-        .join(format!("fixture-toolchain-inputs-{CACHE_EPOCH}"))
+        .join(seed_name())
         .join("installation.catalog");
     let destination = fixture.join("fixture-installation.catalog");
     fs::copy(source, &destination)?;
@@ -349,7 +383,7 @@ pub fn service_command(binary: impl AsRef<Path>) -> Command {
 pub fn initialize(destination: &Path, space: SpacePolicy) -> Result<()> {
     let start = Instant::now();
     let build = fixture_directory()?;
-    let seed = build.join(format!("fixture-toolchain-inputs-{CACHE_EPOCH}"));
+    let seed = build.join(seed_name());
     // Independent destination setup does not need exclusive seed access.
     let target_started = Instant::now();
     let target = NativeStore::open_managed(CACHE_EPOCH, destination, destination, space)?;
@@ -360,20 +394,21 @@ pub fn initialize(destination: &Path, space: SpacePolicy) -> Result<()> {
         .write(true)
         .create(true)
         .truncate(false)
-        .open(build.join(format!("fixture-toolchain-inputs-{CACHE_EPOCH}.lock")))?;
+        .open(build.join(format!("{}.lock", seed_name())))?;
     lock.lock()?;
     let lock_wait = lock_started.elapsed();
     let source_started = Instant::now();
     let marker = seed.join("ready.json");
-    let id = if marker.is_file() && seed.join("installation.catalog").is_file() {
-        serde_json::from_reader(File::open(marker)?)?
+    let selection: FixtureSeed = if marker.is_file() && seed.join("installation.catalog").is_file()
+    {
+        read_seed()?
     } else {
         prepare(&seed)?
     };
     let source = NativeStore::open(&seed.join("store"))?;
     let source_open = source_started.elapsed();
     let import_started = Instant::now();
-    target.seed_input_tree(&source, id)?;
+    target.seed_input_tree(&source, selection.tree)?;
     let seed_import = import_started.elapsed();
     // The source database is exclusive too; close it before releasing the
     // external lock so the next process can open it immediately.

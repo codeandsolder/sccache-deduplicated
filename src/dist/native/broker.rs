@@ -21,7 +21,7 @@ use crate::{
     build_runtime::{
         ActionMode, BlobRef, ContentId, ExecutionSpec, PreparedTree, ResultManifest, TreeId,
         TreeManifest,
-        wire::{EarlyArtifactReceipt, LinkOutputs, NativeRunResult, Ticket},
+        wire::{EarlyArtifactReceipt, NativeRunResult, Ticket},
     },
     client::{SharedConnection, connection_task},
     protocol::{NativeNamespacePolicy, TransferReply, TransferRequest},
@@ -46,7 +46,6 @@ pub use pipe::{DaemonStream, NativeExchange};
 
 #[derive(Serialize, Deserialize)]
 enum Event<'a> {
-    DependencyDemand(Box<crate::build_runtime::wire::DependencyDemand>),
     Progress(NativeProgress),
     EarlyArtifact(EarlyArtifactReceipt),
     NeedTree(TreeId),
@@ -130,33 +129,9 @@ struct RemoteInputs<'a> {
     limit: u64,
     trace: Option<crate::latency_trace::TraceContext>,
     early: EarlyGroups,
-    link_outputs: LinkOutputs,
 }
 
 impl InputProvider for RemoteInputs<'_> {
-    fn resolve_dependency(
-        &mut self,
-        demand: &crate::build_runtime::wire::DependencyDemand,
-    ) -> Result<crate::build_runtime::wire::DependencyResolution> {
-        send(
-            self.stream,
-            &Event::DependencyDemand(Box::new(demand.clone())),
-            self.limit,
-        )?;
-        let resolution: crate::build_runtime::wire::DependencyResolution =
-            receive(self.stream, self.limit)?;
-        self.link_outputs.clone_from(&resolution.outputs);
-        Ok(resolution)
-    }
-
-    fn reset_dependencies(&mut self) {
-        self.link_outputs.clear();
-    }
-
-    fn link_outputs(&self) -> Option<&LinkOutputs> {
-        Some(&self.link_outputs)
-    }
-
     fn trace_context(&self) -> Option<crate::latency_trace::TraceContext> {
         self.trace
     }
@@ -251,10 +226,6 @@ fn validate_offer(
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "one connection owns the result delivery protocol and its state transitions"
-)]
 fn serve_inner(
     client: &NativeCacheClient,
     policy: &NativeNamespacePolicy,
@@ -279,7 +250,6 @@ fn serve_inner(
         limit: policy.max_metadata_bytes,
         trace,
         early,
-        link_outputs: BTreeMap::new(),
     };
     let mut outcome = client.acquire_action(&spec, &mut inputs, &build_policy, &selected)?;
     loop {
@@ -297,15 +267,8 @@ fn serve_inner(
                 mut delivery,
                 manifest,
             } => {
-                let effective_spec = inputs.effective_spec(&spec)?;
-                let mut selected = selected.clone();
-                selected.extend(inputs.link_outputs.keys().cloned());
-                let blobs = validate_manifest(
-                    &effective_spec,
-                    &manifest,
-                    policy.max_result_bytes,
-                    Some(&selected),
-                )?;
+                let blobs =
+                    validate_manifest(&spec, &manifest, policy.max_result_bytes, Some(&selected))?;
                 let renewal = delivery.renewal(build_policy.renewal_interval)?;
                 send(
                     inputs.stream,
@@ -335,7 +298,6 @@ fn serve_inner(
                         "invalid missing result closure"
                     );
                     if manifest.success()
-                        && !spec.discovers_dependencies()
                         && let Some(replacement) = delivery.consider_recompute(
                             &spec,
                             missing,
@@ -440,7 +402,6 @@ fn serve_result_bytes(
 }
 
 pub struct ActionSubmission {
-    pub(crate) dependency_resolver: Option<super::client::OriginDependencyResolver>,
     pub spec: ExecutionSpec,
     pub mode: ActionMode,
     pub inputs: Vec<PreparedTree>,
@@ -459,7 +420,6 @@ pub async fn run_action(
     submission: ActionSubmission,
 ) -> Result<NativeBuildResult> {
     let ActionSubmission {
-        dependency_resolver,
         spec,
         mode,
         inputs,
@@ -483,8 +443,7 @@ pub async fn run_action(
     let cancellation = action.cancellation().clone().drop_guard();
     let result = connection_task(connection, move |connection| {
         crate::server::activity::sync_scope(activity, || {
-            let mut inputs =
-                LocalInputs::new(&spec, &inputs)?.with_dependency_resolver(dependency_resolver);
+            let inputs = LocalInputs::new(&spec, &inputs)?;
             let destinations = verify_destinations(&spec, &destinations)?;
             ensure!(
                 matches!(
@@ -498,7 +457,7 @@ pub async fn run_action(
                 &policy,
                 &spec,
                 &build_policy,
-                &mut inputs,
+                &inputs,
                 &destinations,
                 retained,
             );
@@ -552,12 +511,11 @@ fn run_inner(
     policy: &NativeNamespacePolicy,
     spec: &ExecutionSpec,
     build_policy: &NativeBuildPolicy,
-    inputs: &mut LocalInputs<'_>,
+    inputs: &LocalInputs<'_>,
     destinations: &BTreeMap<String, PathBuf>,
     retained: BTreeSet<crate::build_runtime::wire::Ticket>,
 ) -> Result<NativeBuildResult> {
     let limit = policy.max_metadata_bytes;
-    let initial_destinations = destinations;
     let destinations = super::intermediate::Destinations::new(
         spec,
         destinations.clone(),
@@ -590,17 +548,10 @@ fn run_inner(
         match event {
             Event::Ready { source, manifest } => {
                 crate::server::activity::phase(crate::server::activity::Phase::RestoreOutputs);
-                let effective_spec = inputs.effective_spec(spec)?;
-                let late_destinations = inputs.final_destinations(
-                    &effective_spec,
-                    initial_destinations,
-                    &destinations,
-                )?;
-                let final_destinations = late_destinations.as_ref().unwrap_or(&destinations);
                 let (prepared, _) = prepare_result(
-                    &effective_spec,
+                    spec,
                     &manifest,
-                    &final_destinations.eager,
+                    &destinations.eager,
                     inputs,
                     policy.max_result_bytes,
                     delivery_umask,
@@ -634,7 +585,7 @@ fn run_inner(
                     stream,
                     prepared,
                     limit,
-                    final_destinations,
+                    &destinations,
                     &manifest,
                     delivery_umask,
                 )?;
@@ -769,7 +720,7 @@ struct EarlyInstall<'a> {
 
 fn receive_result_event(
     stream: &mut pipe::CallerStream<'_>,
-    inputs: &mut LocalInputs<'_>,
+    inputs: &LocalInputs<'_>,
     buffer: &mut [u8],
     limit: u64,
     event_limit: u64,
@@ -778,10 +729,6 @@ fn receive_result_event(
     loop {
         match receive(stream, event_limit)? {
             Event::Progress(progress) => progress.apply(),
-            Event::DependencyDemand(demand) => {
-                let resolution = inputs.resolve_dependency(&demand)?;
-                send(stream, &resolution, limit)?;
-            }
             Event::EarlyArtifact(receipt) => {
                 ensure!(
                     receipt.blob.size <= early.max_result_bytes,
@@ -868,7 +815,6 @@ mod tests {
                     limit,
                     trace: None,
                     early: BTreeMap::new(),
-                    link_outputs: BTreeMap::new(),
                 };
                 let source = inputs.open_blob(tree, blob)?.context("missing input")?;
                 let mut received = Vec::new();
@@ -918,7 +864,6 @@ mod tests {
                     limit,
                     trace: None,
                     early: BTreeMap::new(),
-                    link_outputs: BTreeMap::new(),
                 };
                 let source_reader = inputs.open_blob(tree, source)?.context("missing input")?;
                 let mut received = Vec::new();

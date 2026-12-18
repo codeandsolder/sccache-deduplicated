@@ -154,6 +154,31 @@ impl Probe {
         self.read(stdout).map(|(outputs, _)| outputs)
     }
 
+    /// Pretty-printing honors -o even in a no-codegen invocation. Consume
+    /// that private source output before reading the dependency records.
+    /// The dependency rules still identify the real output filenames.
+    pub(super) fn take_expanded_source(&self, stdout: Vec<u8>) -> Result<Vec<u8>> {
+        let path = self
+            .arguments
+            .iter()
+            .rev()
+            .find_map(|arg| match arg.get_data() {
+                Some(OutputFile(path)) => Some(path),
+                _ => None,
+            });
+        if let Some(path) = path.filter(|path| *path != Path::new("-")) {
+            ensure!(
+                path.starts_with(self.scratch.path()),
+                "expanded output is not private"
+            );
+            let source = fs::read(path)?;
+            fs::remove_file(path)?;
+            Ok(source)
+        } else {
+            Ok(stdout)
+        }
+    }
+
     /// The no-codegen invocation writes only dep-info. Read it once and
     /// return both its output rules and the dependency records.
     pub(super) fn read(&self, stdout: &[u8]) -> Result<(Vec<String>, String)> {

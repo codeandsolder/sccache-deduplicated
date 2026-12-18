@@ -18,13 +18,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
-use std::{
-    borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
-    ffi::OsString,
-    path::PathBuf,
-    sync::Arc,
-};
+use std::{borrow::Cow, collections::BTreeSet, ffi::OsString, path::PathBuf, sync::Arc};
 
 #[derive(Debug, Clone)]
 pub struct LinkHasher {
@@ -154,9 +148,6 @@ impl LinkCompilation {
             arguments,
             cwd: cwd.clone(),
             environment: environment.iter().cloned().collect(),
-            responses: BTreeMap::new(),
-            live: None,
-            existing_paths: BTreeMap::new(),
         };
         let (
             DirectDriverPlan {
