@@ -16,6 +16,71 @@ use crate::build_runtime::{
     InstallationManifest, PackageIdentity, PackageOrigin, PackageReceipt, PackageSource,
 };
 
+#[derive(Debug)]
+pub struct PackageUpstreamUnavailable;
+
+impl std::fmt::Display for PackageUpstreamUnavailable {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("package upstream not configured")
+    }
+}
+
+impl std::error::Error for PackageUpstreamUnavailable {}
+
+const PACKAGE_UPSTREAM_UNAVAILABLE: u16 = 421;
+
+fn package_upstream_unavailable(error: &anyhow::Error) -> bool {
+    error.is::<PackageUpstreamUnavailable>()
+        || response_has_status(error, PACKAGE_UPSTREAM_UNAVAILABLE)
+}
+
+fn response_has_status(error: &anyhow::Error, status: u16) -> bool {
+    error
+        .downcast_ref::<wreq::Error>()
+        .and_then(wreq::Error::status)
+        .is_some_and(|actual| actual.as_u16() == status)
+}
+
+#[cfg(feature = "dist-server")]
+pub fn validate_rust_manifest_path(path: &str) -> Result<()> {
+    let relative = path
+        .strip_prefix("dist/")
+        .context("invalid Rust distribution path")?;
+    let (date, file) = relative
+        .rsplit_once('/')
+        .map_or((None, relative), |(date, file)| (Some(date), file));
+    let channel = file
+        .strip_prefix("channel-rust-")
+        .and_then(|name| name.strip_suffix(".toml"))
+        .context("invalid Rust release manifest name")?;
+    let named = matches!(channel, "stable" | "beta" | "nightly");
+    if let Some(date) = date {
+        let bytes = date.as_bytes();
+        ensure!(
+            named
+                && bytes.len() == 10
+                && bytes.iter().enumerate().all(|(i, b)| {
+                    if matches!(i, 4 | 7) {
+                        *b == b'-'
+                    } else {
+                        b.is_ascii_digit()
+                    }
+                }),
+            "invalid dated Rust release manifest path"
+        );
+    } else {
+        ensure!(
+            named
+                || ((2..=3).contains(&channel.split('.').count())
+                    && channel
+                        .split('.')
+                        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))),
+            "invalid Rust release manifest channel"
+        );
+    }
+    Ok(())
+}
+
 /// An original archive checksum and a relative path within a named,
 /// administrator-configured repository. Never a caller-supplied download URL.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,15 +297,49 @@ impl PackageView for InstallationManifest {
 impl NativeCacheClient {
     #[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
     pub(crate) fn rust_release_manifest(&self, path: &str) -> Result<Vec<u8>> {
-        let (local, sender) = self
-            .local_worker(self.identity)?
-            .context("Rust toolchain provisioning requires a local node package service")?;
-        let service = local.package(sender)?;
-        crate::http_client::io_runtime()?.block_on(service.origin_access().0.read_metadata(
-            "rust",
-            path,
-            64 * 1024 * 1024,
-        ))
+        validate_rust_manifest_path(path)?;
+        crate::http_client::io_runtime()?.block_on(async {
+            let local = self.local_content.as_ref().map(super::LocalContent::peer);
+            if let Some((worker, sender)) = self.local_worker(self.identity)? {
+                match worker
+                    .package(sender)?
+                    .origin_access()
+                    .0
+                    .read_metadata("rust", path, 64 * 1024 * 1024)
+                    .await
+                {
+                    Ok(bytes) => return Ok(bytes),
+                    Err(error) if package_upstream_unavailable(&error) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            // A node with no Rust egress can still use an already enrolled
+            // authority. The remote node independently enforces the same
+            // manifest-only request and its own configured Rust origin.
+            let order = crate::build_runtime::ContentId::of(path.as_bytes());
+            for worker in self
+                .package_workers(PackageIdentity {
+                    sha256: order.0,
+                    compression: crate::build_runtime::PackageCompression::Tar,
+                })
+                .await?
+            {
+                if Some(worker.0) == local {
+                    continue;
+                }
+                match self
+                    .package_control(&worker, "rust_release_manifest", &path)
+                    .await
+                {
+                    Ok(bytes) => return Ok(bytes),
+                    Err(error)
+                        if package_upstream_unavailable(&error)
+                            || response_has_status(&error, 404) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(PackageUpstreamUnavailable.into())
+        })
     }
 
     async fn package_workers(&self, identity: PackageIdentity) -> Result<Vec<PackageWorker>> {
@@ -413,13 +512,26 @@ impl NativeCacheClient {
                 reused: true,
             }
         } else {
-            let worker = available.first().context("no package worker available")?;
-            self.acquire_from_worker(worker, locator).await?
+            self.acquire_from_available(&available, locator).await?
         };
         result
             .package
             .verify(locator.identity, locator.expected_size)?;
         Ok(result)
+    }
+
+    async fn acquire_from_available<R: PackageView>(
+        &self,
+        workers: &[PackageWorker],
+        locator: &PackageLocator,
+    ) -> Result<PackageAcquisition<R>> {
+        for worker in workers {
+            match self.acquire_from_worker(worker, locator).await {
+                Err(error) if package_upstream_unavailable(&error) => {}
+                result => return result,
+            }
+        }
+        Err(PackageUpstreamUnavailable.into())
     }
 
     async fn acquire_from_worker<R: PackageView>(
@@ -597,6 +709,27 @@ impl NativeCacheClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "dist-server")]
+    #[test]
+    fn fleet_rust_metadata_path_is_manifest_only() {
+        for path in [
+            "dist/channel-rust-stable.toml",
+            "dist/channel-rust-1.99.0.toml",
+            "dist/2026-12-10/channel-rust-nightly.toml",
+        ] {
+            assert!(validate_rust_manifest_path(path).is_ok(), "{path}");
+        }
+        for path in [
+            "https://example.com/dist/channel-rust-nightly.toml",
+            "dist/../channel-rust-nightly.toml",
+            "dist/2026-12-10/channel-rust-1.99.0.toml",
+            "dist/channel-rust-nightly.toml.sha256",
+            "dist/2026-12-10/clippy-nightly-x86_64-unknown-linux-gnu.tar.xz",
+        ] {
+            assert!(validate_rust_manifest_path(path).is_err(), "{path}");
+        }
+    }
 
     fn check_source(view: &impl PackageView, source: PackageSource) -> Result<()> {
         use crate::build_runtime::PackageCompression;

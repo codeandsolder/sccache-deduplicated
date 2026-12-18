@@ -136,7 +136,7 @@ fn native_managed_release_acquisition_and_offline_reuse() -> Result<()> {
             timeout_secs: 30,
         },
     )]);
-    let fleet = Fleet::start(root, repositories.clone())?;
+    let fleet = Fleet::start(root, repositories)?;
     let mut service = LocalService::start_with_origin(
         root,
         &fleet,
@@ -146,7 +146,9 @@ fn native_managed_release_acquisition_and_offline_reuse() -> Result<()> {
         super::ConnectionLimits::default(),
         |origin| {
             origin.package_import = Some(package_limits(true));
-            origin.package_upstreams = repositories;
+            // The submission node has no Rust upstream. Only the enrolled
+            // remote worker can access official distribution metadata.
+            assert!(origin.package_upstreams.is_empty());
         },
     )?;
     let workspace = root.join("workspace");

@@ -53,6 +53,8 @@ pub use batch::map_bounded;
 pub use package::{
     PackageAcquisition, PackageLocator, validate_upstream_base, validate_upstream_name,
 };
+#[cfg(feature = "dist-server")]
+pub(crate) use package::{PackageUpstreamUnavailable, validate_rust_manifest_path};
 #[cfg(any(
     feature = "dist-server",
     all(target_os = "linux", feature = "native-store")

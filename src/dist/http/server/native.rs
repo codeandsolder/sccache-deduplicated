@@ -39,8 +39,10 @@ use crate::{
     dist::native::{
         BlobSourceRequest, CommitRequest, InputPrefetchRequest, ManifestRequest,
         PackageAcquisition, PackageDiscoverRequest, PackageLocator, PackagePinRequest,
-        PackageUpstreams, RetainRequest, ScheduleRequest, StatusRequest, codec,
+        PackageUpstreamUnavailable, PackageUpstreams, RetainRequest, ScheduleRequest,
+        StatusRequest, codec,
         ingress::{receive_blob, receive_package},
+        validate_rust_manifest_path,
     },
 };
 
@@ -311,6 +313,21 @@ pub(super) async fn package_response(
         return StatusCode::FORBIDDEN.into_response();
     }
     let result = async {
+        if operation == "rust_release_manifest" {
+            let bytes = request.read_bounded(limit.min(4096)).await?;
+            let path: String = decode_metadata(&bytes, limit.min(4096))?;
+            validate_rust_manifest_path(&path)?;
+            let manifest = service
+                .origin_access()
+                .0
+                .read_metadata(
+                    "rust",
+                    &path,
+                    limit.min(64 * 1024 * 1024).saturating_sub(16),
+                )
+                .await?;
+            return encode(&manifest, limit);
+        }
         let rust = operation.starts_with("rust_");
         let tree = operation.starts_with("package_tree_");
         let acquire = operation.ends_with("_acquire");
@@ -2094,6 +2111,11 @@ fn native_response(operation: &str, result: Result<Response>) -> Response {
         Err(error) if error.is::<NativeServiceBusy>() => {
             (StatusCode::SERVICE_UNAVAILABLE, "native service busy").into_response()
         }
+        Err(error) if error.is::<PackageUpstreamUnavailable>() => (
+            StatusCode::MISDIRECTED_REQUEST,
+            "package upstream not configured",
+        )
+            .into_response(),
         Err(error) if error.is::<NativeLeaseRejected>() => {
             match error.downcast_ref::<NativeLeaseRejected>() {
                 Some(NativeLeaseRejected::Expired) => {
