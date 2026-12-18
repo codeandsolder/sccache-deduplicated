@@ -284,6 +284,7 @@ impl RustHasher {
                 crate_link_paths: self.parsed_args.crate_link_paths.clone(),
                 clippy_policy_dirs,
                 observed_dirs,
+                membership: Default::default(),
                 crate_name: self.parsed_args.crate_name.clone(),
                 cwd,
                 env_vars,
