@@ -15,6 +15,7 @@ mod declared;
 pub(super) use declared::DeclaredLink;
 mod driver;
 mod elf;
+mod plugin_search;
 pub(super) mod relocation;
 
 use crate::{
@@ -1419,6 +1420,13 @@ impl LinkInputs {
         };
         let mut closure =
             self.discover_link_closure(&driver, capture, driver.search.clone(), &generated)?;
+        if driver.plugin_loader != driver::PluginLoader::Ignored {
+            closure.files.extend(plugin_search::declared_runpath_inputs(
+                &capture.cwd,
+                &closure.plugins,
+                |path| self.physical(path),
+            )?);
+        }
         let preserve_search =
             preserve_search || closure.incomplete || driver.compilation.incomplete;
         let environment_layout = native
