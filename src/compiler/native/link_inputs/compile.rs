@@ -87,7 +87,12 @@ fn add_assembler_sources(
         if assembler_information_stage(program, args) {
             continue;
         }
-        if !(external_assembler(program) || args.first().is_some_and(|arg| arg == "-cc1as")) {
+        let llvm_ir = args.first().is_some_and(|arg| arg == "-cc1")
+            && args.windows(2).any(|p| p[0] == "-x" && p[1] == "ir");
+        if !(llvm_ir
+            || external_assembler(program)
+            || args.first().is_some_and(|arg| arg == "-cc1as"))
+        {
             continue;
         }
         let Some(source) = args.last() else {
@@ -110,6 +115,11 @@ fn add_assembler_sources(
         } else {
             continue;
         };
+        let bytes = if llvm_ir {
+            llvm_module_assembly(&bytes)?
+        } else {
+            bytes
+        };
         graph
             .inputs
             .extend(crate::compiler::c::declared_assembler_inputs(
@@ -121,6 +131,51 @@ fn add_assembler_sources(
             )?);
     }
     Ok(())
+}
+
+/// Collect the module's actual assembly strings, not lookalike directives
+/// in IR comments, constants, or debug metadata. LLVM IR uses hex escapes
+/// rather than the C string escape grammar. The assembler sees one stream.
+fn llvm_module_assembly(bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut assembly = Vec::new();
+    if bytes.starts_with(b"BC\xc0\xde") || bytes.starts_with(&[0xde, 0xc0, 0x17, 0x0b]) {
+        return Ok(assembly);
+    }
+    for line in bytes.split(|byte| *byte == b'\n') {
+        let line = line.trim_ascii_start();
+        let Some(rest) = line
+            .strip_prefix(b"module")
+            .filter(|s| s.first().is_some_and(u8::is_ascii_whitespace))
+        else {
+            continue;
+        };
+        let Some(rest) = rest.trim_ascii_start().strip_prefix(b"asm") else {
+            continue;
+        };
+        let Some(mut string) = rest.trim_ascii_start().strip_prefix(b"\"") else {
+            continue;
+        };
+        while let Some((&ch, tail)) = string.split_first() {
+            if ch == b'"' {
+                break;
+            }
+            if ch != b'\\' {
+                assembly.push(ch);
+                string = tail;
+            } else if let Some(tail) = tail.strip_prefix(b"\\") {
+                assembly.push(b'\\');
+                string = tail;
+            } else {
+                let (hex, tail) = tail
+                    .split_at_checked(2)
+                    .context("incomplete LLVM assembly escape")?;
+                assembly.push(u8::from_str_radix(std::str::from_utf8(hex)?, 16)?);
+                string = tail;
+            }
+        }
+        assembly.push(b'\n');
+    }
+    Ok(assembly)
 }
 
 fn preprocesses(program: &Path, args: &[OsString]) -> bool {
