@@ -3803,13 +3803,25 @@ fn assembler_dependency_at(slice: &[u8]) -> Option<(AssemblerDependency, usize)>
     let (directive, directive_len, after_directive) =
         if let Some(rest) = slice.strip_prefix(INCBIN_DIRECTIVE) {
             (AssemblerFileDirective::Incbin, INCBIN_DIRECTIVE.len(), rest)
-        } else {
-            let rest = slice.strip_prefix(INCLUDE_DIRECTIVE)?;
+        } else if let Some(rest) = slice.strip_prefix(INCLUDE_DIRECTIVE) {
             (
                 AssemblerFileDirective::Include,
                 INCLUDE_DIRECTIVE.len(),
                 rest,
             )
+        } else {
+            // A GAS macro can substitute the opcode itself, e.g.
+            // .\operation "payload". Admit the literal operand; treating
+            // it as a possible include also discovers nested operands.
+            let param = slice.strip_prefix(b".\\")?;
+            let len = param
+                .iter()
+                .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
+                .count();
+            if len == 0 {
+                return None;
+            }
+            (AssemblerFileDirective::Include, len + 2, &param[len..])
         };
 
     Some(match parse_assembler_file_operand(after_directive)? {
@@ -3835,6 +3847,41 @@ fn starts_assembler_statement(bytes: &[u8], pos: usize) -> bool {
             .is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | b'.'))
 }
 
+/// Skip only a provably dead, self-contained file-operand block. Unknown
+/// expressions, macro bodies and mixed statements stay conservative: no
+/// need to implement the assembler expression language or run it twice.
+fn inactive_file_block(bytes: &[u8], start: usize) -> Option<usize> {
+    let line_start = memchr::memrchr(b'\n', &bytes[..start]).map_or(0, |i| i + 1);
+    if !bytes[line_start..start].trim_ascii().is_empty() {
+        return None;
+    }
+    let tail = bytes.get(start..)?.strip_prefix(b".if")?;
+    let end = memchr::memchr(b'\n', tail)?;
+    if tail[..end].trim_ascii() != b"0" {
+        return None;
+    }
+    let mut cursor = start + 3 + end + 1;
+    while cursor < bytes.len() {
+        let end = memchr::memchr(b'\n', &bytes[cursor..]).map_or(bytes.len(), |i| cursor + i);
+        let line = bytes[cursor..end].trim_ascii();
+        if line == b".endif" || line == b".else" || line.starts_with(b".elseif ") {
+            return Some(cursor);
+        }
+        if !line.is_empty() {
+            let (AssemblerDependency::File(_, _), consumed) = assembler_dependency_at(line)? else {
+                return None;
+            };
+            if consumed != line.len()
+                || !(line.starts_with(INCLUDE_DIRECTIVE) || line.starts_with(INCBIN_DIRECTIVE))
+            {
+                return None;
+            }
+        }
+        cursor = end + 1;
+    }
+    None
+}
+
 fn assembler_dependencies_in(bytes: &[u8]) -> Vec<AssemblerDependency> {
     let mut dependencies = Vec::new();
     let mut offset = 0;
@@ -3849,9 +3896,27 @@ fn assembler_dependencies_in(bytes: &[u8]) -> Vec<AssemblerDependency> {
             offset = skip_plain_quoted(bytes, start, b'"');
             continue;
         }
+        if bytes[start..].starts_with(b".if")
+            && let Some(after) = inactive_file_block(bytes, start)
+        {
+            offset = after;
+            continue;
+        }
         match assembler_dependency_at(&bytes[start..]) {
             Some((dependency, spanned)) if starts_assembler_statement(bytes, start) => {
-                dependencies.push(dependency);
+                let spelling = &bytes[start..start + spanned];
+                // A filename inside a macro may itself contain a substituted
+                // parameter. Only unresolved operands require namespace capture.
+                let substituted = spelling
+                    .splitn(2, |b| *b == b'"')
+                    .nth(1)
+                    .is_some_and(|body| body.contains(&b'\\'))
+                    && memchr::memmem::find(bytes, b".macro").is_some();
+                dependencies.push(if substituted {
+                    AssemblerDependency::Unparsable
+                } else {
+                    dependency
+                });
                 offset = start + spanned;
             }
             _ => offset = start + 1,
@@ -4168,7 +4233,7 @@ pub(super) fn declared_assembler_inputs(
     } else {
         inline_assembler_file_dependencies(bytes, cwd, include_dirs)
     };
-    let dynamic = direct.is_err() || memchr::memmem::find(bytes, b".macro").is_some();
+    let dynamic = direct.is_err();
     let mut files: BTreeSet<_> = direct.unwrap_or_default().into_iter().collect();
     // In a macro-generated filename, the compiler's argument substitution
     // can choose any file in the declared search namespace.
@@ -6949,6 +7014,38 @@ ASSEMBLE("nop");
             source.extend_from_slice(b".incbin \\\"blob.bin\\\"\");");
             assert!(contains_inline_assembler_file_directive(&source));
         }
+    }
+
+    #[test]
+    fn assembler_macro_opcode_and_constant_guard_inputs() {
+        let source = br#"
+.if 0
+.incbin "dead.bin"
+.else
+.include "live.s"
+.endif
+.macro embed op
+.\op "literal.bin"
+.endm
+"#;
+        assert_eq!(
+            assembler_dependencies_in(source),
+            vec![
+                AssemblerDependency::File(AssemblerFileDirective::Include, "live.s".into()),
+                AssemblerDependency::File(AssemblerFileDirective::Include, "literal.bin".into()),
+            ]
+        );
+        assert_eq!(
+            assembler_dependencies_in(
+                br#".macro embed file
+.incbin "\file"
+.endm"#
+            ),
+            vec![AssemblerDependency::Unparsable]
+        );
+        assert!(contains_assembler_file_directive(
+            b".if symbol\n.incbin \"candidate\"\n.endif"
+        ));
     }
 
     #[test]
