@@ -4,7 +4,7 @@
 use super::{
     Fleet, LocalService, OriginalUpstream, executable, package_limits, rust_installer_fixture,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -75,7 +75,7 @@ fn isolated_root_fixture() -> Result<()> {
     let subject = expose(executable::sccache(), "sccache")?;
     let status = Command::new("sudo")
         .args(["-n", "unshare", "--mount", "--propagation", "private", "sh", "-ec"])
-        .arg("mount -t tmpfs -o mode=0755 tmpfs /run; mkdir /run/sccache-shared; umask 0027; mkdir /run/sccache-shared/toolchains; touch /run/sccache-shared/managed-rust-test; mkdir -m 0755 /run/sccache-managed-ci-bin; install -o root -g root -m 0755 \"$1\" /run/sccache-managed-ci-bin/sccache; export NEXTEST_BIN_EXE_sccache=/run/sccache-managed-ci-bin/sccache; exec \"$2\" --exact managed_rust::native_managed_release_acquisition_and_offline_reuse --ignored --nocapture")
+        .arg("mount -t tmpfs -o mode=0755 tmpfs /run; mkdir /run/sccache-shared; umask 0027; mkdir /run/sccache-shared/toolchains; touch /run/sccache-shared/managed-rust-test; umask 022; mkdir -m 0755 /run/sccache-managed-ci-bin; install -o root -g root -m 0755 \"$1\" /run/sccache-managed-ci-bin/sccache; export NEXTEST_BIN_EXE_sccache=/run/sccache-managed-ci-bin/sccache; exec \"$2\" --exact managed_rust::native_managed_release_acquisition_and_offline_reuse --ignored --nocapture")
         .arg("fixture")
         .arg(subject)
         .arg(test)
@@ -126,7 +126,8 @@ fn verify_shared_planner(
             "managed_rust::shared_planner_nonroot_child",
             "--nocapture",
         ])
-        .output()?;
+        .output()
+        .context("start unprivileged shared planner subprocess")?;
     ensure!(
         output.status.success(),
         "real non-root leased planner: {} {}",
@@ -233,14 +234,16 @@ fn native_managed_release_acquisition_and_offline_reuse() -> Result<()> {
         "[package]\nname='release-witness'\nversion='0.1.0'\nedition='2024'\n",
     )?;
     fs::write(workspace.join("src/lib.rs"), "pub fn witness() {}\n")?;
-    let cold = generate_lockfile(&service, &workspace, true)?;
+    let cold = generate_lockfile(&service, &workspace, true)
+        .context("invoke cold shared lockfile fixture")?;
     assert!(!cold.status.success());
     assert!(
         String::from_utf8_lossy(&cold.stderr)
             .contains("Rust release manifest not cached for offline use")
     );
     assert_eq!(upstream.count(), 0);
-    let online = generate_lockfile(&service, &workspace, false)?;
+    let online = generate_lockfile(&service, &workspace, false)
+        .context("invoke managed release acquisition")?;
     ensure!(
         online.status.success(),
         "managed release acquisition: {}",
