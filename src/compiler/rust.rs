@@ -1111,6 +1111,73 @@ struct SelectedArchive {
     lookup: Option<PathBuf>,
 }
 
+/// Stable rustc cannot print macro-expanded #[link] declarations during a
+/// dependency-only query. Admit the first candidate of each archive name in
+/// the explicit search order. Shadowed files never contribute bytes or keys.
+fn stable_archive_candidates(
+    cwd: &Path,
+    directories: &[PathBuf],
+    excluded: &BTreeSet<PathBuf>,
+) -> Result<BTreeMap<String, PathBuf>> {
+    let mut candidates = BTreeMap::new();
+    for directory in directories {
+        let directory = cwd.join(directory);
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("inspect native archive directory {}", directory.display())
+                });
+            }
+        };
+        for entry in entries {
+            let path = entry?.path();
+            if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("a") || ext.eq_ignore_ascii_case("lib"))
+                && let Some(name) = path.file_name().and_then(OsStr::to_str)
+                && !candidates.contains_key(name)
+                && !excluded.contains(&path)
+                && path.is_file()
+            {
+                candidates.insert(name.to_owned(), path);
+            }
+        }
+    }
+    Ok(candidates)
+}
+
+#[test]
+#[cfg(test)]
+fn stable_archive_namespace_prefers_first_name_and_omits_outputs() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let cwd = root.path();
+    for dir in ["one", "two"] {
+        fs::create_dir(cwd.join(dir))?;
+        fs::write(cwd.join(dir).join("liba.a"), b"archive")?;
+    }
+    fs::write(cwd.join("two/result.lib"), b"output")?;
+    fs::write(cwd.join("two/input.o"), b"object")?;
+    let candidates = stable_archive_candidates(
+        cwd,
+        &["one".into(), "two".into()],
+        &BTreeSet::from([cwd.join("two/result.lib")]),
+    )?;
+    assert_eq!(
+        candidates,
+        BTreeMap::from([("liba.a".into(), cwd.join("one/liba.a"))])
+    );
+    Ok(())
+}
+
 impl ParsedArguments {
     fn archive_requests(&self, source: Vec<Library>) -> Vec<ArchiveRequest> {
         if !self.emit.contains("link") {
@@ -4504,8 +4571,8 @@ where
         if needs_native_libraries && !discover_native_libraries {
             // Older stable compilers cannot report expanded native link directives.
             // Do not admit a result under an incomplete archive identity.
-            // Native execution can discover this closure from actual rustc
-            // archive selection, even when expansion is unavailable.
+            // Native compilation declares first-match archive candidates from
+            // the explicit search paths when expansion is unavailable.
             if !native_discovery {
                 eligibility
                     .reject("native Rust archive discovery requires unstable compiler options");
@@ -4895,8 +4962,8 @@ where
             paths.allow_literal_inputs();
         }
 
-        let archive_requests = self.parsed_args.archive_requests(libraries);
-        let selected_staticlibs = self
+        let mut archive_requests = self.parsed_args.archive_requests(libraries);
+        let mut selected_staticlibs = self
             .parsed_args
             .selected_staticlibs(
                 creator,
@@ -4907,6 +4974,37 @@ where
                 (target_spec.is_none()).then_some(compiler_identity),
             )
             .await?;
+        if native_discovery
+            && needs_native_libraries
+            && !discover_native_libraries
+            && (self.parsed_args.crate_types.rlib || self.parsed_args.crate_types.staticlib)
+        {
+            let excluded = outputs
+                .iter()
+                .map(|name| cwd.join(&self.parsed_args.output_dir).join(name))
+                .collect();
+            let paths = self.parsed_args.static_link_paths.clone();
+            let root = cwd.clone();
+            let candidates = crate::util::blocking_input_work(pool, move || {
+                stable_archive_candidates(&root, &paths, &excluded)
+            })
+            .await??;
+            let known: BTreeSet<_> = selected_staticlibs
+                .iter()
+                .flatten()
+                .map(|archive| archive.path.clone())
+                .collect();
+            for (name, path) in candidates {
+                if !known.contains(&path) {
+                    archive_requests.push(ArchiveRequest {
+                        name,
+                        verbatim: true,
+                        usage: ArchiveUse::Packed,
+                    });
+                    selected_staticlibs.push(Some(SelectedArchive { path, lookup: None }));
+                }
+            }
+        }
         let archive_inputs = selected_staticlibs
             .iter()
             .zip(&archive_requests)
