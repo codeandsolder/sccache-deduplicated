@@ -90,7 +90,7 @@ version = "0.2.0"
 source = "git+https://github.com/codeandsolder/cargo-patches.git?branch=generated%2Fcpu-discovery-deps#370356f1fbbde49e339737285679cf77621554a4"
 dependencies = [
  "cfg-if",
- "itertools",
+ "itertools 0.15.0",
  "libc",
  "serde",
  "serde_json",
@@ -1650,6 +1650,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "itertools"
+version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "de7aab33a5f321dcd218eee5771b2b5fab21fcc09c39b40b7e2adb8fd882bfe8"
+dependencies = [
+ "either",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1863,7 +1872,7 @@ dependencies = [
  "convert_case",
  "convert_case_extras",
  "html-escape",
- "itertools",
+ "itertools 0.15.0",
  "leptos_hot_reload",
  "prettyplease",
  "proc-macro2",
@@ -2467,7 +2476,7 @@ version = "0.14.6"
 source = "git+https://github.com/codeandsolder/cargo-patches.git?branch=generated%2Fsyn3-native-derives#ed5cf77acb03e8820f12d163e84dc5eaa5e2d68c"
 dependencies = [
  "anyhow",
- "itertools",
+ "itertools 0.15.0",
  "proc-macro2",
  "quote",
  "syn 3.0.10",
@@ -2566,7 +2575,7 @@ source = "git+https://github.com/codeandsolder/cargo-patches.git?branch=generate
 dependencies = [
  "guardian",
  "indexmap",
- "itertools",
+ "itertools 0.15.0",
  "pastey",
  "reactive_graph",
  "reactive_stores_macro",
@@ -2783,7 +2792,7 @@ dependencies = [
  "gimli",
  "hostname",
  "http",
- "itertools",
+ "itertools 0.16.0",
  "jiff",
  "jobserver",
  "jsonwebtoken",
@@ -3551,7 +3560,7 @@ dependencies = [
  "futures",
  "html-escape",
  "indexmap",
- "itertools",
+ "itertools 0.15.0",
  "js-sys",
  "next_tuple",
  "oco_ref",
