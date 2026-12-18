@@ -369,6 +369,13 @@ impl BfdScriptDirectory {
         }
     }
 
+    pub(super) fn installation_prefix(&self) -> Option<&Path> {
+        self.linker
+            .parent()
+            .filter(|directory| directory.ends_with("bin"))?
+            .parent()
+    }
+
     pub(super) fn directory(&self) -> Result<Option<&Path>> {
         if let Some(selected) = self.selected.get() {
             return Ok(selected.as_deref());
