@@ -212,7 +212,7 @@ pub(super) fn tokenless_probe(
         || !args.named_module_files.is_empty()
         || !args.arch_args.is_empty()
         || !args.unhashed_args.is_empty()
-        || args.uses_external_assembler
+        || (kind == CCompilerKind::Clang && args.uses_external_assembler)
         || args.profile_generate
         || stdin.is_some()
         || !args.common_args.iter().any(|a| a == "-Werror")
