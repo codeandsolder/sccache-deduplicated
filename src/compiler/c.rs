@@ -7207,7 +7207,8 @@ ASSEMBLE("nop");
     -> Result<()> {
         let temp = tempfile::tempdir()?;
         let args = assembler_parsed_arguments(Vec::new());
-        let source = b".if 0\n.incbin \"missing.bin\"\n.endif\n";
+        let inactive = b".if 0\n.incbin \"missing.bin\"\n.endif\n";
+        let source = b".incbin \"missing.bin\"\n";
         assert_eq!(
             assembler_file_dependencies(source, temp.path(), &args),
             AssemblerDependencyScan::Complete(Vec::new())
@@ -7215,11 +7216,19 @@ ASSEMBLE("nop");
         let file = temp.path().join("missing.bin");
         fs::write(&file, b"now present")?;
         assert_eq!(
+            assembler_file_dependencies(inactive, temp.path(), &args),
+            AssemblerDependencyScan::Complete(Vec::new())
+        );
+        assert_eq!(
             assembler_file_dependencies(source, temp.path(), &args),
             AssemblerDependencyScan::Complete(vec![file.clone()])
         );
         fs::remove_file(&file)?;
         fs::create_dir(&file)?;
+        assert_eq!(
+            assembler_file_dependencies(inactive, temp.path(), &args),
+            AssemblerDependencyScan::Complete(Vec::new())
+        );
         assert!(matches!(
             assembler_file_dependencies(source, temp.path(), &args),
             AssemblerDependencyScan::Incomplete(_)
