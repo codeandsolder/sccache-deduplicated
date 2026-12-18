@@ -3836,7 +3836,7 @@ mod tests {
         let file = object::File::parse(bytes)?;
         let mut sections = BTreeMap::new();
         for section in file.sections() {
-            if matches!(section.flags(), SectionFlags::Elf { sh_flags } if sh_flags & u64::from(object::elf::SHF_ALLOC) != 0)
+            if matches!(section.flags(), SectionFlags::Elf { sh_flags, .. } if sh_flags.contains(object::elf::SHF_ALLOC))
                 && section.name()? != ".note.gnu.build-id"
             {
                 sections.insert(
