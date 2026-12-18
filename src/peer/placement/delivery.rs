@@ -124,10 +124,52 @@ impl Delivery {
         }
     }
 
-    pub(super) fn plan(
+    /// Account for faster peer routes without copying the stage's missing-input
+    /// map. Direct routes can be sparse or shared across several queued stages.
+    pub(super) fn raw_with_peers(
+        missing: &NativeInputBlobs,
+        bytes: u128,
+        cost: PackageTransferCost,
+        rates: DeliveryRates,
+        direct: Option<&DirectInputs>,
+    ) -> Self {
+        let requests = u64::try_from(missing.len()).unwrap_or(u64::MAX);
+        let Some(direct) = direct else {
+            return Self::raw(bytes, requests, cost, rates);
+        };
+        let mut traffic = InputTraffic::default();
+        let mut route = |size: u64, rate: u64| {
+            if rate > rates.raw {
+                let bytes = u128::from(size);
+                traffic.direct_bytes += bytes;
+                traffic.direct_time = traffic
+                    .direct_time
+                    .saturating_add(duration(transfer_seconds(bytes, rate)));
+            }
+        };
+        if direct.len() < missing.len() {
+            for (id, &rate) in direct {
+                if let Some(&size) = missing.get(id) {
+                    route(size, rate);
+                }
+            }
+        } else {
+            for (id, &size) in missing {
+                if let Some(&rate) = direct.get(id) {
+                    route(size, rate);
+                }
+            }
+        }
+        // Peer delivery moves bytes off the origin, not requests off the worker.
+        let mut delivery = Self::raw(bytes - traffic.direct_bytes, requests, cost, rates);
+        delivery.traffic.extend(traffic);
+        delivery
+    }
+
+    pub(super) fn with_packages(
         mut missing: NativeInputBlobs,
-        catalog: Option<&PackageCatalog>,
-        limits: Option<PackageDeliveryLimits>,
+        catalog: &PackageCatalog,
+        limits: PackageDeliveryLimits,
         cost: PackageTransferCost,
         rates: DeliveryRates,
         direct: Option<&DirectInputs>,
@@ -137,43 +179,16 @@ impl Delivery {
             archive_download_bytes_per_second: rates.archive,
             ..cost
         };
-        let archives = catalog
-            .zip(limits)
-            .map_or_else(Vec::new, |(catalog, limits)| {
-                catalog.select(
-                    &mut missing,
-                    limits,
-                    cost,
-                    PackageRouteEstimates::retained_only(cost.retained_route()),
-                )
-            });
+        let archives = catalog.select(
+            &mut missing,
+            limits,
+            cost,
+            PackageRouteEstimates::retained_only(cost.retained_route()),
+        );
         // Package reconstruction precedes raw delivery on the actual worker.
         // Only the remaining exact identities can use the direct raw path.
-        let mut direct_traffic = InputTraffic::default();
-        let mut direct_requests = 0_u64;
-        if let Some(direct) = direct {
-            missing.retain(|id, size| {
-                let Some(&rate) = direct.get(id).filter(|&&rate| rate > rates.raw) else {
-                    return true;
-                };
-                let bytes = u128::from(*size);
-                direct_traffic.direct_bytes += bytes;
-                direct_traffic.direct_time = direct_traffic
-                    .direct_time
-                    .saturating_add(duration(transfer_seconds(bytes, rate)));
-                direct_requests = direct_requests.saturating_add(1);
-                false
-            });
-        }
-        let mut delivery = Self::raw(
-            missing.values().map(|&size| u128::from(size)).sum(),
-            u64::try_from(missing.len())
-                .unwrap_or(u64::MAX)
-                .saturating_add(direct_requests),
-            cost,
-            rates,
-        );
-        delivery.traffic.extend(direct_traffic);
+        let bytes = missing.values().map(|&size| u128::from(size)).sum();
+        let mut delivery = Self::raw_with_peers(&missing, bytes, cost, rates, direct);
         let mut processing = Duration::ZERO;
         let mut longest = Duration::ZERO;
         for archive in archives {
@@ -193,7 +208,7 @@ impl Delivery {
         // Original archive downloads share the link; expansion can run on
         // the worker's bounded decoder pool. The critical path is at least
         // the longest expansion and at least total work / parallelism.
-        let parallelism = limits.map_or(1, |limits| limits.parallelism.max(1));
+        let parallelism = limits.parallelism.max(1);
         delivery.processing = delivery
             .processing
             .saturating_add(longest.max(processing / parallelism));
