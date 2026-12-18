@@ -6349,14 +6349,16 @@ impl Compilation for RustCompilation {
         // A caller-provided dlltool and its sibling assembler may live inside
         // a projected source root. Their original installation paths alone
         // cannot satisfy the worker's projected argv and search path.
-        inputs.extend(
-            dlltool_files
-                .iter()
-                .filter(|path| path.starts_with(&cwd))
-                .cloned(),
-        );
-        inputs.sort_unstable();
-        inputs.dedup();
+        if !dlltool_files.is_empty() {
+            inputs.extend(
+                dlltool_files
+                    .iter()
+                    .filter(|path| path.starts_with(&cwd))
+                    .cloned(),
+            );
+            inputs.sort_unstable();
+            inputs.dedup();
+        }
         let mut input_dirs = rust_input_directories(
             crate_link_paths,
             &cwd,

@@ -121,7 +121,8 @@ fn test_dist_basic() {
 
 /// Managed C builds canonicalize ordinary DWARF checkout coordinates.
 /// Prove cross-directory reuse against independent remote executions and
-/// retain distinct explicitly requested debug coordinates.
+/// honor explicit debug mappings on real executions without partitioning warm
+/// results solely for different DWARF strings.
 #[cfg(target_os = "linux")]
 fn dist_c_debug_compilation_directory_reuse(fixture: &mut WarmDistFixture) -> Result<()> {
     let case = fixture.case()?;
@@ -168,19 +169,36 @@ fn dist_c_debug_compilation_directory_reuse(fixture: &mut WarmDistFixture) -> Re
             assert_eq!(1, info.stats.cache_hits.all());
         });
         assert_eq!(cold, compile(&second, true, None)?);
+        use object::{Object as _, ObjectSection as _};
+        let text = |bytes: &[u8]| -> Result<Vec<u8>> {
+            Ok(object::File::parse(bytes)?
+                .section_by_name(".text")
+                .context("missing executable text section")?
+                .data()?
+                .to_vec())
+        };
+        let code = text(&cold)?;
+        let mut previous = None;
         for (cwd, explicit) in [(&first, "/explicit/a"), (&second, "/explicit/b")] {
-            let object = compile(cwd, false, Some(explicit))?;
+            if let Some(previous) = previous.take() {
+                // A differing DWARF-only string is intentionally a hit, not
+                // a new action. Replaying a different machine program is not.
+                assert_eq!(compile(cwd, false, Some(explicit))?, previous);
+            }
+            let object = compile(cwd, true, Some(explicit))?;
             assert!(
                 object
                     .windows(explicit.len())
-                    .any(|bytes| bytes == explicit.as_bytes())
+                    .any(|bytes| bytes == explicit.as_bytes()),
+                "{compiler} failed to apply the requested map on actual execution: {explicit}"
             );
-            assert_ne!(cold, object);
+            assert_eq!(text(&object)?, code);
             assert_eq!(object, compile(cwd, false, Some(explicit))?);
+            previous = Some(object);
         }
         get_stats(|info| {
             assert_eq!(0, info.stats.dist_errors);
-            assert_eq!(3, info.stats.cache_hits.all());
+            assert_eq!(4, info.stats.cache_hits.all());
             assert_eq!(4, info.stats.cache_misses.all());
             assert_eq!(4, info.stats.dist_compiles.values().sum::<usize>());
         });
