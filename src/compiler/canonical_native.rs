@@ -59,6 +59,24 @@ impl PrefixMapDialect {
     }
 }
 
+/// GCC's preprocessor and GNU as interpret different separators in the same
+/// map. One projected root cannot stand in for both lexical substitutions.
+/// Preserve the ordinary managed native invocation only for ambiguous maps.
+fn ambiguous_assembly_map(kind: CCompilerKind, args: &ParsedArguments) -> bool {
+    PrefixMapDialect::debug(kind, args.language) != PrefixMapDialect::compiler(kind)
+        && args
+            .common_args
+            .iter()
+            .chain(&args.preprocessor_args)
+            .any(|arg| {
+                let bytes = arg.as_encoded_bytes();
+                bytes
+                    .strip_prefix(b"-fdebug-prefix-map=")
+                    .or_else(|| bytes.strip_prefix(b"-ffile-prefix-map="))
+                    .is_some_and(|map| memchr::memchr(b'=', map) != memchr::memrchr(b'=', map))
+            })
+}
+
 fn prefix_map_operands(kind: CCompilerKind, value: &[u8]) -> Option<(&[u8], &[u8])> {
     PrefixMapDialect::compiler(kind)?.operands(value)
 }
@@ -254,7 +272,7 @@ impl NativeSourcePaths {
         args: &ParsedArguments,
         cwd: &Path,
     ) -> Option<Self> {
-        if observes_invocation(args) {
+        if observes_invocation(args) || ambiguous_assembly_map(kind, args) {
             return None;
         }
         let gcc_pch = super::c_reproducibility::gcc_pch_layout_eligible(kind, args);

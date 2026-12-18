@@ -4340,10 +4340,14 @@ mod tests {
         };
         let (_, first) = plan("-fstack-protector-strong")?;
         let (_, repeat) = plan("-fstack-protector-strong")?;
-        let (_, different) = plan("-Wimplicit-fallthrough")?;
+        let (_, equivalent) = plan("-Wimplicit-fallthrough")?;
+        let (_, different) = plan("-frecord-gcc-switches")?;
         let a = first.spec.action_request()?.action_fingerprint()?;
         let b = repeat.spec.action_request()?.action_fingerprint()?;
         assert_eq!(a, b);
+        // Both flags are inactive for a proven tokenless translation unit on
+        // the supported GCC. Explicit command recording is observable in ELF.
+        assert_eq!(a, equivalent.spec.action_request()?.action_fingerprint()?);
         assert_ne!(a, different.spec.action_request()?.action_fingerprint()?);
         let store = NativeStore::open(&root.join("cas"))?;
         let (result, verified) = execute_cxx_cargo_plan(&first, &store, &root)?;

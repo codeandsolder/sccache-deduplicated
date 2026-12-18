@@ -15589,9 +15589,16 @@ fn compile_clippy_workspace_lease(
                 );
         },
     )?;
+    // The proc macro is allowed to enumerate this lease. Compare the policy
+    // and external-source edits with identical membership, not with the
+    // consumer's own stale dep-info and metadata from the preceding call.
+    let metadata_path = lease.join("libconsumer.rmeta");
+    let metadata = fs::read(&metadata_path)?;
+    fs::remove_file(metadata_path)?;
+    fs::remove_file(lease.join("consumer.d"))?;
     Ok((
         action_report(&output)?,
-        fs::read(lease.join("libconsumer.rmeta"))?,
+        metadata,
         String::from_utf8_lossy(&output.stderr).into_owned(),
     ))
 }
