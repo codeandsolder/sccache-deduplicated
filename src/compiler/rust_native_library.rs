@@ -354,6 +354,63 @@ pub(super) fn expanded_libraries(output: &[u8]) -> Result<Vec<Library>> {
     Ok(libraries)
 }
 
+pub(super) fn mentions_global_assembly(bytes: &[u8]) -> bool {
+    memchr::memmem::find(bytes, b"global_asm").is_some()
+}
+
+/// The Rust pretty-printer emits the compiler-expanded AST global assembly
+/// as a builtin macro. Skip source macro definitions; only active, expanded
+/// templates describe real assembler file reads.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) fn expanded_global_assembly(output: &[u8]) -> Result<Vec<Vec<u8>>> {
+    if !mentions_global_assembly(output) {
+        return Ok(Vec::new());
+    }
+    let source = std::str::from_utf8(output)?;
+    let tokens = source
+        .parse::<TokenStream>()
+        .map_err(|e| anyhow::anyhow!("lex expanded Rust global assembly: {e}"))?;
+    let mut pending = vec![tokens];
+    let mut assembly = Vec::new();
+    while let Some(stream) = pending.pop() {
+        let tokens: Vec<_> = stream.into_iter().collect();
+        let mut i = 0;
+        while i < tokens.len() {
+            if let Some(end) = macro_definition_end(&tokens, i) {
+                i = end;
+                continue;
+            }
+            if ident(tokens.get(i), "global_asm")
+                && punct(tokens.get(i + 1), '!')
+                && let Some(group) = group(tokens.get(i + 2), Delimiter::Parenthesis)
+            {
+                let mut bytes = Vec::new();
+                let mut words = group.stream().into_iter();
+                while let Some(TokenTree::Literal(lit)) = words.next() {
+                    let Ok(text) = syn::parse_str::<LitStr>(&lit.to_string()) else {
+                        break;
+                    };
+                    bytes.extend_from_slice(text.value().as_bytes());
+                    bytes.push(b'\n');
+                    if !punct(words.next().as_ref(), ',') {
+                        break;
+                    }
+                }
+                if !bytes.is_empty() {
+                    assembly.push(bytes);
+                }
+                i += 3;
+                continue;
+            }
+            if let Some(TokenTree::Group(g)) = tokens.get(i) {
+                pending.push(g.stream());
+            }
+            i += 1;
+        }
+    }
+    Ok(assembly)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

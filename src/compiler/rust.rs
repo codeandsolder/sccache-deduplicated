@@ -588,6 +588,17 @@ where
         // Keep observations separate until the dependency roles are known.
         parsed.observed_files = observed_files;
         let libraries = if probe.expands_libraries() {
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            for assembly in super::rust_native_library::expanded_global_assembly(&discovery.stdout)?
+            {
+                parsed.files.extend(super::c::declared_assembler_inputs(
+                    &assembly,
+                    true,
+                    &cwd,
+                    &[],
+                    &BTreeSet::new(),
+                )?);
+            }
             super::rust_native_library::expanded_libraries(&discovery.stdout)?
         } else {
             Vec::new()
@@ -4567,6 +4578,26 @@ where
         let needs_native_libraries = self.parsed_args.emit.contains("link")
             && self.parsed_args.native_libraries.source_directives
             && !self.parsed_args.static_link_paths.is_empty();
+        // Ask the existing metadata invocation for expanded text when the
+        // crate root contains global assembly. Do not expand every Rust
+        // crate, or launch a second compiler just to inspect assembler inputs.
+        let discover_global_assembly = native_discovery
+            && unstable_options
+            && self.parsed_args.emit.contains("link")
+            && effective_arguments.iter().any(|arg| match arg {
+                Argument::Raw(path) if path == "-" => self
+                    .stdin
+                    .as_deref()
+                    .is_some_and(super::rust_native_library::mentions_global_assembly),
+                Argument::Raw(path) => sccache_bounded_io::open_optional_regular(&cwd.join(path))
+                    .ok()
+                    .flatten()
+                    .and_then(|f| sccache_bounded_io::read_file(f, 2 << 20).ok())
+                    .is_some_and(|bytes| {
+                        super::rust_native_library::mentions_global_assembly(&bytes)
+                    }),
+                _ => false,
+            });
         let discover_native_libraries = needs_native_libraries && unstable_options;
         if needs_native_libraries && !discover_native_libraries {
             // Older stable compilers cannot report expanded native link directives.
@@ -4647,7 +4678,7 @@ where
                     probe: DependencyProbe::new(
                         binary_dependencies,
                         self.parsed_args.emit.contains("link"),
-                        discover_native_libraries,
+                        discover_native_libraries || discover_global_assembly,
                     ),
                     link_names,
                     exact_probe,
