@@ -2780,6 +2780,19 @@ where
                 &cwd,
                 kind == CCompilerKind::Gcc,
             )?;
+            // The parser keeps forwarded -isysroot in the preprocessing
+            // options. Its operand has cc1 grammar, not driver grammar.
+            let options = if let Some(paths) = canonical_native
+                .as_ref()
+                .filter(|p| p.serialized_ast_projection())
+                && options.iter().any(|arg| arg == "-Xclang")
+                && let Ok(projected) = super::canonical_native::ExecutionProjection::new(paths)
+                    .ast_key_arguments(&options)
+            {
+                projected
+            } else {
+                options
+            };
             for arg in super::args::ArgsIter::new(
                 options.iter().cloned(),
                 (super::gcc::ARGS, super::clang::ARGS),
