@@ -4960,7 +4960,7 @@ where
         };
 
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        let literal_prerequisites = if native_discovery {
+        let literal_prerequisites = if native_discovery || canonical_paths.is_some() {
             let mut typed = BTreeSet::new();
             for argument in &effective_arguments {
                 let mut argument = argument.clone();
