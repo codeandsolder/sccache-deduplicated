@@ -349,7 +349,7 @@ fn lookup_kind(
             };
             LookupKind::Metadata { flags, mask }
         }
-        Operation::RuntimeOnly(_) => LookupKind::Filesystem,
+        Operation::RuntimeOnly(_) | Operation::Enumerate(_) => LookupKind::Filesystem,
     }
 }
 

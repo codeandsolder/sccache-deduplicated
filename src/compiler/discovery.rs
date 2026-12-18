@@ -14,6 +14,8 @@ use anyhow::{Context, Result, ensure};
 pub(super) struct DiscoveryPaths {
     pub files: BTreeSet<PathBuf>,
     pub opened_files: BTreeSet<PathBuf>,
+    #[serde(skip)]
+    pub enumerated_directories: BTreeSet<PathBuf>,
     pub directories: BTreeSet<PathBuf>,
     pub executed_files: BTreeSet<PathBuf>,
     pub interpreter_files: BTreeSet<PathBuf>,
@@ -91,6 +93,7 @@ impl DiscoveryPaths {
         Self {
             files: observed.files,
             opened_files: observed.opened_files,
+            enumerated_directories: observed.enumerated_directories,
             directories: observed.directories,
             executed_files: observed.executed_files,
             interpreter_files: observed.interpreter_files,
@@ -103,6 +106,8 @@ impl DiscoveryPaths {
     pub(super) fn extend(&mut self, other: Self) {
         self.files.extend(other.files);
         self.opened_files.extend(other.opened_files);
+        self.enumerated_directories
+            .extend(other.enumerated_directories);
         self.directories.extend(other.directories);
         self.executed_files.extend(other.executed_files);
         self.interpreter_files.extend(other.interpreter_files);
@@ -203,6 +208,7 @@ impl DiscoveryPaths {
         };
         self.files.retain(keep);
         self.opened_files.retain(keep);
+        self.enumerated_directories.retain(keep);
         self.directories.retain(keep);
         self.executed_files.retain(keep);
         self.interpreter_files.retain(keep);

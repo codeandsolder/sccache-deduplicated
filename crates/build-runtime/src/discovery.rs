@@ -61,6 +61,8 @@ pub use witness::ProbeWitness;
 pub struct DiscoveryPaths {
     pub files: BTreeSet<PathBuf>,
     pub opened_files: BTreeSet<PathBuf>,
+    /// Directories actually enumerated by a frontend metadata query.
+    pub enumerated_directories: BTreeSet<PathBuf>,
     pub directories: BTreeSet<PathBuf>,
     /// Both the invoked spelling and the image actually installed by exec.
     /// The kernel does not open these files through a traced userspace syscall.
@@ -196,6 +198,7 @@ enum Operation {
         flags: u64,
     },
     Execute(PathArgument),
+    Enumerate(PathArgument),
     #[cfg(feature = "mapping")]
     RuntimeOnly(PathArgument),
     Metadata {
@@ -327,7 +330,8 @@ impl Operation {
             | Self::Metadata { path, .. }
             | Self::Readlink { path, .. }
             | Self::Access { path, .. }
-            | Self::Execute(path) => path,
+            | Self::Execute(path)
+            | Self::Enumerate(path) => path,
             #[cfg(feature = "mapping")]
             Self::RuntimeOnly(path) => path,
         }
@@ -1203,6 +1207,9 @@ fn filter(mode: DiscoveryMode, runtime: bool) -> Result<Vec<libc::sock_filter>> 
             rules.push(statement(ret, libc::SECCOMP_RET_ALLOW));
         }
     }
+    if mode == DiscoveryMode::NormalizeAndObserve {
+        calls.push(libc::SYS_getdents64);
+    }
     if mode.observes() {
         // execveat operands may disappear after successful execution.
         calls.extend([
@@ -1511,8 +1518,16 @@ impl<'a> Tracees<'a> {
             }
             return self.enter_runtime(pid, event.nr, event.args, receipt);
         }
-        let operation = Operation::decode(event.nr, event.args)
-            .context("unhandled discovery syscall filter event")?;
+        let operation = if event.nr == libc::SYS_getdents64.cast_unsigned()
+            && observations.mode == DiscoveryMode::NormalizeAndObserve
+        {
+            Operation::Enumerate(PathArgument::Descriptor(
+                SyscallArguments(event.args).descriptor(0),
+            ))
+        } else {
+            Operation::decode(event.nr, event.args)
+                .context("unhandled discovery syscall filter event")?
+        };
         if observations.projected_metadata.is_some() {
             if matches!(operation, Operation::Metadata { .. }) {
                 self.pending.insert(
@@ -2513,6 +2528,7 @@ impl Observations<'_> {
                 }
             }
             Operation::Execute(_) => {}
+            Operation::Enumerate(_) => witness.invalidate(),
             #[cfg(feature = "mapping")]
             Operation::RuntimeOnly(_) => witness.invalidate(),
         }
@@ -2742,6 +2758,10 @@ impl Observations<'_> {
             return Ok(());
         }
         if self.writable.contains(&resolved.path) && (self.mode.normalizes() || flags.is_none()) {
+            return Ok(());
+        }
+        if matches!(operation, Operation::Enumerate(_)) {
+            self.paths.enumerated_directories.insert(path);
             return Ok(());
         }
         let stat = if self.mode.normalizes()
