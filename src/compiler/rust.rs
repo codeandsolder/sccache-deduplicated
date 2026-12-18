@@ -6343,9 +6343,20 @@ impl Compilation for RustCompilation {
             ..
         } = *self;
         let physical_sysroot = sysroot.canonicalize()?;
-        let (toolchain_inputs, inputs): (Vec<_>, Vec<_>) = inputs
+        let (toolchain_inputs, mut inputs): (Vec<_>, Vec<_>) = inputs
             .into_iter()
             .partition(|path| path.starts_with(&sysroot) || path.starts_with(&physical_sysroot));
+        // A caller-provided dlltool and its sibling assembler may live inside
+        // a projected source root. Their original installation paths alone
+        // cannot satisfy the worker's projected argv and search path.
+        inputs.extend(
+            dlltool_files
+                .iter()
+                .filter(|path| path.starts_with(&cwd))
+                .cloned(),
+        );
+        inputs.sort_unstable();
+        inputs.dedup();
         let mut input_dirs = rust_input_directories(
             crate_link_paths,
             &cwd,

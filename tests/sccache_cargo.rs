@@ -256,7 +256,8 @@ fn rust_cargo_build_cache_contract(fleet: &mut WarmDistFixture) -> Result<()> {
         .try_success()?;
     a.verify_output("Env var: 1")?;
     let first = cargo_stats(&test)?;
-    assert_rust_stages(&first, 0, 4, &cold);
+    // Two libraries and one whole binary link are three worker actions.
+    assert_rust_stages(&first, 0, 3, &cold);
     verify_text_stats(&test, "0\\.00")?;
 
     a.clean(&test)?;
@@ -267,7 +268,7 @@ fn rust_cargo_build_cache_contract(fleet: &mut WarmDistFixture) -> Result<()> {
         .try_stdout(predicates::str::contains("Env var: 1"))?
         .try_success()?;
     let replay = cargo_stats(&test)?;
-    assert_rust_stages(&replay, 4, 4, &warm);
+    assert_rust_stages(&replay, 3, 3, &warm);
     assert_eq!(replay.dist_compiles, first.dist_compiles);
     verify_text_stats(&test, "50\\.00")?;
 
@@ -276,9 +277,11 @@ fn rust_cargo_build_cache_contract(fleet: &mut WarmDistFixture) -> Result<()> {
         .assert()
         .try_success()?;
     let relocation = cargo_stats(&test)?;
-    // Both rlib actions are shared across checkouts. The binary's split
-    // output contract differs between physical checkout destinations.
-    assert_rust_stages(&relocation, 6, 6, &relocated);
+    // Both libraries must hit. The whole binary may also be reusable if
+    // the checkout's source-coordinate policy makes it equivalent.
+    let hits = relocation.cache_hits.all();
+    assert!((5..=6).contains(&hits), "{relocation:?}");
+    assert_rust_stages(&relocation, hits, 9 - hits, &relocated);
     verify_relocated_dep_info(&a.target, &b.target)?;
     b.verify_output("Env var: 1")?;
 

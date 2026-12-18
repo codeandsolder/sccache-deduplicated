@@ -278,6 +278,15 @@ fn tool_paths(
             input,
         )?);
     }
+    // An explicitly selected native GNU compiler driver is not the final
+    // linker. Its private collect2 searches for the unsuffixed executable,
+    // which can be a distro alternatives alias absent from package lists.
+    if target.native
+        && target.flavor == "gnu-cc"
+        && let Ok(ld) = driver::locate(OsStr::new("ld"), &input.cwd, &environment, input)
+    {
+        tools.insert(ld);
+    }
     for tool in &fragment.tools {
         tools.insert(driver::locate(
             tool.as_os_str(),
