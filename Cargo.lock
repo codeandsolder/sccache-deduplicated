@@ -263,7 +263,7 @@ dependencies = [
  "regex",
  "rustc-hash",
  "shlex",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -1130,8 +1130,8 @@ dependencies = [
 
 [[package]]
 name = "fuser"
-version = "0.19.0"
-source = "git+https://github.com/codeandsolder/cargo-patches.git?branch=generated%2Ffuser-nix#a52e93e9e896389787c63e1290a23f5ccaa7c959"
+version = "0.20.0"
+source = "git+https://github.com/codeandsolder/cargo-patches.git?branch=generated%2Ffuser-nix#fe87921e7198ce3e2432f5d1ff2b4160aa3aeacb"
 dependencies = [
  "bitflags",
  "libc",
@@ -2104,7 +2104,7 @@ checksum = "60993920e071b0c9b66f14e2b32740a4e27ffc82854dcd72035887f336a09a28"
 [[package]]
 name = "nix"
 version = "0.32.0"
-source = "git+https://github.com/codeandsolder/cargo-patches.git?branch=generated%2Ffuser-nix#a52e93e9e896389787c63e1290a23f5ccaa7c959"
+source = "git+https://github.com/codeandsolder/cargo-patches.git?branch=generated%2Ffuser-nix#fe87921e7198ce3e2432f5d1ff2b4160aa3aeacb"
 dependencies = [
  "bitflags",
  "cfg-if",
