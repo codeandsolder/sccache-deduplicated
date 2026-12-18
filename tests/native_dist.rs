@@ -18566,12 +18566,13 @@ fn native_test_reuse_rejects_replaced_result_before_append_delivery(
 #[ignore = "requires managed nightly Clippy and native distributed test fleet"]
 fn native_clippy_workspace_metadata_diagnostics() -> Result<()> {
     direct_compiler_fixture(None, |fixture| {
-        let member = fixture.cwd.join("member");
-        let sibling = fixture.cwd.join("nested/sibling");
-        let out = fixture.cwd.join("target");
-        fs::create_dir(&out)?;
+        let first = fixture.cwd.join("original-checkout");
+        let second = fixture.cwd.join("relocated").join("checkout");
+        let member = first.join("member");
+        let sibling = first.join("nested/sibling");
+        fs::create_dir_all(first.join("target"))?;
         fs::write(
-            fixture.cwd.join("Cargo.toml"),
+            first.join("Cargo.toml"),
             "[workspace]\nmembers=['member','nested/*']\nresolver='3'\n",
         )?;
         for (root, name) in [(&member, "member"), (&sibling, "sibling")] {
@@ -18582,7 +18583,9 @@ fn native_clippy_workspace_metadata_diagnostics() -> Result<()> {
             )?;
             fs::write(root.join("src/lib.rs"), "pub fn value() -> u32 { 1729 }")?;
         }
-        let compile = || -> Result<_> {
+        let compile = |workspace: &Path| -> Result<_> {
+            let member = workspace.join("member");
+            let out = workspace.join("target");
             let output = fixture.run_configured(
                 &fixture.rustc.with_file_name("clippy-driver"),
                 &[
@@ -18602,7 +18605,7 @@ fn native_clippy_workspace_metadata_diagnostics() -> Result<()> {
                     command
                         .current_dir(&member)
                         .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
-                        .env("SCCACHE_CANONICAL_BUILD_ROOT", fixture.cwd)
+                        .env("SCCACHE_CANONICAL_BUILD_ROOT", workspace)
                         .env("CARGO_TARGET_DIR", &out)
                         .env("CARGO_MANIFEST_DIR", &member)
                         .env("CARGO_MANIFEST_PATH", member.join("Cargo.toml"))
@@ -18615,12 +18618,15 @@ fn native_clippy_workspace_metadata_diagnostics() -> Result<()> {
                 String::from_utf8_lossy(&output.stderr).into_owned(),
             ))
         };
-        let ((cold, source), diagnostics) = compile()?;
+        let ((cold, source), diagnostics) = compile(&first)?;
         let missing = "package `sibling` is missing `package.description` metadata";
         assert_eq!(source, "worker");
         assert!(diagnostics.contains(missing), "{diagnostics}");
+        fs::create_dir_all(second.parent().context("parent checkout")?)?;
+        fs::rename(&first, &second)?;
+        let sibling = second.join("nested/sibling");
         fs::write(sibling.join("src/lib.rs"), "pub fn value() -> u32 { 1730 }")?;
-        let ((warm, source), diagnostics) = compile()?;
+        let ((warm, source), diagnostics) = compile(&second)?;
         assert_eq!((warm, source.as_str()), (cold.clone(), "hit"));
         assert!(diagnostics.contains(missing), "{diagnostics}");
         let manifest = sibling.join("Cargo.toml");
@@ -18631,7 +18637,7 @@ fn native_clippy_workspace_metadata_diagnostics() -> Result<()> {
                 fs::read_to_string(&manifest)?
             ),
         )?;
-        let ((changed, source), diagnostics) = compile()?;
+        let ((changed, source), diagnostics) = compile(&second)?;
         assert_eq!(source, "worker");
         assert_ne!(cold, changed);
         assert!(!diagnostics.contains(missing), "{diagnostics}");
