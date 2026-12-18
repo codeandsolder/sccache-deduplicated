@@ -77,6 +77,26 @@ pub(super) fn extern_operands<'a>(
         .collect()
 }
 
+/// Rustc's explicit extern entry may contain several candidate paths for
+/// one crate. The dependency query reports the selected metadata path,
+/// but the real frontend still resolves the entire entry (and rejects
+/// missing paths even when a sibling contains the selected metadata).
+/// Retain all explicit candidates of used names, not unrelated externs.
+#[cfg(any(test, all(feature = "dist-client", target_os = "linux")))]
+fn selected_candidate_paths<'a>(operands: &[ExternOperand<'a>]) -> HashSet<&'a Path> {
+    let crate_name = |name: &'a str| name.rsplit_once(':').map_or(name, |(_, name)| name);
+    let selected_names = operands
+        .iter()
+        .filter(|op| op.digest.is_some())
+        .map(|op| crate_name(op.name))
+        .collect::<HashSet<_>>();
+    operands
+        .iter()
+        .filter(|op| selected_names.contains(crate_name(op.name)))
+        .filter_map(|op| op.path)
+        .collect()
+}
+
 /// Bind selected contents to their logical extern names and modifiers.
 pub(super) fn extern_bindings(operands: &[ExternOperand<'_>]) -> Vec<(String, ExternIdentity)> {
     let selected_names = operands
@@ -213,12 +233,15 @@ impl RustInputRoles {
         &self,
         source_hashes: &[ContentId],
         externs: &[PathBuf],
+        (arguments, cwd): (&[Argument<ArgData>], &Path),
         opaque: bool,
         native: &super::super::native::NativePreparation,
         pool: &tokio::runtime::Handle,
     ) -> Result<Vec<Option<ContentId>>> {
         let mut hashes = self.selected_extern_hashes(source_hashes);
-        let indices = required_unselected_externs(externs, &hashes, opaque);
+        let operands = extern_operands(arguments, cwd, externs, &hashes)?;
+        let candidates = selected_candidate_paths(&operands);
+        let indices = required_unselected_externs(externs, &hashes, &candidates, opaque);
         if !indices.is_empty() {
             let paths = indices
                 .iter()
@@ -241,6 +264,7 @@ impl RustInputRoles {
 fn required_unselected_externs(
     externs: &[PathBuf],
     hashes: &[Option<ContentId>],
+    candidates: &HashSet<&Path>,
     opaque: bool,
 ) -> Vec<usize> {
     externs
@@ -250,6 +274,7 @@ fn required_unselected_externs(
         .filter_map(|(index, (path, hash))| {
             (hash.is_none()
                 && (opaque
+                    || candidates.contains(path.as_path())
                     || !path
                         .extension()
                         .is_some_and(|ext| ext == "rlib" || ext == "rmeta")))
@@ -368,11 +393,45 @@ mod tests {
         ]
         .map(PathBuf::from);
         let hashes = [Some(ContentId::of(b"used")), None, None, None, None];
-        assert_eq!(required_unselected_externs(&paths, &hashes, false), [3, 4]);
         assert_eq!(
-            required_unselected_externs(&paths, &hashes, true),
+            required_unselected_externs(&paths, &hashes, &HashSet::new(), false),
+            [3, 4]
+        );
+        assert_eq!(
+            required_unselected_externs(&paths, &hashes, &HashSet::new(), true),
             [1, 2, 3, 4]
         );
+    }
+
+    #[test]
+    fn selected_extern_names_keep_all_explicit_candidates() -> Result<()> {
+        let cwd = Path::new("/workspace");
+        let paths =
+            ["used.rmeta", "used.rlib", "unused.rmeta", "unused.rlib"].map(|name| cwd.join(name));
+        let arguments = [
+            ("used", "used.rmeta"),
+            ("priv:used", "used.rlib"),
+            ("unused", "unused.rmeta"),
+            ("unused", "unused.rlib"),
+        ]
+        .map(|(name, path)| {
+            Argument::WithValue(
+                "--extern",
+                ArgData::Extern(ArgAssignment {
+                    key: name.into(),
+                    value: Some(path.into()),
+                }),
+                super::super::args::ArgDisposition::Separated,
+            )
+        });
+        let hashes = [Some(ContentId::of(b"selected metadata")), None, None, None];
+        let operands = extern_operands(&arguments, cwd, &paths, &hashes)?;
+        let candidates = selected_candidate_paths(&operands);
+        assert_eq!(
+            required_unselected_externs(&paths, &hashes, &candidates, false),
+            [1]
+        );
+        Ok(())
     }
 
     #[cfg(unix)]

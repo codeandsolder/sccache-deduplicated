@@ -4944,6 +4944,7 @@ where
                 .complete_extern_hashes(
                     &source_hashes,
                     &abs_externs,
+                    (&self.parsed_args.arguments, &cwd),
                     opaque,
                     native
                         .as_ref()
@@ -5583,7 +5584,8 @@ where
         }
 
         // Keep the original extern operands for rustc's diagnostics and resolution,
-        // but only stage their contents when the dependency inventory selected them.
+        // and stage the compiler-selected extern entries (including all their
+        // explicitly supplied candidates). Entirely unused names stay unbound.
         // Opaque compiler extensions and incomplete inventories retain all externs.
         let inputs = source_files
             .iter()
