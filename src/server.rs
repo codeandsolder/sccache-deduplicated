@@ -799,9 +799,12 @@ impl<A: crate::net::Acceptor, C: CommandCreatorSync> SccacheServer<A, C> {
                         peer: Arc::new(peer),
                     };
                     #[cfg(feature = "dist-client")]
-                    return service
-                        .bind_first_unix(socket, role, None, A::unix_stream)
-                        .await;
+                    {
+                        let broker = service.native_client.memo_broker.clone();
+                        return service
+                            .bind_first_unix(socket, role, broker, A::unix_stream)
+                            .await;
+                    }
                     #[cfg(not(feature = "dist-client"))]
                     return service.bind_with_role(socket, role).await;
                 }
@@ -1331,7 +1334,10 @@ where
                     .await;
             }
             Request::CompilerMemo { namespace_protocol }
-                if matches!(role, ConnectionRole::Ordinary) =>
+                if matches!(
+                    role,
+                    ConnectionRole::Ordinary | ConnectionRole::SharedPublic { .. }
+                ) =>
             {
                 namespace_protocol
             }
@@ -1345,7 +1351,10 @@ where
             return Ok(());
         };
         let scope = if namespace_protocol == crate::protocol::NAMESPACE_PROTOCOL_VERSION {
-            shared::digests::Scope::ordinary(unix(&socket).context("missing Unix peer")?)
+            match &role {
+                ConnectionRole::SharedPublic { peer, .. } => shared::digests::Scope::planner(peer),
+                _ => shared::digests::Scope::ordinary(unix(&socket).context("missing Unix peer")?),
+            }
         } else {
             Err(anyhow!("incompatible compiler memo protocol"))
         };
