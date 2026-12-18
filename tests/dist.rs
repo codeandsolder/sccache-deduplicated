@@ -125,6 +125,7 @@ fn test_dist_basic() {
 /// results solely for different DWARF strings.
 #[cfg(target_os = "linux")]
 fn dist_c_debug_compilation_directory_reuse(fixture: &mut WarmDistFixture) -> Result<()> {
+    use object::{Object as _, ObjectSection as _};
     let case = fixture.case()?;
     let root = case.root.path();
 
@@ -169,7 +170,6 @@ fn dist_c_debug_compilation_directory_reuse(fixture: &mut WarmDistFixture) -> Re
             assert_eq!(1, info.stats.cache_hits.all());
         });
         assert_eq!(cold, compile(&second, true, None)?);
-        use object::{Object as _, ObjectSection as _};
         let text = |bytes: &[u8]| -> Result<Vec<u8>> {
             Ok(object::File::parse(bytes)?
                 .section_by_name(".text")

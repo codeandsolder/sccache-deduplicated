@@ -7,6 +7,7 @@ use crate::util::CompilerKeyHasher;
 #[derive(Clone, Debug)]
 pub(super) enum Member {
     Regular,
+    Output,
     Directory,
     Link(PathBuf),
 }
@@ -20,10 +21,14 @@ pub(super) fn capture(
 ) -> Result<Members> {
     let mut members = BTreeMap::new();
     for dir in enumerated {
-        // rustc's ordinary crate resolver already keys the selected crates,
-        // not every available rlib in its configured search path. Installed
-        // toolchain trees are immutable and are supplied independently.
-        if !dir.starts_with(cwd) || library_paths.iter().any(|p| cwd.join(p) == *dir) {
+        // Only opaque expansion reaches this path. Its live read_dir may
+        // enumerate a caller-owned dependency lease outside the crate cwd.
+        // Capture names, never the bytes of unconsumed library candidates.
+        // Installed roots remain part of the toolchain, not the action.
+        let explicit_search = library_paths.iter().any(|p| cwd.join(p) == *dir);
+        if !(dir.starts_with(cwd)
+            || explicit_search && super::super::canonical_native::project_coordinate(dir))
+        {
             continue;
         }
         for entry in std::fs::read_dir(dir)? {
@@ -62,7 +67,7 @@ pub(super) fn hash(
     for (path, member) in ordered {
         super::super::c::hash_length_prefixed(key, path.as_os_str().as_encoded_bytes());
         match member {
-            Member::Regular => key.update(b"f"),
+            Member::Regular | Member::Output => key.update(b"f"),
             Member::Directory => key.update(b"d"),
             Member::Link(target) => {
                 key.update(b"l");
@@ -118,11 +123,18 @@ pub(super) fn stage(
                 target.as_os_str().as_encoded_bytes().to_vec(),
                 TreeTimestamp::COMPILER,
             )?,
-            Member::Regular => mapping.add_bytes(
+            Member::Regular | Member::Output => mapping.add_bytes(
                 path,
                 Vec::new(),
                 TreeMetadata {
-                    mode: 0o000,
+                    // A previous output can appear in the observed listing.
+                    // It must be replaceable by this invocation, not installed
+                    // as a permanently unreadable / unwritable output.
+                    mode: if matches!(member, Member::Output) {
+                        0o600
+                    } else {
+                        0o000
+                    },
                     modified: TreeTimestamp::COMPILER,
                 },
             )?,

@@ -538,30 +538,19 @@ where
     let compiler_interval = crate::server::activity::TraceInterval::new(
         crate::server::activity::IntervalKind::RustDiscoveryCompiler,
     );
-    let (mut discovery, observed_files, observed_dirs, enumerated, temp_dir) =
+    let (mut discovery, (observed_files, observed_dirs, enumerated), temp_dir) =
         if trace_reads || normalize_metadata {
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             {
                 let (output, paths, temp_dir) =
                     normalized_dependency_query(&request, prepared, temp_dir).await?;
                 let output = crate::util::successful_output(output)?;
-                if trace_reads {
-                    (
-                        output,
-                        paths.files,
-                        paths.directories,
-                        paths.enumerated_directories,
-                        temp_dir,
-                    )
+                let observations = if trace_reads {
+                    (paths.files, paths.directories, paths.enumerated_directories)
                 } else {
-                    (
-                        output,
-                        BTreeSet::new(),
-                        BTreeSet::new(),
-                        BTreeSet::new(),
-                        temp_dir,
-                    )
-                }
+                    (BTreeSet::new(), BTreeSet::new(), BTreeSet::new())
+                };
+                (output, observations, temp_dir)
             }
             #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
             bail!("native compiler observation requires Linux distributed support");
@@ -574,9 +563,7 @@ where
             trace!("[{crate_name}]: get dep-info: {cmd:?}");
             (
                 run_input_output(cmd, stdin.map(<[u8]>::to_vec)).await?,
-                BTreeSet::new(),
-                BTreeSet::new(),
-                BTreeSet::new(),
+                (BTreeSet::new(), BTreeSet::new(), BTreeSet::new()),
                 temp_dir,
             )
         };
@@ -4409,7 +4396,8 @@ where
                         // Coverage encodes executable source lookup paths,
                         // not incidental DWARF strings. A linked test with
                         // dep-info needs the same roots as its covered rlibs.
-                        || native_discovery && native_coverage_enabled(&effective_arguments)
+                        || native_discovery && (self.parsed_args.link_mode == RustLinkMode::Whole
+                            || native_coverage_enabled(&effective_arguments))
                         || native_discovery
                             && !self.parsed_args.emit.contains("dep-info")
                             && self.parsed_args.link_mode == RustLinkMode::None)
@@ -5824,6 +5812,9 @@ where
                 )
             })
             .collect::<HashMap<_, _>>();
+        if native_discovery && target.contains("linux") && self.parsed_args.emit.contains("link") {
+            outputs::add_packed_debug_companions(&effective_arguments, &mut outputs);
+        }
         if let Some(gcno) = &self.parsed_args.gcno {
             let p = artifact_dir.join(gcno);
             outputs.insert(
@@ -5834,6 +5825,23 @@ where
                 },
             );
         }
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let membership = {
+            let mut members = membership;
+            for output in outputs.values().map(|o| o.path.clone()).chain(
+                self.parsed_args
+                    .dep_info
+                    .as_ref()
+                    .map(|name| artifact_dir.join(name)),
+            ) {
+                if let Some(member @ directory_members::Member::Regular) =
+                    members.get_mut(&cwd.join(output))
+                {
+                    *member = directory_members::Member::Output;
+                }
+            }
+            members
+        };
         let mut arguments = effective_arguments;
         // Request color output unless json was requested. The client will strip colors if needed.
         if !self.parsed_args.has_json
@@ -11742,6 +11750,26 @@ const _: () = {{
     }
 
     #[cfg(target_os = "linux")]
+    fn clippy_fixture_arguments(build: &Path) -> Result<ParsedArguments> {
+        let arguments = [
+            "foo.rs",
+            "--emit",
+            "metadata",
+            "--crate-name",
+            "foo",
+            "--crate-type",
+            "lib",
+            "--out-dir",
+            "out",
+        ]
+        .map(OsString::from);
+        match parse_arguments(&arguments, build, NativeLinkPolicy::Unsupported) {
+            CompilerArguments::Ok(parsed) => Ok(parsed),
+            other => bail!("unexpected parse result: {other:?}"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     fn cached_clippy_fixture(root: &Path) -> Result<(RustCompilation, PathBuf)> {
         let build = root.join("project");
         let sysroot = root.join("toolchain");
@@ -11759,24 +11787,7 @@ const _: () = {{
         let rustc = bin.join(format!("rustc{}", std::env::consts::EXE_SUFFIX));
         fs::write(&clippy, b"clippy-driver")?;
         fs::write(&rustc, b"rustc")?;
-        let parsed = match parse_arguments(
-            &[
-                "foo.rs".into(),
-                "--emit".into(),
-                "metadata".into(),
-                "--crate-name".into(),
-                "foo".into(),
-                "--crate-type".into(),
-                "lib".into(),
-                "--out-dir".into(),
-                "out".into(),
-            ],
-            &build,
-            NativeLinkPolicy::Unsupported,
-        ) {
-            CompilerArguments::Ok(parsed) => parsed,
-            other => bail!("unexpected parse result: {other:?}"),
-        };
+        let parsed = clippy_fixture_arguments(&build)?;
         let env = vec![
             ("SCCACHE_EXPERIMENTAL_CANONICAL_RUST".into(), "1".into()),
             (
