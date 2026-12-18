@@ -3853,6 +3853,17 @@ mod tests {
         Ok(sections)
     }
 
+    fn elf_producer(bytes: &[u8]) -> Result<String> {
+        use object::{Object, ObjectSection};
+        let elf = object::File::parse(bytes)?;
+        let comments = elf
+            .section_by_name(".comment")
+            .map(|s| s.data())
+            .transpose()?
+            .unwrap_or(&[]);
+        Ok(String::from_utf8_lossy(comments).replace('\0', "; "))
+    }
+
     fn compare_fixture_outputs(
         plan: &CompilerPlan,
         result: &crate::build_runtime::CapturedExecution,
@@ -3882,8 +3893,9 @@ mod tests {
                     .collect();
                 ensure!(
                     differing.is_empty(),
-                    "executable load image differs in {differing:?}; worker: {:?}; reference: {reference_command:?}",
-                    plan.spec.command
+                    "executable load image differs in {differing:?}; worker producer: {}; reference producer: {}",
+                    elf_producer(&bytes)?,
+                    elf_producer(&expected)?
                 );
                 continue;
             }

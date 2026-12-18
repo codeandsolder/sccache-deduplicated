@@ -263,6 +263,17 @@ fn normalize_clang_ast_metadata(args: &mut ParsedArguments) {
             .common_args
             .windows(2)
             .any(|pair| pair[0] == "-Xclang" && pair[1] == "-emit-pch");
+    // A named C++ module has its own PCM dependency, not a PCH header
+    // dependency. Forcing PCH content validation makes Clang attempt to
+    // reopen the producer's interface even when an explicit PCM is sufficient.
+    // Preserve user-requested validation and possible forced-include PCHs.
+    let explicit_module = match clang::ast_reader_selection(args) {
+        clang::AstReaderSelection::Preprocessor => args.language == Language::CxxModule,
+        clang::AstReaderSelection::Explicit(clang::AstInput::Module) => {
+            matches!(args.language, Language::Cxx | Language::CxxModule)
+        }
+        _ => false,
+    };
     let mut lowered = Vec::with_capacity(args.common_args.len() + 5);
     for argument in ArgsIter::new(args.common_args.iter().cloned(), (gcc::ARGS, clang::ARGS)) {
         let Ok(argument) = argument else {
@@ -279,30 +290,19 @@ fn normalize_clang_ast_metadata(args: &mut ParsedArguments) {
         let frontend =
             forwarded && clang_ast_validation_frontend_flag(tokens[1].as_encoded_bytes());
         let timestamp = forwarded && producer && tokens[1] == "-fno-pch-timestamp";
-        if !(direct || frontend || timestamp) {
+        if !timestamp && (explicit_module || !(direct || frontend)) {
             lowered.extend(tokens);
         }
     }
-    lowered.extend([
-        "-fpch-validate-input-files-content".into(),
-        "-Xclang".into(),
-        "-fmodules-validate-system-headers".into(),
-    ]);
+    if !explicit_module {
+        lowered.extend([
+            "-fpch-validate-input-files-content".into(),
+            "-Xclang".into(),
+            "-fmodules-validate-system-headers".into(),
+        ]);
+    }
     if producer {
         lowered.extend(["-Xclang".into(), "-fno-pch-timestamp".into()]);
-    }
-    // An importing code generator can lazily request the module interface's
-    // source buffer after syntax-only discovery. Keep that interface with its
-    // relocatable PCM, not every header in the translation unit.
-    if args.language == Language::CxxModule
-        && args
-            .common_args
-            .windows(2)
-            .any(|p| p[0] == "-Xclang" && p[1] == "-fmodule-file-home-is-cwd")
-    {
-        let mut option = OsString::from("-fmodules-embed-file=");
-        option.push(&args.input);
-        lowered.extend(["-Xclang".into(), option]);
     }
     args.common_args = lowered;
 }
