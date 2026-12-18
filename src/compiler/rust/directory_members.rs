@@ -7,6 +7,7 @@ use crate::util::CompilerKeyHasher;
 #[derive(Clone, Debug)]
 pub(super) enum Member {
     Regular,
+    Output,
     Directory,
     Link(PathBuf),
 }
@@ -66,7 +67,7 @@ pub(super) fn hash(
     for (path, member) in ordered {
         super::super::c::hash_length_prefixed(key, path.as_os_str().as_encoded_bytes());
         match member {
-            Member::Regular => key.update(b"f"),
+            Member::Regular | Member::Output => key.update(b"f"),
             Member::Directory => key.update(b"d"),
             Member::Link(target) => {
                 key.update(b"l");
@@ -122,11 +123,18 @@ pub(super) fn stage(
                 target.as_os_str().as_encoded_bytes().to_vec(),
                 TreeTimestamp::COMPILER,
             )?,
-            Member::Regular => mapping.add_bytes(
+            Member::Regular | Member::Output => mapping.add_bytes(
                 path,
                 Vec::new(),
                 TreeMetadata {
-                    mode: 0o000,
+                    // A previous output can appear in the observed listing.
+                    // It must be replaceable by this invocation, not installed
+                    // as a permanently unreadable / unwritable output.
+                    mode: if matches!(member, Member::Output) {
+                        0o600
+                    } else {
+                        0o000
+                    },
                     modified: TreeTimestamp::COMPILER,
                 },
             )?,

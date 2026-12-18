@@ -5811,6 +5811,23 @@ where
                 },
             );
         }
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let membership = {
+            let mut members = membership;
+            for output in outputs.values().map(|o| o.path.clone()).chain(
+                self.parsed_args
+                    .dep_info
+                    .as_ref()
+                    .map(|name| artifact_dir.join(name)),
+            ) {
+                if let Some(member @ directory_members::Member::Regular) =
+                    members.get_mut(&cwd.join(output))
+                {
+                    *member = directory_members::Member::Output;
+                }
+            }
+            members
+        };
         let mut arguments = effective_arguments;
         // Request color output unless json was requested. The client will strip colors if needed.
         if !self.parsed_args.has_json
