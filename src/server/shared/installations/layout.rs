@@ -227,11 +227,22 @@ impl PreparedEnvironment {
     // The exported immutable image contains no transient runtime mounts.
     // Declare their empty destinations without importing host contents or
     // invalidating a generation already admitted to CAS.
-    fn declare_worker_mounts(&self, inputs: &mut Vec<PreparedTree>) -> Result<()> {
+    fn declare_worker_mounts(
+        &self,
+        inputs: &mut Vec<PreparedTree>,
+        private: &BTreeSet<BuildPath>,
+    ) -> Result<()> {
         use crate::build_runtime::{MappedTree, TreeMetadata};
         let mut skeleton = MappedTree::new(TreeMetadata::COMPILER_DIRECTORY);
         let mut needed = false;
-        for path in [b"tmp".as_slice(), b"proc", b"dev"] {
+        // Relocatable native C objects deliberately deliver into /out.
+        // Register that virtual parent only when a declared output uses it.
+        let out = BuildPath::new(b"/out".to_vec())?;
+        let output = private.contains(&out).then_some(&out.as_bytes()[1..]);
+        for path in [b"tmp".as_slice(), b"proc", b"dev"]
+            .into_iter()
+            .chain(output)
+        {
             let entry = self.entry(path).or_else(|| {
                 inputs
                     .iter()
@@ -258,7 +269,7 @@ impl PreparedEnvironment {
         if !inputs.iter().any(|tree| tree.id() == self.residual.id()) {
             inputs.push(self.residual.clone());
         }
-        self.declare_worker_mounts(inputs)?;
+        self.declare_worker_mounts(inputs, private)?;
         let root_inputs = inputs.len();
         let mut layers = inputs
             .iter()
@@ -456,6 +467,28 @@ mod tests {
             assert!(!root.contains_descendant(&relative));
             assert!(!generation.contains_path_or_descendant(&relative));
             assert!(!mounts.contains_key(&BuildPath::new([b"/", path].concat())?));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn managed_image_declares_relocatable_output_parent_only_when_required() -> Result<()> {
+        let (generation, _) = sample_generation()?;
+        let image = PreparedEnvironment::partition_fixture(&generation)?;
+        let out = BuildPath::new(b"/out".to_vec())?;
+        let path = TreePath::new(b"out".to_vec())?;
+        for needed in [false, true] {
+            let mut inputs = Vec::new();
+            let private = needed.then_some(out.clone()).into_iter().collect();
+            let (layers, _) = image.apply(&mut inputs, &private)?;
+            let root = TreeRecipe {
+                directories: generation.root,
+                layers,
+                hardlinks: BTreeSet::new(),
+            }
+            .compose_prepared(&inputs)?;
+            assert_eq!(root.entries.get(&path).is_some(), needed);
+            assert!(!root.contains_descendant(&path));
         }
         Ok(())
     }
