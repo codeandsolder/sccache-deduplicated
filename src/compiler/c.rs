@@ -3377,6 +3377,16 @@ where
             None
         };
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        if let Some(projection) = &projection
+            && canonical_native
+                .as_ref()
+                .is_some_and(NativeSourcePaths::serialized_ast_projection)
+        {
+            // A cc1 sysroot can be forwarded through -Xclang. Hash its actual
+            // projected operand, not the physical root passed to the driver.
+            common_and_arch_args = projection.ast_key_arguments(&common_and_arch_args)?;
+        }
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let projected = projection.is_some();
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let address_space = if fixed_pch_layout
