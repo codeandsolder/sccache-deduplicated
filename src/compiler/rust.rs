@@ -4295,22 +4295,31 @@ where
 
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         if let Some(native) = native
-            && let Some(plan) = native.planned()
+            && native.planned().is_some()
         {
             eligibility.require_ready()?;
-            return self.lower_planned(
-                (plan, native),
-                cwd,
-                env_vars,
-                target,
-                effective_arguments,
-                canonical_paths,
-                target_spec.cloned(),
-                builtin_link_target,
-                dlltool_plan,
-                clippy_policy,
-                external_linkers,
-            );
+            let hasher = self.clone();
+            let native = native.clone();
+            let target_spec = target_spec.cloned();
+            // Source capture can read retained registry content through a
+            // synchronous provider. Keep all planned lowering off the reactor.
+            return super::preparation::blocking(pool, move || {
+                let plan = native.planned().context("missing planned compiler action")?;
+                hasher.lower_planned(
+                    (plan, &native),
+                    cwd,
+                    env_vars,
+                    target,
+                    effective_arguments,
+                    canonical_paths,
+                    target_spec,
+                    builtin_link_target,
+                    dlltool_plan,
+                    clippy_policy,
+                    external_linkers,
+                )
+            })
+            .await?;
         }
 
         // Validate the original argument set during discovery before removing
