@@ -213,6 +213,8 @@ fn capture_sdk_root(builder: &mut pkg::ToolchainPackageBuilder, root: &Path) -> 
 /// The unmanaged developer/CI installation has no admitted SDK image.
 /// Inventory the installed tool's package dependencies, never run it to
 /// discover a link. The package database, not an invocation, owns this fact.
+/// GCC's private collect2 may live under libexec; omitting it silently
+/// replaces rustc's selected bundled LLD with the default system linker.
 #[cfg(all(
     target_env = "gnu",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -224,7 +226,7 @@ fn installed_sdk_files(
     let database = PathBuf::from("/var/lib/dpkg/status");
     let digest = native.installed_file_digests(&[database])?[0].id;
     let key =
-        sccache_binary_codec::encoding().digest(b"rust-native-debian-sdk-v1", &(digest, tools))?;
+        sccache_binary_codec::encoding().digest(b"rust-native-debian-sdk-v2", &(digest, tools))?;
     native.installed_tree_memo().memo_value(key, || {
         let output = std::process::Command::new("/bin/sh")
             .arg("-ec").arg(r#"
@@ -240,7 +242,7 @@ packages=$(apt-cache depends --installed --recurse --important $owners | awk '/^
 "#).arg("sdk").args(tools).output()?;
         ensure!(output.status.success(), "installed native SDK inventory failed");
         Ok(output.stdout.split(|byte| *byte == b'\n')
-            .filter(|path| path.starts_with(b"/usr/lib/") || path.starts_with(b"/lib/") || path.starts_with(b"/lib64/") || path.starts_with(b"/usr/bin/") || path.starts_with(b"/bin/"))
+            .filter(|path| path.starts_with(b"/usr/lib/") || path.starts_with(b"/usr/libexec/") || path.starts_with(b"/lib/") || path.starts_with(b"/lib64/") || path.starts_with(b"/usr/bin/") || path.starts_with(b"/bin/"))
             .map(|path| PathBuf::from(OsStr::from_bytes(path)))
             .filter(|path| path.is_file() && (link_file(path) || path.starts_with("/usr/bin") || path.starts_with("/bin") || path.file_name().is_some_and(|name| !name.as_bytes().contains(&b'.'))))
             .collect::<BTreeSet<_>>().into_iter().collect())
