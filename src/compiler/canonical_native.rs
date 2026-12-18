@@ -1323,6 +1323,39 @@ fn rewrite_linemarkers<'a>(
     })
 }
 
+/// GCC's flattened stream can refer to a precompiled header rather than
+/// contain its tokens. These are compiler inputs, not line-marker metadata.
+/// Ignore lookalike lines inside raw strings, comments and continued tokens.
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+pub(super) fn gcc_pch_references(bytes: &[u8]) -> anyhow::Result<Vec<std::path::PathBuf>> {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    const PREFIX: &[u8] = b"#pragma GCC pch_preprocess ";
+    if memchr::memmem::find(bytes, PREFIX).is_none() {
+        return Ok(Vec::new());
+    }
+    let mut lexer = LineContext::Code;
+    let mut continued = false;
+    let mut paths = Vec::new();
+    for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+        if lexer == LineContext::Code
+            && !continued
+            && let Some(operand) = line.strip_prefix(PREFIX)
+        {
+            let name = operand
+                .trim_ascii()
+                .strip_prefix(b"\"")
+                .and_then(|name| name.strip_suffix(b"\""))
+                .and_then(MarkerName::parse)
+                .ok_or_else(|| anyhow::anyhow!("invalid GCC precompiled header reference"))?;
+            paths.push(std::path::PathBuf::from(OsStr::from_bytes(&name.decoded)));
+        } else {
+            lexer.scan(line);
+        }
+        continued = line.strip_suffix(b"\n").unwrap_or(line).ends_with(b"\\");
+    }
+    Ok(paths)
+}
+
 fn linemarker_filename(line: &[u8]) -> Option<(usize, usize)> {
     let mut at = usize::from(line.first() == Some(&b'#'));
     if at == 0 {
@@ -1444,6 +1477,29 @@ mod tests {
     use crate::compiler::c::CCompilerImpl;
     use crate::compiler::gcc::Gcc;
     use std::fs;
+
+    #[cfg(feature = "dist-client")]
+    #[test]
+    fn gcc_pch_references_select_artifacts_not_source_literals() -> anyhow::Result<()> {
+        let source = br###"# 1 "input.cc"
+const char *example = R"tag(
+#pragma GCC pch_preprocess "not-a-pch.gch"
+)tag";
+/*
+#pragma GCC pch_preprocess "also-not-a-pch.gch"
+*/
+#pragma GCC pch_preprocess "../include/pch.h.gch/selected"
+#pragma GCC pch_preprocess "other path.gch"
+"###;
+        assert_eq!(
+            gcc_pch_references(source)?,
+            [
+                std::path::PathBuf::from("../include/pch.h.gch/selected"),
+                std::path::PathBuf::from("other path.gch")
+            ]
+        );
+        Ok(())
+    }
 
     #[test]
     fn escaped_markers_remap_decoded_names_without_rewriting_source_literals() {
