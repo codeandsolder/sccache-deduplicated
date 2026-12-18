@@ -970,12 +970,16 @@ fn copy_directory(
             symlink(fs::read_link(&src_path)?, &dst_path)?;
             copy_time(&dst_path, &meta)?;
         } else if meta.is_file() {
-            let source = File::open(&src_path)?;
+            // A verified, zero-length regular input has no bytes to copy.
+            // In particular, directory-membership inodes may be mode 000.
             let mut target = File::create(&dst_path)?;
-            io::copy(
-                &mut crate::checkpoint::CheckedReader::new(source, check),
-                &mut target,
-            )?;
+            if meta.len() != 0 {
+                let source = File::open(&src_path)?;
+                io::copy(
+                    &mut crate::checkpoint::CheckedReader::new(source, check),
+                    &mut target,
+                )?;
+            }
             fs::set_permissions(&dst_path, fs::Permissions::from_mode(meta.mode() & 0o777))?;
             copy_time(&dst_path, &meta)?;
         } else {
@@ -1831,6 +1835,23 @@ mod tests {
         assert_eq!(fs::read(root.join("out/original"))?, b"untouched");
         drop(mounted);
         assert!(!root.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn writable_copy_preserves_unreadable_empty_directory_members() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("src");
+        let target = temp.path().join("dst");
+        fs::create_dir(&source)?;
+        let member = source.join("members-only");
+        fs::write(&member, [])?;
+        fs::set_permissions(&member, fs::Permissions::from_mode(0o000))?;
+        copy_directory(&source, &target, &mut BTreeMap::new(), &mut || Ok(()))?;
+        let metadata = fs::symlink_metadata(target.join("members-only"))?;
+        assert!(metadata.is_file());
+        assert_eq!(metadata.len(), 0);
+        assert_eq!(metadata.mode() & 0o777, 0);
         Ok(())
     }
 

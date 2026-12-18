@@ -14,6 +14,45 @@ mod declared;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 pub(super) use declared::declared;
 
+/// Rustc's Linux packed DWARF companion is named by appending to the final
+/// executable or shared-library path; it is not listed by --print=file-names.
+/// No file is emitted when codegen produces no debug information.
+pub(super) fn add_packed_debug_companions(
+    arguments: &[Argument<ArgData>],
+    outputs: &mut std::collections::HashMap<String, super::ArtifactDescriptor>,
+) {
+    let packed = arguments.iter().rev().find_map(|arg| match arg.get_data() {
+        Some(ArgData::CodeGen(option)) if super::option_is(&option.key, "split-debuginfo") => {
+            Some(option.value.as_deref() == Some("packed"))
+        }
+        _ => None,
+    });
+    if packed != Some(true) {
+        return;
+    }
+    let companions = outputs
+        .iter()
+        .filter(|(_, artifact)| {
+            !matches!(
+                artifact.path.extension().and_then(std::ffi::OsStr::to_str),
+                Some("rlib" | "rmeta" | "a" | "o" | "bc" | "ll" | "s" | "d")
+            )
+        })
+        .map(|(name, artifact)| {
+            let mut path = artifact.path.clone().into_os_string();
+            path.push(".dwp");
+            (
+                format!("{name}.dwp"),
+                super::ArtifactDescriptor {
+                    path: path.into(),
+                    optional: true,
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    outputs.extend(companions);
+}
+
 pub(super) struct Probe {
     pub(super) scratch: Arc<tempfile::TempDir>,
     roots: BTreeMap<PathBuf, PathBuf>,

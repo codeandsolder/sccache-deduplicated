@@ -8,7 +8,10 @@ run_cached() {
     expected=$1
     shift
     status=0
-    "$@" 2>"$report" || status=$?
+    case " $* " in
+        *" --crate-name consumer "*) SCCACHE_LOG="${SCCACHE_LOG},native_source_entries=trace" "$@" 2>"$report" || status=$? ;;
+        *) "$@" 2>"$report" || status=$? ;;
+    esac
     cat "$report" >&2
     if [ "$status" != 0 ]; then return "$status"; fi
     worker_actions=$(awk -v expected="$expected" '
@@ -63,12 +66,16 @@ run_replayed() (
 # would test the same behavior without exercising additional catalog entries.
 if [ "$4" = catalog ]; then
     unset SCCACHE_RECACHE
-    rm -f build/libprobe.rlib build/probe.d build/consumer
+    # The preceding run_replayed call removed both primary and depfile.
+    # This proc-macro graph observes the output/search directory listing.
+    # Leave exactly the same members so only installation attestation varies.
+    rm -f build/libprobe.rlib build/probe.d build/consumer build/consumer.d
     run_cached hit "$1" "$3" --crate-name probe --crate-type rlib --edition=2024 --emit=link,dep-info --out-dir build probe.rs
     cmp rust-reference.rlib build/libprobe.rlib >&2
     test -s build/probe.d
     run_cached hit "$1" "$3" --crate-name consumer --crate-type bin --edition=2024 --emit=link,dep-info --extern intermediate=build/libintermediate.rlib -Ldependency=build consumer.rs --out-dir build
     test "$(build/consumer)" = "$PWD"
+    test -s build/consumer.d
     exit 0
 fi
 started=$(date +%s)
@@ -116,12 +123,15 @@ for value in $link_values; do
     printf '%s\n' "-Wl,--defsym,native_marker=$value" > native.rsp
     rm -f build/linked-stage build/linked-stage.d build/linked-stage.dwp build/liblinked-stage.rmeta
     run_cached worker "$1" "$3" --crate-name linked --crate-type bin --edition=2024 --emit=link,metadata,dep-info --out-dir build -Cextra-filename=-stage -Cdebuginfo=2 -Csplit-debuginfo=packed -Lnative=. -lstatic=native -Clink-arg=@native.rsp "-Clink-arg=-Wl,--defsym,live_marker=$value" linked.rs
-    test "$(build/linked-stage)" = "$value"
-    test "$(readelf -Ws build/linked-stage | awk '$7 == "ABS" && $8 == "live_marker" { print $2 }')" = "$(printf '%016x' "$value")"
-    test -f build/liblinked-stage.rmeta
-    test -s build/linked-stage.d
-    test -s build/linked-stage.dwp
-    test ! -e build/linked-stage.rlink
+    actual=$(build/linked-stage)
+    if [ "$actual" != "$value" ]; then echo "archive output: expected $value, got $actual" >&2; exit 1; fi
+    actual=$(readelf -Ws build/linked-stage | awk '$7 == "ABS" && $8 == "live_marker" { print $2 }')
+    expected=$(printf '%016x' "$value")
+    if [ "$actual" != "$expected" ]; then echo "live_marker: expected $expected, got $actual" >&2; exit 1; fi
+    test -f build/liblinked-stage.rmeta || { echo "missing emitted Rust metadata" >&2; exit 1; }
+    test -s build/linked-stage.d || { echo "missing or empty Rust depfile" >&2; exit 1; }
+    test -s build/linked-stage.dwp || { echo "missing or empty split debug companion" >&2; exit 1; }
+    test ! -e build/linked-stage.rlink || { echo "unexpected private intermediate" >&2; exit 1; }
 done
 printf "compiler phase archive/link: %ss\n" "$(($(date +%s) - started))"
 started=$(date +%s)

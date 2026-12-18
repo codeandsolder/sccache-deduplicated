@@ -298,7 +298,13 @@ impl NativeSourcePaths {
                 .strip_prefix("-ffile-prefix-map=")
                 .or_else(|| text.strip_prefix("-fdebug-prefix-map="))
             {
-                if serialized_state(args) != SerializedState::Ir && !gcc_pch {
+                // A debug-only caller map can be projected for an ordinary
+                // object without changing program-visible source names. Keep
+                // the caller's destination; do not generate a competing map.
+                let ordinary_debug = text.starts_with("-fdebug-prefix-map=")
+                    && serialized_state(args) == SerializedState::None
+                    && !args.profile_generate;
+                if !ordinary_debug && serialized_state(args) != SerializedState::Ir && !gcc_pch {
                     return None;
                 }
                 paths.explicit_prefix_maps = true;
@@ -1032,7 +1038,7 @@ fn assembler_may_observe_map(bytes: &[u8]) -> bool {
         .any(|pair| pair[0] == b'\\' && matches!(pair[1], b'0'..=b'7' | b'x' | b'u' | b'U'))
 }
 
-fn compiler_major(version: Option<&str>) -> Option<u32> {
+pub(super) fn compiler_major(version: Option<&str>) -> Option<u32> {
     version?
         .trim_start_matches(|c: char| !c.is_ascii_digit())
         .split(|c: char| !c.is_ascii_digit())

@@ -205,6 +205,12 @@ impl MappedTree {
         });
     }
 
+    /// Whether a stronger, independently declared input already occupies this path.
+    #[must_use = "the caller must respect an already selected input"]
+    pub fn contains_path(&self, path: &TreePath) -> bool {
+        self.entries.contains_key(path)
+    }
+
     /// Add a directory with the mapping's directory metadata.
     ///
     /// # Errors

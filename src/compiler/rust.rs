@@ -55,6 +55,7 @@ mod clippy;
 mod command;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 mod crate_types;
+mod directory_members;
 mod input_evidence;
 mod input_roles;
 mod operands;
@@ -287,6 +288,8 @@ pub struct RustCompilation {
     clippy_policy_dirs: Vec<PathBuf>,
     #[cfg(feature = "dist-client")]
     observed_dirs: Vec<PathBuf>,
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    membership: directory_members::Members,
     /// The crate name being compiled.
     crate_name: String,
     /// The current working directory
@@ -533,18 +536,19 @@ where
     let compiler_interval = crate::server::activity::TraceInterval::new(
         crate::server::activity::IntervalKind::RustDiscoveryCompiler,
     );
-    let (mut discovery, observed_files, observed_dirs, temp_dir) =
+    let (mut discovery, (observed_files, observed_dirs, enumerated), temp_dir) =
         if trace_reads || normalize_metadata {
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             {
                 let (output, paths, temp_dir) =
                     normalized_dependency_query(&request, prepared, temp_dir).await?;
                 let output = crate::util::successful_output(output)?;
-                if trace_reads {
-                    (output, paths.files, paths.directories, temp_dir)
+                let observations = if trace_reads {
+                    (paths.files, paths.directories, paths.enumerated_directories)
                 } else {
-                    (output, BTreeSet::new(), BTreeSet::new(), temp_dir)
-                }
+                    (BTreeSet::new(), BTreeSet::new(), BTreeSet::new())
+                };
+                (output, observations, temp_dir)
             }
             #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
             bail!("native compiler observation requires Linux distributed support");
@@ -557,8 +561,7 @@ where
             trace!("[{crate_name}]: get dep-info: {cmd:?}");
             (
                 run_input_output(cmd, stdin.map(<[u8]>::to_vec)).await?,
-                BTreeSet::new(),
-                BTreeSet::new(),
+                (BTreeSet::new(), BTreeSet::new(), BTreeSet::new()),
                 temp_dir,
             )
         };
@@ -587,6 +590,7 @@ where
         let mut parsed = parsed.with_context(|| format!("Failed to parse dep info for {name}"))?;
         // Keep observations separate until the dependency roles are known.
         parsed.observed_files = observed_files;
+        parsed.enumerated = enumerated;
         let libraries = if probe.expands_libraries() {
             expanded_native_inputs(&mut parsed, &discovery.stdout, &cwd)?
         } else {
@@ -626,6 +630,7 @@ fn expanded_native_inputs(
 type EnvDependencies = Vec<(OsString, Option<OsString>)>;
 struct ParsedDepFile {
     files: Vec<PathBuf>,
+    enumerated: BTreeSet<PathBuf>,
     observed_files: BTreeSet<PathBuf>,
     absolute_prerequisites: BTreeSet<PathBuf>,
     env_deps: EnvDependencies,
@@ -667,6 +672,7 @@ fn parse_dep_text(
     Ok(ParsedDepFile {
         files,
         observed_files: BTreeSet::new(),
+        enumerated: BTreeSet::new(),
         absolute_prerequisites,
         env_deps,
         text,
@@ -4385,6 +4391,11 @@ where
                 (!explicit_alias || native_discovery)
                     && (graph_declared
                         || !self.parsed_args.exact_outputs
+                        // Coverage encodes executable source lookup paths,
+                        // not incidental DWARF strings. A linked test with
+                        // dep-info needs the same roots as its covered rlibs.
+                        || native_discovery && (self.parsed_args.link_mode == RustLinkMode::Whole
+                            || native_coverage_enabled(&effective_arguments))
                         || native_discovery
                             && !self.parsed_args.emit.contains("dep-info")
                             && self.parsed_args.link_mode == RustLinkMode::None)
@@ -4659,6 +4670,7 @@ where
                 ParsedDepFile {
                     files: mut source_files,
                     observed_files,
+                    enumerated,
                     absolute_prerequisites,
                     mut env_deps,
                     text: mut dep_info_text,
@@ -4700,6 +4712,11 @@ where
                             !path.starts_with(&self.sysroot)
                                 && path.extension().is_some_and(|ext| ext == DLL_EXTENSION)
                         })));
+            let membership = if opaque && !enumerated.is_empty() {
+                directory_members::capture(&enumerated, &cwd, &self.parsed_args.crate_link_paths)?
+            } else {
+                BTreeMap::new()
+            };
             if opaque || !binary_dependencies {
                 // Preserve lexical aliases from the same probe that supplied
                 // the dep-info and expanded native library declarations.
@@ -4798,6 +4815,7 @@ where
                 env_deps,
                 dep_info_text,
                 observed,
+                membership,
                 opaque,
                 libraries,
                 observed_dirs,
@@ -4925,6 +4943,7 @@ where
                 mut env_deps,
                 dep_info_text,
                 env_dep_names,
+                membership,
                 opaque,
                 libraries,
                 observed_dirs,
@@ -5535,6 +5554,13 @@ where
             explicit_cwd_remap(&effective_arguments).is_some(),
         );
         m.audit_field("sccache.key.observed_directories");
+        if !membership.is_empty() {
+            directory_members::hash(&membership, &mut m, |path| {
+                canonical_paths
+                    .as_ref()
+                    .map_or_else(|| path.to_owned(), |paths| paths.to_canonical(path))
+            });
+        }
         if !observed_dirs.is_empty() {
             let directories = observed_dirs
                 .iter()
@@ -5775,6 +5801,9 @@ where
                 )
             })
             .collect::<HashMap<_, _>>();
+        if native_discovery && target.contains("linux") && self.parsed_args.emit.contains("link") {
+            outputs::add_packed_debug_companions(&effective_arguments, &mut outputs);
+        }
         if let Some(gcno) = &self.parsed_args.gcno {
             let p = artifact_dir.join(gcno);
             outputs.insert(
@@ -5785,6 +5814,23 @@ where
                 },
             );
         }
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        let membership = {
+            let mut members = membership;
+            for output in outputs.values().map(|o| o.path.clone()).chain(
+                self.parsed_args
+                    .dep_info
+                    .as_ref()
+                    .map(|name| artifact_dir.join(name)),
+            ) {
+                if let Some(member @ directory_members::Member::Regular) =
+                    members.get_mut(&cwd.join(output))
+                {
+                    *member = directory_members::Member::Output;
+                }
+            }
+            members
+        };
         let mut arguments = effective_arguments;
         // Request color output unless json was requested. The client will strip colors if needed.
         if !self.parsed_args.has_json
@@ -6050,6 +6096,8 @@ where
                     .map_or_else(Vec::new, |policy| policy.directories),
                 #[cfg(feature = "dist-client")]
                 observed_dirs: observed_dirs.into_iter().collect(),
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                membership,
                 crate_name: self.parsed_args.crate_name.clone(),
                 cwd,
                 env_vars,
@@ -6290,6 +6338,7 @@ impl Compilation for RustCompilation {
             projected_dependency_dirs,
             clippy_policy_dirs,
             observed_dirs,
+            membership,
             sysroot,
             env_vars,
             env_dep_names,
@@ -6306,9 +6355,22 @@ impl Compilation for RustCompilation {
             ..
         } = *self;
         let physical_sysroot = sysroot.canonicalize()?;
-        let (toolchain_inputs, inputs): (Vec<_>, Vec<_>) = inputs
+        let (toolchain_inputs, mut inputs): (Vec<_>, Vec<_>) = inputs
             .into_iter()
             .partition(|path| path.starts_with(&sysroot) || path.starts_with(&physical_sysroot));
+        // A caller-provided dlltool and its sibling assembler may live inside
+        // a projected source root. Their original installation paths alone
+        // cannot satisfy the worker's projected argv and search path.
+        if !dlltool_files.is_empty() {
+            inputs.extend(
+                dlltool_files
+                    .iter()
+                    .filter(|path| path.starts_with(&cwd))
+                    .cloned(),
+            );
+            inputs.sort_unstable();
+            inputs.dedup();
+        }
         let mut input_dirs = rust_input_directories(
             crate_link_paths,
             &cwd,
@@ -6366,6 +6428,7 @@ impl Compilation for RustCompilation {
                 .collect(),
             input_dirs,
             projected_dependency_dirs,
+            membership,
 
             inputs,
             codegen_only,
@@ -6507,6 +6570,7 @@ fn rust_input_directories(
 
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 pub(super) struct RustInputsPackager {
+    membership: directory_members::Members,
     source_environment: Option<crate::dist::pkg::RustSourceEnvironment>,
     incremental_auxiliary_inputs: BTreeSet<PathBuf>,
     input_dirs: Vec<PathBuf>,
@@ -6561,6 +6625,7 @@ inputs = ["wayland.xml"]
     assert!(inputs.contains(&protocol));
 
     let packager = RustInputsPackager {
+        membership: BTreeMap::new(),
         source_environment: None,
         incremental_auxiliary_inputs: BTreeSet::new(),
         projected_dependency_dirs: BTreeSet::new(),
@@ -6616,6 +6681,7 @@ fn test_native_tree_includes_clippy_config_files_and_empty_directory() -> Result
         let mut transformer = dist::PathTransformer::new();
         transformer.add_root_mapping(policy.clone(), "/clippy-config");
         let packager = RustInputsPackager {
+            membership: BTreeMap::new(),
             source_environment: None,
             incremental_auxiliary_inputs: BTreeSet::new(),
             projected_dependency_dirs: BTreeSet::new(),
@@ -6864,6 +6930,7 @@ fn native_rust_inputs_retain_complete_dependency_artifacts() -> Result<()> {
     let mut transformer = dist::PathTransformer::new();
     transformer.add_root_mapping(source, "/work");
     let packager = RustInputsPackager {
+        membership: BTreeMap::new(),
         source_environment: None,
         incremental_auxiliary_inputs: BTreeSet::new(),
         projected_dependency_dirs: BTreeSet::new(),
@@ -6934,6 +7001,7 @@ fn canonical_native_generated_inputs_have_stable_metadata_across_leases() -> Res
         transformer.add_root_mapping(source.clone(), "/build");
         transformer.add_root_mapping(generated, "/intermediate");
         let packager = RustInputsPackager {
+            membership: BTreeMap::new(),
             source_environment: None,
             incremental_auxiliary_inputs: BTreeSet::new(),
             projected_dependency_dirs: BTreeSet::new(),
@@ -7012,6 +7080,7 @@ fn physical_native_generated_inputs_have_stable_delivery_metadata() -> Result<()
     let capture = || -> Result<_> {
         let transformer = dist::PathTransformer::new();
         let packager = RustInputsPackager {
+            membership: BTreeMap::new(),
             source_environment: None,
             incremental_auxiliary_inputs: BTreeSet::new(),
             projected_dependency_dirs: BTreeSet::new(),
@@ -7060,6 +7129,7 @@ fn selected_rust_dependency_aliases_have_stable_delivery_metadata() -> Result<()
     let inputs = vec![source.clone(), alias, transitive.clone()];
     let capture = || -> Result<_> {
         let packager = RustInputsPackager {
+            membership: BTreeMap::new(),
             source_environment: None,
             incremental_auxiliary_inputs: BTreeSet::new(),
             projected_dependency_dirs: BTreeSet::new(),
@@ -7094,7 +7164,11 @@ impl RustInputsPackager {
     pub(super) fn native_mapping(mut self) -> Result<pkg::NativeInputPlan> {
         // Source facts come from the same captured bytes as the input mapping.
         let source_environment = self.source_environment.take();
-        let mut plan = self.discover()?.into_native_input_plan()?;
+        let members = std::mem::take(&mut self.membership);
+        let mut inputs = self.discover()?;
+        let placed = directory_members::place(&members, &mut inputs)?;
+        let mut plan = inputs.into_native_input_plan()?;
+        directory_members::stage(placed, &mut plan.mapping)?;
         plan.source_environment = source_environment;
         Ok(plan)
     }
@@ -11328,6 +11402,8 @@ fn main() { assert_eq!(middle::middle(), 42); let _ = option_env!("SCCACHE_ARCHI
                 clippy_policy_dirs: Vec::new(),
                 #[cfg(feature = "dist-client")]
                 observed_dirs: Vec::new(),
+                #[cfg(all(feature = "dist-client", target_os = "linux"))]
+                membership: BTreeMap::new(),
                 #[cfg(feature = "dist-client")]
                 crate_name: "model_alb_xspice_ffi".into(),
                 #[cfg(feature = "dist-client")]
@@ -11649,6 +11725,26 @@ const _: () = {{
     }
 
     #[cfg(target_os = "linux")]
+    fn clippy_fixture_arguments(build: &Path) -> Result<ParsedArguments> {
+        let arguments = [
+            "foo.rs",
+            "--emit",
+            "metadata",
+            "--crate-name",
+            "foo",
+            "--crate-type",
+            "lib",
+            "--out-dir",
+            "out",
+        ]
+        .map(OsString::from);
+        match parse_arguments(&arguments, build, NativeLinkPolicy::Unsupported) {
+            CompilerArguments::Ok(parsed) => Ok(parsed),
+            other => bail!("unexpected parse result: {other:?}"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     fn cached_clippy_fixture(root: &Path) -> Result<(RustCompilation, PathBuf)> {
         let build = root.join("project");
         let sysroot = root.join("toolchain");
@@ -11666,24 +11762,7 @@ const _: () = {{
         let rustc = bin.join(format!("rustc{}", std::env::consts::EXE_SUFFIX));
         fs::write(&clippy, b"clippy-driver")?;
         fs::write(&rustc, b"rustc")?;
-        let parsed = match parse_arguments(
-            &[
-                "foo.rs".into(),
-                "--emit".into(),
-                "metadata".into(),
-                "--crate-name".into(),
-                "foo".into(),
-                "--crate-type".into(),
-                "lib".into(),
-                "--out-dir".into(),
-                "out".into(),
-            ],
-            &build,
-            NativeLinkPolicy::Unsupported,
-        ) {
-            CompilerArguments::Ok(parsed) => parsed,
-            other => bail!("unexpected parse result: {other:?}"),
-        };
+        let parsed = clippy_fixture_arguments(&build)?;
         let env = vec![
             ("SCCACHE_EXPERIMENTAL_CANONICAL_RUST".into(), "1".into()),
             (
@@ -11736,6 +11815,8 @@ const _: () = {{
             clippy_policy_dirs: Vec::new(),
             #[cfg(feature = "dist-client")]
             observed_dirs: Vec::new(),
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            membership: BTreeMap::new(),
             crate_name: "foo".into(),
             cwd: build,
             env_vars: env,
