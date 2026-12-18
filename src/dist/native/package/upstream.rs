@@ -10,7 +10,9 @@ use anyhow::{Context, Result, ensure};
 use futures::TryStreamExt;
 use tokio_util::io::StreamReader;
 
-use super::{PackageLocator, validate_upstream_base, validate_upstream_name};
+use super::{
+    PackageLocator, PackageUpstreamUnavailable, validate_upstream_base, validate_upstream_name,
+};
 use crate::build_runtime::{
     ArchiveLength, Direction, NetworkMeter, NetworkPath, OriginRouteCosts, PackageCatalog,
     PackageIdentity, PackageImport, PackageOffer, PackageOrigin, PackageRoute, PackageRouteCost,
@@ -110,7 +112,7 @@ impl PackageUpstreams {
         costs
     }
 
-    #[cfg(all(target_os = "linux", feature = "dist-client", feature = "dist-server"))]
+    #[cfg(feature = "dist-server")]
     pub(crate) async fn read_metadata(
         &self,
         upstream: &str,
@@ -120,7 +122,7 @@ impl PackageUpstreams {
         let repository = self
             .repositories
             .get(upstream)
-            .context("metadata upstream not configured")?;
+            .ok_or(PackageUpstreamUnavailable)?;
         let url = super::resolve_upstream_path(upstream, path, &repository.base)?;
         let response = repository
             .client
@@ -138,7 +140,7 @@ impl PackageUpstreams {
         let repository = self
             .repositories
             .get(&locator.upstream)
-            .context("package upstream not configured")?;
+            .ok_or(PackageUpstreamUnavailable)?;
         Ok(ResolvedPackageOrigin {
             origin: locator.origin(),
             identity: locator.identity,

@@ -945,6 +945,11 @@ mod server {
                 AdmissionClass::Metadata,
             ),
             (
+                "/api/v1/distserver/rust_release_manifest",
+                "rust_release_manifest",
+                AdmissionClass::Metadata,
+            ),
+            (
                 "/api/v1/distserver/rust_package_lookup",
                 "rust_package_lookup",
                 AdmissionClass::Metadata,

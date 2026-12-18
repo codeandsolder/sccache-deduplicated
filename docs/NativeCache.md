@@ -1367,6 +1367,13 @@ origin = "https://mirror.example.org/repository/"
 timeout_secs = 180
 ```
 
+A submission node may omit the Rust repository if another enrolled package
+worker is an authority for it. Manifest requests can only address the Rust
+distribution manifest format under that worker's configured repository.
+Cold archive acquisition preserves the ranked order, skipping only nodes
+that report the named repository is not configured. Verification or
+download errors on an actual authority are still reported.
+
 Generic archives use a named repository and a relative path from trusted
 package metadata (the mirror above is illustrative):
 
