@@ -2371,21 +2371,9 @@ where
             // No local compiler is run. Native execution and the scheduler's
             // runtime receipts establish the full dependency closure; the
             // existing result cache owns both success and failure.
-            let key = sccache_binary_codec::encoding().digest(
-                b"sccache-static-source-replay-v1\0",
-                &(
-                    compiler_identity,
-                    source.identity(),
-                    source.original == Path::new("-"),
-                    format!("{:?}", parsed_args.language),
-                    &parsed_args.common_args,
-                    &parsed_args.preprocessor_args,
-                    &parsed_args.arch_args,
-                    &env_vars,
-                ),
-            )?;
+            let key = source.replay_identity(compiler_identity, &parsed_args, &env_vars)?;
             return Ok(HashResult {
-                key: ContentId(key),
+                key,
                 compilation: static_probe_compilation(
                     self.compiler.clone(),
                     self.executable.clone(),

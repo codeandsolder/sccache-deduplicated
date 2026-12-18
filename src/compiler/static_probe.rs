@@ -26,8 +26,27 @@ pub(super) struct Source {
     pub closed: bool,
 }
 impl Source {
-    pub fn identity(&self) -> ContentId {
-        ContentId::of(&self.bytes)
+    /// Identity of the closed replay, including the filename retained in
+    /// compiler diagnostics and object metadata, but not its checkout root.
+    pub fn replay_identity(
+        &self,
+        compiler: ContentId,
+        args: &ParsedArguments,
+        environment: &[(OsString, OsString)],
+    ) -> anyhow::Result<ContentId> {
+        Ok(ContentId(sccache_binary_codec::encoding().digest(
+            b"sccache-static-source-replay-v2\0",
+            &(
+                compiler,
+                ContentId::of(&self.bytes),
+                self.logical_input().as_os_str().as_encoded_bytes(),
+                format!("{:?}", args.language),
+                &args.common_args,
+                &args.preprocessor_args,
+                &args.arch_args,
+                environment,
+            ),
+        )?))
     }
 
     // Preserve the basename (including the ELF STT_FILE identity) and
