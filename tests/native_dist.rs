@@ -2294,7 +2294,7 @@ impl LocalService {
         compiler_aliases: CompilerAliases,
         provenance: Option<PathBuf>,
         connection_limits: ConnectionLimits,
-        configure_origin: impl FnOnce(&mut server::NativeWorkerConfig),
+        configure_origin: impl FnOnce(&mut sccache::config::node::NodeConfig),
     ) -> Result<Self> {
         let _ = env_logger::builder()
             .is_test(true)
@@ -2358,7 +2358,7 @@ impl LocalService {
             &mut storage,
             space(),
         )?;
-        configure_origin(&mut node.worker.native_worker);
+        configure_origin(&mut node);
         let process = Process::start(
             root,
             "node",

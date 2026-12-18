@@ -44,6 +44,14 @@ mod runtime_requirements;
 mod rust_build;
 #[cfg(all(
     target_os = "linux",
+    target_env = "gnu",
+    feature = "dist-tests",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[doc(hidden)]
+pub use rust_build::qualify_leased_planner;
+#[cfg(all(
+    target_os = "linux",
     any(feature = "dist-client", feature = "dist-server")
 ))]
 #[doc(hidden)]
