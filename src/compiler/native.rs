@@ -4333,7 +4333,17 @@ mod tests {
             "source basename retained by the compiler must distinguish results"
         );
         let result = execute_declared_once(&a, store, policy)?;
-        assert_eq!(result.status().success(), success);
+        if result.status().success() != success {
+            let mut diagnostic = Vec::new();
+            if let Some(stderr) = result.diagnostics().1 {
+                result.open_blob(stderr.id)?.read_to_end(&mut diagnostic)?;
+            }
+            anyhow::bail!(
+                "closed probe expected success={success}, got {}: {}",
+                result.status(),
+                String::from_utf8_lossy(&diagnostic)
+            );
+        }
         let manifest = result
             .cacheable_result()
             .context("expected cacheable compiler result")?;
