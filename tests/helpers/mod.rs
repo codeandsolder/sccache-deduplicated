@@ -60,6 +60,7 @@ impl<'a> SccacheTest<'a> {
         let env = vec![
             ("CARGO_TARGET_DIR", cargo_dir.into_os_string()),
             ("RUSTC_WRAPPER", harness::sccache_path().into_os_string()),
+            ("RUSTC", harness::fixture_rustc()?.into_os_string()),
             ("CARGO_INCREMENTAL", OsString::from("0")),
             ("TEST_ENV_VAR", OsString::from("1")),
         ];

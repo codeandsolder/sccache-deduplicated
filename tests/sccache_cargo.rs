@@ -58,9 +58,10 @@ pub fn value() -> u32 { 42 }
     contents.push('\n');
     assert!(contents.encode_utf16().count() > 32_767);
     fs::write(&response, contents)?;
+    let compiler = harness::fixture_rustc()?;
     let compile = || -> Result<()> {
         helpers::test_sccache_command()
-            .arg("rustc")
+            .arg(&compiler)
             .arg(&at)
             .current_dir(&root)
             .assert()
