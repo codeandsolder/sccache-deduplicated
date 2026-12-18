@@ -4638,6 +4638,22 @@ pub(super) fn assembler_file_dependencies_in_dirs(
     AssemblerDependencyScan::Complete(dependencies)
 }
 
+/// GCC's GIMPLE function string table retains the decoded assembler
+/// template. Its immediate operands are substituted later by LTRANS.
+pub(super) fn assembly_template_files(bytes: &[u8]) -> Vec<Vec<u8>> {
+    bytes
+        .split(|byte| *byte == 0)
+        .flat_map(assembler_dependencies_in)
+        .filter_map(|dep| {
+            if let AssemblerDependency::File(_, path) = dep {
+                Some(path.as_os_str().as_encoded_bytes().to_vec())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 const INCBIN_DIRECTIVE: &[u8] = b".incbin";
 const INCLUDE_DIRECTIVE: &[u8] = b".include";
 

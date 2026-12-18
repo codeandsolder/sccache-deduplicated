@@ -15,6 +15,7 @@ mod declared;
 pub(super) use declared::DeclaredLink;
 mod driver;
 mod elf;
+mod lto_assembly;
 mod plugin_search;
 pub(super) mod relocation;
 
@@ -1520,6 +1521,14 @@ impl LinkInputs {
                 compound.as_ref().map(|source| (source, root)),
             )
         });
+        if driver.gcc_lto.is_some()
+            && driver.plugin_loader != driver::PluginLoader::Ignored
+            && !ordinary_inputs()
+        {
+            let late = lto_assembly::inputs(self, native, &capture.cwd, &closure.files)?;
+            closure.opaque_files.extend(late.iter().cloned());
+            closure.files.extend(late);
+        }
         let mut inputs = self.package_builder();
         if compound.is_some() {
             inputs.add_dir(&capture.cwd)?;
