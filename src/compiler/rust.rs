@@ -1746,6 +1746,71 @@ fn explicit_cwd_remap(arguments: &[Argument<ArgData>]) -> Option<&str> {
     })
 }
 
+/// Remaps affect compiler-produced source metadata even when the source bytes
+/// and relative names are identical. Bind their ordered rules in source-root
+/// coordinates, not the incidental checkout prefix. An explicit cwd remap
+/// takes precedence over user maps within that root; keep those operands in
+/// their original namespace just as worker argument lowering does.
+fn hash_source_remaps(
+    digest: &mut CompilerKeyHasher,
+    arguments: &[(OsString, Option<OsString>)],
+    cwd: &Path,
+    final_cwd_remap: bool,
+) {
+    let mut rules = Vec::new();
+    for (flag, value) in arguments {
+        let Some(value) = value.as_deref() else {
+            continue;
+        };
+        if flag == "--remap-path-prefix" {
+            let Some((from, to)) = operands::remap_prefix(value) else {
+                continue;
+            };
+            let from = Path::new(from);
+            let mut rule = Vec::new();
+            if !final_cwd_remap
+                && from.is_absolute()
+                && let Ok(relative) = from.strip_prefix(cwd)
+            {
+                rule.push(1);
+                rule.extend_from_slice(relative.as_os_str().as_encoded_bytes());
+            } else {
+                rule.push(0);
+                rule.extend_from_slice(from.as_os_str().as_encoded_bytes());
+            }
+            // An ancestor mapping also changes the mapped working directory;
+            // its original prefix remains relevant to external source paths.
+            let ancestor = (!final_cwd_remap && from.is_absolute())
+                .then(|| cwd.strip_prefix(from).ok())
+                .flatten();
+            rules.push((rule, to.as_encoded_bytes(), ancestor));
+        } else if flag == "--remap-path-scope"
+            || (matches!(flag.to_str(), Some("-Z" | "--unstable-options"))
+                && value
+                    .to_str()
+                    .and_then(|v| v.split_once('='))
+                    .is_some_and(|(key, _)| option_is(key, "remap-cwd-prefix")))
+        {
+            let mut rule = vec![2];
+            rule.extend_from_slice(flag.as_encoded_bytes());
+            rules.push((rule, value.as_encoded_bytes(), None));
+        }
+    }
+    if rules.is_empty() {
+        return;
+    }
+    digest.delimiter(b"rust-source-remaps-v1");
+    digest.update(&(rules.len() as u128).to_le_bytes());
+    for (rule, value, ancestor) in rules {
+        super::c::hash_length_prefixed(digest, &rule);
+        super::c::hash_length_prefixed(digest, value);
+        digest.update(&[u8::from(ancestor.is_some())]);
+        if let Some(suffix) = ancestor {
+            super::c::hash_length_prefixed(digest, suffix.as_os_str().as_encoded_bytes());
+        }
+    }
+}
+
 /// Bind selected sources by relative logical name and content. Remap
 /// destinations and absolute worktree prefixes are not result inputs.
 fn hash_observable_source_records(
@@ -5329,6 +5394,12 @@ where
             .as_ref()
             .map_or_else(|| cwd.clone(), |paths| paths.canonical_cwd(&cwd));
         hash_observable_source_records(&mut m, &source_records, &source_root);
+        hash_source_remaps(
+            &mut m,
+            &hash_os_string_arguments,
+            &source_root,
+            explicit_cwd_remap(&effective_arguments).is_some(),
+        );
         m.audit_field("sccache.key.observed_directories");
         if !observed_dirs.is_empty() {
             let directories = observed_dirs
