@@ -8,7 +8,10 @@ run_cached() {
     expected=$1
     shift
     status=0
-    "$@" 2>"$report" || status=$?
+    case " $* " in
+        *" --crate-name consumer "*) SCCACHE_LOG="${SCCACHE_LOG},native_source_entries=trace" "$@" 2>"$report" || status=$? ;;
+        *) "$@" 2>"$report" || status=$? ;;
+    esac
     cat "$report" >&2
     if [ "$status" != 0 ]; then return "$status"; fi
     worker_actions=$(awk -v expected="$expected" '

@@ -5180,6 +5180,12 @@ fn native_compiler_cli_direct_and_networkless_namespace() -> Result<()> {
         // Keep evidence for the same caller and immutable checkout, rather
         // than comparing against the unrelated ordinary daemon invocation.
         let previous = String::from_utf8_lossy(&output.stderr);
+        for line in previous
+            .lines()
+            .filter(|line| line.contains("TRACE native_source_entries"))
+        {
+            eprintln!("preceding inventory: {line}");
+        }
         for pair in previous.lines().collect::<Vec<_>>().windows(2) {
             if pair[1].contains("TRACE native_command_arguments")
                 && pair[1].contains("\"consumer\"")
