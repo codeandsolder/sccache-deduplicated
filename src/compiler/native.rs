@@ -3662,7 +3662,7 @@ mod tests {
         let temp = tempfile::tempdir_in(fixture.root.path())?;
         let cwd = temp.path().canonicalize()?;
         prepare_compiler_fixture(&cwd, args, name, source)?;
-        setup(&cwd)?;
+        setup(&cwd).context("prepare fixture dependencies")?;
         let args: Vec<OsString> = args.iter().map(OsString::from).collect();
         let environment = vec![("PATH".into(), "/usr/bin:/bin".into())];
         let hashed = hash_test_invocation(
@@ -3675,9 +3675,10 @@ mod tests {
             &fixture.config,
         )?;
         let rust = executable.file_name() == Some(std::ffi::OsStr::new("rustc"));
-        verify_caller_dep_info(&cwd, &args, rust)?;
+        verify_caller_dep_info(&cwd, &args, rust).context("verify caller dependency output")?;
         let (plan, replay) =
-            plan_fixture_compilation(hashed, &cwd, &fixture.config, split_link, &fixture.digests)?;
+            plan_fixture_compilation(hashed, &cwd, &fixture.config, split_link, &fixture.digests)
+                .context("prepare compiler plan")?;
         if split_link
             && args
                 .iter()
@@ -3688,7 +3689,8 @@ mod tests {
                 "missing compiler-selected metadata role"
             );
         }
-        let (result, producer) = execute_fixture_plan_with_key(&plan, &fixture.store, &cwd)?;
+        let (result, producer) = execute_fixture_plan_with_key(&plan, &fixture.store, &cwd)
+            .context("execute compiler plan")?;
         let replayed = replay
             .as_ref()
             .map(|link| {
@@ -3702,8 +3704,10 @@ mod tests {
                     args.iter().any(|arg| arg == "static=fixture"),
                 )
             })
-            .transpose()?;
-        let reference_command = reference_compile(executable, &cwd, &args, &environment, rust)?;
+            .transpose()
+            .context("verify split link")?;
+        let reference_command = reference_compile(executable, &cwd, &args, &environment, rust)
+            .context("reference compilation")?;
         if let Some(replayed) = replayed {
             for (path, bytes) in replayed.outputs {
                 assert_eq!(ContentId::of(&bytes), ContentId::of(&std::fs::read(path)?));
@@ -3870,11 +3874,14 @@ mod tests {
                 ))
             })
         });
-        let (mut link_plan, artifact) = link.plan(plan, manifest, producer, &provider)?;
+        let (mut link_plan, artifact) = link
+            .plan(plan, manifest, producer, &provider)
+            .context("compose generated link inputs")?;
         verify_metadata_retention(&link_plan)?;
         verify_static_fixture_selection(&link_plan, cwd, static_fixture)?;
         let native = test_preparation(&config()?)?;
-        prepare_declared_link(&native, &mut link_plan, &link.inputs)?;
+        prepare_declared_link(&native, &mut link_plan, &link.inputs)
+            .context("prepare declared linker inputs")?;
         let policy = ExecutionPolicy {
             platform: link_plan.spec.platform,
             bubblewrap: "/usr/bin/bwrap".into(),
@@ -3883,7 +3890,8 @@ mod tests {
             max_result_bytes: 64 * 1024 * 1024,
             compiler_cgroup: None,
         };
-        let linked = execute_declared_once(&link_plan, store, &policy)?;
+        let linked =
+            execute_declared_once(&link_plan, store, &policy).context("execute declared link")?;
         if !linked.status().success() {
             let mut stderr = Vec::new();
             if let Some(blob) = linked.diagnostics().1 {
@@ -3910,15 +3918,20 @@ mod tests {
             assert!(plan.codegen_only.contains(&source_path));
             assert!(!root.entries.contains_key(&source_path));
         }
-        publish_fixture_trees(&link_plan, &linked)?;
+        publish_fixture_trees(&link_plan, &linked).context("stage link output trees")?;
         NativeLink::join_companions(NativeLink::stage_companions(&link_plan))?;
-        link.publish(&artifact)?;
+        link.publish(&artifact)
+            .context("publish linked artifacts")?;
         for output in &link.expected {
             let physical = cwd.join(&output.path);
             if output.optional && !physical.exists() {
                 continue;
             }
-            replayed.insert(physical.clone(), std::fs::read(physical)?);
+            replayed.insert(
+                physical.clone(),
+                std::fs::read(&physical)
+                    .with_context(|| format!("read linked output {}", physical.display()))?,
+            );
         }
         ensure!(
             !replayed.is_empty(),
