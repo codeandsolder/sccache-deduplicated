@@ -6791,8 +6791,10 @@ fn native_runtime_opaque_directory_membership() -> Result<()> {
 extern crate proc_macro;
 #[proc_macro]
 pub fn count_names(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
-    let count = std::fs::read_dir("membership").unwrap().count();
-    format!("{count}usize").parse().unwrap()
+    let members = std::fs::read_dir("membership").unwrap().count();
+    let consumed = std::fs::read_to_string("membership/consumed").ok()
+        .and_then(|v| v.parse::<usize>().ok()).unwrap_or_default();
+    format!("{}usize", members + consumed).parse().unwrap()
 }
 "#,
         )?;
@@ -6853,6 +6855,14 @@ pub fn count_names(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
         let hit = compile(b"2\n")?;
         assert_eq!(key(&changed), key(&hit));
         assert!(hit.iter().all(|(_, origin)| origin == "hit"));
+        // Reading an enumerated file independently must promote it to a
+        // real content-bearing input rather than a name-only inode.
+        fs::write(cwd.join("membership/consumed"), b"4")?;
+        let read = compile(b"7\n")?;
+        fs::write(cwd.join("membership/consumed"), b"8")?;
+        let modified = compile(b"11\n")?;
+        assert_ne!(key(&read), key(&modified));
+        assert!(compile(b"11\n")?.iter().all(|(_, origin)| origin == "hit"));
         Ok(())
     })
 }
