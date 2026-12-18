@@ -12,7 +12,7 @@ blake3 = "1"
 object = { version = "0.41", default-features = false, features = ["elf", "read_core", "write_std"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0.157"
-tree-sitter = "=0.25.10"
+tree-sitter = "=0.27.3"
 tree-sitter-c = "=0.24.2"
 tree-sitter-cpp = "=0.23.4"
 [dev-dependencies]
