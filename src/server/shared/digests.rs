@@ -503,17 +503,7 @@ fn serve_scoped(
                 )?;
             }
             MemoRequest::Probe(ProbeRequest::Complete { ticket, update }) => {
-                let result = if let Some(lease) = pending.remove(&ticket) {
-                    lease.complete(update)
-                } else if let Some(lease) = artifacts.remove(&ticket) {
-                    ensure!(
-                        !matches!(update, Update::Publish(_) | Update::PublishImmutable(_)),
-                        "inline publication for artifact ticket"
-                    );
-                    lease.complete(update)
-                } else {
-                    Err(anyhow::anyhow!("unknown probe publication ticket"))
-                };
+                let result = finish_probe_publication(ticket, update, &mut pending, &mut artifacts);
                 reply(&mut stream, result)?;
             }
             MemoRequest::Probe(ProbeRequest::BeginArtifact { key, host_fact }) => {
@@ -537,6 +527,25 @@ fn serve_scoped(
         stats.hits, stats.bytes, stats.attested_hits, stats.attested_bytes
     );
     Ok(())
+}
+
+fn finish_probe_publication(
+    ticket: u64,
+    update: Update,
+    pending: &mut BTreeMap<u64, ProbeLease<'_>>,
+    artifacts: &mut BTreeMap<u64, ProbeLease<'_>>,
+) -> Result<()> {
+    if let Some(lease) = pending.remove(&ticket) {
+        lease.complete(update)
+    } else if let Some(lease) = artifacts.remove(&ticket) {
+        ensure!(
+            !matches!(update, Update::Publish(_) | Update::PublishImmutable(_)),
+            "inline publication for artifact ticket"
+        );
+        lease.complete(update)
+    } else {
+        Err(anyhow::anyhow!("unknown probe publication ticket"))
+    }
 }
 
 fn publish_artifact(
