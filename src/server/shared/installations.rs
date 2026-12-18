@@ -494,6 +494,20 @@ impl Installations {
         Ok(None)
     }
 
+    /// Public planner connections may prove a live managed Rust lease only;
+    /// they cannot admit a caller-provided image or a static installation.
+    pub(super) fn planner_rust(&self, generation: Generation) -> Result<Option<Arc<Mounted>>> {
+        #[cfg(feature = "dist-server")]
+        {
+            self.rust.get(generation)
+        }
+        #[cfg(not(feature = "dist-server"))]
+        {
+            let _ = generation;
+            Ok(None)
+        }
+    }
+
     pub(super) fn admit(
         &self,
         root: &File,

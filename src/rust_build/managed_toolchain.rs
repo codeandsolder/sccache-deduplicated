@@ -135,7 +135,8 @@ pub(super) fn configure_queries(settings: &mut Settings, installation: &Path) ->
     {
         use crate::compiler::probe_memo::{PlannerQueries, ProbeMemo};
         let transport =
-            crate::server::shared::digests::MemoTransport::connect(&crate::commands::get_addr())?
+            crate::server::shared::digests::MemoTransport::connect(&crate::commands::get_addr())
+                .context("managed compiler query handshake")?
                 .context("managed compiler query broker unavailable")?;
         let queries = PlannerQueries::new(ProbeMemo::shared(transport), installation)?;
         settings.set_compiler_queries(std::sync::Arc::new(queries));

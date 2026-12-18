@@ -171,6 +171,7 @@ pub(in crate::server) struct Scope {
     files: ContentId,
     probes: ContentId,
     facts: ContentId,
+    planner_only: bool,
 }
 
 impl Scope {
@@ -191,7 +192,23 @@ impl Scope {
             files,
             probes,
             facts,
+            planner_only: false,
         })
+    }
+
+    /// Public Cargo planning keeps a separate UID/namespace-bound memo and
+    /// never grants the descriptor service of an authenticated executor.
+    pub(in crate::server) fn planner(peer: &peer::Peer) -> Result<Self> {
+        let mut scope = Self::capture(&peer.context)?;
+        let separate = |id: ContentId| {
+            sccache_binary_codec::encoding()
+                .digest(b"shared-public-rust-planner-v1", &id)
+                .map(ContentId)
+        };
+        scope.probes = separate(scope.probes)?;
+        scope.facts = separate(scope.facts)?;
+        scope.planner_only = true;
+        Ok(scope)
     }
 
     /// The ordinary daemon serves caller-owned preparation only for its
@@ -260,13 +277,16 @@ impl Broker {
     }
 
     pub(in crate::server) fn serve(&self, stream: UnixStream, scope: Scope) -> Result<()> {
-        serve(
+        if scope.planner_only {
+            let timeout = sccache_timing::timeouts().ipc_inactivity();
+            stream.set_read_timeout(Some(timeout))?;
+            stream.set_write_timeout(Some(timeout))?;
+        }
+        serve_scoped(
             stream,
-            scope.files,
+            scope,
             &self.memo,
             || self.catalogs.snapshot(),
-            scope.probes,
-            scope.facts,
             &self.probes,
         )
     }
@@ -388,13 +408,30 @@ struct DigestStats {
     attested_bytes: u64,
 }
 
-pub(super) fn serve(
-    mut stream: UnixStream,
-    scope: ContentId,
+#[cfg(test)]
+fn serve(
+    stream: UnixStream,
+    files: ContentId,
     memo: &DescriptorMemo,
     load_catalogs: impl Fn() -> Result<Arc<SourceDigestCache>>,
-    probe_scope: ContentId,
-    fact_scope: ContentId,
+    probes_scope: ContentId,
+    facts: ContentId,
+    probes: &ProbeStore,
+) -> Result<()> {
+    let scope = Scope {
+        files,
+        probes: probes_scope,
+        facts,
+        planner_only: false,
+    };
+    serve_scoped(stream, scope, memo, load_catalogs, probes)
+}
+
+fn serve_scoped(
+    mut stream: UnixStream,
+    scope: Scope,
+    memo: &DescriptorMemo,
+    load_catalogs: impl Fn() -> Result<Arc<SourceDigestCache>>,
     probes: &ProbeStore,
 ) -> Result<()> {
     let mut stats = DigestStats::default();
@@ -409,10 +446,21 @@ pub(super) fn serve(
     while let Some(request) = receive_request(&mut stream)? {
         match request {
             MemoRequest::Descriptors(files) => {
-                serve_descriptors(&mut stream, scope, memo, &mut catalogs, files, &mut stats)?;
+                ensure!(
+                    !scope.planner_only,
+                    "public planner does not serve file descriptors"
+                );
+                serve_descriptors(
+                    &mut stream,
+                    scope.files,
+                    memo,
+                    &mut catalogs,
+                    files,
+                    &mut stats,
+                )?;
             }
             MemoRequest::Probe(ProbeRequest::InstallationRoot) => {
-                offer_installation(&mut stream, probes, &mut installations)?;
+                offer_installation(&mut stream, probes, &mut installations, scope.planner_only)?;
             }
             MemoRequest::Probe(ProbeRequest::InstallationBlob { generation, blob }) => {
                 send_installation_blob(&mut stream, probes, &installations, generation, blob)?;
@@ -447,7 +495,7 @@ pub(super) fn serve(
                 offer_probe(
                     &mut stream,
                     probes,
-                    if host_fact { fact_scope } else { probe_scope },
+                    if host_fact { scope.facts } else { scope.probes },
                     key,
                     &mut pending,
                     &mut next_ticket,
@@ -472,7 +520,7 @@ pub(super) fn serve(
                 offer_artifact(
                     &mut stream,
                     probes,
-                    if host_fact { fact_scope } else { probe_scope },
+                    if host_fact { scope.facts } else { scope.probes },
                     key,
                     &mut artifacts,
                     &mut next_ticket,
@@ -519,10 +567,16 @@ fn offer_installation(
     stream: &mut UnixStream,
     probes: &ProbeStore,
     admitted: &mut std::collections::BTreeSet<super::installations::Generation>,
+    planner_only: bool,
 ) -> Result<()> {
     let root = receive_artifact_file(stream)?;
     let generation = super::installations::identity(&root)?;
-    if let Some(mounted) = probes.installations.admit(&root, probes.artifact_store())? {
+    let mounted = if planner_only {
+        probes.installations.planner_rust(generation)?
+    } else {
+        probes.installations.admit(&root, probes.artifact_store())?
+    };
+    if let Some(mounted) = mounted {
         admitted.insert(generation);
         reply(stream, Ok(Some(generation)))?;
         send_descriptors(stream, &[mounted.encoded()])
@@ -1282,6 +1336,36 @@ fn test_transport_scopes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_planner_rejects_private_descriptor_service() -> Result<()> {
+        let (server, client) = UnixStream::pair()?;
+        let witness = tempfile::tempfile()?;
+        send_descriptors(&client, &[&witness])?;
+        drop(client);
+        let scope = Scope {
+            files: ContentId::of(b"planner-files"),
+            probes: ContentId::of(b"planner-probes"),
+            facts: ContentId::of(b"planner-facts"),
+            planner_only: true,
+        };
+        let result = serve_scoped(
+            server,
+            scope,
+            &DescriptorMemo::default(),
+            || Ok(Arc::default()),
+            &ProbeStore::default(),
+        );
+        let Err(error) = result else {
+            anyhow::bail!("public planner accepted a private descriptor request");
+        };
+        assert_eq!(
+            error.to_string(),
+            "public planner does not serve file descriptors"
+        );
+        Ok(())
+    }
+
     use crate::build_runtime::hash_descriptor;
     use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, sendmsg};
     use std::{io::IoSlice, mem::MaybeUninit, os::fd::AsFd};
