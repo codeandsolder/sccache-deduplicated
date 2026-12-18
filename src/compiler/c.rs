@@ -2371,21 +2371,9 @@ where
             // No local compiler is run. Native execution and the scheduler's
             // runtime receipts establish the full dependency closure; the
             // existing result cache owns both success and failure.
-            let key = sccache_binary_codec::encoding().digest(
-                b"sccache-static-source-replay-v1\0",
-                &(
-                    compiler_identity,
-                    source.identity(),
-                    source.original == Path::new("-"),
-                    format!("{:?}", parsed_args.language),
-                    &parsed_args.common_args,
-                    &parsed_args.preprocessor_args,
-                    &parsed_args.arch_args,
-                    &env_vars,
-                ),
-            )?;
+            let key = source.replay_identity(compiler_identity, &parsed_args, &env_vars)?;
             return Ok(HashResult {
-                key: ContentId(key),
+                key,
                 compilation: static_probe_compilation(
                     self.compiler.clone(),
                     self.executable.clone(),
@@ -4654,7 +4642,7 @@ impl<I: CCompilerImpl> Compilation for CCompilation<I> {
                 CPackagingPolicy::ExactSourceReplay
             }
         } else if matches!(self.source, CSourceInput::Probe(_)) {
-            CPackagingPolicy::RawProbe
+            CPackagingPolicy::RawProbe(super::static_probe::macro_query(&self.parsed_args))
         } else if matches!(
             self.compiler.kind(),
             CCompilerKind::Gcc | CCompilerKind::Clang
@@ -5340,6 +5328,42 @@ impl CToolchainPackager {
             helpers: selected,
             planned,
         })
+    }
+
+    /// Discover implicit frontend files for a closed source replay when
+    /// there is no managed compiler image. This is a preprocessing-only
+    /// query; the original worker compilation still produces the result.
+    pub(super) fn add_probe_inputs(
+        &self,
+        builder: &mut pkg::ToolchainPackageBuilder,
+        query: &[OsString],
+    ) -> Result<()> {
+        let private = tempfile::Builder::new()
+            .prefix("sccache-probe-inputs-")
+            .tempdir()?;
+        let (_, paths) = super::source_preprocessing::Query {
+            executable: &self.executable,
+            arguments: query,
+            cwd: Path::new("/"),
+            environment: &self.env_vars.iter().cloned().collect(),
+            private: private.path(),
+            excluded: &BTreeSet::new(),
+            stdin: None,
+            phase: crate::server::activity::IntervalKind::CPreprocessor,
+            depfile: None,
+        }
+        .run(None)?;
+        for directory in paths.directories {
+            if directory != Path::new("/") && directory.is_dir() {
+                builder.add_dir(&directory)?;
+            }
+        }
+        for file in paths.files {
+            if file != Path::new("/dev/null") && file.is_file() {
+                builder.add_file(file)?;
+            }
+        }
+        Ok(())
     }
 
     fn add_driver_files(

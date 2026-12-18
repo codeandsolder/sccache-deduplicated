@@ -30,7 +30,7 @@ pub(super) enum CPackagingPolicy {
     SourceReplay,
     ExactSourceReplay,
     // Unpreprocessed source: the exact action must retain its source clock.
-    RawProbe,
+    RawProbe(Vec<std::ffi::OsString>),
     ProjectedSourceReplay(Box<crate::build_runtime::CommandSpec>),
     ProjectedPreprocessed(Box<crate::build_runtime::CommandSpec>),
 }
@@ -166,7 +166,7 @@ impl DeferredToolchain {
                 _,
                 CPackagingPolicy::SourceReplay
                     | CPackagingPolicy::ExactSourceReplay
-                    | CPackagingPolicy::RawProbe
+                    | CPackagingPolicy::RawProbe(_)
                     | CPackagingPolicy::ProjectedSourceReplay(_)
             )
         ) || (!opaque
@@ -203,7 +203,7 @@ impl DeferredToolchain {
                     _,
                     CPackagingPolicy::SourceReplay
                         | CPackagingPolicy::ExactSourceReplay
-                        | CPackagingPolicy::RawProbe
+                        | CPackagingPolicy::RawProbe(_)
                         | CPackagingPolicy::ProjectedSourceReplay(_)
                 )
         )
@@ -222,7 +222,7 @@ impl DeferredToolchain {
                     | CPackagingPolicy::Preprocessed
                     | CPackagingPolicy::ProjectedPreprocessed(_)
                     | CPackagingPolicy::SourceReplay
-                    | CPackagingPolicy::RawProbe
+                    | CPackagingPolicy::RawProbe(_)
                     | CPackagingPolicy::ProjectedSourceReplay(_)
             ) | Self::Rust(_, RustResultPolicy::Semantic)
         )
@@ -241,7 +241,7 @@ impl DeferredToolchain {
                     policy,
                     CPackagingPolicy::SourceReplay
                         | CPackagingPolicy::ExactSourceReplay
-                        | CPackagingPolicy::RawProbe
+                        | CPackagingPolicy::RawProbe(_)
                         | CPackagingPolicy::ProjectedSourceReplay(_)
                 ) || (matches!(
                     policy,
@@ -258,7 +258,13 @@ impl DeferredToolchain {
                     _ => command,
                 };
                 let selected = (!opaque && toolchain.supports_stage_planning()).then_some(physical);
-                let (builder, additional_code) = toolchain.package_builder(scope, selected)?;
+                let (mut builder, additional_code) = toolchain.package_builder(scope, selected)?;
+                // Managed replay already binds the full installed image. For
+                // an unmanaged fallback, capture the same implicit inputs as
+                // the closed-source macro qualification, not an entire sysroot.
+                if let CPackagingPolicy::RawProbe(query) = &policy {
+                    toolchain.add_probe_inputs(&mut builder, query)?;
+                }
                 let mut package = builder.into_native_toolchain()?;
                 // A driver can resolve a non-default argv[0] through PATH
                 // to find its installation and helper executables. Its

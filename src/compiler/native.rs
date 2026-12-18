@@ -4242,9 +4242,13 @@ mod tests {
             ("int answer(void) { return 42; }", true),
             ("int answer(void) { return undeclared_name; }", false),
         ] {
-            let plan = |cwd: &Path, output: &str, flags: &[&str]| -> Result<CompilerPlan> {
-                std::fs::write(cwd.join("conftest.c"), text)?;
-                let input = cwd.join("conftest.c");
+            let plan = |cwd: &Path,
+                        source_name: &str,
+                        output: &str,
+                        flags: &[&str]|
+             -> Result<CompilerPlan> {
+                let input = cwd.join(source_name);
+                std::fs::write(&input, text)?;
                 let mut args = ParsedArguments::test_compile(
                     input.to_str().context("non-UTF8 fixture")?,
                     output,
@@ -4255,7 +4259,11 @@ mod tests {
                     static_probe::capture(CCompilerKind::Gcc, &args, cwd, None, &environment)
                         .context("fixture should be statically closed")?;
                 assert!(source.closed);
-                let key = source.identity();
+                let key = source.replay_identity(
+                    digests.file_digest(&compiler)?.id,
+                    &args,
+                    &environment,
+                )?;
                 let compilation = static_probe_compilation(
                     Gcc {
                         gplusplus: false,
@@ -4303,23 +4311,39 @@ mod tests {
         store: &NativeStore,
         policy: &ExecutionPolicy,
         success: bool,
-        plan: impl Fn(&Path, &str, &[&str]) -> Result<CompilerPlan>,
+        plan: impl Fn(&Path, &str, &str, &[&str]) -> Result<CompilerPlan>,
     ) -> Result<()> {
-        let a = plan(first, "first.o", &[])?;
-        let b = plan(second, "second.o", &[])?;
+        let a = plan(first, "conftest.c", "first.o", &[])?;
+        let b = plan(second, "conftest.c", "second.o", &[])?;
         let initial = a.spec.action_request()?.action_fingerprint()?;
         let other = b.spec.action_request()?.action_fingerprint()?;
         assert_eq!(
             initial, other,
             "source/output directory changed the exact action"
         );
-        let changed = plan(second, "different.o", &["-O2"])?;
+        let changed = plan(second, "conftest.c", "different.o", &["-O2"])?;
         assert_ne!(
             initial,
             changed.spec.action_request()?.action_fingerprint()?
         );
+        let renamed = plan(second, "renamed.c", "second.o", &[])?;
+        assert_ne!(
+            initial,
+            renamed.spec.action_request()?.action_fingerprint()?,
+            "source basename retained by the compiler must distinguish results"
+        );
         let result = execute_declared_once(&a, store, policy)?;
-        assert_eq!(result.status().success(), success);
+        if result.status().success() != success {
+            let mut diagnostic = Vec::new();
+            if let Some(stderr) = result.diagnostics().1 {
+                result.open_blob(stderr.id)?.read_to_end(&mut diagnostic)?;
+            }
+            anyhow::bail!(
+                "closed probe expected success={success}, got {}: {}",
+                result.status(),
+                String::from_utf8_lossy(&diagnostic)
+            );
+        }
         let manifest = result
             .cacheable_result()
             .context("expected cacheable compiler result")?;
