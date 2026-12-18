@@ -641,6 +641,7 @@ fn verify_target_state(expected: &[OsString], actual: &[OsString]) -> Result<()>
     Ok(())
 }
 
+mod asm_selection;
 #[cfg(all(
     feature = "dist-client",
     target_os = "linux",
@@ -4143,13 +4144,13 @@ fn c_escape(bytes: &[u8], cursor: &mut usize, output: &mut Vec<u8>) -> Option<()
 /// The first operand of a GNU asm statement is a sequence of concatenated
 /// C/C++ literals. Decode it before searching for directives so split string
 /// tokens, numeric escapes and raw strings cannot hide a file reference.
-fn inline_assembly_template(operand: &[u8]) -> Option<(Vec<u8>, bool)> {
+fn inline_assembly_template(operand: &[u8]) -> Option<(Vec<u8>, usize)> {
     let mut pos = skip_c_space_and_comments(operand, 0);
     let mut template = Vec::new();
     let mut found = false;
     loop {
         if pos == operand.len() || operand.get(pos) == Some(&b':') {
-            return found.then_some((template, pos != operand.len()));
+            return found.then_some((template, pos));
         }
         // GNU asm expects ordinary character strings. UTF-8 literals have
         // the same byte representation; other encodings are not guessed.
@@ -4210,7 +4211,7 @@ fn inline_assembler_file_dependencies(
     let mut files = Vec::new();
     let mut failure = None;
     inline_assembly_matches(bytes, |operand| {
-        let Some((template, extended)) = inline_assembly_template(operand) else {
+        let Some((mut template, end)) = inline_assembly_template(operand) else {
             failure = Some(
                 "nonliteral inline assembler template requires a declared assembler search namespace"
                     .to_owned(),
@@ -4220,10 +4221,13 @@ fn inline_assembler_file_dependencies(
         if !contains_assembler_file_directive(&template) {
             return false;
         }
-        if extended && assembler_dependencies_in(&template).iter().any(|dependency| matches!(dependency,
+        if end != operand.len() && assembler_dependencies_in(&template).iter().any(|dependency| matches!(dependency,
             AssemblerDependency::File(_, path) if path.as_os_str().as_encoded_bytes().contains(&b'%'))) {
-            failure = Some("substituted inline assembler filename requires a declared assembler search namespace".to_owned());
-            return true;
+            let Some(replaced) = asm_selection::one_decimal_immediate(&template, &operand[end..]) else {
+                failure = Some("substituted inline assembler filename requires a declared assembler search namespace".to_owned());
+                return true;
+            };
+            template = replaced;
         }
         match assembler_file_dependencies_in_dirs(&template, cwd, include_dirs) {
             AssemblerDependencyScan::Complete(paths) => {
@@ -4590,6 +4594,9 @@ pub(super) fn assembler_file_dependencies_in_dirs(
     cwd: &Path,
     include_dirs: &[PathBuf],
 ) -> AssemblerDependencyScan {
+    if let Some(paths) = asm_selection::selected(bytes, cwd, include_dirs) {
+        return AssemblerDependencyScan::Complete(paths);
+    }
     let mut pending = vec![(None, bytes.to_vec())];
     let mut visited_includes = HashSet::new();
     let mut dependencies = Vec::new();
