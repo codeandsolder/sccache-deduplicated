@@ -221,6 +221,12 @@ impl ExecutionProjection {
         }
     }
 
+    /// Serialized module/PCH inputs have an explicit relocation contract.
+    /// Ordinary source may instead use its original absolute lookup spelling.
+    pub(in crate::compiler) fn preserve_lookup(&self, path: &Path) -> bool {
+        self.ast_base.is_none() && self.maps.iter().any(|map| path.starts_with(&map.physical))
+    }
+
     fn path(&self, path: &Path) -> Option<String> {
         if path.is_absolute() {
             for map in self.maps.iter().rev() {

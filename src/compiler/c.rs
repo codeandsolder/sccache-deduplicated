@@ -4894,6 +4894,7 @@ impl CInputsPackager {
         let mut canonical = None;
         let mut probe = None;
         let mut source_prefix_maps = None;
+        let mut physical_lookups = Vec::new();
         match source {
             CSourceInput::File { path, bytes, .. } => {
                 if super::discovery::sandbox_null_input(&path)? {
@@ -4909,13 +4910,28 @@ impl CInputsPackager {
                 files,
                 directories,
                 prefix_maps,
+                projection,
                 ..
             } => {
                 for directory in directories {
                     inputs.directory(&directory)?;
                 }
                 for file in files {
-                    inputs.file(&file, None)?;
+                    let placed = inputs.observed_file_placement(&file)?;
+                    if projection
+                        .as_ref()
+                        .is_some_and(|p| p.preserve_lookup(&file))
+                        && file != Path::new(&placed)
+                    {
+                        // Source-embedded absolute includes and __has_include
+                        // operands cannot be rewritten as driver arguments.
+                        // Alias only witnessed files, never a caller directory.
+                        // Both spellings dereference the same immutable bytes.
+                        let physical = crate::build_runtime::lexical_path(&file);
+                        if physical == file {
+                            physical_lookups.push((physical, placed));
+                        }
+                    }
                 }
                 source_prefix_maps = prefix_maps;
             }
@@ -4935,6 +4951,20 @@ impl CInputsPackager {
         }
         let mut plan = inputs.into_native_input_plan()?;
         plan.source_prefix_maps = source_prefix_maps;
+        for (physical, projected) in physical_lookups {
+            use crate::build_runtime::{TreeMetadata, TreePath};
+            plan.mapping.add_symlink(
+                TreePath::new(
+                    physical
+                        .strip_prefix("/")?
+                        .as_os_str()
+                        .as_encoded_bytes()
+                        .to_vec(),
+                )?,
+                projected.into_bytes(),
+                TreeMetadata::COMPILER_DIRECTORY.modified,
+            )?;
+        }
         if let Some((path, bytes)) = probe {
             use crate::build_runtime::{TreeMetadata, TreePath};
             plan.mapping.add_bytes(

@@ -7502,55 +7502,60 @@ fn native_c_absolute_lookup_contract(fixture: &DirectCompilerFixture<'_>) -> Res
     fs::create_dir(&root)?;
     let header = root.join("literal.h");
     let header_name = header.to_str().context("header path")?;
-    fs::write(
-        root.join("probe.c"),
-        format!(
-            "#if __has_include(\"{header_name}\")\n#include \"{header_name}\"\nint literal_present(void) {{ return VALUE; }}\n#else\nint literal_absent(void) {{ return 0; }}\n#endif\n"
-        ),
-    )?;
-    for compiler in ["/usr/bin/gcc", "/usr/bin/clang"] {
-        let run = || {
-            fixture.run_configured(
-                Path::new(compiler),
-                &["-O2", "-g", "-c", "probe.c", "-o", "probe.o"],
-                None,
-                |command| {
-                    command.current_dir(&root);
-                },
-            )
-        };
-        for present in [true, false, true] {
-            if present {
-                fs::write(&header, "#define VALUE 9831\n")?;
-            } else {
-                fs::remove_file(&header)?;
+    for body in [
+        format!("#include \"{header_name}\"\n#define EXPECTED VALUE"),
+        "#define EXPECTED 9831".to_owned(),
+    ] {
+        fs::write(
+            root.join("probe.c"),
+            format!(
+                "#if __has_include(\"{header_name}\")\n{body}\nint literal_present(void) {{ return EXPECTED; }}\n#else\nint literal_absent(void) {{ return 0; }}\n#endif\n"
+            ),
+        )?;
+        for compiler in ["/usr/bin/gcc", "/usr/bin/clang"] {
+            let run = || {
+                fixture.run_configured(
+                    Path::new(compiler),
+                    &["-O2", "-g", "-c", "probe.c", "-o", "probe.o"],
+                    None,
+                    |command| {
+                        command.current_dir(&root);
+                    },
+                )
+            };
+            for present in [true, false, true] {
+                if present {
+                    fs::write(&header, "#define VALUE 9831\n")?;
+                } else {
+                    fs::remove_file(&header)?;
+                }
+                let expected = if present {
+                    "literal_present"
+                } else {
+                    "literal_absent"
+                };
+                let unexpected = if present {
+                    "literal_absent"
+                } else {
+                    "literal_present"
+                };
+                let first = run()?;
+                let (key, _) = action_report(&first)?;
+                let bytes = fs::read(root.join("probe.o"))?;
+                let file = object::File::parse(bytes.as_slice())?;
+                assert!(
+                    file.symbols()
+                        .any(|s| s.name().is_ok_and(|n| n == expected))
+                );
+                assert!(
+                    !file
+                        .symbols()
+                        .any(|s| s.name().is_ok_and(|n| n == unexpected))
+                );
+                fs::remove_file(root.join("probe.o"))?;
+                fixture.verify_action(&run()?, (&key, "hit"))?;
+                assert_eq!(fs::read(root.join("probe.o"))?, bytes);
             }
-            let expected = if present {
-                "literal_present"
-            } else {
-                "literal_absent"
-            };
-            let unexpected = if present {
-                "literal_absent"
-            } else {
-                "literal_present"
-            };
-            let first = run()?;
-            let (key, _) = action_report(&first)?;
-            let bytes = fs::read(root.join("probe.o"))?;
-            let file = object::File::parse(bytes.as_slice())?;
-            assert!(
-                file.symbols()
-                    .any(|s| s.name().is_ok_and(|n| n == expected))
-            );
-            assert!(
-                !file
-                    .symbols()
-                    .any(|s| s.name().is_ok_and(|n| n == unexpected))
-            );
-            fs::remove_file(root.join("probe.o"))?;
-            fixture.verify_action(&run()?, (&key, "hit"))?;
-            assert_eq!(fs::read(root.join("probe.o"))?, bytes);
         }
     }
     Ok(())
