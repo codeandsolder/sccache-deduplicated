@@ -487,7 +487,7 @@ mod tests {
                 hardlinks: BTreeSet::new(),
             }
             .compose_prepared(&inputs)?;
-            assert_eq!(root.entries.get(&path).is_some(), needed);
+            assert_eq!(root.entries.contains_key(&path), needed);
             assert!(!root.contains_descendant(&path));
         }
         Ok(())
