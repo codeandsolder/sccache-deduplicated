@@ -570,6 +570,7 @@ done
 
 stats | jq -e '[.stats.dist_compiles[]] | add > 0' >/dev/null
 rg -q 'shared toolchain memo: reused [1-9][0-9]* files' "$root/server.log"
+"$(dirname -- "$report_parser")/runtime/test-configured-v2-gcc" "$root" "$uid" "$gid"
 client --stop-server
 wait "$server_pid"
 server_pid=

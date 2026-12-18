@@ -7,7 +7,11 @@ use super::{
 use anyhow::{Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap, fs, io::Write as _, os::unix::process::CommandExt, path::Path,
+    collections::BTreeMap,
+    fs,
+    io::Write as _,
+    os::unix::{fs::PermissionsExt as _, process::CommandExt},
+    path::Path,
     process::Command,
 };
 
@@ -189,7 +193,6 @@ fn native_managed_release_acquisition_and_offline_reuse() -> Result<()> {
         .prefix("native-managed-release-")
         .tempdir_in("/run")?;
     let root = temporary.path();
-    use std::os::unix::fs::PermissionsExt as _;
     fs::set_permissions(root, fs::Permissions::from_mode(0o755))?;
     let uid: u32 = std::env::var("SUDO_UID")?.parse()?;
     let gid: u32 = std::env::var("SUDO_GID")?.parse()?;
