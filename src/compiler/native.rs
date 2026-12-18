@@ -4793,48 +4793,51 @@ mod tests {
         let fixture = CompilerPlanFixture::new()?;
         let temp = tempfile::tempdir_in(fixture.root.path())?;
         let cwd = temp.path().canonicalize()?;
-        let projected = cwd.join("projected");
-        std::fs::create_dir(&projected)?;
-        std::fs::write(
-            projected.join("payload.bin"),
-            b"ordinary-output-directory-input",
-        )?;
+        // Inputs in a writable output directory are ordinary caller files.
+        // Declare the real path before hashing: appending a fictitious /out
+        // alias to a sealed plan was specific to the retired runtime replay.
+        let out = cwd.join("out");
+        std::fs::create_dir(&out)?;
+        let payload = out.join("payload.bin");
         std::fs::write(
             cwd.join("input.s"),
-            b".section .rodata\n.incbin \"/out/payload.bin\"\n",
+            format!(".section .rodata\n.incbin \"{}\"\n", payload.display()),
         )?;
-        let args = ["-c", "input.s", "-o", "input.o"].map(OsString::from);
+        let args = ["-c", "input.s", "-o", "out/input.o"].map(OsString::from);
         let environment = vec![("PATH".into(), "/usr/bin:/bin".into())];
-        let hash = hash_test_invocation(
-            &fixture.rt,
-            &fixture.creator,
-            Path::new("/usr/bin/gcc"),
-            &cwd,
-            &args,
-            &environment,
-            &fixture.config,
-        )?;
-        let mut plan =
-            plan_fixture_compilation(hash, &cwd, &fixture.config, false, &fixture.digests)?;
-        let mut coordinates = dist::PathTransformer::new();
-        coordinates.add_root_mapping(projected, "/out");
-        plan.runtime_coordinates.push(coordinates.into_layout());
-        let result = execute_fixture_plan(&plan, &fixture.store, &cwd)?;
-        let manifest = result
-            .successful_result()
-            .context("missing assembly result")?;
-        let Artifact::File { blob, .. } =
-            manifest.outputs.values().next().context("missing object")?
-        else {
-            anyhow::bail!("expected a regular object file");
-        };
-        let mut bytes = Vec::new();
-        result.open_blob(blob.id)?.read_to_end(&mut bytes)?;
-        assert!(
-            bytes
-                .windows(b"ordinary-output-directory-input".len())
-                .any(|part| part == b"ordinary-output-directory-input")
-        );
+        let mut previous_key = None;
+        for content in [
+            b"ordinary-output-directory-input".as_slice(),
+            b"changed-output-directory-input",
+        ] {
+            std::fs::write(&payload, content)?;
+            let hash = hash_test_invocation(
+                &fixture.rt,
+                &fixture.creator,
+                Path::new("/usr/bin/gcc"),
+                &cwd,
+                &args,
+                &environment,
+                &fixture.config,
+            )?;
+            let plan =
+                plan_fixture_compilation(hash, &cwd, &fixture.config, false, &fixture.digests)?;
+            let (result, key) = execute_fixture_plan_with_key(&plan, &fixture.store, &cwd)?;
+            assert_ne!(previous_key, Some(key));
+            previous_key = Some(key);
+            let manifest = result
+                .successful_result()
+                .context("missing assembly result")?;
+            let Artifact::File { blob, .. } =
+                manifest.outputs.values().next().context("missing object")?
+            else {
+                anyhow::bail!("expected a regular object file");
+            };
+            let mut bytes = Vec::new();
+            result.open_blob(blob.id)?.read_to_end(&mut bytes)?;
+            assert!(bytes.windows(content.len()).any(|part| part == content));
+            assert_eq!(std::fs::read(&payload)?, content);
+        }
         Ok(())
     }
 

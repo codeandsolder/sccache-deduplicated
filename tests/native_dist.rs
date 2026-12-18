@@ -7231,14 +7231,17 @@ void payload(void) {
         assert_eq!(run(false)?, (key.clone(), "hit".into()));
         assert_eq!(run(true)?, (key.clone(), "worker".into()));
 
-        // Replacing a retained parent directory with a symlink is a
-        // different namespace even though the selected bytes are identical.
+        // .incbin consumes the selected file bytes, not its parent inode.
+        // Repointing through a symlink to the very same file is still a hit.
         fs::rename(cwd.join("payloads"), cwd.join("relocated"))?;
         std::os::unix::fs::symlink("relocated", cwd.join("payloads"))?;
-        let (relocated, origin) = run(false)?;
-        assert_ne!(relocated, key);
+        assert_eq!(run(false)?, (key.clone(), "hit".into()));
+        let target = cwd.join("relocated/primary.bin");
+        fs::write(&target, b"actual-selected-unique changed behind symlink")?;
+        let (changed, origin) = run(false)?;
+        assert_ne!(changed, key);
         assert_eq!(origin, "worker");
-        assert_eq!(run(false)?, (relocated, "hit".into()));
+        assert_eq!(run(false)?, (changed, "hit".into()));
         Ok(())
     })
 }
@@ -18577,4 +18580,91 @@ fn native_test_reuse_rejects_replaced_result_before_append_delivery(
     assert_eq!(&after[..64], before);
     third.merge([third.shard([receipt])?])?;
     Ok(())
+}
+
+#[test]
+#[ignore = "requires managed nightly Clippy and native distributed test fleet"]
+fn native_clippy_workspace_metadata_diagnostics() -> Result<()> {
+    direct_compiler_fixture(None, |fixture| {
+        let first = fixture.cwd.join("original-checkout");
+        let second = fixture.cwd.join("relocated").join("checkout");
+        let member = first.join("member");
+        let sibling = first.join("nested/sibling");
+        fs::create_dir_all(first.join("target"))?;
+        fs::write(
+            first.join("Cargo.toml"),
+            "[workspace]\nmembers=['member','nested/*']\nresolver='3'\n",
+        )?;
+        for (root, name) in [(&member, "member"), (&sibling, "sibling")] {
+            fs::create_dir_all(root.join("src"))?;
+            fs::write(
+                root.join("Cargo.toml"),
+                format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2024'\n"),
+            )?;
+            fs::write(root.join("src/lib.rs"), "pub fn value() -> u32 { 1729 }")?;
+        }
+        let compile = |workspace: &Path| -> Result<_> {
+            let member = workspace.join("member");
+            let out = workspace.join("target");
+            let output = fixture.run_configured(
+                &fixture.rustc.with_file_name("clippy-driver"),
+                &[
+                    fixture.rustc.to_str().context("rustc path")?,
+                    "--crate-name",
+                    "member",
+                    "--crate-type=rlib",
+                    "--edition=2024",
+                    "--emit=metadata,dep-info",
+                    "--out-dir",
+                    out.to_str().context("output path")?,
+                    "-Wclippy::cargo_common_metadata",
+                    "src/lib.rs",
+                ],
+                None,
+                |command| {
+                    command
+                        .current_dir(&member)
+                        .env("SCCACHE_EXPERIMENTAL_CANONICAL_RUST", "1")
+                        .env("SCCACHE_CANONICAL_BUILD_ROOT", workspace)
+                        .env("CARGO_TARGET_DIR", &out)
+                        .env("CARGO_MANIFEST_DIR", &member)
+                        .env("CARGO_MANIFEST_PATH", member.join("Cargo.toml"))
+                        .env("CARGO", fixture.rustc.with_file_name("cargo"))
+                        .env_remove("CLIPPY_ARGS");
+                },
+            )?;
+            Ok((
+                action_report(&output)?,
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            ))
+        };
+        let ((cold, source), diagnostics) = compile(&first)?;
+        let missing = "package `sibling` is missing `package.description` metadata";
+        assert_eq!(source, "worker");
+        assert!(diagnostics.contains(missing), "{diagnostics}");
+        fs::create_dir_all(second.parent().context("parent checkout")?)?;
+        fs::rename(&first, &second)?;
+        let sibling = second.join("nested/sibling");
+        fs::write(sibling.join("src/lib.rs"), "pub fn value() -> u32 { 1730 }")?;
+        let ((warm, source), diagnostics) = compile(&second)?;
+        assert_eq!((warm, source.as_str()), (cold.clone(), "hit"));
+        assert!(diagnostics.contains(missing), "{diagnostics}");
+        let manifest = sibling.join("Cargo.toml");
+        fs::write(
+            &manifest,
+            format!(
+                "{}description='workspace member'\n",
+                fs::read_to_string(&manifest)?
+            ),
+        )?;
+        let ((changed, source), diagnostics) = compile(&second)?;
+        assert_eq!(source, "worker");
+        assert_ne!(cold, changed);
+        assert!(!diagnostics.contains(missing), "{diagnostics}");
+        assert!(
+            diagnostics.contains("package `member` is missing `package.description` metadata"),
+            "{diagnostics}"
+        );
+        Ok(())
+    })
 }

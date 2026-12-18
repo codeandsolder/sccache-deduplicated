@@ -52,6 +52,8 @@ use std::sync::{Arc, LazyLock};
 use std::time;
 use walkdir::WalkDir;
 mod clippy;
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+mod clippy_workspace;
 mod command;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 mod crate_types;
@@ -4717,6 +4719,15 @@ where
             } else {
                 BTreeMap::new()
             };
+            #[cfg(all(feature = "dist-client", target_os = "linux"))]
+            let membership = if let Some(manifest) = cargo_manifest.as_deref()
+                && clippy_invocation.as_ref().is_some_and(|invocation| {
+                    clippy_workspace::requested(&effective_arguments, invocation)
+                }) {
+                clippy_workspace::declare(manifest, &mut source_files, membership)?
+            } else {
+                membership
+            };
             if opaque || !binary_dependencies {
                 // Preserve lexical aliases from the same probe that supplied
                 // the dep-info and expanded native library declarations.
@@ -6328,6 +6339,18 @@ impl Compilation for RustCompilation {
         path_transformer: dist::PathTransformer,
     ) -> Result<NativePackaging> {
         let policy = self.result_policy;
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        let standalone_cargo = !self.planned && is_clippy_driver(&self.executable) && {
+            let raw = self
+                .arguments
+                .iter()
+                .flat_map(Argument::iter_os_strings)
+                .collect::<Vec<_>>();
+            clippy_workspace::requested(
+                &self.arguments,
+                &clippy::Invocation::new(&raw, &self.env_vars),
+            )
+        };
         let virtual_source_locations =
             !is_clippy_driver(&self.executable) && virtual_source_locations(&self.arguments);
         let Self {
@@ -6395,6 +6418,8 @@ impl Compilation for RustCompilation {
                     .iter()
                     .find(|(name, _)| name == "CARGO")
                     .map(|(_, path)| PathBuf::from(path))
+            } else if standalone_cargo {
+                Some(sysroot.join(BINS_DIR).join("cargo"))
             } else {
                 None
             },
