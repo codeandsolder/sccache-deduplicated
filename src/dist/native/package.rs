@@ -309,7 +309,7 @@ impl NativeCacheClient {
                     .await
                 {
                     Ok(bytes) => return Ok(bytes),
-                    Err(error) if package_upstream_unavailable(&error) => (),
+                    Err(error) if package_upstream_unavailable(&error) => {}
                     Err(error) => return Err(error),
                 }
             }
@@ -334,10 +334,7 @@ impl NativeCacheClient {
                     Ok(bytes) => return Ok(bytes),
                     Err(error)
                         if package_upstream_unavailable(&error)
-                            || response_has_status(&error, 404) =>
-                    {
-                        ()
-                    }
+                            || response_has_status(&error, 404) => {}
                     Err(error) => return Err(error),
                 }
             }
@@ -530,7 +527,7 @@ impl NativeCacheClient {
     ) -> Result<PackageAcquisition<R>> {
         for worker in workers {
             match self.acquire_from_worker(worker, locator).await {
-                Err(error) if package_upstream_unavailable(&error) => (),
+                Err(error) if package_upstream_unavailable(&error) => {}
                 result => return result,
             }
         }
