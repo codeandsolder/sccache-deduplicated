@@ -2307,6 +2307,36 @@ where
             env_vars
         };
         let mut parsed_args = self.parsed_args.clone();
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        if let Some(preparation) = &native
+            && let Some((mut reduced, source)) = super::static_probe::tokenless_probe(
+                self.compiler.kind(),
+                &parsed_args,
+                &cwd,
+                self.stdin.as_ref(),
+                &env_vars,
+            )
+            && let Some(implementation) = preparation.managed_compiler_identity(&self.executable)?
+        {
+            super::c_reproducibility::normalize_metadata_options(
+                self.compiler.kind(),
+                self.compiler.version().as_deref(),
+                &mut reduced,
+                &env_vars,
+            );
+            let key = source.replay_identity(implementation, &reduced, &env_vars)?;
+            return Ok(HashResult {
+                key,
+                compilation: static_probe_compilation(
+                    self.compiler.clone(),
+                    self.executable.clone(),
+                    reduced,
+                    source,
+                    cwd,
+                    env_vars,
+                ),
+            });
+        }
         if native_identity {
             super::c_reproducibility::normalize_metadata_options(
                 self.compiler.kind(),
