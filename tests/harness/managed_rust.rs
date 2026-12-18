@@ -136,7 +136,7 @@ fn native_managed_release_acquisition_and_offline_reuse() -> Result<()> {
             timeout_secs: 30,
         },
     )]);
-    let fleet = Fleet::start(root, repositories.clone())?;
+    let fleet = Fleet::start(root, repositories)?;
     let mut service = LocalService::start_with_origin(
         root,
         &fleet,
