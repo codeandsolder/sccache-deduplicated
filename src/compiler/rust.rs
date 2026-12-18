@@ -4960,7 +4960,7 @@ where
         };
 
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
-        if native_discovery && let Some(paths) = canonical_paths.as_mut() {
+        let literal_prerequisites = if native_discovery {
             let mut typed = BTreeSet::new();
             for argument in &effective_arguments {
                 let mut argument = argument.clone();
@@ -4974,7 +4974,7 @@ where
             }
             // Bind literal source coordinates before dispatch. Compiler-owned
             // extern operands retain their independently declared relocation.
-            let literal = absolute_prerequisites
+            absolute_prerequisites
                 .iter()
                 .filter(|path| {
                     !typed.contains(*path)
@@ -4986,11 +4986,16 @@ where
                                 })
                         })
                 })
-                .map(PathBuf::as_path);
-            let compatible = paths.preserve_literal_namespaces(literal);
-            if !compatible {
-                canonical_paths = None;
-            }
+                .map(PathBuf::as_path)
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        #[cfg(all(feature = "dist-client", target_os = "linux"))]
+        if let Some(paths) = canonical_paths.as_mut()
+            && !paths.preserve_literal_namespaces(literal_prerequisites.iter().copied())
+        {
+            canonical_paths = None;
         }
         #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
         let _ = absolute_prerequisites;
@@ -5738,6 +5743,7 @@ where
                 &cwd,
                 &arguments,
                 source_files.iter().chain(&observed_dirs),
+                &literal_prerequisites,
             );
         #[cfg(all(feature = "dist-client", target_os = "linux"))]
         let relocate_output_directory = native_discovery

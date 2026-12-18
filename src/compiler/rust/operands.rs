@@ -158,6 +158,7 @@ pub(super) fn standalone_source_projection(
     cwd: &Path,
     arguments: &[Argument<ArgData>],
     inputs: impl IntoIterator<Item = impl AsRef<Path>>,
+    literal_prerequisites: &[&Path],
 ) -> bool {
     use super::super::canonical_paths::physical_operand;
     if !super::super::canonical_native::project_coordinate(cwd) || cwd.components().count() <= 2 {
@@ -166,6 +167,19 @@ pub(super) fn standalone_source_projection(
     let Ok(real_cwd) = cwd.canonicalize() else {
         return false;
     };
+    // Dep-info reports absolute spellings consumed by source expansion,
+    // such as include_str!(concat!(env!(...), ...)). Unlike typed argv
+    // operands these are not rewritten when the working directory moves.
+    // Preserve the entire affected physical subtree, including aliases.
+    if literal_prerequisites.iter().any(|path| {
+        path.starts_with(cwd)
+            || path.starts_with(&real_cwd)
+            || path
+                .canonicalize()
+                .is_ok_and(|path| path.starts_with(&real_cwd))
+    }) {
+        return false;
+    }
     let topology_preserved = inputs.into_iter().all(|input| {
         let input = input.as_ref();
         let Ok(relative) = input.strip_prefix(cwd) else {
@@ -324,17 +338,31 @@ mod tests {
         let source = cwd.join("lib.rs");
         std::fs::write(&source, b"pub fn value() -> u32 { 42 }")?;
         let args = [Argument::Raw("lib.rs".into())];
-        assert!(standalone_source_projection(&cwd, &args, [&source]));
+        assert!(standalone_source_projection(&cwd, &args, [&source], &[]));
         assert!(!standalone_source_projection(
             &cwd,
             &[Argument::Raw("../lib.rs".into())],
-            [&source]
+            [&source],
+            &[]
+        ));
+        let payload = cwd.join("payload.txt");
+        std::fs::write(&payload, b"absolute source dependency")?;
+        assert!(!standalone_source_projection(
+            &cwd,
+            &args,
+            [&source, &payload],
+            &[payload.as_path()]
         ));
         let absolute = [Argument::Raw(source.clone().into_os_string())];
-        assert!(!standalone_source_projection(&cwd, &absolute, [&source]));
+        assert!(!standalone_source_projection(
+            &cwd,
+            &absolute,
+            [&source],
+            &[]
+        ));
         let alias = cwd.join("alias.rs");
         std::os::unix::fs::symlink(&source, &alias)?;
-        assert!(!standalone_source_projection(&cwd, &args, [&alias]));
+        assert!(!standalone_source_projection(&cwd, &args, [&alias], &[]));
         let remap = Argument::WithValue(
             "--remap-path-prefix",
             ArgData::PassThrough(format!("{}=/debug", root.display()).into()),
@@ -343,7 +371,8 @@ mod tests {
         assert!(!standalone_source_projection(
             &cwd,
             &[args[0].clone(), remap],
-            [&source]
+            [&source],
+            &[]
         ));
         Ok(())
     }
