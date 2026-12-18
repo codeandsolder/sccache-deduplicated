@@ -5798,6 +5798,9 @@ where
                 )
             })
             .collect::<HashMap<_, _>>();
+        if native_discovery && target.contains("linux") && self.parsed_args.emit.contains("link") {
+            outputs::add_packed_debug_companions(&effective_arguments, &mut outputs);
+        }
         if let Some(gcno) = &self.parsed_args.gcno {
             let p = artifact_dir.join(gcno);
             outputs.insert(
