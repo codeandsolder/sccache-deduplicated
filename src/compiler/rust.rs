@@ -608,15 +608,17 @@ where
 }
 
 fn expanded_native_inputs(
-    _parsed: &mut ParsedDepFile,
+    parsed: &mut ParsedDepFile,
     source: &[u8],
-    _cwd: &Path,
+    cwd: &Path,
 ) -> Result<Vec<Library>> {
+    #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+    let _ = (parsed, cwd);
     #[cfg(all(feature = "dist-client", target_os = "linux"))]
-    _parsed
+    parsed
         .files
         .extend(super::rust_native_library::expanded_assembly_inputs(
-            source, _cwd,
+            source, cwd,
         )?);
     super::rust_native_library::expanded_libraries(source)
 }
