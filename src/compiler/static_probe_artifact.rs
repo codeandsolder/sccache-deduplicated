@@ -68,15 +68,15 @@ impl Candidate {
             let arg = arg.ok()?;
             match &arg {
                 Argument::Raw(value) if !source && Path::new(value) == parsed.input => {
-                    source = true
+                    source = true;
                 }
                 Argument::Raw(_) => return None,
                 _ => match arg.get_data() {
                     Some(ArgData::StdinInput) if !source && parsed.input == Path::new("-") => {
-                        source = true
+                        source = true;
                     }
                     Some(ArgData::DoCompilation) if !compile && arg.flag_or_raw() == "-c" => {
-                        compile = true
+                        compile = true;
                     }
                     Some(ArgData::Output(_)) if !destination => destination = true,
                     Some(ArgData::Language(value)) if value == "c" => {}
@@ -250,7 +250,7 @@ pub(super) fn synthesize(
     executable: &Path,
     executable_digest: ContentId,
     cwd: &Path,
-    candidate: Candidate,
+    candidate: &Candidate,
     stdin: Option<&[u8]>,
     environment: &[(OsString, OsString)],
 ) -> anyhow::Result<Option<(ContentId, Output)>> {
@@ -468,7 +468,7 @@ mod tests {
                 Path::new("/bin/gcc"),
                 digest,
                 &work,
-                Candidate::from_parsed(&parsed, &args).context("fixture rejected")?,
+                &Candidate::from_parsed(&parsed, &args).context("fixture rejected")?,
                 None,
                 &environment,
             )

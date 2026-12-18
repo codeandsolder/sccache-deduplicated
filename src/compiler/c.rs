@@ -2197,10 +2197,11 @@ where
         else {
             return Ok(None);
         };
-        let native = match &context.intent {
-            DiscoveryIntent::Native(native) => native,
-            #[cfg(test)]
-            _ => return Ok(None),
+        #[cfg(not(test))]
+        let DiscoveryIntent::Native(native) = &context.intent;
+        #[cfg(test)]
+        let DiscoveryIntent::Native(native) = &context.intent else {
+            return Ok(None);
         };
         let Some(managed) = native.managed_environment()? else {
             return Ok(None);
@@ -2218,7 +2219,7 @@ where
                 &executable,
                 digest,
                 &cwd,
-                candidate,
+                &candidate,
                 stdin.as_deref(),
                 &environment,
             ) {

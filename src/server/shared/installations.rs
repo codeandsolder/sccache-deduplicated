@@ -704,9 +704,7 @@ impl ManagedEnvironment {
                 None
             } else {
                 let bytes = sccache_bounded_io::read(self.proof.provider.open(blob)?, blob.size)?;
-                if bytes.len() as u64 != blob.size {
-                    None
-                } else {
+                if bytes.len() as u64 == blob.size {
                     compiler_probe_parser::admission::BoundProfile::decode(
                         &bytes,
                         blob.id.0,
@@ -715,12 +713,15 @@ impl ManagedEnvironment {
                     )
                     .ok()
                     .map(Arc::new)
+                } else {
+                    None
                 }
             }
         } else {
             None
         };
         profiles.insert(driver, profile.clone());
+        drop(profiles);
         Ok(profile)
     }
 
