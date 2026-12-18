@@ -421,7 +421,7 @@ mod tests {
                     key: name.into(),
                     value: Some(path.into()),
                 }),
-                super::super::args::ArgDisposition::Separated,
+                crate::compiler::args::ArgDisposition::Separated,
             )
         });
         let hashes = [Some(ContentId::of(b"selected metadata")), None, None, None];
