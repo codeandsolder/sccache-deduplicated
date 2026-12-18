@@ -536,30 +536,17 @@ where
     let compiler_interval = crate::server::activity::TraceInterval::new(
         crate::server::activity::IntervalKind::RustDiscoveryCompiler,
     );
-    let (mut discovery, observed_files, observed_dirs, enumerated, temp_dir) =
+    let (mut discovery, (observed_files, observed_dirs, enumerated), temp_dir) =
         if trace_reads || normalize_metadata {
             #[cfg(all(feature = "dist-client", target_os = "linux"))]
             {
                 let (output, paths, temp_dir) =
                     normalized_dependency_query(&request, prepared, temp_dir).await?;
                 let output = crate::util::successful_output(output)?;
-                if trace_reads {
-                    (
-                        output,
-                        paths.files,
-                        paths.directories,
-                        paths.enumerated_directories,
-                        temp_dir,
-                    )
-                } else {
-                    (
-                        output,
-                        BTreeSet::new(),
-                        BTreeSet::new(),
-                        BTreeSet::new(),
-                        temp_dir,
-                    )
-                }
+                let observations = trace_reads
+                    .then_some((paths.files, paths.directories, paths.enumerated_directories))
+                    .unwrap_or_default();
+                (output, observations, temp_dir)
             }
             #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
             bail!("native compiler observation requires Linux distributed support");
@@ -572,9 +559,7 @@ where
             trace!("[{crate_name}]: get dep-info: {cmd:?}");
             (
                 run_input_output(cmd, stdin.map(<[u8]>::to_vec)).await?,
-                BTreeSet::new(),
-                BTreeSet::new(),
-                BTreeSet::new(),
+                (BTreeSet::new(), BTreeSet::new(), BTreeSet::new()),
                 temp_dir,
             )
         };
@@ -11736,16 +11721,17 @@ const _: () = {{
         fs::write(&rustc, b"rustc")?;
         let parsed = match parse_arguments(
             &[
-                "foo.rs".into(),
-                "--emit".into(),
-                "metadata".into(),
-                "--crate-name".into(),
-                "foo".into(),
-                "--crate-type".into(),
-                "lib".into(),
-                "--out-dir".into(),
-                "out".into(),
-            ],
+                "foo.rs",
+                "--emit",
+                "metadata",
+                "--crate-name",
+                "foo",
+                "--crate-type",
+                "lib",
+                "--out-dir",
+                "out",
+            ]
+            .map(OsString::from),
             &build,
             NativeLinkPolicy::Unsupported,
         ) {
