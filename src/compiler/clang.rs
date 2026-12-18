@@ -270,7 +270,7 @@ pub(super) fn metadata_query_options(arguments: Vec<OsString>) -> Result<Vec<OsS
 
     fn writer_option(arg: &Argument<gcc::ArgData>) -> bool {
         matches!(arg.get_data(), Some(ClangModuleOutput(_) | ModuleOnlyFlag))
-            || arg.flag_str() == Some("-emit-pch")
+            || matches!(arg.flag_str(), Some("-emit-pch" | "-fmodules-embed-file"))
     }
     fn flush(result: &mut Vec<OsString>, forwarded: &mut Vec<OsString>) -> Result<()> {
         for arg in ArgsIter::new(std::mem::take(forwarded).into_iter(), (gcc::ARGS, ARGS)) {
@@ -523,6 +523,12 @@ pub static ARGS: &[ArgInfo<gcc::ArgData>] = &[
         OsString,
         Concatenated(b'='),
         TooHard
+    ),
+    take_arg!(
+        "-fmodules-embed-file",
+        PathBuf,
+        Concatenated(b'='),
+        PreprocessorArgumentPath
     ),
     flag!("-fmodules-reduced-bmi", PassThroughFlag),
     take_arg!("-fmodules-user-build-path", OsString, Separated, TooHard),

@@ -9688,7 +9688,11 @@ fn native_relocatable_module_coordinates(fixture: &DirectCompilerFixture<'_>) ->
         Ok(())
     };
     fs::remove_dir_all(&roots[0])?;
+    let interface = roots[1].join("math.cppm");
+    let saved = fs::read(&interface)?;
+    fs::remove_file(&interface)?;
     consume(42)?;
+    fs::write(interface, saved)?;
     fs::write(roots[1].join("value.h"), "#define VALUE 43\n")?;
     assert_ne!(action_report(&produce(&roots[1], false)?)?.0, key);
     assert_ne!(fs::read(roots[1].join("math.pcm"))?, artifacts[0]);

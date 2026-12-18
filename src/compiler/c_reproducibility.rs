@@ -291,6 +291,19 @@ fn normalize_clang_ast_metadata(args: &mut ParsedArguments) {
     if producer {
         lowered.extend(["-Xclang".into(), "-fno-pch-timestamp".into()]);
     }
+    // An importing code generator can lazily request the module interface's
+    // source buffer after syntax-only discovery. Keep that interface with its
+    // relocatable PCM, not every header in the translation unit.
+    if args.language == Language::CxxModule
+        && args
+            .common_args
+            .windows(2)
+            .any(|p| p[0] == "-Xclang" && p[1] == "-fmodule-file-home-is-cwd")
+    {
+        let mut option = OsString::from("-fmodules-embed-file=");
+        option.push(&args.input);
+        lowered.extend(["-Xclang".into(), option]);
+    }
     args.common_args = lowered;
 }
 
