@@ -1895,7 +1895,22 @@ fn source_replay_identity(
         let identity = match entry {
             TreeEntry::Directory(_) => continue,
             TreeEntry::File { blob, metadata } => (0u8, blob.id.0.to_vec(), metadata.mode),
-            TreeEntry::Symlink { target, .. } => (1, canonical(target), 0),
+            TreeEntry::Symlink { target, .. } => {
+                let logical = canonical(target);
+                // A physical lookup alias points at the same projected file.
+                // Binding it again would make caller placement another input.
+                if logical == path
+                    && target.strip_prefix(b"/").is_some_and(|target| {
+                        matches!(
+                            manifest.entries.get(target),
+                            Some(TreeEntry::File { .. } | TreeEntry::Hardlink(_))
+                        )
+                    })
+                {
+                    continue;
+                }
+                (1, logical, 0)
+            }
             TreeEntry::Hardlink(target) => (
                 2,
                 canonical(&[b"/".as_slice(), target.as_bytes()].concat()),
@@ -1935,13 +1950,20 @@ fn original_source_identity_canonicalizes_actual_snapshot_paths() -> Result<()> 
             root: TreeMetadata::COMPILER_DIRECTORY,
             entries: BTreeMap::from([
                 (
-                    TreePath::new(format!("{root}/source.c").into_bytes())?,
+                    TreePath::new(b"canonical/source.c".to_vec())?,
                     TreeEntry::File {
                         blob: BlobRef {
                             id: ContentId::of(data),
                             size: u64::try_from(data.len())?,
                         },
                         metadata,
+                    },
+                ),
+                (
+                    TreePath::new(format!("{root}/source.c").into_bytes())?,
+                    TreeEntry::Symlink {
+                        target: b"/canonical/source.c".to_vec(),
+                        modified: TreeMetadata::COMPILER_DIRECTORY.modified,
                     },
                 ),
                 (

@@ -227,6 +227,18 @@ impl ExecutionProjection {
         self.ast_base.is_none() && self.maps.iter().any(|map| path.starts_with(&map.physical))
     }
 
+    pub(in crate::compiler) fn lookup_maps(&self) -> crate::dist::pkg::SourcePrefixMaps {
+        self.maps
+            .iter()
+            .map(|map| {
+                (
+                    format!("{}/", map.physical.trim_end_matches('/')).into_bytes(),
+                    format!("{}/", map.canonical.trim_end_matches('/')).into_bytes(),
+                )
+            })
+            .collect()
+    }
+
     fn path(&self, path: &Path) -> Option<String> {
         if path.is_absolute() {
             for map in self.maps.iter().rev() {

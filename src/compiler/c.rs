@@ -3489,17 +3489,13 @@ where
             SourceReplay {
                 paths,
                 stdin: self.stdin.clone(),
-                // AST queries do not flatten imported definitions into
-                // their token stream. A projected reader or producer must
-                // retain the actual source snapshot identity as well.
-                // Its tree is already in canonical execution coordinates.
-                prefix_maps: if projection.is_some()
-                    && source_query != super::gcc::SourceQuery::Preprocessor
-                {
-                    Some(Vec::new())
-                } else {
-                    (projection.is_none() && !source_projection_required).then_some(prefix_maps)
-                },
+                // A worker compiling original source can observe information
+                // discarded by preprocessing, e.g. GCC fallthrough comments.
+                // Bind already-prepared input digests, in execution coordinates.
+                prefix_maps: projection.as_ref().map_or_else(
+                    || (!source_projection_required).then_some(prefix_maps),
+                    |projection| Some(projection.lookup_maps()),
+                ),
                 projection,
             }
         });
