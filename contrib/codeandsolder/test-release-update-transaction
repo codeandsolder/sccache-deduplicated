@@ -604,10 +604,12 @@ wire_disconnect() (
         rg -Fxq 'ConditionPathExists=!/etc/sccache/update-state/protocol-stopped' "/etc/systemd/system/$unit.d/zz-sccache-wire-fence.conf"
     done
     cmp "$root/live" "$root/old-live"
+    if [[ -n ${test_launcher_set:-} ]]; then check_launchers old || return 1; fi
     if [[ "$last_phase" != stopped ]]; then
         printf 'ACTIVATE\n' >&"$input"
         IFS= read -r -t 30 -u "$output" reply
         [[ "$reply" == ACTIVATED ]]
+        if [[ -n ${test_launcher_set:-} ]]; then check_launchers new || return 1; fi
         [[ ! -e /etc/sccache/update-state/protocol-stopped ]]
         [[ $(jq -er .dist_protocol "$root/state/release.json") == "$to" && $(jq -er .rollout_epoch "$root/state/release.json") == 7 ]]
         if [[ "$decision" == commit ]]; then
@@ -626,6 +628,9 @@ wire_disconnect() (
         [[ $(</etc/sccache/update-state/protocol-stopped) == "$transaction" ]]
     fi
     "$updater" --fleet-recover "$transaction" "$decision"
+    if [[ -n ${test_launcher_set:-} ]]; then
+        if [[ "$decision" == abort ]]; then check_launchers old || return 1; else check_launchers new || return 1; fi
+    fi
     [[ $(</etc/sccache/update-state/state) == "updating $transaction" ]]
     [[ -e "$root/services/sccache-dist-worker-watchdog.timer" ]]
     "$updater" --fleet-open "$transaction" "$decision"
@@ -658,6 +663,61 @@ unchanged
 [[ ! -e "$root/service-log" && ! -e /etc/sccache/update-state/protocol-stopped ]]
 sed -i 's/^cache_epoch=18$/cache_epoch=17/' "$wire_build"
 (cd "$root/cache/$tag"; sha256sum sccache-linux-x86_64-v2 build.txt > SHA256SUMS)
+
+# The participant may inspect resident OCI IDs, never pull/build an image.
+cat > "$root/bin/docker" <<'MOCK'
+#!/bin/bash
+[[ $# == 5 && $1 == image && $2 == inspect && $3 == --format && $4 == '{{.Id}}' ]] || exit 1
+[[ $5 == "sha256:$(printf '%064d' 1)" || $5 == "sha256:$(printf '%064d' 2)" ]] || exit 1
+printf '%s\n' "$5"
+MOCK
+chmod +x "$root/bin/docker"
+# The operator's matched launcher set is a fixed list of existing placements.
+# Every case below uses the real participant cutover and recovery paths.
+declare -A fixture_launchers=([cargo]=/usr/local/bin/cargo [runtime]=/usr/local/bin/sccache-runtime
+    [profile]=/usr/local/bin/sccache-runtime-profile [client]=/usr/local/libexec/sccache-client
+    [image]=/etc/sccache/runtime-image [recipe]=/usr/local/share/sccache-runtime/Dockerfile.profile
+    [broker]=/usr/local/libexec/sccache-runtime-profile-service)
+stage="$root/state/launcher-generations/$sha"
+mkdir -p /usr/local/bin /usr/local/share/sccache-runtime
+install -d -m 0700 "$stage"
+install -m 0600 /dev/null "$stage/manifest"
+for key in "${!fixture_launchers[@]}"; do
+    dest=${fixture_launchers[$key]}
+    if [[ "$key" == image ]]; then
+        printf 'sha256:%064d\n' 1 > "$dest"; chmod 0644 "$dest"
+        printf 'sha256:%064d\n' 2 > "$stage/$key"
+    else
+        printf 'old launcher %s\n' "$key" > "$dest"; chmod 0755 "$dest"
+        printf 'new launcher %s\n' "$key" > "$stage/$key"
+        if [[ "$key" == recipe ]]; then chmod 0644 "$dest"; fi
+    fi
+    chmod 0600 "$stage/$key"
+    printf '%s %s %s\n' "$key" "$(sha256sum "$dest" | cut -d' ' -f1)" "$(sha256sum "$stage/$key" | cut -d' ' -f1)" >> "$stage/manifest"
+    cp -a -- "$dest" "$root/old-launcher-$key"
+done
+ln -s ../libexec/sccache-client /usr/local/bin/sccache
+check_launchers() {
+    local expected=$1 key source
+    for key in "${!fixture_launchers[@]}"; do
+        source="$root/old-launcher-$key"
+        if [[ "$expected" == new ]]; then source="$stage/$key"; fi
+        cmp -- "$source" "${fixture_launchers[$key]}" || return 1
+    done
+    if [[ -n ${fixture_launchers[sccache]:-} ]]; then
+        [[ ! -L /usr/local/bin/sccache && -f /usr/local/bin/rustup ]] || return 1
+    else
+        [[ -L /usr/local/bin/sccache && ! -e /usr/local/bin/rustup ]] || return 1
+    fi
+}
+
+test_launcher_set=1
+# Stale bytes in any one member must refuse preparation before CLOSE.
+printf 'stale image\n' >> "$stage/profile"
+if "$updater" --fleet-participant scheduler "$(cat /proc/sys/kernel/random/uuid)" "$tag" 5:6 < /dev/null > "$root/launchers-refused.log" 2>&1; then exit 1; fi
+if rg -q '^READY ' "$root/launchers-refused.log"; then exit 1; fi
+check_launchers old
+printf 'new launcher profile\n' > "$stage/profile"
 # The deployed legacy scheduler uses a separate dashboard asset link.
 # Preserve it untouched across both decisions, even as the migrated
 # configuration no longer references it.
@@ -670,11 +730,27 @@ for case in 'abort stopped' 'abort activated' 'commit activated'; do
     reset_generation
     touch "$root/services/"{sccache-local.service,sccache-dist-worker.service,sccache-dist-scheduler.service,sccache-dist-worker-watchdog.timer}
     read -r decision last_phase <<< "$case"
+    if [[ "$decision" == commit ]]; then
+        # The deployed Asus/Acer layout has two regular router copies plus rustup.
+        # Cold-storage/WSL's absent optional launcher must not be added.
+        rm /usr/local/bin/sccache
+        fixture_launchers[sccache]=/usr/local/bin/sccache
+        fixture_launchers[rustup]=/usr/local/bin/rustup
+        for key in sccache rustup; do
+            dest=${fixture_launchers[$key]}
+            cp -a -- "$root/old-launcher-client" "$dest"
+            cp -a -- "$dest" "$root/old-launcher-$key"
+            cp -a -- "$stage/client" "$stage/$key"
+            printf '%s %s %s\n' "$key" "$(sha256sum "$dest" | cut -d' ' -f1)" "$(sha256sum "$stage/$key" | cut -d' ' -f1)" >> "$stage/manifest"
+        done
+    fi
     wire_disconnect "$decision" "$last_phase" > "$root/wire-$decision-$last_phase.log" 2>&1 || { cat "$root/wire-$decision-$last_phase.log" >&2; exit 1; }
     [[ $(readlink /var/lib/sccache-dashboard/current) == legacy ]]
     [[ $(cat /var/lib/sccache-dashboard/current/index.html) == 'legacy dashboard bytes' ]]
     echo "Wire transition $decision after $last_phase verified"
 done
+unset test_launcher_set
+rm -rf -- "$stage"
 # A scheduler-local storage change does not change the wire or worker CAS.
 # The predecessor catalog is restored before the original scheduler starts.
 mkdir -p /var/lib/fixture-catalog
