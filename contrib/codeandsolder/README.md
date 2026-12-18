@@ -82,7 +82,8 @@ Its root-owned 0600 `manifest` has one record per existing placement:
 are `cargo`, `client`, `sccache` (omit when it already links to `client`),
 `runtime`, `profile`, and `rustup` only if already provisioned. The optional
 `image` entry atomically switches an **existing** `/etc/sccache/runtime-image`
-pin: qualify the exact resident image first, including its managed acceptance;
+pin together with its already-installed profile `broker` and profile Dockerfile
+`recipe`. Qualify the exact resident image first, including its managed acceptance;
 never provision a new runtime role or remove the previous image during cutover.
 No file names from the manifest are executed or used as paths.
 

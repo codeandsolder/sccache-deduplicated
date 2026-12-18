@@ -668,9 +668,10 @@ sed -i 's/^cache_epoch=18$/cache_epoch=17/' "$wire_build"
 # Every case below uses the real participant cutover and recovery paths.
 declare -A fixture_launchers=([cargo]=/usr/local/bin/cargo [runtime]=/usr/local/bin/sccache-runtime
     [profile]=/usr/local/bin/sccache-runtime-profile [client]=/usr/local/libexec/sccache-client
-    [image]=/etc/sccache/runtime-image)
+    [image]=/etc/sccache/runtime-image [recipe]=/usr/local/share/sccache-runtime/Dockerfile.profile
+    [broker]=/usr/local/libexec/sccache-runtime-profile-service)
 stage="$root/state/launcher-generations/$sha"
-mkdir -p /usr/local/bin
+mkdir -p /usr/local/bin /usr/local/share/sccache-runtime
 install -d -m 0700 "$stage"
 install -m 0600 /dev/null "$stage/manifest"
 for key in "${!fixture_launchers[@]}"; do
@@ -681,6 +682,7 @@ for key in "${!fixture_launchers[@]}"; do
     else
         printf 'old launcher %s\n' "$key" > "$dest"; chmod 0755 "$dest"
         printf 'new launcher %s\n' "$key" > "$stage/$key"
+        if [[ "$key" == recipe ]]; then chmod 0644 "$dest"; fi
     fi
     chmod 0600 "$stage/$key"
     printf '%s %s %s\n' "$key" "$(sha256sum "$dest" | cut -d' ' -f1)" "$(sha256sum "$stage/$key" | cut -d' ' -f1)" >> "$stage/manifest"
