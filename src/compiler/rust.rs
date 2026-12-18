@@ -588,7 +588,7 @@ where
         // Keep observations separate until the dependency roles are known.
         parsed.observed_files = observed_files;
         let libraries = if probe.expands_libraries() {
-            super::rust_native_library::expanded_libraries(&discovery.stdout)?
+            expanded_native_inputs(&mut parsed, &discovery.stdout, &cwd)?
         } else {
             Vec::new()
         };
@@ -605,6 +605,22 @@ where
         drop(temp_dir);
         (parsed, libraries, observed_dirs)
     })
+}
+
+fn expanded_native_inputs(
+    parsed: &mut ParsedDepFile,
+    source: &[u8],
+    cwd: &Path,
+) -> Result<Vec<Library>> {
+    #[cfg(not(all(feature = "dist-client", target_os = "linux")))]
+    let _ = (parsed, cwd);
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    parsed
+        .files
+        .extend(super::rust_native_library::expanded_assembly_inputs(
+            source, cwd,
+        )?);
+    super::rust_native_library::expanded_libraries(source)
 }
 
 type EnvDependencies = Vec<(OsString, Option<OsString>)>;
@@ -4567,6 +4583,26 @@ where
         let needs_native_libraries = self.parsed_args.emit.contains("link")
             && self.parsed_args.native_libraries.source_directives
             && !self.parsed_args.static_link_paths.is_empty();
+        // Ask the existing metadata invocation for expanded text when the
+        // crate root contains global assembly. Do not expand every Rust
+        // crate, or launch a second compiler just to inspect assembler inputs.
+        let discover_global_assembly = native_discovery
+            && unstable_options
+            && self.parsed_args.emit.contains("link")
+            && effective_arguments.iter().any(|arg| match arg {
+                Argument::Raw(path) if path == "-" => self
+                    .stdin
+                    .as_deref()
+                    .is_some_and(super::rust_native_library::mentions_global_assembly),
+                Argument::Raw(path) => sccache_bounded_io::open_optional_regular(&cwd.join(path))
+                    .ok()
+                    .flatten()
+                    .and_then(|f| sccache_bounded_io::read_file(f, 2 << 20).ok())
+                    .is_some_and(|bytes| {
+                        super::rust_native_library::mentions_global_assembly(&bytes)
+                    }),
+                _ => false,
+            });
         let discover_native_libraries = needs_native_libraries && unstable_options;
         if needs_native_libraries && !discover_native_libraries {
             // Older stable compilers cannot report expanded native link directives.
@@ -4647,7 +4683,7 @@ where
                     probe: DependencyProbe::new(
                         binary_dependencies,
                         self.parsed_args.emit.contains("link"),
-                        discover_native_libraries,
+                        discover_native_libraries || discover_global_assembly,
                     ),
                     link_names,
                     exact_probe,

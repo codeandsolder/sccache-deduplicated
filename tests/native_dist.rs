@@ -15359,10 +15359,10 @@ fn verify_clippy_linked_artifacts(fixture: &DirectCompilerFixture<'_>) -> Result
     let compile = |args: &[&str], name: &str| -> Result<()> {
         let first = run(args)?;
         let reports = action_reports(&first)?;
-        assert!(
-            reports.len() >= 2 && reports.iter().all(|(_, origin)| origin == "worker"),
-            "{reports:?}"
-        );
+        // Native Clippy now runs code generation and linking in one worker
+        // action. The warm replay below must restore its complete artifact.
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert_eq!(reports[0].1, "worker");
         let path = cwd.join("target").join(name);
         let bytes = fs::read(&path)?;
         assert_ne!(bytes, [] as [u8; 0]);

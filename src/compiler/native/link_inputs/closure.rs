@@ -19,6 +19,7 @@ use anyhow::{Context, Result, bail, ensure};
 use super::elf::{DynamicInfo, Identity, RelativeFileIdentity};
 
 mod coff;
+mod ld_so_conf;
 pub(super) fn coff_ignores_environment(words: &[OsString]) -> Result<bool> {
     coff::ignores_environment(words)
 }
@@ -2131,10 +2132,34 @@ impl Resolver<'_> {
             return Ok(());
         }
         let mut visited_needed = BTreeSet::new();
+        let mut sysroot_search = None;
         // GNU ld walks the append-only DT_NEEDED list in encounter order.
         // A newly discovered DSO goes after all already queued requesters.
         while let Some((path, info)) = self.shared_libraries.pop_front() {
-            let search = self.needed_search(&info);
+            if info
+                .needed
+                .iter()
+                .all(|name| self.sonames.contains(name) || visited_needed.contains(name))
+            {
+                continue;
+            }
+            if sysroot_search.is_none()
+                && self.configuration.native
+                && let Some(root) = &self.sysroot
+            {
+                let prefix = self
+                    .configuration
+                    .script_directory
+                    .as_deref()
+                    .and_then(super::driver::BfdScriptDirectory::installation_prefix);
+                sysroot_search = Some(ld_so_conf::search_paths(
+                    root,
+                    prefix,
+                    self.physical,
+                    &mut self.closure.snapshots,
+                )?);
+            }
+            let search = self.needed_search(&info, sysroot_search.as_deref().unwrap_or_default());
             let needed = info.needed;
             for name in needed {
                 if self.sonames.contains(&name) || !visited_needed.insert(name.clone()) {
@@ -2188,7 +2213,7 @@ impl Resolver<'_> {
         Ok(())
     }
 
-    fn needed_search(&self, info: &DynamicInfo) -> Vec<NeededSearch> {
+    fn needed_search(&self, info: &DynamicInfo, loader_search: &[PathBuf]) -> Vec<NeededSearch> {
         let mut search = Vec::new();
         search.extend(self.rpath_link.iter().cloned().map(NeededSearch::Runtime));
         let rooted = |directory: &Path| {
@@ -2229,6 +2254,11 @@ impl Resolver<'_> {
                     .map(|directory| NeededSearch::Runtime(rooted(directory))),
             );
         }
+        search.extend(
+            loader_search
+                .iter()
+                .map(|directory| NeededSearch::Runtime(rooted(directory))),
+        );
         // BFD's final non-command-line directory search uses literal names,
         // unlike rpath and environment path lists which expand tokens.
         search.extend(

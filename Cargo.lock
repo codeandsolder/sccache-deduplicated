@@ -2790,6 +2790,7 @@ dependencies = [
  "fs-err",
  "futures",
  "gimli",
+ "glob",
  "hostname",
  "http",
  "itertools 0.16.0",

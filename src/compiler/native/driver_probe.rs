@@ -287,6 +287,16 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
         }
     }
     shape.compiler_fact &= global_safe;
+    // Clang's no-input -v transcript reports the caller's candidate and
+    // selected GCC installations and multilibs, not just its build version.
+    // Use the ordinary origin-side memo for metadata-only search queries.
+    if kind == CCompilerKind::Clang
+        && c::is_version_probe(args)
+        && args.iter().any(|arg| arg == "-v")
+    {
+        shape.compiler_fact = false;
+        shape.caller_query = true;
+    }
     shape.scalar = scalar
         && scalar_only
         && shape.closed
@@ -1225,6 +1235,13 @@ fn driver_facts_and_caller_queries_have_distinct_scopes() {
     let args = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<_>>();
     let shape = |values: &[&str]| query_shape(CCompilerKind::Gcc, &args(values));
     assert!(shape(&["-dumpmachine"]).unwrap().scalar);
+    let verbose = query_shape(CCompilerKind::Clang, &args(&["-v"])).unwrap();
+    assert!(verbose.caller_query && !verbose.compiler_fact);
+    assert!(
+        !query_shape(CCompilerKind::Clang, &args(&["--version"]))
+            .unwrap()
+            .caller_query
+    );
     for flag in [
         "-print-search-dirs",
         "--print-search-dirs",
