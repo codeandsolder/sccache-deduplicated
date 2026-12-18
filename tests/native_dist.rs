@@ -7211,14 +7211,17 @@ void payload(void) {
         assert_eq!(run(false)?, (key.clone(), "hit".into()));
         assert_eq!(run(true)?, (key.clone(), "worker".into()));
 
-        // Replacing a retained parent directory with a symlink is a
-        // different namespace even though the selected bytes are identical.
+        // .incbin consumes the selected file bytes, not its parent inode.
+        // Repointing through a symlink to the very same file is still a hit.
         fs::rename(cwd.join("payloads"), cwd.join("relocated"))?;
         std::os::unix::fs::symlink("relocated", cwd.join("payloads"))?;
-        let (relocated, origin) = run(false)?;
-        assert_ne!(relocated, key);
+        assert_eq!(run(false)?, (key.clone(), "hit".into()));
+        let target = cwd.join("relocated/primary.bin");
+        fs::write(&target, b"actual-selected-unique changed behind symlink")?;
+        let (changed, origin) = run(false)?;
+        assert_ne!(changed, key);
         assert_eq!(origin, "worker");
-        assert_eq!(run(false)?, (relocated, "hit".into()));
+        assert_eq!(run(false)?, (changed, "hit".into()));
         Ok(())
     })
 }

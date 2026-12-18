@@ -23,6 +23,10 @@ fn function_strings(mut stream: impl io::Read, little: bool) -> Result<Vec<Vec<u
     };
     let skip = word(0) + word(8);
     let len = word(4);
+    ensure!(
+        skip <= 512 * 1024 * 1024,
+        "GCC LTO function body exceeds metadata limit"
+    );
     if len == 0 {
         return Ok(Vec::new());
     }
