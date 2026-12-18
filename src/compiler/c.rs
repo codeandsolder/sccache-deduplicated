@@ -2316,26 +2316,30 @@ where
                 self.stdin.as_ref(),
                 &env_vars,
             )
-            && let Some(implementation) = preparation.managed_compiler_identity(&self.executable)?
         {
-            super::c_reproducibility::normalize_metadata_options(
-                self.compiler.kind(),
-                self.compiler.version().as_deref(),
-                &mut reduced,
-                &env_vars,
-            );
-            let key = source.replay_identity(implementation, &reduced, &env_vars)?;
-            return Ok(HashResult {
-                key,
-                compilation: static_probe_compilation(
-                    self.compiler.clone(),
-                    self.executable.clone(),
-                    reduced,
-                    source,
-                    cwd,
-                    env_vars,
-                ),
-            });
+            if let Some(implementation) = preparation.managed_compiler_identity(&self.executable)? {
+                super::c_reproducibility::normalize_metadata_options(
+                    self.compiler.kind(),
+                    self.compiler.version().as_deref(),
+                    &mut reduced,
+                    &env_vars,
+                );
+                let key = source.replay_identity(implementation, &reduced, &env_vars)?;
+                return Ok(HashResult {
+                    key,
+                    compilation: static_probe_compilation(
+                        self.compiler.clone(),
+                        self.executable.clone(),
+                        reduced,
+                        source,
+                        cwd,
+                        env_vars,
+                    ),
+                });
+            }
+            // No admitted compiler image: keep the ordinary installation
+            // identity and toolchain discovery, with the same reduced flags.
+            parsed_args = reduced;
         }
         if native_identity {
             super::c_reproducibility::normalize_metadata_options(
