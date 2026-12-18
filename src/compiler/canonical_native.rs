@@ -257,6 +257,29 @@ impl NativeSourcePaths {
         if observes_invocation(args) {
             return None;
         }
+        // GCC's preprocessor and GNU as interpret different separators in
+        // the same map. One projected root cannot stand in for both lexical
+        // substitutions. Preserve the original managed native invocation for
+        // this rare form; normal assembly and C/C++ reuse remain unchanged.
+        if matches!(kind, CCompilerKind::Gcc)
+            && matches!(
+                args.language,
+                Language::Assembler | Language::AssemblerToPreprocess
+            )
+            && args
+                .common_args
+                .iter()
+                .chain(&args.preprocessor_args)
+                .any(|arg| {
+                    let bytes = arg.as_encoded_bytes();
+                    bytes
+                        .strip_prefix(b"-fdebug-prefix-map=")
+                        .or_else(|| bytes.strip_prefix(b"-ffile-prefix-map="))
+                        .is_some_and(|map| memchr::memchr(b'=', map) != memchr::memrchr(b'=', map))
+                })
+        {
+            return None;
+        }
         let gcc_pch = super::c_reproducibility::gcc_pch_layout_eligible(kind, args);
         if let Some(paths) = Self::discover_declared_ast(kind, version, args, cwd) {
             return Some(paths);
