@@ -150,9 +150,7 @@ impl State<'_> {
 }
 
 pub(super) fn selected(bytes: &[u8], cwd: &Path, directories: &[PathBuf]) -> Option<Vec<PathBuf>> {
-    if memchr::memmem::find(bytes, b".if").is_none() {
-        return None;
-    }
+    memchr::memmem::find(bytes, b".if")?;
     let mut state = State {
         cwd,
         directories,
