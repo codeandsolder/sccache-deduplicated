@@ -47,6 +47,7 @@ struct QueryShape {
     scalar: bool,
     native_cpu: bool,
     syntax_check: bool,
+    source_query: bool,
     caller_query: bool,
 }
 
@@ -68,6 +69,7 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
         scalar: false,
         native_cpu: false,
         syntax_check: false,
+        source_query: false,
         caller_query: false,
     };
     let mut preprocess = false;
@@ -111,7 +113,9 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
             b"-fsyntax-only" if !matches!(&arg, Argument::Raw(_)) => {
                 shape.syntax_check = true;
             }
-            b"-E" | b"-M" | b"-MM" => preprocess = true,
+            b"-E" | b"-M" | b"-MM" if !matches!(&arg, Argument::Raw(_)) => {
+                preprocess = true;
+            }
             _ if query == Some(c::DriverQueryOption::DryRun) => dry_run = true,
             _ if query == Some(c::DriverQueryOption::Scalar) => scalar = true,
             b"--version" if kind == CCompilerKind::Gcc => scalar = true,
@@ -266,6 +270,7 @@ fn query_shape(kind: CCompilerKind, args: &[OsString]) -> Option<QueryShape> {
             return None;
         }
     }
+    shape.source_query = !ignores_output && (preprocess || shape.syntax_check);
     if driver_query {
         shape.syntax_check = false;
         if ignores_output && !dry_run {
@@ -575,6 +580,7 @@ impl NativeCompilerClient {
                 scalar: true,
                 native_cpu: false,
                 syntax_check: false,
+                source_query: false,
                 caller_query: false,
             },
             args,
@@ -836,6 +842,38 @@ impl DriverProbe {
                 let path = self.cwd.join(path);
                 if path.is_file() {
                     sources.file(&path, None)?;
+                }
+            }
+        }
+        if self.shape.source_query && !closed {
+            let kind = self
+                .kind
+                .context("missing C compiler family for source query")?;
+            let policy = self.managed.as_ref().map(|environment| {
+                crate::compiler::source_preprocessing::Policy {
+                    executables: crate::compiler::source_preprocessing::Executables::Installed(
+                        Arc::clone(environment),
+                    ),
+                    native_target: None,
+                }
+            });
+            let paths = super::link_inputs::compile::query_source_paths(
+                &self.executable,
+                &self.args,
+                &self.cwd,
+                &self.environment.iter().cloned().collect(),
+                kind == CCompilerKind::Gcc,
+                stdin,
+                policy.as_ref(),
+            )?;
+            for directory in paths.directories {
+                if directory.is_dir() {
+                    sources.directory(&directory)?;
+                }
+            }
+            for file in paths.files {
+                if file != Path::new("/dev/null") && file.is_file() {
+                    sources.file(&file, None)?;
                 }
             }
         }

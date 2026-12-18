@@ -442,6 +442,64 @@ fn dependency_arguments(
     Ok((result, inputs))
 }
 
+/// Discover source-bearing information queries with the ordinary dependency
+/// projection. The original invocation still produces the real output and
+/// diagnostics; a failed dependency query retains the inputs it observed.
+pub(in crate::compiler::native) fn query_source_paths(
+    driver: &Path,
+    arguments: &[OsString],
+    cwd: &Path,
+    environment: &BTreeMap<OsString, OsString>,
+    gcc: bool,
+    stdin: Option<&[u8]>,
+    policy: Option<&crate::compiler::source_preprocessing::Policy>,
+) -> Result<DiscoveryPaths> {
+    let arguments = ArgsIter::new(arguments.iter().cloned(), (gcc::ARGS, clang::ARGS))
+        .with_double_dashes()
+        .collect::<std::result::Result<Vec<_>, _>>()?
+        .iter()
+        .filter(|arg| {
+            matches!(arg, Argument::Raw(_))
+                || !matches!(
+                    arg.flag_or_raw().as_encoded_bytes(),
+                    b"-E" | b"-fsyntax-only"
+                )
+        })
+        .flat_map(Argument::iter_os_strings)
+        .collect::<Vec<_>>();
+    let (query, inputs) = dependency_arguments(&arguments, cwd, gcc, None)?;
+    let private = tempfile::Builder::new()
+        .prefix("sccache-query-inputs-")
+        .tempdir()?;
+    let mut paths = DiscoveryPaths {
+        files: inputs,
+        ..DiscoveryPaths::default()
+    };
+    for arguments in architecture_dependency_queries(query)? {
+        let (output, observed) = crate::compiler::source_preprocessing::Query {
+            executable: driver,
+            arguments: &arguments,
+            cwd,
+            environment,
+            private: private.path(),
+            excluded: &BTreeSet::new(),
+            stdin,
+            phase: crate::server::activity::IntervalKind::CPreprocessor,
+            depfile: None,
+        }
+        .run(policy)?;
+        paths.extend(observed);
+        if output.status.success()
+            && let Ok(dependencies) = make_dependencies(&output.stdout)
+        {
+            paths
+                .files
+                .extend(dependencies.into_iter().map(|path| cwd.join(path)));
+        }
+    }
+    Ok(paths)
+}
+
 // The driver cannot emit a single Make dependency rule for a universal
 // compilation. Preserve every other typed operand and query each architecture.
 fn architecture_dependency_queries(query: Vec<OsString>) -> Result<Vec<Vec<OsString>>> {
