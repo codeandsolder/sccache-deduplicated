@@ -17,7 +17,7 @@ use crate::build_runtime::{
 };
 
 #[derive(Debug)]
-pub(crate) struct PackageUpstreamUnavailable;
+pub struct PackageUpstreamUnavailable;
 
 impl std::fmt::Display for PackageUpstreamUnavailable {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -42,7 +42,7 @@ fn response_has_status(error: &anyhow::Error, status: u16) -> bool {
 }
 
 #[cfg(feature = "dist-server")]
-pub(crate) fn validate_rust_manifest_path(path: &str) -> Result<()> {
+pub fn validate_rust_manifest_path(path: &str) -> Result<()> {
     let relative = path
         .strip_prefix("dist/")
         .context("invalid Rust distribution path")?;
