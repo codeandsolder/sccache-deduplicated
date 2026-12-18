@@ -16,9 +16,16 @@ use crate::build_runtime::{
     InstallationManifest, PackageIdentity, PackageOrigin, PackageReceipt, PackageSource,
 };
 
-#[derive(Debug, thiserror::Error)]
-#[error("package upstream not configured")]
+#[derive(Debug)]
 pub(crate) struct PackageUpstreamUnavailable;
+
+impl std::fmt::Display for PackageUpstreamUnavailable {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("package upstream not configured")
+    }
+}
+
+impl std::error::Error for PackageUpstreamUnavailable {}
 
 const PACKAGE_UPSTREAM_UNAVAILABLE: u16 = 421;
 
