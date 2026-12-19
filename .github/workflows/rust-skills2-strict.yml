@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   strict-rust:
-    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@5e46d9311188d67ea9110e1b9e5eaf4cff22ab74 # ci-release
+    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@40ece87f7a2c127f4842e1cacb83447424e640f0 # ci-release
     with:
       rustflags: ""
       rust-targets: wasm32-unknown-unknown
