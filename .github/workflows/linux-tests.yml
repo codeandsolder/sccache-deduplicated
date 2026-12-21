@@ -75,7 +75,7 @@ jobs:
         shell: bash
         run: echo "SCCACHE_SERVER_UDS=$RUNNER_TEMP/ci-compiler-sccache.sock" >> "$GITHUB_ENV"
       - name: Setup mandatory sccache
-        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@d44d209f78ffef4bb18dfb6dedbb758e1690dab3 # ci-release
+        uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@5c06a61c68108f1122f95386e1ef149cdda44a3d # ci-release
         with:
           rust-toolchain: ${{ steps.rust.outputs.name }}
           cache-scope: sccache-native-tests
@@ -239,4 +239,4 @@ jobs:
           bash .release-policy/scripts/ci-linux-test-suite.sh smoke "$RUNNER_TEMP/release-test-inputs/dist/sccache-linux-x86_64-v2"
       - name: Finalize mandatory sccache
         if: always()
-        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@d44d209f78ffef4bb18dfb6dedbb758e1690dab3 # ci-release
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@5c06a61c68108f1122f95386e1ef149cdda44a3d # ci-release
