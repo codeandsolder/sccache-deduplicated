@@ -255,6 +255,29 @@ pub struct WorkerDelivery<'a> {
     pub artifact_grace: &'a super::ArtifactGrace,
 }
 
+// A candidate covers at most this already-missing set, and pays archive
+// startup even for a free transfer and decode. No peer can win at equality.
+async fn competitive_package_catalog(
+    cost: PackageTransferCost,
+    missing: &[BlobRef],
+    ticket: Ticket,
+    discover: impl AsyncFnOnce(PackageDiscoverRequest) -> Result<PackageDiscovery>,
+) -> Result<Option<PackageDiscovery>> {
+    let bytes = missing.iter().map(|blob| u128::from(blob.size)).sum();
+    if cost
+        .raw_transfer_nanoseconds(bytes, missing.len())
+        .is_none_or(|raw| raw <= u128::from(cost.startup_nanoseconds))
+    {
+        return Ok(None);
+    }
+    discover(PackageDiscoverRequest {
+        ticket,
+        missing: missing.to_vec(),
+    })
+    .await
+    .map(Some)
+}
+
 impl NativeCacheClient {
     pub(super) async fn reconstruct_packages(
         &self,
@@ -348,18 +371,16 @@ impl NativeCacheClient {
                 .saturating_duration_since(Instant::now())
                 .min(self.timeout)
         };
-        let discovery: PackageDiscovery = self
-            .control_with_timeout_async(
-                "package_discover",
-                &PackageDiscoverRequest {
-                    ticket,
-                    missing: missing.to_vec(),
-                },
-                timeout(),
-            )
-            .await?;
-        let best = self.retained_archive_routes(&discovery);
         let cost = delivery.transport.estimate();
+        let Some(discovery) = competitive_package_catalog(cost, missing, ticket, async |request| {
+            self.control_with_timeout_async("package_discover", &request, timeout())
+                .await
+        })
+        .await?
+        else {
+            return Ok(Vec::new());
+        };
+        let best = self.retained_archive_routes(&discovery);
         let retained = best.iter().map(|(&id, &(cost, _))| (id, cost)).collect();
         let origins = delivery
             .package_origins
@@ -1462,6 +1483,52 @@ mod transport_tests {
         tracker.observe_raw(8192, Duration::from_millis(35));
         assert!(tracker.estimate().raw_request_nanoseconds > initial);
         assert_eq!(tracker.estimate().raw_parallelism, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn small_input_does_not_dispatch_package_discovery() -> Result<()> {
+        let missing = [("one", 45), ("two", 70), ("three", 1)].map(|(name, size)| BlobRef {
+            id: ContentId::of(name.as_bytes()),
+            size,
+        });
+        let ticket = Ticket([0; 32]);
+        let costs = PackageTransferCost::default();
+        let boundary = PackageTransferCost {
+            raw_parallelism: 2,
+            raw_request_nanoseconds: 1_000_000,
+            download_bytes_per_second: 1_000_000_000,
+            startup_nanoseconds: 1_000_115,
+            ..costs
+        };
+        // Crossing by one nanosecond or needing another batch must leave
+        // discovery enabled; actual archive cost and coverage are checked later.
+        let cheaper = PackageTransferCost {
+            startup_nanoseconds: boundary.startup_nanoseconds - 1,
+            ..boundary
+        };
+        for (cost, blobs, expected) in [
+            (costs, 2, false),
+            (boundary, 2, false),
+            (cheaper, 2, true),
+            (boundary, 3, true),
+        ] {
+            let mut calls = 0;
+            let reply =
+                competitive_package_catalog(cost, &missing[..blobs], ticket, async |request| {
+                    assert_eq!(request.ticket, ticket);
+                    assert_eq!(request.missing, missing[..blobs]);
+                    calls += 1;
+                    Ok(PackageDiscovery {
+                        catalog: crate::build_runtime::PackageCatalog::default(),
+                        owners: BTreeMap::new(),
+                        routes: BTreeMap::new(),
+                    })
+                })
+                .await?;
+            assert_eq!(reply.is_some(), expected);
+            assert_eq!(calls, usize::from(expected));
+        }
         Ok(())
     }
 
