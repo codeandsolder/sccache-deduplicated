@@ -69,7 +69,11 @@ fn host() -> String {
     format!("{}-unknown-linux-gnu", std::env::consts::ARCH)
 }
 
-pub(super) fn request(args: &RustBuildArgs, cwd: &Path, settings: &Settings) -> Result<ReleaseRequest> {
+pub(super) fn request(
+    args: &RustBuildArgs,
+    cwd: &Path,
+    settings: &Settings,
+) -> Result<ReleaseRequest> {
     request_with_env(
         args,
         cwd,

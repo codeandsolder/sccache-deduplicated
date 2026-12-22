@@ -1,21 +1,37 @@
 #!/usr/bin/env bash
-# Field acceptance for the published plain-suite consumer. Builds must run
-# through the managed frontend; the real pinned Nextest owns discovery/run.
+# Host-side assertions (jq/readelf), with each real Cargo command inside the
+# supplied managed runtime. The minimal build image needs neither utility.
 set -euo pipefail
 [[ $# == 3 && -x "$1" && -x "$2" && ! -e "$3" ]] || {
-    echo 'Usage: test-native-nextest ABSOLUTE_CARGO ABSOLUTE_0.9.154_CARGO_NEXTEST NEW_DIR' >&2
+    echo 'Usage: test-native-nextest ABSOLUTE_SCCACHE_RUNTIME ABSOLUTE_0.9.154_CARGO_NEXTEST NEW_DIR' >&2
     exit 64
 }
-[[ -f /run/sccache-runtime-session ]] || { echo 'Managed runtime required' >&2; exit 69; }
-cargo=$(realpath -- "$1")
+[[ ! -e /run/sccache-runtime-session ]] || { echo 'Run assertions on the host' >&2; exit 69; }
+command -v jq >/dev/null
+command -v readelf >/dev/null
+runtime=$(realpath -- "$1")
 nextest=$(realpath -- "$2")
 root=$(realpath -m -- "$3")
-[[ $("$nextest" nextest --version) == "cargo-nextest 0.9.154 "* ]] || exit 69
+printf '%s  %s\n' d1c67f6626b63822641e12cfd97a9b201ee2ae977c07c578f22ba3fb3585adbd "$nextest" | sha256sum --check --status
+managed_cargo() {
+    "$runtime" --project-dir "$PWD" --host-toolchain --leased-intermediates --report-actions -- bash -c '
+        set -eu
+        [[ -f /run/sccache-runtime-session && $RUSTC_WRAPPER == /usr/local/libexec/sccache-client ]]
+        export PATH="$1:$PATH"; shift
+        exec /usr/local/bin/cargo "$@"
+    ' _ "${nextest_bin:-$root/bin}" "$@"
+}
+run_without_build() {
+    local log=$1 rc=0; shift
+    managed_cargo "$@" 2>"$log" || rc=$?
+    cat "$log" >&2
+    ((rc == 0)) && ! grep -Eq 'native build:|sccache::native_action' "$log"
+}
 mkdir "$root"
 cd "$root"
 mkdir -p fixture/src fixture/tests bin target
 ln -s "$nextest" bin/cargo-nextest
-export PATH="$root/bin:$PATH" CARGO_TARGET_DIR="$root/target" CARGO_BUILD_BUILD_DIR="$root/target"
+export CARGO_TARGET_DIR="$root/target" CARGO_BUILD_BUILD_DIR="$root/target"
 cd fixture
 printf '%s\n' '[toolchain]' 'channel="nightly-2026-12-17"' > rust-toolchain.toml
 cat > Cargo.toml <<'TOML'
@@ -53,18 +69,26 @@ RUST
 # is not empty and must not be claimed or erased by the child compilation.
 meta=$(mktemp "$CARGO_TARGET_DIR/.nextest-binaries.XXXXXXXX")
 common=(--locked --workspace --user-config-file none --list-type binaries-only --message-format json)
-"$cargo" nextest list "${common[@]}" > "$meta"
+# Same-length unrecognized file is rejected by content, before a plugin or
+# compiler can run. Never substitute a hand-written test inventory.
+mkdir "$root/unrecognized"
+truncate --reference="$nextest" "$root/unrecognized/cargo-nextest"
+chmod 0700 "$root/unrecognized/cargo-nextest"
+if nextest_bin="$root/unrecognized" managed_cargo nextest list "${common[@]}" >"$root/unrecognized.out" 2>"$root/unrecognized.err"; then exit 1; fi
+grep -Fq 'does not match the pinned official ELF' "$root/unrecognized.err"
+[[ ! -e $CARGO_TARGET_DIR/sccache-nextest/current ]]
+managed_cargo nextest list "${common[@]}" > "$meta"
 jq -e '(.["rust-binaries"]|keys|sort) == ["native-nextest", "native-nextest::bin/native-nextest", "native-nextest::publications"] and ((.["rust-build-meta"]["non-test-binaries"]|length) == 1)' "$meta" >/dev/null
 jq -er '.["rust-binaries"][]["binary-path"]' "$meta" |
     while IFS= read -r executable; do [[ -x "$executable" ]]; done
 run=(nextest run --binaries-metadata "$meta" --user-config-file none --ignore-default-filter --no-fail-fast --no-tests=fail)
-"$cargo" "${run[@]}" --run-ignored default
-"$cargo" "${run[@]}" --run-ignored only -E 'test(=explicitly_ignored)'
+run_without_build "$root/ordinary.log" "${run[@]}" --run-ignored default
+run_without_build "$root/ignored.log" "${run[@]}" --run-ignored only -E 'test(=explicitly_ignored)'
 [[ -s $meta ]]
 # A failed replacement leaves the first inventory runnable. A subsequent
 # successful scoped list retires it, never removing the caller's metadata.
-if "$cargo" nextest list "${common[@]}" --package missing-package >"$root/failed.json" 2>"$root/failed.stderr"; then exit 1; fi
-"$cargo" "${run[@]}" --run-ignored only -E 'test(=explicitly_ignored)'
+if managed_cargo nextest list "${common[@]}" --package missing-package >"$root/failed.json" 2>"$root/failed.stderr"; then exit 1; fi
+run_without_build "$root/retained.log" "${run[@]}" --run-ignored only -E 'test(=explicitly_ignored)'
 mkdir -p shared/src
 cat >shared/Cargo.toml <<'TOML'
 [package]
@@ -89,11 +113,12 @@ version = "0.1.0"
 TOML
 printf '%s\n' '#[test] fn loads_shared() { assert_eq!(nextest_runtime_dylib::from_shared()+1,42); }' > src/lib.rs
 second=$(mktemp "$CARGO_TARGET_DIR/.scoped-nextest.XXXXXXXX")
-RUSTFLAGS='-C prefer-dynamic' "$cargo" nextest list "${common[@]}" --package native-nextest --lib > "$second"
+# Use explicit package selection, not --workspace (which includes both).
+RUSTFLAGS='-C prefer-dynamic' managed_cargo nextest list --locked --package native-nextest --lib --user-config-file none --list-type binaries-only --message-format json > "$second"
 jq -e '(.["rust-binaries"]|keys) == ["native-nextest"]' "$second" >/dev/null
 test_elf=$(jq -er '.["rust-binaries"]["native-nextest"]["binary-path"]' "$second")
 readelf -d "$test_elf" | grep -F 'libnextest_runtime_dylib-' > "$root/dynamic-needed"
-"$cargo" nextest run --binaries-metadata "$second" --user-config-file none --ignore-default-filter --no-fail-fast --no-tests=fail --run-ignored default
-if "$cargo" "${run[@]}" --run-ignored default >"$root/stale.stdout" 2>"$root/stale.stderr"; then exit 1; fi
+run_without_build "$root/shared.log" nextest run --binaries-metadata "$second" --user-config-file none --ignore-default-filter --no-fail-fast --no-tests=fail --run-ignored default
+if managed_cargo "${run[@]}" --run-ignored default >"$root/stale.stdout" 2>"$root/stale.stderr"; then exit 1; fi
 grep -Fq 'inventory does not match' "$root/stale.stderr"
 [[ -s $meta && -s $second ]]
