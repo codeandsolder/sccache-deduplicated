@@ -604,7 +604,7 @@ mod tests {
         let paths = facts.resolve(
             Path::new("/pkg/src/proto.rs"),
             &Environment::new(),
-            &mut Default::default(),
+            &mut crate::dist::pkg::RustSourceEnvironment::default(),
         );
         for path in [
             "../README.md",
