@@ -572,7 +572,8 @@ jobs:
           mkdir -p "$RUNNER_TEMP/native-release-home"
           generation="$(env -i "PATH=$PATH" "HOME=$RUNNER_TEMP/native-release-home" scripts/package-scheduler-dashboard.sh \
             dist/sccache-native "$RUNNER_TEMP/dashboard/pkg" dist/sccache-linux-x86_64-v2)"
-          printf 'dashboard_generation=%s\n' "$generation" >> dist/build.txt
+          runtime_sha=$(sha256sum contrib/codeandsolder/runtime/run | cut -d' ' -f1)
+          printf 'dashboard_generation=%s\nruntime_launcher_sha256=%s\n' "$generation" "$runtime_sha" >> dist/build.txt
           rm dist/sccache-native
           sha256sum dist/sccache-linux-x86_64-v2 dist/build.txt > dist/SHA256SUMS
       - name: Reject unsupported fleet native shared library ABIs

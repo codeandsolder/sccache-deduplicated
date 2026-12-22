@@ -70,6 +70,22 @@ The live paths are:
 
 Install atomically as root after validating these repository copies. The fix workspace aliases select the corresponding router mode; the managed runtime binds the installed router under both names directly. Install the tracked `wrapper.conf` as the host-specific configuration (change endpoint/service settings explicitly on TCP-only hosts). Do not install the new wrapper until the matching binary supports no-autostart. Keep the prior live files as timestamped backups; binary rollouts are handled by the tracked `sccache-release-update`.
 
+### Same-wire runtime launcher updates
+
+A portable release with `runtime_launcher_sha256` binds the managed runtime
+script to its exact qualified source. If an existing image-enabled host needs
+new runtime bytes, the coordinated exact-tag updater requires a root-approved
+stage before READY. Use the protected generation directory, manifest and
+ownership rules below, with exactly one record, `runtime OLD_SHA256 NEW_SHA256`,
+and only the reviewed `runtime` payload. The updater verifies both the installed
+preimage and the published candidate digest and switches the script under the
+same admission fence and rollback snapshot as the ELF. Do not stage a runtime
+on an origin without a configured image. No OCI selector, broker, Cargo router,
+role, migration ledger or epoch changes; do not pass transition flags. This
+path requires an installed participant updater supporting the field, and does
+not admit independently installed, offline-approved or same-binary repairs.
+Post-commit workload failures require an explicit recovery decision.
+
 ### Matched launchers in a wire transition
 
 The fleet updater can fence the reviewed managed launchers together with the

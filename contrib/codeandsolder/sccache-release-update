@@ -684,8 +684,17 @@ declare -A launcher_paths=(
 prepare_launchers() {
     local snapshot=$1 stage="$STATE_DIR/launcher-generations/$source_sha" record key old new extra dest mode
     [[ -e "$stage" || -L "$stage" ]] || return 0
-    [[ -n "$fleet_role" && -n "$protocol_transition" && -n "$selected_tag" &&
-       "$selected_tag" == "sccache-ci-$source_sha" ]] || return 1
+    [[ -n "$fleet_role" && "$selected_tag" == "sccache-ci-$source_sha" ]] || return 1
+    if [[ -z "$protocol_transition" ]]; then
+        # The same-contract lane can replace only an existing managed Cargo
+        # runtime launcher, from the exact published (not locally approved)
+        # release. Never provision an image, change host roles or migrate CAS.
+        [[ -z "$offline_approval" && -z "$cache_transition" &&
+           "$old_contract" == "$migration_contract" && "$old_epoch" == "$rollout_epoch" &&
+           "$runtime_launcher_sha" =~ ^[0-9a-f]{64}$ &&
+           -f "${launcher_paths[image]}" && ! -L "${launcher_paths[image]}" &&
+           $(stat -c '%u:%g:%a' "${launcher_paths[image]}") == 0:0:644 ]] || return 1
+    fi
     [[ -d "$stage" && ! -L "$stage" && ! -L "$STATE_DIR/launcher-generations" && $(stat -c %u:%a "$stage") == 0:700 &&
        -f "$stage/manifest" && ! -L "$stage/manifest" && $(stat -c %u:%a "$stage/manifest") == 0:600 ]] || return 1
     install -d -m 0700 "$snapshot/launchers" || return 1
@@ -693,6 +702,9 @@ prepare_launchers() {
         read -r key old new extra <<< "$record"
         [[ "$key" =~ ^(cargo|rustup|sccache|client|runtime|profile|image|broker|recipe)$ &&
            "$old" =~ ^[0-9a-f]{64}$ && "$new" =~ ^[0-9a-f]{64}$ && -z "$extra" ]] || return 1
+        if [[ -z "$protocol_transition" ]]; then
+            [[ "$key" == runtime && "$new" == "$runtime_launcher_sha" ]] || return 1
+        fi
         dest=${launcher_paths[$key]}; mode=755
         if [[ "$key" == image || "$key" == recipe ]]; then mode=644; fi
         [[ ! -e "$snapshot/launchers/$key.old" && -f "$dest" && ! -L "$dest" &&
@@ -711,6 +723,10 @@ prepare_launchers() {
         [[ $(sha256_file "$snapshot/launchers/$key.old") == "$old" &&
            $(sha256_file "$snapshot/launchers/$key.new") == "$new" ]] || return 1
     done < "$stage/manifest"
+    if [[ -z "$protocol_transition" ]]; then
+        [[ -f "$snapshot/launchers/runtime.old" ]] || return 1
+        return 0
+    fi
     # Cargo, both routers, and the runtime/profile form one managed entrypoint.
     # An unprovisioned rustup or an existing router symlink is never replaced.
     for key in cargo client runtime profile; do [[ -f "$snapshot/launchers/$key.old" ]] || return 1; done
@@ -1327,6 +1343,13 @@ tag_sha="${tag#"$TAG_PREFIX"}"
     echo 'sccache-release-update: invalid source compatibility metadata' >&2
     exit 1
 }
+# Read from the checksum-verified portable manifest, before an optional native
+# executable selection. Historical bundles without this field stay readable.
+runtime_launcher_sha=$(sed -n 's/^runtime_launcher_sha256=//p' "$release_dir/build.txt")
+if grep -q '^runtime_launcher_sha256=' "$release_dir/build.txt"; then
+    [[ $(grep -c '^runtime_launcher_sha256=' "$release_dir/build.txt") == 1 &&
+       "$runtime_launcher_sha" =~ ^[0-9a-f]{64}$ ]] || exit 1
+fi
 
 if [[ -n "$NATIVE_BUNDLE_ROOT" ]]; then
     native_dir="$NATIVE_BUNDLE_ROOT/$source_sha"
@@ -1440,6 +1463,20 @@ fi
 transition_epochs=$("$native_metadata" deployment-transition "$state_file" "$release_dir/build.txt" \
     "$live_sha" "$protocol_transition" "$EXPECTED_ROLLOUT_EPOCH" "$cache_transition") || exit 1
 read -r old_epoch rollout_epoch old_contract migration_contract <<< "$transition_epochs"
+if [[ -z "$protocol_transition" && -n "$runtime_launcher_sha" &&
+      ( -e "${launcher_paths[image]}" || -L "${launcher_paths[image]}" ) ]]; then
+    # No-image origins keep their current role. Managed hosts may not report a
+    # binary-only update as success while still running a superseded launcher.
+    if [[ ! -f "${launcher_paths[runtime]}" || -L "${launcher_paths[runtime]}" ||
+          $(sha256_file "${launcher_paths[runtime]}") != "$runtime_launcher_sha" ]]; then
+        [[ "$candidate_sha" != "$live_sha" && -n "$fleet_role" &&
+           "$selected_tag" == "sccache-ci-$source_sha" &&
+           -d "$STATE_DIR/launcher-generations/$source_sha" ]] || {
+            echo 'sccache-release-update: exact coordinated runtime launcher stage required' >&2
+            exit 1
+        }
+    fi
+fi
 
 record_full_state() {
     "$native_metadata" state-publish "$STATE_DIR" "$release_dir" "$tag" "$published_at" "$candidate_sha" "$rollout_epoch"
@@ -1839,6 +1876,7 @@ client_services_touched=0
 dist_services_touched=0
 binary_touched=0
 state_touched=0
+launchers_touched=0
 restore_release_state() {
     if [[ -f "$backup_dir/release.json" ]]; then
         local tmp
@@ -1899,6 +1937,12 @@ rollback() {
     for role in "${touched_configs[@]}"; do
         replace_peer_config "$backup_dir/$role.conf" "${peer_config_paths[$role]}"
     done
+    if (( launchers_touched )); then
+        switch_launchers "$backup_dir" old || {
+            echo 'sccache-release-update: launcher preimage mismatch; leaving admission closed' >&2
+            exit "$rc"
+        }
+    fi
     if (( state_touched )); then restore_release_state; fi
     rm -f -- "$LIVE.new"
     for temporary in "${staged_configs[@]}"; do rm -f -- "$temporary"; done
@@ -2018,7 +2062,10 @@ for role in "${prepared_configs[@]}"; do
     mv -Tf -- "${staged_configs[$role]}" "$config_path"
     sync "$(dirname -- "$config_path")"
 done
-switch_launchers "$backup_dir" new
+if [[ -d "$backup_dir/launchers" ]]; then
+    launchers_touched=1
+    switch_launchers "$backup_dir" new
+fi
 binary_touched=1
 mv -Tf "$LIVE.new" "$LIVE"
 sync "$(dirname "$LIVE")"
