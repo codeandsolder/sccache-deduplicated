@@ -276,10 +276,12 @@ impl Candidate {
 
     fn authenticate(self, native: NativePreparation) -> Result<Option<NativePreparation>> {
         let Some(reference) = intermediate_fs::registry_source(&self.root)? else {
+            debug!("registry leaf: package root has no immutable reference");
             return Ok(None);
         };
         let input = PinnedInput::open(&self.input, false)?;
         let Some(file) = intermediate_fs::intermediate_reference(&input)? else {
+            debug!("registry leaf: source has no immutable reference");
             return Ok(None);
         };
         if file.session != reference.session {
@@ -297,6 +299,7 @@ impl Candidate {
         }
         input.verify()?;
         let Some(environment_inputs) = leaf_environment(&bytes) else {
+            debug!("registry leaf: unsupported source semantics");
             return Ok(None);
         };
         let root = path(&self.root).context("invalid package root")?;
@@ -318,6 +321,7 @@ impl Candidate {
             .retained_registry_tree()?
             .context("missing authenticated probe package")?;
         if planned_source::registry_file_id(&tree, &self.root, &self.input)? != Some(file.blob.id) {
+            debug!("registry leaf: file differs from authenticated tree");
             return Ok(None);
         }
         Ok(Some(native))
@@ -343,6 +347,18 @@ pub(super) async fn qualify<T: CommandCreatorSync>(
         &context.cwd,
         &context.env_vars,
     ) else {
+        if hasher.parsed_args.metadata_only_output.is_some() {
+            debug!(
+                "registry leaf: {} did not match action (rlib={}, exact={}, dep_info={}, manifest_is_cwd={}, has_out_dir={})",
+                hasher.parsed_args.crate_name,
+                hasher.parsed_args.crate_types.rlib,
+                hasher.parsed_args.exact_outputs,
+                hasher.parsed_args.dep_info.is_some(),
+                absolute_env_path(&context.env_vars, "CARGO_MANIFEST_DIR", &context.cwd).as_deref()
+                    == Some(&context.cwd),
+                absolute_env_path(&context.env_vars, "OUT_DIR", &context.cwd).is_some()
+            );
+        }
         return Ok(());
     };
     if hasher.managed_identity.is_none()
@@ -350,15 +366,19 @@ pub(super) async fn qualify<T: CommandCreatorSync>(
             .managed_compiler_identity(&hasher.executable)?
             .is_none()
     {
+        debug!("registry leaf: compiler is not a qualified installation");
         return Ok(());
     }
     let native = native.clone();
     match super::super::preparation::blocking(context.pool, move || candidate.authenticate(native))
         .await?
     {
-        Ok(Some(native)) => context.intent = DiscoveryIntent::Native(native),
+        Ok(Some(native)) => {
+            debug!("registry leaf: authenticated nested compiler request");
+            context.intent = DiscoveryIntent::Native(native);
+        }
         Ok(None) => {}
-        Err(error) => debug!("nested Rust source not qualified: {error:#}"),
+        Err(error) => debug!("registry leaf: nested Rust source not qualified: {error:#}"),
     }
     Ok(())
 }

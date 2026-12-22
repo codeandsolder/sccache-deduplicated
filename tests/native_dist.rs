@@ -6125,6 +6125,13 @@ fn native_frontend_builds_with_both_cargo_package_locks_exclusively_held() -> Re
             .map(|span| span.trace_id.clone())
             .collect::<std::collections::BTreeSet<_>>()
     };
+    for line in fs::read_to_string(root.join("node.log"))?
+        .lines()
+        .filter(|line| line.contains("registry leaf:"))
+        .take(32)
+    {
+        eprintln!("{line}");
+    }
     let cases = [("leased_source", 1_usize), ("nested_leaf", 2)];
     let mut spans = collector.collect(|spans| {
         cases

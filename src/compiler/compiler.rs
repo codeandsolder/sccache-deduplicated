@@ -409,6 +409,25 @@ pub struct GenerateHashKeyContext<'a, T> {
     pub session: Arc<CompilationSession>,
 }
 
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+impl<T: CommandCreatorSync> GenerateHashKeyContext<'_, T> {
+    async fn qualified_native(
+        &mut self,
+        hasher: &mut (impl CompilerHasher<T> + ?Sized),
+    ) -> Result<super::native::NativePreparation> {
+        if matches!(&self.intent, DiscoveryIntent::Native(native) if native.planned().is_none()) {
+            hasher.qualify_nested_source(self).await?;
+        }
+        #[cfg(not(test))]
+        let DiscoveryIntent::Native(native) = &self.intent;
+        #[cfg(test)]
+        let DiscoveryIntent::Native(native) = &self.intent else {
+            bail!("native compile context missing");
+        };
+        Ok(native.clone())
+    }
+}
+
 pub struct CacheCompileContext<'a, T: CommandCreatorSync> {
     pub service: &'a server::SccacheService<T>,
     pub creator: T,
@@ -550,19 +569,7 @@ where
                 pool: &pool,
                 session,
             };
-            if matches!(&context.intent, DiscoveryIntent::Native(native) if native.planned().is_none())
-            {
-                preparation
-                    .scope(self.qualify_nested_source(&mut context))
-                    .await?;
-            }
-            #[cfg(not(test))]
-            let DiscoveryIntent::Native(invocation) = &context.intent;
-            #[cfg(test)]
-            let DiscoveryIntent::Native(invocation) = &context.intent else {
-                bail!("native compile context missing");
-            };
-            let invocation = invocation.clone();
+            let invocation = preparation.scope(context.qualified_native(self)).await?;
             if mode == crate::build_runtime::ActionMode::Reuse
                 && invocation.planned().is_none()
                 && let Some((key, output)) =
