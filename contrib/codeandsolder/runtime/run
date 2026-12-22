@@ -1,6 +1,130 @@
 #!/usr/bin/env bash
 # Execute one build session in an already resident, immutable runtime image.
 set -euo pipefail
+# Recover only the exact root pinned by its creator. No scan or adoption of
+# historical scratch: losing the entire service/cgroup still needs inspection.
+recover_pinned_session() {
+    local phase=$1 root=$2 pin=$3 action=$4 name=${2##*/} dir cid label listing engine actual
+    reason="unrecognized root, marker or destination"
+    [[ $pin =~ ^[0-9]+$ && $name =~ ^sccache-runtime\.[[:alnum:]]{8}$ &&
+       $root == "$(realpath -e -- "${TMPDIR:-/tmp}")/$name" &&
+       -d $root && ! -L $root && -O $root && $root -ef /proc/self/fd/"$pin" ]] || return 1
+    [[ $(stat -Lc %a -- "/proc/self/fd/$pin") == 700 ]] || return 1
+    cd -- "/proc/self/fd/$pin" || return 1
+    [[ -f guard && ! -L guard && $(<guard) == "runtime-guard-v1 $name" &&
+       ! -e destination && ! -L destination ]] || return 1
+    local mp lease complete=false mount_table=false lockfd wrong
+    reason="mount visible or mount table incomplete"
+    while read -r _ _ _ _ mp _; do
+        printf -v mp '%b' "$mp"
+        if [[ $mp == / ]]; then mount_table=true; fi
+        [[ $mp != "$root" && $mp != "$root/"* ]] || return 1
+    done < /proc/self/mountinfo || return 1
+    [[ $mount_table == true ]] || return 1
+    if [[ $phase == engine ]]; then
+        reason="container submission, engine identity or container state is unconfirmed"
+        for dir in attempt.*; do
+            [[ -e $dir || -L $dir ]] || continue
+            [[ $dir =~ ^attempt\.[[:alnum:]]{8}$ && -d $dir && ! -L $dir ]] || return 1
+            if [[ -e $dir/submitted || -L $dir/submitted ]]; then
+                # A pending Create RPC has no authoritative CID yet. An
+                # unavailable daemon must not be interpreted as "absent".
+                [[ -f $dir/container.cid && ! -L $dir/container.cid ]] || return 1
+                [[ -f $dir/engine-security && ! -L $dir/engine-security ]] || return 1
+                read -r engine _ < "$dir/engine-security" || return 1
+                [[ $engine =~ ^[[:alnum:]:-]+$ ]] || return 1
+                actual=$(docker info --format '{{.ID}}') || return 1
+                [[ $actual == "$engine" ]] || return 1
+
+                cid=$(<"$dir/container.cid")
+                [[ $cid =~ ^[a-f0-9]{64}$ ]] || return 1
+                label="$name-$dir"
+                listing=$(docker container ls -a --no-trunc --filter "id=$cid" \
+                    --format '{{.ID}} {{.Label "org.codeandsolder.sccache-runtime.session"}}') || return 1
+                if [[ -n $listing ]]; then
+                    [[ $action == automatic ]] || return 1
+                    [[ $listing == "$cid $label" ]] || return 1
+                    # Docker --rm owns this live container. Don't signal or
+                    # remove it; give a finishing one a chance to disappear.
+                    local delay status=0
+                    timeout 30 docker wait "$cid" >/dev/null 2>&1 || status=$?
+                    ((status != 124)) || return 1
+                    # A stop notification can precede Docker's --rm commit.
+                    # Never treat a still-listed ID as an unmounted session.
+                    for delay in 0 .1 .25 .5 1; do
+                        [[ $delay == 0 ]] || sleep "$delay"
+                        listing=$(docker container ls -a --no-trunc --filter "id=$cid" --format '{{.ID}}') || return 1
+                        [[ -n $listing ]] || break
+                    done
+                    [[ -z $listing ]] || return 1
+                fi
+            fi
+        done
+        # A shell or diagnostic opened outside the managed process tree need
+        # not inherit our lock. Demand a positive view of our own pinned inode
+        # and retain on any additional visible holder or an unusable census.
+        local readers rc=0 self=$BASHPID
+        reason="another open-file holder or an incomplete process census"
+        readers=$(
+            cd -- / || exit 1
+            local fd
+            for fd in /proc/self/fd/[0-9]*; do
+                if [[ $fd -ef "$root" ]]; then fd=${fd##*/}; exec {fd}<&-; fi
+            done
+            exec timeout 20 lsof -nP -w -Fp +D "$root" 2>&1
+        ) || rc=$?
+        [[ $rc -le 1 && $readers == "p$self" ]] || return 1
+
+        # Freeze the mount topology *before* checking for same-device bind
+        # mounts too. Refuse recovery on hosts without this isolation.
+        reason="private mount namespace, file ownership or native lease check refused recovery"
+        unshare --user --map-current-user --mount --propagation private -- \
+            bash -c 'set -euo pipefail; recover_pinned_session private "$@"' _ "$root" "$pin" "$action" || return 1
+        return 0
+    fi
+    wrong=$(find . -xdev -type d \( ! -uid "$EUID" -o ! -perm -u=wx \) -print -quit) || return 1
+    [[ -z $wrong ]] || return 1
+    # Native build namespace owners lock the lease directory; children
+    # inherit the separate .descendants lock. Keep both until removal.
+    while IFS= read -r -d '' lease; do
+        if [[ -z $lease ]]; then complete=true; break; fi
+        [[ -f $lease && ! -L $lease ]] || return 1
+        for dir in "${lease%/*}" "$lease"; do
+            exec {lockfd}<"$dir" || return 1
+            flock -xn "$lockfd" || return 1
+        done
+    done < <(find . -xdev -name .descendants -print0 && printf '\0')
+    [[ $complete == true && $root -ef . && ! -L $root ]] || return 1
+    [[ $action != check ]] || return 0
+    find . -xdev -depth -mindepth 1 -delete || return 1
+    [[ $root -ef . && ! -L $root ]] && rmdir -- "$root"
+}
+
+# Explicit recovery is for a whole-cgroup kill or host reboot. Only a
+# versioned root at the caller's exact scratch coordinate is eligible.
+if [[ ${1:-} == --check-session || ${1:-} == --recover-session ]]; then
+    [[ $# == 2 && $2 =~ ^sccache-runtime\.[[:alnum:]]{8}$ ]] || exit 64
+    session_root=$(realpath -e -- "${TMPDIR:-/tmp}")/$2
+    [[ -d $session_root && -O $session_root && ! -L $session_root ]] || exit 66
+    exec {pin}<"$session_root"
+    flock -xn "$pin" || { echo 'Runtime session lock is unavailable or still held' >&2; exit 75; }
+    action=check
+    if [[ $1 == --recover-session ]]; then action=apply; fi
+    # A caller naming a historical path does not authorize adoption of
+    # unmarked legacy sessions. The automatic custodian needs no age guess.
+    [[ -f $session_root/guard && ! -L $session_root/guard &&
+       -n $(find "$session_root/guard" -maxdepth 0 -type f -mmin +1439 -print) ]] || {
+        echo 'Unmarked session or less than 24 hours old; retaining' >&2; exit 75;
+    }
+    export -f recover_pinned_session
+    recover_pinned_session engine "$session_root" "$pin" "$action" || {
+        printf 'Retaining %s: %s\n' "$session_root" "${reason:-unknown state}" >&2
+        exit 75
+    }
+    printf '%s: %s\n' "$action" "$session_root"
+    exit 0
+fi
+
 script=$(realpath -- "$0")
 profile_tool=${script%/*}/sccache-runtime-profile
 original_args=("$@")
@@ -172,6 +296,25 @@ if [[ -z "$attempt_root" ]]; then
     # shellcheck source=contrib/codeandsolder/sccache-resume
     source "$helper"
     attempt_root=$(mktemp -d -- "$scratch/sccache-runtime.XXXXXXXX")
+    # The supervisor and its host descendants inherit one locked directory
+    # description. A detached custodian sleeps in the kernel until the last
+    # one exits, including when a job's process group was killed without EXIT.
+    exec {owner_fd}<"$attempt_root"
+    flock -x "$owner_fd"
+    printf 'runtime-guard-v1 %s\n' "${attempt_root##*/}" > "$attempt_root/guard"
+    (
+        exec {pin}<"/proc/self/fd/$owner_fd"
+        exec {owner_fd}<&-
+        export -f recover_pinned_session
+        # shellcheck disable=SC2016 # Expanded by the detached shell on release.
+        exec setsid flock -xF "/proc/self/fd/$pin" bash -c '
+            set -euo pipefail
+            [[ $1 -ef /proc/self/fd/$2 ]] || exit 0
+            recover_pinned_session engine "$1" "$2" automatic ||
+                logger -t sccache-runtime -- "retained interrupted session $1: ${reason:-unknown state}"
+        ' _ "$attempt_root" "$pin"
+    ) </dev/null >/dev/null 2>&1 &
+
     # Keep cleanup outside the process group being interrupted. Any
     # container left by a forcibly stopped launcher is removed before retry.
     resume_after_attempt() {
@@ -272,7 +415,7 @@ trap 'exit 129' HUP
 mkdir "$session/tmp"
 # Engine qualification is independent of workspace/profile resolution. Own
 # the probe until it has completed, including on an early planning failure.
-docker info --format '{{json .SecurityOptions}}' > "$session/engine-security" &
+docker info --format '{{.ID}} {{json .SecurityOptions}}' > "$session/engine-security" &
 engine_probe_pid=$!
 
 # Worktrees and subdirectories of one repository share the same package
@@ -487,6 +630,7 @@ fi
 # The daemon authenticates the real host UID and joins this mount/PID
 # namespace for compiler discovery and preprocessing.
 # The container runs no independent sccache server.
+: > "$session/submitted"
 docker run --rm --init --interactive "${terminal[@]}" --pull never --read-only \
     --name "$session_label" --cidfile "$session/container.cid" --label "org.codeandsolder.sccache-runtime.session=$session_label" \
     --user "$uid:$gid" --userns host \

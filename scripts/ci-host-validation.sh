@@ -11,7 +11,7 @@ case "${1:?expected dependencies, prepare, managed or runtime}" in
         ;;
     prepare)
         sudo apt-get update -qq -o APT::Update::Error-Mode=any
-        sudo apt-get install -y --no-install-recommends ripgrep socat bubblewrap binutils zstd iproute2 iptables jq util-linux
+        sudo apt-get install -y --no-install-recommends lsof ripgrep socat bubblewrap binutils zstd iproute2 iptables jq util-linux
         ;;
     managed)
         bash -n contrib/codeandsolder/sccache-release-update contrib/codeandsolder/cargo-wrapper contrib/codeandsolder/rustup-wrapper contrib/codeandsolder/test-wrappers
@@ -36,11 +36,18 @@ case "${1:?expected dependencies, prepare, managed or runtime}" in
         sudo contrib/codeandsolder/fleet/test-activate-node
         sudo contrib/codeandsolder/fleet/test-node-storage-ownership
         sudo contrib/codeandsolder/fleet/test-lan6-firewall
-        shellcheck -x contrib/codeandsolder/runtime/{build-image,add-probe-profiles,resolve-generation-lock,verify-image,verify-cross-profile,run,install-profile-broker,sccache-runtime-profile,sccache-runtime-profile-service,test-run,test-runtime,test-profile,test-profile-service,test-destination,test-native-primary,test-native-fix,test-native-execution}
+        shellcheck -x contrib/codeandsolder/runtime/{build-image,add-probe-profiles,resolve-generation-lock,verify-image,verify-cross-profile,run,install-profile-broker,sccache-runtime-profile,sccache-runtime-profile-service,test-run,test-interrupted-session,test-runtime,test-profile,test-profile-service,test-destination,test-native-primary,test-native-fix,test-native-execution}
         shellcheck -x scripts/ci-{prepare-linux-tests,check-native-dependencies,linux-test-suite}.sh scripts/repository-rust-toolchain scripts/test-repository-rust-toolchain scripts/test-native-dependency-identities scripts/btls-native-package scripts/test-btls-native-package scripts/dashboard-tool-versions scripts/test-dashboard-tool-versions scripts/install-scheduler-dashboard-tools.sh scripts/build-scheduler-dashboard.sh scripts/package-scheduler-dashboard.sh scripts/test-ci-linux-test-suite.sh
         shellcheck -x scripts/ci-native-performance.sh scripts/test-native-performance.sh
         scripts/test-native-performance.sh
         contrib/codeandsolder/runtime/test-run
+        # Hosted images may restrict unprivileged user namespaces. Keep the
+        # bind-mount fixture private rather than changing a host-wide sysctl.
+        if unshare --user --map-root-user --mount --propagation private true; then
+            contrib/codeandsolder/runtime/test-interrupted-session
+        else
+            sudo contrib/codeandsolder/runtime/test-interrupted-session
+        fi
         contrib/codeandsolder/runtime/test-profile
         contrib/codeandsolder/runtime/test-profile-service
         ;;
