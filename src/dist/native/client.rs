@@ -829,10 +829,6 @@ impl NativeCacheClient {
             .map_err(|error| client.recover_error(error))
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one action owns admission, verified download, retention and installation"
-    )]
     fn run_action_scoped(
         &self,
         spec: &ExecutionSpec,
