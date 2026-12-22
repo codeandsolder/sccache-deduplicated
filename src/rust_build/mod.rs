@@ -124,6 +124,9 @@ pub struct RustBuildArgs {
     pub no_run: bool,
     #[arg(long)]
     target: Option<OsString>,
+    /// Limit public metadata to dependencies active on a given target platform.
+    #[arg(long)]
+    filter_platform: Vec<OsString>,
     #[arg(long)]
     target_dir: Option<PathBuf>,
     /// Retain the exact executable and generated-data paths for host execution.
@@ -162,6 +165,12 @@ impl RustBuildArgs {
             return Err(Self::command().error(
                 clap::error::ErrorKind::ArgumentConflict,
                 "--all and --check are formatter options",
+            ));
+        }
+        if parsed.mode != Mode::Metadata && !parsed.filter_platform.is_empty() {
+            return Err(Self::command().error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "--filter-platform requires metadata",
             ));
         }
         Ok(parsed)
@@ -559,6 +568,20 @@ fn execute_once(
     let cwd = std::env::current_dir()?;
     let environment = frontend_environment(std::env::vars_os().collect());
     let import = import_root(args, &cwd, &environment);
+    if args.mode == Mode::Metadata {
+        ensure!(
+            args.format_version == 1,
+            "unsupported metadata format version"
+        );
+        if !args.no_deps {
+            ensure!(
+                args.packages.is_empty() && args.exclude.is_empty(),
+                "cargo metadata does not support package selection"
+            );
+            let installation = cargo_inspect::installation(args, &cwd, import.as_deref())?;
+            return cargo_inspect::metadata(args, installation.root(), import.as_deref());
+        }
+    }
     let WorkspaceSnapshot {
         workspace,
         mut settings,
@@ -584,18 +607,12 @@ fn execute_once(
         .unwrap_or(&default_target)
         .to_owned();
     if args.mode == Mode::Metadata {
-        ensure!(
-            args.format_version == 1,
-            "unsupported metadata format version"
-        );
-        if args.no_deps {
-            return metadata::write(&sccache_rust_build::workspace_metadata(
-                &workspace,
-                &cwd.join(&target_root),
-                &registries,
-                None,
-            )?);
-        }
+        return metadata::write(&sccache_rust_build::workspace_metadata(
+            &workspace,
+            &cwd.join(&target_root),
+            &registries,
+            None,
+        )?);
     }
     if args.mode == Mode::Clean {
         if let Some(output) = OutputDirectory::open(&cwd.join(&target_root), &workspace, false)? {
@@ -892,14 +909,6 @@ impl BuildRequest<'_> {
             &lock_path,
             handoff.restore_path().as_deref(),
         )?;
-        if args.mode == Mode::Metadata {
-            return metadata::write(&sccache_rust_build::workspace_metadata(
-                workspace,
-                target_root,
-                sources.registries(),
-                Some((&graph, &sources)),
-            )?);
-        }
         args.validate_targets(&graph)?;
         let plan_options = args.plan_options()?;
         let mut selected_plan = Planner::select(

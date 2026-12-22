@@ -103,6 +103,9 @@ fn request(args: &RustBuildArgs, cwd: &Path, settings: &Settings) -> Result<Rele
     if args.mode == Mode::Clippy {
         components.extend(["clippy".into(), "cargo".into()]);
     }
+    if args.mode == Mode::Metadata && !args.no_deps {
+        components.insert("cargo".into());
+    }
     if args.mode == Mode::Fmt {
         components.insert("rustfmt".into());
     }
