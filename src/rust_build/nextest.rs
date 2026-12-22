@@ -4,11 +4,12 @@ use super::{Mode, RustBuildArgs, managed_toolchain};
 use crate::rust_toolchain::ReleaseRequest;
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser as _;
+use sha2::{Digest as _, Sha256};
 use std::{
     env,
     ffi::{OsStr, OsString},
     fs,
-    io::{self, Write as _},
+    io::{self, BufRead as _, Write as _},
     os::unix::{
         fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _},
         process::ExitStatusExt as _,
@@ -35,20 +36,55 @@ struct InventoryBuild {
     target_directory: PathBuf,
 }
 
-fn runner() -> Result<Command> {
+// The published ci-tools provider at 86399778 pins the upstream 0.9.154
+// x86_64 Linux archive (4168dffa…); this is its unmodified cargo-nextest ELF.
+const PROVIDER_SIZE: u64 = 37_198_624;
+const PROVIDER_SHA256: &str = "d1c67f6626b63822641e12cfd97a9b201ee2ae977c07c578f22ba3fb3585adbd";
+
+fn stage_runner(input: &Path, dir: &Path, expected_size: u64, digest: &str) -> Result<PathBuf> {
+    let source = sccache_bounded_io::open_regular(input)?;
+    ensure!(
+        source.metadata()?.len() == expected_size,
+        "unexpected provider cargo-nextest length"
+    );
+    let mut source = io::BufReader::with_capacity(64 * 1024, source);
+    let path = dir.join("cargo-nextest");
+    let mut output = fs::File::create_new(&path)?;
+    // Read each source byte once. Even a changing link/file cannot select a
+    // different executable after verification; Nextest reexecs this private
+    // copy for its own subprocesses. No global mutable digest memo.
+    let mut sha = Sha256::new();
+    let mut total = 0u64;
+    loop {
+        let bytes = source.fill_buf()?;
+        if bytes.is_empty() {
+            break;
+        }
+        let count = bytes.len();
+        total += u64::try_from(count)?;
+        ensure!(total <= expected_size, "provider cargo-nextest grew");
+        sha.update(bytes);
+        output.write_all(bytes)?;
+        source.consume(count);
+    }
+    ensure!(
+        total == expected_size
+            && crate::build_runtime::sha256_hex(&sha.finalize().into()) == digest,
+        "provider cargo-nextest does not match the pinned official ELF"
+    );
+    output.set_permissions(fs::Permissions::from_mode(0o500))?;
+    Ok(path)
+}
+
+fn runner(dir: &Path) -> Result<Command> {
     let path = which::which("cargo-nextest")
         .context("managed Nextest requires the provider's pinned cargo-nextest on PATH")?;
-    let version = Command::new(&path)
-        .args(["nextest", "--version"])
-        .output()?;
-    ensure!(
-        version.status.success()
-            && std::str::from_utf8(&version.stdout)?
-                .lines()
-                .any(|line| line == "commit-hash: 9849ad24192005e6bea8180681ceb80686fcd5ee"),
-        "managed discovery requires cargo-nextest 0.9.154 from the canonical provider"
-    );
-    Ok(Command::new(path))
+    Ok(Command::new(stage_runner(
+        &path,
+        dir,
+        PROVIDER_SIZE,
+        PROVIDER_SHA256,
+    )?))
 }
 
 fn status(command: &mut Command) -> Result<i32> {
@@ -287,7 +323,7 @@ pub(super) fn run(input: &[OsString]) -> Result<i32> {
         .take_while(|a| a.as_os_str() != "--")
         .any(|a| a == "--offline" || a == "--frozen");
     let tools = tempfile::tempdir()?;
-    let mut nextest = runner()?;
+    let mut nextest = runner(tools.path())?;
     nextest
         .args(args)
         .env(DRIVER, env::current_exe()?)
@@ -347,6 +383,25 @@ pub(super) fn run(input: &[OsString]) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn runner_is_pinned_before_execution_and_independent_of_provider_path() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("provider");
+        fs::write(&source, b"abc")?;
+        let wrong = tempfile::tempdir_in(&root)?;
+        let good = tempfile::tempdir_in(&root)?;
+        let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert!(stage_runner(&source, wrong.path(), 3, PROVIDER_SHA256).is_err());
+        assert_eq!(
+            fs::metadata(wrong.path().join("cargo-nextest"))?.mode() & 0o111,
+            0
+        );
+        let path = stage_runner(&source, good.path(), 3, digest)?;
+        fs::write(&source, b"xyz")?;
+        assert_eq!(fs::read(path)?, b"abc");
+        Ok(())
+    }
+
     #[test]
     fn inventory_replacement_preserves_foreign_files_and_last_good_build() -> Result<()> {
         let target = tempfile::tempdir()?;
