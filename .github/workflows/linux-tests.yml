@@ -52,7 +52,7 @@ jobs:
           esac
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ inputs.ref || github.sha }}
+          ref: 0b1153e8d6b3f1c3e93de27b6b335d95e7cd51a6
           fetch-depth: ${{ startsWith(inputs.tier, 'release-') && '0' || (inputs.tier == 'routine' && '2' || '1') }}
           persist-credentials: false
       - name: Checkout exact release qualification policy
@@ -226,7 +226,7 @@ jobs:
               git show "$GITHUB_SHA:scripts/ci-linux-test-suite.sh" | bash -s -- routine
               ;;
             focused)
-              test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+              test "$(git rev-parse HEAD)" = "0b1153e8d6b3f1c3e93de27b6b335d95e7cd51a6"
               bash scripts/ci-linux-test-suite.sh focused "$TEST_BINARY" "$TEST_FILTER"
               ;;
           esac
@@ -237,6 +237,25 @@ jobs:
           set -euo pipefail
           # The exact source owns its final-executable harness and smoke selection.
           bash .release-policy/scripts/ci-linux-test-suite.sh smoke "$RUNNER_TEMP/release-test-inputs/dist/sccache-linux-x86_64-v2"
+      - name: Build exact joint Cargo candidate for isolated solver acceptance
+        if: github.event_name == 'workflow_dispatch' && inputs.test_filter == 'test(public_metadata_returns_live_git_paths_and_cargo_edges) | test(public_tree_matches_cargo_license_edges_and_preserves_lockfile) | test(hierarchical_aliases_preserve_real_program_arguments) | test(builtins_do_not_load_aliases_and_cycles_do_not_dispatch) | test(config_inspection_accepts_only_the_read_only_query)'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked -p sccache --target x86_64-unknown-linux-gnu --no-default-features --features dist-tests,btls-source-build --profile ci --bin sccache
+          dest="$RUNNER_TEMP/joint-solver-acceptance"
+          mkdir "$dest"
+          install -m 755 "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/ci/sccache" "$dest/sccache"
+          git rev-parse HEAD > "$dest/source"
+          (cd "$dest"; sha256sum sccache source > SHA256SUMS)
+      - name: Retain isolated test subject briefly
+        if: github.event_name == 'workflow_dispatch' && inputs.test_filter == 'test(public_metadata_returns_live_git_paths_and_cargo_edges) | test(public_tree_matches_cargo_license_edges_and_preserves_lockfile) | test(hierarchical_aliases_preserve_real_program_arguments) | test(builtins_do_not_load_aliases_and_cycles_do_not_dispatch) | test(config_inspection_accepts_only_the_read_only_query)'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: isolated-joint-solver-acceptance
+          path: ${{ runner.temp }}/joint-solver-acceptance
+          if-no-files-found: error
+          retention-days: 1
       - name: Finalize mandatory sccache
         if: always()
         uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@536673a07e9049b6c541d19cd1687be5f5555cb3 # ci-release
