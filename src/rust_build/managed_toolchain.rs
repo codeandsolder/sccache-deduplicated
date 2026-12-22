@@ -69,7 +69,11 @@ fn host() -> String {
     format!("{}-unknown-linux-gnu", std::env::consts::ARCH)
 }
 
-fn request(args: &RustBuildArgs, cwd: &Path, settings: &Settings) -> Result<ReleaseRequest> {
+pub(super) fn request(
+    args: &RustBuildArgs,
+    cwd: &Path,
+    settings: &Settings,
+) -> Result<ReleaseRequest> {
     request_with_env(
         args,
         cwd,
@@ -202,7 +206,7 @@ pub fn qualify_leased_planner(channel: String) -> Result<()> {
     configure_queries(&mut settings, lease.root())
 }
 
-fn acquire(request: ReleaseRequest, offline: bool) -> Result<Installation> {
+pub(super) fn acquire(request: ReleaseRequest, offline: bool) -> Result<Installation> {
     let mut connection = connect_to_server(&crate::commands::get_addr())
         .context("connect to managed Rust toolchain daemon")?;
     let TransferReply::RustToolchainRoot(root) =

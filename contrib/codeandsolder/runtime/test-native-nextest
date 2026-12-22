@@ -61,4 +61,39 @@ run=(nextest run --binaries-metadata "$meta" --user-config-file none --ignore-de
 "$cargo" "${run[@]}" --run-ignored default
 "$cargo" "${run[@]}" --run-ignored only -E 'test(=explicitly_ignored)'
 [[ -s $meta ]]
-
+# A failed replacement leaves the first inventory runnable. A subsequent
+# successful scoped list retires it, never removing the caller's metadata.
+if "$cargo" nextest list "${common[@]}" --package missing-package >"$root/failed.json" 2>"$root/failed.stderr"; then exit 1; fi
+"$cargo" "${run[@]}" --run-ignored only -E 'test(=explicitly_ignored)'
+mkdir -p shared/src
+cat >shared/Cargo.toml <<'TOML'
+[package]
+name = "nextest-runtime-dylib"
+version = "0.1.0"
+edition = "2024"
+[lib]
+crate-type = ["dylib"]
+test = false
+TOML
+printf '%s\n' 'pub fn from_shared() -> u8 { 41 }' > shared/src/lib.rs
+printf '%s\n' '[dependencies]' 'nextest-runtime-dylib = { path = "shared" }' >> Cargo.toml
+cat >Cargo.lock <<'TOML'
+version = 4
+[[package]]
+name = "native-nextest"
+version = "0.1.0"
+dependencies = ["nextest-runtime-dylib"]
+[[package]]
+name = "nextest-runtime-dylib"
+version = "0.1.0"
+TOML
+printf '%s\n' '#[test] fn loads_shared() { assert_eq!(nextest_runtime_dylib::from_shared()+1,42); }' > src/lib.rs
+second=$(mktemp "$CARGO_TARGET_DIR/.scoped-nextest.XXXXXXXX")
+RUSTFLAGS='-C prefer-dynamic' "$cargo" nextest list "${common[@]}" --package native-nextest --lib > "$second"
+jq -e '(.["rust-binaries"]|keys) == ["native-nextest"]' "$second" >/dev/null
+test_elf=$(jq -er '.["rust-binaries"]["native-nextest"]["binary-path"]' "$second")
+readelf -d "$test_elf" | grep -F 'libnextest_runtime_dylib-' > "$root/dynamic-needed"
+"$cargo" nextest run --binaries-metadata "$second" --user-config-file none --ignore-default-filter --no-fail-fast --no-tests=fail --run-ignored default
+if "$cargo" "${run[@]}" --run-ignored default >"$root/stale.stdout" 2>"$root/stale.stderr"; then exit 1; fi
+grep -Fq 'inventory does not match' "$root/stale.stderr"
+[[ -s $meta && -s $second ]]

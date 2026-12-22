@@ -1,7 +1,9 @@
 //! Nextest orchestrates discovery and execution; it never chooses a compiler
 //! or a stock Cargo build. A target-owned inventory keeps only run-time data.
-use super::{Mode, RustBuildArgs};
+use super::{Mode, RustBuildArgs, managed_toolchain};
+use crate::rust_toolchain::ReleaseRequest;
 use anyhow::{Context, Result, bail, ensure};
+use clap::Parser as _;
 use std::{
     env,
     ffi::{OsStr, OsString},
@@ -19,7 +21,7 @@ const STORE: &str = "sccache-nextest";
 const OWNER: &[u8] = b"sccache managed Nextest inventory v1\n";
 const CHILD: &str = "SCCACHE_NEXTEST_INVENTORY";
 const DRIVER: &str = "SCCACHE_NEXTEST_FRONTEND";
-const CHANNEL: &str = "SCCACHE_NEXTEST_CHANNEL";
+const INSTALLATION: &str = "SCCACHE_NEXTEST_INSTALLATION";
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -89,21 +91,34 @@ pub(super) fn validate_build(args: &RustBuildArgs) -> Result<()> {
     Ok(())
 }
 
-fn write_shim(root: &Path, name: &str, operand: &str) -> Result<PathBuf> {
+fn write_shim(root: &Path, name: &str, body: &str) -> Result<PathBuf> {
     let path = root.join(name);
-    let include_channel = if operand == "rustc" {
-        "if [ -n \"$SCCACHE_NEXTEST_CHANNEL\" ]; then exec \"$SCCACHE_NEXTEST_FRONTEND\" \"+$SCCACHE_NEXTEST_CHANNEL\" rustc \"$@\"; fi"
-    } else {
-        "if [ -n \"$SCCACHE_NEXTEST_CHANNEL\" ]; then exec \"$SCCACHE_NEXTEST_FRONTEND\" --native-rust -- \"+$SCCACHE_NEXTEST_CHANNEL\" \"$@\"; fi"
-    };
     fs::write(
         &path,
-        format!(
-            "#!/bin/sh\n{include_channel}\nexec \"$SCCACHE_NEXTEST_FRONTEND\" {operand} \"$@\"\n"
-        ),
+        format!("#!/bin/sh\nexec \"$SCCACHE_NEXTEST_FRONTEND\" {body} \"$@\"\n"),
     )?;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
     Ok(path)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RunnerToolchain {
+    request: ReleaseRequest,
+    root: PathBuf,
+}
+
+fn request(args: &[OsString], channel: Option<&str>) -> Result<ReleaseRequest> {
+    let mut build = RustBuildArgs::try_parse_from(["sccache", "metadata"])?;
+    build.toolchain = channel.map(str::to_owned);
+    build.manifest_path = choice(args, "--manifest-path").map(PathBuf::from);
+    build.target = choice(args, "--target").map(OsStr::to_owned);
+    let cwd = env::current_dir()?;
+    let environment = super::frontend_environment(env::vars_os().collect());
+    let import = super::import_root(&build, &cwd, &environment);
+    let settings = sccache_rust_build::Settings::load(&cwd, import.as_deref())?;
+    let mut request = managed_toolchain::request(&build, &cwd, &settings)?;
+    request.components.insert("cargo".into());
+    Ok(request)
 }
 
 struct Store {
@@ -123,7 +138,7 @@ impl Store {
         let stat = fs::symlink_metadata(&root)?;
         ensure!(
             stat.is_dir()
-                && stat.mode() & 0o077 == 0
+                && stat.mode().trailing_zeros() >= 6
                 && stat.uid() == rustix::process::geteuid().as_raw()
                 && fs::read(root.join("owner"))? == OWNER,
             "refusing to claim an unowned Nextest output directory"
@@ -227,17 +242,33 @@ pub(super) fn run(input: &[OsString]) -> Result<i32> {
     let store = Store::open(Path::new(&target))?;
     let previous = store.current()?;
     store.reap_abandoned(previous.as_deref())?;
+    let config = crate::config::Config::load()?;
+    crate::config::configure_timeouts(config.timeouts.as_ref())?;
+    let offline = args
+        .iter()
+        .take_while(|a| a.as_os_str() != "--")
+        .any(|a| a == "--offline" || a == "--frozen");
     let tools = tempfile::tempdir()?;
     let mut nextest = runner()?;
     nextest
         .args(args)
         .env(DRIVER, env::current_exe()?)
-        .env(CHANNEL, channel.unwrap_or_default())
         .env(
             "CARGO",
-            write_shim(tools.path(), "cargo", "--native-rust --")?,
+            write_shim(
+                tools.path(),
+                "cargo",
+                r#"--native-rust -- --managed-installation "$SCCACHE_NEXTEST_INSTALLATION""#,
+            )?,
         )
-        .env("RUSTC", write_shim(tools.path(), "rustc", "rustc")?);
+        .env(
+            "RUSTC",
+            write_shim(
+                tools.path(),
+                "rustc",
+                r#""$SCCACHE_NEXTEST_INSTALLATION/bin/rustc""#,
+            )?,
+        );
     match command {
         "list" => {
             ensure!(
@@ -252,7 +283,15 @@ pub(super) fn run(input: &[OsString]) -> Result<i32> {
             let dir = generation.path();
             fs::write(dir.join("owner"), OWNER)?;
             fs::write(dir.join(super::OUTPUT_MARKER), super::OUTPUT_TAG)?;
+            let request = request(args, channel)?;
+            let held = managed_toolchain::acquire(request.clone(), offline)?;
+            let selection = RunnerToolchain {
+                request,
+                root: held.root().to_path_buf(),
+            };
+            fs::write(dir.join("toolchain.json"), serde_json::to_vec(&selection)?)?;
             nextest
+                .env(INSTALLATION, held.root())
                 .env(CHILD, dir)
                 .env("CARGO_TARGET_DIR", dir)
                 .env("CARGO_BUILD_BUILD_DIR", dir);
@@ -266,13 +305,28 @@ pub(super) fn run(input: &[OsString]) -> Result<i32> {
             let meta = choice(args, "--binaries-metadata")
                 .context("managed run requires --binaries-metadata")?;
             let current = previous.context("no retained Nextest build for this target")?;
-            let bytes = sccache_bounded_io::read_file(fs::File::open(meta)?, 64 * 1024 * 1024)?;
+            let bytes = sccache_bounded_io::read_file(
+                sccache_bounded_io::open_regular(Path::new(meta))?,
+                64 * 1024 * 1024,
+            )?;
             let root: InventoryRoot = serde_json::from_slice(&bytes)?;
             ensure!(
                 root.rust_build_meta.target_directory == current,
                 "inventory does not match the retained build; use separate target directories for independent inventories"
             );
+            let bytes = sccache_bounded_io::read_file(
+                sccache_bounded_io::open_regular(&current.join("toolchain.json"))?,
+                64 * 1024,
+            )?;
+            let selection: RunnerToolchain = serde_json::from_slice(&bytes)?;
+            selection.request.manifest_path()?;
+            let held = managed_toolchain::acquire(selection.request, offline)?;
+            ensure!(
+                held.root() == selection.root,
+                "toolchain changed since list; re-create the inventory"
+            );
             nextest
+                .env(INSTALLATION, held.root())
                 .env_remove(CHILD)
                 .env("CARGO_TARGET_DIR", &current)
                 .env("CARGO_BUILD_BUILD_DIR", &current);
