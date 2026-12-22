@@ -159,6 +159,18 @@ pub struct RustBuildArgs {
 }
 
 impl RustBuildArgs {
+    fn validate_metadata_selection(&self) -> Result<()> {
+        ensure!(
+            self.format_version == 1,
+            "unsupported metadata format version"
+        );
+        ensure!(
+            self.no_deps || (self.packages.is_empty() && self.exclude.is_empty()),
+            "cargo metadata does not support package selection"
+        );
+        Ok(())
+    }
+
     const fn inspects_with_cargo(&self) -> bool {
         matches!(self.mode, Mode::Metadata) && !self.no_deps
     }
@@ -574,15 +586,8 @@ fn execute_once(
     let environment = frontend_environment(std::env::vars_os().collect());
     let import = import_root(args, &cwd, &environment);
     if args.mode == Mode::Metadata {
-        ensure!(
-            args.format_version == 1,
-            "unsupported metadata format version"
-        );
+        args.validate_metadata_selection()?;
         if !args.no_deps {
-            ensure!(
-                args.packages.is_empty() && args.exclude.is_empty(),
-                "cargo metadata does not support package selection"
-            );
             let installation = cargo_inspect::installation(args, &cwd, import.as_deref())?;
             return cargo_inspect::metadata(args, installation.root(), import.as_deref());
         }
