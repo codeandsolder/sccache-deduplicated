@@ -86,6 +86,7 @@ pub enum Phase {
     WriteCache,
     SendReply,
     PreparationAdmission,
+    CompilerReturn,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,6 +121,7 @@ impl Phase {
             Self::WriteCache => "write_cache",
             Self::SendReply => "send_reply",
             Self::PreparationAdmission => "preparation_admission",
+            Self::CompilerReturn => "compiler_return",
         }
     }
 }
@@ -198,6 +200,8 @@ pub(crate) enum IntervalKind {
     CPreprocessingMemo,
     CPreprocessingMemoDecode,
     CPreprocessingMemoValidate,
+    PlannedDepInfoDelivery,
+    NativeActionClose,
 }
 
 impl IntervalKind {
@@ -214,6 +218,8 @@ impl IntervalKind {
             Self::ResultDownload => "result_download",
             Self::ResultFinalize => "result_finalize",
             Self::ResultInstall => "result_install",
+            Self::PlannedDepInfoDelivery => "planned_dep_info_delivery",
+            Self::NativeActionClose => "native_action_close",
             Self::RustDependencyDiscovery => "rust_dependency_discovery",
             Self::RustCompilerClosure => "rust_compiler_closure",
             Self::CargoMetadataDiscovery => "cargo_metadata_discovery",

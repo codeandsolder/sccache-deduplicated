@@ -1187,6 +1187,7 @@ impl NativeCompilerClient {
                         policy.delivery_umask = crate::util::current_umask();
                         policy.relocate_split_dwarf = submission.relocate_split_dwarf;
                         policy.gcov_delivery = submission.gcov_delivery;
+                        policy.planned_dep_info = submission.planned_dep_info;
                         self.connect_http()?.for_action(action).run_action_retained(
                             &submission.spec,
                             &submission.inputs,
@@ -1254,6 +1255,7 @@ impl NativeCompilerClient {
                     native_descriptors: self.native_descriptors.clone(),
                     relocate_split_dwarf: plan.relocate_split_dwarf,
                     gcov_delivery: plan.gcov_delivery,
+                    planned_dep_info: plan.planned_dep_info,
                 },
                 pool,
             )
@@ -1861,6 +1863,7 @@ struct CompilerPlan {
     gnu_driver_arguments: bool,
     relocate_split_dwarf: bool,
     gcov_delivery: Option<Arc<super::artifact_relocation::gcov::CoverageDelivery>>,
+    planned_dep_info: Option<Arc<PlannedDepInfo>>,
 }
 
 type SourcePrefixMaps = [(Vec<u8>, Vec<u8>)];
@@ -2424,6 +2427,7 @@ impl CompilerPlan {
             gnu_driver_arguments,
             relocate_split_dwarf: false,
             gcov_delivery: None,
+            planned_dep_info: None,
         })
     }
 }
@@ -3157,25 +3161,50 @@ fn deliver_compiler_messages(
     output
 }
 
-struct PlannedDepInfo<'a> {
-    plan: &'a crate::build_runtime::CompilerPlanRequest,
-    path: &'a Path,
+/// Caller-specific relocation of a worker-produced Rust depfile. Never part of the execution key.
+pub struct PlannedDepInfo {
+    plan: Arc<crate::build_runtime::CompilerPlanRequest>,
+    path: PathBuf,
     transformer: dist::PathTransformer,
     omit_target: bool,
 }
 
-impl PlannedDepInfo<'_> {
-    fn publish(&self, text: &str) -> Result<()> {
-        use std::io::Write;
-        let text = super::rust::relocate_planned_dep_info(
+impl PlannedDepInfo {
+    pub(crate) fn new(
+        plan: &Arc<crate::build_runtime::CompilerPlanRequest>,
+        transformer: dist::PathTransformer,
+        omit_target: bool,
+    ) -> Option<Arc<Self>> {
+        Some(Arc::new(Self {
+            path: plan.dep_info.as_ref()?.as_path().into(),
+            plan: Arc::clone(plan),
+            transformer,
+            omit_target,
+        }))
+    }
+
+    pub(crate) fn matches(&self, name: &str) -> bool {
+        self.path.file_name().and_then(std::ffi::OsStr::to_str) == Some(name)
+    }
+
+    pub(crate) fn relocate(&self, text: &str) -> Result<String> {
+        super::rust::relocate_planned_dep_info(
             text,
-            self.plan,
+            &self.plan,
             &self.transformer,
             self.omit_target,
+        )
+    }
+
+    fn publish(&self, text: &str) -> Result<()> {
+        use std::io::Write;
+        let _span = TraceInterval::new(IntervalKind::PlannedDepInfoDelivery);
+        let text = self.relocate(text)?;
+        sccache_atomic_file::replace(
+            &self.path,
+            sccache_atomic_file::Durability::Atomic,
+            |file| file.write_all(text.as_bytes()).map_err(Into::into),
         )?;
-        sccache_atomic_file::replace(self.path, sccache_atomic_file::Durability::Atomic, |file| {
-            file.write_all(text.as_bytes()).map_err(Into::into)
-        })?;
         Ok(())
     }
 }
@@ -3187,7 +3216,7 @@ async fn execute_split_link(
     mode: ActionMode,
     pool: &tokio::runtime::Handle,
     reports: &mut Vec<crate::protocol::NativeCompileReport>,
-    dep_info: Option<&PlannedDepInfo<'_>>,
+    dep_info: Option<&PlannedDepInfo>,
 ) -> Result<NativeBuildResult> {
     use crate::protocol::{NativeCompileReport, NativeStage};
     let client = &native.client;
@@ -3313,13 +3342,12 @@ pub(super) async fn compile(
     crate::server::activity::phase(crate::server::activity::Phase::PlanCompile);
     let mut transformer = dist::PathTransformer::new();
     let mut remote = compilation.generate_native_command(&mut transformer)?;
-    let dep_info = invocation.planned().and_then(|plan| {
-        plan.dep_info.as_ref().map(|path| PlannedDepInfo {
+    let dep_info = invocation.planned.as_ref().and_then(|plan| {
+        PlannedDepInfo::new(
             plan,
-            path: path.as_path(),
-            transformer: transformer.fork_layout(),
-            omit_target: compilation.native_omit_dep_info_target(),
-        })
+            transformer.fork_layout(),
+            compilation.native_omit_dep_info_target(),
+        )
     });
     let native = invocation.clone();
     let directory = cwd.clone();
@@ -3327,7 +3355,7 @@ pub(super) async fn compile(
         || invocation
             .planned()
             .is_some_and(|plan| !plan.early_outputs.is_empty());
-    let (plan, split, stdout_artifact, direct_link) = preparation
+    let (mut plan, split, stdout_artifact, direct_link) = preparation
         .scope(super::preparation::blocking(pool, move || {
             let mut split = None;
             let (mut outputs, layout, packagers) = prepare_dispatch(
@@ -3368,10 +3396,11 @@ pub(super) async fn compile(
             mode,
             pool,
             reports,
-            dep_info.as_ref(),
+            dep_info.as_deref(),
         ))
         .await?
     } else {
+        plan.planned_dep_info = dep_info;
         let stage_start = Instant::now();
         let result = Arc::clone(client)
             .execute(plan, mode, BTreeSet::new(), pool)
@@ -3386,14 +3415,9 @@ pub(super) async fn compile(
                 stage_start,
             ));
         }
-        let result = result?.0;
-        if result.output.status.success()
-            && let Some(dep) = &dep_info
-        {
-            dep.publish(&std::fs::read_to_string(dep.path)?)?;
-        }
-        result
+        result?.0
     };
+    crate::server::activity::phase(crate::server::activity::Phase::CompilerReturn);
     report_source_reuse(&invocation);
     if let Some(artifact) = stdout_artifact {
         artifact.deliver(&mut result.output, pool).await?;

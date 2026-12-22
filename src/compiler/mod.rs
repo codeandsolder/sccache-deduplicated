@@ -86,7 +86,7 @@ mod source_preprocessing;
 ))]
 pub use native::DriverProbe;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
-pub use native::NativeCompilerClient;
+pub use native::{NativeCompilerClient, PlannedDepInfo};
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 mod packaging;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]

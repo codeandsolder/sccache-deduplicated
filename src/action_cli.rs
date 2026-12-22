@@ -372,6 +372,7 @@ fn prepare(
             native_descriptors: None,
             relocate_split_dwarf: false,
             gcov_delivery: None,
+            planned_dep_info: None,
         },
         receipt,
     ))

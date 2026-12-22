@@ -114,6 +114,7 @@ impl NativeNamespacePolicy {
             delivery_umask: None,
             relocate_split_dwarf: false,
             gcov_delivery: None,
+            planned_dep_info: None,
         }
     }
 
@@ -409,6 +410,7 @@ pub struct ActionSubmission {
     pub retained: BTreeSet<crate::build_runtime::wire::Ticket>,
     pub native_descriptors: Option<Arc<NativeDescriptors>>,
     pub relocate_split_dwarf: bool,
+    pub(crate) planned_dep_info: Option<Arc<crate::compiler::PlannedDepInfo>>,
     pub(crate) gcov_delivery:
         Option<Arc<crate::compiler::artifact_relocation::gcov::CoverageDelivery>>,
 }
@@ -428,10 +430,12 @@ pub async fn run_action(
         native_descriptors,
         relocate_split_dwarf,
         gcov_delivery,
+        planned_dep_info,
     } = submission;
     let mut build_policy = policy.build_policy(mode);
     build_policy.relocate_split_dwarf = relocate_split_dwarf;
     build_policy.gcov_delivery = gcov_delivery;
+    build_policy.planned_dep_info = planned_dep_info;
     ensure!(
         spec.platform == policy.platform,
         "native namespace platform mismatch"
@@ -467,7 +471,10 @@ pub async fn run_action(
             } else {
                 TransferRequest::Abort
             };
-            let close = connection.transfer(request);
+            let close = {
+                let _span = TraceInterval::new(IntervalKind::NativeActionClose);
+                connection.transfer(request)
+            };
             if completed {
                 ensure!(
                     matches!(close?, TransferReply::Ack),
