@@ -12,6 +12,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use tokio_util::sync::CancellationToken;
 
+use super::acquire_trace::{AcquireTrace, Progress};
 use super::{LeaseCheck, NativeCacheClient, PackageDiscoverRequest, PackagePinRequest, ingress};
 use crate::build_runtime::{
     ArchiveLength, BlobRef, CapturedExecution, ContentId, ExecutionPhase, ExecutionPolicy,
@@ -286,9 +287,10 @@ impl NativeCacheClient {
         store: &NativeStore,
         (limits, delivery): (PackageImportLimits, WorkerDelivery<'_>),
         (deadline, check): (Instant, &LeaseCheck<'_>),
+        trace: &mut AcquireTrace,
     ) -> Result<Vec<VerifiedPackage>> {
         let plan = self
-            .discover_package_routes(ticket, missing, limits, delivery, deadline)
+            .discover_package_routes(ticket, missing, (limits, delivery), deadline, trace)
             .await;
         let offers = match plan {
             Ok(offers) => offers,
@@ -362,9 +364,9 @@ impl NativeCacheClient {
         &self,
         ticket: Ticket,
         missing: &[BlobRef],
-        limits: PackageImportLimits,
-        delivery: WorkerDelivery<'_>,
+        (limits, delivery): (PackageImportLimits, WorkerDelivery<'_>),
         deadline: Instant,
+        trace: &mut AcquireTrace,
     ) -> Result<Vec<(PackageOffer, Option<BlobSource>)>> {
         let timeout = || {
             deadline
@@ -373,6 +375,7 @@ impl NativeCacheClient {
         };
         let cost = delivery.transport.estimate();
         let Some(discovery) = competitive_package_catalog(cost, missing, ticket, async |request| {
+            trace.catalog();
             self.control_with_timeout_async("package_discover", &request, timeout())
                 .await
         })
@@ -593,7 +596,8 @@ impl NativeCacheClient {
             let progress = preparation.on_progress;
             progress(resolution.remaining);
             let mut on_tree = |tree: &TreeLease| progress(resolution.acquired(tree.blobs()));
-            let inputs = trace_staging(trace_parent, "input_tree_acquire", async {
+            let inputs = {
+                let mut trace = AcquireTrace::new(trace_parent, !warm);
                 let mut inputs = Vec::new();
                 for &id in &request.input_trees {
                     let cached = pins.get(&id).cloned();
@@ -606,7 +610,7 @@ impl NativeCacheClient {
                             store,
                             delivery,
                             (deadline, check),
-                            &mut on_tree,
+                            (&mut on_tree, &mut trace),
                         )
                         .await?;
                     trace_tree_access(id, &tree, hit);
@@ -615,9 +619,9 @@ impl NativeCacheClient {
                     }
                     inputs.push(tree);
                 }
-                Ok(inputs)
-            })
-            .await?;
+                trace.succeed();
+                inputs
+            };
             progress(NativeInputTotals::default());
             // Complete tree leases now own the closure. Count foreground
             // demand once per unique blob, not per overlapping input tree.
@@ -798,14 +802,21 @@ impl NativeCacheClient {
         store: &NativeStore,
         delivery: WorkerDelivery<'_>,
         (deadline, check): (Instant, &LeaseCheck<'_>),
-        on_tree: &mut (dyn FnMut(&TreeLease) + Send),
+        (on_tree, trace): (&mut Progress<'_>, &mut AcquireTrace),
     ) -> Result<(Arc<TreeLease>, bool)> {
         if let Some(tree) = cached {
             return Ok((tree, true));
         }
         Box::pin(
             store.acquire_tree(id, deadline, std::future::pending(), || {
-                self.fetch_tree(ticket, id, store, delivery, (deadline, check), on_tree)
+                self.fetch_tree(
+                    ticket,
+                    id,
+                    store,
+                    delivery,
+                    (deadline, check),
+                    (on_tree, trace),
+                )
             }),
         )
         .await

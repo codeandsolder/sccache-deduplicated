@@ -704,6 +704,22 @@ When trace collection is enabled, workers export:
   `optional_incremental_seed` (only when requested; concurrent predecessor discovery and
   seed import share one budget). These elapsed times are not CPU time or transferred bytes.
   Do not add them to the enclosing staging phase. No per-tree or per-object spans are emitted.
+  When a traced job has at least one unpinned tree, `input_tree_acquire` also reports
+  fixed `sccache.input.*_ns` wall-time buckets. They partition the observation window
+  across all required trees; repeated phases accumulate. `flight_and_other` includes
+  local lookup, waiting for another tree producer and loop bookkeeping. `open_manifest`
+  covers the reservation and remote manifest; `reserve_blobs` covers identity checks
+  and local reservation; `packages_refresh` includes optional package acquisition
+  and rechecking the remaining members. `raw_plan` is source planning and batch
+  prefetch; `raw_acquire_ack` is elapsed batch delivery, including parallel local/peer
+  reads, fallback waits and lifecycle acknowledgments (not the sum of per-blob times).
+  `publish` and `renewal_finish` cover durable tree publication and renewal-task
+  completion. Failed/cancelled intervals include their last partial phase.
+  The same span reports tree-fetch attempts, package catalog calls dispatched (not
+  network-level retries), raw candidates after package refresh (not bytes transferred),
+  entries into the per-blob backfill wait, and rediscoveries after a timed wait.
+  Zero means not observed up to interval completion or failure. Warm/untraced jobs
+  do not allocate this breakdown, read its clock, or count blob operations.
 - `native_cas_retention`: existing periodic cache sample, including unique
   live allocation, shared allocation, effective root references, demand
   activation generation, old retained allocation, separate local-input and
