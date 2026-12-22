@@ -190,14 +190,21 @@ impl RustBuildArgs {
             "unsupported metadata format version"
         );
         ensure!(
-            self.no_deps || (self.packages.is_empty() && self.exclude.is_empty()),
+            !self.inspects_with_cargo() || (self.packages.is_empty() && self.exclude.is_empty()),
             "cargo metadata does not support package selection"
+        );
+        ensure!(
+            self.no_deps || self.rustc.is_none() || self.filter_platform.is_empty(),
+            "--filter-platform requires a Cargo release, not explicit --rustc"
         );
         Ok(())
     }
 
     const fn inspects_with_cargo(&self) -> bool {
-        matches!(self.mode, Mode::Tree) || (matches!(self.mode, Mode::Metadata) && !self.no_deps)
+        // --rustc is an explicit native extension, not a Cargo metadata option.
+        // Its compiler alone never implies a sibling Cargo or a daemon lease.
+        matches!(self.mode, Mode::Tree)
+            || (matches!(self.mode, Mode::Metadata) && !self.no_deps && self.rustc.is_none())
     }
 
     fn parse_native(args: Vec<OsString>) -> Result<Self, clap::Error> {
@@ -647,7 +654,7 @@ fn execute_once(
         .or_else(|| settings.target_dir())
         .unwrap_or(&default_target)
         .to_owned();
-    if args.mode == Mode::Metadata {
+    if args.mode == Mode::Metadata && args.no_deps {
         return metadata::write(&sccache_rust_build::workspace_metadata(
             &workspace,
             &cwd.join(&target_root),
@@ -950,6 +957,14 @@ impl BuildRequest<'_> {
             &lock_path,
             handoff.restore_path().as_deref(),
         )?;
+        if args.mode == Mode::Metadata {
+            return metadata::write(&sccache_rust_build::workspace_metadata(
+                workspace,
+                target_root,
+                sources.registries(),
+                Some((&graph, &sources)),
+            )?);
+        }
         args.validate_targets(&graph)?;
         let plan_options = args.plan_options()?;
         let mut selected_plan = Planner::select(
