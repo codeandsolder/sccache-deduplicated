@@ -83,6 +83,12 @@ pub struct RustBuildArgs {
     packages: Vec<String>,
     #[arg(long)]
     workspace: bool,
+    /// Format every workspace member and its local path dependencies.
+    #[arg(long = "all")]
+    format_all: bool,
+    /// Check formatting without modifying any sources.
+    #[arg(long = "check")]
+    format_check: bool,
     #[arg(long)]
     release: bool,
     #[arg(long, conflicts_with = "release")]
@@ -148,6 +154,18 @@ pub struct RustBuildArgs {
 }
 
 impl RustBuildArgs {
+    fn parse_native(args: Vec<OsString>) -> Result<Self, clap::Error> {
+        use clap::CommandFactory as _;
+        let parsed = Self::try_parse_from(normalize_toolchain_prefix(args))?;
+        if parsed.mode != Mode::Fmt && (parsed.format_all || parsed.format_check) {
+            return Err(Self::command().error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "--all and --check are formatter options",
+            ));
+        }
+        Ok(parsed)
+    }
+
     fn configure_destination(&mut self, purpose: Purpose) -> Result<()> {
         let Some(root) = self.destination_artifacts.as_ref() else {
             return Ok(());
@@ -304,6 +322,9 @@ impl RustBuildArgs {
     }
 
     fn selected(&self, workspace: &Workspace) -> Result<Vec<PathBuf>> {
+        if self.format_all {
+            return Ok(workspace.members.clone());
+        }
         let mut selected = BTreeSet::new();
         if self.workspace {
             selected.extend(workspace.members.iter().cloned());
@@ -1113,10 +1134,9 @@ fn normalize_toolchain_prefix(mut args: Vec<OsString>) -> Vec<OsString> {
 }
 
 fn parse(args: Vec<OsString>, purpose: Purpose, handoff: Option<PathBuf>) -> Result<i32> {
-    let args = normalize_toolchain_prefix(args);
     // Cargo accepts options both before and after the command. Clap handles
     // these identically; toolchain insertion must precede application args.
-    match RustBuildArgs::try_parse_from(args) {
+    match RustBuildArgs::parse_native(args) {
         Ok(args) if purpose == Purpose::ProjectDirectory => {
             use std::os::unix::ffi::OsStrExt as _;
             let directory = project_directory(&args, &std::env::current_dir()?)?;
