@@ -1,0 +1,183 @@
+#!/usr/bin/env bash
+# Kill the actual host launcher and attempt groups in a private scratch tree.
+# The synthetic engine never starts an actual build or requires Docker access.
+set -euo pipefail
+here=$(dirname -- "$(realpath -- "$0")")
+root=$(mktemp -d)
+p=
+pg=
+cleanup() {
+    if [[ -n $pg ]]; then kill -KILL -- "-$pg" 2>/dev/null || :; fi
+    if [[ -n $p ]]; then kill -KILL -- "-$p" 2>/dev/null || :; wait "$p" 2>/dev/null || :; fi
+    rm -rf -- "$root"
+}
+trap cleanup EXIT
+mkdir -p "$root"/{runner,bin,home/.cargo,state,scratch}
+cp "$here/run" "$root/runner/run"
+cp "$here/../sccache-resume" "$root/sccache-resume"
+export TEST_ROOT=$root HOME=$root/home TMPDIR=$root/scratch PATH=$root/bin:$PATH
+printf 'ready test\n' > "$root/state/state"
+cd "$root"
+digest="sha256:$(printf '%064d' 0)"
+mkdir "$TMPDIR/sccache-runtime.aLegaCy0"
+echo keep > "$TMPDIR/sccache-runtime.aLegaCy0/witness"
+echo keep > "$root/outside"
+cat > "$root/runner/sccache-runtime-profile" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $1 == roots ]]
+session=$(dirname -- "$(readlink "/proc/$$/fd/1")")
+lease=$session/tmp/sccache-cargo/lease-primary
+mkdir -p "$lease/intermediates"
+: > "$lease/.descendants"
+printf 'scratch\n' > "$lease/data"
+ln -s "$TEST_ROOT/outside" "$lease/external-link"
+ps -o pgid= -p "$PPID" | tr -d ' ' > "$TEST_ROOT/group"
+printf '%s\n' "$session" > "$TEST_ROOT/attempt.new"
+mv -- "$TEST_ROOT/attempt.new" "$TEST_ROOT/attempt"
+exec sleep 60
+MOCK
+cat > "$root/bin/docker" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+case $1 in
+    info)
+        if [[ $3 == '{{.ID}}' ]]; then
+            if [[ $(<"$TEST_ROOT/engine") == changed ]]; then echo replacement; else echo fixture-engine; fi
+        else
+            printf 'fixture-engine []\n'
+        fi;;
+    container)
+        [[ $2 == ls ]]
+        case $(<"$TEST_ROOT/engine") in
+            offline) exit 42;;
+            absent) :;;
+            live|finishing)
+                a=$(<"$TEST_ROOT/attempt"); r=${a%/*}
+                if [[ ${!#} == '{{.ID}}' ]]; then
+                    if [[ $(<"$TEST_ROOT/engine") == finishing ]]; then
+                        [[ ! -e $TEST_ROOT/still-listed ]] || exit 0
+                        : > "$TEST_ROOT/still-listed"
+                    fi
+                    cat "$a/container.cid"
+                else
+                    printf '%s %s-%s\n' "$(<"$a/container.cid")" "${r##*/}" "${a##*/}"
+                fi;;
+            *) exit 99;;
+        esac;;
+    wait) [[ $(<"$TEST_ROOT/engine") =~ ^(live|finishing)$ ]];;
+    *) exit 99;;
+esac
+MOCK
+cat > "$root/bin/logger" <<'MOCK'
+#!/usr/bin/env bash
+printf '%s\n' "${!#}" >> "$TEST_ROOT/retained"
+MOCK
+chmod +x "$root/bin/docker" "$root/bin/logger" "$root/runner/sccache-runtime-profile"
+await() {
+    local condition=$1 path=$2
+    for _ in {1..150}; do
+        case $condition in
+            absent) [[ ! -e $path ]] && return 0;;
+            present) [[ -s $path ]] && return 0;;
+        esac
+        sleep .02
+    done
+    printf 'Timed out waiting for %s: %s\n' "$condition" "$path" >&2
+    cat "$root/log" >&2
+    return 1
+}
+start() {
+    rm -f -- "$root/attempt" "$root/retained"
+    echo absent > "$root/engine"
+    setsid "$root/runner/run" --image "$digest" --update-state "$root/state/state" --scheduler-state "$root/state/state" -- true > "$root/log" 2>&1 &
+    p=$!
+    await present "$root/attempt"
+    attempt=$(<"$root/attempt"); session=${attempt%/*}; name=${session##*/}
+    pg=$(<"$root/group")
+    [[ $session == "$TMPDIR"/sccache-runtime.* && $pg =~ ^[0-9]+$ && $pg != "$p" ]]
+    [[ $(ps -o pgid= -p "$p" | tr -d ' ') == "$p" ]]
+    lease=$attempt/tmp/sccache-cargo/lease-primary
+}
+interrupt() {
+    kill -KILL -- "-$p" "-$pg"
+    wait "$p" 2>/dev/null || :
+    p=; pg=
+}
+reject() {
+    local rc=0
+    "$root/runner/run" "$@" > "$root/check" 2>&1 || rc=$?
+    [[ $rc == 75 ]] || { cat "$root/check" >&2; return 1; }
+}
+submit() {
+    : > "$attempt/submitted"
+    printf '%064d\n' 1 > "$attempt/container.cid"
+}
+# Normal holders protect an otherwise old-enough root.
+start
+touch -d '2 days ago' "$session/guard"
+reject --recover-session "$name"
+submit
+interrupt
+await absent "$session"
+[[ $(<"$root/outside") == keep && $(<"$TMPDIR/sccache-runtime.aLegaCy0/witness") == keep ]]
+reject --recover-session sccache-runtime.aLegaCy0
+# Stop and automatic removal are separate engine events; retain the data
+# until the second observation confirms the disposable container is gone.
+start; submit
+echo finishing > "$root/engine"
+interrupt
+await absent "$session"
+[[ -e $root/still-listed ]]
+
+for barrier in lease-owner descendant open-file pending daemon changed-engine live destination; do
+    start
+    case $barrier in
+        lease-owner) exec {hold}<"$lease"; flock -x "$hold";;
+        descendant) exec {hold}<"$lease/.descendants"; flock -x "$hold";;
+        open-file) exec {hold}<"$lease/data";;
+        pending) : > "$attempt/submitted";;
+        daemon) submit; echo offline > "$root/engine";;
+        changed-engine) submit; echo changed > "$root/engine";;
+        live) submit; echo live > "$root/engine";;
+        destination) printf '%s\n' "$root/outside" > "$session/destination";;
+    esac
+    interrupt
+    await present "$root/retained"
+    [[ -s $lease/data ]]
+    touch -d '2 days ago' "$session/guard"
+    reject --check-session "$name"
+    case $barrier in
+        lease-owner|descendant|open-file) exec {hold}<&-;;
+        pending) printf '%064d\n' 1 > "$attempt/container.cid";;
+        daemon|changed-engine|live) echo absent > "$root/engine";;
+        destination) rm -- "$session/destination";;
+    esac
+    "$root/runner/run" --check-session "$name" >/dev/null
+    [[ -s $lease/data ]]
+    "$root/runner/run" --recover-session "$name" >/dev/null
+    [[ ! -e $session && $(<"$root/outside") == keep ]]
+done
+# A same-device bind defeats st_dev-only walks. Create one in an isolated
+# mount namespace; its source and all ordinary siblings must survive a skip.
+name=sccache-runtime.Mount001
+session=$TMPDIR/$name
+mkdir -m 700 "$session"
+mkdir -p "$session/attempt.abcdefgh/tmp/mounted" "$root/bind-source"
+printf 'runtime-guard-v1 %s\n' "$name" > "$session/guard"
+touch -d '2 days ago' "$session/guard"
+printf 'must survive\n' > "$root/bind-source/witness"
+printf 'ordinary sibling\n' > "$session/attempt.abcdefgh/tmp/sibling"
+# shellcheck disable=SC2016 # Expanded inside the private mount namespace.
+unshare --user --map-root-user --mount --propagation private -- bash -ec '
+    mount --bind "$2/bind-source" "$3/attempt.abcdefgh/tmp/mounted"
+    rc=0
+    "$1" --recover-session "$4" || rc=$?
+    [[ $rc == 75 &&
+       -s $3/attempt.abcdefgh/tmp/sibling &&
+       $(<"$3/attempt.abcdefgh/tmp/mounted/witness") == "must survive" ]]
+' _ "$root/runner/run" "$root" "$session" "$name" 2>"$root/mount-log" || { cat "$root/mount-log" >&2; exit 1; }
+"$root/runner/run" --recover-session "$name" >/dev/null
+[[ ! -e $session && $(<"$root/bind-source/witness") == 'must survive' ]]
+
+echo 'Managed session group-kill, inherited ownership, lease locks, engine, bind mount and destination barriers, exact dry-run and recovery passed'

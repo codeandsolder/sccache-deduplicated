@@ -72,6 +72,42 @@ profile authority, as are missing approved derived images. This initial implemen
 existing shared Unix-socket daemon. A remapped user namespace is not
 supported.
 
+## Interrupted private scratch
+
+The launcher pins its new private session directory for the lifetime of the
+host process tree. A detached process sleeps on that inode lock. Normal exit
+still removes the session in the foreground: the waiter sees the original
+directory is gone and exits. No directory walk, process census, Docker query
+or cleanup timer is added to compiler requests or cache hits.
+
+If the launcher and attempt process groups are killed, the last inherited
+lock closes. Only then can that session's waiter inspect its pinned root.
+It retains a submitted attempt without an authoritative container ID, an
+unavailable or changed engine, a live container, destination evidence, an active
+owner/descendant lock, another visible open-file holder or any nested mount.
+It never kills a container or detaches a mount. Reclamation uses a private
+mount namespace on the original scratch filesystem; lack of namespace or
+`lsof` support means retain rather than guess. The host checks see the
+owning user's processes and the managed engine, not arbitrary privileged
+processes in unrelated namespaces. An incomplete destination is never
+published or deleted by recovery.
+
+A reboot or whole-cgroup kill can take the waiter with it. For one
+**explicitly identified** versioned session at least 24 hours old, use the
+same user and `TMPDIR` as its creator:
+
+```sh
+sccache-runtime --check-session sccache-runtime.ABCD1234
+sccache-runtime --recover-session sccache-runtime.ABCD1234
+```
+
+The first command is read-only. Only the second removes a qualifying root;
+both fail closed on ambiguous state. A legacy directory without the owner
+marker is ineligible. There is intentionally no glob, global sweep or cache
+purge. For a live container the automatic waiter waits at most 30 seconds;
+after a stop it allows up to two more seconds for auto-removal. A retained
+session can be inspected later by exact name.
+
 ## Run
 
 From the repository to build:
