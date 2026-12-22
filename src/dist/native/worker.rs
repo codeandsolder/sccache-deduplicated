@@ -1250,7 +1250,7 @@ impl Drop for WorkerLease {
 
 /// Cancellation and verified-tree progress for worker-side preparation.
 pub struct WorkerPreparation<'a, A> {
-    /// Existing worker_job span, only when this job is traced.
+    /// Existing `worker_job` span, only when this job is traced.
     pub trace_parent: Option<crate::latency_trace::TraceContext>,
     pub cancelled: CancellationToken,
     pub input_totals: NativeInputTotals,

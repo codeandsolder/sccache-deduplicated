@@ -253,7 +253,7 @@ impl PhaseTrace {
     }
 
     /// Parent for bounded detail spans within this worker job, independent of action identity.
-    #[must_use]
+    #[must_use = "use as the parent of nested worker measurements"]
     pub const fn context(&self) -> TraceContext {
         self.root.context
     }
