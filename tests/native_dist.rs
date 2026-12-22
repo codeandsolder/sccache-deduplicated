@@ -9602,7 +9602,7 @@ fn native_clang_cmake_scratch_links(fixture: &DirectCompilerFixture<'_>) -> Resu
     verify_cmake_scratch_links(fixture, "clang", &["-flto", "-fuse-ld=lld"])
 }
 
-/// Exercise CMake's actual two-stage build, rather than inventing the scratch
+/// Exercise `CMake`'s actual two-stage build, rather than inventing the scratch
 /// target name: even two independent configure runs choose different `cmTC` IDs.
 fn verify_generated_cmake_probe(fixture: &DirectCompilerFixture<'_>) -> Result<()> {
     let source = fixture.cwd.join("cmake-source");
@@ -9611,7 +9611,7 @@ fn verify_generated_cmake_probe(fixture: &DirectCompilerFixture<'_>) -> Result<(
         source.join("CMakeLists.txt"),
         r#"cmake_minimum_required(VERSION 3.25)
 project(ObjectProbe C)
-try_compile(PROBE_OK SOURCE_FROM_CONTENT probe.c "int main(void) { return 42; }"
+try_compile(PROBE_OK SOURCE_FROM_CONTENT probe.c "int main(void) { return ${PROBE_VALUE}; }"
   COPY_FILE "${CMAKE_BINARY_DIR}/probe" OUTPUT_VARIABLE PROBE_LOG)
 if(NOT PROBE_OK)
   message(FATAL_ERROR "${PROBE_LOG}")
@@ -9620,7 +9620,12 @@ file(WRITE "${CMAKE_BINARY_DIR}/probe.log" "${PROBE_LOG}")
 "#,
     )?;
     let mut baseline = None;
-    for (name, refresh) in [("cold", false), ("fresh", false), ("refresh", true)] {
+    for (name, value) in [
+        ("cold", 42),
+        ("fresh", 42),
+        ("refresh", 42),
+        ("changed", 43),
+    ] {
         let build = fixture.cwd.join(name);
         let mut command = fixture.service.command("cmake");
         configure_cargo_fixture_command(&mut command, fixture.root)?;
@@ -9635,8 +9640,9 @@ file(WRITE "${CMAKE_BINARY_DIR}/probe.log" "${PROBE_LOG}")
                 "-DCMAKE_C_COMPILER={};/usr/bin/gcc",
                 executable::sccache().display()
             ))
-            .arg("-DCMAKE_C_FLAGS=-g -O0");
-        if refresh {
+            .arg("-DCMAKE_C_FLAGS=-g -O0")
+            .arg(format!("-DPROBE_VALUE={value}"));
+        if name == "refresh" {
             command.env("SCCACHE_RECACHE", "1");
         }
         let output = command.output()?;
@@ -9658,8 +9664,9 @@ file(WRITE "${CMAKE_BINARY_DIR}/probe.log" "${PROBE_LOG}")
                 .all(|report| report.successful && report.source == expected),
             "expected {expected}: {log}"
         );
+        eprintln!("CMake {name}: {reports:?}");
         let exe = build.join("probe");
-        assert_eq!(Command::new(&exe).status()?.code(), Some(42));
+        assert_eq!(Command::new(&exe).status()?.code(), Some(value));
         let result = (
             reports
                 .into_iter()
@@ -9667,8 +9674,13 @@ file(WRITE "${CMAKE_BINARY_DIR}/probe.log" "${PROBE_LOG}")
                 .collect::<Vec<_>>(),
             fs::read(exe)?,
         );
-        if let Some(first) = &baseline {
-            assert_eq!(first, &result);
+        if let Some((keys, bytes)) = &baseline {
+            if name == "changed" {
+                assert!(result.0.iter().zip(keys).all(|(new, old)| new != old));
+                assert_ne!(&result.1, bytes);
+            } else {
+                assert_eq!((&result.0, &result.1), (keys, bytes));
+            }
         } else {
             baseline = Some(result);
         }

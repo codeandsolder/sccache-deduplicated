@@ -1,4 +1,4 @@
-//! An ordinary CMake `try_compile` creates a fresh target name even when its
+//! An ordinary `CMake` `try_compile` creates a fresh target name even when its
 //! object bytes and link semantics did not change. Relocate its one generated
 //! object directory in both the executed argv and the immutable input tree.
 use std::{
