@@ -2,6 +2,7 @@
 //! the workspace, holds one artifact lease and submits actual rustc requests.
 //! Ordinary builds use no external Cargo process, job queue or fingerprint database.
 //! Public resolved metadata uses the exact managed Cargo to expose its stable sources.
+mod cargo_commands;
 mod cargo_inspect;
 mod clippy_metadata;
 mod destination;
@@ -42,6 +43,7 @@ pub enum Mode {
     Run,
     Doc,
     Metadata,
+    Config,
     GenerateLockfile,
     Update,
     Fmt,
@@ -172,12 +174,23 @@ impl RustBuildArgs {
     }
 
     const fn inspects_with_cargo(&self) -> bool {
-        matches!(self.mode, Mode::Metadata) && !self.no_deps
+        (matches!(self.mode, Mode::Metadata) && !self.no_deps) || matches!(self.mode, Mode::Config)
     }
 
-    fn parse_native(args: Vec<OsString>) -> Result<Self, clap::Error> {
+    fn parse_native(mut args: Vec<OsString>) -> Result<Self, clap::Error> {
         use clap::CommandFactory as _;
+        let config_query = cargo_commands::expand_invocation(&mut args)
+            .and_then(|()| cargo_commands::config_get(&mut args))
+            .map_err(|error| {
+                Self::command().error(clap::error::ErrorKind::InvalidValue, format!("{error:#}"))
+            })?;
         let parsed = Self::try_parse_from(normalize_toolchain_prefix(args))?;
+        if parsed.mode == Mode::Config && !config_query {
+            return Err(Self::command().error(
+                clap::error::ErrorKind::InvalidValue,
+                "only read-only config get --format=json is supported",
+            ));
+        }
         if parsed.mode != Mode::Fmt && (parsed.format_all || parsed.format_check) {
             return Err(Self::command().error(
                 clap::error::ErrorKind::ArgumentConflict,
@@ -585,6 +598,9 @@ fn execute_once(
     let cwd = std::env::current_dir()?;
     let environment = frontend_environment(std::env::vars_os().collect());
     let import = import_root(args, &cwd, &environment);
+    if args.mode == Mode::Config {
+        return cargo_commands::inspect(args, &cwd, import.as_deref());
+    }
     if args.mode == Mode::Metadata {
         args.validate_metadata_selection()?;
         if !args.no_deps {
