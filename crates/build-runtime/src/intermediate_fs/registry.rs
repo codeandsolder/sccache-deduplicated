@@ -73,6 +73,7 @@ enum Handle {
 
 struct Namespace {
     nodes: BTreeMap<INodeNo, Entry>,
+    package_roots: BTreeMap<INodeNo, crate::RegistrySourceRef>,
     handles: BTreeMap<FileHandle, Handle>,
     next_inode: u64,
     next_handle: u64,
@@ -88,6 +89,7 @@ impl Namespace {
                 Entry::directory(INodeNo::ROOT, TreeMetadata::COMPILER_DIRECTORY),
             )]),
             handles: BTreeMap::new(),
+            package_roots: BTreeMap::new(),
             next_inode: 2,
             next_handle: 1,
             uid: rustix::process::geteuid().as_raw(),
@@ -184,6 +186,20 @@ impl Namespace {
             paths.insert(path.as_bytes(), ino);
             nodes.insert(ino, node);
         }
+        // Only the archive root, not its publication wrapper or an arbitrary
+        // directory underneath it, represents a complete package declaration.
+        let stem = projection
+            .root()
+            .file_name()
+            .context("missing registry stem")?;
+        let root = *paths.get(stem.as_bytes()).context("missing archive root")?;
+        self.package_roots.insert(
+            root,
+            crate::RegistrySourceRef {
+                session: projection.session(),
+                receipt: projection.receipt(),
+            },
+        );
         self.nodes.append(&mut nodes);
         self.nodes
             .get_mut(&INodeNo::ROOT)
@@ -471,6 +487,13 @@ impl Filesystem for RegistryFs {
 
     fn getxattr(&self, _: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
         let result = lock(&self.namespace).and_then(|namespace| match &namespace.node(ino)?.data {
+            EntryData::Directory(_) if name == super::PACKAGE_XATTR => {
+                let package = namespace
+                    .package_roots
+                    .get(&ino)
+                    .ok_or(rustix::io::Errno::NODATA)?;
+                Ok(sccache_binary_codec::encoding().encode(package)?)
+            }
             EntryData::Directory(_) if name == SESSION_XATTR => Ok(self.state.session.0.to_vec()),
             EntryData::File(observation) if name == REFERENCE_XATTR => {
                 Ok(observation.encode().to_vec())
@@ -584,6 +607,10 @@ mod tests {
         let cargo = ns.node(package)?.children()?[OsStr::new("Cargo.toml")];
         let src = ns.node(package)?.children()?[OsStr::new("src")];
         let lib = ns.node(src)?.children()?[OsStr::new("lib.rs")];
+        assert_eq!(ns.package_roots[&package].receipt, projection.receipt());
+        assert_eq!(ns.package_roots[&package].session, projection.session());
+        assert!(!ns.package_roots.contains_key(&first));
+        assert!(!ns.package_roots.contains_key(&src));
         assert_eq!(ns.attr(cargo)?.size, blob.size);
         assert_eq!(ns.attr(cargo)?.perm, 0o644);
         assert_eq!(ns.attr(lib)?.perm, 0o755);

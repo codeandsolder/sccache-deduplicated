@@ -409,6 +409,25 @@ pub struct GenerateHashKeyContext<'a, T> {
     pub session: Arc<CompilationSession>,
 }
 
+#[cfg(all(feature = "dist-client", target_os = "linux"))]
+impl<T: CommandCreatorSync> GenerateHashKeyContext<'_, T> {
+    async fn qualified_native(
+        &mut self,
+        hasher: &mut (impl CompilerHasher<T> + ?Sized),
+    ) -> Result<super::native::NativePreparation> {
+        if matches!(&self.intent, DiscoveryIntent::Native(native) if native.planned().is_none()) {
+            hasher.qualify_nested_source(self).await?;
+        }
+        #[cfg(not(test))]
+        let DiscoveryIntent::Native(native) = &self.intent;
+        #[cfg(test)]
+        let DiscoveryIntent::Native(native) = &self.intent else {
+            bail!("native compile context missing");
+        };
+        Ok(native.clone())
+    }
+}
+
 pub struct CacheCompileContext<'a, T: CommandCreatorSync> {
     pub service: &'a server::SccacheService<T>,
     pub creator: T,
@@ -444,6 +463,16 @@ where
         &mut self,
         context: GenerateHashKeyContext<'_, T>,
     ) -> Result<HashResult>;
+
+    /// Promote a nested compiler to a declared action only after establishing
+    /// its source and complete input contract.
+    #[cfg(all(feature = "dist-client", target_os = "linux"))]
+    async fn qualify_nested_source(
+        &mut self,
+        _context: &mut GenerateHashKeyContext<'_, T>,
+    ) -> Result<()> {
+        Ok(())
+    }
 
     /// Optional profile-authorized compiler-free object generation.
     /// Returning None keeps the ordinary native compiler result contract.
@@ -532,14 +561,15 @@ where
             let preparation = native.acquire_preparation().await?;
             let start = Instant::now();
             activity::phase(Phase::HashInputs);
-            let context = GenerateHashKeyContext {
-                intent: DiscoveryIntent::Native(invocation.clone()),
+            let mut context = GenerateHashKeyContext {
+                intent: DiscoveryIntent::Native(invocation),
                 creator: &creator,
                 cwd: cwd.clone(),
                 env_vars,
                 pool: &pool,
                 session,
             };
+            let invocation = preparation.scope(context.qualified_native(self)).await?;
             if mode == crate::build_runtime::ActionMode::Reuse
                 && invocation.planned().is_none()
                 && let Some((key, output)) =

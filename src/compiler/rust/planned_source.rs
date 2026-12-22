@@ -451,6 +451,16 @@ impl<'a> RegistrySource<'a> {
     }
 }
 
+/// Resolve a child compiler's declared source through the authenticated archive,
+/// not its pathname or a caller-provided digest alone.
+pub(super) fn registry_file_id(
+    tree: &PreparedTree,
+    root: &Path,
+    path: &Path,
+) -> Result<Option<ContentId>> {
+    RegistrySource::new(tree, root)?.file_id(path)
+}
+
 pub(super) fn capture_shared_sources(
     inputs: &mut BTreeSet<PathBuf>,
     roots: BTreeSet<PathBuf>,

@@ -311,6 +311,19 @@ impl NativePreparation {
         Ok(None)
     }
 
+    /// Only a configured peer's own catalog can qualify an ordinary installed
+    /// compiler. A client-supplied catalog or a mere memoized digest cannot.
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(super) fn peer_attests_file(&self, path: &Path) -> Result<bool> {
+        if !matches!(&self.client.endpoint, Endpoint::Direct(peer) if peer.client.is_some()) {
+            return Ok(false);
+        }
+        Ok(self.client.toolchain_digests.attested_file(path)?.is_some())
+    }
+
     /// The selected implementation, not the complete execution image.
     pub(super) fn managed_compiler_identity(&self, executable: &Path) -> Result<Option<ContentId>> {
         Ok(self

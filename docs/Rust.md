@@ -284,6 +284,16 @@ package metadata. Immutable registry packages retain their selected source
 tree, and their reachable Rust sources select the program environment inputs.
 Native link candidates and the selected toolchain are inputs to the action.
 
+Metadata-only API checks issued by a build script can reuse the same declared
+worker action without an origin compiler pass. Admission requires a source
+from the authenticated immutable registry package, a managed host toolchain,
+and a bounded leaf source without module loading, user macros or unknown
+attributes. Literal environment reads are explicit inputs. Both metadata and
+dep-info come from the real worker compilation. Changes to source or the
+environment change the action; opaque source, mutable checkouts and unsupported
+options keep ordinary discovery. No crate names or known source hashes select
+this path.
+
 One cold whole-source compilation has one compiler execution, regardless of
 the number of linker operands. Cache lookup uses the declared result identity;
 there is no linker discovery receipt or replay. Statistics count completed actions.
