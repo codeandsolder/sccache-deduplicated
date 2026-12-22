@@ -6023,6 +6023,8 @@ fn native_local_preflight_needs_no_retention_session() -> Result<()> {
             .len(),
         2
     );
+    assert!(metadata["resolve"]["units"].is_array());
+    assert!(!socket.exists());
     let build = command()
         .args(["--native-rust", "--snapshot"])
         .arg(&snapshot)
