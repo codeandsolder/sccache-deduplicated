@@ -183,6 +183,10 @@ pub struct RustBuildArgs {
 }
 
 impl RustBuildArgs {
+    const fn inspects_with_cargo(&self) -> bool {
+        matches!(self.mode, Mode::Tree) || (matches!(self.mode, Mode::Metadata) && !self.no_deps)
+    }
+
     fn parse_native(args: Vec<OsString>) -> Result<Self, clap::Error> {
         use clap::CommandFactory as _;
         let parsed = Self::try_parse_from(normalize_toolchain_prefix(args))?;
@@ -611,7 +615,7 @@ fn execute_once(
             );
         }
     }
-    if args.mode == Mode::Tree || (args.mode == Mode::Metadata && !args.no_deps) {
+    if args.inspects_with_cargo() {
         let installation = cargo_inspect::installation(args, &cwd, import.as_deref())?;
         return cargo_inspect::inspect(args, installation.root(), import.as_deref());
     }
