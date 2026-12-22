@@ -120,6 +120,106 @@ mod tests {
     }
 
     #[test]
+    fn public_tree_matches_cargo_license_edges_and_preserves_lockfile() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let project = root.join("app");
+        let home = root.join("home");
+        fs::create_dir(&home)?;
+        package(&root.join("leaf"), "leaf", "license='MIT'")?;
+        package(
+            &root.join("hub"),
+            "hub",
+            "license='MIT'\n[dependencies]\nleaf={path='../leaf'}",
+        )?;
+        package(
+            &root.join("relay"),
+            "relay",
+            "license='MIT'\n[dependencies]\nhub={path='../hub'}",
+        )?;
+        for name in ["dev-only", "build-only", "optional"] {
+            package(&root.join(name), name, "license='BSD-3-Clause'")?;
+        }
+        package(
+            &root.join("pm"),
+            "pm",
+            "license='MIT'\n[lib]\nproc-macro=true",
+        )?;
+        package(
+            &project,
+            "app",
+            "license='MIT OR Apache-2.0'\n[workspace]\n[features]\nextra=['dep:optional']\n[dependencies]\nhub={path='../hub'}\nrelay={path='../relay'}\npm={path='../pm'}\noptional={path='../optional',optional=true}\n[dev-dependencies]\ndev-only={path='../dev-only'}\n[build-dependencies]\nbuild-only={path='../build-only'}",
+        )?;
+
+        let located = String::from_utf8(output(Command::new("rustup").args(["which", "cargo"]))?)?;
+        let installation = Path::new(located.trim())
+            .parent()
+            .and_then(Path::parent)
+            .context("fixture Cargo root")?;
+        let official = || -> Result<Command> {
+            let mut cmd = command(installation)?;
+            cmd.current_dir(&project).env("CARGO_HOME", &home);
+            Ok(cmd)
+        };
+        output(official()?.args(["generate-lockfile", "--offline"]))?;
+        let lockfile = project.join("Cargo.lock");
+        let initial = fs::read(&lockfile)?;
+        let switches = [
+            "tree",
+            "--locked",
+            "--offline",
+            "--workspace",
+            "--edges",
+            "normal,no-proc-macro",
+            "--prefix",
+            "depth",
+            "--format",
+            "{p}\t{l}",
+            "--color",
+            "never",
+            "--features",
+            "extra",
+        ];
+        let args = RustBuildArgs::parse_native(
+            std::iter::once("cargo")
+                .chain(switches)
+                .map(OsString::from)
+                .collect(),
+        )?;
+        let mut candidate = inspection_command(&args, installation, Some(&home))?;
+        let actual = output(candidate.current_dir(&project))?;
+        assert_eq!(actual, output(official()?.args(switches))?);
+        let text = std::str::from_utf8(&actual)?;
+        assert!(text.starts_with("0app v") && text.contains("\tMIT OR Apache-2.0"));
+        assert!(text.contains("optional v") && text.contains("\tMIT (*)"));
+        for excluded in ["dev-only v", "build-only v", "pm v"] {
+            assert!(!text.contains(excluded));
+        }
+        assert_eq!(fs::read(&lockfile)?, initial);
+
+        // Even when the caller omits --locked, inspection may not repair
+        // a stale lockfile on their behalf. No build scripts or target tree.
+        let unlocked =
+            RustBuildArgs::parse_native(["cargo", "tree", "--offline"].map(OsString::from).into())?;
+        fs::write(&lockfile, "version = 4\n")?;
+        let failure = inspection_command(&unlocked, installation, Some(&home))?
+            .current_dir(&project)
+            .output()?;
+        assert!(!failure.status.success());
+        assert_eq!(fs::read_to_string(&lockfile)?, "version = 4\n");
+        assert!(!project.join("target").exists());
+        assert!(
+            RustBuildArgs::parse_native(
+                ["cargo", "build", "--edges", "normal"]
+                    .map(OsString::from)
+                    .into()
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn public_metadata_returns_live_git_paths_and_cargo_edges() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path();
@@ -175,8 +275,9 @@ mod tests {
             "--filter-platform",
             platform,
         ])?;
-        let result =
-            output(inspection_command(&selected, installation, Some(&cache))?.current_dir(&project))?;
+        let result = output(
+            inspection_command(&selected, installation, Some(&cache))?.current_dir(&project),
+        )?;
         let oracle = output(
             command(installation)?
                 .current_dir(&project)
