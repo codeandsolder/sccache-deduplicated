@@ -20,6 +20,10 @@ use crate::build_runtime::{
 };
 use crate::dist::JobId;
 
+#[cfg(all(target_os = "linux", feature = "native-store"))]
+mod acquire_trace;
+#[cfg(all(target_os = "linux", feature = "native-store"))]
+use acquire_trace::{AcquireTrace, Part, Progress, RawCounts};
 pub(crate) mod action;
 pub(in crate::dist) mod admission;
 mod batch;
@@ -1073,8 +1077,9 @@ impl NativeCacheClient {
         store: &crate::build_runtime::NativeStore,
         delivery: worker::WorkerDelivery<'_>,
         staging: (Instant, &LeaseCheck<'_>),
-        on_tree: &mut (dyn FnMut(&crate::build_runtime::TreeLease) + Send),
+        (on_tree, trace): (&mut Progress<'_>, &mut AcquireTrace),
     ) -> Result<crate::build_runtime::TreeLease> {
+        trace.fetch();
         let (deadline, action_check) = staging;
         action_check()?;
         let guard = self
@@ -1092,6 +1097,7 @@ impl NativeCacheClient {
             };
             check()?;
             let manifest = read.manifest;
+            trace.part(Part::Reserve);
             let reserved = {
                 let store = store.clone();
                 let manifest = std::sync::Arc::clone(&manifest);
@@ -1102,6 +1108,7 @@ impl NativeCacheClient {
                 })
                 .await??
             };
+            trace.part(Part::Packages);
             let packages = match delivery.package_import {
                 Some(limits) if !reserved.missing().is_empty() => {
                     self.reconstruct_packages(
@@ -1110,6 +1117,7 @@ impl NativeCacheClient {
                         store,
                         (limits, delivery),
                         (deadline, check),
+                        trace,
                     )
                     .await?
                 }
@@ -1117,6 +1125,7 @@ impl NativeCacheClient {
             };
             let updated = store.refresh_upload(reserved).await?;
             let raw_missing = updated.missing();
+            trace.candidates(raw_missing.len());
             let acquired = self
                 .acquire_missing_inputs(
                     ticket,
@@ -1124,7 +1133,7 @@ impl NativeCacheClient {
                     store,
                     delivery,
                     (deadline, check),
-                    on_tree,
+                    (on_tree, &mut *trace),
                 )
                 .await?;
             if log::log_enabled!(target: "native_cas_replay", log::Level::Trace) {
@@ -1133,6 +1142,7 @@ impl NativeCacheClient {
                     "raw_missing_bytes": raw_missing.iter().map(|blob| u128::from(blob.size)).sum::<u128>(),
                 }));
             }
+            trace.part(Part::Publish);
             let tree = store
                 .publish_tree_pinned_async(
                     std::sync::Arc::unwrap_or_clone(manifest),
@@ -1147,7 +1157,9 @@ impl NativeCacheClient {
             error = renewals.interrupted() => return Err(error),
             result = Box::pin(work) => result?,
         };
+        trace.part(Part::Finish);
         renewals.finish_async().await?;
+        trace.part(Part::Flight);
         Ok(tree)
     }
 
@@ -1284,8 +1296,9 @@ impl NativeCacheClient {
         store: &crate::build_runtime::NativeStore,
         delivery: worker::WorkerDelivery<'_>,
         staging: (Instant, &LeaseCheck<'_>),
-        on_tree: &mut (dyn FnMut(&crate::build_runtime::TreeLease) + Send),
+        (on_tree, trace): (&mut Progress<'_>, &mut AcquireTrace),
     ) -> Result<Vec<std::sync::Arc<crate::build_runtime::TreeLease>>> {
+        trace.part(Part::Plan);
         let mut missing = missing.to_vec();
         missing.sort_unstable_by_key(|blob| std::cmp::Reverse(blob.size));
         let mut acquired = Vec::new();
@@ -1296,6 +1309,7 @@ impl NativeCacheClient {
             .saturating_mul(8)
             .min(256);
         for chunk in missing.chunks(lookahead) {
+            trace.part(Part::Plan);
             let local = delivery.owner_leases.available_projections(chunk)?;
             let remote = chunk
                 .iter()
@@ -1309,6 +1323,8 @@ impl NativeCacheClient {
             if !prefetch.is_empty() {
                 self.prefetch_inputs(ticket, prefetch, staging).await?;
             }
+            trace.part(Part::Raw);
+            let raw = trace.raw();
             let leases = map_bounded(
                 chunk.iter().copied(),
                 std::num::NonZeroUsize::new(chunk.len()).context("empty raw input batch")?,
@@ -1316,7 +1332,7 @@ impl NativeCacheClient {
                     self.fetch_input_blob(
                         ticket,
                         blob,
-                        (plans.get(&blob.id), local.contains(&blob.id)),
+                        (plans.get(&blob.id), local.contains(&blob.id), raw),
                         store,
                         delivery,
                         staging,
@@ -1374,7 +1390,11 @@ impl NativeCacheClient {
         &self,
         ticket: Ticket,
         blob: BlobRef,
-        (plan, local): (Option<&crate::build_runtime::wire::BlobSourcePlan>, bool),
+        (plan, local, raw): (
+            Option<&crate::build_runtime::wire::BlobSourcePlan>,
+            bool,
+            Option<&RawCounts>,
+        ),
         store: &crate::build_runtime::NativeStore,
         delivery: worker::WorkerDelivery<'_>,
         staging: (Instant, &LeaseCheck<'_>),
@@ -1411,6 +1431,9 @@ impl NativeCacheClient {
                     }
                     check()?;
                     self.prefetch_inputs(ticket, vec![blob], staging).await?;
+                    if let Some(raw) = raw {
+                        raw.backfill();
+                    }
                     // Wait on publication of the exact digest in this worker's CAS.
                     // Re-discover peers periodically if the origin disappears or
                     // declines the locator; neither path uses a scheduler body relay.
@@ -1431,6 +1454,9 @@ impl NativeCacheClient {
                             Instant::now() < deadline,
                             "native input staging deadline exceeded for {blob:?}"
                         );
+                        if let Some(raw) = raw {
+                            raw.rediscover();
+                        }
                         let plans = self
                             .source_plans_until("blob_sources", ticket, &[blob], Some(deadline))
                             .await;

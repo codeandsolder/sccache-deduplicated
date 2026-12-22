@@ -144,6 +144,11 @@ impl SpanGuard {
     pub const fn succeed(&mut self) {
         self.error = false;
     }
+
+    #[cfg(all(test, target_os = "linux", feature = "native-store"))]
+    pub(crate) fn test_state(&self) -> (bool, &[(&'static str, String)]) {
+        (self.error, &self.attributes)
+    }
 }
 
 impl Drop for SpanGuard {
