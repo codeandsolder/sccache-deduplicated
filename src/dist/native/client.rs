@@ -48,10 +48,15 @@ pub struct NativeBuildPolicy {
     pub relocate_split_dwarf: bool,
     /// Relocate GCC coverage coordinates for this caller.
     pub gcov_delivery: Option<Arc<super::CoverageDelivery>>,
+    /// Relocate this caller's planned depfile before publishing the verified result.
+    pub planned_dep_info: Option<Arc<crate::compiler::PlannedDepInfo>>,
 }
 
 impl NativeBuildPolicy {
     pub(super) fn artifact_delivery(&self) -> result_staging::ArtifactDelivery<'_> {
+        if let Some(dep) = &self.planned_dep_info {
+            return result_staging::ArtifactDelivery::PlannedDepInfo(dep);
+        }
         self.gcov_delivery.as_ref().map_or(
             if self.relocate_split_dwarf {
                 result_staging::ArtifactDelivery::SplitDwarf
@@ -1782,6 +1787,7 @@ impl NativeCacheClient {
             delivery_umask: None,
             relocate_split_dwarf: false,
             gcov_delivery: None,
+            planned_dep_info: None,
         };
         self.supply_until_ready(
             ticket,
@@ -2015,6 +2021,85 @@ mod result_tests {
             stderr: None,
         };
         Ok((spec, input, manifest))
+    }
+
+    #[test]
+    fn planned_dep_info_is_verified_then_relocated_before_one_publication() -> Result<()> {
+        use crate::build_runtime::CompilerPlanRequest;
+        let (mut spec, input, mut manifest) = fixture()?;
+        spec.outputs.remove("intermediate");
+        manifest.outputs.remove("intermediate");
+        // The output name is the exact caller declaration, not a file extension heuristic.
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("final");
+        let here = |p: &Path| BuildPath::new(p.as_os_str().as_encoded_bytes().to_vec());
+        let plan = Arc::new(CompilerPlanRequest {
+            source: here(root.path())?,
+            registry: None,
+            cargo_metadata: None,
+            environment_inputs: BTreeSet::new(),
+            artifacts: BTreeSet::new(),
+            artifact_directories: BTreeSet::new(),
+            generated: None,
+            dep_info: Some(here(&path)?),
+            outputs: BTreeSet::from([here(&root.path().join("crate.rlib"))?]),
+            early_outputs: BTreeSet::new(),
+        });
+        let dep =
+            crate::compiler::PlannedDepInfo::new(&plan, crate::dist::PathTransformer::new(), false)
+                .context("missing test dep-info declaration")?;
+        let delivery = result_staging::ArtifactDelivery::PlannedDepInfo(&dep);
+        assert!(delivery.requires_eager("final"));
+        assert!(!delivery.requires_eager("unrelated.d"));
+        let destinations = BTreeMap::from([("final".into(), path.clone())]);
+        let inputs = [input];
+        let inputs = LocalInputs::new(&spec, &inputs)?;
+        fs::write(&path, "previous complete dep-info")?;
+        for (raw, valid) in [
+            ("not a depfile", false),
+            (
+                "worker.rlib: src/lib.rs\n\nsrc/lib.rs:\n# env-dep:FOO=bar\n",
+                true,
+            ),
+        ] {
+            let bytes = raw.as_bytes();
+            manifest.outputs.insert(
+                "final".into(),
+                Artifact::File {
+                    blob: blob(bytes),
+                    mode: Some(0o644),
+                },
+            );
+            let (prepared, _) = result_staging::prepare_result(
+                &spec,
+                &manifest,
+                &destinations,
+                &inputs,
+                4096,
+                None,
+                delivery,
+            )?;
+            let staged = prepared.download(|files| {
+                assert_eq!(files.len(), 1);
+                let (reference, target) = &mut files[0];
+                assert_eq!(*reference, blob(bytes));
+                target.transfer(bytes, crate::build_runtime::BlobEncoding::Raw, *reference)
+            });
+            assert_eq!(fs::read_to_string(&path)?, "previous complete dep-info");
+            if valid {
+                staged?.install()?;
+                let expected = format!(
+                    "{}: src/lib.rs\n\n{}: src/lib.rs\n\nsrc/lib.rs:\n# env-dep:FOO=bar\n",
+                    path.display(),
+                    root.path().join("crate.rlib").display()
+                );
+                assert_eq!(fs::read_to_string(&path)?, expected);
+                assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+            } else {
+                assert!(staged.is_err());
+            }
+        }
+        Ok(())
     }
 
     #[test]

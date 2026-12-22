@@ -17,6 +17,7 @@ use std::{
     io::{Read, Seek, Write},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 #[cfg(test)]
 use tempfile::NamedTempFile;
@@ -42,6 +43,7 @@ pub(in crate::dist::native) fn valid_result_batch(blobs: &[BlobRef]) -> bool {
 enum FileTarget {
     Output(usize),
     Diagnostic(usize),
+    PlannedDepInfo,
     New(PathBuf),
 }
 
@@ -60,6 +62,12 @@ impl FileTarget {
                 .get(*index)
                 .and_then(Option::as_ref)
                 .context("missing diagnostic target")?
+                .clone()),
+            Self::PlannedDepInfo => Ok(plan
+                .dep_info
+                .as_ref()
+                .context("missing dep-info buffer")?
+                .buffer
                 .clone()),
             Self::New(path) => Ok(ResultTarget::from_file(ProtectedFile::open(|| {
                 fs::OpenOptions::new()
@@ -118,12 +126,14 @@ pub(in crate::dist::native) enum ArtifactDelivery<'a> {
     Exact,
     SplitDwarf,
     Gcov(&'a crate::compiler::CoverageDelivery),
+    PlannedDepInfo(&'a Arc<crate::compiler::PlannedDepInfo>),
 }
 
 impl ArtifactDelivery<'_> {
     pub(in crate::dist::native) fn requires_eager(self, name: &str) -> bool {
         match self {
             Self::Exact => false,
+            Self::PlannedDepInfo(dep) => dep.matches(name),
             Self::SplitDwarf => matches!(name, "obj" | "dwo"),
             Self::Gcov(_) => matches!(name, "obj" | "gcno"),
         }
@@ -138,11 +148,18 @@ struct ResultPlan<'a> {
     outputs: Vec<(PendingOutput<'a>, PathBuf)>,
     pending: Vec<PendingBlob>,
     relocation: Option<ResultRelocation>,
+    dep_info: Option<StagedDepInfo>,
 }
 
 enum ResultRelocation {
     SplitDwarf(PathBuf, PathBuf),
     Gcov(GcovStaging),
+}
+
+struct StagedDepInfo {
+    delivery: Arc<crate::compiler::PlannedDepInfo>,
+    buffer: ResultTarget,
+    output_index: usize,
 }
 
 struct GcovStaging {
@@ -158,6 +175,7 @@ impl<'a> ResultPlan<'a> {
         manifest: &'a ResultManifest,
         destinations: &BTreeMap<String, PathBuf>,
         umask: Option<u32>,
+        delivery: ArtifactDelivery<'_>,
     ) -> Result<Self> {
         let mut plan = Self {
             exit_code: manifest.exit_code,
@@ -166,22 +184,21 @@ impl<'a> ResultPlan<'a> {
             outputs: Vec::new(),
             pending: Vec::new(),
             relocation: None,
+            dep_info: None,
         };
-        for (index, blob) in [manifest.stdout, manifest.stderr].into_iter().enumerate() {
-            if let Some(blob) = blob {
-                plan.pending.push(PendingBlob {
-                    blob,
-                    existing: None,
-                    target: FileTarget::Diagnostic(index),
-                });
-                plan.diagnostics[index] = Some(ResultTarget::buffered(blob)?);
-            }
-        }
+        plan.add_diagnostics(manifest)?;
         for (name, artifact) in &manifest.outputs {
             let Some(path) = destinations.get(name) else {
                 continue;
             };
             let parent = path.parent().context("native output has no parent")?;
+            if let ArtifactDelivery::PlannedDepInfo(dep) = delivery
+                && manifest.success()
+                && dep.matches(name)
+            {
+                plan.plan_dep_info(dep, artifact, path, parent, umask)?;
+                continue;
+            }
             match artifact {
                 Artifact::File { blob, mode } => {
                     let (stage_parent, parent_mode) =
@@ -250,7 +267,58 @@ impl<'a> ResultPlan<'a> {
                 }
             }
         }
+        ensure!(
+            !manifest.success()
+                || !matches!(delivery, ArtifactDelivery::PlannedDepInfo(_))
+                || plan.dep_info.is_some(),
+            "worker result is missing planned dep-info"
+        );
         Ok(plan)
+    }
+
+    fn add_diagnostics(&mut self, manifest: &ResultManifest) -> Result<()> {
+        for (index, blob) in [manifest.stdout, manifest.stderr].into_iter().enumerate() {
+            if let Some(blob) = blob {
+                self.pending.push(PendingBlob {
+                    blob,
+                    existing: None,
+                    target: FileTarget::Diagnostic(index),
+                });
+                self.diagnostics[index] = Some(ResultTarget::buffered(blob)?);
+            }
+        }
+        Ok(())
+    }
+
+    fn plan_dep_info(
+        &mut self,
+        delivery: &Arc<crate::compiler::PlannedDepInfo>,
+        artifact: &Artifact,
+        path: &Path,
+        parent: &Path,
+        umask: Option<u32>,
+    ) -> Result<()> {
+        let Artifact::File { blob, .. } = artifact else {
+            bail!("planned dep-info must be a regular file");
+        };
+        // Receive the canonical bytes in the original verified result batch.
+        // Never install a lazy reference merely to refetch it through FUSE.
+        let (stage, _) = self.directories.create(parent)?;
+        self.dep_info = Some(StagedDepInfo {
+            delivery: Arc::clone(delivery),
+            buffer: ResultTarget::buffered(*blob)?,
+            output_index: self.outputs.len(),
+        });
+        self.outputs.push((
+            PendingOutput::File(stage, Some(delivery_mode(0o600, umask)), None),
+            path.to_owned(),
+        ));
+        self.pending.push(PendingBlob {
+            blob: *blob,
+            existing: None,
+            target: FileTarget::PlannedDepInfo,
+        });
+        Ok(())
     }
 
     fn file(&mut self, blob: BlobRef, path: &Path, output: PendingOutput<'a>) {
@@ -316,7 +384,14 @@ impl<'a> ResultPlan<'a> {
         Ok(())
     }
 
-    fn finish(self) -> Result<StagedResult> {
+    fn finish(mut self) -> Result<StagedResult> {
+        if let Some(dep) = self.dep_info.take() {
+            let _span = TraceInterval::new(IntervalKind::PlannedDepInfoDelivery);
+            let bytes = dep.buffer.into_bytes()?;
+            let text = dep.delivery.relocate(std::str::from_utf8(&bytes)?)?;
+            let mut file = self.outputs[dep.output_index].0.file()?;
+            file.write_all(text.as_bytes())?;
+        }
         match &self.relocation {
             Some(ResultRelocation::Gcov(stage)) => self.relocate_gcov(stage),
             Some(ResultRelocation::SplitDwarf(object, companion)) => {
@@ -536,9 +611,9 @@ pub(in crate::dist::native) fn prepare_result<'a>(
     let _interval = TraceInterval::new(IntervalKind::ResultLocalStage);
     let selected = destinations.keys().cloned().collect();
     let declared = validate_manifest(spec, manifest, max_result_bytes, Some(&selected))?;
-    let mut plan = ResultPlan::new(spec, manifest, destinations, delivery_umask)?;
+    let mut plan = ResultPlan::new(spec, manifest, destinations, delivery_umask, delivery)?;
     match (manifest.success(), delivery) {
-        (false, _) | (_, ArtifactDelivery::Exact) => {}
+        (false, _) | (_, ArtifactDelivery::Exact | ArtifactDelivery::PlannedDepInfo(_)) => {}
         (true, ArtifactDelivery::SplitDwarf) => {
             let object = destinations
                 .get("obj")
@@ -661,6 +736,7 @@ mod tests {
             outputs: Vec::new(),
             pending: Vec::new(),
             relocation: None,
+            dep_info: None,
         };
         let source_target =
             ResultTarget::from_file(ProtectedFile::open(|| Ok::<_, std::io::Error>(file))?);

@@ -1209,6 +1209,7 @@ impl DriverProbe {
                 native_descriptors: self.client.native_descriptors.clone(),
                 relocate_split_dwarf: false,
                 gcov_delivery: None,
+                planned_dep_info: None,
             },
             &self.pool,
         ))?;

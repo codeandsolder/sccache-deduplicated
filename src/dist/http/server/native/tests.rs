@@ -2433,6 +2433,7 @@ fn cancelled_action(
         delivery_umask: None,
         relocate_split_dwarf: false,
         gcov_delivery: None,
+        planned_dep_info: None,
     };
     thread::scope(|scope| {
         let (done, completion) = std::sync::mpsc::channel();
@@ -2904,6 +2905,7 @@ fn verify_overlapping_result(
         delivery_umask: None,
         relocate_split_dwarf: false,
         gcov_delivery: None,
+        planned_dep_info: None,
     };
     let output = client.run_action(
         spec,
@@ -3618,6 +3620,7 @@ fn exact_test_reuse_releases_wrong_hit_before_failed_refresh() -> Result<()> {
                 delivery_umask: None,
                 relocate_split_dwarf: false,
                 gcov_delivery: None,
+                planned_dep_info: None,
             },
         );
         let Err(error) = result else {
