@@ -25,6 +25,7 @@ pub enum PlanFlag {
     NoDoc,
     NoDependencies,
     NoMetadataPipelining,
+    NextestInventory,
 }
 
 #[derive(Debug, Clone)]

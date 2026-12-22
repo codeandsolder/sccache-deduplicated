@@ -15,6 +15,7 @@ mod managed_toolchain;
 ))]
 pub use managed_toolchain::qualify_leased_planner;
 mod metadata;
+mod nextest;
 mod tree;
 
 use crate::{build_plan, commands::CompileSession, config::Config};
@@ -150,6 +151,8 @@ pub struct RustBuildArgs {
     benches: bool,
     #[arg(long)]
     pub no_run: bool,
+    #[arg(long, value_parser = ["json-render-diagnostics"])]
+    message_format: Option<String>,
     #[arg(long)]
     target: Option<OsString>,
     /// Limit public metadata to dependencies active on a given target platform.
@@ -287,6 +290,7 @@ impl RustBuildArgs {
             (self.release, PlanFlag::Release),
             (self.all_targets, PlanFlag::AllTargets),
             (self.no_run, PlanFlag::NoRun),
+            (self.message_format.is_some(), PlanFlag::NextestInventory),
             (self.doc, PlanFlag::DocOnly),
             (self.no_doc, PlanFlag::NoDoc),
             (self.no_deps, PlanFlag::NoDependencies),
@@ -611,6 +615,9 @@ fn frontend_environment(
 
 fn execute(mut args: RustBuildArgs, purpose: Purpose, handoff: Option<PathBuf>) -> Result<i32> {
     args.normalize_fix()?;
+    if args.message_format.is_some() {
+        nextest::validate_build(&args)?;
+    }
     if args.frozen {
         args.locked = true;
         args.offline = true;
@@ -1009,6 +1016,15 @@ impl BuildRequest<'_> {
         namespace.content()?;
         let (planner, readiness) = selected_plan.lower()?;
         let status = execute_plan(&planner, readiness, &graph, args, lease, fixes)?;
+        if args.message_format.is_some() && status == 0 {
+            let (libraries, messages) = planner.nextest_inventory()?;
+            build_plan::publish(&libraries)?;
+            let mut out = io::stdout().lock();
+            for message in messages {
+                serde_json::to_writer(&mut out, &message)?;
+                out.write_all(b"\n")?;
+            }
+        }
         if let Some(root) = &args.destination_artifacts {
             return destination::record(root, &planner, &toolchain.version);
         }
@@ -1216,6 +1232,13 @@ fn normalize_toolchain_prefix(mut args: Vec<OsString>) -> Vec<OsString> {
 }
 
 fn parse(args: Vec<OsString>, purpose: Purpose, handoff: Option<PathBuf>) -> Result<i32> {
+    if nextest::requested(&args[1..]) {
+        ensure!(
+            purpose == Purpose::Execute,
+            "run Nextest inside the managed runtime with leased intermediates"
+        );
+        return nextest::run(&args[1..]);
+    }
     // Cargo accepts options both before and after the command. Clap handles
     // these identically; toolchain insertion must precede application args.
     match RustBuildArgs::parse_native(args) {
