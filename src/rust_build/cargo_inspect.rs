@@ -46,7 +46,7 @@ fn inspection_command(
             args.tree.append(&mut cmd, args);
         }
         _ => anyhow::bail!("only read-only Cargo inspection modes may run here"),
-    };
+    }
     if let Some(color) = args.color {
         cmd.arg("--color").arg(color.as_str());
     }
