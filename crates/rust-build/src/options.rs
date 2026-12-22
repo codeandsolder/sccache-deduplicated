@@ -86,6 +86,19 @@ impl PlanOptions {
         )
     }
 
+    pub(crate) fn explicit_targets(&self) -> bool {
+        !self.targets.is_empty() || self.has(PlanFlag::AllTargets)
+    }
+
+    pub(crate) fn selects_doctest(&self, target: &Target) -> bool {
+        target.kind == TargetKind::Library
+            && (self.has(PlanFlag::DocOnly) || target.tests.doctest)
+            && target
+                .crate_types
+                .iter()
+                .any(|kind| matches!(kind.as_str(), "lib" | "rlib" | "proc-macro"))
+    }
+
     /// Test whether the requested build mode and target selectors include a target.
     #[must_use = "use the target selection decision"]
     pub fn selects(&self, target: &Target) -> bool {
@@ -105,7 +118,7 @@ impl PlanOptions {
             return target.doc;
         }
         if self.mode == BuildMode::Test && self.has(PlanFlag::DocOnly) {
-            return target.kind == TargetKind::Library && target.tests.doctest;
+            return self.selects_doctest(target);
         }
         if self.has(PlanFlag::AllTargets) {
             return target.kind != TargetKind::BuildScript;
@@ -130,11 +143,16 @@ mod tests {
     use crate::TargetTests;
 
     fn target(kind: TargetKind, name: &str) -> Target {
+        let crate_type = if kind == TargetKind::Library {
+            "lib"
+        } else {
+            "bin"
+        };
         Target {
             name: name.into(),
             source: std::path::PathBuf::from("src/lib.rs"),
             kind,
-            crate_types: Vec::new(),
+            crate_types: vec![crate_type.into()],
             required_features: BTreeSet::new(),
             tests: TargetTests {
                 enabled: true,
