@@ -152,7 +152,7 @@ mod tests {
             BTreeSet::from(["a".into(), "b".into(), "c".into()])
         );
         assert!(args.format_check);
-        assert!(args.trailing.is_empty());
+        assert_eq!(args.trailing, Vec::<OsString>::new());
         let ordinary = parse(&["cargo", "fmt"])?;
         assert_eq!(names(&ordinary)?, BTreeSet::from(["a".into()]));
         assert!(!ordinary.format_check);
