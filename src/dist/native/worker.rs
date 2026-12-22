@@ -534,6 +534,7 @@ impl NativeCacheClient {
             preparation.cancelled,
         )
         .await?;
+        let trace_parent = preparation.trace_parent;
         let staging = async {
             lease.check()?;
             (preparation.on_authorized)().await?;
@@ -562,6 +563,7 @@ impl NativeCacheClient {
                 pins.values().map(|tree| tree.blobs()).collect(),
             );
             trace_input_resolution(
+                trace_parent,
                 &request,
                 preparation.input_totals,
                 resolution.remaining,
@@ -570,33 +572,50 @@ impl NativeCacheClient {
             let progress = preparation.on_progress;
             progress(resolution.remaining);
             let mut on_tree = |tree: &TreeLease| progress(resolution.acquired(tree.blobs()));
-            let mut inputs = Vec::new();
-            for &id in &request.input_trees {
-                let cached = pins.get(&id).cloned();
-                let already_resident = cached.is_some();
-                check()?;
-                let (tree, hit) = self
-                    .acquire_worker_input(
-                        ticket,
-                        (id, cached),
-                        store,
-                        delivery,
-                        (deadline, check),
-                        &mut on_tree,
-                    )
-                    .await?;
-                trace_tree_access(id, &tree, hit);
-                if !already_resident {
-                    on_tree(&tree);
+            let inputs = trace_staging(trace_parent, "input_tree_acquire", async {
+                let mut inputs = Vec::new();
+                for &id in &request.input_trees {
+                    let cached = pins.get(&id).cloned();
+                    let already_resident = cached.is_some();
+                    check()?;
+                    let (tree, hit) = self
+                        .acquire_worker_input(
+                            ticket,
+                            (id, cached),
+                            store,
+                            delivery,
+                            (deadline, check),
+                            &mut on_tree,
+                        )
+                        .await?;
+                    trace_tree_access(id, &tree, hit);
+                    if !already_resident {
+                        on_tree(&tree);
+                    }
+                    inputs.push(tree);
                 }
-                inputs.push(tree);
-            }
+                Ok(inputs)
+            })
+            .await?;
             progress(NativeInputTotals::default());
             // Complete tree leases now own the closure. Count foreground
             // demand once per unique blob, not per overlapping input tree.
-            record_worker_input_demand(store, &inputs).await;
+            if let Err(error) = trace_staging(
+                trace_parent,
+                "input_demand_enqueue",
+                store.defer_input_demand(&inputs),
+            )
+            .await
+            {
+                log::warn!("could not queue foreground CAS input demand: {error:#}");
+            }
             drop(pins);
-            warm &= self.announce_worker_inputs(ticket, deadline, check).await?;
+            warm &= trace_staging(
+                trace_parent,
+                "inputs_staged_ack",
+                self.announce_worker_inputs(ticket, deadline, check),
+            )
+            .await?;
             let warm_staging = warm.then(|| started.elapsed());
             Ok(PreparedExecution {
                 incremental_predecessors: Vec::new(),
@@ -615,8 +634,15 @@ impl NativeCacheClient {
         .await;
         let result = match result {
             Ok(prepared) => {
-                self.prepare_optional_incremental(prepared, store, delivery, deadline, &lease)
-                    .await
+                self.prepare_optional_incremental(
+                    prepared,
+                    store,
+                    delivery,
+                    deadline,
+                    &lease,
+                    trace_parent,
+                )
+                .await
             }
             Err(error) => Err(error),
         };
@@ -640,11 +666,15 @@ impl NativeCacheClient {
         delivery: WorkerDelivery<'_>,
         deadline: Instant,
         lease: &WorkerLease,
+        trace_parent: Option<crate::latency_trace::TraceContext>,
     ) -> Result<PreparedExecution> {
         if let Some(identity) = prepared.request.incremental {
-            prepared.incremental_predecessors = self
-                .prepare_incremental(lease.ticket, identity, store, delivery, deadline, lease)
-                .await?;
+            prepared.incremental_predecessors = trace_staging(
+                trace_parent,
+                "optional_incremental_seed",
+                self.prepare_incremental(lease.ticket, identity, store, delivery, deadline, lease),
+            )
+            .await?;
         }
         Ok(prepared)
     }
@@ -935,13 +965,28 @@ impl<'a> InputResolution<'a> {
     }
 }
 
-async fn record_worker_input_demand(store: &NativeStore, inputs: &[Arc<TreeLease>]) {
-    if let Err(error) = store.defer_input_demand(inputs).await {
-        log::warn!("could not queue foreground CAS input demand: {error:#}");
+/// Four fixed boundaries per traced job at most, never one per tree/blob.
+async fn trace_staging<T>(
+    parent: Option<crate::latency_trace::TraceContext>,
+    name: &'static str,
+    future: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    let mut span = parent.map(|parent| {
+        let mut guard = crate::latency_trace::SpanGuard::new(parent, "sccache-worker", name);
+        guard.attribute("sccache.span_kind", "interval".into());
+        guard
+    });
+    let result = future.await;
+    if result.is_ok()
+        && let Some(span) = &mut span
+    {
+        span.succeed();
     }
+    result
 }
 
 fn trace_input_resolution(
+    parent: Option<crate::latency_trace::TraceContext>,
     request: &ActionRequest,
     requested: NativeInputTotals,
     unresolved: NativeInputTotals,
@@ -951,11 +996,18 @@ fn trace_input_resolution(
     if !latency_trace::enabled() {
         return;
     }
-    let mut span = LatencySpan::standalone(
-        "sccache-worker",
-        "native_input_resolution",
-        started,
-        latency_trace::unix_nanos(),
+    let end = latency_trace::unix_nanos();
+    let mut span = parent.map_or_else(
+        || LatencySpan::standalone("sccache-worker", "native_input_resolution", started, end),
+        |parent| {
+            LatencySpan::child(
+                parent,
+                "sccache-worker",
+                "native_input_resolution",
+                started,
+                end,
+            )
+        },
     );
     span.attributes.extend([
         (
@@ -1198,6 +1250,8 @@ impl Drop for WorkerLease {
 
 /// Cancellation and verified-tree progress for worker-side preparation.
 pub struct WorkerPreparation<'a, A> {
+    /// Existing `worker_job` span, only when this job is traced.
+    pub trace_parent: Option<crate::latency_trace::TraceContext>,
     pub cancelled: CancellationToken,
     pub input_totals: NativeInputTotals,
     pub on_progress: &'a mut (dyn FnMut(NativeInputTotals) + Send),
@@ -1408,6 +1462,29 @@ mod transport_tests {
         tracker.observe_raw(8192, Duration::from_millis(35));
         assert!(tracker.estimate().raw_request_nanoseconds > initial);
         assert_eq!(tracker.estimate().raw_parallelism, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn staging_observation_preserves_success_and_typed_failure() -> Result<()> {
+        for parent in [
+            None,
+            Some(crate::latency_trace::TraceContext::request(
+                "staging fixture",
+            )),
+        ] {
+            let value = trace_staging(parent, "input_tree_acquire", async { Ok(42) }).await?;
+            assert_eq!(value, 42);
+            let error = trace_staging(parent, "inputs_staged_ack", async {
+                Err::<(), _>(std::io::Error::from(std::io::ErrorKind::Interrupted).into())
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(
+                error.downcast::<std::io::Error>()?.kind(),
+                std::io::ErrorKind::Interrupted
+            );
+        }
         Ok(())
     }
 

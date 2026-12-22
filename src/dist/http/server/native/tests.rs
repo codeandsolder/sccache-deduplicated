@@ -1822,6 +1822,7 @@ fn prepare_peer_input_fixture(
                 &policy,
                 delivery,
                 WorkerPreparation {
+                    trace_parent: None,
                     cancelled: tokio_util::sync::CancellationToken::new(),
                     input_totals: crate::dist::NativeInputTotals::from_blobs(
                         &blobs.into_iter().map(|blob| (blob.id, blob.size)).collect(),
@@ -2374,6 +2375,7 @@ fn verify_local_projected_input(
         &policy,
         delivery,
         WorkerPreparation {
+            trace_parent: None,
             cancelled: tokio_util::sync::CancellationToken::new(),
             input_totals: crate::dist::NativeInputTotals::from_blobs(&BTreeMap::from([
                 (original.id, original.size),
@@ -4087,6 +4089,7 @@ fn execute_shell_fixture(
         &policy,
         delivery,
         crate::dist::native::WorkerPreparation {
+            trace_parent: None,
             cancelled: tokio_util::sync::CancellationToken::new(),
             input_totals: crate::dist::NativeInputTotals::from_blobs(input_blobs),
             on_progress: &mut |_| {},

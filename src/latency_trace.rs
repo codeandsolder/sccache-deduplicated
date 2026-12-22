@@ -252,6 +252,12 @@ impl PhaseTrace {
         }
     }
 
+    /// Parent for bounded detail spans within this worker job, independent of action identity.
+    #[must_use = "use as the parent of nested worker measurements"]
+    pub const fn context(&self) -> TraceContext {
+        self.root.context
+    }
+
     fn timestamp(&self) -> u64 {
         self.root.start.saturating_add(nanos(self.clock.elapsed()))
     }
