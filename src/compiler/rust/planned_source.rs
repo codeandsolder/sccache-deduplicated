@@ -227,6 +227,64 @@ fn path_attributes(tokens: TokenStream, module: &Path, paths: &mut Vec<Reference
     }
 }
 
+/// Strip a Rust path separator, not the single colon in a type or field.
+fn strip_separator(tokens: &[TokenTree]) -> Option<&[TokenTree]> {
+    if let [prefix @ .., TokenTree::Punct(a), TokenTree::Punct(b)] = tokens
+        && a.as_char() == ':'
+        && b.as_char() == ':'
+    {
+        Some(prefix)
+    } else {
+        None
+    }
+}
+
+fn builtin_include(prefix: &[TokenTree]) -> bool {
+    let Some(scope) = strip_separator(prefix) else {
+        return true;
+    };
+    let [before @ .., TokenTree::Ident(namespace)] = scope else {
+        return false;
+    };
+    // Standard builtin reexports, not arbitrary package::include_str! macros.
+    (namespace == "core" || namespace == "std")
+        && strip_separator(before)
+            .is_none_or(|outer| !matches!(outer.last(), Some(TokenTree::Ident(_))))
+}
+
+/// An unconditional path on an inline module replaces its directory segment;
+/// an explicitly empty path keeps the parent. Walk only this item's outer
+/// attributes, past its visibility, so an annotation cannot leak to a sibling.
+fn inline_directory(prefix: &[TokenTree]) -> Option<String> {
+    let mut prefix = match prefix {
+        [rest @ .., TokenTree::Ident(vis), TokenTree::Group(scope)]
+            if vis == "pub" && scope.delimiter() == Delimiter::Parenthesis =>
+        {
+            rest
+        }
+        [rest @ .., TokenTree::Ident(vis)] if vis == "pub" => rest,
+        _ => prefix,
+    };
+    while let [
+        rest @ ..,
+        TokenTree::Punct(hash),
+        TokenTree::Group(attribute),
+    ] = prefix
+        && hash.as_char() == '#'
+        && attribute.delimiter() == Delimiter::Bracket
+    {
+        let attr = attribute.stream().into_iter().collect::<Vec<_>>();
+        if let [TokenTree::Ident(key), TokenTree::Punct(eq), path] = attr.as_slice()
+            && key == "path"
+            && eq.as_char() == '='
+        {
+            return literal(path);
+        }
+        prefix = rest;
+    }
+    None
+}
+
 fn references(tokens: TokenStream, module_path: &Path, facts: &mut SourceFacts) {
     let tokens = tokens.into_iter().collect::<Vec<_>>();
     let mut index = 0;
@@ -246,8 +304,7 @@ fn references(tokens: TokenStream, module_path: &Path, facts: &mut SourceFacts) 
                 ..,
             ] if bang.as_char() == '!'
                 && (name == "include" || name == "include_bytes" || name == "include_str")
-                && (index == 0
-                    || !matches!(&tokens[index - 1], TokenTree::Punct(p) if p.as_char() == ':')) =>
+                && builtin_include(&tokens[..index]) =>
             {
                 let arguments = arguments.stream().into_iter().collect::<Vec<_>>();
                 if let Some(expression) = string_expression(first_argument(&arguments)) {
@@ -306,7 +363,12 @@ fn references(tokens: TokenStream, module_path: &Path, facts: &mut SourceFacts) 
             ] if module == "mod" && body.delimiter() == Delimiter::Brace => {
                 let name = name.to_string();
                 let name = name.strip_prefix("r#").unwrap_or(&name);
-                references(body.stream(), &module_path.join(name), facts);
+                let directory = inline_directory(&tokens[..index]);
+                references(
+                    body.stream(),
+                    &module_path.join(directory.as_deref().unwrap_or(name)),
+                    facts,
+                );
                 index += 3;
             }
             [TokenTree::Group(group), ..] => {
@@ -414,7 +476,7 @@ pub(super) fn capture_shared_sources(
     ))]
     {
         let key = sccache_binary_codec::encoding()
-            .digest(b"rust-source-facts-index-v3\0", &crate_name)?;
+            .digest(b"rust-source-facts-index-v4\0", &crate_name)?;
         native
             .installed_tree_memo()
             .host_facts()
@@ -518,6 +580,55 @@ fn capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qualified_includes_and_inline_directories_resolve_without_scanning_siblings() {
+        let facts = source_facts(
+            br#"
+            #![doc = core::include_str!("../README.md")]
+            const DATA: &[u8] = ::std::include_bytes!("payload");
+            custom::include_str!("decoy");
+            foo::core::include_bytes!("nested-decoy");
+            #[path = "proto/tonic"]
+            /// Comments and visibility may intervene.
+            pub(crate) mod tonic {
+                #[path = ""] pub mod collector {
+                    #[path = ""] pub mod trace {
+                        #[path = "trace.v1.rs"] pub mod v1;
+                    }
+                }
+            }
+            mod plain { mod leaf; }
+        "#,
+        );
+        let paths = facts.resolve(
+            Path::new("/pkg/src/proto.rs"),
+            &Environment::new(),
+            &mut Default::default(),
+        );
+        for path in [
+            "../README.md",
+            "payload",
+            "proto/tonic/trace.v1.rs",
+            "plain/leaf.rs",
+        ] {
+            assert!(
+                paths.contains_key(&Path::new("/pkg/src").join(path)),
+                "{path}: {paths:?}"
+            );
+        }
+        for path in [
+            "decoy",
+            "nested-decoy",
+            "tonic/collector/trace/trace.v1.rs",
+            "proto/tonic/leaf.rs",
+        ] {
+            assert!(
+                !paths.contains_key(&Path::new("/pkg/src").join(path)),
+                "{path}: {paths:?}"
+            );
+        }
+    }
 
     #[test]
     fn package_capture_selects_shared_files_without_inventorying_siblings() -> Result<()> {

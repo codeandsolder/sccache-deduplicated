@@ -5277,6 +5277,38 @@ fn configure_cargo_fixture_command(command: &mut Command, root: &Path) -> Result
     Ok(())
 }
 
+fn write_generated_cargo_dependency(workspace: &Path) -> Result<()> {
+    // Real git dependencies use qualified doc includes (zlib-rs) and nested
+    // inline #[path] overrides for generated wire modules (opentelemetry-proto).
+    fs::write(workspace.join("dep/README.md"), "leased dep\n")?;
+    fs::write(
+        workspace.join("dep/src/lib.rs"),
+        r#"#![doc = core::include_str!("../README.md")]
+mod proto;
+pub use proto::tonic::collector::trace::v1::answer;
+"#,
+    )?;
+    fs::write(
+        workspace.join("dep/src/proto.rs"),
+        r#"#[path = "proto/tonic"]
+/// Generated wire modules.
+pub mod tonic {
+    #[path = ""] pub mod collector {
+        #[path = ""] pub mod trace {
+            #[path = "trace.v1.rs"] pub mod v1;
+        }
+    }
+}
+"#,
+    )?;
+    fs::create_dir_all(workspace.join("dep/src/proto/tonic"))?;
+    fs::write(
+        workspace.join("dep/src/proto/tonic/trace.v1.rs"),
+        "pub fn answer() -> u32 { 42 }\n",
+    )?;
+    Ok(())
+}
+
 /// Exercise the native frontend, an intermediate Rust
 /// library, the broker, a scheduler cache hit and final executable delivery.
 #[expect(
@@ -5301,10 +5333,7 @@ fn cargo_leased_intermediates_recreate_target(
         workspace.join("dep/Cargo.toml"),
         "[package]\nname = \"leased-dep\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
     )?;
-    fs::write(
-        workspace.join("dep/src/lib.rs"),
-        "pub fn answer() -> u32 { 42 }\n",
-    )?;
+    write_generated_cargo_dependency(&workspace)?;
     fs::write(
         workspace.join("src/main.rs"),
         "fn main() { println!(\"{}\", leased_dep::answer()); }\n",
