@@ -67,13 +67,6 @@ mod planned;
 mod planned_identity;
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 mod planned_source;
-#[cfg(all(
-    feature = "dist-client",
-    target_os = "linux",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-mod registry_probe;
 use input_roles::{RustInputRoles, extern_bindings, extern_operands, hash_rust_extern_bindings};
 #[cfg(all(feature = "dist-client", target_os = "linux"))]
 pub(super) use planned_identity::key as planned_semantic_key;
@@ -85,6 +78,7 @@ pub(super) use planned_identity::key as planned_semantic_key;
 ))]
 mod installed;
 mod outputs;
+mod registry_probe;
 
 use crate::errors::{Context, Result, anyhow, bail};
 

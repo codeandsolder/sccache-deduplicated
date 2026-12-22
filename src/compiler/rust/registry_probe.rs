@@ -1,3 +1,10 @@
+#![cfg(all(
+    feature = "dist-client",
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+
 //! Some registry build scripts ask rustc about an API by compiling a nested
 //! metadata-only crate. The original source and toolchain must still execute
 //! on a miss. Admit only complete, audited input closures to the normal planner.
@@ -17,150 +24,147 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+use proc_macro2::{Delimiter, TokenStream, TokenTree};
+
+fn plain(group: &proc_macro2::Group) -> bool {
+    group.stream().into_iter().all(|token| match token {
+        TokenTree::Group(group) => plain(&group),
+        TokenTree::Punct(p) => matches!(p.as_char(), ',' | '='),
+        TokenTree::Ident(_) | TokenTree::Literal(_) => true,
+    })
+}
+
+fn attr(tokens: &[TokenTree]) -> bool {
+    match tokens {
+        [TokenTree::Ident(name)] => name == "no_std",
+        [TokenTree::Ident(name), TokenTree::Group(args)]
+            if args.delimiter() == Delimiter::Parenthesis =>
+        {
+            match name.to_string().as_str() {
+                "cfg" | "feature" => plain(args),
+                "cfg_attr" => {
+                    let args = args.stream().into_iter().collect::<Vec<_>>();
+                    let mut parts = args
+                        .split(|token| matches!(token, TokenTree::Punct(p) if p.as_char() == ','));
+                    parts.next().is_some_and(|predicate| {
+                        !predicate.is_empty()
+                            && predicate.iter().all(|token| match token {
+                                TokenTree::Punct(p) => p.as_char() == '=',
+                                TokenTree::Group(group) => plain(group),
+                                _ => true,
+                            })
+                    }) && parts.all(attr)
+                }
+                _ => false,
+            }
+        }
+        [
+            TokenTree::Ident(name),
+            TokenTree::Punct(eq),
+            TokenTree::Literal(_),
+        ] => name == "doc" && eq.as_char() == '=',
+        _ => false,
+    }
+}
+
+// Do not admit a glob-imported or explicitly imported macro that could
+// shadow one of the recognized compiler/prelude builtins.
+fn ordinary_import(token: &TokenTree) -> bool {
+    match token {
+        TokenTree::Group(group) => group
+            .stream()
+            .into_iter()
+            .all(|token| ordinary_import(&token)),
+        TokenTree::Punct(p) => matches!(p.as_char(), ':' | ','),
+        TokenTree::Ident(name) => {
+            let name = name.to_string();
+            !matches!(
+                name.trim_start_matches("r#"),
+                "as" | "env" | "option_env" | "unimplemented" | "unreachable" | "todo"
+            )
+        }
+        TokenTree::Literal(_) => false,
+    }
+}
+
+fn walk(stream: TokenStream, names: &mut BTreeSet<Vec<u8>>) -> Option<()> {
+    let tokens = stream.into_iter().collect::<Vec<_>>();
+    let mut i = 0;
+    while i < tokens.len() {
+        match &tokens[i] {
+            TokenTree::Group(group) => walk(group.stream(), names)?,
+            TokenTree::Punct(mark) if mark.as_char() == '#' => {
+                i += 1;
+                if matches!(tokens.get(i), Some(TokenTree::Punct(p)) if p.as_char() == '!') {
+                    i += 1;
+                }
+                let Some(TokenTree::Group(group)) = tokens.get(i) else {
+                    return None;
+                };
+                if group.delimiter() != Delimiter::Bracket
+                    || !attr(&group.stream().into_iter().collect::<Vec<_>>())
+                {
+                    return None;
+                }
+            }
+            TokenTree::Punct(p) if matches!(p.as_char(), '$' | '!') => return None,
+            TokenTree::Ident(name) => {
+                let spelling = name.to_string();
+                let name = spelling.strip_prefix("r#").unwrap_or(&spelling);
+                if matches!(name, "mod" | "macro_rules" | "macro" | "as") {
+                    return None;
+                }
+                if spelling == "use" {
+                    let imports = &tokens[i + 1..];
+                    let end = imports.iter().position(
+                        |token| matches!(token, TokenTree::Punct(p) if p.as_char() == ';'),
+                    )?;
+                    if !imports[..end].iter().all(ordinary_import) {
+                        return None;
+                    }
+                    i += end + 2;
+                    continue;
+                }
+                if name == "extern"
+                    && !matches!(&tokens[i+1..], [TokenTree::Ident(k), TokenTree::Ident(library), ..]
+                    if k == "crate" && matches!(library.to_string().as_str(), "core" | "std" | "alloc" | "proc_macro"))
+                {
+                    return None;
+                }
+                if let [TokenTree::Punct(bang), TokenTree::Group(group), ..] = &tokens[i + 1..]
+                    && bang.as_char() == '!'
+                {
+                    if i > 0 && matches!(&tokens[i-1], TokenTree::Punct(p) if p.as_char() == ':') {
+                        return None;
+                    }
+                    let args = group.stream().into_iter().collect::<Vec<_>>();
+                    match (name, args.as_slice()) {
+                        ("unimplemented" | "unreachable" | "todo", []) => {}
+                        ("option_env" | "env", [TokenTree::Literal(lit)]) => {
+                            let key = syn::parse_str::<syn::LitStr>(&lit.to_string())
+                                .ok()?
+                                .value();
+                            if key.is_empty() || key.bytes().any(|b| matches!(b, b'=' | 0)) {
+                                return None;
+                            }
+                            names.insert(key.into_bytes());
+                        }
+                        _ => return None,
+                    }
+                    i += 2;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Some(())
+}
+
 /// Prove a deliberately small source profile, not the result of compilation.
 /// Unknown macros, attributes, module loading and macro rebinding are not
 /// closed. Rustc still handles all syntax, name resolution and diagnostics.
 fn leaf_environment(bytes: &[u8]) -> Option<BTreeSet<Vec<u8>>> {
-    use proc_macro2::{Delimiter, TokenStream, TokenTree};
-
-    fn plain(group: &proc_macro2::Group) -> bool {
-        group.stream().into_iter().all(|token| match token {
-            TokenTree::Group(group) => plain(&group),
-            TokenTree::Punct(p) => matches!(p.as_char(), ',' | '='),
-            TokenTree::Ident(_) | TokenTree::Literal(_) => true,
-        })
-    }
-
-    fn attr(tokens: &[TokenTree]) -> bool {
-        match tokens {
-            [TokenTree::Ident(name)] => matches!(name.to_string().as_str(), "no_std"),
-            [TokenTree::Ident(name), TokenTree::Group(args)]
-                if args.delimiter() == Delimiter::Parenthesis =>
-            {
-                match name.to_string().as_str() {
-                    "cfg" | "feature" => plain(args),
-                    "cfg_attr" => {
-                        let args = args.stream().into_iter().collect::<Vec<_>>();
-                        let mut parts = args.split(
-                            |token| matches!(token, TokenTree::Punct(p) if p.as_char() == ','),
-                        );
-                        parts.next().is_some_and(|predicate| {
-                            !predicate.is_empty()
-                                && predicate.iter().all(|token| match token {
-                                    TokenTree::Punct(p) => p.as_char() == '=',
-                                    TokenTree::Group(group) => plain(group),
-                                    _ => true,
-                                })
-                        }) && parts.all(attr)
-                    }
-                    _ => false,
-                }
-            }
-            [
-                TokenTree::Ident(name),
-                TokenTree::Punct(eq),
-                TokenTree::Literal(_),
-            ] => name == "doc" && eq.as_char() == '=',
-            _ => false,
-        }
-    }
-
-    // Do not admit a glob-imported or explicitly imported macro that could
-    // shadow one of the recognized compiler/prelude builtins.
-    fn ordinary_import(token: &TokenTree) -> bool {
-        match token {
-            TokenTree::Group(group) => group
-                .stream()
-                .into_iter()
-                .all(|token| ordinary_import(&token)),
-            TokenTree::Punct(p) => matches!(p.as_char(), ':' | ','),
-            TokenTree::Ident(name) => {
-                let name = name.to_string();
-                !matches!(
-                    name.trim_start_matches("r#"),
-                    "as" | "env" | "option_env" | "unimplemented" | "unreachable" | "todo"
-                )
-            }
-            TokenTree::Literal(_) => false,
-        }
-    }
-
-    fn walk(stream: TokenStream, names: &mut BTreeSet<Vec<u8>>) -> Option<()> {
-        let tokens = stream.into_iter().collect::<Vec<_>>();
-        let mut i = 0;
-        while i < tokens.len() {
-            match &tokens[i] {
-                TokenTree::Group(group) => walk(group.stream(), names)?,
-                TokenTree::Punct(mark) if mark.as_char() == '#' => {
-                    i += 1;
-                    if matches!(tokens.get(i), Some(TokenTree::Punct(p)) if p.as_char() == '!') {
-                        i += 1;
-                    }
-                    let Some(TokenTree::Group(group)) = tokens.get(i) else {
-                        return None;
-                    };
-                    if group.delimiter() != Delimiter::Bracket
-                        || !attr(&group.stream().into_iter().collect::<Vec<_>>())
-                    {
-                        return None;
-                    }
-                }
-                TokenTree::Punct(p) if matches!(p.as_char(), '$' | '!') => return None,
-                TokenTree::Ident(name) => {
-                    let spelling = name.to_string();
-                    let name = spelling.strip_prefix("r#").unwrap_or(&spelling);
-                    if matches!(name, "mod" | "macro_rules" | "macro" | "as") {
-                        return None;
-                    }
-                    if name == "use" {
-                        let imports = &tokens[i + 1..];
-                        let end = imports.iter().position(
-                            |token| matches!(token, TokenTree::Punct(p) if p.as_char() == ';'),
-                        )?;
-                        if !imports[..end].iter().all(ordinary_import) {
-                            return None;
-                        }
-                        i += end + 2;
-                        continue;
-                    }
-                    if name == "extern"
-                        && !matches!(&tokens[i+1..], [TokenTree::Ident(k), TokenTree::Ident(library), ..]
-                        if k == "crate" && matches!(library.to_string().as_str(), "core" | "std" | "alloc" | "proc_macro"))
-                    {
-                        return None;
-                    }
-                    if let [TokenTree::Punct(bang), TokenTree::Group(group), ..] = &tokens[i + 1..]
-                        && bang.as_char() == '!'
-                    {
-                        if i > 0
-                            && matches!(&tokens[i-1], TokenTree::Punct(p) if p.as_char() == ':')
-                        {
-                            return None;
-                        }
-                        let args = group.stream().into_iter().collect::<Vec<_>>();
-                        match (name, args.as_slice()) {
-                            ("unimplemented" | "unreachable" | "todo", []) => {}
-                            ("option_env" | "env", [TokenTree::Literal(lit)]) => {
-                                let key = syn::parse_str::<syn::LitStr>(&lit.to_string())
-                                    .ok()?
-                                    .value();
-                                if key.is_empty() || key.bytes().any(|b| matches!(b, b'=' | 0)) {
-                                    return None;
-                                }
-                                names.insert(key.into_bytes());
-                            }
-                            _ => return None,
-                        }
-                        i += 2;
-                    }
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        Some(())
-    }
-
     if bytes.len() > 8192
         || bytes
             .iter()
@@ -195,6 +199,10 @@ impl Candidate {
         env: &[(OsString, OsString)],
     ) -> Option<Self> {
         if parsed.exact_outputs
+            || !parsed.crate_types.rlib
+            || parsed.crate_types.cdylib
+            || parsed.crate_types.staticlib
+            || !parsed.crate_types.others.is_empty()
             || parsed.link_mode != RustLinkMode::None
             || absolute_env_path(env, "CARGO_MANIFEST_DIR", cwd).as_deref() != Some(cwd)
             || env.iter().any(|(name, value)| {
@@ -235,16 +243,16 @@ impl Candidate {
                     _,
                     ArgData::CrateName(_) | ArgData::Emit(_) | ArgData::OutDir(_),
                     _,
+                )
+                | Argument::WithValue(
+                    "--cfg" | "--check-cfg" | "--edition" | "--cap-lints",
+                    ArgData::PassThrough(_),
+                    _,
                 ) => {}
                 Argument::WithValue(_, ArgData::CrateType(kind), _)
                     if kind.rlib && !kind.cdylib && !kind.staticlib && kind.others.is_empty() => {}
                 Argument::WithValue(_, ArgData::Target(ArgTarget::Name(target)), _)
                     if target == host => {}
-                Argument::WithValue(
-                    "--cfg" | "--check-cfg" | "--edition" | "--cap-lints",
-                    ArgData::PassThrough(_),
-                    _,
-                ) => {}
                 Argument::WithValue(_, ArgData::CodeGen(assignment), _)
                     if [
                         "opt-level",
@@ -327,10 +335,7 @@ pub(super) async fn qualify<T: CommandCreatorSync>(
     let DiscoveryIntent::Native(native) = &context.intent else {
         return Ok(());
     };
-    if native.planned().is_some()
-        || hasher.managed_identity.is_none()
-        || super::is_clippy_driver(&hasher.executable)
-    {
+    if native.planned().is_some() || super::is_clippy_driver(&hasher.executable) {
         return Ok(());
     }
     let Some(candidate) = Candidate::new(
@@ -341,6 +346,13 @@ pub(super) async fn qualify<T: CommandCreatorSync>(
     ) else {
         return Ok(());
     };
+    if hasher.managed_identity.is_none()
+        && native
+            .managed_compiler_identity(&hasher.executable)?
+            .is_none()
+    {
+        return Ok(());
+    }
     let native = native.clone();
     match super::super::preparation::blocking(context.pool, move || candidate.authenticate(native))
         .await?
