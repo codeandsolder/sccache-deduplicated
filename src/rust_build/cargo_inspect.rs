@@ -35,6 +35,9 @@ pub(super) fn metadata(
 ) -> Result<i32> {
     let mut cmd = command(installation)?;
     cmd.args(["metadata", "--format-version", "1"]);
+    if let Some(color) = args.color {
+        cmd.arg("--color").arg(color.as_str());
+    }
     if let Some(home) = import {
         cmd.env("CARGO_HOME", home);
     }

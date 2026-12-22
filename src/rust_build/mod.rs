@@ -47,6 +47,23 @@ pub enum Mode {
     Clean,
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum CargoColor {
+    Auto,
+    Always,
+    Never,
+}
+
+impl CargoColor {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Always => "always",
+            Self::Never => "never",
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -63,8 +80,11 @@ pub struct RustBuildArgs {
     toolchain: Option<String>,
     #[arg(short = 'v', long, action = clap::ArgAction::Count)]
     verbose: u8,
-    #[arg(long)]
+    #[arg(short = 'm', long)]
     manifest_path: Option<PathBuf>,
+    /// Coloring for Cargo terminal output.
+    #[arg(long, value_enum)]
+    color: Option<CargoColor>,
     #[arg(long)]
     no_deps: bool,
     /// Apply complete machine-applicable Clippy suggestions.
@@ -94,7 +114,7 @@ pub struct RustBuildArgs {
     release: bool,
     #[arg(long, conflicts_with = "release")]
     profile: Option<String>,
-    #[arg(long, value_delimiter = ',')]
+    #[arg(short = 'F', long, value_delimiter = ',')]
     features: Vec<String>,
     #[arg(long)]
     no_default_features: bool,
