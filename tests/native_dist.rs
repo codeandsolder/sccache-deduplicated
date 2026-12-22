@@ -6125,47 +6125,45 @@ fn native_frontend_builds_with_both_cargo_package_locks_exclusively_held() -> Re
             .map(|span| span.trace_id.clone())
             .collect::<std::collections::BTreeSet<_>>()
     };
-    let names = ["leased_source", "nested_leaf"];
+    let cases = [("leased_source", 1_usize), ("nested_leaf", 2)];
     let mut spans = collector.collect(|spans| {
-        names
+        cases
             .iter()
-            .all(|name| registry_roots(spans, name).len() == 3)
+            .all(|(name, distinct)| registry_roots(spans, name).len() == 3 * distinct)
     })?;
     spans.extend(collector.receiver.try_iter().flatten());
-    for name in names {
+    for (name, distinct) in cases {
         let roots = registry_roots(&spans, name);
-        assert_eq!(roots.len(), 3);
-        let mut outcomes = BTreeMap::<String, std::collections::BTreeSet<Vec<u8>>>::new();
+        assert_eq!(roots.len(), 3 * distinct, "{name}");
+        let mut by_key = BTreeMap::<String, BTreeMap<String, usize>>::new();
         for span in &spans {
             if roots.contains(&span.trace_id) {
                 assert_ne!(
                     span.name, "rust_discovery_compiler",
-                    "registry action spawned local discovery"
+                    "{name}: registry action spawned local discovery"
                 );
                 assert_ne!(
                     span.name, "rust_dependency_discovery",
-                    "registry action entered generic discovery"
+                    "{name}: registry action entered generic discovery"
                 );
                 if span.name == "compile" && span.parent_span_id.is_empty() {
                     assert!(trace_attribute(span, "sccache.omitted_intervals").is_none());
-                    outcomes
-                        .entry(
-                            trace_attribute(span, "sccache.outcome")
-                                .context("missing registry outcome")?,
-                        )
-                        .or_default()
-                        .insert(span.trace_id.clone());
+                    let key = trace_attribute(span, "sccache.action_key")
+                        .context("missing registry action key")?;
+                    let outcome = trace_attribute(span, "sccache.outcome")
+                        .context("missing registry outcome")?;
+                    *by_key.entry(key).or_default().entry(outcome).or_default() += 1;
                 }
             }
         }
-        assert_eq!(
-            outcomes.get("worker").map(std::collections::BTreeSet::len),
-            Some(1)
-        );
-        assert_eq!(
-            outcomes.get("hit").map(std::collections::BTreeSet::len),
-            Some(2)
-        );
+        assert_eq!(by_key.len(), distinct, "{name}: {by_key:?}");
+        for (key, outcomes) in &by_key {
+            assert_eq!(
+                outcomes,
+                &BTreeMap::from([("worker".to_owned(), 1), ("hit".to_owned(), 2)]),
+                "{name}: {key} {by_key:?}"
+            );
+        }
     }
     fleet.finish()?;
     Ok(())
